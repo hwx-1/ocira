@@ -8,6 +8,7 @@ import type { AttachmentInfo, ChatMessageView, NamedAgentRun, ReasoningEffort, C
 import {
   GroupHandoffEditSchema, type GroupHandoffView,
   buildLocalModelIds,
+  FsReadBatchParamsSchema,
   TaskInputSchema,
   TaskInputKeySchema,
   formatTaskInputReply,
@@ -45,6 +46,7 @@ interface MockTask {
   id: string;
   prompt: string;
   workspacePath: string;
+  extraRoots?: string[];
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting_input";
   createdAt: number;
   updatedAt: number;
@@ -514,6 +516,21 @@ const projects: { path: string; name: string; createdAt: number }[] = [
 
 const projectGuidance = new Map<string, { enabled: boolean; revision: string }>();
 const attachments = new Map<string, AttachmentInfo & { dataUrl: string }>();
+
+if (new URLSearchParams(window.location.search).has("documents")) {
+  const text = "# 新人指南\n\n## 项目分工\n\n| 项目 | 用途 |\n| --- | --- |\n| app | 客户端 |\n\n## 启动步骤\n\n- 安装依赖\n- 运行 `pnpm dev`\n";
+  const bytes = new TextEncoder().encode(text);
+  const artifact: AttachmentInfo = { id: "att_guide", name: "新人指南.md", mimeType: "text/markdown",
+    kind: "artifact", size: bytes.length, createdAt: now };
+  attachments.set(artifact.id, { ...artifact, dataUrl: "data:text/markdown;base64," + btoa(String.fromCharCode(...bytes)) });
+  done.events.pop();
+  done.events.push(
+    ev(done.id, { type: "task.artifact_created", round: 1, artifact }),
+    ev(done.id, { type: "task.final_answer", round: 1, status: "completed",
+      finalAnswer: "项目整理完成。[阅读完整指南](artifact:att_guide)\n\n| 资料 | 章节 |\n| --- | --- |\n| [项目指南](artifact:att_guide) | 2 |\n| [历史版本](artifact:att_other) | 1 |" }),
+    ev(done.id, { type: "task.finished", status: "completed" })
+  );
+}
 
 function mockAttachmentMetadata(ids: unknown): AttachmentInfo[] {
   return (Array.isArray(ids) ? ids : []).flatMap((id) => {
@@ -1508,6 +1525,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         id: taskId,
         prompt: String(params.prompt ?? ""),
         workspacePath: workspace,
+        extraRoots: Array.isArray(params.extraRoots) ? params.extraRoots.map(String) : [],
         status: "running",
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -1545,7 +1563,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         });
         broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" });
       }, 3600);
-      return { taskId, status: "accepted", isolation, workspacePath: workspace, branch: task.branchName ?? undefined,
+      return { taskId, status: "accepted", isolation, workspacePath: workspace, extraRoots: task.extraRoots, branch: task.branchName ?? undefined,
         modelChoice, modelName: task.modelName, modelSource: task.modelSource };
     }
     case "task.followUp": {
@@ -2700,6 +2718,11 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         .sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1));
       return entries;
     }
+    case "fs.readBatch":
+      return FsReadBatchParamsSchema.parse(params).paths.map(path => {
+        try { return handleRpc("fs.read", { path }, socket); }
+        catch (error) { return { path, error: String(error) }; }
+      });
     case "fs.read": {
       const p = String(params.path ?? "");
       const e = mockFs.get(p);

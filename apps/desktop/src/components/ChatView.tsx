@@ -289,6 +289,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
   return (
     <AssistantReply
       body={shown}
+      artifacts={typing ? undefined : message.artifacts}
       bodyRef={getReplyTimingRef(message)}
       state={typing ? "streaming" : "final"}
       copyText={finalText}
@@ -304,7 +305,6 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           ))}
         </div>
       ) : null}
-      {!typing && <DocumentCards files={message.artifacts ?? []} />}
       {!typing && assetSplit.assets.length > 0 ? (
         <GeneratedAssetCards assets={assetSplit.assets} projectPath={projectPath} />
       ) : null}
@@ -348,9 +348,8 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, art
       {task.status !== "unknown" && <ComputerUseRecap key={task.id} task={task} />}
       {(task.result || artifacts.length > 0) && (
         <div className="mt-3 pt-2.5">
-          <AssistantReply body={resultBody} copyText={task.result} state={task.status === "completed" ? "final" : "partial"}
+          <AssistantReply artifacts={artifacts} body={resultBody} copyText={task.result} state={task.status === "completed" ? "final" : "partial"}
             label={t(task.status === "completed" ? "botChat.finalReply" : "botChat.partialReply")}>
-            <DocumentCards files={artifacts} />
             {resultAssets.length > 0 ? (
               <GeneratedAssetCards assets={resultAssets} projectPath={projectPath} variant="compact" />
             ) : null}

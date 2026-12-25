@@ -1,70 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FileText, Loader2, Search } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
-import type { FsEntry } from "../../lib/workspace-types";
+import { MAX_BATCH_FILES } from "@myagent/protocol-sdk";
+import { fileRoot, pathLabels } from "../../lib/project-folders";
+import { indexWorkspaceFiles } from "../../lib/quick-open-index";
 
 interface QuickOpenProps {
-  /** 文件索引的根目录（当前工作区） */
-  root: string;
-  onPick: (path: string) => void;
+  roots: string[];
+  onPick: (paths: string[]) => void;
   onClose: () => void;
 }
 
-/** 建索引时跳过的重目录：编辑器只关心源码 */
-const SKIP_DIRS = new Set([
-  "node_modules",
-  ".git",
-  ".hg",
-  ".svn",
-  "dist",
-  "build",
-  "out",
-  ".next",
-  ".turbo",
-  ".cache",
-  "target",
-  "DerivedData",
-  "Pods"
-]);
-const MAX_DIRS = 600;
-const MAX_FILES = 6000;
-const MAX_DEPTH = 9;
 const INDEX_TTL_MS = 30_000;
 
-const indexCache = new Map<string, { files: string[]; at: number }>();
-
-/** 递归列目录建文件索引（并发 8，限深限量；失败目录静默跳过） */
-async function buildFileIndex(root: string): Promise<string[]> {
-  const hit = indexCache.get(root);
-  if (hit && Date.now() - hit.at < INDEX_TTL_MS) return hit.files;
-  const result: string[] = [];
-  let visited = 0;
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
-  while (queue.length > 0 && visited < MAX_DIRS && result.length < MAX_FILES) {
-    const batch = queue.splice(0, 8);
-    await Promise.all(
-      batch.map(async ({ dir, depth }) => {
-        visited++;
-        try {
-          const entries = await daemonRpc.request<FsEntry[]>("fs.list", { path: dir, showHidden: true });
-          for (const entry of entries) {
-            if (entry.isDir) {
-              if (depth < MAX_DEPTH && !SKIP_DIRS.has(entry.name) && !entry.name.startsWith(".")) {
-                queue.push({ dir: entry.path, depth: depth + 1 });
-              }
-            } else if (result.length < MAX_FILES) {
-              result.push(entry.path);
-            }
-          }
-        } catch {
-          // 目录在扫描期间被删除 / 无权限：忽略
-        }
-      })
-    );
-  }
-  indexCache.set(root, { files: result, at: Date.now() });
-  return result;
-}
+let indexCache: { key: string; files: string[]; at: number } | undefined;
 
 /** 连续子串优先、否则按子序列给分；不匹配返回 null */
 function fuzzyScore(relPath: string, query: string): number | null {
@@ -97,7 +46,10 @@ function splitRel(rel: string): { dir: string; name: string } {
 }
 
 /** ⌘P 快速打开：子序列匹配 + 键盘导航（对齐 VS Code / Cursor 的 Quick Open） */
-export function QuickOpen({ root, onPick, onClose }: QuickOpenProps) {
+export function QuickOpen({ roots, onPick, onClose }: QuickOpenProps) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const toggle = (path: string) => setSelected(prev => prev.includes(path)
+    ? prev.filter(p => p !== path) : prev.length < MAX_BATCH_FILES ? [...prev, path] : prev);
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -105,20 +57,29 @@ export function QuickOpen({ root, onPick, onClose }: QuickOpenProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
+  const scope = JSON.stringify(roots);
   useEffect(() => {
-    let alive = true;
+    if (indexCache?.key === scope && Date.now() - indexCache.at < INDEX_TTL_MS) {
+      setFiles(indexCache.files);
+      setLoading(false);
+      return;
+    }
+    const controller = new AbortController();
     setLoading(true);
-    buildFileIndex(root)
-      .then((list) => {
-        if (alive) setFiles(list);
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
+    void indexWorkspaceFiles(JSON.parse(scope), dir => daemonRpc.request("fs.list", { path: dir, showHidden: true }),
+      controller.signal).then(list => {
+        if (controller.signal.aborted) return;
+        indexCache = { key: scope, files: list, at: Date.now() };
+        setFiles(list);
+        setLoading(false);
+      }).catch(error => {
+        if (!controller.signal.aborted) {
+          console.error("无法建立文件索引", error);
+          setLoading(false);
+        }
       });
-    return () => {
-      alive = false;
-    };
-  }, [root]);
+    return () => controller.abort();
+  }, [scope]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -126,15 +87,18 @@ export function QuickOpen({ root, onPick, onClose }: QuickOpenProps) {
 
   const results = useMemo(() => {
     const scored: Array<{ rel: string; path: string; score: number }> = [];
+    const labels = pathLabels(roots);
     for (const path of files) {
-      const rel = relOf(path, root);
+      const root = fileRoot(path, roots);
+      const prefix = root && roots.length > 1 ? labels[roots.indexOf(root)] + "/" : "";
+      const rel = prefix + relOf(path, root);
       const score = fuzzyScore(rel, query.trim());
       if (score === null) continue;
       scored.push({ rel, path, score });
     }
     scored.sort((a, b) => b.score - a.score || a.rel.length - b.rel.length);
     return scored.slice(0, 50);
-  }, [files, query, root]);
+  }, [files, query, roots]);
 
   useEffect(() => {
     setActive(0);
@@ -148,6 +112,13 @@ export function QuickOpen({ root, onPick, onClose }: QuickOpenProps) {
         onClose();
         return;
       }
+      if (e.isComposing) return;
+      if (e.target instanceof HTMLInputElement && e.target.type === "checkbox" && e.key === "Enter" && selected.length) {
+        e.preventDefault();
+        onPick(selected);
+        return;
+      }
+      if (e.target !== inputRef.current) return;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         setActive((prev) => {
@@ -160,12 +131,14 @@ export function QuickOpen({ root, onPick, onClose }: QuickOpenProps) {
       if (e.key === "Enter") {
         e.preventDefault();
         const hit = results[active];
-        if (hit) onPick(hit.path);
+        if (e.shiftKey && hit) toggle(hit.path);
+        else if (selected.length) onPick(selected);
+        else if (hit) onPick([hit.path]);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [results, active, onPick, onClose]);
+  }, [results, active, selected, onPick, onClose]);
 
   // 选中项滚动到可视区
   useEffect(() => {
@@ -196,25 +169,35 @@ export function QuickOpen({ root, onPick, onClose }: QuickOpenProps) {
           {results.map((item, i) => {
             const { dir, name } = splitRel(item.rel);
             return (
-              <button
+              <div
                 key={item.path}
-                type="button"
                 data-index={i}
                 className={`quick-open-item${i === active ? " active" : ""}`}
                 onMouseEnter={() => setActive(i)}
-                onClick={() => onPick(item.path)}
+                title={item.path}
               >
-                <FileText size={13} color="var(--text-tertiary)" />
-                <span className="qo-name">{name}</span>
-                <span className="qo-dir">{dir}</span>
-              </button>
+                <input type="checkbox" aria-label={`选择 ${item.rel}`} checked={selected.includes(item.path)}
+                  disabled={selected.length >= MAX_BATCH_FILES && !selected.includes(item.path)}
+                  onChange={() => toggle(item.path)} />
+                <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                  onClick={() => selected.length ? toggle(item.path) : onPick([item.path])}>
+                  <FileText className="shrink-0" size={13} color="var(--text-tertiary)" />
+                  <span className="qo-name">{name}</span>
+                  <span className="qo-dir">{dir}</span>
+                </button>
+              </div>
             );
           })}
         </div>
         <div className="quick-open-foot">
-          <span>{files.length} 个文件 · 已建索引</span>
+          <span>{roots.length} 个目录 · {files.length} 个文件</span>
           <div className="spacer" />
-          <span>↑↓ 选择 · ⏎ 打开</span>
+          <span>⇧⏎ 多选 · ⏎ 打开</span>
+          {selected.length > 0 && (
+            <button type="button" className="oc-button oc-button--compact oc-button--primary" onClick={() => onPick(selected)}>
+              打开所选 ({selected.length}/{MAX_BATCH_FILES})
+            </button>
+          )}
         </div>
       </div>
     </div>

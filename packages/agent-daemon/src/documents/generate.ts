@@ -7,7 +7,7 @@ import pptxgen from "pptxgenjs";
 import { PDFDocument, rgb, type PDFPage } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 
-export type DocumentFormat = "docx" | "pptx" | "pdf";
+export type DocumentFormat = "md" | "docx" | "pptx" | "pdf";
 export interface DocumentSection {
   heading?: string;
   paragraphs: string[];
@@ -273,6 +273,15 @@ async function makePdf(title: string, sections: DocumentSection[]): Promise<Uint
 export async function generateDocument(input: DocumentInput): Promise<Uint8Array> {
   const { title, sections } = normalize(input);
   switch (input.format) {
+    case "md": {
+      const blocks = [`# ${title}`];
+      for (const { heading, paragraphs, bullets } of sections) {
+        if (heading) blocks.push(`## ${heading}`);
+        blocks.push(...paragraphs);
+        if (bullets?.length) blocks.push(bullets.map(text => "- " + text.replaceAll("\n", "\n  ")).join("\n"));
+      }
+      return new TextEncoder().encode(blocks.join("\n\n") + "\n");
+    }
     case "docx": return makeWord(title, sections);
     case "pptx": return makeSlides(title, sections);
     case "pdf": return makePdf(title, sections);

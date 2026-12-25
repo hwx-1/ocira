@@ -1,3 +1,5 @@
+import { planDocuments } from "../documents/document-intent.js";
+
 /** 每轮只根据当前真实输入和本轮显式选中的 Skill 决定路由，历史消息只供参考。 */
 export type TaskTurnIntent = "default" | "clarify" | "edit" | "resume_edit";
 
@@ -47,7 +49,12 @@ export function requiresWorkspaceChangeEvidence(prompt: string): boolean {
   if (rewrite !== undefined) return Boolean(rewrite && !READ_ONLY.test(rewrite) && !QUESTION.test(rewrite));
   if (isInteractiveClarificationPrompt(prompt) || READ_ONLY.test(prompt) || QUESTION.test(prompt.trim())) return false;
   // 剥离“修复建议 / 补丁方案 / 优化方案”等名词短语，避免把纯诊断/审计/出方案任务误判为必须改文件。
-  const normalized = prompt.replace(PROPOSAL_NOUN_RE, "");
+  // "编写项目设计文档" targets the local deliverable, not a source change.
+  // Keep every independent edit verb for mixed implementation + document requests.
+  const request = prompt.replace(PROPOSAL_NOUN_RE, "");
+  const normalized = request.includes("编写") && planDocuments(request)
+    ? request.replace(/编写(?=[^，。；\n]{0,40}(?:文档|说明|指南|手册|报告|方案|纪要|PRD|PDF|Word|PPT|Markdown))/giu, "")
+    : request;
   const action = /(修改|修复|实现|重构|新增|编写|完善|改造|解决|优化|改代码|写代码|改成|改为|打通|落地|\b(?:fix|implement|refactor|patch|modify|edit|build|add)\b)/i;
   const scope = /(代码|源码|程序|项目|工程|仓库|功能|组件|按钮|界面|页面|布局|弹窗|接口|记忆|菜单|面板|列表|架构|逻辑|链路|工具|模型|配置|设置|bug|code|software|project|repo|feature|component|app|application|memory|tool|panel|modal)/i;
   return action.test(normalized) && scope.test(normalized);

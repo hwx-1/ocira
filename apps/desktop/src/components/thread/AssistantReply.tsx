@@ -1,11 +1,14 @@
 import React, { memo } from "react";
 import { CheckCircle2 } from "lucide-react";
-import { CopyButton, Markdown } from "./Markdown";
+import { DocumentCards, DocumentLink } from "./DocumentCards";
+import type { AttachmentDisplay } from "../../lib/document-attachments";
+import { ArtifactLinks, CopyButton, Markdown } from "./Markdown";
 
 /** Shared, unboxed answer layout; process entries are rendered separately by the owning turn. */
 export const AssistantReply = memo(function AssistantReply({
   body,
   bodyRef,
+  artifacts,
   copyText,
   state,
   label,
@@ -16,6 +19,7 @@ export const AssistantReply = memo(function AssistantReply({
 }: {
   body: string;
   bodyRef?: React.Ref<HTMLDivElement>;
+  artifacts?: AttachmentDisplay[];
   copyText?: string;
   state: "streaming" | "final" | "partial";
   label?: string;
@@ -25,7 +29,11 @@ export const AssistantReply = memo(function AssistantReply({
   children?: React.ReactNode;
   actions?: React.ReactNode;
 }) {
-  if (!body.trim() && !children && !actions) return null;
+  if (!body.trim() && !children && !actions && !artifacts?.length) return null;
+  const link = artifacts?.length ? (id: string, label: React.ReactNode) => {
+    const file = artifacts.find(item => item.id === id && item.kind === "artifact");
+    return file ? <DocumentLink file={file}>{label}</DocumentLink> : label;
+  } : null;
   return (
     <article aria-label={label ?? ariaLabel} data-assistant-reply={state} className="group/answer flex min-w-0 w-full flex-col gap-2">
       {label && (
@@ -37,11 +45,14 @@ export const AssistantReply = memo(function AssistantReply({
       )}
       {body && (
         <div ref={body.trim() ? bodyRef : undefined} className="min-w-0 w-full break-words text-[14px] leading-[1.78] text-fg">
-          <Markdown text={body} streaming={state === "streaming"} trailing={state === "streaming" && codeCursor
-            ? <span aria-hidden className="inline-block h-[13px] w-[2px] rounded-full bg-fg-muted motion-safe:animate-pulse" />
-            : undefined} />
+          <ArtifactLinks.Provider value={link}>
+            <Markdown text={body} streaming={state === "streaming"} trailing={state === "streaming" && codeCursor
+              ? <span aria-hidden className="inline-block h-[13px] w-[2px] rounded-full bg-fg-muted motion-safe:animate-pulse" />
+              : undefined} />
+          </ArtifactLinks.Provider>
         </div>
       )}
+      {artifacts && <DocumentCards files={artifacts} />}
       {children}
       {state !== "streaming" && copyText?.trim() && (
         <div className="flex items-center gap-1">

@@ -1017,11 +1017,10 @@ function TurnSection({
       ))}
 
       {(artifacts.length > 0 || (isFinished && finalResult)) && (
-        <AssistantReply body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResult : undefined}
+        <AssistantReply artifacts={artifacts} body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResult : undefined}
           state={turnStatus === "completed" ? "final" : "partial"}
           ariaLabel={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}
           label={turnStatus === "completed" ? undefined : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
-          <DocumentCards files={artifacts} />
           {finalResultAssets.length > 0 && (
             <GeneratedAssetCards assets={finalResultAssets} projectPath={task.workspacePath} />
           )}

@@ -22,6 +22,7 @@ const NO_WRITE = /(?:(?:(?:不要|不需要|禁止|无需|先不|暂不|(?<!分)
 const NO_TERMINAL = /(?:(?:(?:不要|不需要|禁止|无需|先不|暂不|(?<!分)别|不得)(?:分别)?|部分别)(?:运行|执行|使用终端|调用命令)(?:任何(?:命令|脚本)|命令|终端命令)?(?=$|[\s，,。；;！!])|\b(?:do not|don't|without|never)\s+(?:run|execute|use (?:the )?(?:terminal|shell))\s*(?:any commands|commands)?(?=$|[.!;,\n]))/iu;
 const WRITE = /(?:修改|修复|实现|改写|重构|改造|写入|新增|编辑|落实|开发|落地|\b(?:implement|refactor|modify|edit|write|patch|fix|add|create)\b)/iu;
 const RUN = /(?:运行|执行|跑一下|构建|编译|类型检查|安装依赖|(?:同步|更新|提交|推送|拉取|合并|切换|检出).{0,12}(?:分支|仓库|远端|main|master|代码)|\b(?:run|execute|build|compile|typecheck|pnpm|npm|yarn|pytest|curl|cargo|git\s+(?:fetch|pull|push|checkout|switch|merge|commit|rebase|status|log))\b)/iu;
+const MULTI_FILE = /(?:多(?:个)?文件|跨(?:项目|目录|仓库|文件)|(?:同时|一起|批量|对比).{0,16}(?:读|文件)|multi[- ]?file|across (?:files|projects)|read (?:both|multiple)|\.[a-z0-9]{1,8}\b.{1,80}\.[a-z0-9]{1,8}\b)/iu;
 const BROWSE = /(?:网页|网址|浏览器|联网|上网|线上文档|官方网站|(?<![\w./-])(?:browse|website|web search|browser)(?![\w./-])|https?:\/\/)/iu;
 const DIAGNOSIS = /^(?:请(?:先|你)?\s*)?(?:定位|排查).{0,60}(?:方案|建议|复现步骤)(?:\s|[。！!]|$)/u;
 const DELEGATE = /(?:多智能体|子智能体|并发|并行|派发|分工|子\s*(?:agent|任务)|多\s*agent|智能体团队|(?<![\w./-])(?:agent|agents|delegate|swarm|parallel)(?![\w./-]))/iu;
@@ -48,7 +49,7 @@ const EXPLICIT_TEAM = /(?:并行分工|并行派发|派发子任务|多智能体
 const coordination = ["agent_create", "agent_publishTask", "agent_waitTasks"];
 const essentials = ["fs_readFile", "history_readRound", "agent_readHandoff", "group_readSource", "skill_host_read"];
 const compactGroups = {
-  read: ["fs_searchCode", "fs_listDir", "fs_listRoots"],
+  read: ["fs_searchCode", "fs_listDir", "fs_listRoots", "fs_readFiles"],
   edit: ["fs_editFile", "fs_writeFile", "fs_writeAsset"],
   terminal: ["pty_execCommand", "job_status", "job_output"],
   browser: ["browser_fetch", "browser_open"],
@@ -88,6 +89,8 @@ function compactProfile(options: ToolProfileOptions) {
     // Delegation requests describe the children's tasks, not tools their parent needs.
     const initial: string[] = [...explicit];
     if (!delegated) {
+      // The host already scoped this tool to a document request for this round.
+      if (permitted("create_document")) initial.push("create_document");
       const diagnosis = DIAGNOSIS.test(user.trim());
       const editing = !diagnosis && (edit || WRITE.test(text) || /改成|改为|更改|创建文件/u.test(text));
       const needsTerminal = !diagnosis && (edit || verify || RUN.test(text));
@@ -95,9 +98,9 @@ function compactProfile(options: ToolProfileOptions) {
       if (verify && needsTerminal) initial.push("pty_execCommand", "job_status", "job_output");
       if (editing) initial.push("fs_editFile", "fs_writeFile");
       if (!verify && needsTerminal) initial.push("pty_execCommand");
+      if (MULTI_FILE.test(text)) initial.push("fs_readFiles");
       initial.push("user_ask");
       if (BROWSE.test(text)) initial.push(/打开|open\b/iu.test(text) ? "browser_open" : "browser_fetch");
-      if (/(?:生成|导出|创建|制作|generate|export).{0,42}(?:word|docx?|pdf|pptx?|文档|幻灯片)/iu.test(text)) initial.push("create_document");
       if (/(?:git\s+status|工作区状态|仓库状态)/iu.test(text)) initial.push("git_status");
       if (/(?:git\s+diff|变更差异|改动内容)/iu.test(text)) initial.push("git_diff");
       if (/列出|目录|结构|list\b/iu.test(text)) initial.push("fs_listDir");

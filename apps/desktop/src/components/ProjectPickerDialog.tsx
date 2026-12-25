@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Folder, FolderOpen, Loader2, X } from "lucide-react";
-import { canPickFolder, pickFolder } from "../lib/folder-picker";
+import { canPickFolder, pickFolder, pickFolders } from "../lib/folder-picker";
 import { t } from "../lib/i18n";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { baseName } from "../lib/workspace-types";
@@ -11,7 +11,7 @@ export interface ProjectPickerDialogProps {
   mode?: "register" | "select";
   busy?: boolean;
   onClose: () => void;
-  onConfirm: (input: { path: string; name: string }) => void | Promise<void>;
+  onConfirm: (input: { path: string; name: string; additional?: string[] }) => void | Promise<void>;
 }
 
 /**
@@ -27,6 +27,7 @@ export function ProjectPickerDialog({
   onConfirm
 }: ProjectPickerDialogProps) {
   const [path, setPath] = useState("");
+  const [additional, setAdditional] = useState<string[]>([]);
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -41,6 +42,7 @@ export function ProjectPickerDialog({
   useEffect(() => {
     if (!open) return;
     setPath("");
+    setAdditional([]);
     setName("");
     setNameTouched(false);
     setPicking(false);
@@ -71,9 +73,15 @@ export function ProjectPickerDialog({
     setLocalError(null);
     setPicking(true);
     try {
-      const picked = await pickFolder(t("projectDialog.pickerTitle"));
-      if (!picked) return;
-      updatePath(picked);
+      if (mode === "select") {
+        const [first, ...rest] = await pickFolders(t("projectDialog.multiTitle")) ?? [];
+        if (!first) return;
+        updatePath(first);
+        setAdditional(rest);
+      } else {
+        const picked = await pickFolder(t("projectDialog.pickerTitle"));
+        if (picked) updatePath(picked);
+      }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -85,7 +93,7 @@ export function ProjectPickerDialog({
     if (confirmDisabled) return;
     setLocalError(null);
     try {
-      await onConfirm({ path: trimmedPath, name: trimmedName });
+      await onConfirm({ path: trimmedPath, name: trimmedName, ...(additional.length && { additional }) });
     } catch (err) {
       // 父组件也可通过 error 展示引擎错误；这里兜底捕获，避免未处理的 Promise rejection
       setLocalError(err instanceof Error ? err.message : String(err));
@@ -170,6 +178,11 @@ export function ProjectPickerDialog({
                     {t("projectDialog.change")}
                   </button>
                 </div>
+                {additional.length > 0 && (
+                  <ul className="m-0 max-h-32 overflow-auto px-2 text-xs text-fg-muted">
+                    {additional.map(folder => <li className="break-all py-1" key={folder}>{folder}</li>)}
+                  </ul>
+                )}
                 {!canPickFolder && (
                   <input
                     ref={pathRef}
@@ -195,7 +208,7 @@ export function ProjectPickerDialog({
                 <span className="mt-3 text-[14px] font-semibold text-fg">
                   {picking ? t("projectDialog.picking") : t("projectDialog.addFolder")}
                 </span>
-                <span className="mt-1.5 text-[12.5px] text-fg-faint">{t("projectDialog.folderHint")}</span>
+                <span className="mt-1.5 text-[12.5px] text-fg-faint">{t(mode === "select" && canPickFolder ? "projectDialog.multiTitle" : "projectDialog.folderHint")}</span>
                 <span className="mt-4 inline-flex h-8 items-center rounded-[8px] bg-active px-3.5 text-[12.5px] font-medium text-fg group-hover:bg-line">
                   {t("projectDialog.choose")}
                 </span>

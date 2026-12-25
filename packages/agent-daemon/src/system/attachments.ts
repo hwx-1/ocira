@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AttachmentInfo } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
+import type { DocumentFormat } from "../documents/generate.js";
 
 /** 允许的图片类型与体积上限（base64 解码后） */
 const ALLOWED_MIME: Record<string, string> = {
@@ -52,10 +53,10 @@ function persistAttachment(bytes: Uint8Array, name: string, mimeType: string, ex
   return { id, name, mimeType, size: bytes.length, createdAt: Date.now(), kind };
 }
 
-export function saveDocumentArtifact(bytes: Uint8Array, title: string, format: "pdf" | "docx" | "pptx"): AttachmentInfo {
+export function saveDocumentArtifact(bytes: Uint8Array, title: string, format: DocumentFormat): AttachmentInfo {
   if (!bytes.length || bytes.length > MAX_DOCUMENT_BYTES) throw new Error("生成文件为空或超过 6 MiB 上限");
   const extension = `.${format}` as const;
-  const stem = title.toLowerCase().endsWith(extension) ? title.slice(0, -extension.length) : title;
+  const stem = title.replace(/\.(?:md|docx|pptx|pdf)$/i, "");
   return persistAttachment(bytes, `${safeName(stem, "生成文档")}${extension}`, documents[extension][1], extension, "artifact");
 }
 

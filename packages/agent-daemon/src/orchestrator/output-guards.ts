@@ -128,6 +128,7 @@ export interface NoChangeDeliveryVerdict {
 
 const INSPECTION_TOOL_NAMES = new Set([
   "fs.readFile",
+  "fs.readFiles",
   "fs.listDir",
   "fs.searchCode",
   "fs.glob",

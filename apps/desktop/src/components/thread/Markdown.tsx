@@ -288,7 +288,12 @@ function renderInline(text: string, keyBase = "i"): React.ReactNode[] {
   return out;
 }
 
+// Only an answer with verified, turn-local files provides a handler.
+export const ArtifactLinks = React.createContext<((id: string, label: React.ReactNode) => React.ReactNode) | null>(null);
+
 function MdLink({ href, children }: { href: string; children: React.ReactNode }) {
+  const renderArtifact = React.useContext(ArtifactLinks);
+  if (href.startsWith("artifact:")) return <>{renderArtifact?.(href.slice("artifact:".length), children) ?? children}</>;
   return (
     <a
       href={href}

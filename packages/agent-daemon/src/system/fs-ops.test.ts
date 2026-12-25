@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readFile } from "./fs-ops.js";
+import { readBatch, readFile } from "./fs-ops.js";
 
 /** 1x1 透明 PNG */
 const PNG_BASE64 =
@@ -54,4 +54,20 @@ describe("readFile", () => {
     fs.writeFileSync(huge, Buffer.alloc(9 * 1024 * 1024, 1));
     expect(() => readFile(huge, { encoding: "base64" })).toThrow(/预览上限/);
   });
+});
+
+it("fs.readBatch preserves single-file previews and isolates missing or invalid paths", async () => {
+  const text = path.join(dir, "a.txt");
+  const binary = path.join(dir, "a.png");
+  const large = path.join(dir, "big.txt");
+  fs.writeFileSync(text, "hello");
+  fs.writeFileSync(binary, Buffer.from(PNG_BASE64, "base64"));
+  fs.writeFileSync(large, Buffer.alloc(2 * 1024 * 1024 + 1, 65));
+  const paths = [text, "relative", dir, binary, large, text + ".missing"];
+  const result = await readBatch({ paths });
+  expect(result).toHaveLength(paths.length);
+  for (const index of [0, 3, 4]) expect(result[index]).toEqual(readFile(paths[index]));
+  for (const index of [1, 2, 5]) expect(result[index]).toMatchObject({ path: paths[index], error: expect.any(String) });
+  await expect(readBatch({ paths: [] })).rejects.toThrow();
+  await expect(readBatch({ paths: Array(9).fill(text) })).rejects.toThrow();
 });

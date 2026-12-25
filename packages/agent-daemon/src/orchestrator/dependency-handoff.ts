@@ -104,7 +104,13 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const statusLabel = String(obj?.status ?? "");
   const exit = typeof obj?.exitCode === "number" && Number.isFinite(obj.exitCode) ? obj.exitCode : undefined;
   const rejected = statusLabel === "rejected";
-  const failed = Boolean(obj?.isError || typeof obj?.error === "string" ||
+  const batch = name === "fs.readFiles";
+  const files = batch && Array.isArray(obj?.files) ? obj.files : [];
+  // Never attest a partial/failed batch as a successful static verification.
+  const completeBatch = files.length > 0 && files.every(file =>
+    file && typeof file.filePath === "string" && typeof file.content === "string" && !("error" in file));
+  if (completeBatch) target = files.map(file => (file.root ? file.root + "/" : "") + file.filePath).join(", ");
+  const failed = Boolean((batch && !completeBatch) || obj?.isError || typeof obj?.error === "string" ||
     (exit !== undefined && exit !== 0) || BAD_STATUS.has(statusLabel));
   const isJob = name === "job.output" || name === "job.status";
   const pending = statusLabel === "running" || statusLabel === "terminating" ||
@@ -113,7 +119,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const command = name === "pty.execCommand" ? target : isJob ? trackedJobCommand : undefined;
   const marker = isValidationCommand(command)
     ? "validation-command"
-    : sourceReads.has(name) && status === "ok" && target && typeof (obj?.content ?? obj?.diff ?? result) === "string"
+    : status === "ok" && target && (completeBatch || sourceReads.has(name) && typeof (obj?.content ?? obj?.diff ?? result) === "string")
       ? "source-read" : undefined;
   const executionBlocked = marker === "validation-command" && (status === "rejected" ||
     exit === -1 || exit === 126 || exit === 127 || BAD_STATUS.has(statusLabel) && statusLabel !== "failed" ||
@@ -127,7 +133,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
     ? (marker === "validation-command"
       ? command.replace(/^(?:cd\s+\S+\s*&&\s*)*/u, "").replace(ENV_ASSIGNMENT_PREFIX, "").match(/^[-./\w]+/u)?.[0]
       : undefined)
-    : /^(?:fs\.(?:readFile|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
+    : /^(?:fs\.(?:readFiles?|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
   const workspaceWrite = isWorkspaceWriteTool(name);
   const workspaceWritePathDenied = failed && workspaceWrite && obj?.code === WORKSPACE_WRITE_PATH_DENIED;
   const workspaceWriteApplied = workspaceWrite && obj?.externalOutput !== true && status === "ok" && statusLabel === "applied";

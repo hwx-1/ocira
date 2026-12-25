@@ -1,6 +1,7 @@
 import React, { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { CloudSession, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useExecutionActivity } from "./visual/execution-activity";
+import { savedFolders, uniqueFolders } from "../lib/project-folders";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
@@ -78,16 +79,7 @@ const WEB_WORKBENCH_URL = "https://app.hwxzi.top";
 /** 空附件常量：保证「没有待发送图片」时引用稳定，避免多余重渲染 */
 const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
 
-/** 读取持久化的附加根（多根工作区），脏数据一律回落为空数组 */
-function loadExtraRoots(): string[] {
-  try {
-    const raw = localStorage.getItem(EXTRA_ROOTS_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string" && p.trim().length > 0) : [];
-  } catch {
-    return [];
-  }
-}
+const NO_EXTRA_ROOTS: string[] = [];
 
 interface WorkspaceProps {
   session: CloudSession | null;
@@ -131,10 +123,15 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [promptDraftKey]);
   const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
   /** 附加根（多根工作区）：与主目录共同访问的其它本机文件夹，各自独立 Git 仓库 */
-  const [extraRoots, setExtraRoots] = useState<string[]>(loadExtraRoots);
+  const [folders, setFolders] = useState(() => savedFolders(localStorage.getItem(EXTRA_ROOTS_STORAGE_KEY), workspace));
+  // Bind legacy arrays before a different project can replace the last primary on disk.
+  useEffect(() => {
+    localStorage.setItem(EXTRA_ROOTS_STORAGE_KEY, JSON.stringify(folders));
+  }, [folders]);
   /** 设置页「项目外任务目录」：未选项目时任务落到这里（留空则由引擎分配独立任务目录） */
   const [defaultWorkspace, setDefaultWorkspace] = useState(() => String(loadPrefs().defaultWorkspace ?? ""));
   const effectiveWorkspace = String(workspace ?? "").trim() || String(defaultWorkspace ?? "").trim();
+  const extraRoots = folders.primary === effectiveWorkspace ? folders.extra : NO_EXTRA_ROOTS;
   const [isolation, setIsolation] = useState<"local" | "worktree">(
     () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
   );
@@ -339,8 +336,9 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     const set = new Set<string>();
     if (effectiveWorkspace) set.add(effectiveWorkspace);
     for (const t of ws.tasks) set.add(t.workspacePath);
+    for (const project of ws.projects) set.add(project.path);
     return [...set].slice(0, 8);
-  }, [ws.tasks, effectiveWorkspace]);
+  }, [ws.tasks, ws.projects, effectiveWorkspace]);
 
   useEffect(() => {
     if (view === "workspace") setShellMounted(true);
@@ -470,13 +468,6 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       const target = workspacePath.trim();
       setWorkspace(target);
       localStorage.setItem(WORKSPACE_STORAGE_KEY, target);
-      setExtraRoots((prev) => {
-        const next = prev.filter((p) => p.trim() && p !== target);
-        if (next.length !== prev.length) {
-          localStorage.setItem(EXTRA_ROOTS_STORAGE_KEY, JSON.stringify(next));
-        }
-        return next;
-      });
     }
     setView("tasks");
     setSelectedId(null);
@@ -596,15 +587,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     }
   }, [ws.uploadAttachment, writeAttachments, promptDraftKey, attachments.length]);
 
-  const handleWorkspaceChange = (v: string) => {
-    setWorkspace(v);
-    localStorage.setItem(WORKSPACE_STORAGE_KEY, v);
-  };
-
-  const handleExtraRootsChange = (roots: string[]) => {
-    const next = roots.filter((p) => p.trim() && p !== String(workspace ?? "").trim());
-    setExtraRoots(next);
-    localStorage.setItem(EXTRA_ROOTS_STORAGE_KEY, JSON.stringify(next));
+  const handleWorkspaceChange = (primary: string, extra: string[]) => {
+    // Commit the pair together so promoting a folder never drops the previous primary.
+    const next = { primary, extra: uniqueFolders(extra).filter(path => path !== primary) };
+    setWorkspace(primary);
+    setFolders(next);
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, primary);
   };
 
   const handleIsolationChange = (v: "local" | "worktree") => {
@@ -833,6 +821,9 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       ? null : taskPrediction(selectedTask, detail),
     [selectedId, selectedTask, detail, ws.approvals, lang]);
 
+  const taskRoot = selectedTask && (detail?.worktree?.state ?? selectedTask.worktreeState) !== "discarded"
+    ? detail?.worktree?.worktreePath || selectedTask.worktreePath || selectedTask.workspacePath : "";
+  const taskExtras = selectedTask ? selectedTask.extraRoots ?? NO_EXTRA_ROOTS : extraRoots;
   const composer = (
     <Composer
       prediction={prediction}
@@ -848,15 +839,10 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             : "继续任务…（/ 召唤 Skill · @ 召唤 Bot）"
           : "描述任务…（/ 召唤 Skill · @ 召唤 Bot）"
       }
-      workspace={selectedTask
-        ? (detail?.worktree?.state ?? selectedTask.worktreeState) === "discarded"
-          ? ""
-          : detail?.worktree?.worktreePath || selectedTask.worktreePath || selectedTask.workspacePath
-        : effectiveWorkspace}
+      workspace={selectedTask ? taskRoot : effectiveWorkspace}
       onWorkspaceChange={handleWorkspaceChange}
       onRegisterProject={(p, name) => ws.addProject(p, name)}
-      extraRoots={selectedTask ? selectedTask.extraRoots ?? [] : extraRoots}
-      onExtraRootsChange={handleExtraRootsChange}
+      extraRoots={taskExtras}
       recentWorkspaces={recentWorkspaces}
       experts={enabledExperts}
       expertId={expertId}
@@ -1376,7 +1362,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
               onResolveProposal={(id, approved, content, feedback) => void handleResolve(id, approved, content, feedback)}
               onOpenInSplit={(path) => openInShell({ kind: "editor", filePath: path })}
               onExpand={() => setDockMaximized(true)}
-              defaultRoot={contextProjectPath}
+              defaultRoot={dockTask && taskRoot ? taskRoot : contextProjectPath}
+              taskRoots={view === "tasks" ? taskExtras : undefined}
               models={ws.models}
               taskModels={ws.taskModels}
               onDispatchEdit={handleEditorEdit}

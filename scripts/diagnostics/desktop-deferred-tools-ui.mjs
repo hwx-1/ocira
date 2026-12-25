@@ -122,6 +122,51 @@ try {
   assert.notDeepEqual(await terminals(), first);
   assert.deepEqual(errors, []);
 
+  // Two selected folders, same relative path. Opening the pair again must preserve a dirty model.
+  const editorContext = await browser.newContext(contextOptions);
+  await editorContext.addInitScript(() => {
+    localStorage.setItem("myagent.desktop.workspace", "/Users/dev/projects/fitness-tracker");
+    localStorage.setItem("myagent.desktop.isolation", "local");
+  });
+  const { page: editor, errors: editorErrors } = await openWorkspace(editorContext);
+  await editor.getByRole("button", { name: "fitness-tracker", exact: true }).last().click();
+  await editor.getByTitle("将 agent-platform 添加为附加目录").click();
+  await editor.getByTitle("设为主目录", { exact: true }).click();
+  await editor.getByTitle("设为主目录", { exact: true }).focus();
+  await editor.keyboard.press("Escape");
+  await editor.evaluate(async () => {
+    const { daemonRpc } = await import("/src/lib/daemon-rpc.ts");
+    await daemonRpc.request("fs.write", { path: "/Users/dev/projects/agent-platform/README.md", content: "Other project" });
+    window.deferredFixture.openDock("files");
+  });
+  const quickOpen = editor.getByTitle("快速打开文件（⌘P）").first();
+  const picker = editor.locator(".quick-open");
+  const firstTab = editor.getByRole("tab", { name: /fitness-tracker\/README/ });
+  const secondTab = editor.getByRole("tab", { name: /agent-platform\/README/ });
+  await quickOpen.click();
+  await picker.getByRole("checkbox", { name: "选择 fitness-tracker/README.md" }).check();
+  await picker.getByRole("checkbox", { name: "选择 agent-platform/README.md" }).check();
+  await picker.getByRole("button", { name: /打开所选/ }).click();
+  await secondTab.waitFor();
+  assert.equal(await secondTab.getAttribute("aria-selected"), "true");
+  await firstTab.click();
+  const lines = editor.locator(".monaco-editor .view-lines");
+  await lines.getByText(/fitness-tracker/).first().click();
+  await editor.keyboard.press("End");
+  await editor.keyboard.insertText("draft-sentinel");
+  await firstTab.locator("[aria-label=未保存]").waitFor();
+  await quickOpen.click();
+  await picker.getByRole("textbox").fill("README");
+  for (const key of ["Shift+Enter", "ArrowDown", "Shift+Enter", "Enter"]) await editor.keyboard.press(key);
+  await picker.waitFor({ state: "hidden" });
+  await secondTab.click();
+  await lines.getByText(/Other.project/).first().waitFor();
+  await firstTab.click();
+  await lines.getByText(/draft-sentinel/).first().waitFor();
+  assert.deepEqual(editorErrors, []);
+  await editorContext.close();
+  console.log("PASS multi-project quick open, duplicate filenames and unsaved tabs");
+
   // Reload JS after clearing dock preferences so the dynamic import is requested again.
   await page.evaluate(() => localStorage.clear());
   await page.route("**/src/components/shell/TerminalPane.tsx*", route => route.abort());

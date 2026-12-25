@@ -151,6 +151,8 @@ export interface DagEngineHooks {
   getProjectGuidance?: (taskId: string, round: number, cwd: string) => readonly ContextSource[];
   /** 可选：为多轮续跑提供结构化的历史 user/assistant 消息数组（对标 Codex 线程上下文） */
   getConversationMessages?: (taskId: string, round: number, currentTurnPrompt: string) => CoreMessage[] | undefined;
+  /** Only finalize a successful root reply, before persisting and broadcasting its single answer. */
+  finalizeDocuments?: (taskId: string, reply: string, signal?: AbortSignal) => Promise<string> | undefined;
   /** 可选：每轮结束（含 waiting_input / failed）时持久化本轮助手回复与工具账本 */
   onTurnCompleted?: (params: {
     signal?: AbortSignal;
@@ -187,7 +189,7 @@ export interface DagEngineHooks {
 function describeRoots(primary: string, extra: string[]): string {
   const lines = [`当前项目工作目录（cwd、终端与命令执行位置）: ${primary}`];
   if (extra.length > 0) {
-    lines.push("附加根（各自独立 Git 仓库，直接访问原目录、无工作树隔离；文件与 Git 工具可用 root 参数指定）:");
+    lines.push("附加根（各自独立 Git 仓库，直接访问原目录、无工作树隔离；文件与 Git 工具可用 root 参数指定，重名时传绝对路径。fs.readFiles 可按项指定 root 跨目录读取）:");
     for (const root of extra) lines.push(`- ${path.basename(root) || root} → ${root}`);
   }
   return lines.join("\n");
@@ -211,7 +213,7 @@ const GENERAL_ASSISTANT_EXPERT: ExpertConfig = {
   invocationMode: "auto",
   systemPrompt:
     "你是一个专业、务实、端到端负责的 AI 工程助手（Codex 工作流模式）。请严格遵循以下执行原则：\n" +
-    "1. 先读后改：先用 fs.listDir / fs.searchCode / fs.readFile（大文件使用 startLine/endLine 分段读取）查证真实代码与现状，不要猜测路径或编造内容。\n" +
+    "1. 先读后改：先用 fs.listDir / fs.searchCode / fs.readFile（多个文件可用 fs.readFiles，大文件使用 startLine/endLine 分段读取）查证真实代码与现状，不要猜测路径或编造内容。\n" +
     "2. 精准编辑：修改已有文件优先使用 fs.editFile 做局部替换；仅在新建文件或确需整文件重写时使用 fs.writeFile。\n" +
     "3. 自主闭环验证：代码修改完成后，直接在当前回合使用 pty.execCommand 运行针对性的类型检查、测试或构建；若报错则读取真实输出、定位根因、修复并复测，直到验证通过或确认外部阻塞。\n" +
     "4. 少问多做、绝不反复确认：当需求已经明确，或用户已同意/确认你的推荐方案（如“全部按推荐”“开始动手”等）时，立即动手实现与验证，禁止重复提问或只输出计划。仅在遇到无法自行从代码核实且会实质改变方向的关键决策（或本轮显式要求访谈）时，才调用 user.ask 暂停等待用户回复。\n" +
@@ -1054,6 +1056,11 @@ ${expertsCatalogText}
         }
       }
       const finalRecord = collectTurnRecord();
+      if (!waitingForUser && !turn.limits.noWrite) {
+        const notice = await this.hooks.finalizeDocuments?.(taskId, finalRecord.assistantOutput, abortSignal);
+        this.throwIfAborted(abortSignal);
+        if (notice) finalRecord.assistantOutput = [finalRecord.assistantOutput, notice].filter(Boolean).join("\n\n");
+      }
       this.hooks.onTurnCompleted?.({
         taskId, signal: abortSignal,
         round,

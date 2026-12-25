@@ -106,3 +106,15 @@ describe("verification requires observed evidence", () => {
     ).toBe(false);
   });
 });
+
+it("only successful batches count for static review and never forward source contents", () => {
+  const item = { filePath: "index.ts", root: "api", content: "private code" };
+  const read = classifyToolReceipt("fs_readFiles", undefined, { files: [item] });
+  expect(read).toMatchObject({ evidence: "source-read", target: "api/index.ts", status: "ok" });
+  expect(JSON.stringify(read)).not.toContain("private code");
+  for (const files of [[], [item, { filePath: "other", error: "denied" }]]) {
+    const receipt = classifyToolReceipt("fs.readFiles", undefined, { files });
+    expect(receipt.status).toBe("error");
+    expect(receipt.evidence).toBeUndefined();
+  }
+});

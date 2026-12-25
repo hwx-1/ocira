@@ -367,6 +367,7 @@ export const RpcRequestSchema = z.object({
     "worker.start",
     "fs.list",
     "fs.read",
+    "fs.readBatch",
     "fs.write",
     "fs.create",
     "fs.rename",
@@ -1920,9 +1921,19 @@ export interface FsEntry {
   name: string;
   path: string;
   isDir: boolean;
+  /** 快速打开不沿链接递归扫描其他目录。 */
+  isSymlink?: boolean;
   size: number;
   mtime: number;
 }
+
+export const MAX_BATCH_FILES = 8;
+export const FsReadBatchParamsSchema = z.object({
+  paths: z.array(z.string().trim().min(1).max(4096)).min(1).max(MAX_BATCH_FILES)
+}).strict();
+
+/** fs.readBatch 与请求路径一一对应，成功时 path 为解析后的真实路径。 */
+export type FsReadBatchResult = Array<FsReadResult | { path: string; error: string }>;
 
 /** 文件读取结果（fs.read）：二进制文件不返回内容 */
 export interface FsReadResult {

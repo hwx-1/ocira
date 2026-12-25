@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { startIsolatedDaemon, type IsolatedDaemon } from "../testing/isolated-daemon.js";
@@ -88,4 +89,21 @@ it("requires consent for direct access to extra roots and refuses aliases of the
     await expect(enqueue({ ...allowed, extraRoots: [root] })).rejects.toThrow(/重叠/);
   }
   await expect(enqueue({ ...allowed, extraRoots: [null] })).rejects.toThrow(/extraRoots/);
+});
+
+it("reads multiple desktop files with per-path errors over the daemon RPC", async () => {
+  // macOS places the isolated daemon's tmpdir under a restricted system directory.
+  const folder = fs.mkdtempSync(path.join(os.homedir(), ".ocira-batch-"));
+  try {
+    const first = path.join(folder, "one.txt"), last = path.join(folder, "two.txt");
+    fs.writeFileSync(first, "first");
+    fs.writeFileSync(last, "last");
+    const paths = [first, path.join(folder, "missing"), last];
+    expect(await app.rpc("fs.readBatch", { paths })).toMatchObject([
+      { content: "first" }, { error: expect.any(String) }, { content: "last" }
+    ]);
+    await expect(app.rpc("fs.readBatch", { paths: [] })).rejects.toThrow(/paths/);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
 });

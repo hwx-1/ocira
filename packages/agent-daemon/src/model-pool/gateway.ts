@@ -384,6 +384,19 @@ export class ModelPoolGateway {
     return result;
   }
 
+  /** Optional chat exports must not disqualify a user's selected text-only model or local CLI. */
+  supportsChatTools(selection?: { endpointId?: string; preferredModelId?: string; logicalModelId?: string }): boolean {
+    const modelId = selection?.preferredModelId ?? selection?.logicalModelId;
+    const endpoint = selection?.endpointId
+      ? this.endpoints.find(ep => ep.endpointId === selection.endpointId)
+      : modelId && this.endpoints.find(ep => ep.logicalModelId === modelId && ep.enabled);
+    if (endpoint && endpoint.providerType === "local-cli") return false;
+    const id = endpoint ? endpoint.logicalModelId : modelId;
+    if (!id) return true;
+    const model = this.logicalModels.get(id) ?? providerRegistry.taskModels().find(item => item.logicalModelId === id);
+    return !model || model.capabilities.includes("tool_use");
+  }
+
   /** 单聊和群聊共用 Bot 的选择。已接入本机应用时，默认对话也不能在故障时转到计费云。 */
   public selectBotModel(preferredModelId?: string | null, effort?: ReasoningEffort) {
     const id = preferredModelId?.trim();

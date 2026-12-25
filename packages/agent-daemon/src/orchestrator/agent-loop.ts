@@ -109,6 +109,7 @@ function describeToolCall(toolName: string, args: unknown): string {
   const target = str("filePath") || str("path") || str("dirPath") || str("command") || str("query") || str("pattern") || str("url");
   const shortTarget = target.length > 72 ? `${target.slice(0, 69)}...` : target;
 
+  if (normalized === "fs.readFiles" && Array.isArray(record.files)) return `读取 ${record.files.length} 个文件`;
   if (normalized.includes("readFile") || normalized.includes("read.file")) {
     return shortTarget ? `读取文件 ${shortTarget}` : "读取文件";
   }

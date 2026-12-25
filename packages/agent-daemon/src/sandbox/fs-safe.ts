@@ -12,6 +12,8 @@ import { execFileSync } from "node:child_process";
 import { createTwoFilesPatch } from "diff";
 import { tool } from "ai";
 import { z } from "zod";
+import { MAX_BATCH_FILES } from "@myagent/protocol-sdk";
+import { readBoundedFile } from "../system/file-reader.js";
 import { withFileLock } from "./file-locks.js";
 import { MAX_ASSET_BYTES, resolveAssetMime } from "../system/generated-assets.js";
 import type { ApprovalDecision } from "./approvals.js";
@@ -38,6 +40,7 @@ interface RootEntry {
   path: string;
   name: string;
   role: "primary" | "extra";
+  unavailable?: true;
 }
 
 /** 目录归一化后用于报错展示，失败时回退原值。 */
@@ -46,6 +49,7 @@ function realDir(dir: string): string {
 }
 
 class UnknownRootError extends Error {}
+class UnrecognizedSelectorError extends UnknownRootError {}
 class OutsideWorkspacePathError extends Error {
   constructor(targetPath: string) {
     super(`[Security] 拒绝访问工作区之外的路径: ${JSON.stringify(targetPath.slice(0, 512))}`);
@@ -68,14 +72,23 @@ function listRoots(roots: WorkspaceRoots): RootEntry[] {
   const push = (raw: string, role: RootEntry["role"]) => {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return;
-    const real = fs.realpathSync(path.resolve(trimmed));
+    const absolute = path.resolve(trimmed);
+    let real: string;
+    try {
+      real = fs.realpathSync(absolute);
+    } catch {
+      // Preserve the slot and name of an offline root. Never promote an extra to primary
+      // or silently redirect a duplicate name to a different project.
+      entries.push({ path: absolute, name: path.basename(absolute) || absolute, role, unavailable: true });
+      return;
+    }
     if (seen.has(real)) return;
     seen.add(real);
     entries.push({ path: real, name: path.basename(real) || real, role });
   };
   push(roots.primary, "primary");
   for (const extra of roots.extra) push(extra, "extra");
-  if (entries.length === 0) throw new Error("[Security] 工作区根目录为空");
+  if (entries[0]?.role !== "primary") throw new Error("[Security] 工作区主目录为空");
   return entries;
 }
 
@@ -104,21 +117,30 @@ export function resolveSafePathInRoots(
   rootSelector: string | undefined,
   targetPath: string
 ): ResolvedPath {
-  const entries = listRoots(toRoots(roots));
+  return resolveInRoots(listRoots(toRoots(roots)), rootSelector, targetPath);
+}
+
+function resolveInRoots(entries: RootEntry[], rootSelector: string | undefined, targetPath: string): ResolvedPath {
   const rawSelector = rootSelector?.trim();
   const selector = rawSelector && !isPrimarySelector(rawSelector) ? rawSelector : undefined;
 
   if (selector) {
-    const wanted = fs.existsSync(selector) ? fs.realpathSync(path.resolve(selector)) : path.resolve(selector);
-    const entry = entries.find((e) => e.path === wanted || e.name === selector);
+    const absolute = path.isAbsolute(selector);
+    const wanted = absolute && fs.existsSync(selector) ? fs.realpathSync(selector) : selector;
+    const matches = entries.filter(e => absolute ? e.path === wanted : e.name === selector);
+    if (matches.length > 1) {
+      throw new UnknownRootError(`根目录重名: ${selector}，请用绝对路径指定 root: ${matches.map(e => e.path).join("、")}`);
+    }
+    const [entry] = matches;
     if (!entry) {
       // 把可用根目录一并回给模型：否则模型只会反复猜同一个子目录，白跑若干步
       const available = entries.map((e) => `${e.name}（${e.path}）`).join("、");
-      throw new UnknownRootError(
+      throw new UnrecognizedSelectorError(
         `未知的根目录: ${selector}；可用根目录: ${available}。`
           + ` 用法：root 省略（相对路径落在主根 ${entries[0].name}），或传根名，或传根目录的绝对路径。`
       );
     }
+    if (entry.unavailable) throw new UnknownRootError(`根目录不可用: ${entry.path}`);
     const fullPath = resolveRealPath(entry.path, targetPath);
     if (!isInside(entry.path, fullPath)) {
       throw new OutsideWorkspacePathError(targetPath);
@@ -129,13 +151,14 @@ export function resolveSafePathInRoots(
   if (path.isAbsolute(targetPath)) {
     const real = resolveRealPath(entries[0].path, targetPath);
     const hits = entries.filter((e) => isInside(e.path, real)).sort((a, b) => b.path.length - a.path.length);
-    if (hits.length === 0) {
+    if (hits.length === 0 || hits[0].unavailable) {
       throw new OutsideWorkspacePathError(targetPath);
     }
     return { root: hits[0], fullPath: real };
   }
 
   const primary = entries[0];
+  if (primary.unavailable) throw new UnknownRootError(`主目录不可用: ${primary.path}`);
   const fullPath = resolveRealPath(primary.path, targetPath);
   if (!isInside(primary.path, fullPath)) {
     throw new OutsideWorkspacePathError(targetPath);
@@ -263,6 +286,48 @@ function searchNonGitDirectory(
   return matches;
 }
 
+const MAX_READ_CHARS = 30_000;
+const readRange = {
+  startLine: z.number().int().min(1).optional().describe("起始行号（从 1 开始）"),
+  endLine: z.number().int().min(1).optional().describe("结束行号（含该行）"),
+  withLineNumbers: z.boolean().optional().describe("每行前附带行号")
+};
+
+function fileExcerpt(raw: string, options: { startLine?: number; endLine?: number; withLineNumbers?: boolean },
+  batchBudget?: number) {
+  const maxChars = batchBudget ?? MAX_READ_CHARS;
+  const { startLine, endLine, withLineNumbers } = options;
+  const lines = raw.split(/\r?\n/);
+  const totalLines = lines.length;
+  const hasRange = startLine !== undefined || endLine !== undefined;
+  if (!hasRange && !withLineNumbers && raw.length <= maxChars) {
+    return { totalLines, startLine: 1, endLine: totalLines, truncated: false, content: raw };
+  }
+
+  const from = Math.max(1, Math.min(startLine ?? 1, totalLines));
+  const requestedEnd = Math.max(from, Math.min(endLine ?? totalLines, totalLines));
+  const picked: string[] = [];
+  let chars = 0;
+  let clippedLine = false;
+  for (let lineNo = from; lineNo <= requestedEnd; lineNo++) {
+    const line = withLineNumbers || hasRange ? `${lineNo}: ${lines[lineNo - 1]}` : lines[lineNo - 1];
+    if ((picked.length || batchBudget !== undefined) && chars + line.length > maxChars) {
+      if (!picked.length) {
+        picked.push(line.slice(0, maxChars));
+        clippedLine = true;
+      }
+      break;
+    }
+    picked.push(line);
+    chars += line.length + 1;
+  }
+  const actualEnd = from + picked.length - 1;
+  const truncated = clippedLine || actualEnd < requestedEnd;
+  const nextHint = clippedLine ? `第 ${from} 行过长，已截断。请用 fs.readFile 单独读取该行。`
+    : truncated ? `文件共 ${totalLines} 行，当前仅返回第 ${from}-${actualEnd} 行，请传 startLine: ${actualEnd + 1} 继续读取` : undefined;
+  return { totalLines, startLine: from, endLine: actualEnd, truncated, ...(nextHint && { nextHint }), content: picked.join("\n") };
+}
+
 export function createWorkspaceTools(
   roots: WorkspaceRoots | string,
   taskId: string,
@@ -272,16 +337,24 @@ export function createWorkspaceTools(
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
   const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir");
+  const batchParams = z.object({
+    files: z.array(z.object({
+      filePath: z.string().min(1).max(4096),
+      root: rootParam,
+      ...readRange
+    }).strict()).min(1).max(MAX_BATCH_FILES)
+  }).strict();
   // A wrong selector is a correctable tool argument. Keep the original root checks
   // and return the failed call to the model without guessing a substitute path.
-  const resolveFile = (root: string | undefined, filePath: string) => {
+  const resolveFile = (root: string | undefined, filePath: string, batchRoots?: RootEntry[]) => {
+    const entries = batchRoots ?? listRoots(toRoots(roots));
     try {
-      return resolveSafePathInRoots(roots, root, filePath);
+      return resolveInRoots(entries, root, filePath);
     } catch (err) {
       if (err instanceof OutsideWorkspacePathError) {
         // 拒绝时一并给出被拒路径与当前可访问根目录清单，方便直接改到合法路径。
-        const accessible = listRoots(toRoots(roots)).map((entry) => `${entry.name}（${entry.path}）`);
-        if (fullAccessAutoApproval(engineSettings.get()) && canRequestExternalOutput?.()) {
+        const accessible = entries.filter(entry => !entry.unavailable).map(entry => `${entry.name}（${entry.path}）`);
+        if (!batchRoots && fullAccessAutoApproval(engineSettings.get()) && canRequestExternalOutput?.()) {
           accessible.push(
             `平台配置文件（${path.join(realDir(daemonConfig.homeDir), "settings.json")}）`,
             `完全访问目录（${realDir(os.homedir())}）`,
@@ -423,9 +496,7 @@ export function createWorkspaceTools(
         "读取工作区文件。完全访问预设下，本机桌面对话也可用明确的绝对路径读取允许的外部普通文件，省略 root。大文件用 startLine / endLine 分段读取（1-based 闭区间）。",
       parameters: z.object({
         filePath: z.string().describe("相对于根目录的文件路径或已授权的绝对路径"),
-        startLine: z.number().int().min(1).optional().describe("可选：起始行号（从 1 开始）"),
-        endLine: z.number().int().min(1).optional().describe("可选：结束行号（含该行）"),
-        withLineNumbers: z.boolean().optional().describe("可选：为 true 时每行前附带行号，便于定位编辑"),
+        ...readRange,
         root: rootParam
       }),
       execute: async ({ filePath, startLine, endLine, withLineNumbers, root }) => {
@@ -448,44 +519,36 @@ export function createWorkspaceTools(
           if (!externalRead) throw error;
           return { error: "无法读取外部文件或文件已变化" };
         }
-        const lines = raw.split(/\r?\n/);
-        const totalLines = lines.length;
-        const hasRange = startLine !== undefined || endLine !== undefined;
-        const maxChars = 30_000;
+        return { filePath, root: entry.name, ...fileExcerpt(raw, { startLine, endLine, withLineNumbers }) };
+      }
+    }),
 
-        if (!hasRange && !withLineNumbers && raw.length <= maxChars) {
-          return { filePath, root: entry.name, totalLines, startLine: 1, endLine: totalLines, truncated: false, content: raw };
-        }
-
-        const from = Math.max(1, Math.min(startLine ?? 1, totalLines));
-        const requestedEnd = endLine !== undefined ? Math.max(from, Math.min(endLine, totalLines)) : totalLines;
-        const picked: string[] = [];
-        let chars = 0;
-        let actualEnd = from - 1;
-        let truncated = false;
-        for (let lineNo = from; lineNo <= requestedEnd; lineNo++) {
-          const line = withLineNumbers || hasRange ? `${lineNo}: ${lines[lineNo - 1]}` : lines[lineNo - 1];
-          if (picked.length > 0 && chars + line.length + 1 > maxChars) {
-            truncated = true;
-            break;
+    "fs.readFiles": tool({
+      description: `并发读取 1–${MAX_BATCH_FILES} 个工作区文本文件。每项可指定不同 root 和行范围，按顺序独立返回内容或错误。总计最多 30000 字符，大文件请用 fs.readFile 分段读取。`,
+      parameters: batchParams,
+      execute: async (args) => {
+        const { files } = batchParams.parse(args);
+        const entries = listRoots(toRoots(roots));
+        const budget = Math.floor(MAX_READ_CHARS / files.length);
+        const results = await Promise.all(files.map(async (item) => {
+          const { filePath, root } = item;
+          try {
+            abortSignal?.throwIfAborted();
+            // Batch access is limited to task roots even in the desktop full-access preset.
+            const resolved = resolveFile(root, filePath, entries);
+            if ("error" in resolved) return { filePath, root, ...resolved };
+            const file = await readBoundedFile(resolved.fullPath, abortSignal);
+            const source = { filePath, root: resolved.root.name, rootPath: resolved.root.path };
+            if (file.binary) return { ...source, error: "二进制文件无法作为文本读取" };
+            if (file.truncated) return { ...source, error: "文件超过 2 MiB，请用 fs.readFile 分段读取" };
+            return { ...source, ...fileExcerpt(file.content, item, budget) };
+          } catch (error) {
+            abortSignal?.throwIfAborted();
+            return { filePath, root, error: error instanceof Error ? error.message : "文件读取失败" };
           }
-          picked.push(line);
-          chars += line.length + 1;
-          actualEnd = lineNo;
-        }
-        if (actualEnd < totalLines && !hasRange) truncated = true;
-        return {
-          filePath,
-          root: entry.name,
-          totalLines,
-          startLine: from,
-          endLine: Math.max(from, actualEnd),
-          truncated,
-          ...(truncated && actualEnd < totalLines
-            ? { nextHint: `文件共 ${totalLines} 行，当前仅返回第 ${from}-${actualEnd} 行，请传 startLine: ${actualEnd + 1} 继续读取` }
-            : {}),
-          content: picked.join("\n")
-        };
+        }));
+        const failed = results.filter(item => "error" in item).length;
+        return { files: results, succeeded: results.length - failed, failed };
       }
     }),
 
@@ -548,7 +611,7 @@ export function createWorkspaceTools(
           entry = resolveSafePathInRoots(roots, root, ".").root;
         } catch (err) {
           // 兼容模型把相对子目录误填进 root 参数（例如 root: "packages/agent-daemon/src/db"）
-          if (root?.trim() && !path.isAbsolute(root.trim())) {
+          if (err instanceof UnrecognizedSelectorError && root?.trim() && !path.isAbsolute(root.trim())) {
             const sub = resolveFile(undefined, root.trim());
             if ("error" in sub) return sub;
             entry = sub.root;
@@ -562,7 +625,7 @@ export function createWorkspaceTools(
         let targetRel = "";
         let targetFull = entry.path;
         if (searchRelDir && searchRelDir !== ".") {
-          const resolvedSub = resolveFile(entry.name, searchRelDir);
+          const resolvedSub = resolveFile(entry.path, searchRelDir);
           if ("error" in resolvedSub) return resolvedSub;
           if (!fs.existsSync(resolvedSub.fullPath)) {
             return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
@@ -921,7 +984,7 @@ export function createWorkspaceTools(
       description: "列出本次任务可访问的全部根目录（主目录 + 附加目录）",
       parameters: z.object({}),
       execute: async () => ({
-        roots: listRoots(toRoots(roots)).map((entry) => ({ name: entry.name, path: entry.path, role: entry.role }))
+        roots: listRoots(toRoots(roots)).filter(entry => !entry.unavailable)
       })
     })
   };

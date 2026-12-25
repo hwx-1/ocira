@@ -46,7 +46,7 @@ export const EXPERT_CAPABILITY_META: Record<ExpertCapability, { label: string; d
   all: { label: "全部工具", description: "放行全部系统工具，仅建议用于可信的自定义专家" }
 };
 
-const READ_TOOLS: BuiltinSystemToolName[] = ["fs.readFile", "fs.listDir", "fs.searchCode", "fs.listRoots"];
+const READ_TOOLS: BuiltinSystemToolName[] = ["fs.readFile", "fs.readFiles", "fs.listDir", "fs.searchCode", "fs.listRoots"];
 const CODE_TOOLS: BuiltinSystemToolName[] = [...READ_TOOLS, "fs.editFile", "fs.writeFile", "fs.writeAsset"];
 const TERMINAL_TOOLS: BuiltinSystemToolName[] = ["pty.execCommand", "job.status", "job.output", "job.kill"];
 const GIT_TOOLS: BuiltinSystemToolName[] = ["git.diff", "git.status"];

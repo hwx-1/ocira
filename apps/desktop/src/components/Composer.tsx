@@ -9,6 +9,7 @@ import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { t } from "../lib/i18n";
 import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
+import { uniqueFolders } from "../lib/project-folders";
 import { baseName } from "../lib/workspace-types";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
 import {
@@ -40,12 +41,11 @@ export interface ComposerProps {
   disabled?: boolean;
   placeholder: string;
   workspace: string;
-  onWorkspaceChange: (v: string) => void;
+  onWorkspaceChange: (primary: string, extra: string[]) => void;
   /** 将选中的文件夹注册到侧栏项目列表（名称可自定义，不改动磁盘目录名） */
   onRegisterProject?: (path: string, name?: string) => Promise<unknown>;
   /** 附加根：与主目录共同访问的其它本机文件夹（各自独立 Git 仓库，直接访问原目录） */
   extraRoots?: string[];
-  onExtraRootsChange?: (roots: string[]) => void;
   recentWorkspaces: string[];
   experts: ExpertConfig[];
   expertId: string;
@@ -109,7 +109,6 @@ export function Composer(props: ComposerProps) {
     onWorkspaceChange,
     onRegisterProject,
     extraRoots = [],
-    onExtraRootsChange,
     recentWorkspaces,
     experts,
     expertId,
@@ -277,39 +276,26 @@ export function Composer(props: ComposerProps) {
   const control = composerControl({ busy: mode === "followUp" && Boolean(running) });
 
   /** 弹窗确认：未选主目录时作为主目录，否则加入附加根；同时注册到侧栏项目 */
-  const confirmProjectFolder = async ({ path, name }: { path: string; name: string }) => {
+  const confirmProjectFolder = async ({ path, name, additional = [] }: { path: string; name: string; additional?: string[] }) => {
     setProjectSaving(true);
     try {
-      await onRegisterProject?.(path, name);
-      const primary = workspace.trim();
-      if (!primary) {
-        onWorkspaceChange(path);
-      } else if (primary !== path && !extraRoots.includes(path)) {
-        onExtraRootsChange?.([...extraRoots, path]);
-      }
+      const picked = uniqueFolders([path, ...additional]);
+      for (const folder of picked) await onRegisterProject?.(folder, folder === path ? name : undefined);
+      const [primary, ...extra] = uniqueFolders([workspace, ...extraRoots, ...picked]);
+      onWorkspaceChange(primary, extra);
       setProjectDialogOpen(false);
     } finally {
       setProjectSaving(false);
     }
   };
 
-  /** 移除根目录：移除主目录时由剩余第一个附加根顶替 */
   const removeRoot = (path: string) => {
-    if (path !== workspace.trim()) {
-      onExtraRootsChange?.(extraRoots.filter((p) => p !== path));
-      return;
-    }
-    const [next, ...rest] = extraRoots;
-    onWorkspaceChange(next ?? "");
-    onExtraRootsChange?.(rest);
+    const [primary, ...extra] = rootPaths.filter(p => p !== path);
+    onWorkspaceChange(primary ?? "", extra);
   };
 
-  /** 附加根提升为主目录，原主目录降为附加根 */
   const promoteRoot = (path: string) => {
-    const primary = workspace.trim();
-    const rest = extraRoots.filter((p) => p !== path);
-    onWorkspaceChange(path);
-    onExtraRootsChange?.(primary ? [primary, ...rest] : rest);
+    onWorkspaceChange(path, rootPaths.filter(p => p !== path));
   };
 
   const summonSkills = summonTrigger?.trigger === "/" ? rankSummonSkills(skills, summonTrigger.query) : [];
@@ -618,17 +604,26 @@ export function Composer(props: ComposerProps) {
                 />
                 {recentWorkspaces.length > 0 && <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{t("composer.recentProjects")}</div>}
                 {recentWorkspaces.map((p) => (
-                  <MenuItem
-                    key={p}
-                    icon={<Folder size={13} className="text-fg-faint" />}
-                    primary={baseName(p)}
-                    sub={p}
-                    selected={p === workspace}
-                    onClick={() => {
-                      onWorkspaceChange(p);
-                      close();
-                    }}
-                  />
+                  <div className="flex items-center gap-1" key={p}>
+                    <MenuItem
+                      icon={<Folder size={13} className="text-fg-faint" />}
+                      primary={baseName(p)}
+                      sub={p}
+                      selected={p === workspace}
+                      onClick={() => {
+                        if (rootPaths.includes(p)) promoteRoot(p);
+                        else onWorkspaceChange(p, []);
+                        close();
+                      }}
+                    />
+                    {workspace && !rootPaths.includes(p) && (
+                      <button type="button" className="shrink-0 rounded p-1.5 text-fg-muted hover:bg-hover"
+                        title={t("composer.addRoot", { name: baseName(p) })}
+                        onClick={() => onWorkspaceChange(workspace, [...extraRoots, p])}>
+                        <FolderPlus size={14} />
+                      </button>
+                    )}
+                  </div>
                 ))}
               </div>
             )}

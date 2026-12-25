@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { FsEntry, FsReadResult } from "@myagent/protocol-sdk";
+import { FsReadBatchParamsSchema, type FsReadBatchResult, type FsEntry, type FsReadResult } from "@myagent/protocol-sdk";
+import { looksBinary, readBoundedFile, READ_LIMIT } from "./file-reader.js";
 import { resolveAssetMime } from "./generated-assets.js";
 
 /**
@@ -11,7 +12,6 @@ import { resolveAssetMime } from "./generated-assets.js";
  * 但仍保留路径安全护栏：拒绝系统核心目录、防软链接逃逸、读写大小封顶。
  */
 
-const READ_LIMIT = 2 * 1024 * 1024; // 2MB 编辑上限
 const WRITE_LIMIT = 5 * 1024 * 1024; // 5MB 写入上限
 /** 预览（data URL）读取上限：与素材落盘上限保持一致 */
 const DATA_URL_LIMIT = 8 * 1024 * 1024;
@@ -33,17 +33,21 @@ const DENIED_PREFIXES = [
   "C:\\Program Files"
 ];
 
+function checkSystemDirectory(resolved: string) {
+  for (const prefix of DENIED_PREFIXES) {
+    if (resolved === prefix || resolved.startsWith(prefix + path.sep)) {
+      throw new Error(`[Security] 拒绝操作系统核心目录: ${resolved}`);
+    }
+  }
+}
+
 /** 解析为真实绝对路径（防软链接逃逸），并拒绝系统核心目录 */
 export function resolveUserPath(target: string): string {
   const raw = String(target || "").trim();
   if (!raw) throw new Error("路径不能为空");
   if (!path.isAbsolute(raw)) throw new Error(`必须使用绝对路径: ${raw}`);
   const resolved = path.resolve(raw);
-  for (const prefix of DENIED_PREFIXES) {
-    if (resolved === prefix || resolved.startsWith(prefix + path.sep)) {
-      throw new Error(`[Security] 拒绝操作系统核心目录: ${resolved}`);
-    }
-  }
+  checkSystemDirectory(resolved);
   //  deepest existing ancestor realpath，拼回剩余路径，挡 symlink 逃逸
   let existing = resolved;
   const tail: string[] = [];
@@ -61,14 +65,15 @@ export function listDir(target: string, showHidden = false): FsEntry[] {
   const dir = resolveUserPath(target);
   const st = fs.statSync(dir);
   if (!st.isDirectory()) throw new Error(`不是目录: ${dir}`);
-  const names = fs.readdirSync(dir);
+  const names = fs.readdirSync(dir, { withFileTypes: true });
   const entries: FsEntry[] = [];
-  for (const name of names) {
+  for (const item of names) {
+    const { name } = item;
     if (!showHidden && name.startsWith(".")) continue;
     const full = path.join(dir, name);
     try {
       const s = fs.statSync(full);
-      entries.push({ name, path: full, isDir: s.isDirectory(), size: s.size, mtime: s.mtimeMs });
+      entries.push({ name, path: full, isDir: s.isDirectory(), ...(item.isSymbolicLink() && { isSymlink: true }), size: s.size, mtime: s.mtimeMs });
     } catch {
       // 权限不足等条目跳过，不阻断整个目录
     }
@@ -78,15 +83,19 @@ export function listDir(target: string, showHidden = false): FsEntry[] {
   return entries;
 }
 
-function looksBinary(buf: Buffer): boolean {
-  const n = Math.min(buf.length, 8192);
-  let suspicious = 0;
-  for (let i = 0; i < n; i++) {
-    const b = buf[i];
-    if (b === 0) return true;
-    if (b < 7 || (b > 13 && b < 32)) suspicious++;
-  }
-  return n > 0 && suspicious / n > 0.1;
+/** Explicit desktop selections only. Agent reads use the task's sandbox instead. */
+export async function readBatch(params: unknown): Promise<FsReadBatchResult> {
+  const { paths } = FsReadBatchParamsSchema.parse(params);
+  return Promise.all(paths.map(async (target) => {
+    try {
+      const file = resolveUserPath(target);
+      // Apply the same system-directory exclusions to the link destination.
+      checkSystemDirectory(file);
+      return await readBoundedFile(file);
+    } catch (error) {
+      return { path: target, error: error instanceof Error ? error.message : String(error) };
+    }
+  }));
 }
 
 export function readFile(target: string, options: { encoding?: "base64" } = {}): FsReadResult {

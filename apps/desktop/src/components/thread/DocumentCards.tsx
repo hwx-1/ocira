@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useDialogFocus } from "../../lib/dialog-focus";
+import { ArtifactLinks, Markdown } from "./Markdown";
 import { Download, File, FileText, Loader2, Presentation, X } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { daemonRpc } from "../../lib/daemon-rpc";
@@ -7,7 +10,7 @@ import { attachmentFormat, attachmentSize, type AttachmentDisplay } from "../../
 function FileLabel({ file }: { file: AttachmentDisplay }) {
   const format = attachmentFormat(file);
   const size = attachmentSize(file.size);
-  const Icon = format === "PPTX" ? Presentation : format === "PDF" || format === "DOCX" ? FileText : File;
+  const Icon = format === "PPTX" ? Presentation : format === "PDF" || format === "DOCX" || format === "MD" ? FileText : File;
   const color = format === "PPTX" ? "bg-amber-bg text-amber" : format === "PDF" ? "bg-red-bg text-red" : "bg-blue/10 text-blue";
   return <>
     <span className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg ${color}`}><Icon size={14} aria-hidden /></span>
@@ -29,10 +32,35 @@ export function DocumentDraftChip({ file, onRemove }: { file: AttachmentDisplay;
   );
 }
 
-function AttachmentCard({ file }: { file: AttachmentDisplay }) {
+function MarkdownPreview({ file, body, onClose, onSave }: {
+  file: AttachmentDisplay; body: string; onClose: () => void; onSave: () => void;
+}) {
+  const ref = useDialogFocus({ onClose, initialFocus: "[aria-label=关闭]" });
+  return createPortal(
+    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 p-5" onClick={onClose}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={file.name}
+        onClick={event => event.stopPropagation()}
+        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-line bg-surface text-fg shadow-2xl">
+        <div className="flex items-center gap-3 border-b border-line px-5 py-3">
+          <FileLabel file={file} />
+          <button type="button" className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-blue hover:bg-hover" onClick={onSave}>
+            <Download size={14} />保存
+          </button>
+          <button type="button" aria-label="关闭" className="rounded-lg p-1.5 hover:bg-hover" onClick={onClose}><X size={16} /></button>
+        </div>
+        <div className="min-h-0 overflow-auto break-words px-6 py-5 text-[14px] leading-[1.78] sm:px-10">
+          <ArtifactLinks.Provider value={null}><Markdown text={body} /></ArtifactLinks.Provider>
+        </div>
+      </div>
+    </div>, document.body);
+}
+
+export function DocumentLink({ file, children }: { file: AttachmentDisplay; children?: ReactNode }) {
+  const previewable = file.kind === "artifact" && attachmentFormat(file) === "MD";
+  const [preview, setPreview] = useState<string>();
   const [state, setState] = useState<"idle" | "loading" | "saved">("idle");
   const [error, setError] = useState("");
-  async function download() {
+  async function open(read = false) {
     if (state === "loading") return;
     setError("");
     setState("loading");
@@ -41,6 +69,12 @@ function AttachmentCard({ file }: { file: AttachmentDisplay }) {
       const record = records?.find((item) => item.id === file.id);
       const data = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/.exec(record?.dataUrl ?? "")?.[1];
       if (!data) throw new Error("文件不在本机，或已被清理。");
+      if (read && previewable) {
+        const bytes = Uint8Array.from(atob(data), character => character.charCodeAt(0));
+        setPreview(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        setState("idle");
+        return;
+      }
       let saved: boolean;
       if (isTauri()) {
         saved = await invoke<boolean>("save_attachment_download", { fileName: record!.name, data });
@@ -59,28 +93,45 @@ function AttachmentCard({ file }: { file: AttachmentDisplay }) {
       }
       setState(saved ? "saved" : "idle");
     } catch (err) {
-      setError(`无法下载：${err instanceof Error ? err.message : String(err)}`);
+      setError(`${read ? "无法预览" : "无法下载"}：${err instanceof Error ? err.message : String(err)}`);
       setState("idle");
     }
   }
 
-  return (
-    <div className="min-w-0 max-w-full">
-      <button type="button" className="flex min-h-12 w-[min(270px,100%)] min-w-0 items-center gap-2 rounded-xl bg-subtle px-2.5 py-1.5 text-left hover:bg-hover disabled:cursor-wait"
-        title={`下载 ${file.name}`} aria-label={`下载 ${file.name}`} onClick={() => void download()} disabled={state === "loading"}>
+  const loading = state === "loading";
+  const saveLabel = `下载 ${file.name}`;
+  const action = previewable ? `查看 ${file.name}` : saveLabel;
+  const downloadIcon = loading ? <Loader2 size={15} className="shrink-0 animate-spin text-fg-muted" /> :
+    <Download size={15} className="shrink-0 text-fg-muted" aria-hidden />;
+  const status = <>
+    {state === "saved" && <span className="px-1 text-[10.5px] text-fg-muted" role="status">{isTauri() ? "已保存文件" : "已发起下载"}</span>}
+    {error && <span className="px-1 text-[11px] break-words text-red" role="alert">{error}</span>}
+    {preview !== undefined && <MarkdownPreview file={file} body={preview} onClose={() => setPreview(undefined)}
+      onSave={() => { setPreview(undefined); void open(); }} />}
+  </>;
+  if (children) return <>
+    <button type="button" className="inline text-left text-blue hover:underline aria-disabled:cursor-wait"
+      title={action} onClick={() => void open(previewable)} aria-disabled={loading}>
+      <FileText size={14} className="mr-1 inline align-text-bottom" aria-hidden />{children}
+    </button>{status}
+  </>;
+  return <div className="min-w-0 max-w-full">
+    <div className="flex w-[min(270px,100%)] items-stretch overflow-hidden rounded-xl bg-subtle">
+      <button type="button" className="flex min-h-12 min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left hover:bg-hover aria-disabled:cursor-wait"
+        title={action} aria-label={action} onClick={() => void open(previewable)} aria-disabled={loading}>
         <FileLabel file={file} />
-        {state === "loading" ? <Loader2 size={15} className="shrink-0 animate-spin text-fg-muted" /> :
-          <Download size={15} className="shrink-0 text-fg-muted" aria-hidden />}
+        {!previewable && downloadIcon}
       </button>
-      {state === "saved" && <div className="mt-0.5 px-1 text-[10.5px] text-fg-muted" role="status">{isTauri() ? "已保存文件" : "已发起下载"}</div>}
-      {error && <div className="mt-0.5 px-1 text-[11px] break-words text-red" role="alert">{error}</div>}
+      {previewable && <button type="button" className="px-3 hover:bg-hover aria-disabled:cursor-wait" title={saveLabel}
+        aria-label={saveLabel} onClick={() => void open()} aria-disabled={loading}>{downloadIcon}</button>}
     </div>
-  );
+    {status}
+  </div>;
 }
 
 export function DocumentCards({ files, alignEnd = false }: { files: AttachmentDisplay[]; alignEnd?: boolean }) {
   if (!files.length) return null;
   return <div className={`flex w-full min-w-0 flex-wrap gap-1.5 ${alignEnd ? "justify-end" : ""}`} aria-label="文档附件">
-    {files.map((file) => <AttachmentCard key={file.id} file={file} />)}
+    {files.map((file) => <DocumentLink key={file.id} file={file} />)}
   </div>;
 }

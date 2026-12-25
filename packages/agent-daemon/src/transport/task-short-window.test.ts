@@ -31,7 +31,10 @@ test("普通项目对话使用 8192 窗口时能先执行读取，再按需打�
     };
     const step = requests.length;
     const call = step === 1 ? { name: "tools_select", arguments: '{"profile":"terminal"}' }
-      : step === 2 ? { name: "fs_readFile", arguments: '{"filePath":"README.md"}' } : undefined;
+      : step === 2 ? { name: "fs_readFile", arguments: '{"filePath":"README.md"}' }
+      : step === 5 ? { name: "fs_readFiles", arguments: JSON.stringify({ files: [
+        { filePath: "README.md" }, { filePath: "README.md", root: "second" }
+      ] }) } : undefined;
     emit({ role: "assistant" }, null);
     if (call) {
       emit({ tool_calls: [{ id: "fixture-" + step, index: 0, type: "function", function: call }] }, null);
@@ -54,7 +57,7 @@ test("普通项目对话使用 8192 窗口时能先执行读取，再按需打�
       baseUrl: "http://127.0.0.1:" + (relay.address() as {port: number}).port + "/v1",
       actualModelName: model, apiKey: "fixture-key" });
     const route = { preferredModelId: model, strict: true };
-    const { taskId } = await rpc<{taskId: string}>("task.start", { workspace: app.workspace, isolation: "local",
+    let { taskId } = await rpc<{taskId: string}>("task.start", { workspace: app.workspace, isolation: "local",
       prompt: "查看 README 的配置", ...route });
     async function waitForRound(count: number) {
       let events: Record<string, unknown>[] = [];
@@ -86,6 +89,19 @@ test("普通项目对话使用 8192 窗口时能先执行读取，再按需打�
     expect(names(3)).not.toContain("fs_editFile");
     expect(requests[2].messages.find(m => m.role === "tool" && m.content.includes("ordinary-task-sentinel"))).toBeDefined();
     expect(JSON.stringify(requests[3].messages)).toContain("定位失败原因，给出最小修复方案和复现步骤");
+    // A fresh read-only task can read two projects in one tool call, even on a compact route.
+    const second = path.join(app.home, "second");
+    fs.mkdirSync(second);
+    fs.writeFileSync(path.join(second, "README.md"), "other-project-sentinel");
+    ({ taskId } = await rpc<{taskId: string}>("task.start", {
+      workspace: app.workspace, isolation: "local", extraRoots: [second],
+      prompt: "只读检查，跨项目同时读取两个 README.md，比较配置", ...route
+    }));
+    await waitForRound(1);
+    expect(names(4)).toContain("fs_readFiles");
+    expect(names(4)).not.toContain("fs_writeFile");
+    const batch = requests[5].messages.find(m => m.role === "tool" && m.content.includes("other-project-sentinel"));
+    expect(batch?.content).toContain("ordinary-task-sentinel");
     for (const request of requests) {
       expect(request.model).toBe(model);
       expect(estimateContextTokens([request.messages, request.tools])).toBeLessThan(6554);

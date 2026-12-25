@@ -1,4 +1,5 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef } from "react";
+import { pathLabels } from "../../lib/project-folders";
 import { FileText, X } from "lucide-react";
 
 export interface EditorTabItem {
@@ -20,7 +21,11 @@ const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).po
 /** 标签栏（Codex 风格）：当前标签与编辑区同底色、未保存圆点、中键关闭、溢出横向滚动 */
 export function EditorTabBar({ tabs, activePath, onSelect, onClose }: EditorTabBarProps) {
   const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.parentElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activePath, tabs.length]);
   if (!tabs.length) return null;
+  const labels = pathLabels(tabs.map(t => t.path));
   const selectedIndex = Math.max(0, tabs.findIndex((tab) => tab.path === activePath));
   return (
     <div
@@ -59,7 +64,7 @@ export function EditorTabBar({ tabs, activePath, onSelect, onClose }: EditorTabB
               }}
             >
               <FileText size={12} className="shrink-0 text-fg-faint" aria-hidden="true" />
-              <span className="truncate">{baseName(tab.path)}</span>
+              <span className="truncate">{labels[index]}</span>
               {tab.dirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber" aria-label="未保存" />}
               {tab.stale && !tab.dirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue" title="磁盘已被其他进程修改" />}
             </button>

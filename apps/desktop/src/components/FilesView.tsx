@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
-import type { GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import type { FsReadBatchResult, GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { belongsToRoot, canReload, createRefreshBatch } from "../lib/editor-refresh";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
@@ -8,7 +8,8 @@ import { taskModelName } from "../lib/task-models";
 import { buildEditPrompt, EDITOR_MODEL_STORAGE_KEY, type EditorSelection } from "../lib/editor-ai";
 import { useShortcuts } from "../lib/shortcuts";
 import { loadPrefs } from "../lib/prefs";
-import { pickFolder as pickFolderPath } from "../lib/folder-picker";
+import { pickFolders } from "../lib/folder-picker";
+import { fileRoot, uniqueFolders } from "../lib/project-folders";
 import {
   baseName,
   joinPath,
@@ -52,6 +53,8 @@ interface FilesViewProps {
   onResolveProposal?: (approvalId: string, approved: boolean, content?: string, feedback?: string) => void;
   /** 默认打开的工作区根（当前任务的 workspacePath） */
   defaultRoot?: string;
+  /** 本次任务选中的附加目录。侧栏注册过的其他项目不自动参与搜索。 */
+  taskRoots?: string[];
   /** 与任务输入框同源的逻辑模型（引擎未上报任务模型时的兜底列表） */
   models?: LogicalModel[];
   /** 与任务输入框同源的任务模型池；null 表示引擎没有上报 */
@@ -115,6 +118,7 @@ export function FilesView({
   resolving,
   onResolveProposal,
   defaultRoot,
+  taskRoots,
   models = [],
   taskModels = null,
   onDispatchEdit,
@@ -123,7 +127,11 @@ export function FilesView({
   getEditProgress,
   onOpenInSplit
 }: FilesViewProps) {
-  const [extraRoots, setExtraRoots] = useState<string[]>([]);
+  const [editorFolders, setEditorFolders] = useState<{ primary?: string; paths: string[] }>({ paths: [] });
+  const workspaceRoots = useMemo(() => uniqueFolders([
+    defaultRoot ?? "", ...(taskRoots ?? []), ...(editorFolders.primary === defaultRoot ? editorFolders.paths : [])
+  ]), [defaultRoot, taskRoots, editorFolders]);
+  const roots = useMemo(() => uniqueFolders([...workspaceRoots, ...projects.map(p => p.path)]), [workspaceRoots, projects]);
   /** 侧栏宽度与折叠（持久化），⌘B 切换 */
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     try {
@@ -195,8 +203,9 @@ export function FilesView({
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const dirty = Boolean(activeTab?.dirty);
 
-  /** AI 改写的派发目标：编辑器左侧选中的根，缺省用当前任务工作区 */
-  const aiRoot = (activeRoot || defaultRoot || "").trim();
+  const searchRoots = workspaceRoots.includes(activeRoot) ? workspaceRoots : activeRoot ? [activeRoot] : [];
+  const rootForTab = useCallback((path: string) => fileRoot(path, workspaceRoots) || fileRoot(path, roots), [workspaceRoots, roots]);
+  const aiRoot = activeTab ? rootForTab(activeTab.path) : "";
   const selectedAiModel = taskModels?.find((model) => model.id === aiModelId);
   const aiModelLabel = aiModelId
     ? (selectedAiModel ? taskModelName(selectedAiModel) : models.find((m) => m.id === aiModelId)?.displayName ?? "已选模型")
@@ -254,22 +263,18 @@ export function FilesView({
     if (quickOpenNonce && quickOpenNonce > 0) setQuickOpen(true);
   }, [quickOpenNonce]);
 
-  const roots = useMemo(() => {
-    const list = projects.map((p) => p.path);
-    if (defaultRoot && !list.includes(defaultRoot)) list.unshift(defaultRoot);
-    for (const r of extraRoots) if (!list.includes(r)) list.push(r);
-    return list;
-  }, [projects, extraRoots, defaultRoot]);
-
-  // 当前任务切换工作区时跟随到新 root；用户手动引入的附加根仍保留在下拉列表里
-  const previousDefaultRoot = useRef(defaultRoot);
+  // Follow the task when its selected folders change. A manual dropdown choice can
+  // still show a standalone registered project until the next workspace switch.
+  const taskScope = JSON.stringify([defaultRoot, ...(taskRoots ?? [])]);
+  const previousScope = useRef(taskScope);
+  const openSequence = useRef(0);
   useEffect(() => {
-    if (defaultRoot && defaultRoot !== previousDefaultRoot.current && roots.includes(defaultRoot)) {
-      setActiveRoot(defaultRoot);
+    if (taskScope !== previousScope.current || !roots.includes(activeRoot)) {
+      previousScope.current = taskScope;
+      ++openSequence.current;
+      setActiveRoot(roots[0] ?? "");
     }
-    previousDefaultRoot.current = defaultRoot;
-    if (!activeRoot) setActiveRoot(roots[0] ?? "");
-  }, [roots, activeRoot, defaultRoot]);
+  }, [roots, activeRoot, taskScope]);
 
   const flash = (msg: string) => {
     setNotice(msg);
@@ -461,25 +466,31 @@ export function FilesView({
     if (reviewId && !list.some((p) => p.approvalId === reviewId)) setReviewId(null);
   }, [proposals, reviewId]);
 
-  /** 引入一个本机文件夹（系统选择器或粘贴路径共用） */
-  const addRootPath = async (p: string) => {
-    const target = p.trim();
-    if (!target) return;
+  /** 手动引入的目录仅用于本机编辑器，不改变任务授权。 */
+  const addRoots = async (paths: string[]) => {
+    const added: string[] = [];
     setError(null);
-    try {
-      await daemonRpc.request<FsEntry[]>("fs.list", { path: target });
-      if (!roots.includes(target)) setExtraRoots((prev) => [...prev, target]);
-      setActiveRoot(target);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    for (const path of uniqueFolders(paths)) {
+      try {
+        await daemonRpc.request<FsEntry[]>("fs.list", { path });
+        added.push(path);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (added.length) {
+      setEditorFolders(prev => ({
+        primary: defaultRoot,
+        paths: uniqueFolders([...(prev.primary === defaultRoot ? prev.paths : []), ...(!defaultRoot ? [activeRoot] : []), ...added])
+      }));
+      setActiveRoot(added[0]);
     }
   };
 
-  /** 系统文件夹选择器（浏览器预览下返回 null，交给侧栏的路径输入框） */
   const pickFolder = async () => {
     try {
-      const picked = await pickFolderPath();
-      if (picked) await addRootPath(picked);
+      const picked = await pickFolders();
+      if (picked) await addRoots(picked);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -497,57 +508,60 @@ export function FilesView({
     });
   };
 
-  const openFile = useCallback(async (entryPath: string) => {
-    setError(null);
+  const selectTab = useCallback((path: string) => {
+    ++openSequence.current;
     setReviewId(null);
-    const existing = tabsRef.current.find((t) => t.path === entryPath);
-    if (existing) {
-      setActivePath(entryPath);
-      if (existing.stale && !existing.dirty) void reloadPath(entryPath, false);
-      return;
-    }
-    try {
-      const res = await daemonRpc.request<FsReadResult>("fs.read", { path: entryPath });
-      setTabs((prev) => prev.some((t) => t.path === res.path) ? prev : [
-        ...prev,
-        {
-          path: res.path,
-          content: res.content,
-          binary: res.binary,
-          truncated: res.truncated,
-          size: res.size,
-          mtime: res.mtime,
-          dirty: false,
-          stale: false
-        }
-      ]);
-      setActivePath(res.path);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [reloadPath]);
-
-  const selectTab = (path: string) => {
-    setReviewId(null);
-    const tab = tabsRef.current.find((t) => t.path === path);
+    const tab = tabsRef.current.find(t => t.path === path);
+    const root = rootForTab(path);
+    if (root) setActiveRoot(root);
     setActivePath(path);
     if (tab?.stale && !tab.dirty) void reloadPath(path, false);
-  };
+  }, [reloadPath, rootForTab]);
 
-  // Git / 变更审阅页请求「在编辑器打开」：常驻挂载时组件不会重新执行 props 初始化，
-  // 因此通过窗口事件把绝对路径送进来；openFile 自身会复用已打开标签。
-  const openFileRef = useRef<(path: string) => void>(() => {});
-  useEffect(() => {
-    openFileRef.current = (filePath: string) => {
-      if (!filePath) return;
-      const root = activeRoot || defaultRoot;
-      if (root && !filePath.startsWith(root)) {
-        setExtraRoots((prev) => (prev.includes(root) ? prev : [...prev, root]));
-        setActiveRoot(root);
+  const openFiles = useCallback(async (paths: string[]) => {
+    const sequence = ++openSequence.current;
+    setError(null);
+    const existing = new Set(tabsRef.current.map(t => t.path));
+    const pending = [...new Set(paths)].filter(path => !existing.has(path));
+    try {
+      const results: FsReadBatchResult = pending.length > 1
+        ? await daemonRpc.request("fs.readBatch", { paths: pending })
+        : pending.length ? [await daemonRpc.request<FsReadResult>("fs.read", { path: pending[0] })] : [];
+      const opened = new Map<string, string>();
+      const files: OpenFile[] = [];
+      const errors: string[] = [];
+      for (const [i, result] of results.entries()) {
+        if ("error" in result) {
+          errors.push(`${baseName(result.path)} · ${result.error}`);
+          continue;
+        }
+        opened.set(pending[i], result.path);
+        files.push({ ...result, dirty: false, stale: false });
       }
-      void openFile(filePath);
-    };
-  }, [activeRoot, defaultRoot, openFile]);
+      // A tab might have been edited or opened by a second request while I/O was pending.
+      if (files.length) setTabs(prev => {
+        const next = [...prev];
+        for (const file of files) if (!next.some(t => t.path === file.path)) next.push(file);
+        return next;
+      });
+      if (sequence !== openSequence.current) return;
+      for (const path of [...paths].reverse()) {
+        const focus = opened.get(path) ?? (tabsRef.current.some(t => t.path === path) ? path : undefined);
+        if (focus) {
+          selectTab(focus);
+          break;
+        }
+      }
+      if (errors.length) setError(errors.join(" · "));
+    } catch (err) {
+      if (sequence === openSequence.current) setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [selectTab]);
+  const openFile = useCallback((path: string) => openFiles([path]), [openFiles]);
+
+  // Git / 变更审阅页的请求复用同一打开逻辑，不把外部路径加入任务授权。
+  const openFileRef = useRef(openFile);
+  openFileRef.current = openFile;
   useEffect(() => {
     const onOpen = (event: Event) => {
       const detail = (event as CustomEvent<{ path?: string }>).detail;
@@ -697,7 +711,7 @@ export function FilesView({
         const tag = target?.tagName;
         // 改名 / 添加目录等输入框里的 ⌘K 交给输入框自己
         if (!onEditor && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return false;
-        if (aiOpen || reviewProposal || !activeTab || disabled || !onDispatchEdit) return false;
+        if (aiOpen || reviewProposal || !activeTab || !aiRoot || disabled || !onDispatchEdit) return false;
         openAi();
         return true;
       },
@@ -782,7 +796,7 @@ export function FilesView({
         onOpenFile={(path) => void openFile(path)}
         onRefresh={() => activeRoot && void loadDir(activeRoot)}
         onQuickOpen={() => setQuickOpen(true)}
-        onAddRoot={addRootPath}
+        onAddRoot={(path) => addRoots([path])}
         onPickFolder={pickFolder}
         onCollapse={() => setSidebarOpen(false)}
       />
@@ -823,7 +837,7 @@ export function FilesView({
 
         {(!reviewProposal || !docked) && <EditorToolbar
           filePath={activeTab && !reviewProposal ? activeTab.path : null}
-          displayPath={activeTab ? relToRoot(activeTab.path, activeRoot || parentDir(activeTab.path)) : ""}
+          displayPath={activeTab ? relToRoot(activeTab.path, aiRoot || parentDir(activeTab.path)) : ""}
           dirty={dirty}
           stale={Boolean(activeTab?.stale)}
           truncated={Boolean(activeTab?.truncated)}
@@ -840,7 +854,7 @@ export function FilesView({
           disabled={disabled}
           binary={Boolean(activeTab?.binary)}
           aiShortcut={AI_SHORTCUT_LABEL}
-          canDispatchEdit={Boolean(onDispatchEdit)}
+          canDispatchEdit={Boolean(onDispatchEdit && aiRoot)}
           canOpenInSplit={Boolean(onOpenInSplit)}
           onRenameNameChange={setRenameName}
           onStartRename={() => {
@@ -947,11 +961,12 @@ export function FilesView({
 
       {quickOpen && (
         <QuickOpen
-          root={activeRoot}
+          key={JSON.stringify(searchRoots)}
+          roots={searchRoots}
           onClose={() => setQuickOpen(false)}
-          onPick={(path) => {
+          onPick={(paths) => {
             setQuickOpen(false);
-            void openFile(path);
+            void openFiles(paths);
           }}
         />
       )}

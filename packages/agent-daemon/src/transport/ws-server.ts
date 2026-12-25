@@ -140,7 +140,9 @@ import { notifyDesktop } from "../system/notify.js";
 import { Semaphore } from "../system/semaphore.js";
 import { createQueueTools } from "../system/queue-tools.js";
 import { attachmentDataURL, attachmentInfo, getAttachmentInfo, isImageAttachment, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
-import { attachmentTitle, buildAttachmentContext, createDocumentTool, DOCUMENT_GENERATION_RULE, requestsDocumentOutput } from "../documents/document-tools.js";
+import { attachmentTitle, buildAttachmentContext, createDocumentOutput } from "../documents/document-tools.js";
+import { declinesDocuments, planDocuments, type DocumentPlan } from "../documents/document-intent.js";
+import { taskToolRestrictions } from "../orchestrator/tool-profile.js";
 import { prepareTaskExecution } from "../system/execution-preparation.js";
 import { resolveTaskWorkspace } from "../system/task-workspace.js";
 import { ProjectGuidanceStore } from "../system/project-guidance.js";
@@ -216,7 +218,7 @@ import {
 import { buildDirectives } from "../system/directives.js";
 import { canSaveChatAssets, formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../system/generated-assets.js";
 import { continueTextStream, publicTextStream, replaceTextStep } from "../model-pool/text-continuation.js";
-import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
+import { createEntry, deleteEntry, listDir, openExternal, readBatch, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
 import { buildUsageStats } from "../system/usage.js";
 import { captureChatMemories, captureTaskMemories, memoryCaptureEnabled } from "../system/memory-auto.js";
@@ -535,7 +537,7 @@ export class DaemonControlHub {
   /** 全局任务并发上限；超出的任务排队等待槽位（随设置页「速度」动态调整） */
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
-  private taskDocumentTools = new Map<string, ReturnType<typeof createDocumentTool>>();
+  private taskDocuments = new Map<string, ReturnType<typeof createDocumentOutput>>();
   private readonly receiptTimers = new Map<string, NodeJS.Timeout>();
   private readonly projectGuidance = new ProjectGuidanceStore(daemonDb);
   private memoryCandidates?: MemoryCandidateStore;
@@ -826,6 +828,10 @@ export class DaemonControlHub {
           currentPrompt: stripped
         });
       },
+      finalizeDocuments: (taskId, reply, signal) => {
+        if (this.activeTasks.get(taskId)?.controller.signal !== signal) return;
+        return this.taskDocuments.get(taskId)?.finish(reply);
+      },
       onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary, input, signal }) => {
         const active = this.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
@@ -842,6 +848,7 @@ export class DaemonControlHub {
         const task = daemonDb.getTask(taskId);
         const round = task?.round ?? 1;
         for (const item of items) {
+          if (declinesDocuments(item.prompt) || taskToolRestrictions(item.prompt).noWrite) this.taskDocuments.get(taskId)?.disable();
           daemonDb.deleteQueuedFollowUp(taskId, item.followUpId);
           try {
             daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: item.prompt });
@@ -1047,7 +1054,7 @@ export class DaemonControlHub {
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
       getExtraTools: (taskId) => {
         const task = daemonDb.getTask(taskId);
-        const document = this.taskDocumentTools.get(taskId);
+        const document = this.taskDocuments.get(taskId)?.tool;
         const localTools = document ? { create_document: document } : {};
         if (!task?.groupId || !task.botId) {
           const active = task && this.activeTasks.get(taskId);
@@ -2097,7 +2104,8 @@ export class DaemonControlHub {
       // The onboarding guide applies only to the first reply. Keep it out of
       // the persistent policy fingerprint without parsing or stripping user text.
       system: instructions, botFirstRunSystem, contextSources,
-      allowDocumentOutput: !this.remotePairingIds.has(ws) && requestsDocumentOutput(lastText),
+      documentPlan: last?.role === "user" && !this.remotePairingIds.has(ws) && !existing?.groupId && !isFirstRunKickoff
+        ? planDocuments(lastText) : undefined,
       projectPath: assetProject,
       saveAssets
     });
@@ -2130,7 +2138,7 @@ export class DaemonControlHub {
       system: string;
       contextSources: readonly ContextSource[];
       botFirstRunSystem: string;
-      allowDocumentOutput?: boolean;
+      documentPlan?: DocumentPlan;
       projectPath?: string;
       saveAssets: boolean;
     }
@@ -2139,13 +2147,14 @@ export class DaemonControlHub {
     this.activeChats.set(chatId, { controller, owner: ws, sessionId, botId: options.bot?.id });
     this.keepAwake.acquire();
     const ids = { chatId, sessionId, requestId: options.requestId };
+    const offerDocumentTool = options.documentPlan && modelPool.supportsChatTools(options.modelSelection);
     // Some native CLIs don't accept a new system prompt on resume. Rebuild
     // their conversation from Ocira history if scope/settings/recall changes,
     // instead of reusing a session that still contains a forgotten memory.
     // Hash the actual typed snapshot, not tags that can also appear in pasted text.
     const cliContext = "ocira-v3:" + createHash("sha256").update(JSON.stringify([
       options.activeBotId, options.projectPath ?? null, options.saveAssets, this.remotePairingIds.has(ws),
-      options.system, options.contextSources, options.allowDocumentOutput
+      options.system, options.contextSources, options.documentPlan ? [options.documentPlan, offerDocumentTool] : false
     ])).digest("hex") + ":";
     const currentSystem = [options.system, options.botFirstRunSystem].filter(Boolean).join("\n\n");
     const cliKey = (kind: string) => this.remotePairingIds.has(ws) ? `remote:${kind}` : kind;
@@ -2175,7 +2184,10 @@ export class DaemonControlHub {
     let routed: { endpointId: string; logicalModelId: string } | null = null;
     let assistantText = "";
     const artifacts: AttachmentInfo[] = [];
-    const documentTool = options.allowDocumentOutput ? createDocumentTool((artifact) => artifacts.push(artifact), controller.signal) : undefined;
+    const documents = options.documentPlan ? createDocumentOutput(options.documentPlan, (artifact) => artifacts.push(artifact), controller.signal) : undefined;
+    const documentRule = offerDocumentTool ? documents?.rule : documents
+      ? "请直接输出完整 Markdown 文档，用一级标题写文档名称，二级标题分章。本机会从最终正文生成文件，不要编造路径或下载链接。"
+      : undefined;
     const persistedArtifactIds = () => artifacts.length ? artifacts.map((artifact) => artifact.id) : undefined;
     try {
       // 原始历史保留在 DB；模型窗口不足时由上下文管理器摘要，而不是静默丢弃 40 条以前的消息。
@@ -2222,9 +2234,9 @@ export class DaemonControlHub {
         ...(routed ? { endpointId: routed.endpointId, logicalModelId: routed.logicalModelId, preferredModelId: routed.logicalModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
         temperature: options.temperature,
         contextSources: options.contextSources,
-        system: documentTool ? `${currentSystem}\n\n${DOCUMENT_GENERATION_RULE}` : currentSystem,
-        tools: documentTool ? { create_document: documentTool } : undefined,
-        maxSteps: documentTool ? 5 : undefined,
+        system: documentRule ? `${currentSystem}\n\n${documentRule}` : currentSystem,
+        tools: offerDocumentTool && documents ? { create_document: documents.tool } : undefined,
+        maxSteps: offerDocumentTool ? 5 : undefined,
         messages: continuationMessages,
         abortSignal: controller.signal,
         onCompactingChange: (active) => this.sendTo(ws, { type: "chat.compaction", ...ids, active }),
@@ -2253,7 +2265,8 @@ export class DaemonControlHub {
       // 消费 fullStream 而非 textStream：ai v4 的 textStream 会吞掉错误导致请求永不收敛，
       // fullStream 的 error part 可显式抛出，finish part 携带真实 usage
       let usageInfo: { promptTokens?: number; completionTokens?: number } | undefined;
-      const stream = documentTool ? publicTextStream(startStream(messages)) : continueTextStream(messages, startStream, controller.signal);
+      let replyComplete = false;
+      const stream = offerDocumentTool ? publicTextStream(startStream(messages)) : continueTextStream(messages, startStream, controller.signal);
       for await (const part of stream) {
         if (part.type === "text-delta" && typeof part.textDelta === "string") {
           if (part.textDelta.trim()) trace?.mark("firstTextMs");
@@ -2267,18 +2280,16 @@ export class DaemonControlHub {
         } else if (part.type === "error") {
           throw part.error instanceof Error ? part.error : new Error(String(part.error));
         } else if (part.type === "finish") {
+          replyComplete = part.finishReason === "stop" || part.finishReason === undefined;
           usageInfo = part.usage;
         }
       }
 
-      if (documentTool && artifacts.length === 0 && !controller.signal.aborted) {
-        const notice = "\n\n（本轮没有生成可下载的文件。可以切换到支持工具调用的模型后重试。）";
-        assistantText += notice;
-        this.sendTo(ws, { type: "chat.delta", ...ids, delta: notice });
-      }
-      if (artifacts.length && !assistantText.trim()) {
-        assistantText = "已生成文件，可在下方保存。";
-        this.sendTo(ws, { type: "chat.delta", ...ids, delta: assistantText });
+      const notice = await documents?.finish(assistantText, replyComplete);
+      if (notice && !controller.signal.aborted) {
+        const delta = assistantText.trim() ? "\n\n" + notice : notice;
+        assistantText += delta;
+        this.sendTo(ws, { type: "chat.delta", ...ids, delta });
       }
       if (options.bot && !controller.signal.aborted && !assistantText.trim()) {
         throw new Error("模型没有返回回复内容，请重试或切换模型。");
@@ -5281,6 +5292,8 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: started }));
           } else if (method === "fs.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: listDir(String(params.path || ""), Boolean(params.showHidden)) }));
+          } else if (method === "fs.readBatch") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: await readBatch(params) }));
           } else if (method === "fs.read") {
             // encoding:"base64" → 返回 data URL，供聊天里生成的图片素材行内预览
             const encoding = params.encoding === "base64" ? "base64" : undefined;
@@ -6697,13 +6710,18 @@ export class DaemonControlHub {
       this.broadcast({ type: "task.started", taskId });
 
       const taskRecord = daemonDb.getTask(taskId);
-      const rawPrompt = daemonDb.getTaskRound(taskId, round)?.rawPrompt ?? taskRecord?.prompt ?? "";
-      if (taskRecord && !taskRecord.untrustedEvent && !daemonDb.getTaskRound(taskId, round)?.disableDocumentOutput && requestsDocumentOutput(rawPrompt)) {
-        this.taskDocumentTools.set(taskId, createDocumentTool((artifact) => {
+      const execution = daemonDb.getTaskRound(taskId, round);
+      const rawPrompt = execution?.rawPrompt ?? taskRecord?.prompt ?? "";
+      const plan = taskRecord && !taskRecord.untrustedEvent && !taskRecord.groupId && !taskRecord.workerId && !taskRecord.parentTaskId
+        && !execution?.disableDocumentOutput && execution?.turnIntent !== "clarify" && !taskToolRestrictions(rawPrompt).noWrite
+        ? planDocuments(rawPrompt) : undefined;
+      if (plan) {
+        const documents = createDocumentOutput(plan, (artifact) => {
           daemonDb.linkTaskArtifact(taskId, round, artifact.id);
           this.broadcast({ type: "task.artifact_created", taskId, round, artifact });
-        }, controller.signal));
-        prompt = `${prompt}\n\n${DOCUMENT_GENERATION_RULE}`;
+        }, controller.signal);
+        this.taskDocuments.set(taskId, documents);
+        prompt = `${prompt}\n\n${documents.rule}`;
       }
       const deferPreparation = Boolean(taskRecord?.requirePlanApproval);
       const prepareEnvironment = (cwd: string) => {
@@ -6843,7 +6861,7 @@ export class DaemonControlHub {
           const ownsAttempt = this.activeTasks.get(taskId) === entry;
           if (ownsAttempt) {
             this.activeTasks.delete(taskId);
-            this.taskDocumentTools.delete(taskId);
+            this.taskDocuments.delete(taskId);
             this.steeringQueues.delete(taskId);
           }
           if (!bypassQueue) {

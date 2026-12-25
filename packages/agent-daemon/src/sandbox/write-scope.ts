@@ -67,7 +67,7 @@ export function assertScopedPath(root: string, scope: readonly string[], raw: st
 }
 
 const readTools = new Set([
-  "fs.readFile", "fs.listDir", "fs.searchCode", "fs.listRoots", "git.diff", "git.status",
+  "fs.readFile", "fs.readFiles", "fs.listDir", "fs.searchCode", "fs.listRoots", "git.diff", "git.status",
   "agent.reportProgress", "agent.readHandoff", "plan.update", "user.ask", "history.readRound"
 ]);
 const normalized = (name: string) => name.replaceAll("_", ".");

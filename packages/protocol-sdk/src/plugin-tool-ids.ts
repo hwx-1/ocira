@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "fs.readFile",
+  "fs.readFiles",
   "fs.editFile",
   "fs.writeFile",
   "fs.writeAsset",

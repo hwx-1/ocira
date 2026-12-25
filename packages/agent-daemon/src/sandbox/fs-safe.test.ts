@@ -416,3 +416,90 @@ describe("createWorkspaceTools 多根", () => {
     expect(approvals[1].summary).toContain("局部编辑文件");
   });
 });
+
+describe("fs.readFiles", () => {
+  const call = { toolCallId: "batch", messages: [] };
+  it("并发打开多个根中的同名文件，按请求顺序返回，支持独立行范围", async () => {
+    fs.writeFileSync(path.join(primary, "shared.ts"), "one\ntwo\nthree");
+    fs.writeFileSync(path.join(extra, "shared.ts"), "other");
+    const approve = vi.fn(async () => ({ approved: true }));
+    const read = createWorkspaceTools(roots(), "batch", approve)["fs.readFiles"];
+    const open = vi.spyOn(fs.promises, "open");
+    try {
+      const pending = read.execute!({ files: [
+        { filePath: "shared.ts", startLine: 2, endLine: 2 },
+        { filePath: "shared.ts", root: "extra" },
+        { filePath: path.join(extra, "b.txt"), withLineNumbers: true }
+      ] }, call);
+      expect(open).toHaveBeenCalledTimes(3);
+      expect(await pending).toMatchObject({ succeeded: 3, failed: 0, files: [
+        { root: "primary", content: "2: two", totalLines: 3, truncated: false },
+        { root: "extra", content: "other" },
+        { rootPath: fs.realpathSync(extra), content: "1: extra-b" }
+      ] });
+      expect(approve).not.toHaveBeenCalled();
+    } finally { open.mockRestore(); }
+  });
+
+  it("部分失败保留有效结果，越界、链接和显式跨根都不返回内容", async () => {
+    fs.symlinkSync(outside, path.join(primary, "batch-link"), process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(path.join(extra, "binary"), Buffer.from([0, 1, 2]));
+    const read = createWorkspaceTools(roots(), "batch", async () => ({ approved: false }))["fs.readFiles"];
+    const result = await read.execute!({ files: [
+      { filePath: "../outside/secret.txt" }, { filePath: "batch-link/secret.txt" },
+      { filePath: path.join(extra, "b.txt"), root: "primary" }, { filePath: "missing" },
+      { filePath: "a.txt", root: "bad" }, { filePath: "binary", root: "extra" },
+      { filePath: "a.txt" }
+    ] }, call);
+    expect(result).toMatchObject({ succeeded: 1, failed: 6 });
+    expect(result.files.at(-1)).toMatchObject({ content: "primary-a" });
+    for (const item of result.files.slice(0, -1)) {
+      expect(item).toHaveProperty("error");
+      expect(item).not.toHaveProperty("content");
+    }
+    expect(JSON.stringify(result)).not.toContain("top-secret");
+  });
+
+  it("根目录重名时必须明确选择，搜索子目录也保持所选根", async () => {
+    const same = path.join(base, "second", "primary");
+    fs.mkdirSync(path.join(same, "src"), { recursive: true });
+    fs.writeFileSync(path.join(same, "src/a.txt"), "second-only");
+    const tools = createWorkspaceTools({ primary, extra: [same] }, "batch", async () => ({ approved: false }));
+    expect(await tools["fs.readFiles"].execute!({ files: [
+      { filePath: "a.txt", root: "primary" }, { filePath: "a.txt" }, { root: same, filePath: "src/a.txt" }
+    ] }, call)).toMatchObject({ files: [
+      { error: expect.stringContaining("重名") }, { content: "primary-a" }, { content: "second-only" }
+    ] });
+    expect(await tools["fs.searchCode"].execute!({ root: same, dir: "src", query: "second-only" }, call))
+      .toMatchObject({ matches: expect.stringContaining("second-only") });
+    expect(await tools["fs.searchCode"].execute!({ root: "primary", query: "oops" }, call))
+      .toMatchObject({ error: expect.stringContaining("重名") });
+  });
+
+  it("一个目录离线不会阻断其它项目，也不会将附加目录提升为主目录", async () => {
+    const offline = path.join(base, "offline");
+    for (const dirs of [{ primary, extra: [offline, extra] }, { primary: offline, extra: [primary, extra] }]) {
+      const read = createWorkspaceTools(dirs, "batch", async () => ({ approved: false }))["fs.readFiles"];
+      const result = await read.execute!({ files: [
+        { filePath: "a.txt" }, { root: offline, filePath: "a.txt" }, { root: extra, filePath: "b.txt" }
+      ] }, call);
+      expect(result.files[0]).toMatchObject(dirs.primary === offline ? { error: expect.stringContaining("不可用") } : { content: "primary-a" });
+      expect(result.files[1]).toMatchObject({ error: expect.stringContaining("不可用") });
+      expect(result.files[2]).toMatchObject({ content: "extra-b" });
+    }
+  });
+
+  it("限制批次、长行和总上下文，取消后停止读取", async () => {
+    const controller = new AbortController();
+    const read = createWorkspaceTools(roots(), "batch", async () => ({ approved: false }), controller.signal)["fs.readFiles"];
+    fs.writeFileSync(path.join(primary, "long"), "A".repeat(40_000));
+    const files = [{ filePath: "long" }, { filePath: "a.txt" }];
+    expect(read.parameters.safeParse({ files: [] }).success).toBe(false);
+    expect(read.parameters.safeParse({ files: Array(9).fill(files[0]) }).success).toBe(false);
+    const result = await read.execute!({ files }, call);
+    expect(result.files[0]).toMatchObject({ content: "A".repeat(15_000), truncated: true });
+    expect(result.files[1]).toMatchObject({ content: "primary-a", truncated: false });
+    controller.abort();
+    await expect(read.execute!({ files }, call)).rejects.toThrow();
+  });
+});

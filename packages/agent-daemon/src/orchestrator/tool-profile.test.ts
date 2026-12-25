@@ -169,3 +169,18 @@ test("分阶段任务中先只读排查再修复验证不会触发全局只读�
   });
   expect(verifyProfile.snapshot()).toHaveProperty("pty_execCommand", compactCatalog.pty_execCommand);
 });
+
+test("小窗口按需加载批量读取工具，保留原有只读范围", async () => {
+  const read = wrapped();
+  const scoped = { ...compactCatalog, fs_readFiles: read };
+  const profile = createOrdinaryToolProfile({ compact: true, catalog: scoped,
+    userRequest: "只读检查，对比 api.ts 和 client.ts", nodeInstruction: "" });
+  expect(profile.snapshot().fs_readFiles).toBe(read);
+  expect(profile.snapshot()).not.toHaveProperty("fs_writeFile");
+  const single = createOrdinaryToolProfile({ compact: true, catalog: scoped,
+    userRequest: "只读检查，解释 README.md", nodeInstruction: "" });
+  expect(single.snapshot()).not.toHaveProperty("fs_readFiles");
+  await single.snapshot()[SELECT_TOOL_PROFILE].execute!({ profile: "read" }, step);
+  expect(single.snapshot().fs_readFiles).toBe(read);
+  expect(read.execute).not.toHaveBeenCalled();
+});

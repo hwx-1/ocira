@@ -16,6 +16,7 @@ import {
   X
 } from "lucide-react";
 import type { FsEntry } from "@myagent/protocol-sdk";
+import { pathLabels } from "../../lib/project-folders";
 import { canPickFolder } from "../../lib/folder-picker";
 import { FileTypeIcon, GIT_TEXT_CLASS, gitStatusLabel, gitTone } from "../../lib/file-icons";
 
@@ -56,7 +57,6 @@ interface Row {
   depth: number;
 }
 
-const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 const formatSize = (size: number) => (size > 1024 ? `${(size / 1024).toFixed(1)}k` : `${size}b`);
 
 /** 编辑器左侧：引入文件夹 + 文件树（Codex 风格：紧凑行、悬浮显示次要信息、键盘可导航） */
@@ -92,6 +92,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
     onCollapse
   } = props;
 
+  const labels = useMemo(() => pathLabels(roots), [roots]);
   const [pathOpen, setPathOpen] = useState(!canPickFolder);
   const [rootInput, setRootInput] = useState("");
   const [filter, setFilter] = useState("");
@@ -178,9 +179,9 @@ export function EditorSidebar(props: EditorSidebarProps) {
           title={activeRoot || "尚未引入文件夹"}
         >
           {roots.length === 0 && <option value="">尚未引入文件夹</option>}
-          {roots.map((root) => (
+          {roots.map((root, index) => (
             <option key={root} value={root}>
-              {baseName(root)}
+              {labels[index]}
             </option>
           ))}
         </select>
@@ -227,7 +228,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
           className="oc-button oc-button--compact min-w-0 flex-1 justify-start gap-1 px-2 text-xs"
           onClick={() => (canPickFolder ? void onPickFolder() : setPathOpen(true))}
           disabled={disabled}
-          title={canPickFolder ? "用系统选择器引入一个本机文件夹" : "浏览器预览下没有系统选择器：改用路径引入"}
+          title={canPickFolder ? "用系统选择器引入本机文件夹（可多选）" : "浏览器预览下没有系统选择器：改用路径引入"}
         >
           <FolderPlus size={13} />
           <span className="truncate">引入文件夹…</span>

@@ -69,6 +69,7 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   }
   assert.match(check("task.followUp", {}) ?? "", /工作区|taskId/);
   assert.match(check("settings.update", { patch: {} }) ?? "", /未开放/);
+  assert.match(check("fs.readBatch", { paths: [path.join(project, "x")] }) ?? "", /未开放/);
   assert.match(check("fs.write", { path: path.join(project, "x") }) ?? "", /未开放/);
   assert.equal(check("computer.remoteClick", { x: 1, y: 1 }), null);
   assert.match(check("terminal.list") ?? "", /终端/);
