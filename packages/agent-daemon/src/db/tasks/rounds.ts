@@ -1,0 +1,44 @@
+import type Database from "better-sqlite3";
+import type { TaskModelChoice } from "@myagent/protocol-sdk";
+import type { TaskTurnIntent } from "../../orchestrator/prompt-intent.js";
+import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
+
+export interface TaskRoundExecution {
+  prompt: string;
+  /** Daemon-only provenance for resuming a question from the same desktop owner. Never an approval. */
+  desktopOwner?: string;
+  /** Clean user input for this round (without injected memory/directives/history). */
+  rawPrompt?: string;
+  /** Daemon-owned public message boundary, never derived from model output. */
+  groupBeforeMessageId?: number;
+  groupBoardMode?: boolean;
+  disableDocumentOutput?: boolean;
+  /** Persist the decision made before mixing in memory and history, including across queue recovery. */
+  turnIntent?: TaskTurnIntent;
+  expertId?: string;
+  attachmentIds: string[];
+  modelChoice?: TaskModelChoice;
+  modelSelection?: TaskModelSelection;
+}
+
+export function saveTaskRound(db: Database.Database, id: string, round: number, execution: TaskRoundExecution) {
+  db.prepare("INSERT INTO task_rounds (task_id, round, execution) VALUES (?, ?, ?)")
+    .run(id, round, JSON.stringify(execution));
+}
+
+export function createRoundsRepository(db: Database.Database) {
+  function getTaskRound(id: string, round: number): TaskRoundExecution | undefined {
+    const row = db.prepare("SELECT execution FROM task_rounds WHERE task_id = ? AND round = ?")
+      .get(id, round) as { execution: string } | undefined;
+    return row ? JSON.parse(row.execution) as TaskRoundExecution : undefined;
+  }
+
+  /** 云端历史同步：读取任务全部轮次；execution 由同步层做字段白名单与脱敏。 */
+  function listTaskRoundsForSync(taskId: string): Array<{ round: number; execution: string }> {
+    return db
+      .prepare("SELECT round, execution FROM task_rounds WHERE task_id = ? ORDER BY round ASC")
+      .all(taskId) as Array<{ round: number; execution: string }>;
+  }
+
+  return { getTaskRound, listTaskRoundsForSync };
+}

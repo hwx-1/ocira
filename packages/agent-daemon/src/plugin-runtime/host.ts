@@ -194,8 +194,8 @@ export class PluginProcessHost {
     }
     // Node 22 权限模型：allow-fs-read/write 必须与 --permission 同时使用。
     args.push("--permission");
-    if (reads.size) args.push(`--allow-fs-read=${[...reads].join(path.delimiter)}`);
-    if (writes.size) args.push(`--allow-fs-write=${[...writes].join(path.delimiter)}`);
+    for (const root of reads) args.push("--allow-fs-read=" + root);
+    for (const root of writes) args.push("--allow-fs-write=" + root);
     if (this.options.manifest.permissions.some((p) => p.permission === "process.spawn")) {
       args.push("--allow-child-process");
     }

@@ -1,9 +1,29 @@
+import { buildFollowUpTurn } from "./turn-context.js";
 import { describe, expect, it, vi } from "vitest";
 import { buildTurnConversationMessages } from "./turn-history.js";
-import { prepareContextStep } from "../model-pool/step-budget.js";
-import { TurnTiming } from "../model-pool/turn-timing.js";
+import { prepareContextStep } from "../context/step-budget.js";
+import { TurnTiming } from "../context/turn-timing.js";
 
 describe("buildTurnConversationMessages (Codex 多轮对话历史)", () => {
+  it("shares consumed steering and real round numbers with the planner across mixed histories", () => {
+    const transcript = ["initial", "不要修改文件"].map((content, id) =>
+      ({ id, taskId: "t", round: 1, role: "user" as const, content, createdAt: id }));
+    transcript.push({ ...transcript[0], id: 3, round: 8, content: "future" });
+    const events = [
+      { event: { type: "task.follow_up_queued", prompt: "never consumed" } },
+      { event: { type: "task.follow_up", round: 7, prompt: "legacy" } },
+      { event: { type: "dag.node_update", nodeId: "r7_step", status: "completed", outputChunk: "done" } }
+    ];
+    const planner = buildFollowUpTurn("initial", events, "now", 8, "", transcript);
+    const messages = buildTurnConversationMessages({ originalPrompt: "initial", transcript, events, currentRound: 8, currentPrompt: "now" });
+    expect(planner.context).toContain("第 7 轮：legacy");
+    for (const history of [planner.context, messages.map(m => m.content).join("\n")]) {
+      expect(history.match(/不要修改文件/g)).toHaveLength(1);
+      expect(history).toContain("done");
+      expect(history).not.toMatch(/future|never consumed/);
+    }
+  });
+
   it("基于持久化 task_transcript 构建严格交替的 user / assistant 多轮消息并附带工具摘要", () => {
     const messages = buildTurnConversationMessages({
       originalPrompt: "优化记忆功能，改为自动总结",

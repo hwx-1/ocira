@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { memoryIndexKeys, memorySearchQuery, memorySearchScore } from "./memory-search.js";
+import { memoryIndexKeys, memorySearchQuery, memorySearchScore } from "../memory/search.js";
 
 const incident = "历史故障（对话上下文）：用户说明ContextBudgetError的根因是工具定义过大，当时的处理方式是按需加载工具。仅供排查，当前版本需重新验证。";
 const short = "ContextBudgetError：工具定义过大";

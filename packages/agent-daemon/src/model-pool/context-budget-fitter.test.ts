@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fitCompactedBudget, type CompactionLedgerEntry } from "./context-budget-fitter.js";
+import { fitCompactedBudget, type CompactionLedgerEntry } from "../context/budget-fitter.js";
 
 const entry = (id: string, argLen: number, resLen: number, pinned = false): CompactionLedgerEntry => ({
   id,

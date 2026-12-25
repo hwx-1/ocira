@@ -1,3 +1,4 @@
+import { mcpDynamicTool } from "../mcp/dynamic-tool.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,7 +73,7 @@ import type { ProviderMessage } from "../model-provider-runtime/protocol.js";
 /** DAG 只消费 fullStream；这里用真实 Provider Agent 循环驱动同一组工具与消息断言。 */
 function providerStream(params: {
   system: string;
-  contextSources?: import("../model-pool/context-sources.js").ContextSource[];
+  contextSources?: import("../context/sources.js").ContextSource[];
   prompt: string;
   tools: Record<string, never>;
   abortSignal?: AbortSignal;
@@ -272,16 +273,8 @@ describe("DAG 中的 Skill 与动态工具", () => {
       command: process.execPath,
       args: [mcpServer]
     });
-    const previous = pluginRuntime.dynamicTools.get("mcp:0123456789ab:echo")!;
     pluginRuntime.dynamicTools.unregisterByPlugin("mcp-allowed");
-    pluginRuntime.dynamicTools.register({
-      ...previous,
-      id: echoTool.qualifiedId,
-      execute: async (args, context) => pluginRuntime.mcp.callTool(echoTool.qualifiedId, args, {
-        taskId: context.taskId,
-        riskLevel: "medium"
-      })
-    });
+    pluginRuntime.dynamicTools.register(mcpDynamicTool(pluginRuntime.mcp, echoTool));
     state.allowedTools = [echoTool.qualifiedId, "mcp:deadbeefdead:secret"];
     const approval = vi.fn(async () => false);
     pluginRuntime.mcpApprovalHandler = approval;
@@ -301,7 +294,10 @@ describe("DAG 中的 Skill 与动态工具", () => {
       onEvent({ type: "finish", finishReason: requests.length === 1 ? "tool-calls" : "stop" });
       return { providerId: "p1" };
     });
-    const orchestrator = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: () => ({}) as never });
+    const controller = new AbortController();
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(), getAllSystemTools: () => ({}) as never, getDelegationAttempt: () => "attempt-1"
+    });
     vi.spyOn(orchestrator, "planDag").mockResolvedValue(plan as never);
 
     await orchestrator.executeTask(
@@ -310,7 +306,7 @@ describe("DAG 中的 Skill 与动态工具", () => {
       tmp,
       "coder",
       { endpointId: "provider:cDE=.eA==", source: "byok", strict: true },
-      undefined,
+      controller.signal,
       1
     );
 
@@ -319,7 +315,8 @@ describe("DAG 中的 Skill 与动态工具", () => {
       pluginId: "mcp-allowed",
       toolName: "echo",
       taskId: "task-mcp-approval",
-      readOnly: true
+      round: 1, nodeId: "step_1", attemptId: "attempt-1", toolCallId: "call-mcp-1",
+      abortSignal: controller.signal, readOnly: true
     }));
     expect(requests[1].messages.some((m) => m.role === "tool" && m.content.includes("用户拒绝"))).toBe(true);
     pluginRuntime.mcp.stopServer("mcp-allowed");

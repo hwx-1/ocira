@@ -10,8 +10,8 @@ let db: typeof import("../db/sqlite.js").daemonDb;
 let proto: Record<string, (...args: any[]) => any>;
 beforeAll(async () => {
   ({ daemonDb: db } = await import("../db/sqlite.js"));
-  const { DaemonControlHub } = await import("../transport/ws-server.js");
-  proto = DaemonControlHub.prototype as unknown as typeof proto;
+  const { RunScheduler } = await import("../transport/tasks/run-scheduler.js");
+  proto = RunScheduler.prototype as unknown as typeof proto;
 }, 60_000);
 afterAll(() => {
   db?.db.close();
@@ -26,7 +26,7 @@ describe("durable Run execution", () => {
     db.createRunTask({ id: "middle", runId, spec: "middle", deps: ["top"] });
     db.createRunTask({ id: "last", runId, spec: "last", deps: ["middle"] });
     const dispatchRunTask = vi.fn((_run, row) => db.updateRunTask(row.id, { status: "failed" }));
-    const hub = { runPumping: new Set(), dispatchRunTask, emitRunTaskUpdate: vi.fn(), emit: vi.fn() };
+    const hub = { runPumping: new Set(), dispatchRunTask, emitRunTaskUpdate: vi.fn(), host: { emit: vi.fn() } };
     await proto.pumpRun.call(hub, runId);
     expect(dispatchRunTask).toHaveBeenCalledTimes(1);
     expect(db.getRunTask("last")).toMatchObject({ status: "blocked", note: expect.stringContaining("middle") });

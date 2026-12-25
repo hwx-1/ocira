@@ -4,7 +4,7 @@
  * （编码约定、分支/测试要求、发布红线），由守护进程统一注入该群所有 Bot 的讨论与执行上下文，
  * 避免在多个 Bot 的独立 SOUL.md 中反复复制而导致配置漂移。
  */
-import { assertNoSecretInMemory } from "./memory-privacy.js";
+import { assertNoSecretInMemory } from "../memory/privacy.js";
 
 export const GROUP_SOUL_MAX_BYTES = 24 * 1024;
 const GROUP_SOUL_PROMPT_MAX_CHARS = 4_000;

@@ -1,0 +1,137 @@
+import { createHash } from "node:crypto";
+import type { ChatSendInput } from "@myagent/protocol-sdk";
+import { daemonDb, type BotRow } from "../../db/sqlite.js";
+import { expertRegistry } from "../../experts/loader.js";
+import { modelPool } from "../../model-pool/gateway.js";
+import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
+import type { createDocumentOutput } from "../../documents/document-tools.js";
+import type { DocumentPlan } from "../../documents/document-intent.js";
+import type { ProjectGuidanceStore } from "../../system/project-guidance.js";
+import { requireSummonedSkillsPrompt, type LocalSkillScanOptions } from "../../skills/local-skills.js";
+import { buildScopedMemorySources } from "../../system/memory-context.js";
+import type { ContextSource } from "../../context/sources.js";
+import { loadBotPrompt, readBotMetadata } from "../../system/bot-store.js";
+import { buildBotFirstRunRules, findBotTemplate } from "../../system/bot-templates.js";
+import { buildDirectives } from "../../system/directives.js";
+import { canSaveChatAssets } from "../../system/generated-assets.js";
+import { canReadThreadMemory } from "../../system/thread-memory.js";
+import { historySync } from "../../system/history-sync.js";
+import { engineSettings } from "../../system/settings.js";
+import { BOT_CHAT_SYSTEM_PROMPT, CHAT_ASSET_RULE, CHAT_INLINE_RULE, CHAT_SYSTEM_PROMPT } from "./chat-prompts.js";
+
+interface ChatTurn {
+  input: ChatSendInput;
+  sessionId: string;
+  existing?: ReturnType<typeof daemonDb.getChatSession>;
+  bot?: BotRow;
+  summonedBot?: BotRow;
+  lastText: string;
+  sessionProject?: string | null;
+  incomingProject?: string;
+  remote: boolean;
+  isFirstRunKickoff: boolean;
+  owner(): string | undefined;
+  projectGuidance: ProjectGuidanceStore;
+  skillOptions(extra: { workspacePath?: string; bot?: BotRow }): LocalSkillScanOptions;
+}
+
+/** Resolve the current turn without changing the session's project or persistent Bot binding. */
+export function buildChatContext(turn: ChatTurn) {
+  const { input, bot, summonedBot, lastText, sessionId, existing, sessionProject, incomingProject, isFirstRunKickoff } = turn;
+  const activeBot = summonedBot ?? bot;
+  const memoryProjectPath = existing?.groupId
+    ? daemonDb.getGroup(existing.groupId)?.project_path
+    : sessionProject ?? summonedBot?.project_path;
+  const memoryVisible = !turn.remote && (!existing || canReadThreadMemory({ kind: "chat", id: sessionId }));
+  const contextSources: ContextSource[] = memoryVisible
+    ? buildScopedMemorySources(memoryProjectPath ?? undefined, activeBot?.id, lastText, { projectOnly: Boolean(existing?.groupId) }) : [];
+  // Only an established binding (or the first turn's explicit project), never
+  // a temporary @mention, pasted history or an extra root, selects the project.
+  const guidanceProject = existing ? existing.projectPath : sessionProject;
+  const guidanceOwner = guidanceProject && !turn.remote ? turn.owner() : undefined;
+  if (guidanceOwner && guidanceProject && !existing?.groupId && !existing?.archivedAt) {
+    contextSources.push(...turn.projectGuidance.sources(guidanceOwner, guidanceProject, () =>
+      turn.owner() === guidanceOwner && (!existing || historySync.canUseConversation(sessionId, existing.createdAt))));
+  }
+  const usesOwnBotPrompt = bot && (!summonedBot || summonedBot.id === bot.id);
+  const botAutomations = usesOwnBotPrompt ? daemonDb.listBotAutomations(bot.id) : [];
+  const botAutomationsSummary = bot && botAutomations.length > 0
+    ? `【当前 Bot 的自动化任务清单（供提案引用）】\n${botAutomations.map((a) => `- id=${a.id} | 名称=${a.name} | 类型=${a.trigger_type}${a.schedule ? ` (${a.schedule})` : ""} | 状态=${a.enabled ? "已启用" : "已暂停"}`).join("\n")}`
+    : "";
+  const botFirstRunSystem = isFirstRunKickoff && usesOwnBotPrompt
+    ? buildBotFirstRunRules({
+        botName: bot.name,
+        template: findBotTemplate(readBotMetadata(bot)?.templateId),
+        hasProject: Boolean(bot.project_path),
+        hasPausedAutomations: botAutomations.some((item) => !item.enabled)
+      })
+    : "";
+  const selectedExpert = !activeBot && input.expertId ? expertRegistry.getExpert(input.expertId) : undefined;
+  if (!activeBot && input.expertId && !selectedExpert) {
+    throw new Error(`指定的专家不存在或已停用: ${input.expertId}`);
+  }
+  // 普通对话模式无代码执行工具，不注入【交付验收清单】，避免模型在纯问答里堆砌空洞的验收模板。
+  const summonedSkillPrompt = input.skillIds?.some((id) => id.trim())
+    ? requireSummonedSkillsPrompt(input.skillIds,
+      turn.skillOptions({ workspacePath: memoryProjectPath ?? undefined, bot: activeBot })).prompt
+    : "";
+  const system = bot && summonedBot && summonedBot.id !== bot.id
+    ? [
+        loadBotPrompt(summonedBot, { projectPath: memoryProjectPath, memoryQuery: lastText, contextSources, includeStructuredMemory: false, includeMemory: memoryVisible }),
+        `【本轮由用户通过 @ 召唤「${summonedBot.name}」协同作答】`,
+        BOT_CHAT_SYSTEM_PROMPT
+      ].filter(Boolean)
+    : bot
+      ? [loadBotPrompt(bot, { projectPath: memoryProjectPath, memoryQuery: lastText, contextSources, includeStructuredMemory: false, includeMemory: memoryVisible, projectMemoryOnly: Boolean(existing?.groupId) }), botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT].filter(Boolean)
+      : summonedBot
+        ? [
+            loadBotPrompt(summonedBot, { projectPath: memoryProjectPath, memoryQuery: lastText, contextSources, includeStructuredMemory: false, includeMemory: memoryVisible }),
+            `【本轮由用户通过 @ 召唤「${summonedBot.name}」作答】`,
+            BOT_CHAT_SYSTEM_PROMPT
+          ].filter(Boolean)
+        : selectedExpert
+          ? [selectedExpert.systemPrompt, CHAT_SYSTEM_PROMPT].filter(Boolean)
+          : [CHAT_SYSTEM_PROMPT];
+  const scopeNotice = existing?.groupId
+    ? "【群内单聊】只和用户单独交流；此对话不会发到群里，不会自动派发任务，也不写入群项目文件。"
+    : "";
+  // 远程调用只使用已经通过项目范围检查的显式目录，不复用本机保存的路径。
+  const assetProject = existing?.groupId ? undefined
+    : turn.remote ? incomingProject : sessionProject ?? summonedBot?.project_path ?? undefined;
+  const saveAssets = Boolean(assetProject) && canSaveChatAssets(engineSettings.get().sandbox);
+  const instructions = [
+    ...system, scopeNotice, saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE, summonedSkillPrompt, buildDirectives()
+  ].filter(Boolean).join("\n\n");
+  return { activeBot, memoryProjectPath, selectedExpert, instructions, botFirstRunSystem, contextSources, assetProject, saveAssets };
+}
+
+export interface ChatStreamContext {
+  activeBotId?: string;
+  projectPath?: string;
+  saveAssets: boolean;
+  system: string;
+  contextSources: readonly ContextSource[];
+  botFirstRunSystem: string;
+  documentPlan?: DocumentPlan;
+  modelSelection?: TaskModelSelection;
+}
+
+export function chatPolicy(options: ChatStreamContext, remote: boolean) {
+  const offerDocumentTool = options.documentPlan && modelPool.supportsChatTools(options.modelSelection);
+  // Some native CLIs don't accept a new system prompt on resume. Rebuild
+  // their conversation from Ocira history if scope/settings/recall changes,
+  // instead of reusing a session that still contains a forgotten memory.
+  // Hash the actual typed snapshot, not tags that can also appear in pasted text.
+  const cliContext = "ocira-v3:" + createHash("sha256").update(JSON.stringify([
+    options.activeBotId, options.projectPath ?? null, options.saveAssets, remote,
+    options.system, options.contextSources, options.documentPlan ? [options.documentPlan, offerDocumentTool] : false
+  ])).digest("hex") + ":";
+  const currentSystem = [options.system, options.botFirstRunSystem].filter(Boolean).join("\n\n");
+  return { cliContext, currentSystem, offerDocumentTool };
+}
+
+export function chatDocumentRule(toolOffered: boolean | undefined, documents?: ReturnType<typeof createDocumentOutput>) {
+  return toolOffered ? documents?.rule : documents
+    ? "请直接输出完整 Markdown 文档，用一级标题写文档名称，二级标题分章。本机会从最终正文生成文件，不要编造路径或下载链接。"
+    : undefined;
+}

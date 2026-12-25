@@ -521,6 +521,13 @@ export class HistorySyncManager {
     this.poke();
   }
 
+  /** Legacy Bot rows have no account column. Shared installations must not
+   * silently upload every old identity to whichever user signs in next. */
+  public canBindLegacyBots(userId: string, savedSession: boolean): boolean {
+    const ids = Object.keys(this.state.accounts);
+    return ids.length === 0 ? savedSession : ids.length === 1 && ids[0] === userId;
+  }
+
   /** 本地业务变化后的非阻塞提示；正在同步时合并为一次后续扫描。 */
   public poke(): void {
     const status = this.cloud.status();

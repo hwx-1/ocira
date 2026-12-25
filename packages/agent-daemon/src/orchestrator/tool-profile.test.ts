@@ -1,3 +1,4 @@
+import { createStepControls } from "./step-controls.js";
 import { tool } from "ai";
 import { expect, test, vi } from "vitest";
 import { z } from "zod";
@@ -183,4 +184,40 @@ test("小窗口按需加载批量读取工具，保留原有只读范围", async
   await single.snapshot()[SELECT_TOOL_PROFILE].execute!({ profile: "read" }, step);
   expect(single.snapshot().fs_readFiles).toBe(read);
   expect(read.execute).not.toHaveBeenCalled();
+});
+
+test("compact profiles release launch schemas only after a successful full join and can reload them", async () => {
+  const result = { completed: true, timedOut: false, tasks: [{ status: "completed" }] };
+  const wait = tool({
+    parameters: z.object({ taskIds: z.array(z.string()).optional() }),
+    execute: vi.fn().mockResolvedValueOnce(result)
+      .mockResolvedValueOnce({ ...result, timedOut: true, completed: false })
+      .mockResolvedValueOnce({ ...result, tasks: [{ status: "failed" }] })
+      .mockResolvedValue(result)
+  });
+  const profile = createOrdinaryToolProfile({
+    catalog: { ...catalog, agent_waitTasks: wait }, compact: true, userRequest: "派发子任务", nodeInstruction: ""
+  });
+  for (const args of [{ taskIds: ["a"] }, {}, {}]) {
+    await profile.snapshot().agent_waitTasks.execute!(args, step);
+    expect(profile.snapshot()).toHaveProperty("agent_publishTask");
+  }
+  await profile.snapshot().agent_waitTasks.execute!({}, step);
+  expect(profile.snapshot()).not.toHaveProperty("agent_create");
+  expect(profile.snapshot()).not.toHaveProperty("agent_publishTask");
+  expect(profile.snapshot()).toHaveProperty("agent_waitTasks");
+  await profile.snapshot()[SELECT_TOOL_PROFILE].execute!({ profile: "agents" }, step);
+  expect(profile.snapshot()).toHaveProperty("agent_create", catalog.agent_create);
+});
+
+test("steering updates limits and blocks new delegation across tool snapshots while keeping wait", () => {
+  const limits = { noTerminal: false, noWrite: false };
+  const controls = createStepControls({ snapshot: () => catalog, noDelegation: false, limits });
+  expect(controls.getStepTools!()).toHaveProperty("agent_create");
+  controls.onSteering(["不要派发子任务", "只读"]);
+  controls.onSteering(["继续"]);
+  expect(limits).toEqual({ noTerminal: true, noWrite: true });
+  expect(controls.getStepTools!()).not.toHaveProperty("agent_create");
+  expect(controls.getStepTools!()).not.toHaveProperty("agent_publishTask");
+  expect(controls.getStepTools!()).toHaveProperty("agent_waitTasks");
 });

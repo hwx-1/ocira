@@ -1,0 +1,61 @@
+import type { BotMcpSession } from "../../mcp/bot-session.js";
+import type { TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { EphemeralAgentSwarm } from "../../orchestrator/ephemeral-swarm.js";
+import type { WorktreeRevision } from "../../sandbox/git-worktree.js";
+import type { WorkspaceChecks } from "../../orchestrator/workspace-checks.js";
+import { Semaphore } from "../../system/semaphore.js";
+import type { createDocumentOutput } from "../../documents/document-tools.js";
+import { engineSettings } from "../../system/settings.js";
+
+export interface ActiveTask {
+  controller: AbortController;
+  attemptId: string;
+  started: boolean;
+  preparationStarted?: boolean;
+  input?: TaskInput;
+  remember?: { round: number; text: string; revision?: number };
+  guidanceOwner?: string;
+  memoryCandidate?: { revision: number; owner: string; projectCreatedAt: number };
+  summaryOwner?: string;
+  delegationOwner: string;
+  collaboratorOwner?: string;
+  /** An interactive desktop dispatch for this round, including Bot/group workspaces. */
+  localWorkspace?: boolean;
+  externalOutput?: boolean;
+  /** Only IDs live here. SQLite owns the editable pending text until consumption. */
+  steeringIds?: Set<number>;
+  botMcp?: BotMcpSession;
+  delegation?: EphemeralAgentSwarm;
+  transcript?: { content: string; toolSummary?: string };
+  reported?: "completed" | "waiting_input" | "failed";
+  checks?: WorkspaceChecks;
+  verified?: TaskCheckReceipt[];
+  checkedRevision?: WorktreeRevision;
+  checksForMemoryOnly?: boolean;
+  postRan?: boolean;
+}
+
+export class TaskState {
+  readonly delegatedSignals = new WeakMap<AbortSignal, AbortSignal>();
+  /** 全局任务并发上限；超出的任务排队等待槽位（随设置页「速度」动态调整） */
+  readonly taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
+  readonly taskDocuments = new Map<string, ReturnType<typeof createDocumentOutput>>();
+  readonly activeTasks = new Map<string, ActiveTask>();
+  readonly resumingFollowUps = new Map<string, { cancelled: boolean }>();
+
+  get busy() {
+    return this.activeTasks.size > 0 || this.resumingFollowUps.size > 0;
+  }
+
+  isActive(taskId: string) {
+    return this.activeTasks.has(taskId);
+  }
+
+  isBusy(taskId: string) {
+    return this.isActive(taskId) || this.resumingFollowUps.has(taskId);
+  }
+
+  clearMemoryCandidates() {
+    for (const entry of this.activeTasks.values()) entry.memoryCandidate = undefined;
+  }
+}

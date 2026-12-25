@@ -1,6 +1,6 @@
 import type { TaskCheckpoint } from "@myagent/protocol-sdk";
-import { estimateContextTokens } from "../model-pool/context-compaction.js";
-import { sensitiveMemoryReason } from "../system/memory-privacy.js";
+import { estimateContextTokens } from "../context/compaction.js";
+import { sensitiveMemoryReason } from "../memory/privacy.js";
 
 /** Transport projection, not a new store. Only task_checkpoints owns settled
  * state; historical assistant text and tool labels remain untrusted hints. */

@@ -1,5 +1,5 @@
 import { groupHandoffSnapshot, groupWorkerScope } from "./group-handoff.js";
-import { sensitiveMemoryReason } from "./memory-privacy.js";
+import { sensitiveMemoryReason } from "../memory/privacy.js";
 import { randomUUID } from "node:crypto";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";

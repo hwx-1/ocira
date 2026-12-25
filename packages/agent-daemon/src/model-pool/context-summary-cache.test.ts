@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { compactContext, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
-import { ContextSummaryCache } from "./context-summary-cache.js";
+import { compactContext, estimateContextTokens, type ContextMessage } from "../context/compaction.js";
+import { ContextSummaryCache } from "../context/summary-cache.js";
 
 function longChat(): ContextMessage[] {
   return Array.from({ length: 91 }, (_, i) => ({

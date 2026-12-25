@@ -85,7 +85,7 @@ it("rolls back checkpoint completion with the event and never transfers a pendin
 
 it("binds read-only pages to one live attempt and its historical host receipts, never another scope", async () => {
   const { createTaskHistoryReader } = await import("./task-history-reader.js");
-  const { estimateContextTokens } = await import("../model-pool/context-compaction.js");
+  const { estimateContextTokens } = await import("../context/compaction.js");
   const id = "archive";
   let attemptId = create(id);
   for (let round = 1; round <= 9; round++) {

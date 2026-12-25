@@ -1,8 +1,17 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { BotExpertSelection } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import type { BotRow } from "../db/sqlite.js";
+import { cloudSession } from "./cloud-session.js";
+
+export function botCloudOwner(): string | null {
+  const { linked, cloudUrl, userId } = cloudSession.status();
+  return linked && cloudUrl && userId
+    ? createHash("sha256").update(JSON.stringify([cloudUrl, userId])).digest("hex")
+    : null;
+}
 
 export interface BotMetaFile {
   id: string;

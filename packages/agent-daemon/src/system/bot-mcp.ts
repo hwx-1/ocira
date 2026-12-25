@@ -9,8 +9,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BotMcpServerConfig, SaveBotMcpServerInput } from "@myagent/protocol-sdk";
 import type { BotRow } from "../db/sqlite.js";
-import { assertNoSecretInMemory } from "./memory-privacy.js";
-import { resolveBotDirectory } from "./bot-store.js";
+import { assertNoSecretInMemory } from "../memory/privacy.js";
+import { resolveBotDirectory } from "./bot-directory.js";
 
 export const MAX_MCP_SERVERS_PER_BOT = 16;
 
@@ -148,13 +148,26 @@ export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: st
   return true;
 }
 
-/** 供 Bot 系统提示词感知其专属已启用 MCP 工具清单（只读摘要）。 */
-export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): string {
-  const enabled = listBotMcpServers(bot).filter((item) => item.enabled);
-  if (enabled.length === 0) return "";
-  const lines = enabled.map((item) => {
-    const target = item.transport === "http" ? item.url : [item.command, ...(item.args ?? [])].filter(Boolean).join(" ");
-    return `- **${item.name}** (${item.transport}): ${item.description || target}`;
+/** The file can be edited outside the UI. Validate again at the process boundary. */
+export function listRunnableBotMcpServers(bot: Pick<BotRow, "id" | "directory">): BotMcpServerConfig[] {
+  return listBotMcpServers(bot).slice(0, MAX_MCP_SERVERS_PER_BOT).flatMap(item => {
+    if (item.enabled !== true || item.transport !== "stdio" || !/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.id)) return [];
+    try {
+      const config = validateServerInput({ ...item, botId: bot.id });
+      if (config.args.some(arg => arg.includes("\0"))) return [];
+      return [{ id: item.id, ...config, createdAt: item.createdAt, updatedAt: item.updatedAt }];
+    } catch {
+      return [];
+    }
   });
-  return `【Bot 专属 MCP 工具（mcp.json）】\n${lines.join("\n")}`;
+}
+
+export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): string {
+  const enabled = listBotMcpServers(bot).filter(item => item.enabled === true).slice(0, MAX_MCP_SERVERS_PER_BOT);
+  if (!enabled.length) return "";
+  const lines = enabled.map(item => JSON.stringify({
+    name: String(item.name).slice(0, 64),
+    status: item.transport === "stdio" ? "本机任务按需审批连接" : "仅保存配置，暂不支持 HTTP 连接"
+  }));
+  return ["【Bot 专属 MCP 配置】仅供参考。以当前工具列表为准，只有提供 bot_mcp_connect 时才能请求连接。", ...lines].join("\n");
 }

@@ -54,6 +54,7 @@ process.stdin.on("data", async (chunk) => {
           pid: process.pid,
           presentSensitiveKeys: sensitiveKeys.filter((key) => process.env[key] !== undefined),
           visible: process.env.PROVIDER_TEST_VISIBLE,
+          sample: fs.readFileSync(message.params.sample, "utf8"),
           modelInvoke,
           sessionRead,
           cloudFile

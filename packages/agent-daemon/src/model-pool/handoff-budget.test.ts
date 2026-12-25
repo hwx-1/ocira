@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CoreMessage } from "ai";
-import { budgetGroupHandoff, handoffWindow, HandoffBudgetError } from "./handoff-budget.js";
-import { estimateContextTokens } from "./context-compaction.js";
+import { budgetGroupHandoff, handoffWindow, HandoffBudgetError } from "../context/handoff-budget.js";
+import { estimateContextTokens } from "../context/compaction.js";
 
 const core = '<ocira-group-handoff>{"group":"g","version":27,"contract":"use HTTP 201"}</ocira-group-handoff>';
 const question: CoreMessage = { role: "user", content: "现在轮到谁？" };

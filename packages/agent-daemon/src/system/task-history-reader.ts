@@ -1,9 +1,9 @@
 import { tool } from "ai";
 import { z } from "zod";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
-import { estimateContextTokens } from "../model-pool/context-compaction.js";
+import { estimateContextTokens } from "../context/compaction.js";
 import { checkpointFacts, RECENT_TURNS } from "../orchestrator/turn-checkpoint.js";
-import { sensitiveMemoryReason } from "./memory-privacy.js";
+import { sensitiveMemoryReason } from "../memory/privacy.js";
 import { readCheckpoint } from "./task-checkpoint.js";
 
 const PAST = new Set(["completed", "failed", "cancelled", "interrupted", "waiting_input"]);

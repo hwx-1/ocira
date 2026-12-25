@@ -18,7 +18,7 @@ import type {
   SaveBotConnectorInput
 } from "@myagent/protocol-sdk";
 import type { BotRow } from "../db/sqlite.js";
-import { resolveBotDirectory } from "./bot-store.js";
+import { resolveBotDirectory } from "./bot-directory.js";
 
 export const MAX_CONNECTORS_PER_BOT = 12;
 const EXTERNAL_EVENT_CLIP = 4_096;

@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { DynamicToolRegistry, jsonSchemaToZod } from "./tool-registry.js";
 
 describe("DynamicToolRegistry", () => {
+  it("keeps nested required fields, integer bounds and additionalProperties", () => {
+    const schema = jsonSchemaToZod({ type: "object", required: ["jobs"], properties: {
+      jobs: { type: "array", minItems: 1, items: { type: "object", required: ["count"], additionalProperties: false,
+        properties: { count: { type: "integer", minimum: 1 } } } }
+    } });
+    expect(schema.safeParse({ jobs: [{ count: 1 }] }).success).toBe(true);
+    for (const jobs of [[], [{}], [{ count: 1.5 }], [{ count: 0 }], [{ count: 1, extra: 2 }]]) {
+      expect(schema.safeParse({ jobs }).success).toBe(false);
+    }
+  });
+
   it("注册来源限定工具并转换为 AI SDK 工具，停用插件可整体移除", async () => {
     const registry = new DynamicToolRegistry();
     registry.register({

@@ -352,6 +352,32 @@ describe("workspace-types task timeline reducer", () => {
     expect(getFinalAnswer(detail, 2)).toBe("已改完。");
   });
 
+  it("keeps an answer pending until host settlement and ignores replaced attempts", () => {
+    let detail = applyTaskEvent(emptyDetail(true), { seq: 1, type: "task.started", round: 1, attemptId: "live" });
+    const proposal = { type: "task.final_answer", round: 1, status: "completed", finalAnswer: "draft", attemptId: "live" };
+    detail = applyTaskEvent(detail, { ...proposal, seq: 2 });
+    expect(detail.finalAnswers?.[1]?.status).toBe("pending");
+    detail = applyTaskEvent(detail, { ...proposal, type: "task.finished", seq: 3, attemptId: "old", status: "failed" });
+    expect(detail.finished).toBeUndefined();
+    detail = applyTaskEvent(detail, { ...proposal, type: "task.round_settled", seq: 4, status: "failed" });
+    expect(detail.finished).toBeUndefined();
+    expect(detail.finalAnswers?.[1]?.status).toBe("failed");
+    detail = applyTaskEvent(detail, { ...proposal, seq: 5 });
+    expect(detail.finalAnswers?.[1]?.status).toBe("failed");
+  });
+
+  it("uses the host settlement for live and replayed answers after a failed check", () => {
+    const answer = { seq: 1, type: "task.final_answer", round: 1, status: "completed", finalAnswer: "draft", sourceNodeId: "n" };
+    const terminal = { seq: 2, type: "task.finished", round: 1, status: "failed", finalAnswer: "checks failed" };
+    const draft = applyTaskEvent(emptyDetail(true), answer);
+    const live = applyTaskEvent(draft, terminal);
+    expect(live.finalAnswers?.[1]).toEqual({ round: 1, text: "checks failed", status: "failed", sourceNodeId: "n" });
+    expect(applyTaskEvent(emptyDetail(true), terminal).finalAnswers?.[1]?.status).toBe("failed");
+    expect(applyTaskEvent(live, { ...answer, seq: 3 }).finalAnswers).toEqual(live.finalAnswers);
+    expect(applyTaskEvent(draft, { ...terminal, finalAnswer: "" }).finalAnswers?.[1])
+      .toMatchObject({ text: "draft", status: "failed" });
+  });
+
   it("falls back to the terminal finalAnswer copy for daemons without task.final_answer", () => {
     const detail = applyTaskEvent(emptyDetail(true), {
       seq: 7, type: "task.finished", status: "completed", round: 1, finalAnswer: "已完成修复。[VERIFY_PASSED]"

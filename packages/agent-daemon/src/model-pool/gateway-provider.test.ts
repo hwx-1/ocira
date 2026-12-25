@@ -61,8 +61,8 @@ vi.mock("../system/cloud-session.js", () => ({
 }));
 
 import * as cli from "./local-cli-runner.js";
-import { TurnTiming } from "./turn-timing.js";
-import { estimateContextTokens, isContextBudgetError } from "./context-compaction.js";
+import { TurnTiming } from "../context/turn-timing.js";
+import { estimateContextTokens, isContextBudgetError } from "../context/compaction.js";
 import { ModelPoolGateway, sanitizeModelToolNames } from "./gateway.js";
 import { buildTurnConversationMessages } from "../orchestrator/turn-history.js";
 

@@ -13,7 +13,7 @@ process.env.DAEMON_DB_PATH = path.join(home, "worker.db");
  * 这里直接驱动真实 createWorkerAndLaunch，仅截断 launchTask 与 Git 副作用。
  */
 test("worker 计划任务延迟 worktree，批准后回写 task/worker", async () => {
-  const { DaemonControlHub } = await import("../transport/ws-server.js");
+  const { createTestRuntime } = await import("../testing/daemon-runtime.js");
   const { daemonDb } = await import("../db/sqlite.js");
   const worktree = await import("../sandbox/git-worktree.js");
 
@@ -27,19 +27,11 @@ test("worker 计划任务延迟 worktree，批准后回写 task/worker", async (
   }));
 
   const launchTask = vi.fn((..._args: unknown[]) => "accepted" as const);
-  const fake = {
-    launchTask,
-    emit: vi.fn(),
-    emitWorkerStatus: vi.fn(),
-    workerView: vi.fn(() => ({})),
-    workerCurrentInstruction: new Map(),
-    groupTasks: new Map()
-  };
-  const createWorkerAndLaunch = (DaemonControlHub.prototype as unknown as {
-    createWorkerAndLaunch: (this: unknown, params: Record<string, unknown>) => { workerId: string; taskId: string };
-  }).createWorkerAndLaunch;
-
-  const dispatched = createWorkerAndLaunch.call(fake, {
+  const hub = createTestRuntime();
+  Object.assign(hub.events, { broadcast: vi.fn(), emit: vi.fn() });
+  Object.assign(hub.workers, { emitWorkerStatus: vi.fn(), workerView: vi.fn() });
+  hub.tasks.lifecycle.launchTask = launchTask;
+  const dispatched = hub.tasks.workers.createWorkerAndLaunch({
     projectPath: project,
     prompt: "实现并验证",
     effectivePrompt: "实现并验证",
@@ -54,18 +46,13 @@ test("worker 计划任务延迟 worktree，批准后回写 task/worker", async (
   assert.equal(task?.requirePlanApproval, 1);
   assert.equal(launchTask.mock.calls[0][2], project, "批准前先以原项目目录规划");
 
-  // 模拟 orchestrator reviewPlan 通过后的 prepareExecution 行为（ws-server 构造参数中的同一逻辑）。
   const approvedInfo = { worktreePath: path.join(home, "wt"), branch: "myagent/task", baseRef: "abc" };
   createWorktree.mockReturnValue({ ...approvedInfo, repoRoot: project });
-  const prepare = async (taskId: string) => {
-    const current = daemonDb.getTask(taskId);
-    if (!current || current.isolation !== "worktree" || current.worktreePath) return;
-    const info = createWorktree(current.workspacePath, current.workerId ?? taskId);
-    daemonDb.attachTaskWorktree(taskId, info);
-    if (current.workerId) daemonDb.attachWorkerWorktree(current.workerId, info);
-    return { workspaceRoot: info.worktreePath };
-  };
-  const prepared = await prepare(dispatched.taskId);
+  const prepare = () => hub.tasks.preparation.prepareExecution({
+    taskId: dispatched.taskId, workspaceRoot: project, extraRoots: []
+  });
+  const prepared = await prepare();
+  await prepare(); // Re-entering after approval must reuse the attached checkout.
   assert.equal(prepared?.workspaceRoot, approvedInfo.worktreePath);
   assert.equal(createWorktree.mock.calls.length, 1);
   assert.equal(daemonDb.getTask(dispatched.taskId)?.worktreePath, approvedInfo.worktreePath);

@@ -1,8 +1,9 @@
+import { priorTurnRecords } from "./turn-records.js";
 import type { CoreMessage } from "ai";
 import type { TaskCheckpoint } from "@myagent/protocol-sdk";
 import { archivedIndex, historicalLimits, RECENT_TURNS, type ArchivedTurn as TurnBucket } from "./turn-checkpoint.js";
 import type { TaskTranscriptEntry } from "../db/sqlite.js";
-import { isTaskHistoryMessage, keepTaskHistoryMessage } from "../model-pool/context-history-projection.js";
+import { isTaskHistoryMessage, keepTaskHistoryMessage } from "../context/history-projection.js";
 
 function excerptHeadTail(text: string, limit: number): string {
   const trimmed = text.trim();
@@ -44,15 +45,8 @@ export function buildTurnConversationMessages(params: {
 }): CoreMessage[] {
   const { originalPrompt, transcript, events, currentRound, currentPrompt, currentTurnPrefix } = params;
   const buckets = new Map<number, TurnBucket>();
-  const failures = new Map<number, string>();
-  const decisions = new Set<number>();
-  const statuses = new Map<number, string>();
-  for (const { event } of events) {
-    if (event.type !== "task.finished" || typeof event.round !== "number" || event.round >= currentRound) continue;
-    if (typeof event.status === "string") statuses.set(event.round, event.status);
-    if (event.status === "failed" && typeof event.error === "string" && event.error.trim()) failures.set(event.round, event.error.trim());
-    if (event.status === "waiting_input") decisions.add(event.round);
-  }
+  const { turns, nodes, settled: statuses, failures, feedback: rejectedFeedback } =
+    priorTurnRecords(originalPrompt, events, currentRound, transcript);
   const ensure = (round: number): TurnBucket => {
     let bucket = buckets.get(round);
     if (!bucket) {
@@ -62,79 +56,37 @@ export function buildTurnConversationMessages(params: {
     return bucket;
   };
 
-  // 1. 优先用结构化 transcript
-  const priorTranscript = transcript.filter((entry) => entry.round < currentRound);
-  if (priorTranscript.length > 0) {
-    for (const entry of priorTranscript) {
-      const bucket = ensure(entry.round);
-      if (entry.role === "user") {
-        bucket.user = bucket.user ? `${bucket.user}\n${entry.content}` : entry.content;
-      } else {
-        bucket.transcriptCount = (bucket.transcriptCount ?? 0) + 1;
-        bucket.status = statuses.get(entry.round) ?? entry.status ?? bucket.status;
-        if (entry.toolSummary?.trim()) bucket.toolSummaries.push(entry.toolSummary.trim());
-        const body = entry.content.trim();
-        if (!body) continue;
-        // A failed run may have streamed a long partial answer. Without a
-        // separate host-authored failure receipt, don't guess which text to keep.
-        const failure = failures.get(entry.round);
-        if (entry.status === "failed") {
-          bucket.failedNotes.push(failure ?? body);
-          if (failure && body !== failure && body !== `执行失败：${failure}`) bucket.assistantParts.push(body);
-        } else if (entry.status === "completed" && !decisions.has(entry.round)) bucket.assistantParts.push(body);
-        else bucket.fixedAssistantParts.push(body);
-      }
-    }
-  } else if (currentRound > 1) {
-    // 2. 兼容旧任务：从 task_events 重建分轮 user / assistant
-    ensure(1).user = originalPrompt;
-    let activeRound = 1;
-    const nodeText = new Map<string, { round: number; status: string; title: string; output: string; failure: string }>();
-    for (const { event: e } of events) {
-      if (e.type === "task.follow_up") {
-        const r = Number(e.round ?? activeRound + 1);
-        if (r >= currentRound) break;
-        activeRound = r;
-        ensure(r).user = String(e.prompt ?? "");
-      } else if (e.type === "dag.node_update") {
-        const id = String(e.nodeId ?? "");
-        if (!id || /^(?:r\d+_)?(?:planner|summary|orchestrator-.*)$/.test(id)) continue;
-        const node = nodeText.get(id) ?? { round: activeRound, status: "pending", title: id, output: "", failure: "" };
-        if (typeof e.title === "string" && e.title) node.title = e.title;
-        if (typeof e.status === "string") node.status = e.status;
-        if (typeof e.outputChunk === "string") {
-          if (e.chunkKind !== "status") node.output += e.outputChunk;
-          else if (e.status === "failed") node.failure += e.outputChunk;
-        }
-        nodeText.set(id, node);
-      }
-    }
-    for (const node of nodeText.values()) {
-      if (node.round >= currentRound) continue;
-      const bucket = ensure(node.round);
-      bucket.status = statuses.get(node.round) ?? node.status;
-      const body = node.output.trim();
-      if (node.status === "failed") {
-        const failure = node.failure.trim() || failures.get(node.round);
-        if (failure || body) bucket.failedNotes.push(`${node.title}: ${failure ?? body}`);
-        if (failure && body) bucket.assistantParts.push(body);
-      } else if (body) {
-        if (node.status === "completed" && !decisions.has(node.round)) bucket.assistantParts.push(body);
-        else bucket.fixedAssistantParts.push(body);
-      }
-    }
+  for (const turn of turns) ensure(turn.round).user = turn.user;
+  for (const entry of transcript) {
+    if (entry.round >= currentRound || entry.role !== "assistant") continue;
+    const bucket = ensure(entry.round);
+    bucket.transcriptCount = (bucket.transcriptCount ?? 0) + 1;
+    bucket.status = statuses.get(entry.round) ?? entry.status ?? bucket.status;
+    if (entry.toolSummary?.trim()) bucket.toolSummaries.push(entry.toolSummary.trim());
+    const body = entry.content.trim();
+    if (!body) continue;
+    // A failed run may have streamed a long partial answer. Without a
+    // separate host-authored failure receipt, don't guess which text to keep.
+    const failure = failures.get(entry.round);
+    if (entry.status === "failed") {
+      bucket.failedNotes.push(failure ?? body);
+      if (failure && body !== failure && body !== `执行失败：${failure}`) bucket.assistantParts.push(body);
+    } else if (entry.status === "completed" && statuses.get(entry.round) !== "waiting_input") bucket.assistantParts.push(body);
+    else bucket.fixedAssistantParts.push(body);
   }
-
-  // 收集此前拒绝的审批/审阅意见，作为用户反馈参考
-  const rejectedFeedback: string[] = [];
-  for (const { event: e } of events) {
-    if (
-      (e.type === "approval.resolved" || e.type === "plan.review_resolved") &&
-      e.approved === false &&
-      typeof e.feedback === "string" &&
-      e.feedback.trim()
-    ) {
-      rejectedFeedback.push(e.feedback.trim());
+  // Mixed legacy and structured histories fall back one round at a time.
+  for (const node of nodes.values()) {
+    if (buckets.get(node.round)?.transcriptCount) continue;
+    const bucket = ensure(node.round);
+    bucket.status = statuses.get(node.round) ?? node.status;
+    const body = node.output.trim();
+    if (node.status === "failed") {
+      const failure = node.failure?.trim() || failures.get(node.round);
+      if (failure || body) bucket.failedNotes.push(`${node.title}: ${failure ?? body}`);
+      if (failure && body) bucket.assistantParts.push(body);
+    } else if (body) {
+      if (node.status === "completed" && statuses.get(node.round) !== "waiting_input") bucket.assistantParts.push(body);
+      else bucket.fixedAssistantParts.push(body);
     }
   }
 
@@ -168,6 +120,7 @@ export function buildTurnConversationMessages(params: {
       messages.push({ role: "assistant", content: archivedIndex(archived, params.currentRequest ?? currentPrompt, params.checkpoint) });
     }
     if (bucket.user?.trim()) {
+      if (messages.at(-1)?.role === "user") messages.push({ role: "assistant", content: "（无已记录答复。）" });
       messages.push({ role: "user", content: bucket.user });
     }
     const assistantBudget = r === latestValidAssistantRound ? 14_000 : 2_500;

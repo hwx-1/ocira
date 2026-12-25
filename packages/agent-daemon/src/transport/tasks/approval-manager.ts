@@ -1,0 +1,435 @@
+import { randomUUID } from "node:crypto";
+import type { EngineSettings } from "@myagent/protocol-sdk";
+import { namedAgentOwner } from "../named-agent-runtime.js";
+import { daemonDb, type TaskRow } from "../../db/sqlite.js";
+import { modelPool } from "../../model-pool/gateway.js";
+import type { ApprovalDecision } from "../../sandbox/approvals.js";
+import { pendingAttemptId } from "../../system/task-settlement.js";
+import { notifyDesktop } from "../../system/notify.js";
+import { decideApproval, fullAccessAutoApproval } from "../../sandbox/policy.js";
+import { sameTerminalProfile } from "../../sandbox/terminal-isolation.js";
+import type { ComputerActionType } from "../../sandbox/computer-use.js";
+import { historySync } from "../../system/history-sync.js";
+import { engineSettings } from "../../system/settings.js";
+import { persistBotApproval, botRequiresManualApproval } from "../../system/bot-runtime.js";
+import { recordBotReminder } from "../../system/bot-reminders.js";
+import { guardianDecision, reviewWithGuardian } from "../../sandbox/guardian-review.js";
+import { reviewLocalApproval } from "../../sandbox/approval-reviewer.js";
+import { checkForTask, validateCheckTask } from "../../system/github-check.js";
+import type { TaskRoutes } from "./rpc.js";
+import type { TaskRuntime } from "./task-runtime.js";
+import type { TaskHost } from "./task-host.js";
+import type { DagEngineHooks } from "../../orchestrator/dag-engine.js";
+
+export const TERMINAL_PROFILE_CHANGED = "policy:terminal-profile-changed";
+
+interface PendingApproval {
+  resolve: (decision: ApprovalDecision) => void;
+  /** Only a live built-in tool can supply this proof. Never reconstructed from persisted payloads. */
+  canResumeLocally?: () => boolean;
+  terminalProfile?: EngineSettings["sandbox"];
+  taskId: string;
+  planRound?: number;
+  localOnly?: boolean;
+  invalidated?: string;
+  timer?: NodeJS.Timeout;
+}
+
+function recordApprovalChange(taskId: string, events: Record<string, unknown>[], change: () => void) {
+  return daemonDb.db.transaction(() => {
+    change();
+    const update = persistBotApproval(taskId, String(events[0].type));
+    const remind = update && events[0].type === "approval.required";
+    const stored = events.map(value => {
+      const event = remind ? { ...value, botReminder: true } : value;
+      return { event, seq: daemonDb.appendTaskEvent(taskId, event) };
+    });
+    if (remind && typeof events[0].approvalId === "string") {
+      // plan.review_required is a companion event for the same decision, not another alert.
+      recordBotReminder(update.runId, taskId, stored[0].seq, events[0].approvalId);
+    }
+    return { stored, update };
+  })();
+}
+
+export class ApprovalManager {
+  constructor(
+    private readonly host: Pick<TaskHost, "broadcast" | "emit" | "hasOnlineClients">,
+    private readonly tasks: Pick<TaskRuntime, "state">
+  ) {}
+
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+
+  isDesktopAttempt(task: TaskRow | undefined, signal?: AbortSignal, allowDelegated = false): boolean {
+    if (!task || task.status !== "running" || task.archivedAt || task.botId || task.workerId ||
+        task.groupId || task.parentTaskId || task.untrustedEvent || !signal || signal.aborted) return false;
+    const entry = this.tasks.state.activeTasks.get(task.id);
+    if (!entry?.externalOutput || entry.controller.signal.aborted || entry.delegationOwner !== namedAgentOwner()) return false;
+    return (entry.controller.signal === signal || allowDelegated && this.tasks.state.delegatedSignals.get(signal) === entry.controller.signal)
+      && entry.attemptId === pendingAttemptId(task.id);
+  }
+
+  /**
+   * 本机可信工作区任务：包括普通桌面任务，以及本机发起、未携带不可信事件且未强制人工审批的群聊 / Bot 交互任务。
+   * 仅用于工作区/worktree 内的权限预设（只读 / 工作区可写 / 完全访问）；越界外部输出仍只允许 isDesktopAttempt。
+   */
+  isTrustedLocalWorkspaceAttempt(task: TaskRow | undefined, signal?: AbortSignal, allowDelegated = false): boolean {
+    if (this.isDesktopAttempt(task, signal, allowDelegated)) return true;
+    if (!task || task.status !== "running" || task.archivedAt || task.untrustedEvent ||
+        botRequiresManualApproval(task) || !(task.botId || task.groupId) || !signal || signal.aborted) {
+      return false;
+    }
+    const entry = this.tasks.state.activeTasks.get(task.id);
+    if (!entry?.localWorkspace || entry.controller.signal.aborted || entry.delegationOwner !== namedAgentOwner()) return false;
+    return (entry.controller.signal === signal || allowDelegated && this.tasks.state.delegatedSignals.get(signal) === entry.controller.signal)
+      && entry.attemptId === pendingAttemptId(task.id);
+  }
+
+  public async requestApproval(params: {
+    /** 调用方需要在广播前关联计划等业务对象时可指定；普通审批自动生成 */
+    approvalId?: string;
+    taskId: string;
+    riskLevel: "medium" | "high";
+    actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input" | "terminal.complete" | "plan.review" | "mcp.tool" | "computer.session" | ComputerActionType;
+    summary: string;
+    payload: { command?: string; filePath?: string; policyPath?: string; unifiedDiff?: string; [key: string]: unknown };
+    readOnlyMcp?: boolean;
+    requireHuman?: boolean;
+    desktopOnly?: boolean;
+  }, signal?: AbortSignal, localOrigin?: "shell" | "file", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
+    if (signal?.aborted) return Promise.resolve({ approved: false });
+    const approvalId = params.approvalId ?? `app_${randomUUID().slice(0, 8)}`;
+    const create = () => daemonDb.createApproval({
+      id: approvalId,
+      taskId: params.taskId,
+      attemptId: this.tasks.state.activeTasks.get(params.taskId)?.attemptId,
+      actionType: params.actionType,
+      summary: params.summary,
+      payload: params.payload
+    });
+
+    const task = daemonDb.getTask(params.taskId);
+    const localOnly = localOrigin === "file" && params.actionType === "fs.writeFile" && params.payload.externalOutput === true;
+    const trustedDesktop = this.isDesktopAttempt(task, signal, !localOnly);
+    const trustedLocalWorkspace = localOnly ? trustedDesktop : this.isTrustedLocalWorkspaceAttempt(task, signal, true);
+    const request = {
+      actionType: params.actionType,
+      command: params.payload.command,
+      filePath: params.payload.policyPath,
+      readOnlyMcp: params.readOnlyMcp,
+      localOrigin: trustedLocalWorkspace ? localOrigin : undefined,
+      shellConfined: localOrigin === "shell" && shellConfined,
+      externalOutput: localOnly,
+      requireHuman: params.requireHuman || botRequiresManualApproval(task)
+    };
+    const outcome = decideApproval(request);
+    const reviewSettings = engineSettings.get();
+    const reviewAttempt = this.tasks.state.activeTasks.get(params.taskId);
+    const terminalReview = localOrigin === "shell" && guardianTerminal === true && Boolean(reviewAttempt?.externalOutput &&
+      reviewAttempt.controller.signal === signal && reviewAttempt.delegationOwner === namedAgentOwner());
+    const reviewTarget = terminalReview ? params.payload.command : params.payload.policyPath;
+    const eligible = outcome.decision === "ask" && (localOrigin === "file" || terminalReview) && reviewLocalApproval(reviewSettings, {
+      actionType: params.actionType,
+      trustedDesktop,
+      requiresHuman: Boolean(params.requireHuman || task?.requirePlanApproval),
+      externalOutput: localOnly,
+      target: params.payload.policyPath,
+      confinedTerminal: terminalReview,
+      command: params.payload.command,
+      newTextBytes
+    });
+    let reviewed = false;
+    if (eligible && task) {
+      const round = daemonDb.getTaskRound(task.id, task.round);
+      const model = round?.modelSelection;
+      // Use only the exact existing API endpoint. No local CLI or fallback
+      // provider may receive this data; default and legacy opt-ins stay manual.
+      if (model?.endpointId && model.source === "official" && round?.rawPrompt && !round.attachmentIds.length) {
+        const recordReview = (event: Record<string, unknown>, change: () => void) => {
+          const { stored, update } = recordApprovalChange(params.taskId, [{
+            taskId: params.taskId, approvalId, reviewer: "codex-guardian",
+            reviewedPath: reviewTarget, round: task.round, ...event
+          }], change);
+          for (const { event, seq } of stored) this.host.broadcast(event, seq);
+          if (update) this.host.emit(update);
+        };
+        // This event contains only the canonical relative path, not the patch
+        // or user prompt; it never enters the interactive approval queue.
+        recordReview({ type: "approval.review_started", reviewStatus: "inProgress" }, () => {});
+        const deadline = AbortSignal.timeout(12_000);
+        const reviewSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+        const verdict = await reviewWithGuardian({
+          userRequest: round.rawPrompt,
+          ...(terminalReview ? { command: params.payload.command ?? "" } : {
+            path: params.payload.policyPath ?? "", patch: params.payload.unifiedDiff ?? ""
+          })
+        }, reviewSignal, async input => (await modelPool.generateStructuredWithFallback({
+          traceId: approvalId, expertId: "system-guardian-review", endpointId: model.endpointId,
+          actualModelName: model.actualModelName, source: "official", strict: true, exactEndpoint: true,
+          schema: guardianDecision, system: input.system, prompt: input.prompt, abortSignal: input.signal
+        })).object);
+        const current = daemonDb.getTask(params.taskId);
+        const invalidated = signal?.aborted || this.tasks.state.activeTasks.get(params.taskId) !== reviewAttempt ||
+          !current || current.status !== "running" || current.round !== task.round || current.archivedAt;
+        if (invalidated || verdict !== "allowed" || engineSettings.get() !== reviewSettings) {
+          const reviewStatus = invalidated ? "aborted" : deadline.aborted ? "timedOut"
+            : verdict === "denied" ? "denied" : "aborted";
+          const reason = reviewStatus === "timedOut" ? "Guardian 审阅超时，未执行"
+            : reviewStatus === "denied" ? "Guardian 未批准此操作"
+            : "Guardian 审阅取消、不可用或权限已变化，未执行";
+          const resolvedBy = `reviewer:guardian-${reviewStatus}`;
+          recordReview({ type: "approval.resolved", approved: false, auto: true, reason, reviewStatus, resolvedBy },
+            () => { create(); daemonDb.resolveApproval(approvalId, false, resolvedBy); });
+          return { approved: false, blockedByPolicy: true, feedback: reason };
+        }
+        reviewed = true;
+      }
+    }
+    // Hard policy denials are never sent as actionable approval cards.
+    if (outcome.decision !== "ask" || reviewed) {
+      const approved = reviewed || outcome.decision === "allow";
+      const resolvedBy = reviewed ? "reviewer:codex-guardian" : outcome.decision === "allow" ? `policy:${outcome.policy}` : "policy:denied";
+      const { stored, update } = recordApprovalChange(params.taskId, [{
+        type: "approval.resolved", approvalId, taskId: params.taskId,
+        approved, auto: true, reason: reviewed ? "Codex Guardian 审阅已批准此操作" : outcome.reason,
+        ...(reviewed && { reviewer: "codex-guardian", reviewedPath: reviewTarget, round: task?.round, reviewStatus: "approved" }), resolvedBy
+      }], () => {
+        create();
+        daemonDb.resolveApproval(approvalId, approved, resolvedBy);
+      });
+      for (const { event, seq } of stored) this.host.broadcast(event, seq);
+      if (update) this.host.emit(update);
+      return Promise.resolve(approved
+        ? { approved: true, ...(localOnly && { autoExternal: true as const }),
+          ...(resolvedBy === "policy:local-auto" && { autoLocal: true as const }),
+          ...(reviewed && (terminalReview ? { reviewedConfinedTerminal: true as const } : { reviewedNewFile: true as const })) }
+        : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
+    }
+
+    const interactive = trustedLocalWorkspace && !request.requireHuman;
+    const localShell = interactive && localOrigin === "shell" && params.actionType === "pty.execCommand";
+    const resumable = localShell && reviewSettings.sandbox.mode === "full-access" ||
+      interactive && localOrigin === "file" && params.actionType === "fs.writeFile";
+    const events: Record<string, unknown>[] = [{ ...params, type: "approval.required", approvalId,
+      ...(resumable && { canResumeWithFullAccess: true }) }];
+    const planRound = params.actionType === "plan.review" ? Number(params.payload.round ?? task?.round ?? 1) : undefined;
+    if (planRound !== undefined) {
+      events.push({ type: "plan.review_required", taskId: params.taskId, approvalId, round: planRound, plan: params.payload.plan });
+    }
+    const { stored, update } = recordApprovalChange(params.taskId, events, create);
+    const decision = new Promise<ApprovalDecision>((resolve) => {
+      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, localOnly: localOnly || params.desktopOnly };
+      if (localShell) pending.terminalProfile = reviewSettings.sandbox;
+      if (resumable) {
+        pending.canResumeLocally = () => {
+          const current = daemonDb.getTask(params.taskId);
+          const stillTrusted = localOnly
+            ? this.isDesktopAttempt(current, signal, false)
+            : this.isTrustedLocalWorkspaceAttempt(current, signal, true);
+          if (this.tasks.state.activeTasks.get(params.taskId) !== reviewAttempt || !stillTrusted
+              || botRequiresManualApproval(current)) return false;
+          if (localOrigin === "shell" && !sameTerminalProfile(reviewSettings.sandbox, engineSettings.get().sandbox)) return false;
+          const next = decideApproval(request);
+          return next.decision === "allow" && next.policy === "local-auto";
+        };
+      }
+      // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策
+      const approvalTimeoutMs = engineSettings.get().approval.timeoutMs;
+      if (params.riskLevel === "medium" && approvalTimeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          console.log(`[Daemon] 审批 ${approvalId} 超时（${approvalTimeoutMs}ms），自动视为拒绝`);
+          this.invalidateApproval(approvalId, "timeout");
+        }, approvalTimeoutMs);
+      }
+      this.pendingApprovals.set(approvalId, pending);
+    });
+    for (const { event, seq } of stored) this.host.broadcast(event, seq);
+    if (update) this.host.emit(update);
+    if (!update && engineSettings.get().notifications.onApprovalNeeded && !this.host.hasOnlineClients()) {
+      notifyDesktop("MyAgent 等待审批", params.summary);
+    }
+    if (!signal) return decision;
+    const onAbort = () => this.invalidateApproval(approvalId, "execution-cancelled");
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    return decision.finally(() => signal.removeEventListener("abort", onAbort));
+  }
+
+  /** A failed database write must not allow a stale prompt to be accepted, or escape a PTY/timeout callback. */
+  invalidateApproval(approvalId: string, reason: string) {
+    const pending = this.pendingApprovals.get(approvalId);
+    if (!pending) return;
+    pending.invalidated = reason;
+    try {
+      this.resolveApproval(approvalId, false, reason);
+    } catch (error) {
+      console.error("[Daemon] 待重新记录已失效的审批", error);
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => this.invalidateApproval(approvalId, reason), 1000);
+      pending.timer.unref();
+    }
+  }
+
+  /** content：逐块接受时由客户端回传的最终文件内容（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的审阅意见 */
+  public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string, feedback?: string) {
+    const pending = this.pendingApprovals.get(approvalId);
+    if (!pending || (approved && pending.invalidated)) return false;
+    const auto = resolvedBy === "policy:local-auto";
+    const withdrawn = resolvedBy === TERMINAL_PROFILE_CHANGED && !approved;
+    if (auto && !pending.canResumeLocally?.()) return false;
+    const events: Record<string, unknown>[] = [{
+      type: "approval.resolved", approvalId, taskId: pending.taskId, approved, reason: resolvedBy,
+      ...(feedback ? { feedback } : {}), ...((auto || withdrawn) && { auto: true }), resolvedBy
+    }];
+    if (pending.planRound !== undefined) {
+      events.push({ type: "plan.review_resolved", taskId: pending.taskId, approvalId,
+        approved, feedback, round: pending.planRound });
+    }
+    const { stored, update } = recordApprovalChange(pending.taskId, events, () => {
+      if (!daemonDb.resolveApproval(approvalId, approved, resolvedBy)) throw new Error("审批已失效");
+    });
+    this.pendingApprovals.delete(approvalId);
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.resolve({
+      approved,
+      ...(approved && !auto && { humanReviewed: true as const }),
+      ...(auto && { autoLocal: true as const, ...(pending.localOnly && { autoExternal: true as const }) }),
+      ...(withdrawn && { blockedByPolicy: true, feedback: "终端沙箱或联网权限已变化，旧命令未执行。仍需执行时请在当前权限下重新发起命令。" }),
+      ...(approved && !pending.localOnly && typeof content === "string" ? { content } : {}),
+      ...(feedback ? { feedback } : {})
+    });
+
+    for (const { event, seq } of stored) this.host.broadcast(event, seq);
+    if (update) this.host.emit(update);
+    return true;
+  }
+
+  // Use durable requests for status views, including immediately after reconnect.
+  hasPending(taskId: string) {
+    return daemonDb.listPendingApprovals().some(approval => approval.taskId === taskId);
+  }
+
+  pendingTaskIds() {
+    return new Set(daemonDb.listPendingApprovals().map(approval => approval.taskId));
+  }
+
+  rejectTask(taskId: string, reason: string) {
+    for (const [approvalId, pending] of this.pendingApprovals) {
+      if (pending.taskId === taskId) this.resolveApproval(approvalId, false, reason);
+    }
+  }
+
+  invalidateTask(taskId: string, reason: string) {
+    for (const [approvalId, pending] of this.pendingApprovals) {
+      if (pending.taskId === taskId) this.invalidateApproval(approvalId, reason);
+    }
+  }
+
+  onSettingsChanged(settings: EngineSettings) {
+    // The terminal adapter will not launch a command reviewed under a different
+    // sandbox or network boundary. Withdraw that obsolete request without running it.
+    for (const [approvalId, pending] of this.pendingApprovals) {
+      if (pending.terminalProfile && !sameTerminalProfile(pending.terminalProfile, settings.sandbox)) {
+        this.invalidateApproval(approvalId, TERMINAL_PROFILE_CHANGED);
+      }
+    }
+  }
+
+  validateResume(params: Record<string, unknown>, clientOwner: () => string | undefined) {
+    const patch = params.patch as { sandbox?: { mode?: unknown }; approval?: { policy?: unknown } } | undefined;
+    const resumeIds = new Set<string>();
+    if (params.resumeTaskId !== undefined || params.resumeTaskIds !== undefined || params.resumeScope !== undefined) {
+      if (!clientOwner() || params.replace || patch?.sandbox?.mode !== "full-access" ||
+          patch.approval?.policy !== "local-auto") {
+        throw new Error("仅可在本机对话确认开启完全访问时继续本轮操作");
+      }
+      if (params.resumeTaskId !== undefined) {
+        if (typeof params.resumeTaskId !== "string" || !params.resumeTaskId ||
+            params.resumeTaskIds !== undefined || params.resumeScope !== undefined) {
+          throw new Error("请指定单个任务或当前对话");
+        }
+        resumeIds.add(params.resumeTaskId);
+      } else {
+        const scope = params.resumeScope as { kind?: unknown; id?: unknown } | undefined;
+        if (!Array.isArray(params.resumeTaskIds) || !params.resumeTaskIds.length ||
+            (scope?.kind !== "chat" && scope?.kind !== "group") || typeof scope.id !== "string" || !scope.id) {
+          throw new Error("批量继续操作需要指定当前对话");
+        }
+        for (const taskId of params.resumeTaskIds) {
+          if (typeof taskId !== "string" || !taskId || !daemonDb.taskInConversation(taskId, scope.kind, scope.id)) {
+            throw new Error("只能继续当前对话的待审批操作");
+          }
+          resumeIds.add(taskId);
+        }
+      }
+    }
+    return resumeIds;
+  }
+
+  resume(resumeIds: Set<string>, settings: EngineSettings) {
+    // Never replay old approvals on startup, import, or a settings file change.
+    if (resumeIds.size > 0 && fullAccessAutoApproval(settings)) {
+      for (const [approvalId, pending] of this.pendingApprovals) {
+        if (resumeIds.has(pending.taskId) && pending.canResumeLocally) {
+          this.resolveApproval(approvalId, true, "policy:local-auto");
+        }
+      }
+    }
+  }
+
+  readonly reviewPlan: NonNullable<DagEngineHooks["reviewPlan"]> = async ({ taskId, round, plan, abortSignal }) => {
+    const task = daemonDb.getTask(taskId);
+    if (!task?.requirePlanApproval) return { approved: true };
+    const check = checkForTask(taskId);
+    const scope = check ? `${check.repository}#${check.pullNumber} · ${check.headSha.slice(0, 10)} · ` : "";
+    const approvalId = `plan_${randomUUID().slice(0, 8)}`;
+    const decisionPromise = this.requestApproval({
+      approvalId,
+      taskId,
+      riskLevel: "high",
+      actionType: "plan.review",
+      summary: `${scope}第 ${round} 轮执行计划待批准：${plan.goalSummary}`,
+      payload: { plan, round, ...(check && { gitHubCheck: check }) }
+    });
+    const onAbort = () => this.invalidateApproval(approvalId, "task-cancelled");
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+    if (abortSignal?.aborted) onAbort();
+    try {
+      const decision = await decisionPromise;
+      return { approved: decision.approved, feedback: decision.feedback };
+    } finally {
+      abortSignal?.removeEventListener("abort", onAbort);
+    }
+  };
+
+  readonly routes: TaskRoutes = {
+    "approval.resolve": async ({ params, remote, stdio, reply }) => {
+      if (typeof params.approved !== "boolean") throw new Error("审批决定必须为布尔值");
+      const pending = this.pendingApprovals.get(String(params.approvalId));
+      if (pending?.localOnly && (!stdio || remote)) {
+        throw new Error("此操作只能在本机桌面端确认");
+      }
+      const approval = params.approved && daemonDb.getApproval(String(params.approvalId));
+      // Plans are checked in prepareExecution so a stale plan stops the task before any project hook runs.
+      if (approval && approval.status === "pending" && approval.actionType !== "plan.review" && checkForTask(approval.taskId)) {
+        await validateCheckTask(approval.taskId);
+      }
+      const ok = this.resolveApproval(
+        String(params.approvalId),
+        params.approved,
+        "client",
+        typeof params.content === "string" ? params.content : undefined,
+        typeof params.feedback === "string" ? params.feedback : undefined
+      );
+      if (ok) historySync.poke();
+      reply({ resolved: ok });
+    },
+    "approval.list": ({ clientOwner, reply }) => {
+      // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
+      const approvals = daemonDb.listPendingApprovals();
+      reply(clientOwner() ? approvals.map(item =>
+        this.pendingApprovals.get(item.approvalId)?.canResumeLocally ? { ...item, canResumeWithFullAccess: true } : item)
+        : approvals.filter(item => !this.pendingApprovals.get(item.approvalId)?.localOnly));
+    }
+  };
+}

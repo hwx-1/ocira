@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { TurnTiming, timing } from "./turn-timing.js";
+import { TurnTiming, timing } from "../context/turn-timing.js";
 
 describe("turn timing (local numeric diagnostics only)", () => {
   it("isolates overlapping answers and never stores provider metadata", async () => {

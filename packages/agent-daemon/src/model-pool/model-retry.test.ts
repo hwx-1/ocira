@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LanguageModelV1 } from "ai";
 import { ModelRetryBudget, ReplayText, retryableFailure } from "./model-retry.js";
-import { TurnTiming } from "./turn-timing.js";
+import { TurnTiming } from "../context/turn-timing.js";
 import { withModelRetries } from "./retrying-model.js";
 
 const { delay } = vi.hoisted(() => ({ delay: vi.fn() }));

@@ -162,7 +162,8 @@ export class ProviderChild {
     const args = [...(this.config.nodeArgs ?? [])];
     if (this.config.enableNodePermissions !== false) {
       const roots = new Set([path.dirname(entry), ...(this.config.readRoots ?? [])]);
-      args.push("--permission", `--allow-fs-read=${[...roots].join(path.delimiter)}`);
+      args.push("--permission");
+      for (const root of roots) args.push("--allow-fs-read=" + root);
       // 默认不开放子进程派生、worker/addons 与写盘；需要这些能力的 Provider 尚未完成授权模型。
     }
     args.push(entry);

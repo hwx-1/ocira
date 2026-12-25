@@ -7,7 +7,7 @@ import {
 import { daemonDb, type GroupMessageRow, type TaskRow } from "../db/sqlite.js";
 import { describeProjectWorkspace } from "./bot-store.js";
 import { formatGroupSoulPrompt } from "./group-soul.js";
-import { assertNoSecretInMemory, sensitiveMemoryReason } from "./memory-privacy.js";
+import { assertNoSecretInMemory, sensitiveMemoryReason } from "../memory/privacy.js";
 
 const beforeEnd = Number.MAX_SAFE_INTEGER;
 const columns = `m.id,m.group_id AS groupId,m.sender,m.bot_id AS botId,m.kind,m.content,

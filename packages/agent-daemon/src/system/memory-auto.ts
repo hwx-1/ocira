@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { daemonDb } from "../db/sqlite.js";
-import { explicitMemoryFrom } from "./memory-capture-policy.js";
+import { explicitMemoryFrom } from "../memory/capture-policy.js";
 import { engineSettings } from "./settings.js";
 import { explicitMemoryRevision } from "./thread-memory.js";
 

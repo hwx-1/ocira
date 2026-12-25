@@ -4,7 +4,7 @@ import {
   memorySummaryFactText, type MemorySummaryInsight
 } from "@myagent/protocol-sdk";
 import { describe, expect, it } from "vitest";
-import { summarizeProjectEvidence as summarize, type SummaryTurn } from "./memory-summary-evidence.js";
+import { summarizeProjectEvidence as summarize, type SummaryTurn } from "../memory/summary/synthesis.js";
 
 const report = "本项目已查明 ContextBudgetError，根因是工具定义过大，修复方式是按需加载工具。";
 const first = "本项目已查明 8K 首轮报错，根因是工具定义过大，修复方式是按需加载工具。";

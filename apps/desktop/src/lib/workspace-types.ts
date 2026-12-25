@@ -1,3 +1,5 @@
+import { proposeRoundAnswer, settleRoundAnswer, type FinalAnswerView } from "./task-answer";
+export type { FinalAnswerView } from "./task-answer";
 /**
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
@@ -230,18 +232,6 @@ export function getFinalAnswer(detail: TaskDetail | undefined, round: number): s
   return entry.text.replace(VERIFY_MARKER_RE, "").trim();
 }
 
-/**
- * 一轮对话的唯一最终答案（对齐 Codex 呈现）：干净 Markdown，已剔除内部编排元信息。
- * 只在收口时下发一次，客户端「替换」而不是追加到节点正文。
- */
-export interface FinalAnswerView {
-  round: number;
-  text: string;
-  status: "completed" | "failed" | "waiting_input";
-  /** 产出该答案的节点（内部字段：只用于渲染时去重，不得展示给用户） */
-  sourceNodeId?: string;
-}
-
 export type TurnEndStatus = Exclude<TaskSummary["status"], "running" | "queued">;
 
 export function turnEndStatus(value: unknown): TurnEndStatus {
@@ -378,6 +368,7 @@ export interface TaskDetail {
   loaded: boolean;
   historyPruned?: boolean;
   finished?: TurnEndStatus;
+  activeAttemptId?: string;
   input?: TaskInput;
   worktree?: WorktreeView;
   swarm?: EphemeralSwarmView;
@@ -412,7 +403,7 @@ function correctStepText(steps: NodeStep[], removeChars: number, text: string): 
 /** 当前对话轮次：首轮 = 1，之后每一条 follow_up 增一轮（与时间线分轮完全一致） */
 function currentRound(detail: TaskDetail): number {
   let round = 1;
-  for (const item of detail.items) if (item.kind === "follow_up") round += 1;
+  for (const item of detail.items) if (item.kind === "follow_up") round = item.round || round + 1;
   return round;
 }
 
@@ -481,6 +472,10 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     nodes: { ...detail.nodes },
     lastSeq: seq !== undefined ? seq : detail.lastSeq
   };
+
+  const attemptId = typeof ev.attemptId === "string" ? ev.attemptId : undefined;
+  const answerEvent = ev.type === "task.final_answer" || ev.type === "task.round_settled" || ev.type === "task.finished";
+  if (answerEvent && attemptId && next.activeAttemptId && attemptId !== next.activeAttemptId) return next;
 
   switch (ev.type) {
     case "dag.plan_created": {
@@ -904,23 +899,30 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "task.round_recalled":
     case "task.turn_edited":
       next.input = undefined;
+      next.activeAttemptId = undefined;
       next.finalAnswers = dropAnswersFrom(next.finalAnswers, ev.round);
       break;
     case "task.final_answer": {
-      // 一轮只下一份答案，按轮次替换（重放/重连不会重复追加，也不会闪烁）
-      const text = typeof ev.finalAnswer === "string" ? ev.finalAnswer.trim() : "";
-      if (!text) break;
+      if (next.finished) break;
       const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
-      const status = ev.status === "failed" || ev.status === "waiting_input" ? ev.status : "completed";
-      const sourceNodeId = typeof ev.sourceNodeId === "string" && ev.sourceNodeId ? ev.sourceNodeId : undefined;
-      next.finalAnswers = { ...(next.finalAnswers ?? {}), [round]: { round, text, status, sourceNodeId } };
+      if (round < currentRound(next)) break;
+      const proposed = proposeRoundAnswer(next.finalAnswers?.[round], round, ev);
+      if (proposed) next.finalAnswers = { ...next.finalAnswers, [round]: proposed };
+      break;
+    }
+    case "task.round_settled": {
+      const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
+      next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, turnEndStatus(ev.status), ev.finalAnswer, attemptId);
+      next.activeAttemptId = undefined;
       break;
     }
     case "task.started":
+      next.activeAttemptId = attemptId;
       next.input = undefined;
       next.finished = undefined;
       break;
     case "task.follow_up": {
+      next.activeAttemptId = undefined;
       next.input = undefined;
       next.computerRound = Number(ev.round ?? currentRound(next) + 1);
       next.items.push({
@@ -1007,14 +1009,9 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const status = turnEndStatus(ev.status);
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
-      // 终态副本（老客户端 / 只回放终态事件）：本轮没有单独的 task.final_answer 时补上
-      const terminalAnswer = typeof ev.finalAnswer === "string" ? ev.finalAnswer.trim() : "";
-      if (terminalAnswer && (status === "completed" || status === "failed" || status === "waiting_input")) {
-        const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
-        if (!next.finalAnswers?.[round]) {
-          next.finalAnswers = { ...(next.finalAnswers ?? {}), [round]: { round, text: terminalAnswer, status } };
-        }
-      }
+      next.activeAttemptId = undefined;
+      const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
+      next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, status, ev.finalAnswer, attemptId);
       // Older recordings may have a terminal event without individual expiry events.
       next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired
         ? { ...item, expired: true } : item);

@@ -1,0 +1,101 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { RpcRequestSchema } from "@myagent/protocol-sdk";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import type { TaskRuntime } from "./task-runtime.js";
+import type { TaskRpcContext } from "./rpc.js";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-task-runtime-"));
+let db: typeof import("../../db/sqlite.js").daemonDb;
+let createTestRuntime: typeof import("../../testing/daemon-runtime.js").createTestRuntime;
+
+beforeAll(async () => {
+  vi.stubEnv("MYAGENT_HOME", home);
+  vi.stubEnv("DAEMON_DB_PATH", path.join(home, "runtime.db"));
+  ({ daemonDb: db } = await import("../../db/sqlite.js"));
+  ({ createTestRuntime } = await import("../../testing/daemon-runtime.js"));
+}, 30_000);
+
+afterAll(() => {
+  db?.db.close();
+  vi.unstubAllEnvs();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+function fixture() {
+  // Use the daemon's actual wiring without opening sockets or starting background services.
+  const keepAwake = { acquire: vi.fn(), release: vi.fn() };
+  const broadcast = vi.fn();
+  const hub = createTestRuntime();
+  Object.assign(hub.terminal, { keepAwake });
+  Object.assign(hub.events, { broadcast, emit: vi.fn() });
+  const runtime: TaskRuntime = hub.tasks;
+  const connection = {};
+  async function call(method: string, params: Record<string, unknown> = {}) {
+    const reply = vi.fn();
+    const rpc: TaskRpcContext = {
+      method, params, connection, stdio: false, remote: false, clientOwner: () => undefined, reply,
+      reviewBotResult: vi.fn()
+    };
+    await runtime.routes.get(method)!(rpc);
+    expect(reply).toHaveBeenCalledTimes(1);
+    return reply.mock.calls[0][0];
+  }
+  return { runtime, keepAwake, broadcast, call };
+}
+
+it("registers exactly the SDK task, Run, approval, worktree and distributed queue methods", () => {
+  const { runtime } = fixture();
+  const methods = RpcRequestSchema.shape.method.options.filter(method =>
+    /^(task|run|approval|worktree|queue\.distributed)\./.test(method));
+  expect([...runtime.routes.keys()].sort()).toEqual(methods.sort());
+});
+
+it("cancels a queued attempt once, rejects its pending approval and returns the slot without dispatch", async () => {
+  const { runtime, keepAwake, broadcast, call } = fixture();
+  const other = fixture();
+  const taskId = "cancel-before-acquire";
+  db.createTask({ id: taskId, prompt: "queued", workspacePath: home, status: "queued" });
+  const semaphore = runtime.state.taskSemaphore;
+  semaphore.setLimit(1);
+  await semaphore.acquire();
+  const run = vi.spyOn(runtime.preparation, "run").mockResolvedValue("completed");
+  const pump = vi.spyOn(runtime.queue, "pumpQueue").mockImplementation(() => {});
+  expect(runtime.lifecycle.launchTask(taskId, "queued", home)).toBe("queued");
+  expect(other.runtime.state.busy).toBe(false);
+  const decision = runtime.approvals.requestApproval({
+    taskId, approvalId: "queued-plan", actionType: "plan.review", riskLevel: "high",
+    summary: "review", payload: { round: 1, plan: { goalSummary: "test", nodes: [] } }
+  });
+  expect(other.runtime.approvals.resolveApproval("queued-plan", true)).toBe(false);
+  expect(await call("task.cancel", { taskId })).toMatchObject({ cancelled: true });
+  await expect(decision).resolves.toMatchObject({ approved: false });
+  expect(await call("task.cancel", { taskId })).toMatchObject({ cancelled: false });
+  semaphore.release();
+  await Promise.resolve();
+  expect(runtime.state.busy).toBe(false);
+  expect(semaphore.available).toBe(1);
+  expect(run).not.toHaveBeenCalled();
+  expect(pump).toHaveBeenCalledTimes(1);
+  expect(keepAwake.acquire).toHaveBeenCalledTimes(1);
+  expect(keepAwake.release).toHaveBeenCalledTimes(1);
+  expect(db.getTask(taskId)?.status).toBe("cancelled");
+  expect(broadcast.mock.calls.filter(([event]) => event.type === "task.finished")).toHaveLength(1);
+});
+
+it("keeps desktop-only approval and delegation checks on the authenticated connection", async () => {
+  const { runtime, call } = fixture();
+  const taskId = "desktop-only";
+  db.createTask({ id: taskId, prompt: "review", workspacePath: home, status: "running" });
+  const decision = runtime.approvals.requestApproval({
+    taskId, approvalId: "desktop-confirm", actionType: "terminal.complete", riskLevel: "high",
+    desktopOnly: true, requireHuman: true, summary: "review", payload: {}
+  });
+  expect(await call("approval.list", { stdio: true, remote: false })).toEqual([]);
+  await expect(call("approval.resolve", { approvalId: "desktop-confirm", approved: true, stdio: true }))
+    .rejects.toThrow(/本机桌面端/);
+  await expect(call("task.delegation.read", { taskId, stdio: true })).rejects.toThrow(/本机桌面端/);
+  runtime.approvals.invalidateTask(taskId, "worker-interrupt");
+  await expect(decision).resolves.toMatchObject({ approved: false });
+});

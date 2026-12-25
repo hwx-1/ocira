@@ -25,17 +25,17 @@ beforeAll(async () => {
   vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(home, "gitconfig"));
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
   ({ daemonDb: db } = await import("../db/sqlite.js"));
-  const { DaemonControlHub } = await import("./ws-server.js");
+  const { createTestRuntime } = await import("../testing/daemon-runtime.js");
   candidates = await import("../system/run-candidates.js");
   settlement = await import("../system/task-settlement.js");
   trees = await import("../sandbox/git-worktree.js");
   delivery = await import("../system/worktree-delivery.js");
   // Keep orchestration, worktree creation, host checks and terminal receipts real.
   // The only omitted layer is remote model/network execution.
-  hub = Object.assign(Object.create(DaemonControlHub.prototype), {
-    broadcast: vi.fn(), emit: vi.fn(), launchTask: vi.fn(() => "running"), emitWorkerStatus: vi.fn(),
-    runPumping: new Set(), workerCurrentInstruction: new Map(), workerView: vi.fn()
-  });
+  hub = createTestRuntime();
+  Object.assign(hub.events, { broadcast: vi.fn(), emit: vi.fn() });
+  Object.assign(hub.workers, { emitWorkerStatus: vi.fn(), workerView: vi.fn() });
+  hub.tasks.lifecycle.launchTask = vi.fn(() => "running");
 }, 30_000);
 
 afterAll(() => { db?.db.close(); vi.unstubAllEnvs(); fs.rmSync(home, { recursive: true, force: true }); });
@@ -67,8 +67,8 @@ function fixture(id: string) {
     const node = row(suffix);
     expect(node.status, node.note ?? suffix).toBe("dispatched");
     const taskId = node.task_id!;
-    const attemptId = settlement.beginAttempt(taskId, 1, hub.workerCurrentInstruction.get(node.worker_id));
-    const info: WorktreeInfo = hub.materializeTaskWorktree(db.getTask(taskId)!);
+    const attemptId = settlement.beginAttempt(taskId, 1, hub.workers.workerCurrentInstruction.get(node.worker_id));
+    const info: WorktreeInfo = hub.tasks.worktrees.materializeTaskWorktree(db.getTask(taskId)!);
     const task = () => db.getTask(taskId)!;
     const ledger = new WorkspaceChecks([info.worktreePath]);
     const write = (name: string, content: string) => {
@@ -94,7 +94,7 @@ function fixture(id: string) {
     });
     return { task, info, write, verify, settle };
   };
-  return { root, add, row, baseline, start, pump: () => hub.pumpRun(id) };
+  return { root, add, row, baseline, start, pump: () => hub.tasks.runs.pumpRun(id) };
 }
 
 const impl = "module.exports = v => { if (v == null) return ''; if (typeof v !== 'string') throw new TypeError(); return v; };\n";

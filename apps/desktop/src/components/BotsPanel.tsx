@@ -28,6 +28,7 @@ const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "skipped"]);
 
 type BotCollab = Pick<CollabApi,
+  "botSync" | "refreshBotSync" | "bindBotAccount" |
   "createBot" | "updateBot" | "deleteBot" | "getBotFile" | "saveBotFile" |
   "botTemplates" | "refreshBotTemplates" | "listBotSkills" | "saveBotSkill" | "deleteBotSkill" |
   "listBotMemoryTopics" | "saveBotMemoryTopic" | "deleteBotMemoryTopic" |
@@ -42,6 +43,15 @@ const MESSAGES = {
     durationSeconds: "{count} 秒", durationMinutes: "{minutes} 分 {seconds} 秒",
     refreshed: "已刷新", refresh: "刷新", close: "关闭",
     tagline: "本机执行 · 独立记忆 · 自动运行", newBot: "新建 Bot",
+    syncing: "正在同步 Bot…", synced: "Bot 已备份至账号", partial: "{count} 个 Bot 未同步", offline: "备份不可用，稍后重试",
+    backupHint: "在另一台电脑上登录同一账号可恢复 Bot 设定、SOUL 和技能。记忆、项目、连接器和自动化留在本机。点击刷新可重试。",
+    skippedHint: "已保留本机版本。请检查账号归属、云端版本、文件大小及内容中是否有敏感凭证。",
+    unbound: "此 Bot 仅保存在本机。添加到账号后，可以在其他电脑上恢复。", bind: "添加到账号",
+    bindConfirm: "将「{name}」的身份、SOUL 和专属技能备份到当前账号？请确认这台电脑上的设定属于你，且不含敏感内容。",
+    conflict: "其他电脑更新了备份。本机设定已保留，未覆盖云端版本。",
+    removed: "账号中的备份已删除。本机副本仍可使用，不再自动备份。",
+    invalid: "备份已跳过。请检查 SOUL、技能和角色设定中是否有凭证、本机路径或超限文件。",
+    failed: "此 Bot 未同步。请点击刷新重试。",
     enabled: "已启用", paused: "已暂停",
     noBotsSidebar: "创建一个有明确职责的 Bot，再给它定时或 Webhook 任务。",
     copied: "已复制到剪贴板",
@@ -55,7 +65,7 @@ const MESSAGES = {
     deleteAutomationConfirm: "删除自动化「{name}」？历史运行仍会保留。",
     automationSaved: "自动化已保存", retryCreated: "已创建重试运行",
     deleteBotTitle: "删除 Bot（保留运行审计）",
-    deleteBotConfirm: "删除「{name}」和它的所有对话？自动化将停止，SOUL/MEMORY 文件与运行记录会保留。",
+    deleteBotConfirm: "删除「{name}」、本机对话和账号中的 Bot 备份？本机自动化将停止。SOUL/MEMORY 文件、运行记录及其他电脑的本地副本会保留。",
     noPersona: "在 SOUL.md 中设置职责。",
     pauseBot: "暂停 Bot", enableBot: "启用 Bot", automations: "自动化", runs: "运行记录",
     openChat: "打开对话", settingsTab: "设置",
@@ -113,6 +123,15 @@ const MESSAGES = {
     durationSeconds: "{count}s", durationMinutes: "{minutes}m {seconds}s",
     refreshed: "Refreshed", refresh: "Refresh", close: "Close",
     tagline: "Runs locally · Separate memory · Automated", newBot: "New Bot",
+    syncing: "Syncing Bots…", synced: "Bots backed up", partial: "{count} Bots skipped", offline: "Backup unavailable, will retry",
+    backupHint: "Sign in on another computer to restore Bot profiles, SOUL and skills. Memory, projects, connectors and automations stay local. Refresh to retry.",
+    skippedHint: "Local copies were kept. Check ownership, cloud versions, file sizes and possible credentials in the content.",
+    unbound: "This Bot is local. Add it to your account to restore it on other computers.", bind: "Add to account",
+    bindConfirm: "Back up the profile, SOUL and skills of “{name}” to this account? Check that the settings belong to you and contain no sensitive information.",
+    conflict: "Another computer updated the backup. Both versions have been kept.",
+    removed: "The account backup was deleted. This local copy is still available and will no longer be backed up.",
+    invalid: "Backup skipped. Check SOUL, skills and profile for credentials, local paths or oversized files.",
+    failed: "This Bot did not sync. Refresh to retry.",
     enabled: "Enabled", paused: "Paused",
     noBotsSidebar: "Create a Bot with clear responsibilities, then give it scheduled or webhook tasks.",
     copied: "Copied to clipboard",
@@ -126,7 +145,7 @@ const MESSAGES = {
     deleteAutomationConfirm: "Delete automation “{name}”? Run history will be retained.",
     automationSaved: "Automation saved", retryCreated: "Retry run created",
     deleteBotTitle: "Delete Bot (retains run audit)",
-    deleteBotConfirm: "Delete “{name}” and all its chats? Automations will stop. SOUL/MEMORY files and run history will be kept.",
+    deleteBotConfirm: "Delete “{name}”, its local chats and its account backup? Local automations will stop. SOUL/MEMORY files, run history and copies on other computers will be kept.",
     noPersona: "Set responsibilities in SOUL.md.",
     pauseBot: "Pause Bot", enableBot: "Enable Bot", automations: "Automations", runs: "Runs",
     openChat: "Open chat", settingsTab: "Settings",
@@ -252,6 +271,7 @@ export function BotsPanel({
   const [secret, setSecret] = React.useState<{ automationId: string; url: string; key: string } | null>(null);
 
   const selected = bots.find((b) => b.id === selectedId) ?? null;
+  const issue = collab.botSync?.issues.find(item => item.id === selectedId)?.reason;
   const botAutomations = automations.filter((a) => a.botId === selected?.id);
   const botRuns = runs.filter((r) => r.botId === selected?.id);
   const needsAttention = botRuns.filter((r) => botRunNeedsAttention(r.status) || botRunBucket(r) === "review").length;
@@ -289,7 +309,7 @@ export function BotsPanel({
   }, [selectedId]);
 
   const refresh = async () => {
-    await onRefresh();
+    await Promise.all([onRefresh(), collab.refreshBotSync(true).catch(() => undefined)]);
     setNotice(t("refreshed"));
     window.setTimeout(() => setNotice(null), 1600);
   };
@@ -314,7 +334,12 @@ export function BotsPanel({
           <Bot size={17} className="text-fg-muted" />
           <h2 className="text-sm font-semibold text-fg">Bots</h2>
           <span className="rounded-full bg-active px-2 py-0.5 text-[11px] text-fg-muted">{bots.length}</span>
-          <span className="text-[11px] text-fg-faint">{t("tagline")}</span>
+          {collab.botSync && collab.botSync.phase !== "local" ? (
+            <span role="status" title={t(collab.botSync.phase === "partial" ? "skippedHint" : "backupHint")}
+              className={`truncate text-[11px] ${["partial", "offline"].includes(collab.botSync.phase) ? "text-amber" : "text-fg-muted"}`}>
+              {t(collab.botSync.phase, { count: collab.botSync.issues.length })}
+            </span>
+          ) : <span className="text-[11px] text-fg-faint">{t("tagline")}</span>}
           <div className="flex-1" />
           {notice && <span className="text-[11px] text-green">{notice}</span>}
           <button className={ICON} title={t("refresh")} onClick={() => void refresh()}><RefreshCw size={14} /></button>
@@ -351,7 +376,9 @@ export function BotsPanel({
                       <span className="block truncate text-[12.5px] font-medium">{bot.name}</span>
                       <span className="block truncate text-[10.5px] text-fg-faint">{waiting ? botRunLabel(lang, waiting.status) : bot.enabled ? t("enabled") : t("paused")}</span>
                     </span>
-                    {waiting ? <span className="h-1.5 w-1.5 flex-none rounded-full bg-amber" /> : <ChevronRight size={12} className="flex-none opacity-40" />}
+                    {waiting || collab.botSync?.issues.some(item => item.id === bot.id)
+                      ? <span className="h-1.5 w-1.5 flex-none rounded-full bg-amber" />
+                      : <ChevronRight size={12} className="flex-none opacity-40" />}
                   </button>
                 );
               })}
@@ -468,6 +495,16 @@ export function BotsPanel({
                       catch (err) { setError(messageOf(err)); }
                     }}><Trash2 size={14} /></button>
                   </div>
+                  {issue && (
+                    <div className="mt-3 flex items-center gap-2 text-xs text-amber">
+                      <span>{t(issue)}</span>
+                      {issue === "unbound" && <button className={BTN} onClick={async () => {
+                        if (!window.confirm(t("bindConfirm", { name: selected.name }))) return;
+                        try { await collab.bindBotAccount(selected.id); }
+                        catch (err) { setError(messageOf(err)); }
+                      }}>{t("bind")}</button>}
+                    </div>
+                  )}
                   <div className="mt-4 flex gap-5 text-xs">
                     <TabButton active={tab === "home"} onClick={() => setTab("home")}>{t("settingsTab")}</TabButton>
                     <TabButton active={tab === "automations"} onClick={() => { setTab("automations"); setEditingAutomation(null); }}>

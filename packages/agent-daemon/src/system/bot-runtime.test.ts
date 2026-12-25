@@ -107,12 +107,12 @@ describe("BotRuntime 运行生命周期", () => {
         modelSelection: { preferredModelId: "locked", strict: true, reasoningEffort: "high" }
       }
     });
-    const { DaemonControlHub } = await import("../transport/ws-server.js");
-    const spawn = (DaemonControlHub.prototype as unknown as {
-      spawnSubTask: (this: unknown, params: Record<string, unknown>) => { taskId: string };
-    }).spawnSubTask;
-    const fake = { pumpQueue: () => undefined, broadcast: () => undefined };
-    const child = spawn.call(fake, { parentTaskId: "task_parent_security", workspaceRoot: home, prompt: "child" });
+    const { createTestRuntime } = await import("../testing/daemon-runtime.js");
+    const hub = createTestRuntime();
+    hub.events.broadcast = () => undefined;
+    hub.tasks.queue.pumpQueue = () => undefined;
+    hub.tasks.lifecycle.launchTask = () => "accepted";
+    const child = hub.tasks.delegation.spawnSubTask({ parentTaskId: "task_parent_security", workspaceRoot: home, prompt: "child" });
     const row = db.getTask(child.taskId);
     expect(row?.botId).toBe("bot_runtime");
     expect(row?.requirePlanApproval).toBe(1);
@@ -120,21 +120,14 @@ describe("BotRuntime 运行生命周期", () => {
     const selection = { preferredModelId: "locked", strict: true, reasoningEffort: "high" };
     expect(db.getTaskRound(child.taskId, 1)?.modelSelection).toEqual(selection);
 
-    const resume = (DaemonControlHub.prototype as unknown as {
-      continueQueuedFollowUp(this: unknown, taskId: string): Promise<void>;
-    }).continueQueuedFollowUp;
-    const hub = {
-      ...fake, resumingFollowUps: new Map(), launchTask: () => undefined,
-      buildFollowUpContext: () => ({ prompt: "follow up" })
-    };
     db.updateTaskStatus(child.taskId, "completed");
     db.enqueueFollowUp(child.taskId, { prompt: "follow up", attachmentIds: [] });
-    await resume.call(hub, child.taskId);
+    await hub.tasks.followUps.continueQueuedFollowUp(child.taskId);
     expect(db.getTaskRound(child.taskId, 2)?.modelSelection).toEqual(selection);
     const next = { preferredModelId: "other", strict: true, reasoningEffort: "low" as const };
     db.updateTaskStatus(child.taskId, "completed");
     db.enqueueFollowUp(child.taskId, { prompt: "next", attachmentIds: [], context: { modelSelection: next } });
-    await resume.call(hub, child.taskId);
+    await hub.tasks.followUps.continueQueuedFollowUp(child.taskId);
     expect(db.getTaskRound(child.taskId, 3)?.modelSelection).toEqual(next);
   });
 

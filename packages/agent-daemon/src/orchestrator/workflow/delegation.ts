@@ -1,0 +1,42 @@
+import { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
+import type { WorkflowHost } from "./contracts.js";
+import type { PreparedWorkflow } from "./prepare.js";
+import { prepareSubagentContext } from "./subagent-context.js";
+import { executeSubagent } from "./subagent.js";
+
+export function createDelegation(host: WorkflowHost, run: PreparedWorkflow) {
+  const { taskId, workspaceRoot, extraRoots, round, delegationAttemptId, abortSignal, turn } = run;
+  const { collaborators, maxConcurrent, publicHandoff, guidance, recallRoot } = run.delegation;
+  const context = {
+    taskId, workspaceRoot, extraRoots, modelSelection: run.modelSelection,
+    limits: turn.limits, publicHandoff, guidance, recallRoot
+  };
+  const swarm: EphemeralAgentSwarm = new EphemeralAgentSwarm({
+    collaborators, round,
+    workspaceRoot,
+    taskId,
+    broadcast: (event) => host.hooks.broadcast({
+      ...event, round, ...(delegationAttemptId ? { attemptId: delegationAttemptId } : {})
+    }),
+    parentAbortSignal: abortSignal,
+    allowSteering: () => host.hooks.delegationMaySteer?.(taskId, abortSignal) ?? false,
+    maxConcurrentPerDepth: Math.min(maxConcurrent, Math.max(1, host.services.settings.get().execution.maxNodesPerTask)),
+    resolveScopedTools: (agent, signal) => EphemeralAgentSwarm.filterSystemTools(
+      agent.capabilities.flatMap(capability => {
+        if (turn.limits.noWrite && capability === "code") return ["read" as const];
+        if (turn.limits.noTerminal && capability === "terminal") return [];
+        return [capability];
+      }),
+      host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, signal, { delegated: true })
+    ),
+    runSubagent: async input => {
+      const prepared = prepareSubagentContext({
+        recall: claim => host.services.recall(claim),
+        directives: () => host.services.directives(),
+        groupSource: () => host.hooks.getExtraTools?.(taskId)?.["group.readSource"]
+      }, context, input);
+      return executeSubagent(host.services.models, swarm, prepared);
+    }
+  });
+  return swarm;
+}

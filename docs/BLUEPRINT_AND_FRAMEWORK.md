@@ -87,10 +87,10 @@
 
 ### 2. 高危操作审批异步锁机制（Human-in-the-Loop）
 1. 本地工具（`fs.writeFile` 或 `pty.execCommand`）拦截到写操作或高危命令。
-2. `DaemonControlHub.requestApproval()` 生成唯一 `approvalId` 写入 SQLite，并创建一个未决 `Promise<boolean>` 存入内存 Map，同时通过 WebSocket 向所有在线端广播 `approval.required` 事件。
+2. `ApprovalManager.requestApproval()` 为待人工决策的请求关联唯一 `approvalId`，持久化到 SQLite 并登记回调。事件模块向有权限的在线端广播 `approval.required` 事件。
 3. 执行协程在此 `await` 挂起（不占用 CPU，不阻塞其他并行节点）。
 4. 用户在桌面端面板或终端 CLI（按 `Y`/`N`）确认后，发送 `approval.resolve` RPC 请求。
-5. Daemon 查表唤醒对应的 `Promise.resolve(true/false)`，工具继续落盘执行或向大模型返回“用户已拒绝”。
+5. 审批管理器记录决策，向等待中的工具返回 `ApprovalDecision`。工具按决策继续执行或返回拒绝原因。
 
 ---
 

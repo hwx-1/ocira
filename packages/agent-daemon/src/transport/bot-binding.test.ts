@@ -5,12 +5,12 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-bot-binding-"));
 let db: typeof import("../db/sqlite.js").daemonDb;
-let Hub: typeof import("./ws-server.js").DaemonControlHub;
+let createTestRuntime: typeof import("../testing/daemon-runtime.js").createTestRuntime;
 beforeAll(async () => {
   vi.stubEnv("MYAGENT_HOME", root);
   vi.stubEnv("DAEMON_DB_PATH", path.join(root, "isolated.db"));
   ({ daemonDb: db } = await import("../db/sqlite.js"));
-  ({ DaemonControlHub: Hub } = await import("./ws-server.js"));
+  ({ createTestRuntime } = await import("../testing/daemon-runtime.js"));
   db.createBot({ id: "owner", name: "QA", avatar: "Q", expertId: "test", persona: "",
     preferredModelId: null, directory: path.join(root, "bots", "qa"), projectPath: root });
 }, 30_000);
@@ -29,13 +29,14 @@ function fixture(id: string) {
   const launchTask = vi.fn((taskId: string) => {
     expect(db.db.inTransaction).toBe(false);
     expect(db.getBotRun(id)).toMatchObject({ task_id: taskId, worker_id: db.getTask(taskId)?.workerId });
-    return "queued";
+    return "queued" as const;
   });
   const emit = vi.fn();
-  const hub = Object.assign(Object.create(Hub.prototype), {
-    emit, workerView: vi.fn(), emitWorkerStatus: vi.fn(), workerCurrentInstruction: new Map(), launchTask
-  });
-  const once = () => hub.createWorkerAndLaunch({
+  const hub = createTestRuntime();
+  hub.events.emit = emit;
+  Object.assign(hub.workers, { workerView: vi.fn(), emitWorkerStatus: vi.fn() });
+  hub.tasks.lifecycle.launchTask = launchTask;
+  const once = () => hub.tasks.workers.createWorkerAndLaunch({
     botId: "owner", botRunId: id, projectPath: root, prompt: id, effectivePrompt: id, isolation: "local", desktopOwner: "desktop"
   });
   return { once, emit, launchTask };
@@ -81,14 +82,13 @@ it.each([
   db.createTask({ id, botId: "owner", prompt: "fixture", workspacePath: root,
     execution: { desktopOwner, prompt: "fixture", attachmentIds: [] } });
   // Exercise the real launch and provenance check without ever starting the model.
-  const hub = Object.assign(Object.create(Hub.prototype), {
-    activeTasks: new Map(), keepAwake: { acquire: vi.fn() },
-    taskSemaphore: { available: 1, acquire: () => new Promise(() => {}) }
-  });
-  hub.launchTask(id, "fixture", root, undefined, undefined, 1, [], [], { workspaceOwner });
-  const signal = hub.activeTasks.get(id).controller.signal;
-  expect(hub.isTrustedLocalWorkspaceAttempt(db.getTask(id), signal)).toBe(expected);
-  expect(hub.isDesktopAttempt(db.getTask(id), signal)).toBe(false);
+  const hub = createTestRuntime();
+  hub.terminal.keepAwake.acquire = vi.fn();
+  hub.tasks.state.taskSemaphore.acquire = () => new Promise(() => {});
+  hub.tasks.lifecycle.launchTask(id, "fixture", root, undefined, undefined, 1, [], [], { workspaceOwner });
+  const signal = hub.tasks.state.activeTasks.get(id)!.controller.signal;
+  expect(hub.tasks.approvals.isTrustedLocalWorkspaceAttempt(db.getTask(id), signal)).toBe(expected);
+  expect(hub.tasks.approvals.isDesktopAttempt(db.getTask(id), signal)).toBe(false);
 });
 
 it("stopping between registration and launch cannot leave dispatchable work", () => {

@@ -38,7 +38,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import type { BotMemoryTopicView, BotReviewDecision, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, GroupSendResult, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
+import type { BotMemoryTopicView, BotReviewDecision, BotPackageBundle, BotSkillView, BotSyncStatus, BotTemplate, CreateBotAutomationInput, CreateBotInput, GroupSendResult, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -93,6 +93,7 @@ export interface GroupTaskStreamItem {
  */
 export function useCollab(enabled: boolean) {
   const [bots, setBots] = useState<BotInfo[]>([]);
+  const [botSync, setBotSync] = useState<BotSyncStatus | null>(null);
   const [botTemplates, setBotTemplates] = useState<BotTemplate[]>([]);
   const [automations, setAutomations] = useState<BotAutomation[]>([]);
   const [botRuns, setBotRuns] = useState<BotRun[]>([]);
@@ -129,6 +130,15 @@ export function useCollab(enabled: boolean) {
     const read = ++botRead.current;
     const list = await daemonRpc.request<BotInfo[]>("bot.list");
     if (read === botRead.current) setBots(list);
+  }, []);
+
+  const refreshBotSync = useCallback(async (sync = false) => {
+    const status = await daemonRpc.request<BotSyncStatus>(sync ? "bot.syncNow" : "bot.syncStatus");
+    setBotSync(status);
+  }, []);
+
+  const bindBotAccount = useCallback(async (botId: string) => {
+    await daemonRpc.request("bot.bindAccount", { botId });
   }, []);
 
   const refreshBotTemplates = useCallback(async () => {
@@ -509,6 +519,7 @@ export function useCollab(enabled: boolean) {
     };
     const unsubState = daemonRpc.onState((state) => {
       if (state === "open") {
+        void refreshBotSync().catch(() => undefined);
         void refreshBots().catch(() => undefined);
         void refreshAutomations().catch(() => undefined);
         void refreshBotRuns().catch(() => undefined);
@@ -523,6 +534,17 @@ export function useCollab(enabled: boolean) {
     };
     const unsubEvent = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
+      if (type === "bot.sync") {
+        setBotSync(ev.status as BotSyncStatus);
+        return;
+      }
+      if (type === "bot.accountChanged") {
+        setBotSync(null);
+        void refreshBots().catch(() => undefined);
+        void refreshAutomations().catch(() => undefined);
+        void refreshBotRuns().catch(() => undefined);
+        return;
+      }
       if (type === "bot.updated") {
         void refreshBots().catch(() => undefined);
         return;
@@ -773,6 +795,7 @@ export function useCollab(enabled: boolean) {
       }
     });
     if (daemonRpc.getState() === "open") {
+      void refreshBotSync().catch(() => undefined);
       void refreshBots().catch(() => undefined);
       void refreshAutomations().catch(() => undefined);
       void refreshBotRuns().catch(() => undefined);
@@ -792,7 +815,7 @@ export function useCollab(enabled: boolean) {
         streamFlushTimerRef.current = null;
       }
     };
-  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
+  }, [enabled, refreshBots, refreshBotSync, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
 
   // ---------- 机器人 ----------
 
@@ -1047,6 +1070,9 @@ export function useCollab(enabled: boolean) {
 
   return {
     bots,
+    botSync,
+    refreshBotSync,
+    bindBotAccount,
     botTemplates,
     refreshBotTemplates,
     listBotSkills,

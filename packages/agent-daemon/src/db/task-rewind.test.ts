@@ -19,6 +19,38 @@ afterAll(() => {
 });
 
 describe("按轮编辑与图片分析持久化", () => {
+  it("keeps recent decisions in capped history without losing edit boundaries", () => {
+    const id = "long";
+    db.createTask({ id, prompt: "first", workspacePath: tempRoot });
+    const boundary = db.appendTaskEvent(id, { type: "task.follow_up", round: 2, prompt: "second" });
+    db.db.transaction(() => {
+      for (let i = 0; i < 50_000; i++) db.appendTaskEvent(id, { type: "test", i });
+    })();
+    const rows = db.getAllTaskEvents(id);
+    expect(rows).toHaveLength(50_000);
+    expect(rows[0].event.i).toBe(0);
+    expect(rows.at(-1)?.event.i).toBe(49_999);
+    expect(db.getAllTaskEvents(id, 3).map(row => row.event.i)).toEqual([49997, 49998, 49999]);
+    expect(db.followUpBoundary(id, 2)).toBe(boundary);
+  });
+
+  it("atomically consumes only pending steering and preserves the queue on write failure", () => {
+    const id = "steer";
+    db.createTask({ id, prompt: "first", workspacePath: tempRoot });
+    const item = db.enqueueFollowUp(id, { prompt: "update", attachmentIds: [] });
+    db.db.exec("CREATE TEMP TRIGGER fail_steer BEFORE INSERT ON task_transcript BEGIN SELECT RAISE(ABORT, 'offline'); END");
+    try {
+      expect(() => db.consumeSteering(id, 1, [item.id])).toThrow("offline");
+      expect(db.listQueuedFollowUps(id)).toHaveLength(1);
+    } finally {
+      db.db.exec("DROP TRIGGER fail_steer");
+    }
+    db.updateQueuedFollowUp(id, item.id, "revised");
+    expect(db.consumeSteering(id, 1, [item.id, item.id])).toEqual([{ followUpId: item.id, prompt: "revised" }]);
+    expect(db.listTaskTranscript(id).map(row => row.content)).toEqual(["revised"]);
+    expect(db.listQueuedFollowUps(id)).toEqual([]);
+  });
+
   it("合并追问只在全部来源都是同一桌面账号时保留本机权限来源", () => {
     const id = "queue_trust";
     db.createTask({ id, prompt: "fixture", workspacePath: tempRoot });

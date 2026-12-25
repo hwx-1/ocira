@@ -16,6 +16,8 @@ import path from "node:path";
 
 const nodeRequire = createRequire(import.meta.url);
 
+/** TUI 静默只意味着可以探测，不能证明本轮完成。 */
+export const CLI_IDLE_MS = 1500;
 let cachedPty: { spawn: typeof import("node-pty").spawn } | null | undefined;
 
 function loadPty(): { spawn: typeof import("node-pty").spawn } | null {

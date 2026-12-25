@@ -45,6 +45,9 @@ if (!prompt || fs.existsSync("fail")) {
       res.end(JSON.stringify({ data: [{
         id: "test", display_name: "Cloud", capabilities: ["fast"], pricing: { input_per_1k: 1, output_per_1k: 1 }
       }] }));
+    } else if (req.method === "GET" && req.url === "/v1/bots") {
+      // Older relays lack the backup API. This must not affect local inference.
+      res.writeHead(404).end("{}");
     } else if (req.url?.startsWith("/v1/history/") || req.url?.startsWith("/v1/attachments/")) {
       // 云端历史同步与附件上传不属于“模型推理回落”；这里只统计推理请求。
       res.writeHead(200).end(JSON.stringify({ accepted: true }));
@@ -130,6 +133,7 @@ if (!prompt || fs.existsSync("fail")) {
     const failed = await chat(bot.id, BOT_CREATED_KICKOFF, undefined, { committedTurnV1: true });
     expect(failed).toMatchObject({ type: "chat.error", message: expect.stringContaining("Local model unavailable") });
     expect(failed.committedTurn).toMatchObject({ user: { role: "user", content: BOT_CREATED_KICKOFF }, assistant: null });
+    expect((await rpc("bot.syncStatus")).phase).toBe("offline");
     expect(cloudCalls).toBe(0);
     fs.unlinkSync(failure);
     const retry = await chat(bot.id, BOT_CREATED_KICKOFF, failed.sessionId, { committedTurnV1: true });

@@ -16,8 +16,8 @@ vi.mock("../db/sqlite.js", () => ({
 
 import { runProviderTask } from "./task-runner.js";
 import type { ProviderMessage } from "./protocol.js";
-import { TurnTiming } from "../model-pool/turn-timing.js";
-import { estimateContextTokens } from "../model-pool/context-compaction.js";
+import { TurnTiming } from "../context/turn-timing.js";
+import { estimateContextTokens } from "../context/compaction.js";
 
 describe("Provider 任务工具循环", () => {
   beforeEach(() => {
@@ -236,6 +236,29 @@ describe("Provider 任务工具循环", () => {
       { role: "user", content: "当前问题" }, { role: "assistant", content: "上半段" }, { role: "user" }
     ]);
     expect(messages.length).toBe(11);
+  });
+
+  it("consumes steering between a complete tool batch and the next Provider snapshot", async () => {
+    const snapshots: ProviderMessage[][] = [];
+    const takeSteering = vi.fn(() => "only review");
+    generateMock.mockImplementation(async (_id: string, params: { messages: ProviderMessage[] }, emit: (event: unknown) => void) => {
+      snapshots.push([...params.messages]);
+      if (snapshots.length === 1) {
+        for (const id of ["one", "two"]) emit({ type: "tool-call", id, name: "read", arguments: "{}" });
+        emit({ type: "finish", finishReason: "tool-calls" });
+      } else {
+        emit({ type: "text-delta", text: "done" });
+        emit({ type: "finish", finishReason: "stop" });
+      }
+      return { providerId: "fixture" };
+    });
+    await runProviderTask({
+      logicalModelId: "p", system: "", prompt: "check", taskId: "t", onText: () => {}, takeSteering,
+      tools: { read: { parameters: z.object({}), execute: async () => "read" } }
+    });
+    expect(takeSteering).toHaveBeenCalledTimes(1);
+    expect(snapshots[1].slice(-3).map(message => message.role)).toEqual(["tool", "tool", "user"]);
+    expect(snapshots[1].at(-1)?.content).toBe("only review");
   });
 
   it("Provider 内容过滤不能算成功", async () => {

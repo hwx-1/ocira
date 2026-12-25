@@ -1,3 +1,4 @@
+import { fitContextSources } from "../context/sources.js";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
@@ -22,6 +23,26 @@ describe("local memory context", () => {
   beforeEach(() => {
     mocks.get.mockReturnValue({ personalization: { memoryEnabled: true } });
     mocks.candidates.mockReset().mockReturnValue([]);
+  });
+
+  it.each([true, false])("fits whole scoped records on a 4K route even when the long record ranks first (%s)", longFirst => {
+    const short = "构建默认使用 pnpm";
+    const long = "历史构建细节：" + "已有模块采用独立编译。".repeat(33);
+    mocks.candidates.mockReturnValue([
+      fact({ scope: "project", projectPath, content: short, pinned: !longFirst }),
+      fact({ scope: "project", projectPath, id: "long", content: long, pinned: longFirst }),
+      fact({ scope: "bot", botId: "private", content: "never include" })
+    ]);
+    const sources = buildScopedMemorySources(projectPath, undefined, "构建 pnpm");
+    expect(sources[0].text).toContain(long);
+    const params = { sources, system: "", messages: [], tools: [], window: 4096, estimatedTokens: 3042 };
+    const result = fitContextSources(params);
+    const data = result.system.match(/<ocira-memory-data>(.*)<\/ocira-memory-data>/u);
+    expect(JSON.parse(data![1])).toEqual({ project: [short] });
+    expect(result.counts.contextMemoryBlocks).toBe(1);
+    expect(fitContextSources({ ...params, maxPromptBytes: 20 }).system).toBe("");
+    expect(fitContextSources({ ...params, maxSystemChars: 20 }).system).toBe("");
+    expect(fitContextSources({ ...params, estimatedTokens: 100 }).system).toBe(sources[0].text);
   });
 
   it("disabling memory does not read it; unrelated scopes are rejected even on corrupt DB results", () => {

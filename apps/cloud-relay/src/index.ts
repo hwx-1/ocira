@@ -1,6 +1,7 @@
 import { AiGateway } from "./ai/gateway.js";
 import { AccountService } from "./auth/service.js";
 import { BillingService } from "./billing/service.js";
+import { AccountBotService } from "./bots/service.js";
 import { ChatService } from "./chat/service.js";
 import { relayConfig } from "./config.js";
 import { createDb } from "./db/index.js";
@@ -30,6 +31,7 @@ async function bootstrap() {
   const objects = createObjectStore(relayConfig.objectStore);
   const attachments = new AttachmentService(db, objects, relayConfig.jwtSecret);
   const { server } = createHttpServer(accounts, billing, gateway, remote, chat, history, attachments, profiles, {
+    bots: new AccountBotService(db),
     offlineCommands,
     cloudExecutor,
     distributedQueue

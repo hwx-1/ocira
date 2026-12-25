@@ -5,6 +5,7 @@ import { AiGateway } from "../ai/gateway.js";
 import { AccountService, CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
 import { BillingService } from "../billing/service.js";
+import type { AccountBotService } from "../bots/service.js";
 import { BILLING_PLANS } from "../billing/plans.js";
 import { ChatService } from "../chat/service.js";
 import { relayConfig } from "../config.js";
@@ -141,11 +142,17 @@ export function createHttpServer(
   attachments: AttachmentService,
   profiles: ProfileService,
   extras?: {
+    bots?: AccountBotService;
     offlineCommands?: OfflineCommandService;
     cloudExecutor?: CloudFallbackExecutor;
     distributedQueue?: DistributedQueueService;
   }
 ): { server: Server; remoteHub: RemoteHub } {
+  const accountBots = (ctx: RequestContext) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    if (!extras?.bots) throw new CloudApiError(-32601, 501, "Bot 备份未启用");
+    return extras.bots;
+  };
   const requireHost = async (ctx: RequestContext) => {
     const token = String(ctx.req.headers["x-host-token"] ?? "");
     const host = await remote.authHostToken(token);
@@ -456,6 +463,20 @@ export function createHttpServer(
     route("DELETE", "/v1/chat/data", async (ctx) => {
       await chat.memory.remove(await requireUser(ctx), "all");
       sendJson(ctx.res, 200, { cleared: true });
+    }),
+
+    // ---------- 桌面 Bot 身份备份 ----------
+    route("GET", "/v1/bots", async (ctx) => {
+      sendJson(ctx.res, 200, await accountBots(ctx).list(await requireUser(ctx)));
+    }),
+    route("GET", "/v1/bots/:id", async (ctx) => {
+      sendJson(ctx.res, 200, await accountBots(ctx).get(await requireUser(ctx), ctx.params.id));
+    }),
+    route("PUT", "/v1/bots/:id", async (ctx) => {
+      sendJson(ctx.res, 200, await accountBots(ctx).put(await requireUser(ctx), ctx.params.id, ctx.body));
+    }, { bodyLimit: 3 * 1024 * 1024 }),
+    route("DELETE", "/v1/bots/:id", async (ctx) => {
+      sendJson(ctx.res, 200, await accountBots(ctx).remove(await requireUser(ctx), ctx.params.id));
     }),
 
     // ---------- 三端云端历史与私有附件 ----------

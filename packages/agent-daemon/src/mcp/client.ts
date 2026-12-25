@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { LineProtocolParser } from "../plugin-runtime/protocol.js";
-import type { McpServerConfig, McpToolDefinition, McpToolResult } from "./types.js";
+import { LineProtocolParser } from "../tools/line-protocol.js";
+import type { McpClient, McpServerConfig, McpToolDefinition, McpToolResult } from "./types.js";
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -9,7 +9,7 @@ interface Pending {
 }
 
 /** 最小 MCP JSON-RPC 2.0 stdio 客户端；一行一条消息，不输出日志到 stdout。 */
-export class McpStdioClient {
+export class McpStdioClient implements McpClient {
   private child?: ChildProcess;
   private pending = new Map<number, Pending>();
   private nextId = 1;
@@ -48,6 +48,8 @@ export class McpStdioClient {
       this.rejectAll(new Error(`MCP 协议错误: ${message}`));
       this.stop();
     };
+    this.child.stdin?.on("error", error => this.rejectAll(error));
+    this.child.stdout?.setEncoding("utf8");
     this.child.stdout?.on("data", (chunk) => this.parser?.push(chunk));
     this.child.stderr?.on("data", (chunk) => {
       this.stderr = `${this.stderr}${String(chunk)}`.slice(-4000);
@@ -60,15 +62,36 @@ export class McpStdioClient {
     this.child.on("error", (error) => this.rejectAll(error));
 
     await this.request("initialize", {
-      protocolVersion: "2025-06-18",
+      protocolVersion: MCP_SUPPORTED_PROTOCOL,
       capabilities: {},
       clientInfo: { name: "myagent", version: "2.0.0" }
     }, this.config.timeoutMs ?? 15_000);
     this.notify("notifications/initialized", {});
   }
 
-  public listTools(): Promise<{ tools: McpToolDefinition[] }> {
-    return this.request("tools/list", {}, this.config.timeoutMs ?? 15_000) as Promise<{ tools: McpToolDefinition[] }>;
+  public async listTools(): Promise<{ tools: McpToolDefinition[] }> {
+    const tools: McpToolDefinition[] = [];
+    const cursors = new Set<string>();
+    const deadline = Date.now() + (this.config.timeoutMs ?? 15_000);
+    let cursor: string | undefined;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("MCP 工具发现超时");
+      const page = await this.request("tools/list", cursor ? { cursor } : {}, remaining) as {
+        tools: McpToolDefinition[]; nextCursor?: string;
+      };
+      if (!Array.isArray(page?.tools) || page.tools.some(t => !t || typeof t.name !== "string" || !t.name)) {
+        throw new Error("MCP 工具列表格式无效");
+      }
+      if (tools.length + page.tools.length > 4096) throw new Error("MCP 工具数量超出上限");
+      tools.push(...page.tools);
+      cursor = page.nextCursor;
+      if (!cursor) return { tools };
+      if (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 127) {
+        throw new Error("MCP 工具列表分页异常");
+      }
+      cursors.add(cursor);
+    }
   }
 
   public callTool(name: string, args: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<McpToolResult> {

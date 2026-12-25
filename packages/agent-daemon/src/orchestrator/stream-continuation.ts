@@ -1,5 +1,5 @@
 import type { CoreMessage } from "ai";
-import { inspectReceipt, receiptPreview } from "../model-pool/context-tool-receipts.js";
+import { inspectReceipt, receiptPreview } from "../context/tool-receipts.js";
 
 const MAX_CAPTURED_TOOL_RESULT_CHARS = 36_000;
 

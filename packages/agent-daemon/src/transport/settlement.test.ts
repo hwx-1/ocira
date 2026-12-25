@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-settle-"));
 let db: typeof import("../db/sqlite.js").daemonDb;
-let Hub: typeof import("./ws-server.js").DaemonControlHub;
+let createTestRuntime: typeof import("../testing/daemon-runtime.js").createTestRuntime;
 let recover: typeof import("../system/startup-recovery.js").recoverInterruptedTaskEvents;
 
 beforeAll(async () => {
@@ -15,7 +15,7 @@ beforeAll(async () => {
   vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(root, "gitconfig"));
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
   ({ daemonDb: db } = await import("../db/sqlite.js"));
-  ({ DaemonControlHub: Hub } = await import("./ws-server.js"));
+  ({ createTestRuntime } = await import("../testing/daemon-runtime.js"));
   ({ recoverInterruptedTaskEvents: recover } = await import("../system/startup-recovery.js"));
   const { remoteManager } = await import("../system/remote.js");
   vi.spyOn(remoteManager, "notifyEvent").mockResolvedValue(undefined);
@@ -47,18 +47,20 @@ function setup(id: string, gitTask = false) {
   } as const : {}) });
   const { instruction } = db.enqueueWorkerInstruction(workerId, { prompt: "test" });
   db.markWorkerInstruction(instruction.id, { state: "running", round: 1 });
-  const hub = Object.assign(Object.create(Hub.prototype), {
-    distributedTaskCallbacks: new Map(),
-    activeTasks: new Map([[id, { started: true, preparationStarted: gitTask }]]),
-    workerCurrentInstruction: new Map([[workerId, instruction.id]]),
-    pendingApprovals: new Map(), workerWaiters: new Map(), eventCountSincePrune: 0,
-    keepAwake: { release: vi.fn() }, hasOnlineClients: () => true,
+  const hub = createTestRuntime();
+  hub.workers.workerCurrentInstruction.set(workerId, instruction.id);
+  Object.assign(hub.events, {
     emit: (e: Record<string, unknown>) => events.push(e),
-    scheduleRowsChanged() {}, relayGroupEvent() {}, relayWorkerEvent() {}, emitWorkerStatus() {}
+    scheduleRowsChanged: vi.fn()
   });
+  hub.terminal.keepAwake.release = vi.fn();
+  hub.groupEvents.relayGroupEvent = vi.fn();
+  hub.workers.relayWorkerEvent = vi.fn();
+  hub.workers.emitWorkerStatus = vi.fn();
+  Object.assign(hub.tasks.state, { activeTasks: new Map([[id, { started: true, preparationStarted: gitTask }]]) });
   return { hub, events, git, instruction, cwd,
     replay: () => db.getTaskEvents({ taskId: id }).filter(r => r.event.type === "task.finished"),
-    done: () => hub.finishTask(id, "completed") };
+    done: () => hub.tasks.lifecycle.finishTask(id, "completed") };
 }
 
 it("pins GitHub review worktrees to the verified commit, never a new checkout HEAD or another remote", async () => {
@@ -114,7 +116,7 @@ it("rolls back plan requests and leaves a rejected decision retryable until both
   const id = "approval_atomic";
   const { hub, events } = setup(id);
   const approvalId = "ap_" + id;
-  const request = () => hub.requestApproval({ taskId: id, approvalId, actionType: "plan.review", riskLevel: "high",
+  const request = () => hub.tasks.approvals.requestApproval({ taskId: id, approvalId, actionType: "plan.review", riskLevel: "high",
     summary: "review", payload: { round: 2, plan: { goalSummary: "g", nodes: [] } } });
   const fault = (type: string, act: () => void) => {
     db.db.exec(`CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='${type}' BEGIN SELECT RAISE(ABORT,'event failed'); END`);
@@ -123,13 +125,13 @@ it("rolls back plan requests and leaves a rejected decision retryable until both
   db.db.exec("CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='approval.required' BEGIN SELECT RAISE(ABORT,'event failed'); END");
   try { await expect(request()).rejects.toThrow("event failed"); } finally { db.db.exec("DROP TRIGGER fault"); }
   expect(db.getApproval(approvalId)).toBeUndefined();
-  expect(hub.pendingApprovals.size).toBe(0);
+  expect(hub.tasks.approvals["pendingApprovals"].size).toBe(0);
   expect(events).toHaveLength(0);
   const decision = request();
-  const reject = () => hub.resolveApproval(approvalId, false, "client", undefined, "补测试");
+  const reject = () => hub.tasks.approvals.resolveApproval(approvalId, false, "client", undefined, "补测试");
   fault("plan.review_resolved", reject);
   expect(db.getApproval(approvalId)?.status).toBe("pending");
-  expect(hub.pendingApprovals.has(approvalId)).toBe(true);
+  expect(hub.tasks.approvals["pendingApprovals"].has(approvalId)).toBe(true);
   expect(events.map(e => e.type)).toEqual(["approval.required", "plan.review_required"]);
   expect(reject()).toBe(true);
   expect(reject()).toBe(false);
@@ -161,19 +163,18 @@ it("atomically records terminal state, instruction, mailbox and replay before pu
 it("retries a rolled-back Git receipt while running without re-executing Git or dispatching twice", async () => {
   const id = "live_retry";
   const { hub, events, git, replay, done } = setup(id, true);
-  hub.receiptTimers = new Map();
-  hub.continueWorkerInstructions = vi.fn();
+  hub.tasks.workers.continueWorkerInstructions = vi.fn();
   rejectFinal(done);
   expect(events).toEqual([]);
-  expect(hub.continueWorkerInstructions).not.toHaveBeenCalled();
-  expect(hub.receiptTimers.size).toBe(1);
+  expect(hub.tasks.workers.continueWorkerInstructions).not.toHaveBeenCalled();
+  expect(hub.tasks.receipts["receiptTimers"].size).toBe(1);
   const head = git("rev-parse", "HEAD");
   await vi.waitFor(() => expect(replay()).toHaveLength(1), {timeout: 20_000});
   expect(git("rev-list", "--count", "HEAD")).toBe("2");
   expect(git("rev-parse", "HEAD")).toBe(head);
-  expect(hub.receiptTimers.size).toBe(0);
+  expect(hub.tasks.receipts["receiptTimers"].size).toBe(0);
   expect(events.filter(e => e.type === "task.finished")).toHaveLength(1);
-  expect(hub.continueWorkerInstructions).toHaveBeenCalledTimes(1);
+  expect(hub.tasks.workers.continueWorkerInstructions).toHaveBeenCalledTimes(1);
   expect(replay()[0].event).toMatchObject({status: "completed", commitSha: head});
 }, 45_000);
 
@@ -189,6 +190,22 @@ it("rejects an earlier callback for a reused round even if the prompt and instru
   expect(settleAttempt(task, {status: "failed", attemptId: fresh})?.status).toBe("failed");
   expect(settleAttempt(task, {status: "completed", attemptId: old})).toBeUndefined();
   expect(replay().map(r => r.event.attemptId)).toEqual([fresh]);
+});
+
+it("records the intermediate verdict for queued work without closing the whole task", async () => {
+  const { beginAttempt, settleAttempt } = await import("../system/task-settlement.js");
+  const id = "turn_receipt";
+  const { instruction, replay } = setup(id);
+  const attemptId = beginAttempt(id, 1, instruction.id);
+  const receipt = settleAttempt(db.getTask(id)!, {
+    status: "completed", attemptId, continueNext: true, transcript: { content: "first result" }
+  });
+  expect(receipt?.continueNext).toBe(true);
+  const events = db.getAllTaskEvents(id).map(row => row.event);
+  expect(events).toContainEqual(expect.objectContaining({
+    type: "task.round_settled", status: "completed", round: 1, attemptId, finalAnswer: "first result"
+  }));
+  expect(replay()).toHaveLength(0);
 });
 
 it("publishes one sequenced receipt even if finish is called twice", () => {
@@ -252,7 +269,7 @@ it("rolls back startup expiry and interruptions with their replay entries", () =
 it("cannot wait forever when an executor claims to need input but supplied no question", () => {
   const id = "empty_question";
   const { hub, replay } = setup(id);
-  hub.finishTask(id, "waiting_input");
+  hub.tasks.lifecycle.finishTask(id, "waiting_input");
   expect(db.getTask(id)?.status).toBe("failed");
   expect(replay()[0].event.error).toMatch(/问题/);
 });
@@ -260,13 +277,13 @@ it("cannot wait forever when an executor claims to need input but supplied no qu
 it("preserves an actionable question and the latest receipt across replay pruning", () => {
   const id = "prune";
   const { hub, replay } = setup(id);
-  hub.activeTasks.get(id).input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
+  hub.tasks.state.activeTasks.get(id)!.input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
       sections: [{ nodeId: "node", questions: [{question: "选择哪一个目录？"}] }] };
-  hub.finishTask(id, "waiting_input");
+  hub.tasks.lifecycle.finishTask(id, "waiting_input");
   const receiptSeq = replay()[0].seq;
   for (let i=0; i<8; i++) db.appendTaskEvent("another_task", { type: "pty.stdout", chunk: String(i) });
   db.pruneTaskEvents(3);
-  expect(db.lastInputEvent(id)).toMatchObject({status: "waiting_input", input: hub.activeTasks.get(id).input});
+  expect(db.lastInputEvent(id)).toMatchObject({status: "waiting_input", input: hub.tasks.state.activeTasks.get(id)!.input});
   expect(db.getTaskEvents({taskId: id, sinceSeq: receiptSeq})).toHaveLength(0);
   expect(db.getTaskEvents({taskId: "another_task"})).toHaveLength(3);
 });
@@ -303,8 +320,8 @@ it("records one Bot alert for the approval and its companion plan, and invalidat
   db.db.prepare("UPDATE tasks SET bot_id='qa-owner' WHERE id=?").run(id);
   db.createBotRun({ id, automationId: id, botId: "qa-owner", triggerType: "manual", projectPath: cwd, prompt: "check" });
   db.updateBotRun(id, { status: "running", taskId: id });
-  hub.activeTasks.get(id).attemptId = beginAttempt(id, 1, instruction.id);
-  const request = () => hub.requestApproval({ taskId: id, approvalId: "qa-plan", actionType: "plan.review", riskLevel: "high",
+  hub.tasks.state.activeTasks.get(id)!.attemptId = beginAttempt(id, 1, instruction.id);
+  const request = () => hub.tasks.approvals.requestApproval({ taskId: id, approvalId: "qa-plan", actionType: "plan.review", riskLevel: "high",
     summary: "private command", payload: { round: 1, plan: { goalSummary: "g", nodes: [] } } });
   db.db.exec("CREATE TEMP TRIGGER reject_reminder BEFORE INSERT ON bot_reminders BEGIN SELECT RAISE(ABORT,'outbox failed'); END");
   try { await expect(request()).rejects.toThrow("outbox failed"); } finally { db.db.exec("DROP TRIGGER reject_reminder"); }
@@ -317,7 +334,7 @@ it("records one Bot alert for the approval and its companion plan, and invalidat
     .toEqual([{ kind: "approval", source_seq: events[0].seq }]);
   const claimed = claimDesktopReminder();
   expect(claimed).toMatchObject({ kind: "approval", token: expect.any(String) });
-  expect(hub.resolveApproval("qa-plan", false, "client")).toBe(true);
+  expect(hub.tasks.approvals.resolveApproval("qa-plan", false, "client")).toBe(true);
   expect(await decision).toMatchObject({ approved: false });
   expect(confirmDesktopReminder(claimed.token!, false)).toBe(false);
 });

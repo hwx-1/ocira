@@ -1,0 +1,163 @@
+import { groupWorkerScope } from "../../system/group-handoff.js";
+import { buildGroupBoardPrompt } from "../../system/group-board.js";
+import { checkForTask, validateCheckTask } from "../../system/github-check.js";
+import { namedAgentOwner } from "../named-agent-runtime.js";
+import { daemonDb } from "../../db/sqlite.js";
+import { modelPool } from "../../model-pool/gateway.js";
+import type { TurnTiming } from "../../context/turn-timing.js";
+import { analyzeImages } from "../../model-pool/vision.js";
+import type { DagEngineHooks, TaskModelSelection } from "../../orchestrator/dag-engine.js";
+import { checkpointTaskGit } from "../../system/task-checkpoint.js";
+import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
+import { buildAttachmentContext, createDocumentOutput } from "../../documents/document-tools.js";
+import { planDocuments } from "../../documents/document-intent.js";
+import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
+import { prepareTaskExecution } from "../../system/execution-preparation.js";
+import { pluginRuntime } from "../../plugin-runtime/manager.js";
+import { runHooks } from "../../system/hooks.js";
+import { runProjectEnv } from "../../system/project-env.js";
+import { historySync } from "../../system/history-sync.js";
+import type { TaskRuntime } from "./task-runtime.js";
+import type { TaskHost } from "./task-host.js";
+import type { ActiveTask } from "./task-state.js";
+
+interface TaskExecution {
+  taskId: string;
+  round: number;
+  prompt: string;
+  executionRoot: string;
+  expertId?: string;
+  modelSelection?: TaskModelSelection;
+  attachmentIds: string[];
+  extraRoots: string[];
+  entry: ActiveTask;
+  trace: TurnTiming;
+}
+
+export class TaskPreparation {
+  constructor(
+    private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady">,
+    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees">
+  ) {}
+
+  /** Resolve scope and workspace after plan review, before any project hook runs. */
+  readonly prepareExecution: NonNullable<DagEngineHooks["prepareExecution"]> = async ({ taskId, abortSignal }) => {
+    if (checkForTask(taskId)) {
+      await validateCheckTask(taskId, true);
+      abortSignal?.throwIfAborted();
+    }
+    const task = daemonDb.getTask(taskId);
+    if (!task) return;
+    if (task.groupId && task.botId && !task.untrustedEvent && !groupWorkerScope(task)) {
+      throw new Error("审批期间群聊成员或工作区已变化，已停止执行。");
+    }
+    // 任务板模式：把最新任务板快照与认领规则注入每个执行节点，避免主控拆解时丢掉「先认领再执行」
+    const boardPrefix = task.groupId && groupWorkerScope(task) && this.host.isGroupBoardTask(taskId) ? buildGroupBoardPrompt(task.groupId, task.botId ?? undefined) : "";
+    if (task.isolation !== "worktree" || task.worktreePath) {
+      return boardPrefix ? { promptPrefix: boardPrefix } : undefined;
+    }
+    const worktree = this.tasks.worktrees.materializeTaskWorktree(task);
+    return { workspaceRoot: worktree.worktreePath, promptPrefix: boardPrefix || undefined };
+  };
+
+  async run(input: TaskExecution): Promise<unknown> {
+    const { entry, trace, taskId, round, attachmentIds, extraRoots, modelSelection, expertId } = input;
+    const { controller, attemptId } = entry;
+    let { executionRoot, prompt } = input;
+    const taskRecord = daemonDb.getTask(taskId);
+    const execution = daemonDb.getTaskRound(taskId, round);
+    const rawPrompt = execution?.rawPrompt ?? taskRecord?.prompt ?? "";
+    const plan = taskRecord && !taskRecord.untrustedEvent && !taskRecord.groupId && !taskRecord.workerId && !taskRecord.parentTaskId
+      && !execution?.disableDocumentOutput && execution?.turnIntent !== "clarify" && !taskToolRestrictions(rawPrompt).noWrite
+      ? planDocuments(rawPrompt) : undefined;
+    if (plan) {
+      const documents = createDocumentOutput(plan, (artifact) => {
+        daemonDb.linkTaskArtifact(taskId, round, artifact.id);
+        this.host.broadcast({ type: "task.artifact_created", taskId, round, artifact });
+      }, controller.signal);
+      this.tasks.state.taskDocuments.set(taskId, documents);
+      prompt = `${prompt}\n\n${documents.rule}`;
+    }
+    const deferPreparation = Boolean(taskRecord?.requirePlanApproval);
+    const prepareEnvironment = (cwd: string) => {
+      controller.signal.throwIfAborted();
+      entry.preparationStarted = true;
+      // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
+      const env = runProjectEnv(cwd, taskRecord?.workspacePath);
+      if (!env.ok) {
+        throw new Error(`项目初始化脚本失败（${env.projectPath}）：${env.reason}\n${env.output}`.trim());
+      }
+      // pre-task 钩子（设置页「钩子」）：失败即阻断本轮
+      const pre = runHooks("pre-task", { taskId, cwd });
+      if (!pre.ok) {
+        throw new Error(`pre-task 钩子失败：${pre.failure?.command} → ${pre.failure?.reason}\n${pre.output}`.trim());
+      }
+    };
+
+    const analyzeTaskImages = async (): Promise<string> => {
+      if (attachmentIds.length === 0) return "";
+      const rows = requireAttachments(attachmentIds);
+      const images = rows.filter(isImageAttachment);
+      const documentContext = await buildAttachmentContext(rows);
+      const summary = images.length ? await analyzeImages(images, prompt, controller.signal, modelSelection) : "";
+      const combined = [summary, documentContext].filter(Boolean).join("\n\n");
+      if (combined) {
+        try {
+          daemonDb.saveTaskVision({ taskId, round, summary: combined, attachmentIds });
+        } catch (err) {
+          console.warn(`[Daemon] 保存附件上下文失败 (${taskId} r${round}): ${String(err)}`);
+        }
+      }
+      if (images.length) {
+        this.host.broadcast({ type: "task.vision_analyzed", taskId, summary: summary.slice(0, 2000), attachmentIds: images.map((row) => row.id) });
+      }
+      return [images.length ? `【附件图片分析（视觉模型产出，共 ${images.length} 张）】\n${summary}` : "", documentContext]
+        .filter(Boolean).join("\n\n");
+    };
+
+    // 图片分析 / 环境脚本 / MCP sync 统一编排：计划批准任务必须等到 reviewPlan 通过后才执行。
+    const prepare = () => prepareTaskExecution({
+      prompt,
+      defer: deferPreparation,
+      executionRoot,
+      prepareEnvironment,
+      analyzeImages: analyzeTaskImages,
+      syncPlugins: async () => {
+        await this.host.pluginRuntimeReady;
+        await pluginRuntime.sync();
+      }
+    });
+
+    controller.signal.throwIfAborted();
+    if (taskRecord?.isolation === "worktree" && !taskRecord.worktreePath && !deferPreparation) {
+      executionRoot = this.tasks.worktrees.materializeTaskWorktree(taskRecord).worktreePath;
+    }
+    if (modelSelection?.source === "official") await modelPool.syncOfficialModels();
+    if (modelSelection?.displayName) {
+      this.host.broadcast({
+        type: "task.model_selected", taskId, round,
+        modelName: modelSelection.displayName, modelSource: modelSelection.source,
+        modelId: modelSelection.actualModelName
+      });
+    }
+    const prepared = await prepare();
+    if (entry.guidanceOwner && taskRecord) {
+      await checkpointTaskGit(taskId, round, attemptId, entry.guidanceOwner, controller.signal, () =>
+        this.tasks.state.activeTasks.get(taskId) === entry && entry.guidanceOwner === namedAgentOwner()
+        && historySync.canUseTask(taskId, taskRecord.createdAt));
+      controller.signal.throwIfAborted();
+    }
+    trace.mark("preparedMs");
+    return this.tasks.dag.executeTaskWithKernel(
+      taskId,
+      prepared.prompt,
+      executionRoot,
+      expertId,
+      modelSelection,
+      controller.signal,
+      round,
+      extraRoots,
+      prepared.beforeTools
+    );
+  }
+}

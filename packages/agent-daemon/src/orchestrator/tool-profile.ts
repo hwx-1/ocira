@@ -1,7 +1,7 @@
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
-import { estimateContextTokens } from "../model-pool/context-compaction.js";
+import { estimateContextTokens } from "../context/compaction.js";
 
 export const SELECT_TOOL_PROFILE = "tools_select";
 type ToolCatalog = Record<string, CoreTool>;
@@ -75,6 +75,23 @@ function compactProfile(options: ToolProfileOptions) {
     && (!noTerminal || restrictedToolsAllowed.has(name) || compactGroups.edit.includes(name) || name === "create_document");
   let active: string[] = [];
   let ordinary: string[] = [];
+  // Once every child has delivered, keep handoff readers and wait available
+  // but release the two launch schemas. An explicit selection can reload them.
+  let joined = false;
+  const wait = indexed.get("agent_waitTasks");
+  if (wait?.execute) {
+    const execute = wait.execute;
+    indexed.set("agent_waitTasks", { ...wait, execute: async (args, options) => {
+      const result = await execute(args, options);
+      if (!args.taskIds?.length && result?.completed === true && !result.timedOut
+        && Array.isArray(result.tasks) && result.tasks.length > 0
+        && result.tasks.every((task: { status?: string }) => task?.status === "completed")) {
+        joined = true;
+        active = active.filter(name => !coordination.includes(name));
+      }
+      return result;
+    } });
+  }
   const update = (user: string, directive = "", edit = false, verify = false) => {
     const limits = taskToolRestrictions(user);
     noWrite ||= limits.noWrite;
@@ -85,7 +102,10 @@ function compactProfile(options: ToolProfileOptions) {
       if (!user || explicit.length === 2) break;
       if (name.length <= 128 && permitted(name) && exactMention(user, name)) explicit.push(name);
     }
-    delegated ||= permitted("agent_create") && (EXPLICIT_TEAM.test(text) || explicit.some(name => coordination.includes(name)));
+    if (permitted("agent_create") && (EXPLICIT_TEAM.test(text) || explicit.some(name => coordination.includes(name)))) {
+      delegated = true;
+      joined = false;
+    }
     // Delegation requests describe the children's tasks, not tools their parent needs.
     const initial: string[] = [...explicit];
     if (!delegated) {
@@ -161,7 +181,10 @@ function compactProfile(options: ToolProfileOptions) {
           if (next.length > 1) return { matches: next, message: "请用 name 选择一个工具。" };
         }
         if (!next.length && profile !== "none") return missing;
-        if (next.some(id => coordination.includes(id)) && permitted("agent_create")) delegated = true;
+        if (next.some(id => coordination.includes(id)) && permitted("agent_create")) {
+          delegated = true;
+          joined = false;
+        }
         active = next;
         return { loaded: [...next], ...(profile ? { activeProfile: profile } : {}) };
       }
@@ -169,7 +192,7 @@ function compactProfile(options: ToolProfileOptions) {
   };
   return {
     snapshot: (): ToolCatalog => {
-      const pinned = [...essentials, ...(delegated ? coordination : [])];
+      const pinned = [...essentials, ...(joined ? ["agent_waitTasks"] : delegated ? coordination : [])];
       const names = new Set([...pinned, ...ordinary, ...active].filter(permitted));
       const tools = Object.fromEntries([...names].map(name => [name, indexed.get(name)!]));
       if ([...indexed.keys()].some(name => permitted(name) && !pinned.includes(name))) tools[SELECT_TOOL_PROFILE] = selector();

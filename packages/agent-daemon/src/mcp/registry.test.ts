@@ -1,3 +1,7 @@
+import { boundToolResult } from "./tool-result.js";
+import { DynamicToolRegistry } from "../plugin-runtime/tool-registry.js";
+import { mcpDynamicTool } from "./dynamic-tool.js";
+import type { McpToolEventSink } from "./types.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +16,64 @@ afterEach(async () => {
 });
 
 describe("MCP stdio 工具闭环", () => {
+  it.each(["call", "task"])("cancels hanging dynamic calls through the %s signal with paired trace IDs", async source => {
+    const events: Parameters<McpToolEventSink>[0][] = [];
+    const manager = new McpManager(async () => true, undefined, undefined, e => events.push(e));
+    managers.push(manager);
+    const [echo] = await manager.startServer({
+      pluginId: "plugin-cancel", name: "fixture", command: process.execPath, args: [serverPath, "--hang"]
+    });
+    const registry = new DynamicToolRegistry();
+    registry.register(mcpDynamicTool(manager, echo));
+    const task = new AbortController(), call = new AbortController();
+    const trace = { round: 3, attemptId: "a", nodeId: "n" };
+    const tool = registry.toCoreTools("t", task.signal, trace)[echo.modelFunctionName];
+    const pending = tool.execute!({ text: "hello" }, { toolCallId: "c", messages: [], abortSignal: call.signal });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    (source === "task" ? task : call).abort();
+    await expect(pending).rejects.toThrow(/取消/);
+    expect(events.map(e => e.phase)).toEqual(["started", "failed"]);
+    for (const e of events) expect(e).toMatchObject({ ...trace, toolCallId: "c", taskId: "t" });
+  });
+
+  it("does not remember an approval returned after cancellation or emit duplicate denials", async () => {
+    const signal = new AbortController();
+    const approve = vi.fn().mockImplementationOnce(async () => {
+      signal.abort();
+      return { approved: true, scope: "session" };
+    }).mockResolvedValue(false);
+    const phases: string[] = [];
+    const manager = new McpManager(approve, undefined, undefined, e => phases.push(e.phase));
+    managers.push(manager);
+    const [echo] = await manager.startServer({
+      pluginId: "plugin-approve", name: "fixture", command: process.execPath, args: [serverPath]
+    });
+    const context = { taskId: "t", abortSignal: signal.signal };
+    await expect(manager.callTool(echo.qualifiedId, {}, context)).rejects.toThrow();
+    await expect(manager.callTool(echo.qualifiedId, {}, context)).rejects.toThrow();
+    await expect(manager.callTool(echo.qualifiedId, {}, { taskId: "t" })).rejects.toThrow(/拒绝/);
+    expect(approve).toHaveBeenCalledTimes(2);
+    expect(phases).toEqual(["started", "failed", "started", "denied"]);
+  });
+
+  it("discovers all pages and rejects a repeated cursor without registering partial tools", async () => {
+    const manager = new McpManager();
+    managers.push(manager);
+    const config = { pluginId: "paged", name: "paged", command: process.execPath };
+    const tools = await manager.startServer({ ...config, args: [serverPath, "--paged"] });
+    expect(tools.map(t => t.name)).toEqual(["echo", "write_marker"]);
+    await expect(manager.startServer({ ...config, args: [serverPath, "--repeat-cursor"] })).rejects.toThrow(/分页/);
+    expect(manager.listTools()).toEqual([]);
+  });
+
+  it("retains small structured results and reports omitted oversized JSON", () => {
+    const result = { content: [], structuredContent: { ids: [1, 2, 3] } };
+    expect(boundToolResult(result)).toEqual(result);
+    const large = boundToolResult({ content: [], structuredContent: { detail: "x".repeat(65_000) } });
+    expect(large.structuredContent).toBeUndefined();
+    expect(large.content[0].text).toContain("已省略");
+  });
+
   it("发现工具、调用只读/写入工具并执行审批，停用后清空", async () => {
     const approve = vi.fn(async ({ toolName }: { toolName: string }) => toolName !== "write_marker");
     const manager = new McpManager(approve);

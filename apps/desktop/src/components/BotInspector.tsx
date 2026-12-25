@@ -543,6 +543,11 @@ export function BotInspector({
                   <span>{isEn ? "Add" : "添加"}</span>
                 </button>
               </div>
+              <p className="text-[11px] text-fg-muted">
+                {isEn
+                  ? "Local Bot tasks can connect to stdio servers on demand with your approval. HTTP configurations are saved only."
+                  : "本机 Bot 任务可在你确认后按需连接 stdio 服务。HTTP 目前仅保存配置，暂不支持连接。"}
+              </p>
               {addingMcp && (
                 <div className="space-y-1.5 rounded-xl bg-surface p-2.5">
                   <input

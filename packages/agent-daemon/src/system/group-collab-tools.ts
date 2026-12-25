@@ -19,7 +19,7 @@ import { z } from "zod";
 import type { DecisionGateOption, DecisionGateView } from "@myagent/protocol-sdk";
 import { daemonDb, type BotRow, type DecisionGateRow, type GroupBoardTaskRow, type MailboxMessageRow } from "../db/sqlite.js";
 import { groupWorkerScope } from "./group-handoff.js";
-import { sensitiveMemoryReason } from "./memory-privacy.js";
+import { sensitiveMemoryReason } from "../memory/privacy.js";
 import { listRemoteHosts, resolveWorkPlacement } from "./remote-hosts.js";
 
 export const MAX_COLLAB_MAILS_PER_TASK = 5;

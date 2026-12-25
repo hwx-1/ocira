@@ -7,7 +7,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
-import { estimateContextTokens } from "../model-pool/context-compaction.js";
+import { estimateContextTokens } from "../context/compaction.js";
 import { windowsTestHome } from "../testing/windows-environment.js";
 
 type WireRequest = {

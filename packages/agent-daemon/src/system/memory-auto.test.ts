@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { explicitMemoryFrom } from "./memory-capture-policy.js";
+import { explicitMemoryFrom } from "../memory/capture-policy.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-capture-"));
 process.env.MYAGENT_HOME = home;

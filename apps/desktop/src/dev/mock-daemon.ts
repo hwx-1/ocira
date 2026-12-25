@@ -2182,6 +2182,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "bot.list":
       return bots;
+    case "bot.syncNow":
+    case "bot.syncStatus":
+      return { phase: "local", issues: [] };
     case "bot.templates":
       return [];
     case "bot.skills.list":

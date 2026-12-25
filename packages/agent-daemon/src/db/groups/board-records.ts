@@ -1,0 +1,38 @@
+import type { GroupBoardTaskProgress, GroupBoardTaskStatus } from "@myagent/protocol-sdk";
+
+export const GROUP_BOARD_TASK_SELECT =
+  "SELECT id, group_id as groupId, title, instruction, publisher, status, prerequisite_id as prerequisiteId, assignee_bot_id as assigneeBotId, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
+
+export interface GroupBoardTaskRow {
+  id: string;
+  groupId: string;
+  title: string;
+  instruction: string;
+  /** 发布者：user 或 Bot ID */
+  publisher: string;
+  status: GroupBoardTaskStatus;
+  prerequisiteId: string | null;
+  assigneeBotId: string | null;
+  claimedByBotId: string | null;
+  /** 认领后绑定的执行任务（worker task） */
+  taskId: string | null;
+  progress: GroupBoardTaskProgress[];
+  output: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export type GroupBoardTaskRaw = Omit<GroupBoardTaskRow, "progress"> & { progress: string };
+
+export function parseGroupBoardTask(row: GroupBoardTaskRaw): GroupBoardTaskRow {
+  let progress: GroupBoardTaskProgress[] = [];
+  try {
+    const parsed = JSON.parse(row.progress) as unknown;
+    if (Array.isArray(parsed)) progress = parsed as GroupBoardTaskProgress[];
+  } catch {
+    progress = [];
+  }
+  return { ...row, progress };
+}

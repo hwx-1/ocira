@@ -5,8 +5,8 @@ import path from "node:path";
 import { z } from "zod";
 import type { ProjectGuidanceStatus, ProjectInfo } from "@myagent/protocol-sdk";
 import type { DaemonDatabase, TaskRow } from "../db/sqlite.js";
-import type { ContextSource } from "../model-pool/context-sources.js";
-import { sensitiveMemoryReason } from "./memory-privacy.js";
+import type { ContextSource } from "../context/sources.js";
+import { sensitiveMemoryReason } from "../memory/privacy.js";
 
 const FILES = ["AGENTS.override.md", "AGENTS.md"] as const;
 const MAX_BYTES = 32 * 1024;

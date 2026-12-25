@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { compactContext, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
-import { ContextSummaryCache } from "./context-summary-cache.js";
+import { compactContext, estimateContextTokens, type ContextMessage } from "../context/compaction.js";
+import { ContextSummaryCache } from "../context/summary-cache.js";
 
 // The previous estimator, kept here as a wire-size compatibility oracle.
 function previousEstimate(input: unknown) {

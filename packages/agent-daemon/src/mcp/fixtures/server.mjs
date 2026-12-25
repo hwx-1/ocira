@@ -40,7 +40,11 @@ rl.on("line", (line) => {
     if (malformed) process.stdout.write("this-is-not-json\n");
     send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1.0.0" } } });
   } else if (request.method === "tools/list") {
-    send({ jsonrpc: "2.0", id: request.id, result: { tools } });
+    const again = process.argv.includes("--repeat-cursor");
+    const paged = process.argv.includes("--paged") || again;
+    const first = !request.params.cursor || again;
+    const result = !paged ? { tools } : first ? { tools: tools.slice(0, 1), nextCursor: "next" } : { tools: tools.slice(1) };
+    send({ jsonrpc: "2.0", id: request.id, result });
   } else if (request.method === "tools/call") {
     const { name, arguments: args } = request.params;
     if (hang) return;

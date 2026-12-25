@@ -133,7 +133,11 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")
       .run(JSON.stringify(proof), attempt.id);
     const checkpoint = readCheckpoint(taskId);
-    if (!intent.continueNext) {
+    if (intent.continueNext) {
+      // Publish the verdict atomically, without closing the task or triggering
+      // task-level reminders before the next queued turn.
+      append({ type: "task.round_settled", status, finalAnswer: receipt.finalAnswer, error });
+    } else {
       recordBotReceipt(projections.botRunId, checkpoint);
       const seq = append({ ...receipt, checkpoint, receiptSummary: receiptSummary(checkpoint),
         ...(projections.botRunId && { botReminder: true }) });

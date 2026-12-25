@@ -160,6 +160,10 @@ describe("ProviderChild OpenAI-compatible 独立进程", () => {
   }, 30_000);
 
   it("默认环境不含云会话/refreshToken/E2EE/其他厂商 key，反向 RPC 与越界读被拒绝", async () => {
+    const allowed = path.join(tmp, "provider-data");
+    fs.mkdirSync(allowed);
+    const sample = path.join(allowed, "public.txt");
+    fs.writeFileSync(sample, "fixture");
     const cloudSessionPath = path.join(tmp, "cloud-session.json");
     fs.writeFileSync(cloudSessionPath, JSON.stringify({ refreshToken: "cloud-secret-refresh" }), { mode: 0o600 });
     const protectedEnv = {
@@ -190,17 +194,18 @@ describe("ProviderChild OpenAI-compatible 独立进程", () => {
         providerId: "env-probe",
         entry: envEntry,
         env: { PROVIDER_TEST_VISIBLE: "visible" },
-        // 保持 Node fs 权限开启，仅允许 fixture 目录和临时空目录；cloud session 不在根内。
-        readRoots: [tmp],
+        // The allowed data directory and the simulated cloud session are siblings.
+        readRoots: [allowed],
         probeTimeoutMs: 10_000
       });
       children.push(child);
       await child.start();
-      const result = await (child as any).request("test.security", { cloudSessionPath }, 5_000) as any;
+      const result = await (child as any).request("test.security", { cloudSessionPath, sample }, 5_000) as any;
       expect(result.presentSensitiveKeys).toEqual([]);
       expect(result.visible).toBe("visible");
       expect(result.modelInvoke).toContain("UNAUTHORIZED");
       expect(result.sessionRead).toContain("UNAUTHORIZED");
+      expect(result.sample).toBe("fixture");
       expect(result.cloudFile).toBe("ERR_ACCESS_DENIED");
       expect(result.pid).toBeGreaterThan(0);
       expect(child.snapshot().running).toBe(true);

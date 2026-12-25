@@ -12,7 +12,7 @@ vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ models
 vi.mock("../system/cloud-session.js", () => ({ cloudSession: { status: () => ({ linked: false, cloudUrl: "" }), getCloudUrl: () => "", getAccessToken: async () => undefined } }));
 import { continueTextStream, replaceTextStep } from "./text-continuation.js";
 import { ModelPoolGateway } from "./gateway.js";
-import { TurnTiming } from "./turn-timing.js";
+import { TurnTiming } from "../context/turn-timing.js";
 import { StreamContinuationCapture } from "../orchestrator/stream-continuation.js";
 import type { CoreMessage } from "ai";
 let server: Server | undefined;

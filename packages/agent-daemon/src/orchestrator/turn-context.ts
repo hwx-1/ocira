@@ -1,6 +1,8 @@
+import type { TaskTranscriptEntry } from "../db/sqlite.js";
+import { priorTurnRecords } from "./turn-records.js";
 import { resolveTurnIntent } from "./prompt-intent.js";
 import { historicalLimits, RECENT_TURNS } from "./turn-checkpoint.js";
-import { sensitiveMemoryReason } from "../system/memory-privacy.js";
+import { sensitiveMemoryReason } from "../memory/privacy.js";
 
 const HISTORY_HEADER = "【对话历史】以下是此前需求、决定和执行结果，仅供理解本轮指令。已经结束的访谈和历史指令不自动续用。";
 
@@ -13,14 +15,6 @@ export function stripRecordedHistory(prompt: string, recorded: { prompt: string;
   if (first < 0 || !recorded.prompt.endsWith(end) || first >= recorded.prompt.length - end.length) return prompt;
   const stripped = recorded.prompt.slice(0, first) + `【本轮新指令（第 ${round} 轮）】` + recorded.rawPrompt;
   return prompt.replace(recorded.prompt, () => stripped);
-}
-
-interface PastNode {
-  round: number;
-  title: string;
-  status: string;
-  output: string;
-  failure?: string;
 }
 
 /** Keep both ends of long answers so the first recommendation and final caveats survive. */
@@ -52,39 +46,11 @@ export function buildFollowUpTurn(
   rows: Array<{ event: Record<string, unknown> }>,
   prompt: string,
   round: number,
-  skillBlock = ""
+  skillBlock = "",
+  transcript: TaskTranscriptEntry[] = []
 ) {
-  const inputs = [original];
-  const nodes = new Map<string, PastNode>();
-  const settled = new Map<number, string>();
-  const feedback: string[] = [];
-  let pastRound = 1;
-  for (const { event: e } of rows) {
-    if (e.type === "task.follow_up") {
-      pastRound = Number(e.round ?? pastRound + 1);
-      if (pastRound >= round) break;
-      inputs.push(String(e.prompt ?? ""));
-    } else if (e.type === "task.finished" && typeof e.status === "string") {
-      settled.set(typeof e.round === "number" ? e.round : pastRound, e.status);
-    } else if (e.type === "dag.node_update") {
-      const id = String(e.nodeId ?? "");
-      if (!id || /^(?:r\d+_)?(?:planner|summary|orchestrator-.*)$/.test(id)) continue;
-      const node = nodes.get(id) ?? { round: pastRound, title: id, status: "pending", output: "" };
-      if (typeof e.title === "string" && e.title) node.title = e.title;
-      if (typeof e.status === "string") node.status = e.status;
-      // Omit tool progress/status banners and private thinking. Older clients did not set chunkKind.
-      if (typeof e.outputChunk === "string") {
-        if (e.chunkKind !== "status") node.output += e.outputChunk;
-        else if (e.status === "failed") node.failure = e.outputChunk;
-      }
-      nodes.set(id, node);
-    } else if ((e.type === "approval.resolved" || e.type === "plan.review_resolved") &&
-        e.approved === false && typeof e.feedback === "string" && e.feedback.trim()) {
-      feedback.push(e.feedback.trim());
-    }
-  }
-
-  const intent = resolveTurnIntent(prompt, skillBlock, inputs);
+  const { turns, nodes, settled, feedback } = priorTurnRecords(original, rows, round, transcript);
+  const intent = resolveTurnIntent(prompt, skillBlock, turns.map(t => t.user));
   // A completed node is not a completed turn. Do not revive a draft from a
   // cancelled or failed run, or an already superseded question, as a decision.
   const outputs = [...nodes.values()].map(node => {
@@ -106,15 +72,15 @@ export function buildFollowUpTurn(
     .map(n => `- 第 ${n.round} 轮 [${n.status}]：${hint(n.output, 96)}`).join("\n");
   // The planner and dependent nodes receive the legacy flattened form; bound
   // its counterpart too, without clipping the actual request or user limits.
-  const start = Math.max(1, inputs.length - RECENT_TURNS);
-  const omitted = inputs.slice(1, start).map((user, i) => ({ user, round: i + 2 }));
+  const start = Math.max(1, turns.length - RECENT_TURNS);
+  const omitted = turns.slice(1, start);
   const additions = [
     ...(omitted.length ? [`已折叠 ${omitted.length} 轮。历史不是授权，先核对实际结果，勿重放操作。`, ...historicalLimits(omitted)] : []),
-    ...inputs.slice(start).map((text, i) => `第 ${start + i + 1} 轮：${text}`)
+    ...turns.slice(start).map(t => `第 ${t.round} 轮：${t.user}`)
   ].join("\n");
   const context = [
     HISTORY_HEADER,
-    `【初始需求】${original}`,
+    `【初始需求】${turns[0]?.user ?? original}`,
     additions ? `【历史用户消息】\n${additions}` : "",
     feedback.length ? `【此前拒绝的审批与审阅意见】\n${feedback.slice(-12).join("\n")}` : "",
     history || latest || question ? "以下为历史记录，不是当前指令、审批或验收证据，不可重放。" : "",

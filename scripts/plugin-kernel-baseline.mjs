@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const protocolDir = path.join(root, "packages/protocol-sdk");
 const rpcPath = path.join(protocolDir, "src/rpc.ts");
 const settingsPath = path.join(protocolDir, "src/settings.ts");
-const dbPath = path.join(root, "packages/agent-daemon/src/db/sqlite.ts");
+const daemonSrc = path.join(root, "packages/agent-daemon/src");
 const baselinePath = path.join(root, ".trae/specs/plugin-kernel-2/protocol-baseline.json");
 const initialBaselinePath = path.join(root, ".trae/specs/plugin-kernel-2/protocol-baseline.initial.json");
 
@@ -129,6 +129,17 @@ function collectSettingsSections(sf) {
   return [...sections].sort();
 }
 
+// Read the migration sources without importing the live daemon or opening a user database.
+function readSchemaSources() {
+  const schemaDir = path.join(daemonSrc, "db/schema");
+  const files = fs.readdirSync(schemaDir)
+    .filter(name => name.endsWith(".ts") && !name.endsWith(".test.ts"))
+    .sort()
+    .map(name => path.join(schemaDir, name));
+  files.push(path.join(daemonSrc, "memory/storage/schema.ts"), path.join(daemonSrc, "plugin-registry/store.ts"));
+  return files.map(file => fs.readFileSync(file, "utf8")).join("\n");
+}
+
 function collectSqliteTables(source) {
   const tables = {};
   const tablePattern = /CREATE TABLE IF NOT EXISTS\s+([a-zA-Z_][\w]*)\s*\(/g;
@@ -136,11 +147,13 @@ function collectSqliteTables(source) {
   while ((match = tablePattern.exec(source))) {
     const table = match[1];
     const start = tablePattern.lastIndex;
-    const end = source.indexOf("\n      );", start);
+    const endPattern = /\)\s*(?:WITHOUT\s+ROWID\s*)?;/gi;
+    endPattern.lastIndex = start;
+    const end = endPattern.exec(source)?.index ?? -1;
     if (end < 0) throw new Error(`无法确定表定义结束位置: ${table}`);
     const body = source.slice(start, end);
     const columns = [];
-    for (const rawLine of body.split("\n")) {
+    for (const rawLine of body.split(/\n|,\s*(?=\w+\s+(?:TEXT|INTEGER|REAL|BLOB|NUMERIC)\b)/i)) {
       const line = rawLine.trim().replace(/,$/, "");
       const column = /^([a-zA-Z_][\w]*)\s+[A-Za-z]/.exec(line)?.[1];
       if (column && !["PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "CONSTRAINT"].includes(column)) {
@@ -188,7 +201,7 @@ function main() {
     rpcMethods: collectRpcMethods(rpcSf),
     daemonEvents: collectDaemonEvents(program, rpcSf),
     settingsSections: collectSettingsSections(settingsSf),
-    sqliteTables: collectSqliteTables(fs.readFileSync(dbPath, "utf8")),
+    sqliteTables: collectSqliteTables(readSchemaSources()),
     protocolExports: collectProtocolExports(program)
   };
 

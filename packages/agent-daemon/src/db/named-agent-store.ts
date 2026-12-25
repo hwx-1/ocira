@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { NamedAgentRun } from "@myagent/protocol-sdk";
-import type { DaemonDatabase } from "./sqlite.js";
+import type Database from "better-sqlite3";
+import type { createChatsRepository } from "./chat/sessions.js";
+import type { createMessagesRepository } from "./chat/messages.js";
+
+type AgentStorage = { db: Database.Database }
+  & Pick<ReturnType<typeof createChatsRepository>, "createChatSession">
+  & Pick<ReturnType<typeof createMessagesRepository>, "appendChatMessage">;
 
 type Stored = { owner: string; payload: string };
 type NewRun = Omit<NamedAgentRun, "id" | "createdAt" | "updatedAt" | "status" | "messageId" | "userMessageId">;
@@ -14,7 +20,7 @@ function message(run: Pick<NamedAgentRun, "botName" | "status" | "error" | "resu
 
 /** The chat pair and its immutable attribution live and die together. No credentials or persona in payload. */
 export class NamedAgentStore {
-  constructor(private readonly db: DaemonDatabase) {}
+  constructor(private readonly db: AgentStorage) {}
 
   public find(owner: string, sessionId: string, id: string): NamedAgentRun {
     const row = this.db.db.prepare("SELECT payload FROM named_agent_runs WHERE owner = ? AND session_id = ? AND id = ?")

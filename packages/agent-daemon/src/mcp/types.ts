@@ -1,3 +1,4 @@
+import type { ToolTrace } from "../tools/trace.js";
 import type { z } from "zod";
 
 export interface McpServerConfig {
@@ -42,7 +43,11 @@ export interface McpToolResult {
   structuredContent?: unknown;
 }
 
-export type McpApprovalHandler = (request: {
+export type { ToolTrace };
+
+export type McpApprovalHandler = (request: ToolTrace & {
+  abortSignal?: AbortSignal;
+  startProcess?: { command: string; args: string[]; cwd: string };
   pluginId: string;
   serverName: string;
   toolName: string;
@@ -56,7 +61,7 @@ export interface McpAuditSink {
   (entry: { pluginId: string; action: "process_started" | "process_exited" | "tool_called"; decision: "allowed" | "denied" | "recorded"; summary: string }): void;
 }
 
-export type McpToolEventSink = (event: {
+export type McpToolEventSink = (event: ToolTrace & {
   taskId: string;
   pluginId: string;
   serverName: string;
@@ -69,3 +74,23 @@ export type McpToolEventSink = (event: {
 }) => void;
 
 export type McpInputSchema = z.ZodTypeAny;
+
+export interface McpCallContext extends ToolTrace {
+  taskId?: string;
+  riskLevel?: "medium" | "high";
+  abortSignal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/** Transport contract. Process ownership is internal to each client. */
+export interface McpClient {
+  start(): Promise<void>;
+  listTools(): Promise<{ tools: McpToolDefinition[] }>;
+  callTool(name: string, args: unknown, timeoutMs: number, signal?: AbortSignal): Promise<McpToolResult>;
+  stop(): void;
+  isRunning(): boolean;
+  pid(): number | undefined;
+}
+
+export type McpClientFactory = (config: McpServerConfig,
+  onExit: (code: number | null, signal: NodeJS.Signals | null, stderr: string) => void) => McpClient;

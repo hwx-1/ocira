@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
-import type { ContextSource } from "../model-pool/context-sources.js";
+import type { ContextSource } from "../context/sources.js";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 
 export interface SkillDefinition {

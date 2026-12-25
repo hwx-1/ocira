@@ -7,14 +7,14 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-group-completion-"));
 const botId = "bot_reporter";
 const output = "补丁已生成，附验证日志";
 let db: typeof import("../db/sqlite.js").daemonDb;
-let DaemonControlHub: typeof import("./ws-server.js").DaemonControlHub;
+let createTestRuntime: typeof import("../testing/daemon-runtime.js").createTestRuntime;
 let createGroupBoardTools: typeof import("../system/group-board.js").createGroupBoardTools;
 
 beforeAll(async () => {
   vi.stubEnv("MYAGENT_HOME", home);
   vi.stubEnv("DAEMON_DB_PATH", path.join(home, "test.db"));
   ({ daemonDb: db } = await import("../db/sqlite.js"));
-  ({ DaemonControlHub } = await import("./ws-server.js"));
+  ({ createTestRuntime } = await import("../testing/daemon-runtime.js"));
   ({ createGroupBoardTools } = await import("../system/group-board.js"));
   const { remoteManager } = await import("../system/remote.js");
   vi.spyOn(remoteManager, "notifyEvent").mockResolvedValue(undefined);
@@ -59,22 +59,23 @@ async function reportedTask(key: string, report: "completed" | "failed" | "none"
 
   // Keep the actual tool, task settlement, broadcast and group projection. No server or dispatcher.
   const updates: string[] = [];
-  const hub = Object.assign(Object.create(DaemonControlHub.prototype), {
-    distributedTaskCallbacks: new Map(),
-    activeTasks: new Map([[taskId, { started: true, preparationStarted: false }]]),
-    groupTasks: new Map(), groupTaskStartedNodes: new Map(), eventCountSincePrune: 0,
-    keepAwake: { release() {} }, hasOnlineClients: () => true,
-    scheduleRowsChanged() {}, scheduleBoardAutoDispatch() {}, relayWorkerEvent() {},
+  const hub = createTestRuntime();
+  hub.terminal.keepAwake.release = vi.fn();
+  hub.autoDispatch.scheduleBoardAutoDispatch = vi.fn();
+  hub.workers.relayWorkerEvent = vi.fn();
+  Object.assign(hub.events, {
+    scheduleRowsChanged: vi.fn(),
     emit(event: { type: string; task?: { status: string } }) {
       if (event.type === "group.board.updated" && event.task) updates.push(event.task.status);
     }
   });
-  hub.activeTasks.get(taskId).input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
+  Object.assign(hub.tasks.state, { activeTasks: new Map([[taskId, { started: true, preparationStarted: false }]]) });
+  hub.tasks.state.activeTasks.get(taskId)!.input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
       sections: [{ nodeId: "node", questions: [{question: "选择哪一个目录？"}] }] };
   const tools = createGroupBoardTools({
     taskId, groupId, botId, botName: "Reporter",
-    appendMessage: row => hub.appendGroupBoardMessage({ groupId, ...row }),
-    boardUpdated: task => hub.emitBoardUpdated(task)
+    appendMessage: row => hub.board.appendGroupBoardMessage({ groupId, ...row }),
+    boardUpdated: task => hub.board.emitBoardUpdated(task)
   });
   const call = (name: string, args: Record<string, unknown>) =>
     tools[name].execute!(args, { toolCallId: "call_" + name, messages: [] });
@@ -83,7 +84,7 @@ async function reportedTask(key: string, report: "completed" | "failed" | "none"
     ...(report === "failed" && { error: "检查不通过" }) });
 
   return {
-    finish: (status: "completed" | "failed" | "cancelled" | "waiting_input") => hub.finishTask(taskId, status),
+    finish: (status: "completed" | "failed" | "cancelled" | "waiting_input") => hub.tasks.lifecycle.finishTask(taskId, status),
     board: () => db.getGroupBoardTask(boardTaskId),
     messages: () => db.getGroupMessages(groupId),
     updates, taskId, child: () => db.getGroupBoardTask(childId), hub

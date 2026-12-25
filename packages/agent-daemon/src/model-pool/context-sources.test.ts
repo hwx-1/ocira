@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { ContextBudgetError, measureContextRequest } from "./context-compaction.js";
-import { fitContextSources, type ContextSource } from "./context-sources.js";
-import { HandoffBudgetError } from "./handoff-budget.js";
-import { prepareContextStep } from "./step-budget.js";
-import { TurnTiming } from "./turn-timing.js";
+import { ContextBudgetError, measureContextRequest } from "../context/compaction.js";
+import { fitContextSources, type ContextSource } from "../context/sources.js";
+import { HandoffBudgetError } from "../context/handoff-budget.js";
+import { prepareContextStep } from "../context/step-budget.js";
+import { TurnTiming } from "../context/turn-timing.js";
 
 const policy = { kind: "project-policy", text: "项目规则：原样保留，禁止部署" } as const;
 const pinned = { kind: "skill", pinned: true, index: "演示（已固定，本步未载入全文）", full: "完整正文" + "技".repeat(6000) } as const;

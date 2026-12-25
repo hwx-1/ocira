@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import { describe, expect, it, vi } from "vitest";
-import { inspectReceipt, receiptPreview } from "./context-tool-receipts.js";
-import { compactContext, keepDelegatedFollowUp, ContextBudgetError, isContextBudgetError, ContextSummaryError, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
+import { inspectReceipt, receiptPreview } from "../context/tool-receipts.js";
+import { compactContext, keepDelegatedFollowUp, ContextBudgetError, isContextBudgetError, ContextSummaryError, estimateContextTokens, type ContextMessage } from "../context/compaction.js";
 const older = "此前工具的输出：" + "text ".repeat(800);
 const original: ContextMessage[] = [
   { role: "user", content: "原始任务：修改代码并验证，不要重复发送通知" },

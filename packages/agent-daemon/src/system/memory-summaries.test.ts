@@ -7,8 +7,8 @@ import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonDatabase } from "../db/sqlite.js";
 import { MemorySummaries } from "./memory-summaries.js";
-import { MemoryCandidateStore } from "./memory-candidates.js";
-import { extractProjectFacts } from "./memory-summary-extract.js";
+import { MemoryCandidateStore } from "../memory/candidates.js";
+import { extractProjectFacts } from "../memory/summary/extract.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-local-summaries-"));
 process.env.MYAGENT_HOME = home;

@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonDatabase } from "../db/sqlite.js";
-import { requiredSystem } from "../model-pool/context-sources.js";
-import { prepareContextStep } from "../model-pool/step-budget.js";
+import { requiredSystem } from "../context/sources.js";
+import { prepareContextStep } from "../context/step-budget.js";
 import { ProjectGuidanceStore } from "./project-guidance.js";
 
 const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ocira-project-guidance-")));

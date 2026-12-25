@@ -1,3 +1,4 @@
+import type { ToolTrace } from "../mcp/types.js";
 import type { CoreTool } from "ai";
 import type { SystemToolName } from "@myagent/protocol-sdk/plugin-kernel";
 import { expertRegistry } from "../experts/loader.js";
@@ -14,6 +15,7 @@ export interface TaskToolExpert {
  */
 export function resolveTaskTools(options: {
   taskId: string;
+  execution?: ToolTrace & { abortSignal?: AbortSignal };
   expert: TaskToolExpert;
   allSystemTools: Record<SystemToolName, CoreTool>;
   /** Provider 等 OpenAI 兼容模型要求把点替换为下划线；旧路径保持原名。 */
@@ -32,7 +34,7 @@ export function resolveTaskTools(options: {
   );
   const skillTools = options.includeSkills === false ? {} : pluginRuntime.skillTools(options.taskId, options.projectPath);
   const allowedDynamic = (options.expert.allowedTools ?? []).filter((name) => name.includes(":"));
-  const dynamicTools = pluginRuntime.dynamicCoreTools(options.taskId, allowedDynamic);
+  const dynamicTools = pluginRuntime.dynamicCoreTools(options.taskId, allowedDynamic, options.execution);
   const merged = { ...scopedSystemTools, ...skillTools, ...dynamicTools };
   const tools = options.normalizeModelNames
     ? Object.fromEntries(Object.entries(merged).map(([name, tool]) => [name.replaceAll(".", "_"), tool]))

@@ -277,6 +277,9 @@ export const RpcRequestSchema = z.object({
     "bot.update",
     "bot.delete",
     "bot.list",
+    "bot.syncStatus",
+    "bot.syncNow",
+    "bot.bindAccount",
     "bot.get",
     "bot.templates",
     "bot.export",
@@ -605,6 +608,10 @@ export type DaemonEvent = (
       /** 插件/MCP 动态工具的受控调用轨迹；参数与结果已脱敏、截断并进入任务回放。 */
       type: "plugin.tool";
       taskId: string;
+      round?: number;
+      attemptId?: string;
+      nodeId?: string;
+      toolCallId?: string;
       pluginId: string;
       serverName?: string;
       toolName: string;
@@ -658,6 +665,8 @@ export type DaemonEvent = (
   | {
       type: "task.started";
       taskId: string;
+      round?: number;
+      attemptId?: string;
     }
   | {
       type: "task.model_selected";
@@ -675,12 +684,24 @@ export type DaemonEvent = (
        */
       type: "task.final_answer";
       taskId: string;
+      /** With an attempt ID the text is available, but host checks may still change the verdict. */
+      attemptId?: string;
       round?: number;
       status: "completed" | "failed" | "waiting_input";
       finalAnswer: string;
       /** 产出该答案的节点 ID：内部诊断字段，客户端不得展示。 */
       sourceNodeId?: string;
       timestamp: number;
+    }
+  | {
+      /** Settled turn followed by a queued instruction. The task stays open. */
+      type: "task.round_settled";
+      taskId: string;
+      round: number;
+      attemptId: string;
+      status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
+      finalAnswer?: string;
+      error?: string;
     }
   | {
       type: "task.finished";
@@ -996,6 +1017,8 @@ export type DaemonEvent = (
       type: "bot.updated";
       botId: string;
     }
+  | { type: "bot.sync"; status: import("./cloud-bots.js").BotSyncStatus }
+  | { type: "bot.accountChanged" }
   | {
       type: "bot.automation.updated";
       botId: string;

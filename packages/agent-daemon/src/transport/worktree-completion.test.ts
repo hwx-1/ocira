@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { WorkerCliRuntime } from "../workers/cli-runtime.js";
+import { WorkerCliRuntime, type CliSessionInfo } from "../workers/cli-runtime.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-worktree-completion-"));
 let db: typeof import("../db/sqlite.js").daemonDb;
-let DaemonControlHub: typeof import("./ws-server.js").DaemonControlHub;
+let createTestRuntime: typeof import("../testing/daemon-runtime.js").createTestRuntime;
 let worktrees: typeof import("../sandbox/git-worktree.js");
 
 const git = (cwd: string, ...args: string[]) =>
@@ -19,7 +19,7 @@ beforeAll(async () => {
   vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(home, "gitconfig"));
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
   ({ daemonDb: db } = await import("../db/sqlite.js"));
-  ({ DaemonControlHub } = await import("./ws-server.js"));
+  ({ createTestRuntime } = await import("../testing/daemon-runtime.js"));
   worktrees = await import("../sandbox/git-worktree.js");
 }, 30_000);
 
@@ -29,6 +29,11 @@ afterAll(() => {
   vi.unstubAllEnvs();
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+function cliScreen(workerId: string, outputBytes: number, idleMs: number): CliSessionInfo {
+  return { workerId, pid: 1, cwd: home, command: ["fixture"], exited: false, exitCode: null,
+    lastOutputAt: Date.now() - idleMs, outputBytes };
+}
 
 function fixture(kind: "builtin" | "cli", taskId: string, run?: { runId: string; runTaskId: string }) {
   const root = path.join(home, taskId);
@@ -50,21 +55,23 @@ function fixture(kind: "builtin" | "cli", taskId: string, run?: { runId: string;
   // Run the real task, instruction and mailbox settlement without opening a server or PTY.
   const events: Record<string, unknown>[] = [];
   const record = (event: Record<string, unknown>) => events.push(event);
-  const hub = Object.assign(Object.create(DaemonControlHub.prototype), {
-    distributedTaskCallbacks: new Map(),
-    activeTasks: new Map([[taskId, { started: true, preparationStarted: true }]]),
-    workerCurrentInstruction: new Map([[workerId, instruction.id]]),
-    pendingApprovals: new Map(), workerWaiters: new Map(),
+  const hub = createTestRuntime();
+  hub.workers.workerCurrentInstruction.set(workerId, instruction.id);
+  hub.workers.emitWorkerStatus = vi.fn();
+  Object.assign(hub.terminal, {
     cliRuntime: { interrupt: () => true, stop: () => {} },
-    keepAwake: { release: () => {} }, hasOnlineClients: () => true,
-    broadcast: record, emit: record, emitWorkerStatus: () => {}, continueWorkerInstructions: vi.fn()
+    keepAwake: { release: () => {} }
   });
+  Object.assign(hub.events, { broadcast: record, emit: record });
+  hub.tasks.workers.continueWorkerInstructions = vi.fn();
+  Object.assign(hub.tasks.state, { activeTasks: new Map([[taskId, { started: true, preparationStarted: true }]]) });
   function finish(status: "completed" | "cancelled" | "failed" | "waiting_input") {
-    if (status === "waiting_input") hub.activeTasks.get(taskId).input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
+    if (status === "waiting_input") hub.tasks.state.activeTasks.get(taskId)!.input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
       sections: [{ nodeId: "node", questions: [{question: "选择哪一个目录？"}] }] };
-    if (kind === "builtin") hub.finishTask(taskId, status);
-    else if (status === "cancelled") hub.stopWorker(workerId);
-    else hub.settleCliRound(workerId, instruction.id, 1, status,
+    if (kind === "builtin") hub.tasks.lifecycle.finishTask(taskId, status);
+    else if (status === "cancelled") hub.tasks.workers.stopWorker(workerId);
+    else if (status === "waiting_input") throw new Error("CLI rounds cannot wait for input");
+    else hub.tasks.cli.settleCliRound(workerId, instruction.id, 1, status,
       status === "completed" ? { reviewed: worktrees.reviewWorktree(info) } : {});
   }
   return { info, finish, events, instructionId: instruction.id, hub, workerId };
@@ -86,23 +93,21 @@ it.each([
   db.createRunTask({ id: dependent, runId, spec: "publish", deps: [runTaskId] });
   const { info, events, instructionId, hub, workerId } = fixture("cli", taskId, { runId, runTaskId });
   db.updateRunTask(runTaskId, { status: "dispatched", workerId, taskId });
-  hub.runPumping = new Set();
-  hub.dispatchRunTask = vi.fn(() => db.updateRunTask(dependent, { status: "dispatched" }));
+  hub.tasks.runs.dispatchRunTask = vi.fn(() => db.updateRunTask(dependent, { status: "dispatched" }));
 
   // Exercise the real idle detector with the same silence after very different terminal output.
-  hub.cliRuntime = new WorkerCliRuntime(() => {});
+  hub.terminal.cliRuntime = new WorkerCliRuntime(() => {});
   if (outcome !== "exit") {
-    hub.cliRuntime.sessions.set(workerId, {
-      info: { workerId, lastOutputAt: Date.now() - 60_000, exitCode: null, outputBytes: buffer.length }, buffer
-    });
+    const screen = cliScreen(workerId, buffer.length, 60_000);
+    Object.assign(hub.terminal.cliRuntime, { sessions: new Map([[workerId, { info: screen, buffer }]]) });
   }
-  if (outcome === "timed_out") hub.cliRuntime.waitForIdle = async () => "timed_out";
-  await hub.watchCliTurn(workerId, instructionId, 1);
+  if (outcome === "timed_out") hub.terminal.cliRuntime.waitForIdle = async () => "timed_out";
+  await hub.tasks.cli.watchCliTurn(workerId, instructionId, 1);
 
   expect.soft(db.getTask(taskId)?.status).not.toBe("completed");
   expect.soft(db.getWorkerInstruction(instructionId)?.state).not.toBe("done");
   expect.soft(db.getRunTask(runTaskId)?.status).not.toBe("completed");
-  expect.soft(hub.dispatchRunTask).not.toHaveBeenCalled();
+  expect.soft(hub.tasks.runs.dispatchRunTask).not.toHaveBeenCalled();
   expect.soft(events.some(e => e.type === "worktree.committed" || e.status === "completed" || e.status === "done")).toBe(false);
   expect.soft(db.findMailboxByRequestId("worker_done:" + instructionId, "coordinator")?.subject ?? "").not.toContain("轮完成");
   expect.soft(git(info.worktreePath, "rev-parse", "HEAD")).toBe(info.baseRef);
@@ -117,21 +122,21 @@ it.each(["accept", "reject", "changed", "resumed", "exit"] as const)(
   "requires an explicit review of this CLI instruction and its unchanged tree (%s)", async (choice) => {
     const taskId = "review_" + choice;
     const { hub, workerId, instructionId, info, events } = fixture("cli", taskId);
-    const screen = { workerId, lastOutputAt: Date.now() - 3000, outputBytes: 10 };
-    hub.cliRuntime = new WorkerCliRuntime(() => {});
-    hub.cliRuntime.sessions.set(workerId, { info: screen, buffer: "done" });
+    const screen = cliScreen(workerId, 10, 3000);
+    hub.terminal.cliRuntime = new WorkerCliRuntime(() => {});
+    Object.assign(hub.terminal.cliRuntime, { sessions: new Map([[workerId, { info: screen, buffer: "done" }]]) });
     const approval = vi.fn(async () => {
       if (choice === "changed") fs.appendFileSync(path.join(info.worktreePath, "draft.txt"), "later edit\n");
       if (choice === "resumed") {
         screen.outputBytes++;
         screen.lastOutputAt = Date.now();
-        hub.cliRuntime.waitForIdle = async () => "timed_out";
+        hub.terminal.cliRuntime.waitForIdle = async () => "timed_out";
       }
-      if (choice === "exit") hub.cliRuntime.sessions.delete(workerId);
+      if (choice === "exit") hub.terminal.cliRuntime["sessions"].delete(workerId);
       return { approved: choice !== "reject" };
     });
-    hub.requestApproval = approval;
-    await hub.watchCliTurn(workerId, instructionId, 1);
+    hub.tasks.approvals.requestApproval = approval;
+    await hub.tasks.cli.watchCliTurn(workerId, instructionId, 1);
     await vi.waitFor(() => expect(approval).toHaveBeenCalledTimes(1), { timeout: 8_000 });
     expect(approval).toHaveBeenCalledWith(expect.objectContaining({
       actionType: "terminal.complete", taskId, riskLevel: "high",
@@ -143,7 +148,7 @@ it.each(["accept", "reject", "changed", "resumed", "exit"] as const)(
     expect(git(info.worktreePath, "rev-parse", "HEAD") !== info.baseRef).toBe(accepted);
     if (!accepted) {
       expect(git(info.worktreePath, "status", "--porcelain")).toBe("?? draft.txt");
-      expect(hub.continueWorkerInstructions).not.toHaveBeenCalled();
+      expect(hub.tasks.workers.continueWorkerInstructions).not.toHaveBeenCalled();
     }
     expect(events.filter(e => e.type === "worktree.committed")).toHaveLength(accepted ? 1 : 0);
     if (accepted) expect(events).toContainEqual(expect.objectContaining({type:"task.finished", evidence:"user_review"}));
@@ -153,18 +158,18 @@ it.each(["accept", "reject", "changed", "resumed", "exit"] as const)(
 it("a retried worker.override request never interrupts the replacement or revives the old round", async () => {
   const taskId = "cli_override";
   const { hub, workerId, instructionId, events } = fixture("cli", taskId);
-  hub.cliRuntime.interrupt = vi.fn(() => true);
+  hub.terminal.cliRuntime.interrupt = vi.fn(() => true);
   const request = {prompt: "use the new files", requestId: "same-request"};
-  const first = await hub.overrideWorker(workerId, request);
+  const first = await hub.instructions.overrideWorker(workerId, request);
   const replacement = first.instruction.id;
   expect(db.getWorkerInstruction(instructionId)?.state).toBe("overridden");
   expect(db.getTask(taskId)?.status).toBe("cancelled");
   expect(events.some(e => e.type === "worktree.committed")).toBe(false);
   const count = events.length;
-  const second = await hub.overrideWorker(workerId, request);
+  const second = await hub.instructions.overrideWorker(workerId, request);
   expect(second.instruction.id).toBe(replacement);
   expect(second.interrupted).toBe(false);
-  expect(hub.cliRuntime.interrupt).toHaveBeenCalledTimes(1);
+  expect(hub.terminal.cliRuntime.interrupt).toHaveBeenCalledTimes(1);
   expect(events).toHaveLength(count);
   expect(db.getWorkerInstruction(replacement)?.state).toBe("queued");
 }, 30_000);
@@ -173,18 +178,18 @@ it("ignores a late CLI idle signal after a replacement instruction starts", asyn
   const taskId = "cli_stale";
   const { info, events, instructionId, hub, workerId } = fixture("cli", taskId);
   let signalIdle!: () => void;
-  hub.cliRuntime.waitForIdle = () => new Promise(resolve => { signalIdle = () => resolve("idle"); });
-  const watching = hub.watchCliTurn(workerId, instructionId, 1);
+  hub.terminal.cliRuntime.waitForIdle = () => new Promise(resolve => { signalIdle = () => resolve("idle"); });
+  const watching = hub.tasks.cli.watchCliTurn(workerId, instructionId, 1);
   db.markWorkerInstruction(instructionId, { state: "overridden", finishedAt: Date.now() });
   const { instruction: next } = db.enqueueWorkerInstruction(workerId, { prompt: "replacement" });
   db.markWorkerInstruction(next.id, { state: "running", round: 2, startedAt: Date.now() });
-  hub.workerCurrentInstruction.set(workerId, next.id);
+  hub.workers.workerCurrentInstruction.set(workerId, next.id);
   signalIdle();
   await watching;
   expect(db.getTask(taskId)?.status).toBe("running");
   expect(db.getWorkerInstruction(instructionId)?.state).toBe("overridden");
   expect(db.getWorkerInstruction(next.id)?.state).toBe("running");
-  expect(hub.workerCurrentInstruction.get(workerId)).toBe(next.id);
+  expect(hub.workers.workerCurrentInstruction.get(workerId)).toBe(next.id);
   expect(events.some(e => ["worker.instruction_finished", "task.finished", "worktree.committed"].includes(String(e.type)))).toBe(false);
   expect(git(info.worktreePath, "rev-parse", "HEAD")).toBe(info.baseRef);
 }, 30_000);
@@ -192,16 +197,16 @@ it("ignores a late CLI idle signal after a replacement instruction starts", asyn
 it("settles a CLI task if the process exits between approval and paste", async () => {
   const taskId = "cli_paste";
   const { info, events, instructionId, hub, workerId } = fixture("cli", taskId);
-  hub.workerCurrentInstruction.clear();
+  hub.workers.workerCurrentInstruction.clear();
   db.markWorkerInstruction(instructionId, { state: "queued" });
-  hub.workerStarting = new Set();
-  hub.requestApproval = async () => ({ approved: true });
-  hub.cliRuntime.info = () => ({});
-  hub.cliRuntime.paste = () => false;
-  await hub.pumpCliWorker(db.getWorker(workerId));
+  hub.workers.workerStarting = new Set();
+  hub.tasks.approvals.requestApproval = async () => ({ approved: true });
+  hub.terminal.cliRuntime.info = () => cliScreen(workerId, 0, 0);
+  hub.terminal.cliRuntime.paste = () => false;
+  await hub.tasks.cli.pumpCliWorker(db.getWorker(workerId)!);
   expect(db.getTask(taskId)?.status).toBe("failed");
   expect(db.getWorkerInstruction(instructionId)?.state).toBe("failed");
-  expect(hub.workerCurrentInstruction.has(workerId)).toBe(false);
+  expect(hub.workers.workerCurrentInstruction.has(workerId)).toBe(false);
   expect(events.filter(e => e.type === "worker.instruction_finished")).toHaveLength(1);
   expect(events).toContainEqual(expect.objectContaining({ type: "task.finished", taskId, status: "failed" }));
   expect(git(info.worktreePath, "rev-parse", "HEAD")).toBe(info.baseRef);
@@ -210,16 +215,16 @@ it("settles a CLI task if the process exits between approval and paste", async (
 it("leaves no running instruction behind when a CLI fails to launch", async () => {
   const { info, events, hub } = fixture("cli", "cli_start");
   let id = "";
-  hub.cliRuntime.start = ({ workerId }: { workerId: string }) => {
+  hub.terminal.cliRuntime.start = ({ workerId }: { workerId: string }) => {
     id = workerId;
     throw new Error("PTY unavailable");
   };
-  await expect(hub.startCliWorker({ projectPath: info.repoRoot, command: ["fixture"], spec: "test" }))
+  await expect(hub.tasks.cli.startCliWorker({ projectPath: info.repoRoot, command: ["fixture"], spec: "test" }))
     .rejects.toThrow("PTY unavailable");
   const worker = db.getWorker(id)!;
   expect(db.getTask(worker.task_id!)?.status).toBe("failed");
   expect(db.listWorkerInstructions(id)[0]?.state).toBe("failed");
-  expect(hub.workerCurrentInstruction.has(id)).toBe(false);
+  expect(hub.workers.workerCurrentInstruction.has(id)).toBe(false);
   expect(worker.released_at).toBeTruthy();
   expect(events).toContainEqual(expect.objectContaining({ type: "task.finished", taskId: worker.task_id, status: "failed" }));
 }, 30_000);

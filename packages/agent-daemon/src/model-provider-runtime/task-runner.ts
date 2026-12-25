@@ -3,11 +3,11 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { daemonDb } from "../db/sqlite.js";
 import { providerRegistry } from "./global.js";
 import { skillInScope } from "../skills/catalog.js";
-import { ContextSummaryError } from "../model-pool/context-compaction.js";
-import type { GroupHandoff } from "../model-pool/handoff-budget.js";
-import type { ContextSource } from "../model-pool/context-sources.js";
-import { prepareContextStep } from "../model-pool/step-budget.js";
-import type { SummaryScope } from "../model-pool/context-summary-cache.js";
+import { ContextSummaryError } from "../context/compaction.js";
+import type { GroupHandoff } from "../context/handoff-budget.js";
+import type { ContextSource } from "../context/sources.js";
+import { prepareContextStep } from "../context/step-budget.js";
+import type { SummaryScope } from "../context/summary-cache.js";
 import type { RetryListener } from "../model-pool/model-retry.js";
 import type { ProviderMessage, ProviderStreamEvent, ProviderTool } from "./protocol.js";
 
@@ -17,6 +17,7 @@ export interface ProviderTaskRunnerParams {
   prompt: string;
   tools: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
+  takeSteering?: () => string | undefined;
   temperature?: number;
   taskId: string;
   abortSignal?: AbortSignal;
@@ -234,6 +235,11 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
       messages.push({ role: "tool", toolCallId: call.id, content: typeof result === "string" ? result : JSON.stringify(result) ?? "null" });
     }
     params.onStepFinish?.(replacement);
+    // Do not consume a pending instruction if there is no next model step.
+    if (step + 1 < maxSteps && !params.abortSignal?.aborted) {
+      const steering = params.takeSteering?.();
+      if (steering) messages.push({ role: "user", content: steering });
+    }
   }
   throw new Error(`Provider 工具调用超过最大步数 ${maxSteps}`);
 }

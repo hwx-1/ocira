@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import type { DelegatedTaskDetail } from "@myagent/protocol-sdk";
-import { contextInputLimit, estimateContextTokens } from "../model-pool/context-compaction.js";
+import { contextInputLimit, estimateContextTokens } from "../context/compaction.js";
 import { windowsTestHome } from "../testing/windows-environment.js";
 
 type Event = { type: string; taskId: string; boardTaskId: string; attemptId: string; title?: string; status?: string };

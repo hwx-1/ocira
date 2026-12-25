@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { expect, test } from "vitest";
 import { startIsolatedDaemon } from "../testing/isolated-daemon.js";
-import { estimateContextTokens } from "../model-pool/context-compaction.js";
+import { estimateContextTokens } from "../context/compaction.js";
 
 type WireRequest = {
   model: string;

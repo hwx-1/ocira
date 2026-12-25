@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { MemoryCandidateStore } from "./memory-candidates.js";
+import { MemoryCandidateStore } from "../memory/candidates.js";
 import type { DaemonDatabase } from "../db/sqlite.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-memory-candidates-"));

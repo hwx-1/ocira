@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { WebSocket } from "ws";
 import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { TaskBotReview, TaskListSyncResult, TaskSummary } from "@myagent/protocol-sdk";
@@ -52,7 +53,7 @@ beforeAll(async () => {
   settlement = await import("../system/task-settlement.js");
   const { DaemonControlHub } = await import("./ws-server.js");
   const { BotRuntime } = await import("../system/bot-runtime.js");
-  const { SnapshotStore } = await import("../system/remote-sync.js");
+  const { DaemonRuntime } = await import("./runtime/daemon-runtime.js");
   const { remoteManager } = await import("../system/remote.js");
   const host = remoteManager as unknown as {
     store: { pairings: Record<string, unknown>; account: string };
@@ -65,16 +66,24 @@ beforeAll(async () => {
   scope = host.checkScope.bind(host);
   runtime = new BotRuntime({ emit, dispatch, cancelTask: vi.fn() });
   // Stand in for a paired transport, using the real RPC router, permission checks and SQLite.
-  const hub = Object.assign(Object.create(DaemonControlHub.prototype), {
-    ready: Promise.resolve(false), wss: new EventEmitter(), clients: new Set(), remotePairingIds: new WeakMap(), trustedSockets: new WeakSet(),
-    taskSnapshots: new SnapshotStore(), botRuntime: runtime, scheduleRowsChanged: vi.fn()
+  const start = vi.spyOn(DaemonRuntime.prototype, "start").mockImplementationOnce(function (this: InstanceType<typeof DaemonRuntime>) {
+    this.botRuns.botRuntime = runtime;
+    this.events.scheduleRowsChanged = vi.fn();
   });
+  const ready = vi.spyOn(DaemonRuntime.prototype, "onReady").mockImplementationOnce(() => {});
+  let hub: InstanceType<typeof DaemonControlHub>;
+  try {
+    hub = new DaemonControlHub("stdio");
+    await hub.ready;
+  } finally {
+    start.mockRestore();
+    ready.mockRestore();
+  }
   Object.assign(phone, { send(raw: string) {
     const response = JSON.parse(raw);
     phone.emit("reply:" + response.id, response);
   } });
-  hub.bindEvents();
-  hub.attachClient(phone, { pairingId: pair, trusted: true });
+  hub.attachClient(phone as unknown as WebSocket, { pairingId: pair, trusted: true });
   db.createBot({ id: "owner", name: "QA", avatar: "Q", expertId: "expert", persona: "",
     preferredModelId: null, directory: path.join(home, "bots", "qa"), projectPath: project });
 }, 30_000);
