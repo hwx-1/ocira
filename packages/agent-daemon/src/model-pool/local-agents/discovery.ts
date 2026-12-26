@@ -105,6 +105,22 @@ export function findBinary(spec: Pick<AgentSpec, "binName" | "extraLocations">):
   return undefined;
 }
 
+/** GUI 启动时 PATH 可能没有 Node。保留已有命令的优先级，只给 CLI 子进程补一个运行时目录。 */
+export function localCliEnv(cliPath: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (IS_WIN || !path.isAbsolute(cliPath)) return env;
+  const searchPath = env.PATH ?? "/usr/bin:/bin";
+  const dirs = searchPath.split(path.delimiter);
+  if (dirs.some(dir => dir && isExecutableFile(path.join(dir, "node")))) return env;
+
+  // npm 在 nvm 下的入口常是指向 lib/node_modules 的软链，node 在入口的同级目录。
+  const sibling = path.dirname(cliPath);
+  const bin = isExecutableFile(path.join(sibling, "node"))
+    ? sibling
+    : commonBinDirs().find(dir => isExecutableFile(path.join(dir, "node")));
+  if (!bin || bin.includes(path.delimiter)) return env;
+  return { ...env, PATH: searchPath ? searchPath + path.delimiter + bin : bin };
+}
+
 export function findAppBundle(spec: AgentSpec): string | undefined {
   for (const loc of spec.appLocations || []) {
     if (pathExists(loc)) return loc;

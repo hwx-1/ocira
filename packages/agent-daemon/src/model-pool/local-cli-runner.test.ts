@@ -1,5 +1,10 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { buildLocalCliCommand } from "./local-cli-runner.js";
+import { buildLocalCliCommand, collectLocalCliText } from "./local-cli-runner.js";
+import { localCliEnv } from "./local-agents/discovery.js";
+import { readVersion } from "./local-agents/system-io.js";
 
 const messages = [
   { role: "user" as const, content: "第一轮" },
@@ -8,6 +13,37 @@ const messages = [
 ];
 
 describe("local-cli-runner 会话持久化与续聊参数", () => {
+  it.skipIf(process.platform === "win32")("GUI 的 PATH 缺少 node 时，版本探测和对话都能启动 nvm 的 Codex", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira cli "));
+    const bin = path.join(home, ".nvm", "versions", "node", "v22", "bin");
+    const cliPath = path.join(bin, "codex");
+    const script = path.join(home, "codex.js");
+    try {
+      fs.mkdirSync(bin, { recursive: true });
+      fs.symlinkSync(process.execPath, path.join(bin, "node"));
+      fs.writeFileSync(script, `#!/usr/bin/env node
+if (process.argv.includes("--version")) console.log("codex-cli test");
+else {
+  const text = require("node:fs").readFileSync(0, "utf8");
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }));
+  console.log(JSON.stringify({ type: "turn.completed" }));
+}
+`, { mode: 0o700 });
+      fs.symlinkSync(script, cliPath);
+      vi.stubEnv("PATH", home);
+      expect(await readVersion(cliPath)).toBe("codex-cli test");
+      const result = await collectLocalCliText({ cliKind: "codex", cliPath, cwd: home, messages: [{ role: "user", content: "首聊" }] });
+      expect(result.text).toBe("首聊");
+      expect(process.env.PATH).toBe(home);
+      expect(localCliEnv(cliPath, { PATH: home })).toEqual({ PATH: home + path.delimiter + bin });
+      const configured = { PATH: path.dirname(process.execPath) };
+      expect(localCliEnv(cliPath, configured)).toEqual(configured);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("所有客户端在非无痕用户对话时都会写入并支持按 sessionId 续聊", () => {
     // 1. Codex
     expect(buildLocalCliCommand({
@@ -141,6 +177,5 @@ describe("local-cli-runner 会话持久化与续聊参数", () => {
     expect(buildLocalCliCommand({
       cliKind: "openclaw", cliPath: "openclaw", messages: [{ role: "user", content: "OK" }], ephemeral: true, ociraSessionId: "cs_1"
     }).args).not.toContain("--session-id");
-    void vi;
   });
 });

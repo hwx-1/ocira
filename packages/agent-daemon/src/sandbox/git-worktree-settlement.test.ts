@@ -77,6 +77,24 @@ it("preserves non-repo and unborn HEAD errors and honors the configured root", (
   }
 }, 30_000);
 
+it.skipIf(process.platform === "win32")("区分 Git 工具链异常和非仓库，不把系统路径写进群聊", () => {
+  const bin = path.join(root, "broken-git");
+  fs.mkdirSync(bin);
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = bin;
+    expect(() => task("missing-git")).toThrow(/找不到 Git/);
+    fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+echo "xcrun: error: unable to load libxcrun (/private/secret)" >&2
+exit 1
+`, { mode: 0o700 });
+    expect(() => task("wrong-arch")).toThrow(/^macOS 无法启动 Git[^/]*芯片匹配。$/);
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
+});
+
 it("persists a clean revision and validates it without repeating the snapshot and diff", () => {
   const info = task("clean");
   const reviewed = reviewWorktree(info);

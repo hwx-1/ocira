@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { LocalCliRunParams, LocalCliStreamResult } from "./contracts.js";
+import { localCliEnv } from "../local-agents/discovery.js";
 
 /**
  * agentapi 必须连到正在运行的 Antigravity language server：地址与 CSRF token 由 hub 写在
@@ -59,7 +60,7 @@ export function runAntigravityAgentApi(params: LocalCliRunParams, args: string[]
       const stdout = await new Promise<string>((resolve, reject) => {
         const child = spawn(params.cliPath, args, {
           cwd: params.cwd || os.homedir(),
-          env: { ...process.env, ...resolveAntigravityLanguageServerEnv() },
+          env: { ...localCliEnv(params.cliPath), ...resolveAntigravityLanguageServerEnv() },
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true
         });

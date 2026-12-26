@@ -1,6 +1,7 @@
 import "./stdio-log.js";
 import fs from "node:fs";
 import path from "node:path";
+import { configureMacGitPath } from "./git/macos-path.js";
 import { engineLockState } from "./system/engine-lock-state.js";
 import { setStartupTracing, startupPhase, startupStep, StartupFailure, type StartupStage } from "./system/startup-diagnostic.js";
 
@@ -85,6 +86,7 @@ async function load<T>(stage: StartupStage, start: () => Promise<T>) {
 
 async function bootstrap() {
   setStartupTracing(true);
+  configureMacGitPath();
   const { daemonConfig } = await load("startup.config", () => import("./config.js"));
   pidFile = path.join(daemonConfig.homeDir, "daemon.pid");
   lockFile = path.join(daemonConfig.homeDir, "engine.lock");

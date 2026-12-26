@@ -4,6 +4,7 @@ import os from "node:os";
 import type { LocalCliRunParams, LocalCliStreamResult } from "./cli/contracts.js";
 import { buildLocalCliCommand } from "./cli/command.js";
 import { runAntigravityAgentApi } from "./cli/agent-api.js";
+import { localCliEnv } from "./local-agents/discovery.js";
 
 export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResult {
   const { args, mode, stdin } = buildLocalCliCommand(params);
@@ -19,7 +20,7 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
   }
   const child = spawn(params.cliPath, args, {
     cwd: params.cwd || os.homedir(),
-    env: process.env,
+    env: localCliEnv(params.cliPath),
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true
   });

@@ -2,12 +2,12 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { IS_MAC } from "./platform.js";
-import { pathExists } from "./discovery.js";
+import { localCliEnv, pathExists } from "./discovery.js";
 
 export function execCapture(cmd: string, args: string[], timeoutMs: number): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     try {
-      execFile(cmd, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 256 }, (err, stdout) => {
+      execFile(cmd, args, { env: localCliEnv(cmd), timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 256 }, (err, stdout) => {
         resolve({ ok: !err, stdout: String(stdout || "").trim() });
       });
     } catch {

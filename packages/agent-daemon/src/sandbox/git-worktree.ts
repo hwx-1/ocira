@@ -13,6 +13,7 @@ import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 import {
   commitWorktreeChanges,
+  extractGitErrorDetail,
   inspectWorktreeCommit,
   reviewWorktree,
   summarizeWorktreeDiff,
@@ -181,9 +182,20 @@ export function createWorktree(workspacePath: string, taskId: string, pin?: Pinn
   try {
     metadata = git(workspacePath, [
       "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-common-dir", "--revs-only", "HEAD"
-    ]).split(/\r?\n/);
-  } catch {
-    throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请切换为「本地目录」模式，或先 git init 并提交一次。");
+    ], GIT_TIMEOUT_MS, { ...process.env, LC_ALL: "C" }).split(/\r?\n/);
+  } catch (error) {
+    // 这里只向群聊返回固定提示，Git 的原始错误可能包含本机路径。
+    const detail = extractGitErrorDetail(error);
+    if (/not a git repository/i.test(detail)) {
+      throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请切换为「本地目录」模式，或先 git init 并提交一次。");
+    }
+    if (/xcrun|xcode-select|incompatible architecture|bad cpu type/i.test(detail)) {
+      throw new Error("macOS 无法启动 Git，请检查命令行开发工具，并确认 Ocira 版本与 Mac 芯片匹配。");
+    }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error("找不到 Git，请检查 Git 安装和 PATH 设置。");
+    }
+    throw new Error("无法读取 Git 仓库信息，请检查 Git 环境和项目目录权限。");
   }
   const [inside, repoRoot, common, head] = metadata;
   if (inside !== "true" || !repoRoot || !common || metadata.length > 4 || (head && !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head))) {

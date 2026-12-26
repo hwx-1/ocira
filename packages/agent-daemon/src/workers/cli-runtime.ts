@@ -13,6 +13,7 @@
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
+import { localCliEnv } from "../model-pool/local-agents/discovery.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -106,7 +107,7 @@ export class WorkerCliRuntime {
       cols: params.cols ?? 120,
       rows: params.rows ?? 32,
       cwd,
-      env: buildEnv()
+      env: localCliEnv(file, buildEnv())
     });
     const info: CliSessionInfo = {
       workerId: params.workerId,
