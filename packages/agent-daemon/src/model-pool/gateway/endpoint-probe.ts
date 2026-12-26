@@ -1,10 +1,25 @@
-import { generateText } from "ai";
+import { generateText, streamText, type LanguageModelV1 } from "ai";
 import type { EndpointExtraConfig } from "@myagent/protocol-sdk";
 import { collectLocalCliText } from "../local-cli-runner.js";
 import type { ModelPoolState } from "./state.js";
 import { createLanguageModel } from "./language-model.js";
 import { localCliParams } from "./cli-params.js";
 import { markSuccess, markFailure } from "./usage.js";
+
+// Probe the same stream parser as chat, with a single short request and no tools or retries.
+async function probePlatform(model: LanguageModelV1, useMessagesStream: boolean) {
+  const options = { model, prompt: "Reply only with OK.", maxTokens: 32, maxRetries: 0, abortSignal: AbortSignal.timeout(45_000) };
+  if (!useMessagesStream) return generateText(options);
+  const result = streamText(options);
+  let text = "";
+  for await (const part of result.fullStream) {
+    if (part.type === "error") throw part.error;
+    if (part.type === "text-delta") text += part.textDelta;
+  }
+  const reason = await result.finishReason;
+  if (reason === "unknown" || reason === "error") throw new Error("模型流式响应未正常结束");
+  return { text, usage: await result.usage };
+}
 
 export async function probeEndpoint(pool: ModelPoolState, endpointId: string): Promise<{ ok: boolean; latencyMs: number; message: string }> {
   const ep = pool.endpoints.find((e) => e.endpointId === endpointId);
@@ -13,10 +28,7 @@ export async function probeEndpoint(pool: ModelPoolState, endpointId: string): P
   const start = Date.now();
   try {
     if (ep.platformFetch) {
-      const result = await generateText({
-        model: createLanguageModel(pool, ep), prompt: "Reply only with OK.",
-        maxTokens: 32, maxRetries: 0, abortSignal: AbortSignal.timeout(45_000)
-      });
+      const result = await probePlatform(createLanguageModel(pool, ep), ep.providerType === "anthropic");
       const latencyMs = Date.now() - start;
       const reply = result.text.trim();
       if (!reply) return { ok: false, latencyMs, message: "模型未返回文本，请检查用量和模型输出限制" };

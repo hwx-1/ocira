@@ -15,6 +15,45 @@ interface Turn {
   replay: string[];
 }
 
+type Usage = { output_tokens?: number };
+type StreamEvent = Block & {
+  index?: number;
+  content_block?: Block;
+  delta?: { type?: string; replay_state?: string; stop_reason?: string | null };
+  message?: { usage?: Usage };
+  usage?: Usage;
+};
+
+// Some Messages gateways send a top-level signature alongside (or instead of)
+// the SDK's signature_delta. Hold only the open block's fallback until its stop,
+// so a native delta wins in either order. Never attach it to another block.
+function createSignatureNormalizer() {
+  let open: { index: number; initial?: string; fallback?: string } | undefined;
+  return (event: StreamEvent, text: string): string | undefined => {
+    if (event.type === "message_start" || event.type === "message_stop") open = undefined;
+    if (event.type === "content_block_start") {
+      open = event.content_block?.type === "thinking" && typeof event.index === "number"
+        ? { index: event.index, initial: event.content_block.thinking } : undefined;
+    }
+    if (event.type === "signature" && typeof event.signature === "string") {
+      if (open && (event.index === undefined || event.index === open.index)) open.fallback = event.signature;
+      return "";
+    }
+    if (!open || event.index !== open.index) return;
+    if (event.type === "content_block_delta" && event.delta?.type === "thinking_delta") open.initial = undefined;
+    const native = event.type === "content_block_delta" && event.delta?.type === "signature_delta";
+    if (!native && event.type !== "content_block_stop") return;
+    const { index, initial, fallback } = open;
+    open = undefined;
+    if (!native && !fallback) return;
+    const frame = (delta: object) => "event: content_block_delta\ndata: " +
+      JSON.stringify({ type: "content_block_delta", index, delta }) + "\n\n";
+    // The SDK needs a reasoning part even when the signed thinking block is empty.
+    const start = initial === undefined ? "" : frame({ type: "thinking_delta", thinking: initial });
+    return start + (native ? "" : frame({ type: "signature_delta", signature: fallback })) + text;
+  };
+}
+
 function capture(block: Block, turn: Turn, turns: Map<string, Turn>) {
   if (block.type === "thinking" && block.replay_state) turn.replay.push(block.replay_state);
   if (block.type === "tool_use" && block.id) {
@@ -55,7 +94,7 @@ export function platformWire(send: typeof fetch): typeof fetch {
     const response = await send(url, restore(init, turns));
     if (!response.ok || !response.body) return response;
     const turn: Turn = { signatures: new Map(), replay: [] };
-    if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+    if (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
       const message = await response.json() as { content?: Block[] };
       for (const block of message.content ?? []) {
         capture(block, turn, turns);
@@ -66,20 +105,24 @@ export function platformWire(send: typeof fetch): typeof fetch {
     }
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
+    const normalizeSignature = createSignatureNormalizer();
     let buffer = "";
     let outputTokens = 0;
     function frame(text: string): string {
       const data = text.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
       if (!data.trim()) return text;
-      type Usage = { output_tokens?: number };
-      let event: Block & { content_block?: Block; delta?: Block; message?: { usage?: Usage }; usage?: Usage };
+      let event: StreamEvent;
       try { event = JSON.parse(data); } catch { return text; }
-      // Some compatible providers emit out-of-band reasoning snapshots. These are
-      // not content blocks, and must not become assistant text or break tool calls.
+      if (!event || typeof event !== "object") return text;
+      const normalized = normalizeSignature(event, text);
+      if (normalized !== undefined) return normalized;
+      // Convenience snapshots duplicate the original deltas. Unknown events
+      // and provider errors still go through the SDK's validation.
       if (event.type === "thinking") {
         capture(event, turn, turns);
         return "";
       }
+      if ("snapshot" in event && ["text", "input_json", "citation"].includes(event.type)) return "";
       if (event.type === "message_start") outputTokens = event.message?.usage?.output_tokens ?? 0;
       if (event.type === "message_delta") {
         // Stop-only deltas can follow a usage update. Retain the last reported

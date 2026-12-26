@@ -30,15 +30,15 @@ const quota = { unlimited: false, summary: { month_calls: 7, month_tokens: 108, 
 const answer = { type: "message", id: "msg-1", role: "assistant", model: entry.model_id,
   content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } };
 
-function stream() {
-  const events = [
-    { type: "message_start", message: answer },
-    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } },
-    { type: "content_block_stop", index: 0 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
-    { type: "message_stop" }
-  ];
+type StreamFrame = { type: string; [key: string]: unknown };
+function stream(events: StreamFrame[] = [
+  { type: "message_start", message: answer },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } },
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+  { type: "message_stop" }
+]) {
   return new Response(events.map(item => "event: " + item.type + "\ndata: " + JSON.stringify(item) + "\n\n").join(""),
     { headers: { "Content-Type": "text/event-stream" } });
 }
@@ -109,14 +109,14 @@ function fixture(store?: PlatformSessionStore) {
 describe("Platform desktop session", () => {
   beforeEach(() => { mocks.userId = "owner"; });
   afterEach(() => { vi.unstubAllGlobals(); });
-  it("sends one isolated probe and reports the returned text and usage", async () => {
+  it("streams one isolated Messages probe and reports the returned text and usage", async () => {
     const { login, pool, data, options } = fixture();
     await login();
     const id = options()[0].id;
-    expect(await pool.probeEndpoint(id)).toMatchObject({ ok: true, message: expect.stringMatching(/OK .*输入 10 \/ 输出 1/) });
+    expect(await pool.probeEndpoint(id)).toMatchObject({ ok: true, message: expect.stringMatching(/hello .*输入 5 \/ 输出 1/) });
     expect(data.calls).toHaveLength(1);
     const request = JSON.parse(String(data.calls[0].body));
-    expect(request).toMatchObject({ model: entry.model_id, max_tokens: 32 });
+    expect(request).toMatchObject({ model: entry.model_id, max_tokens: 32, stream: true });
     expect(request.system).toBeUndefined();
     expect(request.messages).toHaveLength(1);
     expect(JSON.stringify(request.messages)).toContain("Reply only with OK.");
@@ -124,6 +124,67 @@ describe("Platform desktop session", () => {
     expect((await pool.probeEndpoint(id)).ok).toBe(false);
     expect(data.calls).toHaveLength(2);
   });
+  it("rejects a failed Messages stream even when it returned partial text", async () => {
+    const { login, pool, http, options } = fixture();
+    await login();
+    http.mockClear();
+    http.mockResolvedValueOnce(stream([
+      { type: "message_start", message: answer },
+      { type: "signature", signature: "standalone" },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } },
+      { type: "error", error: { type: "api_error", message: "interrupted" } }
+    ]));
+    const probe = await pool.probeEndpoint(options()[0].id);
+    expect(probe.ok).toBe(false);
+    expect(probe.message).not.toContain("standalone");
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["snapshot", "native-first", "native-last", "empty", "native-empty"])(
+    "forwards a signed thinking block once across tool calls (%s)", async mode => {
+      const { login, pool, http, options } = fixture();
+      await login();
+      const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, false);
+      const native = { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "native" } };
+      const snapshot = { type: "signature", signature: "fallback" };
+      const empty = mode.endsWith("empty");
+      http.mockClear();
+      http.mockResolvedValueOnce(stream([
+        { type: "message_start", message: answer },
+        { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+        ...(empty ? [] : [{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } }]),
+        ...(mode === "native-first" || mode === "native-empty" ? [native] : []),
+        snapshot,
+        { type: "signature", index: 99, signature: "wrong-block" },
+        ...(mode === "native-last" ? [native] : []),
+        { type: "content_block_stop", index: 0 },
+        { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "c1", name: "lookup", input: {} } },
+        { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } },
+        { type: "input_json", partial_json: "{}", snapshot: {} },
+        { type: "content_block_stop", index: 1 },
+        { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 7 } },
+        { type: "message_stop" }
+      ])).mockResolvedValueOnce(stream());
+      const execute = vi.fn(async () => "found");
+      const response = pool.streamWithFallback({
+        ...selection, traceId: "t", expertId: "e", system: "tools", prompt: "lookup", maxSteps: 2,
+        tools: { lookup: { parameters: z.object({}), execute } }
+      });
+      const parts = [];
+      for await (const part of response.fullStream) parts.push(part);
+      expect(parts.filter(p => p.type === "error")).toEqual([]);
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.textDelta).join("")).toBe("hello");
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(http).toHaveBeenCalledTimes(2);
+      const next = JSON.parse(String(http.mock.calls[1][1].body));
+      expect(next.messages.find((m: { role: string }) => m.role === "assistant").content).toMatchObject([
+        { type: "thinking", thinking: empty ? "" : "plan", signature: mode.startsWith("native") ? "native" : "fallback" },
+        { type: "tool_use", id: "c1" }
+      ]);
+    }
+  );
+
   it("streams text through provider snapshots and stop-only deltas while keeping the last reported usage", async () => {
     const { login, pool, http, options } = fixture();
     await login();
@@ -132,8 +193,10 @@ describe("Platform desktop session", () => {
       const events = [
         { type: "message_start", message: answer },
         { type: "thinking", thinking: "", snapshot: "" },
+        { type: "signature", signature: "unattached" },
         { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
         { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
+        { type: "text", text: "done", snapshot: "done" },
         { type: "content_block_stop", index: 0 },
         ...(count ? [{ type: "message_delta", delta: {}, usage: { output_tokens: count } }] : []),
         { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null } },
@@ -529,6 +592,9 @@ describe("Platform desktop persistence", () => {
 it("handles fragmented Platform extension frames, restores per-call metadata, and isolates another adapter", async () => {
   const events = [
     { type: "thinking", thinking: "", snapshot: "" },
+    { type: "signature", signature: "fragmented".repeat(200) },
+    { type: "unknown", snapshot: "unexpected-event" },
+    { type: "error", error: { type: "api_error", message: "provider-error" } },
     { type: "content_block_delta", delta: { type: "replay_state_delta", replay_state: "opaque" } },
     { type: "content_block_start", content_block: { type: "tool_use", id: "call", thought_signature: "sig" } },
     { type: "content_block_delta", delta: { type: "text_delta", text: "完成" } },
@@ -547,8 +613,11 @@ it("handles fragmented Platform extension frames, restores per-call metadata, an
   }), { headers: { "Content-Type": "text/event-stream" } }));
   const adapter = platformWire(send);
   const result = await (await adapter("https://example.org", request)).text();
+  expect(result).not.toContain("fragmented");
   expect(result).not.toContain("replay_state_delta");
-  expect(result).not.toContain("snapshot");
+  expect(result).not.toContain('"type":"thinking"');
+  expect(result).toContain("unexpected-event");
+  expect(result).toContain("provider-error");
   expect(result).toContain('"stop_reason":"tool_use"');
   expect(result).toContain('"usage":{"output_tokens":0}');
   expect(result).toContain("完成");
