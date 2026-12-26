@@ -4,6 +4,8 @@ import { type AddPersonalModelInput, type UpdatePersonalModelInput, type Logical
 import type { PluginInfo } from "../lib/workspace-types";
 import { MODEL_GROUPS, PRICE_TIER_LABEL, isPendingModel, taskModelName, taskModelSummary } from "../lib/task-models";
 import { PluginsHarnessModal } from "./PluginsHarnessModal";
+import { EvoseAccount } from "./EvoseAccount";
+import { daemonRpc } from "../lib/daemon-rpc";
 import { TaskModelIcon } from "./TaskModelPicker";
 import { LocalAppsImportPanel } from "./LocalAppsImportPanel";
 import { useDialogFocus } from "../lib/dialog-focus";
@@ -187,6 +189,23 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
     }
   };
 
+  const testEvose = async (model: TaskModelOption) => {
+    if (busy) return;
+    setBusy(model.id);
+    setError(null);
+    setSuccess(null);
+    try {
+      const result = await daemonRpc.request<{ ok: boolean; message: string }>(
+        "models.probeEndpoint", { endpointId: model.id }
+      );
+      (result.ok ? setSuccess : setError)(taskModelName(model) + " · " + result.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const toggle = async (model: TaskModelOption) => {
     setBusy(model.id);
     setError(null);
@@ -295,6 +314,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
 
   if (taskModels !== null) {
     const needle = query.trim().toLowerCase();
+    const showEvose = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     const matches = taskModels.filter((m) => [m.displayName, m.actualModelName, ...(m.upstreamModelIds ?? [])]
       .some((name) => name.toLowerCase().includes(needle)));
     return (
@@ -311,20 +331,23 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
         </div>
         {error && <p className="m-0 mb-3 text-xs text-red" role="alert">{error}</p>}
         {success && <p className="m-0 mb-3 text-xs text-green" role="status">{success}</p>}
-        {needle && !matches.length && <p className={HINT}>没有匹配的模型。</p>}
+        {needle && !matches.length && !(showEvose && "evoseai".includes(needle)) && <p className={HINT}>没有匹配的模型。</p>}
         {[...MODEL_GROUPS].reverse().map(({ source, label }) => {
           const rows = matches.filter((m) => m.source === source);
-          if (needle && !rows.length) return null;
+          // Keep the account mounted while filtering to preserve login and avoid repeated quota requests.
+          const noMatch = !!needle && !rows.length;
+          if (source === "evose" ? !showEvose : noMatch) return null;
           return (
-            <section className="mb-4 last:mb-0" key={source} aria-label={label}>
-              <div className="mb-2 flex items-center gap-2">
-                <h3 className="m-0 text-[13px] font-semibold text-fg">{label}</h3>
-                <span className="text-xs text-fg-faint">{rows.length}</span>
-                {source === "local" && (
-                  <button type="button" className={`${BTN} ml-auto`} onClick={() => setShowLocalScanner((v) => !v)}
-                    aria-expanded={showLocalScanner}>{showLocalScanner ? "收起扫描" : "扫描本机"}</button>
-                )}
-              </div>
+            <section className="mb-4 last:mb-0" key={source} aria-label={label} hidden={noMatch && !"evoseai".includes(needle)}>
+              {source === "evose" ? <EvoseAccount count={rows.length} /> :
+                <div className="mb-2 flex items-center gap-2">
+                  <h3 className="m-0 text-[13px] font-semibold text-fg">{label}</h3>
+                  <span className="text-xs text-fg-faint">{rows.length}</span>
+                  {source === "local" && (
+                    <button type="button" className={`${BTN} ml-auto`} onClick={() => setShowLocalScanner((v) => !v)}
+                      aria-expanded={showLocalScanner}>{showLocalScanner ? "收起扫描" : "扫描本机"}</button>
+                  )}
+                </div>}
               {source === "local" && showLocalScanner && (
                 <LocalAppsImportPanel compact onChanged={onRefresh} onConfigureByok={(preset) => openEditor(undefined, preset)} />
               )}
@@ -339,11 +362,16 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
                     <div className="mt-0.5 truncate text-[11px] text-fg-muted" title={taskModelSummary(model)}>{taskModelSummary(model)}</div>
                     {model.unavailableReason && <div className="text-[11px] text-fg-faint">{model.unavailableReason}</div>}
                   </div>
+                  {model.source === "evose" && (
+                    <button type="button" className={BTN} disabled={busy !== null || !model.enabled}
+                      title="向该模型发送一次简短测试请求，使用企业额度" aria-label={`测试调用 ${taskModelName(model)}`}
+                      onClick={() => void testEvose(model)}>{busy === model.id ? "测试中…" : "测试调用"}</button>
+                  )}
                   {model.personal && (
                     <button type="button" className={BTN} disabled={busy !== null} onClick={() => openEditor(model)}
                       aria-label={`编辑 ${taskModelName(model)}`}><Pencil size={12} /> 编辑</button>
                   )}
-                  {!isPendingModel(model) && !model.providerId && model.source !== "official" && (
+                  {!isPendingModel(model) && !model.providerId && model.source !== "official" && model.source !== "evose" && (
                     <button type="button" className={BTN} disabled={busy !== null} onClick={() => void toggle(model)}
                       aria-label={`${model.enabled ? "停用" : "启用"} ${taskModelName(model)}`}>
                       {model.enabled ? "停用" : "启用"}
@@ -351,7 +379,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
                   )}
                 </div>
               ))}
-              {!rows.length && (
+              {!rows.length && source !== "evose" && (
                 <p className="m-0 mt-2 text-xs text-fg-muted">
                   {source === "official" ? "暂无官方模型。" : source === "local"
                     ? "可扫描并导入本机 AI 编辑器或模型服务。"

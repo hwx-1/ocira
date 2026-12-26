@@ -1,5 +1,5 @@
 import type { CoreMessage, CoreTool } from "ai";
-import type { ExpertConfig, ModelRetryEvent, ReasoningEffort } from "@myagent/protocol-sdk";
+import type { ExpertConfig, ModelRetryEvent, ReasoningEffort, TaskModelOption } from "@myagent/protocol-sdk";
 import type { ContextSource } from "../../context/sources.js";
 import type { GroupHandoff } from "../../context/handoff-budget.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
@@ -14,7 +14,7 @@ export interface TaskModelSelection {
   logicalModelId?: string;
   actualModelName?: string;
   displayName?: string;
-  source?: "official" | "byok" | "local";
+  source?: TaskModelOption["source"];
 }
 
 /** One execution, with already-scoped tools. No scheduler, task mutation API or credentials. */

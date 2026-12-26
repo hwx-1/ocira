@@ -36,3 +36,14 @@ describe("任务与编辑器的紧凑模型菜单", () => {
     expect(taskModelSummary({ ...personal, capabilities: ["vision"] })).toBe("claude-haiku，支持图片");
   });
 });
+
+it("groups connected enterprise models separately and shows their EvoseAI names", () => {
+  const evose: TaskModelOption = { ...personal, personal: undefined, id: "ep-evose-test",
+    source: "evose", displayName: "EvoseAI · 研发模型" };
+  const html = renderToStaticMarkup(<TaskModelPicker title="模型" label={evose.displayName} modelId={evose.id}
+    models={[]} taskModels={[evose]} onChange={vi.fn()} />);
+  expect(html).toContain('aria-label="EvoseAI"');
+  expect(html).toContain(evose.displayName);
+  expect(html).toContain('aria-pressed="true"');
+  expect(taskModelSummary(evose)).toContain("claude-haiku");
+});

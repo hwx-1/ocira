@@ -7,6 +7,7 @@ import type { ModelPoolState } from "./state.js";
 
 export function taskModelSource(ep: CandidateEndpoint): TaskModelOption["source"] | undefined {
   if (isProviderRoute(ep)) return "byok";
+  if (ep.evoseFetch) return "evose";
   if (ep.providerType === "local-cli" || ep.extraConfig?.localAppKind) return "local";
   return ep.providerType === "official-cloud" ? "official" : "byok";
 }

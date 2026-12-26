@@ -28,6 +28,7 @@ export class AccountRpc {
       historySync.beforeCloudSessionChange();
       const previousMemoryOwner = namedAgentOwner();
       cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
+      modelPool.evose.checkOwner();
       if (previousMemoryOwner !== namedAgentOwner()) {
         this.services.tasks.ownerChanged(previousMemoryOwner);
         this.services.memory.summaries?.invalidate();

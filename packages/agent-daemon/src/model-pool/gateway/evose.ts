@@ -1,0 +1,293 @@
+import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { EvoseChoice, EvoseOrigins, EvoseStatus } from "@myagent/protocol-sdk";
+import { EvoseExpired, httpsOrigin, parseModels, quotaSchema, requestHeaders, sdk, suggestedOrigins } from "./evose-api.js";
+import { EvoseSessionStore, type SavedEvoseSession } from "./evose-store.js";
+import type { ModelPoolState } from "./state.js";
+
+interface Pending extends EvoseOrigins {
+  state: string;
+  authAppId: string;
+  expires: number;
+  owner: string;
+}
+
+interface Session extends SavedEvoseSession {
+  owner: string;
+  organizations: EvoseChoice[];
+  preferredCorp?: string;
+  member?: string;
+  quota?: EvoseStatus["quota"];
+}
+
+const id = z.union([z.string().min(1), z.number().int().safe().transform(String)]);
+const channels = z.array(z.object({ provider: z.string(), auth_app_id: id, display_name: z.string() }));
+const organizations = z.array(z.object({ id, name: z.string() }));
+const member = z.object({ id, name: z.string().nullish() });
+const profile = z.object({ user: member.omit({ id: true }), staff: member });
+
+/** The engine owns the credential. The renderer only receives public status and the live catalog. */
+export class EvoseConnection {
+  private pending?: Pending;
+  private session?: Session;
+  private generation = 0;
+  private scope = new AbortController();
+  private defaults?: EvoseOrigins;
+  private error?: string;
+  onChange?: () => void;
+
+  private activeOwner?: string;
+  private restored?: Promise<void>;
+  private storageWarning?: string;
+  private requiresLogin = false;
+
+  constructor(private pool: ModelPoolState, private owner: () => string,
+    private store: Pick<EvoseSessionStore, "read" | "save" | "remove"> = new EvoseSessionStore()) {}
+
+  private async persist(session: Session) {
+    const { owner, token, apiOrigin, webOrigin, corpId } = session;
+    try {
+      if (!owner) throw new Error();
+      await this.store.save(owner, { token, apiOrigin, webOrigin, corpId });
+      if (this.session === session) this.storageWarning = undefined;
+    } catch {
+      if (this.session === session) this.storageWarning = "未能保存 EvoseAI 登录，请检查系统凭据存储。当前会话仍可使用。";
+    }
+  }
+
+  /** Share the initial read across startup and simultaneous desktop status requests. */
+  restore() {
+    this.checkOwner();
+    const owner = this.activeOwner;
+    if (!owner || this.session || this.pending) return this.restored ?? Promise.resolve();
+    return this.restored ??= this.load(owner, ++this.generation);
+  }
+
+  private async load(owner: string, revision: number) {
+    let saved: SavedEvoseSession | undefined;
+    try {
+      saved = await this.store.read(owner);
+    } catch {
+      if (revision === this.generation && owner === this.owner()) {
+        this.storageWarning = "无法读取已保存的 EvoseAI 登录，请解锁系统凭据存储后重试。";
+      }
+      return;
+    }
+    if (!saved || revision !== this.generation || owner !== this.owner()) return;
+    const { apiOrigin, webOrigin, token, corpId } = saved;
+    this.defaults = { apiOrigin, webOrigin };
+    this.session = { apiOrigin, webOrigin, token, owner, organizations: [], preferredCorp: corpId };
+    this.storageWarning = undefined;
+    await this.refresh();
+  }
+
+  private clearModels(resetScope = true) {
+    for (const ep of this.pool.endpoints) {
+      if (ep.evoseFetch) this.pool.logicalModels.delete(ep.logicalModelId);
+    }
+    this.pool.endpoints = this.pool.endpoints.filter(ep => !ep.evoseFetch);
+    if (resetScope) {
+      this.pool.summaries.clear();
+      this.scope.abort();
+      this.scope = new AbortController();
+    }
+  }
+
+  async logout(error?: string, owner = this.activeOwner ?? this.owner()) {
+    const revision = ++this.generation;
+    this.pending = undefined;
+    this.session = undefined;
+    this.restored = Promise.resolve();
+    this.error = error;
+    this.requiresLogin = !!error;
+    this.storageWarning = undefined;
+    this.clearModels();
+    const removal = owner && this.store.remove(owner);
+    this.onChange?.();
+    try { await removal; }
+    catch {
+      if (revision === this.generation) this.storageWarning = "无法完全清除已保存的登录，请检查系统凭据存储。";
+    }
+  }
+
+  checkOwner() {
+    const owner = this.owner();
+    if (this.activeOwner === owner) return;
+    const previous = this.activeOwner;
+    this.activeOwner = owner;
+    if (previous !== undefined) {
+      void this.logout(undefined, previous);
+      this.defaults = undefined;
+    }
+    this.restored = undefined;
+  }
+
+  status(): EvoseStatus {
+    this.checkOwner();
+    const flags = { error: this.error, requiresLogin: this.requiresLogin, storageWarning: this.storageWarning };
+    if (!this.session) return {
+      ...(this.defaults ??= suggestedOrigins()), linked: false, organizations: [], ...flags
+    };
+    const { apiOrigin, webOrigin, organizations, corpId, member, quota } = this.session;
+    return { linked: true, apiOrigin, webOrigin, organizations, corpId, member, quota, ...flags };
+  }
+
+  async begin(input: Record<string, unknown>) {
+    this.checkOwner();
+    const apiOrigin = httpsOrigin(input.apiOrigin);
+    const webOrigin = httpsOrigin(input.webOrigin);
+    const owner = this.owner();
+    const revision = ++this.generation;
+    this.pending = undefined;
+    const apps = (await sdk(apiOrigin, "auth-apps/login/enabled", channels))
+      .filter(app => app.provider === "lark");
+    if (!apps.length) throw new Error("该 EvoseAI 服务暂未启用 Lark 登录");
+    const app = input.channelId ? apps.find(item => item.auth_app_id === input.channelId) : apps.length === 1 ? apps[0] : undefined;
+    if (!app) return { channels: apps.map(item => ({ id: item.auth_app_id, name: item.display_name })) };
+    const state = randomUUID();
+    const redirectUri = webOrigin + "/login";
+    const params = new URLSearchParams({ state, redirect_uri: redirectUri });
+    const path = "auth-apps/login/" + encodeURIComponent(app.auth_app_id) + "/authorize-url?" + params;
+    const { authorize_url } = await sdk(apiOrigin, path, z.object({ authorize_url: z.string().url() }));
+    const url = new URL(authorize_url);
+    if (url.origin !== "https://accounts.larksuite.com" || url.username || url.password ||
+        url.searchParams.getAll("state").length !== 1 || url.searchParams.get("state") !== state ||
+        url.searchParams.getAll("redirect_uri").length !== 1 || url.searchParams.get("redirect_uri") !== redirectUri) {
+      throw new Error("EvoseAI 返回的 Lark 授权地址不匹配");
+    }
+    if (revision !== this.generation || owner !== this.owner()) throw new Error("已取消登录");
+    this.pending = { apiOrigin, webOrigin, owner, state, authAppId: app.auth_app_id, expires: Date.now() + 300_000 };
+    return { authorizeUrl: authorize_url, redirectUri };
+  }
+
+  async complete(raw: unknown) {
+    this.checkOwner();
+    const pending = this.pending;
+    this.pending = undefined;
+    const revision = ++this.generation;
+    if (!pending || Date.now() >= pending.expires) throw new Error("Lark 授权已过期，请重新登录");
+    const { state, authAppId, webOrigin, apiOrigin, owner } = pending;
+    let url: URL;
+    try { url = new URL(String(raw)); } catch { throw new Error("Lark 回调地址无效"); }
+    const query = url.searchParams;
+    if (url.origin !== webOrigin || url.pathname !== "/login" || url.username || url.password || url.hash ||
+        query.getAll("state").length !== 1 || query.get("state") !== state) throw new Error("Lark 授权校验失败，请重试");
+    if (query.has("error") || query.getAll("code").length !== 1 || !query.get("code")) throw new Error("Lark 未授予登录权限");
+    const { access_token: token } = await sdk(apiOrigin, "auth-apps/login", z.object({ access_token: z.string().min(1) }), {
+      body: { auth_app_id: authAppId, state, code: query.get("code"), redirect_uri: webOrigin + "/login" }
+    });
+    if (revision !== this.generation || owner !== this.owner()) throw new Error("已取消登录");
+    this.clearModels();
+    this.defaults = { apiOrigin, webOrigin };
+    const session = this.session = { apiOrigin, webOrigin, owner, token, organizations: [] };
+    this.requiresLogin = false;
+    this.error = undefined;
+    // Save as soon as the code is exchanged. A transient catalog failure must not cost another scan.
+    await this.persist(session);
+    this.checkOwner();
+    if (this.session !== session || revision !== this.generation) return this.status();
+    return this.refresh();
+  }
+
+  async refresh(requested?: string): Promise<EvoseStatus> {
+    this.checkOwner();
+    const session = this.session;
+    if (!session) {
+      if (this.storageWarning) {
+        this.restored = undefined;
+        await this.restore();
+      }
+      return this.status();
+    }
+    if (requested && !session.organizations.some(corp => corp.id === requested)) throw new Error("请选择当前账号所属的企业");
+    const revision = ++this.generation;
+    const { apiOrigin, token } = session;
+    try {
+      if (!session.organizations.length) {
+        const corps = await sdk(apiOrigin, "corps/mine/list", organizations, { token });
+        this.checkOwner();
+        if (revision !== this.generation || this.session !== session) return this.status();
+        session.organizations = corps;
+        this.error = corps.length ? undefined : "该账号没有可用的企业，请确认使用了正确的 Lark 账号";
+      }
+      const corps = session.organizations;
+      const corpId = requested ?? session.corpId ?? session.preferredCorp ?? (corps.length === 1 ? corps[0].id : undefined);
+      if (!corpId || !corps.some(corp => corp.id === corpId)) {
+        if (corpId) this.error = "上次使用的企业已不可用，请重新选择计费企业";
+        this.onChange?.();
+        return this.status();
+      }
+      const opts = { token, corpId };
+      const [identity, rows, quota] = await Promise.all([
+        sdk(apiOrigin, "users/mine/info", profile, opts),
+        sdk(apiOrigin, "models", z.array(z.unknown()), opts),
+        sdk(apiOrigin, "quota/mine/usage", quotaSchema, opts).catch(error => {
+          if (error instanceof EvoseExpired) throw error;
+          return undefined; // Older private deployments may not expose the quota view.
+        })
+      ]);
+      this.checkOwner();
+      if (revision !== this.generation || this.session !== session) return this.status();
+      const models = parseModels(rows);
+      const persistChoice = corpId !== session.preferredCorp || !!this.storageWarning;
+      this.clearModels(session.corpId !== corpId);
+      session.preferredCorp = corpId;
+      Object.assign(session, { corpId, member: identity.staff.name || identity.user.name, quota });
+      this.error = models.length ? undefined : "该企业没有支持 EvoseAI SDK 的模型，请检查企业模型配置";
+      const scope = this.scope;
+      for (const model of models) {
+        const key = JSON.stringify([apiOrigin, corpId, identity.staff.id, model.modelId]);
+        const logicalModelId = "evose-" + createHash("sha256").update(key).digest("hex").slice(0, 24);
+        this.pool.logicalModels.set(logicalModelId, {
+          id: logicalModelId, displayName: ("EvoseAI · " + model.name).slice(0, 128), builtIn: true,
+          capabilities: model.capabilities, contextWindow: model.contextWindow, fallbackIds: []
+        });
+        this.pool.endpoints.push({
+          endpointId: "ep-" + logicalModelId, logicalModelId, providerType: "anthropic", apiKey: "",
+          baseUrl: apiOrigin + "/sdk/v1", actualModelName: model.modelId, enabled: true,
+          weight: 10, circuitOpenUntil: 0, consecutiveFailures: 0,
+          evoseFetch: (_url, init) => this.messages(scope, init)
+        });
+      }
+      if (persistChoice) await this.persist(session);
+      if (revision === this.generation) this.onChange?.();
+    } catch (error) {
+      this.checkOwner();
+      if (revision !== this.generation) return this.status();
+      if (error instanceof EvoseExpired) await this.logout(error.message);
+      else {
+        this.error = error instanceof Error ? error.message : "EvoseAI 同步失败";
+        if (!session.corpId) this.onChange?.();
+      }
+    }
+    return this.status();
+  }
+
+  private async messages(scope: AbortController, init?: RequestInit) {
+    this.checkOwner();
+    const session = this.session;
+    if (!session?.corpId || scope !== this.scope) throw new EvoseExpired();
+    const headers = requestHeaders(session.token, session.corpId);
+    // Build a fixed request instead of forwarding SDK keys or accepting a caller-provided URL.
+    const response = await fetch(session.apiOrigin + "/sdk/v1/messages", {
+      method: "POST", headers, body: init?.body, redirect: "error",
+      signal: init?.signal ? AbortSignal.any([scope.signal, init.signal]) : scope.signal
+    });
+    // Evose auth middleware can return a business error in a successful HTTP envelope,
+    // even for stream requests. Never pass such an envelope to the SSE parser.
+    let status = response.status;
+    if (response.headers.get("content-type")?.includes("application/json")) {
+      const json = await response.clone().json().catch(() => null) as { code?: number } | null;
+      if (status !== 401 && json?.code) status = json.code === 1010 ? 402 : json.code === 1011 ? 403 : json.code;
+    }
+    if (status === 401 || status === 402 || status === 403) {
+      const message = status === 401 ? new EvoseExpired().message :
+        status === 402 ? "EvoseAI 当前成员额度已用尽，请查看模型管理" : "当前企业成员无权使用这个 EvoseAI 模型";
+      if (status === 401 && scope === this.scope) await this.logout(message);
+      await response.body?.cancel().catch(() => undefined);
+      return Response.json({ type: "error", error: { type: "api_error", message } }, { status });
+    }
+    if (status !== response.status) throw new Error("EvoseAI 拒绝了模型请求，请检查模型配置与账号权限");
+    return response;
+  }
+}

@@ -9,11 +9,15 @@ import { createOfficialModelFetch, createResponsesFetch } from "../official-fetc
 import { usesNativeResponses, withReasoningEffort } from "../reasoning-effort.js";
 import { createCompatibleReasoningFetch } from "../reasoning-fetch.js";
 import type { ProviderEndpoint } from "./types.js";
+import { evoseWire } from "./evose-wire.js";
 import type { ModelPoolState } from "./state.js";
 
 export function createLanguageModel(pool: ModelPoolState, ep: ProviderEndpoint, effort?: ReasoningEffort): LanguageModelV1 {
   if (ep.providerType === "anthropic") {
-    const anthropic = createAnthropic({ apiKey: ep.apiKey, baseURL: ep.baseUrl });
+    const anthropic = createAnthropic({
+      apiKey: ep.evoseFetch ? "evose-session" : ep.apiKey, baseURL: ep.baseUrl,
+      fetch: ep.evoseFetch && evoseWire(ep.evoseFetch)
+    });
     return anthropic(ep.actualModelName);
   }
   if (ep.providerType === "google") {

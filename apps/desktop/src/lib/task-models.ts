@@ -3,7 +3,8 @@ import type { ModelPriceTier, TaskModelChoice, TaskModelOption } from "@myagent/
 export const MODEL_GROUPS = [
   { source: "official", label: "官方模型" },
   { source: "local", label: "本机导入" },
-  { source: "byok", label: "我的模型" }
+  { source: "byok", label: "我的模型" },
+  { source: "evose", label: "EvoseAI" }
 ] as const;
 
 /** 目录价格档展示（内置模型池目录层） */
@@ -25,13 +26,13 @@ export function modelUnavailableReason(model: TaskModelOption, hasImages: boolea
 }
 
 export function taskModelName(model: TaskModelOption) {
-  if (isPendingModel(model) || model.personal) return model.displayName;
+  if (isPendingModel(model) || model.personal || model.source === "evose") return model.displayName;
   return model.upstreamModelIds?.length ? model.upstreamModelIds.join(" / ") : model.actualModelName;
 }
 
 export function taskModelSummary(model: TaskModelOption) {
   const features: string[] = [];
-  if (model.personal && model.actualModelName !== model.displayName) features.push(model.actualModelName);
+  if ((model.personal || model.source === "evose") && model.actualModelName !== model.displayName) features.push(model.actualModelName);
   if (model.displayName !== taskModelName(model)) features.push(model.displayName);
   features.push(model.capabilities.includes("vision") ? "支持图片" : "文本");
   if (model.pricing) {

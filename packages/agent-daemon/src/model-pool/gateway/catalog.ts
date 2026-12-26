@@ -7,7 +7,7 @@ import {
   type ModelPoolSnapshot
 } from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
-import type { ProviderEndpoint } from "./types.js";
+import { isEvoseRoute, type ProviderEndpoint } from "./types.js";
 import type { ModelPoolState } from "./state.js";
 import { getTaskModels } from "./model-options.js";
 
@@ -24,6 +24,7 @@ export function registerLogicalModel(pool: ModelPoolState, model: LogicalModel) 
 /** 用户在线新建逻辑模型：zod 强校验 + SQLite 持久化，重启不丢 */
 export function createLogicalModel(pool: ModelPoolState, rawInput: unknown): ModelPoolSnapshot {
   const parsed = CreateLogicalModelInputSchema.parse(rawInput);
+  if (isEvoseRoute(parsed.id)) throw new Error("该 ID 为 EvoseAI 企业模型保留");
   if (pool.logicalModels.has(parsed.id)) {
     throw new Error(`逻辑模型 ID "${parsed.id}" 已存在，请换一个 ID`);
   }
@@ -74,6 +75,9 @@ export function addAndPersistEndpoint(pool: ModelPoolState, rawInput: unknown) {
     throw new Error(`逻辑模型 "${parsed.logicalModelId}" 不存在，请先在模型目录中新建`);
   }
   const endpointId = parsed.endpointId?.trim() || `ep-${randomUUID().slice(0, 8)}`;
+  if (isEvoseRoute(parsed.logicalModelId) || isEvoseRoute(endpointId)) {
+    throw new Error("EvoseAI 模型由企业账号统一管理");
+  }
   if (pool.cloudModels.has(parsed.logicalModelId) || pool.endpoints.some((ep) => ep.endpointId === endpointId && pool.cloudModels.has(ep.logicalModelId))) {
     throw new Error("官方云模型由云网关管理，请为自带 Key 选择独立的模型");
   }
@@ -111,6 +115,7 @@ export function addAndPersistEndpoint(pool: ModelPoolState, rawInput: unknown) {
 export function toggleEndpoint(pool: ModelPoolState, endpointId: string, enabled: boolean) {
   const target = pool.endpoints.find((e) => e.endpointId === endpointId);
   if (target) {
+    if (target.evoseFetch) throw new Error("请在 EvoseAI 账号中管理模型");
     if (pool.cloudModels.has(target.logicalModelId)) throw new Error("官方云模型由云网关管理");
     target.enabled = enabled;
     if (enabled) {
@@ -124,6 +129,7 @@ export function toggleEndpoint(pool: ModelPoolState, endpointId: string, enabled
 
 export function deleteEndpoint(pool: ModelPoolState, endpointId: string) {
   const target = pool.endpoints.find((e) => e.endpointId === endpointId);
+  if (target?.evoseFetch) throw new Error("请在 EvoseAI 账号中管理模型");
   if (target?.official) {
     throw new Error("官方内置通道不可删除（由运营方配置供给），如不需要可将其禁用");
   }
@@ -145,7 +151,7 @@ export function getSnapshot(pool: ModelPoolState): ModelPoolSnapshot {
       providerType: ep.providerType,
       baseUrl: ep.baseUrl,
       actualModelName: ep.actualModelName,
-      maskedKey:
+      maskedKey: ep.evoseFetch ? "EvoseAI · Lark 授权" :
         pool.cloudModels.has(ep.logicalModelId)
           ? "平台设备凭证"
           : ep.providerType === "local-cli"

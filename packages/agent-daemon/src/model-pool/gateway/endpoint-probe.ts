@@ -12,6 +12,20 @@ export async function probeEndpoint(pool: ModelPoolState, endpointId: string): P
 
   const start = Date.now();
   try {
+    if (ep.evoseFetch) {
+      const result = await generateText({
+        model: createLanguageModel(pool, ep), prompt: "Reply only with OK.",
+        maxTokens: 32, maxRetries: 0, abortSignal: AbortSignal.timeout(45_000)
+      });
+      const latencyMs = Date.now() - start;
+      const reply = result.text.trim();
+      if (!reply) return { ok: false, latencyMs, message: "模型未返回文本，请检查用量和模型输出限制" };
+      markSuccess(ep);
+      const { promptTokens, completionTokens } = result.usage;
+      const tokens = Number.isFinite(promptTokens + completionTokens)
+        ? ` · 输入 ${promptTokens} / 输出 ${completionTokens} tokens` : "";
+      return { ok: true, latencyMs, message: `${reply.slice(0, 40)} · ${latencyMs}ms${tokens}` };
+    }
     if (ep.providerType === "local-cli") {
       await collectLocalCliText(localCliParams(ep, { system: "", prompt: "Reply with OK", ephemeral: true }));
     } else {

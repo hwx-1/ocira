@@ -3,7 +3,7 @@ import { providerRegistry } from "../../model-provider-runtime/global.js";
 import { isProviderModelId } from "../../model-provider-runtime/protocol.js";
 import type { ProviderTaskModel } from "../../model-provider-runtime/registry.js";
 import { endpointEfforts } from "../reasoning-effort.js";
-import { type ProviderEndpoint, type ProviderRouteEndpoint, type CandidateEndpoint, isProviderRoute } from "./types.js";
+import { type ProviderEndpoint, type ProviderRouteEndpoint, type CandidateEndpoint, isEvoseRoute, isProviderRoute } from "./types.js";
 import type { ModelPoolState } from "./state.js";
 import { taskModelSource } from "./model-options.js";
 
@@ -34,6 +34,16 @@ export function resolveCandidateEndpoints(pool: ModelPoolState, options: {
   /** 带工具/视觉等约束时，Provider 也必须声明对应能力。 */
   requiredCapability?: ModelCapability;
 }): CandidateEndpoint[] {
+  // Corporate quota is opt-in. Never use it as fallback, or redirect its prompts to another service.
+  const evoseId = options.preferredModelId ?? options.logicalModelId;
+  if (options.source === "evose" || isEvoseRoute(options.endpointId) || isEvoseRoute(evoseId)) {
+    return pool.endpoints.filter(ep => ep.evoseFetch && ep.enabled && ep.circuitOpenUntil <= Date.now()
+      && (options.endpointId ? ep.endpointId === options.endpointId : ep.logicalModelId === evoseId)
+      && (!evoseId || ep.logicalModelId === evoseId)
+      && (!options.actualModelName || ep.actualModelName === options.actualModelName)
+      && (!options.source || options.source === "evose")
+      && (!options.requiredCapability || pool.logicalModels.get(ep.logicalModelId)?.capabilities.includes(options.requiredCapability)));
+  }
   const now = Date.now();
   const providerRoutes = providerCandidates()
     .filter((ep) => providerMatchesTier(ep.providerModel, options.requiredCapability));
@@ -61,7 +71,7 @@ export function resolveCandidateEndpoints(pool: ModelPoolState, options: {
       pool.logicalModels.get(id)?.fallbackIds.forEach((fallback) => expanded.add(fallback));
     }
     const fallbackBuiltIn = pool.endpoints.filter((ep) => ep.enabled && ep.circuitOpenUntil <= now
-      && expanded.has(ep.logicalModelId)
+      && !ep.evoseFetch && expanded.has(ep.logicalModelId)
       && !builtIn.some((selected) => selected.endpointId === ep.endpointId))
       .sort((a, b) => b.weight - a.weight);
     const orderedBuiltIn = [...builtIn, ...fallbackBuiltIn];
@@ -165,7 +175,7 @@ export function resolveBuiltInCandidates(pool: ModelPoolState, options: {
 
   for (const lid of expandedIds) {
     const healthyEps = pool.endpoints
-      .filter((e) => e.enabled && e.logicalModelId === lid && e.circuitOpenUntil <= now)
+      .filter((e) => !e.evoseFetch && e.enabled && e.logicalModelId === lid && e.circuitOpenUntil <= now)
       .sort((a, b) => b.weight - a.weight);
     if (healthyEps.length > 1) {
       const offset = pool.rrCounter % healthyEps.length;

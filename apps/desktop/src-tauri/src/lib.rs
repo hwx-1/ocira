@@ -1,4 +1,5 @@
 mod engine_startup;
+mod evose;
 mod window_state;
 
 use std::collections::{HashMap, VecDeque};
@@ -481,6 +482,9 @@ async fn daemon_rpc(
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
+    if matches!(method.as_str(), "evose.begin" | "evose.complete") {
+        return Err("请使用桌面 Lark 登录窗口".into());
+    }
     if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
         eprintln!("[engine:rpc] {method}");
     }
@@ -1102,6 +1106,7 @@ pub fn run() {
         .manage(WindowStateTracker::default())
         .invoke_handler(tauri::generate_handler![
             daemon_rpc,
+            evose::evose_login,
             daemon_state,
             daemon_status,
             daemon_logs,
@@ -1179,7 +1184,7 @@ pub fn run() {
         // 3. 拦截窗口关闭按钮：隐藏至系统托盘而不杀死本机 Agent 引擎
         .on_window_event(|window, event| {
             match event {
-                WindowEvent::CloseRequested { api, .. } => {
+                WindowEvent::CloseRequested { api, .. } if window.label() == MAIN_WINDOW_LABEL => {
                     let _ = window.hide();
                     api.prevent_close();
                     // 用户点关闭后可能直接从托盘退出，先落盘

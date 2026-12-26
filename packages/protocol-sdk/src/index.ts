@@ -1,4 +1,5 @@
 export * from "./model-pool.js";
+export * from "./evose.js";
 export * from "./expert.js";
 export * from "./dag.js";
 export * from "./rpc.js";

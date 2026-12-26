@@ -9,6 +9,7 @@ import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { useDesktopNotifications } from "../hooks/useDesktopNotifications";
 import { useI18n } from "../lib/i18n";
 import { Sidebar } from "./Sidebar";
+import { EvoseNotice } from "./EvoseAccount";
 import { DockToolsButton, RightDock } from "./RightDock";
 import { TaskSummaryPane } from "./TaskSummaryPane";
 import { FloatingExecutionPanel } from "./visual/FloatingExecutionPanel";
@@ -972,6 +973,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       busy: approvalBusy, resolve: handleResolve, cancel: ws.cancelTask, ensureDetail: ws.ensureDetail
     }}>
     <div ref={shellRow} className="flex h-full min-h-0 overflow-hidden">
+      {ws.connState === "open" && panel !== "models" && <EvoseNotice key={session?.user.id} openModels={() => setPanel("models")} />}
       <div ref={sidebarFrame} className="flex h-full shrink-0">
       <Sidebar
         tasks={ws.tasks}

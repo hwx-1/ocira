@@ -5,7 +5,7 @@ import { ModelIcon } from "./ModelIcon";
 import { MenuItem, Picker } from "./Picker";
 
 export function TaskModelIcon({ model, size = 15 }: { model: TaskModelOption; size?: number }) {
-  const fallback = model.source === "byok" ? "byok" : model.source === "official" ? "cloud" : "lm-studio";
+  const fallback = model.source === "byok" ? "byok" : model.source === "official" || model.source === "evose" ? "cloud" : "lm-studio";
   return <ModelIcon name={model.upstreamModelIds?.[0] || model.actualModelName || model.displayName}
     size={size} fallback={fallback} />;
 }
