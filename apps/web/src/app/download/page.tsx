@@ -11,7 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 
 export const metadata: Metadata = {
   title: "下载桌面端 — Ocira",
-  description: "下载 Ocira 桌面端：macOS 按芯片提供 Apple Silicon 与 Intel 安装包，Windows 提供安装向导，安装后支持应用内自动更新。"
+  description: "下载 Ocira 桌面端，支持 Mac M 系列（ARM64）、Mac Intel（x64）和 Windows（x64），安装后可在应用内更新。"
 };
 
 const PLATFORMS = [
@@ -19,20 +19,17 @@ const PLATFORMS = [
     key: "mac",
     icon: Apple,
     name: "macOS",
-    detail: "按芯片下载 · Apple Silicon（M 系列）与 Intel 分别提供安装包，体积更小",
+    detail: "打开苹果菜单 → 关于本机。看到 Apple M1、M2 等芯片，选 M 系列（Apple Silicon）。看到 Intel 处理器，选 Intel 版。",
     requirement: "macOS 12 及以上",
-    downloads: [
-      { label: "Apple Silicon (.dmg)", href: webConfig.downloads.macAppleSilicon },
-      { label: "Intel (.dmg)", href: webConfig.downloads.macIntel }
-    ]
+    downloads: [webConfig.downloads.macAppleSilicon, webConfig.downloads.macIntel]
   },
   {
     key: "windows",
     icon: Monitor,
     name: "Windows",
-    detail: "x64 安装向导（NSIS）· 支持应用内自动更新",
+    detail: "打开设置 → 系统 → 系统信息，查看「系统类型」。此版本适用于 64 位 Windows 和 x64 处理器（Intel 或 AMD）。",
     requirement: "Windows 10 及以上",
-    downloads: [{ label: "下载 .exe", href: webConfig.downloads.winX64 }]
+    downloads: [webConfig.downloads.winX64]
   }
 ];
 
@@ -55,7 +52,7 @@ export default async function DownloadPage() {
           <p className="text-caption font-medium text-muted-foreground">桌面端</p>
           <h1 className="text-display-sm font-semibold tracking-tight">下载 Ocira 桌面端</h1>
           <p className="max-w-2xl text-lead text-muted-foreground">
-            桌面端在本机运行执行引擎：登录账号即可使用官方模型供给，随时发起任务、读写本地项目、查看时间线并处理高危审批。
+            按系统和处理器选择安装包。ARM64 也叫 aarch64，x64 也叫 x86_64。目前没有 32 位 x86 安装包。
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {release ? (

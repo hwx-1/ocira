@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import type { GroupMessageView } from "./workspace-types";
 import {
-  groupTaskOutcome, isUnconfirmedGroupSendError, mergeGroupMessages, reconcileGroupMembers, settleGroupTaskStream, withoutSettledDiscussion
+  groupTaskOutcome, isUnconfirmedGroupSendError, mergeGroupMessages, reconcileGroupMembers, settleGroupTaskStream, updateGroupMember, withoutSettledDiscussion
 } from "./group-recovery";
 
 const msg = (id: number, patch: Partial<GroupMessageView> = {}): GroupMessageView => ({
@@ -37,6 +37,18 @@ describe("群聊重连与错误恢复", () => {
     const removed = { ...failed, botId: "removed" };
     expect(reconcileGroupMembers([failed, removed], [stale], 10)).toEqual([failed]);
     expect(reconcileGroupMembers([failed], [stale], 14)).toEqual([stale]);
+  });
+  it("讨论开始和结束都不能覆盖独立任务，讨论终态也不能继承旧任务 ID", () => {
+    const chat = { botId: "b1", taskId: null, status: "failed" as const, updatedAt: 10 };
+    for (const status of ["running", "queued", "waiting_input", "awaiting_approval"] as const) {
+      const task = { botId: "b1", taskId: "t1", status, updatedAt: 8 };
+      for (const phase of ["running", "failed", "completed"] as const) {
+        expect(updateGroupMember([task], { ...chat, status: phase })).toEqual([task]);
+      }
+      const done = { ...chat, taskId: "t1" };
+      expect(updateGroupMember([task], done)).toEqual([done]);
+      expect(updateGroupMember([done], chat)).toEqual([chat]);
+    }
   });
   it("开工前失败也有终态；无效状态不能被当成成功", () => {
     const failed = settleGroupTaskStream(undefined, "t1", "failed", 100, "工作区准备失败");

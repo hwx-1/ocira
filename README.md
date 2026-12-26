@@ -8,11 +8,19 @@
 
 Ocira 把对话、代码编辑、终端和 Git 工作树放在同一个项目里。你可以让一个 Agent 先读代码、给出修改计划，也可以让多个 Bot 在不同分支上并行工作。文件和命令由项目所在的电脑处理，模型推理由你选择的服务提供。
 
-[下载桌面版](https://github.com/hwx-1/ocira/releases) · [第一次使用](#第一次使用) · [连接手机](#连接手机) · [从源码运行](#从源码运行) · [排查问题](#排查问题) · [开发与贡献](#开发与贡献)
+[下载桌面版](https://github.com/hwx-1/ocira/releases/latest) · [第一次使用](#第一次使用) · [连接手机](#连接手机) · [从源码运行](#从源码运行) · [排查问题](#排查问题) · [开发与贡献](#开发与贡献)
 
 ## 第一次使用
 
-1. **安装并登录。** 在 Releases 按芯片选择 macOS Apple Silicon 或 Intel 的 `.dmg`，或 Windows x64 的 `-setup.exe`。安装包自带执行引擎，无需另装 Node.js、Bun 或启动服务。桌面端通过系统浏览器登录，入口取决于网关启用的 GitHub 或 Google 授权。
+| 电脑 | 架构 | 安装包文件名结尾 |
+| --- | --- | --- |
+| Mac，芯片为 Apple M 系列 | ARM64（aarch64） | `macOS_Apple-Silicon-M-Series_arm64.dmg` |
+| Mac，处理器为 Intel | x64（x86_64） | `macOS_Intel_x64.dmg` |
+| Windows，处理器为 Intel 或 AMD | x64（x86_64） | `Windows_x64-setup.exe` |
+
+Mac 在苹果菜单 → 关于本机查看芯片或处理器。Windows 在设置 → 系统 → 系统信息查看系统类型。目前没有 32 位 x86 安装包。
+
+1. **安装并登录。** 在 [Releases](https://github.com/hwx-1/ocira/releases/latest) 选择对应的 `.dmg` 或 `-setup.exe`。安装包自带执行引擎，无需另装 Node.js、Bun 或启动服务。桌面端通过系统浏览器登录，入口取决于网关启用的 GitHub 或 Google 授权。
 2. **添加一个项目。** 首次进入可从 VS Code、Cursor 或 Codex 迁移，也可以跳过。在侧栏「项目」旁点 **+**，先选一个已有提交、工作区干净的 Git 仓库。
 3. **选择模型。** 在「新建任务」的模型选择器中选择可用模型。没有合适的模型时，点「管理模型 → 添加模型」，填入供应商或协议、API 地址、模型 ID 和自己的 API Key。先确认该模型支持工具调用。提交真实代码前，了解[哪些数据会离开电脑](#架构与数据边界)。
 4. **选择执行位置与权限。** 第一次建议选「工作树隔离」和只读权限。把下面这段发给 Agent：

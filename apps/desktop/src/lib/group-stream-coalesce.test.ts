@@ -56,6 +56,17 @@ describe("群聊讨论流式合批", () => {
     });
   });
 
+  it("收到公开摘要就停止推理计时，正文首段独立计时", () => {
+    const pending = new Map<string, PendingGroupChatStream>();
+    const ids = { groupId: "g", streamId: "s", botId: "b" };
+    queueGroupChatStream(pending, { ...ids, phase: "thinking" }, 100);
+    queueGroupChatStream(pending, { ...ids, phase: "summary", summary: "先检查" }, 250);
+    queueGroupChatStream(pending, { ...ids, phase: "summary", summary: "先检查环境" }, 290);
+    queueGroupChatStream(pending, { ...ids, phase: "delta", delta: "正文" }, 410);
+    const [item] = applyGroupChatStreamBatch({}, [...pending.values()]).g;
+    expect(item).toMatchObject({ thinkingDurationMs: 150, firstTextAt: 410, summary: "先检查环境" });
+  });
+
   it("done / error 立即移除对应流，且无残留时不产生新数组", () => {
     const pending = new Map<string, PendingGroupChatStream>();
     queueGroupChatStream(pending, { groupId: "g1", streamId: "s1", botId: "b1", phase: "delta", delta: "x", replyToId: 1 }, 1000);
@@ -75,7 +86,7 @@ describe("群聊任务流式合批", () => {
     const pending = new Map<string, PendingGroupTaskStream>();
     queueGroupTaskStream(
       pending,
-      { taskId: "t1", nodeId: "step_1", nodeStatus: "running", nodeTitle: "实现", thinkingChunk: "思考", phase: "running" },
+      { taskId: "t1", nodeId: "step_1", nodeStatus: "running", nodeTitle: "实现", thinkingChunk: "旧版推理原文", phase: "running" },
       1000
     );
     queueGroupTaskStream(

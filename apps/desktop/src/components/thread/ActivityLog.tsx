@@ -207,11 +207,11 @@ function EntryView({
     case "text":
       return textVariant === "answer" ? (
         <div className="thread-enter py-1 text-[15px] leading-[1.78] text-fg">
-          <Markdown text={entry.step.text} />
+          <Markdown text={entry.step.text} streaming={live && isLast} />
         </div>
       ) : (
         <div className="thread-enter py-0.5 text-[12.5px] leading-[1.68] text-fg-muted">
-          <Markdown text={entry.step.text} />
+          <Markdown text={entry.step.text} streaming={live && isLast} />
         </div>
       );
     case "explore":
@@ -380,7 +380,7 @@ export function ActivityLog({
                   : "text-[13px] leading-[1.68] text-fg-muted"
               }`}
             >
-              <Markdown text={entry.step.text} />
+              <Markdown text={entry.step.text} streaming={live && isLast} />
             </div>
           );
         })}

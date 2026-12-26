@@ -7,6 +7,7 @@ import { editGroupHandoff, readGroupHandoff } from "../../system/group-handoff.j
 import { daemonDb, type GroupRow, type TaskRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { normalizeGroupSoul } from "../../system/group-soul.js";
+import { publicDiscussionError } from "../runtime/group-reply-draft.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import { routeGroup, type RpcRoutes } from "./context.js";
 
@@ -121,7 +122,21 @@ export class GroupRpc {
     "group.messages": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
-      reply({ groupId, messages: daemonDb.getGroupMessages(groupId, Number(params.limit || 300)) });
+      const messages = daemonDb.getGroupMessages(groupId, Number(params.limit || 300));
+      // Older engines saved SDK payloads and raw thinking. Sanitize replay
+      // without mutating the database or projecting unrelated task failures.
+      for (const m of messages) {
+        if (m.kind !== "text" || m.meta?.mode !== "chat") continue;
+        if (m.meta.thinking) m.meta.thinking = "推理";
+        if (m.sender === "system" && typeof m.meta.error === "string") {
+          const error = publicDiscussionError(m.meta.error);
+          if (error !== m.meta.error) {
+            m.content = error;
+            m.meta.error = error;
+          }
+        }
+      }
+      reply({ groupId, messages });
     },
     "group.botChat.open": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
@@ -137,8 +152,14 @@ export class GroupRpc {
     "group.members": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+      const replies = daemonDb.latestGroupDiscussions(groupId);
       const members = daemonDb.listGroupMembers(groupId).map((botId) => {
         const task = daemonDb.latestGroupTask(groupId, botId);
+        const last = replies.get(botId);
+        if (last && (!task || (last.updatedAt > task.updatedAt &&
+            !["running", "queued", "waiting_input"].includes(task.status)))) {
+          return { botId, taskId: null, status: last.failed ? "failed" : "completed", updatedAt: last.updatedAt };
+        }
         return { botId, taskId: task?.id ?? null, status: this.groupMemberStateOf(task), updatedAt: task?.updatedAt ?? 0 };
       });
       reply(members);

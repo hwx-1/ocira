@@ -9,6 +9,8 @@ on:
       - "packages/protocol-sdk/**"
       - ".github/workflows/verify-desktop.yml"
       - ".github/workflows/release-desktop.yml"
+      - "scripts/desktop-artifacts.mjs"
+      - "scripts/publish-desktop-release.mjs"
       - "scripts/diagnostics/desktop-*.mjs"
       - "scripts/diagnostics/execution-eval*.mjs"
       - "scripts/diagnostics/task-performance.mjs"
@@ -23,6 +25,8 @@ on:
       - "packages/protocol-sdk/**"
       - ".github/workflows/verify-desktop.yml"
       - ".github/workflows/release-desktop.yml"
+      - "scripts/desktop-artifacts.mjs"
+      - "scripts/publish-desktop-release.mjs"
       - "scripts/diagnostics/desktop-*.mjs"
       - "scripts/diagnostics/execution-eval*.mjs"
       - "scripts/diagnostics/task-performance.mjs"
@@ -52,7 +56,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @myagent/protocol-sdk build
-      - run: node --test scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
+      - run: node --test scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
       - name: Check the static login entry budget and deferred workspace
         run: |
           pnpm --dir apps/desktop exec vite build --manifest
@@ -87,20 +91,17 @@ jobs:
         include:
           # 与 release-desktop.yml 保持一致，在 Intel 宿主上验证两个 macOS 目标。
           - platform: macos-26-intel
-            artifact: macos-arm64-dmg
-            installer: "**/*.dmg"
+            artifact: macos-apple-m-series-arm64-dmg
             args: "--target aarch64-apple-darwin"
             sidecarTarget: aarch64-apple-darwin
             rustTargets: "aarch64-apple-darwin"
           - platform: macos-26-intel
-            artifact: macos-x64-dmg
-            installer: "**/*.dmg"
+            artifact: macos-intel-x64-dmg
             args: "--target x86_64-apple-darwin"
             sidecarTarget: x86_64-apple-darwin
             rustTargets: "x86_64-apple-darwin"
           - platform: windows-latest
-            artifact: windows-nsis
-            installer: "**/*-setup.exe"
+            artifact: windows-x64-nsis
             args: "--bundles nsis"
             sidecarTarget: x86_64-pc-windows-msvc
             rustTargets: "x86_64-pc-windows-msvc"
@@ -133,12 +134,13 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+          shared-key: desktop-${{ matrix.sidecarTarget }}
+          # 不同版本标签不能互相读取缓存，仅在 main 手动构建时保存共享缓存。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build protocol SDK (desktop 依赖其 dist 产物)
-        run: pnpm --filter @myagent/protocol-sdk build
+        # build:sidecar 会先编译 protocol-sdk 和 daemon。
+        run: pnpm install --frozen-lockfile --filter "@myagent/desktop..." --filter "@myagent/daemon..."
 
       - name: Setup Bun (编译单文件 Sidecar)
         uses: oven-sh/setup-bun@v2
@@ -161,10 +163,14 @@ jobs:
         shell: pwsh
         run: ./scripts/diagnostics/windows-installer-smoke.ps1
 
+      - name: Label installer for download
+        run: node scripts/desktop-artifacts.mjs ${{ matrix.sidecarTarget }} --installer-only
+
       - name: Keep the installer as an Actions artifact
         uses: actions/upload-artifact@v4
         with:
           name: ocira-${{ matrix.artifact }}
-          path: apps/desktop/src-tauri/target/${{ matrix.installer }}
+          path: desktop-assets/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7

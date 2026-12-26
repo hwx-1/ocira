@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { PlatformSessionStore } from "./gateway/platform-store.js";
 import { ModelPoolGateway } from "./gateway.js";
+import { createLanguageModel } from "./gateway/language-model.js";
+import { ModelPoolState } from "./gateway/state.js";
 import { platformWire } from "./gateway/platform-wire.js";
 import { parseModels } from "./gateway/platform-api.js";
 
@@ -210,6 +212,81 @@ describe("Platform desktop session", () => {
       expect(reply).toBe("done");
       expect(await response.usage).toMatchObject({ promptTokens: 5, completionTokens: count });
     }
+  });
+
+  it("executes a tool once when usage follows tool_use, then continues with the original replay metadata", async () => {
+    const { login, pool, http, options } = fixture();
+    await login();
+    const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, false);
+    http.mockClear();
+    http.mockResolvedValueOnce(stream([
+      { type: "message_start", message: answer },
+      { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "分析" } },
+      { type: "thinking", thinking: "分析", snapshot: "分析" },
+      { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "signed" } },
+      { type: "signature", signature: "signed" },
+      { type: "content_block_delta", index: 0, delta: { type: "replay_state_delta", replay_state: "opaque" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { type: "tool_use", name: "lookup", id: "call", input: {}, thought_signature: "sig" } },
+      { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"id":7}' } },
+      { type: "input_json", partial_json: '{"id":7}', snapshot: { id: 7 } },
+      { type: "content_block_stop", index: 1 },
+      { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null } },
+      { type: "message_delta", delta: { stop_reason: null }, usage: { output_tokens: 42 } },
+      { type: "message_stop" }
+    ])).mockResolvedValueOnce(stream());
+    const execute = vi.fn(async ({ id }: { id: number }) => ({ found: id }));
+    const response = pool.streamWithFallback({
+      ...selection, traceId: "task", expertId: "e", system: "tools", prompt: "lookup", maxSteps: 2,
+      tools: { lookup: { parameters: z.object({ id: z.number() }), execute } }
+    });
+    const parts = [];
+    for await (const part of response.fullStream) parts.push(part);
+    expect(parts.filter(p => p.type === "error")).toEqual([]);
+    expect(parts.filter(p => p.type === "step-finish")).toMatchObject([
+      { finishReason: "tool-calls", usage: { completionTokens: 42 } },
+      { finishReason: "stop", usage: { completionTokens: 1 } }
+    ]);
+    expect(parts.filter(p => p.type === "reasoning").map(p => p.textDelta).join("")).toBe("分析");
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.textDelta).join("")).toBe("hello");
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0][0]).toEqual({ id: 7 });
+    expect(http).toHaveBeenCalledTimes(2);
+    const next = JSON.parse(String(http.mock.calls[1][1].body));
+    expect(next.messages.find((m: { role: string }) => m.role === "assistant").content).toMatchObject([
+      { type: "thinking", replay_state: "opaque" }, { type: "tool_use", id: "call", thought_signature: "sig" }
+    ]);
+  });
+
+  it("normalizes direct Anthropic streams independently without hiding missing stops, errors or unknown frames", async () => {
+    const model = createLanguageModel(new ModelPoolState(), {
+      endpointId: "direct", logicalModelId: "direct", actualModelName: "test", providerType: "anthropic",
+      baseUrl: "https://test.invalid/v1", apiKey: "test", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0
+    });
+    const http = vi.fn();
+    vi.stubGlobal("fetch", http);
+    async function read(...events: StreamFrame[]) {
+      http.mockResolvedValueOnce(stream([{ type: "message_start", message: answer }, ...events, { type: "message_stop" }]));
+      const response = await model.doStream({ inputFormat: "prompt", mode: { type: "regular" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] });
+      const parts = [];
+      for await (const part of response.stream) parts.push(part);
+      return parts;
+    }
+    const parts = await read(
+      { type: "thinking", thinking: "", snapshot: "" },
+      { type: "message_delta", delta: { stop_reason: "max_tokens" } },
+      { type: "message_delta", usage: { output_tokens: 8 } },
+      { type: "message_delta", delta: {}, usage: { output_tokens: 12 } }
+    );
+    expect(parts.filter(p => p.type === "error")).toEqual([]);
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: "length", usage: { completionTokens: 12 } });
+    expect((await read({ type: "message_delta", delta: {} })).at(-1))
+      .toMatchObject({ type: "finish", finishReason: "unknown", usage: { completionTokens: 0 } });
+    expect(await read({ type: "error", error: { type: "api_error", message: "failed" } }))
+      .toContainEqual(expect.objectContaining({ type: "error", error: { type: "api_error", message: "failed" } }));
+    expect(await read({ type: "unknown", snapshot: "" })).toContainEqual(expect.objectContaining({ type: "error" }));
   });
 
   it("recovers interrupted catalog GETs without resubmitting login codes or model requests", async () => {

@@ -34,6 +34,7 @@ import { splitFinalAnswer } from "../thread/activity-model";
 import { ActivityLog } from "../thread/ActivityLog";
 import { Markdown } from "../thread/Markdown";
 import { WorkingIndicator } from "../thread/ThreadPrimitives";
+import { useGroupScroll } from "../../hooks/useGroupScroll";
 import { useElementWidth } from "../../hooks/useElementWidth";
 import { BotAvatar } from "../BotAvatar";
 
@@ -237,7 +238,10 @@ export function GroupBatchSplit({
         </div>
       </div>
 
-      <div ref={panelRef} id={panelId}>
+      <div ref={panelRef} id={panelId}
+        onWheelCapture={event => {
+          if (live && open && event.deltaY < 0 && manualOpen === null) setManualOpen(true);
+        }}>
         {open ? (
           <div
             className="grid items-stretch gap-2.5"
@@ -287,7 +291,7 @@ function CollapsedTile({
   onExpand: () => void;
 }) {
   const name = bot?.name ?? item.botName;
-  const detail = useTaskDetailStream(item.taskId);
+  const detail = useTaskDetailStream(!item.result && item.status === "completed" ? item.taskId : null);
   const resultFallback = useMemo(() => {
     if (item.result || item.status !== "completed") return "";
     const { steps } = extractStructuredSteps(detail);
@@ -386,20 +390,11 @@ function BatchPane({
   const live = !item.terminal;
   const processSteps = live ? structured.steps : split.processSteps;
   const cleanResult = cleanGroupSummary(item.result);
-  const summary = cleanResult || (!live ? cleanGroupSummary(split.finalText) : "");
+  const summary = live && processSteps.length > 0 ? "" : cleanResult || (!live ? cleanGroupSummary(split.finalText) : "");
   // 结论里带「已生成素材」清单时，摘出来渲染成可打开 / 可预览的卡片
   const { body: summaryBody, assets: summaryAssets } = parseGeneratedAssets(summary);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const followKey = `${processSteps.length}:${summary.length}`;
+  const { ref, bodyRef } = useGroupScroll(live);
   const stepPercent = item.steps.length > 0 ? Math.round((item.completedSteps / item.steps.length) * 100) : 0;
-
-  // 运行中跟随最新过程；用户往上翻时不再强制拉到底
-  useEffect(() => {
-    if (!live) return;
-    const el = bodyRef.current;
-    if (!el) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 64) el.scrollTop = el.scrollHeight;
-  }, [live, followKey, detail]);
 
   return (
     <article
@@ -460,76 +455,78 @@ function BatchPane({
         </div>
       )}
 
-      <div ref={bodyRef} className="min-h-[96px] max-h-[380px] flex-1 overflow-y-auto px-2.5 pb-2">
-        {processSteps.length > 0 && (
-          <ActivityLog
-            steps={processSteps}
-            live={item.status === "running"}
-            mode="codex"
-            keyPrefix={item.taskId}
-            onOpenChanges={onInspect}
-          />
-        )}
+      <div ref={ref} className="min-h-[96px] max-h-[380px] flex-1 overflow-y-auto px-2.5 pb-2">
+        <div ref={bodyRef}>
+          {processSteps.length > 0 && (
+            <ActivityLog
+              steps={processSteps}
+              live={item.status === "running"}
+              mode="codex"
+              keyPrefix={item.taskId}
+              onOpenChanges={onInspect}
+            />
+          )}
 
-        {item.status === "running" && processSteps.length === 0 && (
-          <div className="pt-0.5">
-            <WorkingIndicator label={item.currentLabel} />
-          </div>
-        )}
+          {item.status === "running" && processSteps.length === 0 && (
+            <div className="pt-0.5">
+              <WorkingIndicator label={item.currentLabel} />
+            </div>
+          )}
 
-        {item.status === "queued" && (
-          <p className="m-0 flex items-center gap-1.5 pt-1 text-[11.5px] leading-[1.6] text-fg-muted">
-            <Loader2 size={11} className="shrink-0 animate-spin text-fg-faint" />
-            排队中，等待空闲 worker…
-          </p>
-        )}
+          {item.status === "queued" && (
+            <p className="m-0 flex items-center gap-1.5 pt-1 text-[11.5px] leading-[1.6] text-fg-muted">
+              <Loader2 size={11} className="shrink-0 animate-spin text-fg-faint" />
+              排队中，等待空闲 worker…
+            </p>
+          )}
 
-        {item.status === "awaiting_approval" && (
-          <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-amber-bg/70 px-2.5 py-2 text-[11.5px] leading-[1.6] text-amber">
-            <ShieldAlert size={13} className="mt-0.5 shrink-0" />
-            <span>等待人工审批后继续执行，审批卡片在下方消息流中。</span>
-          </div>
-        )}
+          {item.status === "awaiting_approval" && (
+            <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-amber-bg/70 px-2.5 py-2 text-[11.5px] leading-[1.6] text-amber">
+              <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+              <span>等待人工审批后继续执行，审批卡片在下方消息流中。</span>
+            </div>
+          )}
 
-        {item.status === "waiting_input" && (
-          <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-amber-bg/70 px-2.5 py-2 text-[11.5px] leading-[1.6] text-amber">
-            <ShieldAlert size={13} className="mt-0.5 shrink-0" />
-            <span>等待你的回答。可在对话区选答，也可打开任务详情查看问题。</span>
-          </div>
-        )}
+          {item.status === "waiting_input" && (
+            <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-amber-bg/70 px-2.5 py-2 text-[11.5px] leading-[1.6] text-amber">
+              <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+              <span>等待你的回答。可在对话区选答，也可打开任务详情查看问题。</span>
+            </div>
+          )}
 
-        {processSteps.length === 0 && !live && !summary && item.status !== "failed" && (
-          <p className="m-0 pt-1 text-[11.5px] leading-[1.6] text-fg-faint">
-            没有可展示的过程记录，可打开沙箱查看完整日志。
-          </p>
-        )}
+          {processSteps.length === 0 && !live && !summary && item.status !== "failed" && (
+            <p className="m-0 pt-1 text-[11.5px] leading-[1.6] text-fg-faint">
+              没有可展示的过程记录，可打开沙箱查看完整日志。
+            </p>
+          )}
 
-        {summary && (
-          <div
-            className={`rounded-lg px-2.5 py-2 ${processSteps.length > 0 ? "mt-2.5 bg-subtle/50" : "mt-0.5"}`}
-          >
-            {summaryBody.trim() && (
-              <Markdown text={summaryBody} className="text-[12.5px] leading-[1.65] text-fg" />
-            )}
-            {summaryAssets.length > 0 && (
-              <div className={summaryBody.trim() ? "mt-2" : ""}>
-                <GeneratedAssetCards assets={summaryAssets} projectPath={projectPath} variant="compact" />
-              </div>
-            )}
-          </div>
-        )}
+          {summary && (
+            <div
+              className={`rounded-lg px-2.5 py-2 ${processSteps.length > 0 ? "mt-2.5 bg-subtle/50" : "mt-0.5"}`}
+            >
+              {summaryBody.trim() && (
+                <Markdown text={summaryBody} className="text-[12.5px] leading-[1.65] text-fg" />
+              )}
+              {summaryAssets.length > 0 && (
+                <div className={summaryBody.trim() ? "mt-2" : ""}>
+                  <GeneratedAssetCards assets={summaryAssets} projectPath={projectPath} variant="compact" />
+                </div>
+              )}
+            </div>
+          )}
 
-        {item.taskId && <ComputerUseRecap task={{ id: item.taskId, status: item.status }} detail={detail} />}
-        {item.status === "failed" && (
-          <div
-            className={`flex items-start gap-1.5 rounded-lg bg-red-bg/60 px-2.5 py-2 text-[11.5px] leading-[1.6] text-red ${
-              summary ? "mt-1.5" : "mt-1"
-            }`}
-          >
-            <CircleX size={13} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{item.error || item.currentLabel}</span>
-          </div>
-        )}
+          {item.taskId && <ComputerUseRecap task={{ id: item.taskId, status: item.status }} detail={detail} />}
+          {item.status === "failed" && (
+            <div
+              className={`flex items-start gap-1.5 rounded-lg bg-red-bg/60 px-2.5 py-2 text-[11.5px] leading-[1.6] text-red ${
+                summary ? "mt-1.5" : "mt-1"
+              }`}
+            >
+              <CircleX size={13} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{item.error || item.currentLabel}</span>
+            </div>
+          )}
+        </div>
       </div>
 
       {(item.taskId || item.resultMessageId !== undefined) && (

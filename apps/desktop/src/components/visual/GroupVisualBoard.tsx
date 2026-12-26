@@ -3,7 +3,6 @@ import { BotAvatar } from "../BotAvatar";
 import { BOT_AVATAR_MOTION_BUDGET, botVisualStateFromRuntime } from "../../lib/bot-avatar-state";
 import {
   CheckCircle2,
-  ChevronRight,
   Circle,
   CircleX,
   ExternalLink,
@@ -16,6 +15,7 @@ import {
 import {
   relativeTime,
   type BotInfo,
+  type GroupBoardTaskView,
   type GroupInfo,
   type GroupMemberState,
   type GroupMemberStatus,
@@ -23,6 +23,7 @@ import {
   type WorkerInfo
 } from "../../lib/workspace-types";
 import { buildGroupVisualAgents } from "./agent-visual-model";
+import { isTerminalState } from "../../lib/group-batch";
 
 const STATE_LABEL: Record<GroupMemberState, string> = {
   idle: "待命中",
@@ -54,6 +55,8 @@ interface GroupVisualBoardProps {
   statuses: GroupMemberStatus[];
   workers: WorkerInfo[];
   messages: GroupMessageView[];
+  boardTasks: GroupBoardTaskView[];
+  discussions: readonly { botId: string }[];
   openWorkerId: string | null;
   onOpenWorker: (workerId: string) => void;
   onOpenTask: (taskId: string) => void;
@@ -66,13 +69,15 @@ export function GroupVisualBoard({
   statuses,
   workers,
   messages,
+  boardTasks,
+  discussions,
   openWorkerId,
   onOpenWorker,
   onOpenTask
 }: GroupVisualBoardProps) {
   const cards = useMemo(
-    () => buildGroupVisualAgents(group, bots, statuses, workers, messages),
-    [group, bots, statuses, workers, messages]
+    () => buildGroupVisualAgents(group, bots, statuses, workers, messages, boardTasks, discussions),
+    [group, bots, statuses, workers, messages, boardTasks, discussions]
   );
 
   const runningCount = cards.filter((c) => c.status === "running" || c.status === "queued").length;
@@ -114,7 +119,9 @@ export function GroupVisualBoard({
             <span>{completedCount} 已完成</span>
           </span>
         )}
-        <span className="ml-auto text-[11px] text-fg-faint">点击卡片查看实时详情或任务线程</span>
+        {cards.some(card => card.taskId) && (
+          <span className="ml-auto text-[11px] text-fg-faint">可在卡片中查看任务详情</span>
+        )}
       </div>
 
       {/* 机器人认领任务卡片墙 */}
@@ -154,22 +161,24 @@ export function GroupVisualBoard({
                       </div>
                     )}
                   </div>
-                  <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${STATE_CHIP[card.status]}`}>
-                    {isRunning && <Loader2 size={10} className="animate-spin" />}
+                  <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${STATE_CHIP[card.replying ? "running" : card.status]}`}>
+                    {(isRunning || card.replying) && <Loader2 size={10} className="animate-spin" />}
                     {card.status === "completed" && <CheckCircle2 size={10} />}
                     {card.status === "failed" && <CircleX size={10} />}
                     {card.status === "awaiting_approval" && <ShieldAlert size={10} />}
-                    {card.status === "idle" && <Circle size={10} />}
-                    <span>{STATE_LABEL[card.status]}</span>
+                    {card.status === "idle" && !card.replying && <Circle size={10} />}
+                    <span>{card.replying ? "讨论中" : STATE_LABEL[card.status]}</span>
                   </span>
                 </div>
 
                 {/* 主体：认领的任务 + 进度条 + 实时动态 */}
-                <div className="flex flex-1 flex-col gap-2.5 px-3.5 py-3">
+                {card.taskId && <div className="flex flex-1 flex-col gap-2.5 px-3.5 py-3">
                   <div>
-                    <div className="text-[10.5px] font-medium text-fg-faint">认领任务</div>
+                    <div className="text-[10.5px] font-medium text-fg-faint">
+                      {isTerminalState(card.status) ? "最近任务" : "当前任务"}
+                    </div>
                     <div className="mt-1 line-clamp-2 text-[12px] leading-[1.55] text-fg">
-                      {card.claimedTaskPrompt || "暂未认领任务，发送群消息即可派发"}
+                      {card.claimedTaskPrompt || "暂无任务说明"}
                     </div>
                   </div>
 
@@ -214,7 +223,11 @@ export function GroupVisualBoard({
 
                   {/* 实时进度流 */}
                   <div className="mt-auto rounded-lg bg-subtle/75 p-2">
-                    {card.progressFeed.length > 0 ? (
+                    {card.resultPreview && isTerminalState(card.status) ? (
+                      <div className="line-clamp-2 text-[11px] leading-[1.5] text-fg-muted">
+                        {card.resultPreview}
+                      </div>
+                    ) : card.progressFeed.length > 0 ? (
                       <div className="flex flex-col gap-1">
                         {card.progressFeed.slice(-3).map((entry) => (
                           <div key={entry.id} className="flex items-center gap-1.5 text-[11px] text-fg-muted">
@@ -228,18 +241,14 @@ export function GroupVisualBoard({
                           </div>
                         ))}
                       </div>
-                    ) : card.resultPreview ? (
-                      <div className="line-clamp-2 text-[11px] leading-[1.5] text-fg-muted">
-                        {card.resultPreview}
-                      </div>
                     ) : (
                       <div className="text-[11px] text-fg-faint">{card.latestProgress}</div>
                     )}
                   </div>
-                </div>
+                </div>}
 
                 {/* 底部操作：打开 Worker 实时详情 / 打开完整任务详情 */}
-                <div className="flex items-center gap-1.5 px-3 pt-1 pb-2.5">
+                <div className={card.taskId ? "flex items-center gap-1.5 px-3 pt-1 pb-2.5" : "flex flex-1 items-center justify-center p-6"}>
                   {card.workerId ? (
                     <button
                       type="button"
@@ -260,12 +269,7 @@ export function GroupVisualBoard({
                       <ExternalLink size={11} />
                     </button>
                   ) : (
-                    !card.workerId && (
-                      <span className="flex w-full items-center justify-center gap-1 py-0.5 text-[11px] text-fg-faint">
-                        <span>等待任务派发</span>
-                        <ChevronRight size={11} />
-                      </span>
-                    )
+                    <span className="text-[12px] text-fg-muted">{card.replying ? "正在回复群消息" : "等待任务派发"}</span>
                   )}
                 </div>
               </div>

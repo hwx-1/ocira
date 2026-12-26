@@ -109,21 +109,18 @@ export function LandingShowcase() {
               <ArrowRight className="h-4 w-4" />
             </Link>
           </Button>
-          <Button size="lg" variant="outline" asChild className="gap-2 w-full sm:w-auto">
-            <a href="/download">
-              <Download className="h-4 w-4" />
-              macOS (.dmg)
-            </a>
-          </Button>
-          <Button size="lg" variant="outline" asChild className="gap-2 w-full sm:w-auto">
-            <a href={webConfig.downloads.winX64}>
-              <Download className="h-4 w-4" />
-              Windows (.exe)
-            </a>
-          </Button>
+          {Object.values(webConfig.downloads).map(({ href, label }) => (
+            <Button key={href} size="lg" variant="outline" asChild className="gap-2 w-full sm:w-auto">
+              <a href={href}>
+                <Download className="h-4 w-4" />
+                {label}
+              </a>
+            </Button>
+          ))}
         </div>
         <p className="mt-3 text-caption text-muted-foreground">
-          桌面端始终下载最新版 · macOS 按芯片提供 Apple Silicon 与 Intel 安装包 · 安装后支持应用内自动更新
+          <Link href="/download" className="underline underline-offset-4">如何查看芯片和系统类型？</Link>
+          {" · "}安装后支持应用内自动更新
         </p>
 
         {/* ==================== 工作台实机预览 ==================== */}

@@ -23,6 +23,16 @@ describe("群聊全员进度", () => {
     expect(summarizeTeam(rows)).toEqual({ running: 2, attention: 1, done: 1, failed: 0 });
   });
 
+  it("does not attach old task steps or a released worker to a live discussion", () => {
+    const rows = deriveTeamProgress(bots, [state("design", "failed", "old"), state("build", "running")],
+      [worker("released", "design", "old", "released")], [stream("design"), stream("build")],
+      { old: { taskId: "old", status: "failed", thinking: "", thinkingStartedAt: null, output: "",
+        steps: [{ id: "git", title: "工作树", status: "failed" }] } });
+    for (const row of rows.slice(0, 2)) {
+      expect(row).toMatchObject({ label: "讨论回复中", status: "running", worker: undefined, steps: 0 });
+    }
+  });
+
   it("prefers a real running worker over a stale completion and only counts observed steps", () => {
     const taskStream: GroupTaskStreamItem = {
       taskId: "running", status: "running", thinking: "", thinkingStartedAt: null, output: "",

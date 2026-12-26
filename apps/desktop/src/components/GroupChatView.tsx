@@ -24,7 +24,6 @@ import {
   Plus,
   Reply,
   Send,
-  Terminal,
   Trash2,
   UserPlus,
   Users,
@@ -38,7 +37,9 @@ import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
 import { buildBatchItems, cleanGroupSummary, type GroupBatchDispatch } from "../lib/group-batch";
-import { buildDiscussionGroups } from "../lib/group-discussion";
+import { useStore } from "zustand";
+import { useGroupReply, type GroupStreamStore } from "../lib/group-stream-store";
+import { buildDiscussionGroups, findDiscussionTurn, type DiscussionFocus } from "../lib/group-discussion";
 import {
   hideDispatchBlocks,
   pruneDispatchTargets,
@@ -50,14 +51,14 @@ import {
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
-import { useScrollAnchor } from "../lib/scroll-anchor";
+import { useGroupScroll } from "../hooks/useGroupScroll";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
-import { useJumpToLatest } from "../hooks/useJumpToLatest";
+import { GroupDiscussionDetail } from "./group/GroupDiscussionDetail";
 import { Markdown } from "./thread/Markdown";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
-import { ReplyProgressRow } from "./thread/ReplyProgressRow";
+import { GroupReplyProcess } from "./group/GroupReplyProcess";
 import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
 import { GroupChangesPanel } from "./group/GroupChangesPanel";
 import { GroupCollabMessageCard } from "./group/GroupCollabMessageCard";
@@ -69,7 +70,7 @@ import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
-import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
+import { GroupTextMessage, type MessageActions } from "./group/GroupTextMessage";
 import { GroupDispatchTargetBar } from "./group/GroupDispatchTargetBar";
 import { GroupPlanOptionsCard } from "./group/GroupPlanOptionsCard";
 import { buildPlanOptionPrompt, buildReplyDispatchPrompt, findLatestPendingPlanOptions } from "../lib/group-plan-options";
@@ -129,6 +130,9 @@ const STATE_CHIP: Record<GroupMemberState, string> = {
 };
 
 /** worker 状态在群成员状态机之上多一个 released */
+const EMPTY_MESSAGES: GroupMessageView[] = [];
+const EMPTY_STREAMS: GroupChatStreamItem[] = [];
+
 const WORKER_STATE_LABEL: Record<WorkerState, string> = { ...STATE_LABEL, released: "已释放" };
 const WORKER_STATE_DOT: Record<WorkerState, string> = { ...STATE_DOT, released: "bg-fg-faint" };
 
@@ -146,11 +150,6 @@ const SECONDARY_BTN =
 /** 群聊列表折叠状态：手动选择持久化；窗口变窄时自动收起，保证右侧分屏有足够宽度 */
 const GROUP_LIST_COLLAPSED_KEY = "myagent.desktop.groupListCollapsed";
 const GROUP_LIST_AUTO_COLLAPSE_PX = 1120;
-
-/** 用户气泡最大宽度：与单聊一致，超过后换行，不再撑满整栏 */
-const GROUP_USER_BUBBLE_MAX = "max-w-[85%]";
-/** 气泡本体不设百分比宽度：百分比相对收窄后的外层才生效（见下方 wrapper） */
-const GROUP_USER_BUBBLE = "max-w-full";
 
 function loadGroupListCollapsed(): boolean | null {
   try {
@@ -179,6 +178,7 @@ interface GroupChatViewProps {
   approvals: ApprovalItem[];
   approvalBusy: Record<string, "approve" | "reject">;
   onResolve: (approvalId: string, approved: boolean) => void;
+  initialGroupId?: string | null;
   onOpenTask: (taskId: string) => void;
   disabled: boolean;
   /** 右侧工具/变更面板展开时收窄，与对话、任务详情保持同一栏宽 */
@@ -207,20 +207,6 @@ function GroupFaces({ memberIds, botOf }: { memberIds: string[]; botOf: Map<stri
   );
 }
 
-/** 高亮正文中的 @BotName / @all */
-function renderMentionText(text: string): React.ReactNode {
-  const parts = text.split(/(@(?:all|全体成员|全体|[^\s@，。！？,.:;!?]+))/gu);
-  return parts.map((part, idx) =>
-    part.startsWith("@") && part.length > 1 ? (
-      <span key={idx} className="rounded bg-accent/12 px-1 py-px font-medium text-accent">
-        {part}
-      </span>
-    ) : (
-      <React.Fragment key={idx}>{part}</React.Fragment>
-    )
-  );
-}
-
 interface MentionOption {
   id: string;
   label: string;
@@ -229,22 +215,46 @@ interface MentionOption {
   desc: string;
 }
 
+/** Scrolling changes only the jump button. The history elements remain the
+ * same children while the reader moves in or out of follow mode. */
+function GroupTimeline({ groupId, count, dockOpen, jumpRef, children }: {
+  groupId: string;
+  count: number;
+  dockOpen?: boolean;
+  jumpRef: React.RefObject<(() => void) | null>;
+  children: React.ReactNode;
+}) {
+  const jump = useGroupScroll(true, `group-chat:${groupId}`, count);
+  React.useImperativeHandle(jumpRef, () => jump.jumpToLatest, [jump.jumpToLatest]);
+  return <>
+    <div className={`${chatScrollColumn(dockOpen)} min-h-0 flex-1 overflow-y-auto px-5`} ref={jump.ref}>
+      <div ref={jump.bodyRef} className="flex min-h-full flex-col gap-3 pt-5 pb-3 [&>*]:shrink-0">
+        {children}
+      </div>
+    </div>
+    <JumpToLatestButton visible={jump.visible} unread={jump.unread} onClick={jump.jumpToLatest} />
+  </>;
+}
+
 function GroupStreamingMessageCard({
-  item,
+  groupId, store, item: initial,
   bot,
   onInspectBot
 }: {
+  groupId: string;
+  store: GroupStreamStore;
   item: GroupChatStreamItem;
   bot?: BotInfo;
   onInspectBot?: () => void;
 }) {
+  const item = useGroupReply(store, groupId, initial.streamId) ?? initial;
   const shown = hideDispatchBlocks(item.content);
   return (
     <div className="group flex w-full items-start gap-2.5">
       <button
         type="button"
         className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
-        title="点击查看该 Bot 的处理过程与独立沙箱"
+        title="查看本轮群聊讨论"
         onClick={onInspectBot}
       >
         <BotAvatar avatar={bot?.avatar} size="md" state="working" />
@@ -254,7 +264,7 @@ function GroupStreamingMessageCard({
           <button
             type="button"
             className="text-xs font-semibold text-fg hover:text-accent hover:underline"
-            title="点击查看该 Bot 的处理过程与独立沙箱"
+            title="查看本轮群聊讨论"
             onClick={onInspectBot}
           >
             {bot?.name ?? "机器人"}
@@ -265,12 +275,11 @@ function GroupStreamingMessageCard({
             </span>
           )}
         </div>
-        <ReplyProgressRow streaming hasReply={!!shown.trim()} reasoning={!!item.thinking}
-          compacting={item.compacting} retry={item.retry} startedAt={item.startedAt} durationMs={item.thinkingDurationMs} />
+        <GroupReplyProcess live={item} />
         {shown && (
           <div className="pt-0.5">
             <Markdown
-              text={shown}
+              text={shown} streaming
               className="text-[14px] leading-[1.78] text-fg"
               trailing={<span className="inline-block h-[14px] w-[2px] animate-pulse bg-fg/70 align-middle" />}
             />
@@ -282,7 +291,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions: permissionsFor }: GroupChatViewProps) {
+export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions: permissionsFor }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -292,7 +301,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       setSendError(err instanceof Error ? err.message : String(err));
     });
   };
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(() => collab.groups.find(g => g.id === initialGroupId)?.id ?? null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [groupView, setGroupView] = useState<"messages" | "visual" | "board" | "changes">("messages");
   // 统一输入区：默认讨论，讨论结论由 daemon 自动派活；「立即开工」开关可跳过讨论直接并行派活。
@@ -304,9 +313,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [showProgress, setShowProgress] = useState(true);
   const [progressExpanded, setProgressExpanded] = useState(true);
   const [workersOpen, setWorkersOpen] = useState(false);
-  const [inspectedBot, setInspectedBot] = useState<{ botId: string; workerId?: string | null; messageId?: number | null } | null>(null);
+  const [inspectedBot, setInspectedBot] = useState<{ botId: string; workerId?: string | null; focus?: DiscussionFocus } | null>(null);
   const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<"work" | "chat">("work");
+  const [workspaceTab, setWorkspaceTab] = useState<"work" | "chat" | "discussion">("work");
   const [openedPrivateBots, setOpenedPrivateBots] = useState<string[]>([]);
   const workspaceCloseRef = useRef<HTMLButtonElement>(null);
   const workspaceReturnFocus = useRef<HTMLElement | null>(null);
@@ -349,15 +358,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [sendError, setSendError] = useState<string | null>(null);
   const [sendNotice, setSendNotice] = useState<string | null>(null);
 
-  // 主栏被 CSS hidden 收起后重新可见时，按离开前的锚点恢复滚动位置
-  const { ref: scrollRef } = useScrollAnchor<HTMLDivElement>({ key: "group-chat-view" });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const workersMenuRef = useRef<HTMLDivElement>(null);
 
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   useEffect(() => { onProjectPathChange?.(active?.projectPath ?? null); }, [active?.projectPath, onProjectPathChange]);
-  const messages = activeId ? collab.messages[activeId] ?? [] : [];
-  const streamingList = activeId ? collab.streamingMessages[activeId] ?? [] : [];
+  const messages = useStore(collab.streams, state => activeId ? state.messages[activeId] : undefined) ?? EMPTY_MESSAGES;
+  const streamingList = useStore(collab.streams, state => activeId ? state.roster[activeId] : undefined) ?? EMPTY_STREAMS;
+  const groupTaskStreams = useStore(collab.streams, state => state.progress);
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
   const boardTasks = activeId ? collab.boardTasks[activeId] ?? [] : [];
   const groupWorkers = useMemo(
@@ -397,12 +405,15 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   }, [dispatchMembers]);
 
   const teamRows = useMemo(
-    () => deriveTeamProgress(activeBots, statuses, groupWorkers, streamingList, collab.groupTaskStreams),
-    [activeBots, statuses, groupWorkers, streamingList, collab.groupTaskStreams]
+    () => deriveTeamProgress(activeBots, statuses, groupWorkers, streamingList, groupTaskStreams),
+    [activeBots, statuses, groupWorkers, streamingList, groupTaskStreams]
   );
   const focusedBot = activeBots.find((bot) => bot.id === inspectedBot?.botId);
   const workspaceVisible = Boolean(focusedBot && active && mode === "chat");
   const selectedStatus = teamRows.find((row) => row.bot.id === focusedBot?.id);
+
+  const focusedTurn = useMemo(() => inspectedBot ? findDiscussionTurn(inspectedBot.botId, messages, streamingList, inspectedBot.focus) : undefined,
+    [inspectedBot, messages, streamingList]);
 
   /** 并发讨论按「用户消息 → 各 Bot 回复」聚成多栏；少于两位 Bot 的轮次保持原消息流 */
   const discussion = useMemo(
@@ -533,12 +544,15 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
-  const inspectBot = (botId: string, opts?: { workerId?: string | null; messageId?: number | null }) => {
+  const inspectBot = (botId: string, opts?: { workerId?: string | null; focus?: DiscussionFocus }) => {
     if (!activeBots.some((bot) => bot.id === botId)) return;
     if (!workspaceVisible) workspaceReturnFocus.current = document.activeElement as HTMLElement | null;
-    if (botId !== inspectedBot?.botId) collab.closeWorker();
-    setWorkspaceTab("work");
-    setInspectedBot({ botId, workerId: opts?.workerId ?? null, messageId: opts?.messageId ?? null });
+    const turn = findDiscussionTurn(botId, messages, streamingList, opts?.focus);
+    const discussion = !!opts?.focus || (!opts?.workerId && !!turn);
+    if (discussion || botId !== inspectedBot?.botId) collab.closeWorker();
+    setWorkspaceTab(discussion ? "discussion" : "work");
+    setInspectedBot({ botId, workerId: opts?.workerId, focus: opts?.focus ?? (discussion && turn ?
+      { replyToId: turn.replyToId, streamId: turn.stream?.streamId, messageId: turn.answer?.id } : undefined) });
   };
 
   const closeBotWorkspace = () => {
@@ -552,19 +566,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     if (workspaceVisible) workspaceCloseRef.current?.focus({ preventScroll: true });
   }, [workspaceVisible, focusedBot?.id]);
 
-  /**
-   * 贴底跟随 + 「N 条新消息 / 回到最新消息」悬浮按钮（Codex 风格）：
-   * 贴底时新消息自动跟随，上滑看历史后不再拽回，改为累计未读并浮出按钮。
-   */
-  const jump = useJumpToLatest({
-    ref: scrollRef,
-    count: messages.length + streamingList.length,
-    streaming: streamingList.length > 0,
-    followKey: `${runningBots.length}:${groupView}`,
-    resetKey: activeId ?? "none",
-    // 只有群聊消息流才滚动：可视化板 / 任务板视图不参与
-    enabled: groupView === "messages" && Boolean(activeId)
-  });
+  const jumpRef = useRef<(() => void) | null>(null);
 
   const applySkill = (skill: LocalSkillView) => {
     if (!skillTrigger) return;
@@ -652,7 +654,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       } else if (result.dispatches.some(({ status }) => status === "failed")) {
         setSendNotice("部分或全部 Bot 未能启动，请查看群内的派发结果。");
       }
-      jump.jumpToLatest("auto");
+      jumpRef.current?.();
     } catch (err) {
       if (shownGroupRef.current === activeId) {
         setSendError(err instanceof Error ? err.message : String(err));
@@ -685,7 +687,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       } else if (result.dispatches.some(({ status }) => status === "failed")) {
         setSendNotice("部分或全部 Bot 未能启动，请查看群内的派发结果。");
       }
-      jump.jumpToLatest("auto");
+      jumpRef.current?.();
     } catch (err) {
       if (shownGroupRef.current === activeId) {
         setSendError(err instanceof Error ? err.message : String(err));
@@ -732,7 +734,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       } else if (result.dispatches.some(({ status }) => status === "failed")) {
         setSendNotice("部分或全部 Bot 未能启动，请查看群内的派发结果。");
       }
-      jump.jumpToLatest("auto");
+      jumpRef.current?.();
     } catch (err) {
       if (shownGroupRef.current === activeId) {
         const message = err instanceof Error ? err.message : String(err);
@@ -772,10 +774,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   }, [messages]);
 
   const hasActiveBatch = useMemo(() => buildBatchItems({
-    dispatches: latestDispatches, taskMessages: taskMessagesMap, streams: collab.groupTaskStreams,
+    dispatches: latestDispatches, taskMessages: taskMessagesMap, streams: groupTaskStreams,
     pendingApprovalTaskIds, workers: groupWorkersById
   }).some(({ status }) => status === "running" || status === "queued"),
-    [latestDispatches, taskMessagesMap, collab.groupTaskStreams, pendingApprovalTaskIds, groupWorkersById]);
+    [latestDispatches, taskMessagesMap, groupTaskStreams, pendingApprovalTaskIds, groupWorkersById]);
 
   const visibleMessages = useMemo(
     () =>
@@ -790,10 +792,22 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     [messages, showProgress, batchedTaskIds, discussion]
   );
 
+  // Keep callbacks current without invalidating hundreds of immutable history rows.
+  const messageActions: MessageActions = {
+    setReplyTo, setHandoff, appendMention, dispatchFromReply,
+    inspect: (botId, focus) => inspectBot(botId, { focus }),
+    inspectMessage: m => {
+      if (!m.botId) return;
+      const worker = m.taskId ? groupWorkers.find(w => w.taskId === m.taskId) : undefined;
+      inspectBot(m.botId, m.meta?.mode === "chat" ? { focus: { messageId: m.id, replyToId: m.meta.replyToId } }
+        : { workerId: worker?.id });
+    }
+  };
+  const actions = useRef(messageActions);
+  React.useLayoutEffect(() => { actions.current = messageActions; });
+
   const renderMessage = (m: GroupMessageView) => {
     const bot = m.botId ? botOf.get(m.botId) : undefined;
-    const authorName = m.sender === "user" ? "我" : bot?.name ?? "系统";
-    const metaReply = m.meta?.replyTo as { id?: number; author?: string; snippet?: string } | undefined;
 
     if (m.kind === "collab") {
       const fromBot = m.meta?.fromBotId ? botOf.get(m.meta.fromBotId) : bot;
@@ -837,156 +851,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       );
     }
 
-    if (m.kind === "text" && m.sender === "user") {
-      const msgMode = m.meta?.mode === "chat" ? "chat" : m.meta?.mode === "task" ? "task" : m.meta?.mode === "board" ? "board" : null;
-      const msgSkills = Array.isArray(m.meta?.skills)
-        ? (m.meta.skills as Array<{ id?: string; name?: string }>).filter((s) => typeof s?.name === "string")
-        : [];
-      const discussionThread = msgMode === "chat" ? discussion.threads.get(m.id) : undefined;
-      return (
-        <React.Fragment key={m.id}>
-          <div className="group flex w-full flex-col items-end gap-1">
-            {metaReply?.snippet && (
-              <div className="max-w-[80%] rounded-lg border-l-2 border-accent/60 bg-subtle/70 px-2.5 py-1 text-[11px] text-fg-muted">
-                <span className="font-medium text-fg">{metaReply.author ?? "引用"}：</span>
-                <span className="line-clamp-1">{metaReply.snippet}</span>
-              </div>
-            )}
-            {/* 回复按钮浮在气泡左侧：不占位，气泡右边缘才能与整栏对齐 */}
-            <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
-              <button
-                type="button"
-                className="absolute -left-7 bottom-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg"
-                title="引用回复"
-                onClick={() => setReplyTo({ id: m.id, author: authorName, snippet: m.content.slice(0, 120) })}
-              >
-                <Reply size={12} />
-              </button>
-              <div className={`rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
-                {renderMentionText(m.content)}
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-end gap-1.5 pr-1 text-[10.5px] text-fg-faint">
-              {msgSkills.map((skill, idx) => (
-                <span key={`${skill.id ?? skill.name}_${idx}`} className="rounded-full bg-active px-1.5 py-px font-code text-[10px] text-fg-muted">
-                  /{skill.name}
-                </span>
-              ))}
-              {msgMode && (
-                <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
-                  {msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
-                </span>
-              )}
-              <button type="button" className={ICON_BTN + " opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}
-                title="提炼为群交接" aria-label="提炼为群交接" onClick={() => setHandoff({ groupId: m.groupId, initial: m })}><FileText size={12} /></button>
-              <span>{relativeTime(m.createdAt)}</span>
-            </div>
-          </div>
-          {discussionThread && (
-            <GroupDiscussionSplit
-              thread={discussionThread}
-              bots={botOf}
-              projectPath={active?.projectPath}
-              onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
-              onAppendMention={appendMention}
-              onDispatchFromReply={(params) => void dispatchFromReply(params)}
-            />
-          )}
-        </React.Fragment>
-      );
-    }
-
-    if (m.kind === "text" && m.sender === "bot") {
-      const modelId = typeof m.meta?.modelId === "string" ? m.meta.modelId : "";
-      const thinkingText = typeof m.meta?.thinking === "string" ? m.meta.thinking : "";
-      const thinkingDurationMs = typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined;
-      const openThisBot = () => bot && inspectBot(bot.id, { messageId: m.id });
-      // 群聊发言里「已生成素材」清单同样渲染成可打开 / 可预览的卡片（素材落在群项目目录）
-      const summary = cleanGroupSummary(m.content) || m.content;
-      const { body: bodyText, assets: assetViews } = parseGeneratedAssets(summary);
-      return (
-        <div className="group flex w-full items-start gap-2.5" key={m.id}>
-          <button
-            type="button"
-            className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
-            title="点击查看该 Bot 的独立沙箱与处理过程"
-            onClick={openThisBot}
-          >
-            <BotAvatar avatar={bot?.avatar} size="md" />
-          </button>
-          <div className="min-w-0 flex-1">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="text-xs font-semibold text-fg hover:text-accent hover:underline"
-                title="点击查看该 Bot 的独立沙箱与处理过程"
-                onClick={openThisBot}
-              >
-                {bot?.name ?? "机器人"}
-              </button>
-              {modelId && (
-                <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
-                  {modelId}
-                </span>
-              )}
-              <span className="text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
-              <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                {bot && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                    onClick={openThisBot}
-                  >
-                    <Terminal size={11} /> 过程
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                  onClick={() => setReplyTo({ id: m.id, author: bot?.name ?? "机器人", snippet: m.content.slice(0, 120) })}
-                >
-                  <Reply size={11} /> 回复
-                </button>
-                {bot && m.meta?.mode === "chat" && m.content.trim() && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent/10"
-                    title="无需切模式或 @，直接按此方案派活开工"
-                    onClick={() => void dispatchFromReply({
-                      botId: bot.id,
-                      botName: bot.name,
-                      messageId: m.id,
-                      content: m.content
-                    })}
-                  >
-                    <Zap size={11} /> 派活
-                  </button>
-                )}
-                {bot && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                    onClick={() => appendMention(bot.name)}
-                  >
-                    <AtSign size={11} /> 追问
-                  </button>
-                )}
-              </div>
-            </div>
-            {(thinkingText || thinkingDurationMs !== undefined) && (
-              <ReplyProgressRow streaming={false} hasReply reasoning durationMs={thinkingDurationMs} />
-            )}
-            <div className="pt-0.5">
-              <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
-              {assetViews.length > 0 && (
-                <div className="mt-2">
-                  <GeneratedAssetCards assets={assetViews} projectPath={active?.projectPath} />
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      );
+    if (m.kind === "text" && (m.sender === "user" || m.sender === "bot")) {
+      return <GroupTextMessage key={m.id} message={m} bots={botOf} projectPath={active?.projectPath}
+        thread={discussion.threads.get(m.id)} store={collab.streams} actions={actions} />;
     }
 
     if (m.kind === "text" && m.sender === "system" && m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
@@ -999,7 +866,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           dispatches={m.meta.dispatches as GroupBatchDispatch[]}
           bots={botOf}
           projectPath={active?.projectPath}
-          streams={collab.groupTaskStreams}
+          streams={groupTaskStreams}
           taskMessages={taskMessagesMap}
           workers={groupWorkersById}
           pendingApprovalTaskIds={pendingApprovalTaskIds}
@@ -1010,6 +877,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       );
     }
 
+    if (m.kind === "text" && m.sender === "system" && m.meta?.mode === "chat" && m.meta.error) {
+      return <div key={m.id} className="rounded-xl bg-red-bg/60 px-3 py-2 text-xs leading-5 break-words text-red">
+        {bot && <button type="button" onClick={() => inspectBot(bot.id, { focus: { replyToId: m.meta?.replyToId, messageId: m.id } })}
+          className="mr-1.5 font-semibold hover:underline">{bot.name} · 讨论失败</button>}
+        {m.meta.error}
+        <GroupReplyProcess meta={m.meta} />
+      </div>;
+    }
     if (m.kind === "text" && m.sender === "system") {
       return (
         <div className="mx-auto my-1 max-w-[80%] rounded-full bg-active px-3 py-1 text-center text-[11.5px] text-fg-faint" key={m.id}>
@@ -1516,7 +1391,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               {groupView === "messages" && (
                 <>
                   <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id}
-                    onOpen={(botId, workerId) => inspectBot(botId, { workerId })} />
+                    onOpen={(botId, workerId) => inspectBot(botId, { workerId: streamingList.some(s => s.botId === botId) ? null : workerId })} />
                   {groupChanges.activeSummary.totalFiles > 0 && (
                     <div className="flex items-center gap-2 border-b border-line/50 bg-subtle/35 px-4 py-1.5 text-[11.5px]">
                       <FileDiff size={13} className="shrink-0 text-green" />
@@ -1570,6 +1445,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   statuses={statuses}
                   workers={collab.workers}
                   messages={messages}
+                  boardTasks={boardTasks}
+                  discussions={streamingList}
                   openWorkerId={collab.openWorkerId}
                   onOpenWorker={(workerId) => {
                     const worker = groupWorkers.find((item) => item.id === workerId);
@@ -1628,7 +1505,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 />
               ) : (
                 <div className="relative flex min-h-0 flex-1 flex-col">
-                <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3`} ref={scrollRef}>
+                  <GroupTimeline groupId={active.id} count={messages.length + streamingList.length}
+                  dockOpen={dockOpen} jumpRef={jumpRef}>
                   {visibleMessages.length === 0 && (
                     <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
                       <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-active text-fg-muted">
@@ -1646,9 +1524,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     .map((item) => (
                       <GroupStreamingMessageCard
                         key={item.streamId}
+                        groupId={active.id} store={collab.streams}
                         item={item}
                         bot={botOf.get(item.botId)}
-                        onInspectBot={() => inspectBot(item.botId)}
+                        onInspectBot={() => inspectBot(item.botId, { focus: { streamId: item.streamId, replyToId: item.replyToId } })}
                       />
                     ))}
                   {runningBots.length > 0 && streamingList.length === 0 && !hasActiveBatch && (
@@ -1663,18 +1542,13 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       <span>正在处理请求…</span>
                     </div>
                   )}
-                </div>
+                  </GroupTimeline>
                   <ComputerUseMiniWindow key={active.id} tasks={[
                     ...statuses.flatMap(row => row.taskId ?
                       [{ id: row.taskId, status: row.status, label: botOf.get(row.botId)?.name }] : []),
                     ...groupWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released" ?
                       [{ id: worker.taskId, status: worker.state, label: botOf.get(worker.botId)?.name }] : [])
                   ]} />
-                  <JumpToLatestButton
-                    visible={jump.visible}
-                    unread={jump.unread}
-                    onClick={() => jump.jumpToLatest()}
-                  />
                 </div>
               )}
 
@@ -2031,7 +1905,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <BotAvatar avatar={focusedBot.avatar} size="sm" state={botVisualStateFromRuntime(selectedStatus?.status ?? "idle")} />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-semibold text-fg">{focusedBot.name} · 工作区</div>
-                    <div className="truncate text-[11px] text-fg-muted">{selectedStatus?.label} · {selectedStatus?.worker?.branchName || baseName(active.projectPath)}</div>
+                    <div className="truncate text-[11px] text-fg-muted">{workspaceTab === "discussion" ? "群聊讨论" : selectedStatus?.label} · {workspaceTab === "work" && selectedStatus?.worker?.branchName || baseName(active.projectPath)}</div>
                   </div>
                   <button type="button" className={ICON_BTN} aria-label={workspaceExpanded ? "还原 Bot 工作区" : "放大 Bot 工作区"}
                     aria-pressed={workspaceExpanded} title={workspaceExpanded ? "还原工作区" : "放大工作区"}
@@ -2042,6 +1916,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     title="关闭 Bot 工作区" onClick={closeBotWorkspace}><X size={16} /></button>
                 </header>
                 <div aria-label="工作区内容" role="group" className="flex shrink-0 items-center gap-1 px-3 py-2 text-xs">
+                  {(focusedTurn || workspaceTab === "discussion") && <button type="button" aria-pressed={workspaceTab === "discussion"}
+                    onClick={() => { collab.closeWorker(); setWorkspaceTab("discussion"); }}
+                    className={`rounded-lg px-2.5 py-1.5 ${workspaceTab === "discussion" ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover"}`}>群聊讨论</button>}
                   <button type="button" aria-pressed={workspaceTab === "work"} onClick={() => setWorkspaceTab("work")}
                     className={`rounded-lg px-2.5 py-1.5 ${workspaceTab === "work" ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover"}`}>工作树与进度</button>
                   <button type="button" aria-pressed={workspaceTab === "chat"}
@@ -2053,6 +1930,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     <MessageSquare size={12} aria-hidden /> 与 Bot 单聊
                   </button>
                 </div>
+                {workspaceTab === "discussion" && (
+                  <GroupDiscussionDetail key={`${focusedBot.id}:${focusedTurn?.replyToId ?? inspectedBot?.focus?.messageId}`}
+                    groupId={active.id} projectPath={active.projectPath} store={collab.streams} turn={focusedTurn}
+                    onExpand={workspaceExpanded ? undefined : () => setWorkspaceExpanded(true)} />
+                )}
                 {workspaceTab === "work" && (
                   <BotSandboxDrawer
                     key={`${active.id}:${focusedBot.id}`}
@@ -2060,10 +1942,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     bot={focusedBot}
                     collab={collab}
                     messages={messages}
-                    streamingItem={streamingList.find((stream) => stream.botId === focusedBot.id)}
                     botWorkers={groupWorkers.filter((worker) => worker.botId === focusedBot.id)}
                     initialWorkerId={inspectedBot?.workerId ?? selectedStatus?.worker?.id}
-                    focusedMessageId={inspectedBot?.messageId}
                     memberStatus={selectedStatus?.status}
                     onClose={closeBotWorkspace}
                     onOpenTask={onOpenTask}

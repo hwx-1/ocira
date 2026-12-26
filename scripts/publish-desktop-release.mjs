@@ -1,7 +1,12 @@
+import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
+import { basename } from "node:path";
+import { assembleDesktopRelease } from "./desktop-artifacts.mjs";
+
 // The workflow serializes this final step across tags. Builds may finish out of order.
 const stable = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
-export async function publishDesktopRelease(env, request = fetch) {
+export async function publishDesktopRelease(env, request = fetch, assets, run = execFileSync) {
   const { GITHUB_REF_TYPE: type, GITHUB_REF_NAME: tag, GITHUB_REPOSITORY: repo, GH_TOKEN: token } = env;
   if (type !== "tag" || !stable.test(tag) || !repo || !token) {
     throw new Error("Expected a stable desktop tag and GitHub release environment");
@@ -36,14 +41,42 @@ export async function publishDesktopRelease(env, request = fetch) {
     }
     if (releases.length < 100) break;
   }
-  if (!target || target.prerelease || !Number.isSafeInteger(target.id)) {
+  if (target && (target.prerelease || !Number.isSafeInteger(target.id))) {
+    throw new Error("Invalid release target " + tag);
+  }
+  if (target && !target.draft) return tag + " already published";
+
+  // Prepare all files before creating a draft. A failed upload leaves only a
+  // draft, which a rerun can repair without changing a published release.
+  let releaseBody;
+  if (assets) {
+    const { files, body } = assembleDesktopRelease(assets, repo, tag);
+    releaseBody = body;
+    if (!target) {
+      target = await api("", {
+        method: "POST",
+        body: JSON.stringify({ tag_name: tag, name: "Ocira Desktop " + tag, body, draft: true })
+      });
+    }
+    if (target?.tag_name !== tag || target.draft !== true || target.prerelease !== false ||
+        !Number.isSafeInteger(target.id)) throw new Error("Invalid draft for " + tag);
+    run("gh", ["release", "upload", tag, "--repo", repo, "--clobber", ...files], {
+      stdio: "inherit", env
+    });
+    const draft = await api("/" + target.id);
+    if (draft.id !== target.id || draft.tag_name !== tag || draft.draft !== true || draft.prerelease !== false ||
+        !files.every(file => draft.assets?.some(asset => asset.name === basename(file) &&
+          asset.state === "uploaded" && asset.size === statSync(file).size))) {
+      throw new Error("Incomplete release upload for " + tag);
+    }
+  }
+  if (!target) {
     throw new Error("Missing or invalid release target " + tag);
   }
-  if (!target.draft) return tag + " already published";
 
   const published = await api("/" + target.id, {
     method: "PATCH",
-    body: JSON.stringify({ draft: false, make_latest: String(latest) })
+    body: JSON.stringify({ draft: false, make_latest: String(latest), body: releaseBody })
   });
   if (published?.id !== target.id || published.tag_name !== tag ||
       published.draft !== false || published.prerelease !== false) {
@@ -52,4 +85,4 @@ export async function publishDesktopRelease(env, request = fetch) {
   return "Published " + tag + " (make_latest=" + latest + ")";
 }
 
-if (import.meta.main) console.log(await publishDesktopRelease(process.env));
+if (import.meta.main) console.log(await publishDesktopRelease(process.env, fetch, "desktop-assets"));

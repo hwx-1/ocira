@@ -8,15 +8,13 @@ import {
   type TaskDetail
 } from "../lib/workspace-types";
 
+import { STREAM_FLUSH_MS } from "../lib/group-stream-coalesce";
 import { readTaskDetail, type TaskEventsResult } from "../lib/task-detail-replay";
 
 const detailCache = new Map<string, TaskDetail>();
 const listeners = new Map<string, Set<() => void>>();
 const notifyTimers = new Map<string, number>();
 const subscriptions = new Map<string, () => void>();
-/** 与群聊流式事件同节奏合批：任务事件逐 token 推送，但订阅组件每 80ms 才刷新一次 */
-const NOTIFY_INTERVAL_MS = 80;
-
 function notifyTask(taskId: string) {
   const set = listeners.get(taskId);
   if (!set) return;
@@ -28,7 +26,7 @@ function scheduleNotify(taskId: string) {
   const timer = window.setTimeout(() => {
     notifyTimers.delete(taskId);
     notifyTask(taskId);
-  }, NOTIFY_INTERVAL_MS);
+  }, STREAM_FLUSH_MS);
   notifyTimers.set(taskId, timer);
 }
 

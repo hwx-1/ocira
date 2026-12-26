@@ -23,6 +23,18 @@ export function reconcileGroupMembers(previous: GroupMemberStatus[] | undefined,
   });
 }
 
+export function isActiveGroupTask(status: GroupMemberState) {
+  return status === "running" || status === "queued" || status === "awaiting_approval" || status === "waiting_input";
+}
+
+/** Discussion events have no task ID. They cannot start or settle an independent job. */
+export function updateGroupMember(members: GroupMemberStatus[], next: GroupMemberStatus): GroupMemberStatus[] {
+  const current = members.find(member => member.botId === next.botId);
+  if (!current) return [...members, next];
+  if (!next.taskId && current.taskId && isActiveGroupTask(current.status)) return members;
+  return members.map(member => member === current ? next : member);
+}
+
 export function discussionReceiptKey(botId: string, replyToId?: number) {
   return typeof replyToId === "number" ? `${replyToId}:${botId}` : undefined;
 }

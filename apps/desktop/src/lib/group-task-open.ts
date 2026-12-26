@@ -1,3 +1,4 @@
+import { groupTaskOutcome } from "./group-recovery";
 import type {
   BotInfo,
   GroupInfo,
@@ -89,6 +90,11 @@ export function buildGroupTaskSeed(taskId: string, source: GroupTaskSeedSource):
     matchedMessage?.content?.trim() ||
     (bot ? `${bot.name} 的群聊协作任务` : "群聊协作任务");
   const title = bot ? `${bot.name} · ${group?.name ?? "群聊任务"}` : group?.name ?? "群聊任务";
+  // A released worker may have failed before its worktree was created.
+  const receipt = matchedMessage?.kind === "result"
+    ? groupTaskOutcome(matchedMessage.meta?.status) ?? (matchedMessage.meta?.error ? "failed" : undefined)
+    : undefined;
+  const state = matchedStatus?.status ?? (worker?.state === "released" ? receipt : worker?.state ?? receipt);
 
   return {
     id: taskId,
@@ -98,10 +104,10 @@ export function buildGroupTaskSeed(taskId: string, source: GroupTaskSeedSource):
     groupId,
     botId,
     workspacePath: group?.projectPath ?? worker?.projectPath ?? source.fallbackWorkspacePath ?? "",
-    status: mapRuntimeStateToTaskStatus(matchedStatus?.status ?? worker?.state),
+    status: mapRuntimeStateToTaskStatus(state),
     createdAt: worker?.createdAt ?? matchedMessage?.createdAt ?? now,
     updatedAt: worker?.updatedAt ?? matchedStatus?.updatedAt ?? matchedMessage?.createdAt ?? now,
-    isolation: worker?.worktreePath ? "worktree" : "local",
+    isolation: worker?.worktreePath ? "worktree" : group?.isolation ?? "local",
     worktreePath: worker?.worktreePath ?? null,
     branchName: worker?.branchName ?? null,
     worktreeState: worker?.worktreePath ? "active" : null,

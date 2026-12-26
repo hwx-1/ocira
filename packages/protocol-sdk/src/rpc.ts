@@ -1046,6 +1046,25 @@ export type DaemonEvent = (
       groupId: string;
     }
   | {
+      /** 讨论增量。summary 只包含公开摘要，thinking 仅表示推理阶段。 */
+      type: "group.chat_stream";
+      groupId: string;
+      botId: string;
+      streamId: string;
+      replyToId: number;
+      phase: "start" | "compacting" | "ready" | "retry" | "thinking" | "summary" | "delta" | "done" | "error";
+      modelId?: string;
+      active?: boolean;
+      attempt?: number;
+      waitMs?: number;
+      summary?: string;
+      delta?: string;
+      /** 服务端纠正先前草稿时替换正文，其余帧按顺序追加。 */
+      replace?: boolean;
+      message?: GroupMessageView;
+      error?: string;
+    }
+  | {
       /** 群内新消息（用户发言 / Bot 进度 / 结果 / 审批卡片），已持久化 */
       type: "group.message";
       groupId: string;
@@ -1685,13 +1704,24 @@ export interface GroupMessageMeta {
   boardTitle?: string;
   phase?: string;
   percent?: number;
-  /** 群聊 AI 思考过程 */
+  /** 仅来自公开回答的思路摘要与群聊事件时间。 */
+  replyProgress?: {
+    summary?: string;
+    startedAt: number;
+    firstTextAt?: number;
+    finishedAt: number;
+    retries?: number;
+    didCompact?: boolean;
+  };
+  /** 旧数据仅用于判断是否发生过推理，不展示原文。 */
   thinking?: string;
   thinkingDurationMs?: number;
   /** 本条消息通过 / 召唤的本机 Skills */
   skills?: Array<{ id?: string; name?: string }>;
   /** 群聊并发派活任务会话框批次 */
   taskSessionBatch?: boolean;
+  /** 自动派活成功的各成员目标，按 dispatches 中非空 taskId 的顺序排列。 */
+  goals?: string[];
   prompt?: string;
   dispatches?: Array<{
     botId: string;

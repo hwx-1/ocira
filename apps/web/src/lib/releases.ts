@@ -78,13 +78,15 @@ export function pickMacAsset(assets: ReleaseAsset[], arch?: MacArch): ReleaseAss
 export function pickAsset(
   assets: ReleaseAsset[],
   platform: string,
-  arch?: MacArch
+  arch?: string | null
 ): ReleaseAsset | undefined {
   if (platform === "mac" || platform === "macos" || platform === "darwin") {
-    return pickMacAsset(assets, arch);
+    return pickMacAsset(assets, normalizeMacArch(arch));
   }
   if (platform === "win" || platform === "windows") {
-    return assets.find((a) => a.name.endsWith("-setup.exe"));
+    // Existing Windows links omit arch. Never serve an x86 or ARM installer as x64.
+    if (arch && !/^(x64|x86_64|amd64)$/i.test(arch)) return undefined;
+    return assets.find((a) => /(?:^|[-_])(x64|x86_64|amd64)-setup\.exe$/i.test(a.name));
   }
   return undefined;
 }

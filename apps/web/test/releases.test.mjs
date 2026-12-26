@@ -38,3 +38,19 @@ test("下载链接的芯片参数归一化", () => {
   assert.equal(normalizeMacArch("unknown"), undefined);
   assert.equal(normalizeMacArch(null), undefined);
 });
+
+test("新文件名按平台和芯片下载，忽略更新包、签名和不支持的 Windows 架构", () => {
+  const arm = asset("Ocira_1.2.3_macOS_Apple-Silicon-M-Series_arm64.dmg");
+  const intel = asset("Ocira_1.2.3_macOS_Intel_x64.dmg");
+  const win = asset("Ocira_1.2.3_Windows_x64-setup.exe");
+  const other = [asset("Ocira_aarch64.app.tar.gz"), asset(win.name + ".sig"),
+    asset("Ocira_1.2.3_Windows_x86-setup.exe"), asset("Ocira_1.2.3_Windows_arm64-setup.exe")];
+  const assets = [...other, intel, arm, win];
+  assert.equal(pickAsset(assets, "mac", "arm64"), arm);
+  assert.equal(pickAsset(assets, "mac", "x86_64"), intel);
+  assert.equal(pickAsset(assets, "windows"), win);
+  assert.equal(pickAsset(assets, "windows", "x64"), win);
+  assert.equal(pickAsset(assets, "windows", "arm64"), undefined);
+  assert.equal(pickAsset(assets, "windows", "x86"), undefined);
+  assert.equal(pickAsset(other, "windows", "x64"), undefined);
+});

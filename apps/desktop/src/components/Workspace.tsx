@@ -467,7 +467,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         groups: collab.groups,
         bots: collab.bots,
         groupStatuses: collab.statuses,
-        groupMessages: collab.messages,
+        groupMessages: collab.streams.getState().messages,
         fallbackWorkspacePath: groupProjectPath || effectiveWorkspace
       });
     setReturnGroupId(seed?.groupId ?? (fromGroups ? collab.groups[0]?.id ?? null : null));
@@ -1083,6 +1083,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       {view === "groups" ? (
         <DeferredWorkspaceView>
           <GroupChatView
+            initialGroupId={returnGroupId}
             collab={collab}
             skills={ws.skills}
             onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}

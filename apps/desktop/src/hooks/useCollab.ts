@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createGroupStreamStore } from "../lib/group-stream-store";
 import type { RetryNotice } from "../lib/reply-progress";
 import { daemonRpc } from "../lib/daemon-rpc";
 import {
-  discussionReceiptKey, groupTaskOutcome, mergeGroupMessages, reconcileGroupMembers, settleGroupTaskStream,
-  terminalDiscussionKey, withoutSettledDiscussion, type GroupTaskOutcome
+  discussionReceiptKey, groupTaskOutcome, reconcileGroupMembers, settleGroupTaskStream,
+  terminalDiscussionKey, updateGroupMember, type GroupTaskOutcome
 } from "../lib/group-recovery";
 import {
   applyGroupChatStreamBatch,
@@ -52,6 +53,8 @@ export interface WorkerDetail {
 }
 
 export interface GroupChatStreamItem {
+  summary?: string;
+  firstTextAt?: number;
   retry?: RetryNotice;
   compacting?: boolean;
   streamId: string;
@@ -99,9 +102,8 @@ export function useCollab(enabled: boolean) {
   const [botRuns, setBotRuns] = useState<BotRun[]>([]);
   const [webhookStatus, setWebhookStatus] = useState<BotWebhookStatus | null>(null);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
-  const [messages, setMessages] = useState<Record<string, GroupMessageView[]>>({});
-  const [streamingMessages, setStreamingMessages] = useState<Record<string, GroupChatStreamItem[]>>({});
-  const [groupTaskStreams, setGroupTaskStreams] = useState<Record<string, GroupTaskStreamItem>>({});
+  const [streams] = useState(createGroupStreamStore);
+  const { updateChats: setStreamingMessages, updateTasks: setGroupTaskStreams } = streams;
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
   const [boardTasks, setBoardTasks] = useState<Record<string, GroupBoardTaskView[]>>({});
   const [gates, setGates] = useState<Record<string, DecisionGateView[]>>({});
@@ -210,11 +212,7 @@ export function useCollab(enabled: boolean) {
     for (const id of [...loadedRef.current]) {
       if (!alive.has(id)) {
         loadedRef.current.delete(id);
-        setMessages((prev) => {
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
+        streams.forget(id);
         setStatuses((prev) => {
           const next = { ...prev };
           delete next[id];
@@ -227,7 +225,7 @@ export function useCollab(enabled: boolean) {
         });
       }
     }
-  }, []);
+  }, [streams]);
 
   const refreshWorkers = useCallback(async (groupId?: string) => {
     const list = await daemonRpc.request<WorkerInfo[]>(
@@ -239,10 +237,7 @@ export function useCollab(enabled: boolean) {
 
   const acceptGroupMessages = useCallback((groupId: string, incoming: GroupMessageView[]) => {
     if (!incoming.length || !loadedRef.current.has(groupId)) return;
-    setMessages((prev) => {
-      const merged = mergeGroupMessages(prev[groupId], incoming);
-      return merged === prev[groupId] ? prev : { ...prev, [groupId]: merged };
-    });
+    streams.accept(groupId, incoming);
     const receipts = new Set(incoming.map(terminalDiscussionKey).filter((key) => key !== undefined));
     if (!receipts.size) return;
     const settled = settledDiscussionRef.current;
@@ -255,13 +250,7 @@ export function useCollab(enabled: boolean) {
         pendingGroupChatRef.current.delete(key);
       }
     }
-    setStreamingMessages((prev) => {
-      const streams = prev[groupId];
-      if (!streams?.length) return prev;
-      const next = withoutSettledDiscussion(streams, incoming);
-      return next === streams ? prev : { ...prev, [groupId]: next };
-    });
-  }, []);
+  }, [streams]);
 
   const refreshGroupMessages = useCallback(async (groupId: string) => {
     const result = await daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages", { groupId, limit: 300 });
@@ -472,7 +461,7 @@ export function useCollab(enabled: boolean) {
 
   useEffect(() => {
     if (!enabled) {
-      setStreamingMessages({});
+      streams.clear();
       return;
     }
     /** 把当前窗口内累积的高频流式事件一次性写入状态（同一轮事件走一次 React 更新） */
@@ -591,6 +580,8 @@ export function useCollab(enabled: boolean) {
             botId,
             phase,
             delta,
+            summary: typeof ev.summary === "string" ? ev.summary : undefined,
+            replace: ev.replace === true,
             attempt: ev.attempt,
             waitMs: ev.waitMs,
             modelId,
@@ -717,20 +708,8 @@ export function useCollab(enabled: boolean) {
           const list = prev[groupId] ?? [];
           const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
           const status = ev.status as GroupMemberStatus["status"];
-          const current = list.find((member) => member.botId === botId);
-          // 仅讨论帧（无 taskId 且非终态）不覆盖正在执行的独立任务状态；
-          // 终态通知（completed/failed/cancelled/interrupted）必须能收敛旧状态，避免卡死在「正在处理请求…」。
-          const currentActive = current && (current.status === "running" || current.status === "queued" || current.status === "awaiting_approval");
-          const incomingTerminal = status === "completed" || status === "failed" || status === "cancelled" || status === "interrupted";
-          if (!taskId && current?.taskId && currentActive && !incomingTerminal) return prev;
-          const next: GroupMemberStatus = {
-            botId,
-            taskId: taskId ?? (incomingTerminal ? current?.taskId ?? null : null),
-            status,
-            updatedAt: now
-          };
-          return { ...prev, [groupId]: list.some((s) => s.botId === botId)
-            ? list.map((s) => (s.botId === botId ? next : s)) : [...list, next] };
+          const next = updateGroupMember(list, { botId, taskId, status, updatedAt: now });
+          return next === list ? prev : { ...prev, [groupId]: next };
         });
         return;
       }
@@ -815,7 +794,7 @@ export function useCollab(enabled: boolean) {
         streamFlushTimerRef.current = null;
       }
     };
-  }, [enabled, refreshBots, refreshBotSync, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
+  }, [enabled, streams, setStreamingMessages, setGroupTaskStreams, refreshBots, refreshBotSync, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
 
   // ---------- 机器人 ----------
 
@@ -934,17 +913,13 @@ export function useCollab(enabled: boolean) {
     await daemonRpc.request("group.delete", { groupId });
     loadedRef.current.delete(groupId);
     setGroups((prev) => prev.filter((g) => g.id !== groupId));
-    setMessages((prev) => {
-      const next = { ...prev };
-      delete next[groupId];
-      return next;
-    });
+    streams.forget(groupId);
     setStatuses((prev) => {
       const next = { ...prev };
       delete next[groupId];
       return next;
     });
-  }, []);
+  }, [streams]);
 
   const addMember = useCallback(async (groupId: string, botId: string) => {
     await daemonRpc.request("group.addMember", { groupId, botId });
@@ -1101,9 +1076,7 @@ export function useCollab(enabled: boolean) {
     retryBotRun,
     reviewBotRun,
     groups,
-    messages,
-    streamingMessages,
-    groupTaskStreams,
+    streams,
     statuses,
     boardTasks,
     gates,

@@ -139,3 +139,29 @@ it.each(["failed", "none"] as const)("blocks delivery and downstream work after 
   expect(item.child()).toMatchObject({ status: "failed", taskId: null });
   expect(item.messages().some(m => m.meta?.boardAction === "completed")).toBe(false);
 });
+
+it("replays a newer discussion independently of a failed worktree and preserves active tasks", async () => {
+  const groupId = "group_chat_after_failure";
+  const taskId = "task_failed_before_discussion";
+  db.createGroup({ id: groupId, name: "Discussion", projectPath: home, isolation: "worktree" });
+  db.addGroupMember(groupId, botId);
+  db.createTask({ id: taskId, prompt: "Old", workspacePath: home, isolation: "worktree", status: "running", groupId, botId });
+  db.db.prepare("UPDATE tasks SET updated_at=1 WHERE id=?").run(taskId);
+  const hub = createTestRuntime();
+  const read = (method: "group.members" | "group.messages") => {
+    const reply = vi.fn();
+    hub.groups.routes[method]!({ params: { groupId }, reply } as unknown as import("./rpc/context.js").RpcContext);
+    return reply.mock.calls[0][0];
+  };
+  db.appendGroupMessage({ groupId, botId, sender: "bot", kind: "text", content: "Discussion", taskId: null,
+    meta: { mode: "chat", replyToId: 1, thinking: "private-fixture" } });
+  expect(read("group.members")).toMatchObject([{ botId, taskId, status: "running" }]);
+  db.db.prepare("UPDATE tasks SET status='failed' WHERE id=?").run(taskId);
+  expect(read("group.members")).toMatchObject([{ botId, taskId: null, status: "completed" }]);
+  const error = "Type validation failed: Value: private-fixture";
+  db.appendGroupMessage({ groupId, botId, sender: "system", kind: "text", content: error, taskId: null,
+    meta: { mode: "chat", replyToId: 2, error } });
+  expect(read("group.members")).toMatchObject([{ botId, taskId: null, status: "failed" }]);
+  expect(JSON.stringify(read("group.messages"))).not.toContain("private-fixture");
+  expect(db.getGroupMessages(groupId).at(-1)?.content).toBe(error);
+});

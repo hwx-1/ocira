@@ -33,7 +33,8 @@ if (!prompt || fs.existsSync("fail")) {
   if (!args.includes("--ephemeral")) {
     emit({ type: "thread.started", thread_id: resumedId || "codex_thread_" + model });
   }
-  emit({ type: "item.completed", item: { type: "agent_message", text: "<think>private-fixture</think>" + (resumedId ? "续接 " + resumedId + " " : "收到 ") + model } });
+  const outline = prompt.includes("检查公开交接") ? "【思路摘要】核对公开的接口约定\\n" : "";
+  emit({ type: "item.completed", item: { type: "agent_message", text: "<think>private-fixture</think>" + outline + (resumedId ? "续接 " + resumedId + " " : "收到 ") + model } });
   emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
 }
 `, { mode: 0o700 });
@@ -181,6 +182,7 @@ if (!prompt || fs.existsSync("fail")) {
       const pending = new Set(dispatches.map((d: { botId: string }) => d.botId));
       while (pending.size) {
         const e = (await read()).params;
+        if (e?.type === "group.chat_stream") expect(JSON.stringify(e)).not.toContain("private-fixture");
         if (e?.type === "group.member_status" && ["failed", "completed"].includes(e.status)) pending.delete(e.botId);
       }
       const { messages } = await rpc("group.messages", { groupId: group.id });
@@ -214,7 +216,10 @@ if (!prompt || fs.existsSync("fail")) {
     expect(await rpc("group.handoff.read", { groupId: group.id })).toEqual(saved);
     await expect(rpc("group.handoff.edit", edit)).rejects.toThrow("已更新");
     await expect(rpc("group.handoff.edit", { ...edit, groupId: otherGroup.id })).rejects.toThrow("本群公开消息");
-    expect(await send("@Auto 检查公开交接")).toMatchObject([{ sender: "bot", botId: auto.id }]);
+    expect(await send("@Auto 检查公开交接")).toMatchObject([{
+      sender: "bot", botId: auto.id, content: "收到 " + model,
+      meta: { replyProgress: { summary: "核对公开的接口约定", firstTextAt: expect.any(Number), finishedAt: expect.any(Number) } }
+    }]);
     const prompt = fs.readFileSync(path.join(home, "group-prompt.txt"), "utf8");
     expect(prompt.match(/接口采用 v42/g)).toHaveLength(1);
     expect(prompt.match(/检查公开交接/g)).toHaveLength(1);

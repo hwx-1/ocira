@@ -23,7 +23,8 @@ import {
   Trash2,
   X
 } from "lucide-react";
-import type { CollabApi, GroupChatStreamItem, GroupTaskStepItem } from "../hooks/useCollab";
+import { useStore } from "zustand";
+import type { CollabApi, GroupTaskStepItem } from "../hooks/useCollab";
 import { extractStructuredSteps, useTaskDetailStream } from "../hooks/useTaskDetailStream";
 import { daemonRpc } from "../lib/daemon-rpc";
 import {
@@ -43,7 +44,6 @@ import {
 } from "../lib/unified-diff";
 import { highlightCode, inferHighlightLangFromPath, SYNTAX_TOKEN_CLASS } from "../lib/code-highlight";
 import { ActivityLog } from "./thread/ActivityLog";
-import { ThinkingRow } from "./thread/ThreadPrimitives";
 
 const STATE_LABEL: Record<WorkerState, string> = {
   idle: "空闲",
@@ -83,32 +83,21 @@ export interface BotSandboxDrawerProps {
   bot: BotInfo;
   collab: CollabApi;
   messages: GroupMessageView[];
-  streamingItem?: GroupChatStreamItem;
   botWorkers: WorkerInfo[];
   initialWorkerId?: string | null;
-  focusedMessageId?: number | null;
   memberStatus?: GroupMemberState;
   embedded?: boolean;
   onClose: () => void;
   onOpenTask: (taskId: string) => void;
 }
 
-/**
- * 单 Bot 独立沙箱与思考过程抽屉：
- * 群聊主区只呈现干净的总结答案，点击群聊中的任意 Bot 即可在此查看：
- * 1. 实时与历史思考过程（Thinking）
- * 2. 独立 worktree 沙箱执行步骤与完整转录日志
- * 3. 该 Bot 沙箱分支的代码 Diff 与一键合并
- * 4. 向该 Bot 沙箱定向下发补充指令或控制生命周期
- */
+/** 仅查看所选 worker 的执行记录、变更和控制项。群聊讨论单独按消息定位。 */
 export function BotSandboxDrawer({
   bot,
   collab,
   messages,
-  streamingItem,
   botWorkers,
   initialWorkerId,
-  focusedMessageId,
   memberStatus,
   embedded = false,
   onClose,
@@ -149,7 +138,7 @@ export function BotSandboxDrawer({
   }, [bot.id, initialWorkerId]);
 
   const worker = useMemo(
-    () => (selectedWorkerId ? botWorkers.find((w) => w.id === selectedWorkerId) ?? botWorkers[0] ?? null : botWorkers[0] ?? null),
+    () => selectedWorkerId ? botWorkers.find(w => w.id === selectedWorkerId) ?? null : botWorkers[0] ?? null,
     [selectedWorkerId, botWorkers]
   );
 
@@ -163,52 +152,14 @@ export function BotSandboxDrawer({
 
   const detail = worker && collab.workerDetail?.worker.id === worker.id ? collab.workerDetail : null;
   const taskId = worker?.taskId ?? null;
-  const taskStream = taskId ? collab.groupTaskStreams[taskId] : undefined;
+  const taskStream = useStore(collab.streams, state => taskId ? state.progress[taskId] : undefined);
   const taskDetail = useTaskDetailStream(taskId);
   const structured = useMemo(() => extractStructuredSteps(taskDetail), [taskDetail]);
-
-  // 提取该 Bot 的思考记录（优先流式思考 → 聚焦消息思考 → 最近带思考的消息）
-  const thinkingBlocks = useMemo(() => {
-    const blocks: Array<{ id: string; label: string; live?: boolean; durationMs?: number; createdAt?: number }> = [];
-    if (streamingItem?.thinking) {
-      blocks.push({
-        id: `stream_${streamingItem.streamId}`,
-        label: streamingItem.content ? "讨论 · 推理结束" : "讨论 · 正在推理",
-        live: !streamingItem.content,
-        durationMs: streamingItem.thinkingDurationMs,
-        createdAt: streamingItem.startedAt
-      });
-    }
-    if (taskStream?.thinking) {
-      blocks.push({
-        id: `taskstream_${taskStream.taskId}`,
-        label: "沙箱任务 · 收到推理信号",
-        live: taskStream.status === "running" && !taskStream.output,
-        durationMs: taskStream.thinkingDurationMs
-      });
-    }
-    const botMsgsWithThinking = messages
-      .filter((m) => m.botId === bot.id && (typeof m.meta?.thinkingDurationMs === "number" || (typeof m.meta?.thinking === "string" && m.meta.thinking.trim())))
-      .reverse();
-    for (const m of botMsgsWithThinking.slice(0, 6)) {
-      blocks.push({
-        id: `msg_${m.id}`,
-        label: m.id === focusedMessageId ? "当前回复 · 推理阶段" : "历史回复 · 推理阶段",
-        durationMs: typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined,
-        createdAt: m.createdAt
-      });
-    }
-    // 若点击了某条特定消息，把它的思考排到最前
-    if (focusedMessageId) {
-      blocks.sort((a, b) => (a.id === `msg_${focusedMessageId}` ? -1 : b.id === `msg_${focusedMessageId}` ? 1 : 0));
-    }
-    return blocks;
-  }, [streamingItem, taskStream, messages, bot.id, focusedMessageId]);
 
   // 提取该 Bot 当前任务的执行进度消息与步骤
   const botProgressMessages = useMemo(() => {
     return messages
-      .filter((m) => m.botId === bot.id && (m.kind === "progress" || m.kind === "approval") && (!taskId || m.taskId === taskId))
+      .filter((m) => m.botId === bot.id && (m.kind === "progress" || m.kind === "approval") && (taskId && m.taskId === taskId))
       .slice(-30);
   }, [messages, bot.id, taskId]);
 
@@ -329,6 +280,7 @@ export function BotSandboxDrawer({
               setDiff(null);
             }}
           >
+            {!worker && <option value="">原任务不可用，请选择轮次</option>}
             {botWorkers.map((w) => (
               <option key={w.id} value={w.id}>
                 第 {w.round} 轮 · {STATE_LABEL[w.state]} ({w.branchName || w.id})
@@ -341,7 +293,7 @@ export function BotSandboxDrawer({
               className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-subtle px-2 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
               onClick={() => onOpenTask(worker.taskId!)}
             >
-              <span>完整线程</span>
+              <span>任务线程</span>
               <ExternalLink size={10} />
             </button>
           )}
@@ -400,27 +352,6 @@ export function BotSandboxDrawer({
       <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
         {tab === "process" && (
           <div className="flex flex-col gap-3.5">
-            {/* 1. 讨论/历史思考过程（默认折叠，点击展开） */}
-            {thinkingBlocks.length > 0 && (
-              <section className="rounded-xl bg-surface px-3 py-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-thinking-head">
-                  <Brain size={12} className="text-thinking-accent" />
-                  <span>推理阶段记录</span>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  {thinkingBlocks.map((tb) => (
-                    <ThinkingRow
-                      key={tb.id}
-                      label={tb.createdAt ? `${tb.label} · ${new Date(tb.createdAt).toLocaleTimeString()}` : tb.label}
-                      live={Boolean(tb.live)}
-                      durationMs={tb.durationMs}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* 2. 独立沙箱运行过程 */}
             <section>
               <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
                 <Terminal size={12} />

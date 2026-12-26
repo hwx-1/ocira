@@ -88,13 +88,16 @@ function restore(init: RequestInit | undefined, turns: Map<string, Turn>) {
   return { ...init, body: JSON.stringify(body) };
 }
 
-export function platformWire(send: typeof fetch): typeof fetch {
+/** Normalize Anthropic Messages SSE at the model boundary. Only Platform
+ * connections use the private request/replay extensions. */
+export function platformWire(platformFetch?: typeof fetch): typeof fetch {
   const turns = new Map<string, Turn>();
   return async (url, init) => {
-    const response = await send(url, restore(init, turns));
+    const response = platformFetch ? await platformFetch(url, restore(init, turns)) : await fetch(url, init);
     if (!response.ok || !response.body) return response;
     const turn: Turn = { signatures: new Map(), replay: [] };
     if (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+      if (!platformFetch) return response;
       const message = await response.json() as { content?: Block[] };
       for (const block of message.content ?? []) {
         capture(block, turn, turns);
@@ -108,6 +111,7 @@ export function platformWire(send: typeof fetch): typeof fetch {
     const normalizeSignature = createSignatureNormalizer();
     let buffer = "";
     let outputTokens = 0;
+    let stopReason: string | undefined;
     function frame(text: string): string {
       const data = text.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
       if (!data.trim()) return text;
@@ -116,23 +120,32 @@ export function platformWire(send: typeof fetch): typeof fetch {
       if (!event || typeof event !== "object") return text;
       const normalized = normalizeSignature(event, text);
       if (normalized !== undefined) return normalized;
-      // Convenience snapshots duplicate the original deltas. Unknown events
-      // and provider errors still go through the SDK's validation.
+      // Python Messages.stream() emits convenience events in addition to the
+      // original content_block_delta. Keep the originals exactly once. Unknown
+      // events and provider errors still go through the SDK's validation.
       if (event.type === "thinking") {
-        capture(event, turn, turns);
+        if (platformFetch) capture(event, turn, turns);
         return "";
       }
       if ("snapshot" in event && ["text", "input_json", "citation"].includes(event.type)) return "";
-      if (event.type === "message_start") outputTokens = event.message?.usage?.output_tokens ?? 0;
-      if (event.type === "message_delta") {
-        // Stop-only deltas can follow a usage update. Retain the last reported
-        // count for the SDK; account balances always come from the platform.
-        if (event.usage?.output_tokens == null) {
-          event.usage = { ...event.usage, output_tokens: outputTokens };
-          return "event: message_delta\ndata: " + JSON.stringify(event);
-        }
-        outputTokens = event.usage.output_tokens;
+      if (event.type === "message_start") {
+        outputTokens = event.message?.usage?.output_tokens ?? 0;
+        stopReason = undefined;
       }
+      if (event.type === "message_delta") {
+        // The SDK overwrites both fields on every delta. A usage-only frame
+        // can precede OR follow tool_use. Usage is cumulative, never additive.
+        if (event.delta != null && (typeof event.delta !== "object" || Array.isArray(event.delta))) return text;
+        if (event.usage != null && (typeof event.usage !== "object" || Array.isArray(event.usage))) return text;
+        if (event.delta?.stop_reason != null) stopReason = event.delta.stop_reason;
+        if (event.usage?.output_tokens != null) outputTokens = event.usage.output_tokens;
+        if (event.delta?.stop_reason != null && event.usage?.output_tokens != null) return text;
+        if (event.delta == null && event.usage?.output_tokens != null) event.delta = {};
+        if (event.delta && event.delta.stop_reason == null && stopReason) event.delta.stop_reason = stopReason;
+        if (event.usage?.output_tokens == null) event.usage = { ...event.usage, output_tokens: outputTokens };
+        return "event: message_delta\ndata: " + JSON.stringify(event);
+      }
+      if (!platformFetch) return text;
       if (event.type === "content_block_start" && event.content_block) capture(event.content_block, turn, turns);
       if (event.type === "content_block_delta" && event.delta?.type === "replay_state_delta") {
         if (event.delta.replay_state) turn.replay.push(event.delta.replay_state);
@@ -154,6 +167,9 @@ export function platformWire(send: typeof fetch): typeof fetch {
         if (output) controller.enqueue(encoder.encode(output + "\n\n"));
       }
     }));
-    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+    const headers = new Headers(platformFetch ? { "Content-Type": "text/event-stream" } : response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return new Response(body, { status: response.status, statusText: response.statusText, headers });
   };
 }

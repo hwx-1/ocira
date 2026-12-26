@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
-import { applyTaskEvent, emptyDetail } from "../../lib/workspace-types";
+import { applyTaskEvent, emptyDetail, type GroupMessageView, type GroupBoardTaskView, type WorkerInfo } from "../../lib/workspace-types";
 import {
   buildDagCoordinationActions,
   buildGroupVisualAgents,
@@ -349,7 +349,7 @@ describe("agent-visual-model", () => {
     expect(nodeRoundOf("reverifyr2_step_1_ab12")).toBe(2);
   });
 
-  it("builds group visual agent cards with directed prompts, workers, and live progress", () => {
+  it("builds group visual agent cards from actual dispatches, workers and live progress", () => {
     const cards = buildGroupVisualAgents(
       {
         id: "grp_1",
@@ -455,6 +455,16 @@ describe("agent-visual-model", () => {
           taskId: "task_1",
           meta: null,
           createdAt: 9
+        },
+        {
+          id: 4, groupId: "grp_1", sender: "system", botId: null, kind: "text", content: "已派发",
+          taskId: null, createdAt: 10, meta: { mode: "task", taskSessionBatch: true, prompt: "@前端小助手 重点修一下移动端间距",
+            dispatches: [{ botId: "bot_a", botName: "前端小助手", workerId: "wrk_1", taskId: "task_1", status: "running" }] }
+        },
+        {
+          id: 5, groupId: "grp_1", sender: "system", botId: null, kind: "text", content: "已派发",
+          taskId: null, createdAt: 12, meta: { mode: "task", taskSessionBatch: true, prompt: "大家一起优化登录页",
+            dispatches: [{ botId: "bot_b", botName: "测试哨兵", workerId: "wrk_2", taskId: "task_2", status: "completed" }] }
         }
       ]
     );
@@ -467,6 +477,63 @@ describe("agent-visual-model", () => {
     expect(cards[1].claimedTaskPrompt).toBe("大家一起优化登录页");
     expect(cards[1].status).toBe("completed");
     expect(cards[1].progressPct).toBe(100);
+  });
+
+  describe("群聊协作卡片", () => {
+    const group = { id: "g", name: "群聊", projectPath: "/repo", isolation: "worktree" as const,
+      memberIds: ["后端", "产品", "全栈", "总控", "前端", "架构"], createdAt: 1, updatedAt: 2 };
+    const msg = (id: number, row: Partial<GroupMessageView>): GroupMessageView => ({
+      id, groupId: "g", sender: "user", kind: "text", botId: null, taskId: null, createdAt: id, meta: null, content: "", ...row
+    });
+    const dispatch = (botId: string, taskId: string) => ({ botId, taskId, botName: botId, workerId: "", status: taskId ? "running" : "failed" });
+    const worker = { id: "old", groupId: "g", botId: "产品", taskId: "old", state: "released", round: 1, updatedAt: 3 } as WorkerInfo;
+    const chat = [
+      msg(1, { content: "@总控 请给方案", meta: { mode: "chat" } }),
+      msg(2, { sender: "bot", botId: "产品", taskId: "old", kind: "progress", content: "开始执行任务" }),
+      msg(3, { sender: "bot", botId: "产品", taskId: "old", kind: "result", content: "旧任务失败" }),
+      msg(4, { content: "@产品 你再看看", meta: { mode: "chat" } }),
+      msg(5, { sender: "system", botId: "产品", meta: { mode: "chat", replyToId: 4, error: "回复失败" } })
+    ];
+    it("指定产品讨论时其他成员不认领，刷新后也不混入之前的任务", () => {
+      for (const taskId of [null, "old"]) {
+        const cards = buildGroupVisualAgents(group, [], [{ botId: "产品", taskId, status: "failed", updatedAt: 3 }], [worker], chat);
+        expect(cards).toHaveLength(6);
+        for (const card of cards) expect(card).toMatchObject({
+          claimedTaskPrompt: "", status: "idle", taskId: null, workerId: null, round: 0, progressFeed: [], resultPreview: "", progressPct: 0
+        });
+      }
+    });
+    it("讨论进行中不认领，真实派活以派发目标为准，忽略正文提及和未启动的派发", () => {
+      const statuses = [{ botId: "产品", taskId: null, status: "running" as const, updatedAt: 6 }];
+      const cards = buildGroupVisualAgents(group, [], statuses, [], [
+        ...chat, msg(6, { content: "@产品 帮忙复核", meta: { mode: "task" } }),
+        msg(7, { sender: "system", meta: { mode: "task", taskSessionBatch: true, prompt: "@产品 帮忙复核",
+          dispatches: [dispatch("前端", "t"), dispatch("全栈", "")] } })
+      ]);
+      expect(cards[1]).toMatchObject({ replying: true, taskId: null, claimedTaskPrompt: "", progressPct: 0 });
+      expect(cards.filter(c => c.claimedTaskPrompt).map(c => c.botId)).toEqual(["前端"]);
+    });
+    it("自动派活按成功任务分别展示目标，同一成员只读当前任务和当前轮次", () => {
+      const cards = buildGroupVisualAgents(group, [], [{ botId: "产品", taskId: "new", status: "running", updatedAt: 9 }],
+        [{ ...worker, id: "live", taskId: "new", state: "running", round: 2 }, worker], [
+          ...chat, msg(6, { sender: "system", meta: { taskSessionBatch: true, mode: "task", prompt: "并行任务",
+            goals: ["写需求", "写代码"], dispatches: [dispatch("产品", "new"), dispatch("全栈", ""), dispatch("前端", "ui")] } }),
+          msg(7, { sender: "bot", botId: "产品", taskId: "new", kind: "result", content: "上轮已完成" }),
+          msg(8, { sender: "bot", botId: "产品", taskId: "new", kind: "progress", content: "本轮执行", meta: { kind: "task_started" } }),
+          msg(9, { sender: "bot", botId: "产品", taskId: "old", kind: "progress", content: "迟到的进度" })
+        ]);
+      expect(cards[1]).toMatchObject({ claimedTaskPrompt: "写需求", workerId: "live", round: 2,
+        latestProgress: "本轮执行", resultPreview: "", progressFeed: [{ id: 8 }] });
+      expect(cards[4].claimedTaskPrompt).toBe("写代码");
+    });
+    it("任务板以实际认领人为准，指派、唤醒或其他群的记录不代表认领", () => {
+      const board = { id: "item", groupId: "g", claimedByBotId: "产品", taskId: "board", title: "整理验收标准", status: "claimed" } as GroupBoardTaskView;
+      const cards = buildGroupVisualAgents(group, [], [], [], [
+        msg(1, { sender: "system", meta: { mode: "board", taskSessionBatch: true, prompt: "去认领",
+          dispatches: [dispatch("产品", "board"), dispatch("后端", "other")] } })
+      ], [board, { ...board, groupId: "g2", claimedByBotId: "全栈" }, { ...board, taskId: null, claimedByBotId: null, assigneeBotId: "前端", status: "open" }]);
+      expect(cards.filter(c => c.claimedTaskPrompt)).toMatchObject([{ botId: "产品", taskId: "board", claimedTaskPrompt: "整理验收标准" }]);
+    });
   });
 
   it("formats elapsed duration cleanly", () => {

@@ -75,6 +75,21 @@ export function createGroupMessagesRepository(db: Database.Database) {
     return rows.reverse().map((r) => ({ ...r, meta: r.meta ? (JSON.parse(r.meta) as Record<string, unknown>) : null }));
   }
 
+  /** A later discussion receipt supersedes a finished task on reconnect.
+   * Select only the latest receipt per Bot, without reading answer bodies. */
+  function latestGroupDiscussions(groupId: string) {
+    const rows = db.prepare(`SELECT bot_id AS botId, created_at AS updatedAt,
+        (sender = 'system' OR json_extract(meta, '$.incomplete') = 1) AS failed
+      FROM group_messages WHERE id IN (
+        SELECT MAX(id) FROM group_messages
+        WHERE group_id = ? AND bot_id IS NOT NULL AND kind = 'text' AND task_id IS NULL
+          AND json_valid(meta) AND json_extract(meta, '$.mode') = 'chat'
+          AND (sender = 'bot' OR (sender = 'system' AND json_type(meta, '$.error') = 'text'))
+        GROUP BY bot_id
+      )`).all(groupId) as Array<{ botId: string; updatedAt: number; failed: number | null }>;
+    return new Map(rows.map(row => [row.botId, row]));
+  }
+
   /** 群内某机器人最近一次派发任务（成员状态计算的事实来源） */
   function latestGroupTask(groupId: string, botId: string): TaskRow | undefined {
     return db
@@ -84,6 +99,6 @@ export function createGroupMessagesRepository(db: Database.Database) {
 
   return {
     appendGroupMessage, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
-    latestGroupTask
+    latestGroupTask, latestGroupDiscussions
   };
 }

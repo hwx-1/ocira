@@ -7,8 +7,8 @@
 import { retryNotice, type RetryNotice } from "./reply-progress";
 import type { GroupChatStreamItem, GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
 
-/** 合批窗口：足够小以保证实时观感，又足以把每 token 的更新压到每秒十余次 */
-export const STREAM_FLUSH_MS = 80;
+/** 合批窗口：足够小以保证实时观感，又足以把每 token 的更新压到每秒约 30 次 */
+export const STREAM_FLUSH_MS = 32;
 
 export interface GroupChatStreamEvent {
   groupId: string;
@@ -16,6 +16,8 @@ export interface GroupChatStreamEvent {
   botId: string;
   phase: string;
   delta?: string;
+  summary?: string;
+  replace?: boolean;
   attempt?: unknown;
   waitMs?: unknown;
   modelId?: string;
@@ -35,6 +37,9 @@ export interface PendingGroupChatStream {
   thinkingStartedAt: number | null;
   contentAt?: number;
   remove: boolean;
+  summary?: string;
+  summaryAt?: number;
+  replace?: boolean;
   retry?: RetryNotice;
   compacting?: boolean;
 }
@@ -52,7 +57,7 @@ export function shouldFlushDiscussion(
     seen.add(key);
     return true;
   }
-  return phase === "retry" || phase === "compacting" || phase === "ready";
+  return phase === "thinking" || phase === "summary" || phase === "retry" || phase === "compacting" || phase === "ready";
 }
 
 export function queueGroupChatStream(
@@ -102,6 +107,14 @@ export function queueGroupChatStream(
   if (ev.replyToId !== undefined) cur.replyToId = ev.replyToId;
   if (ev.modelId) cur.modelId = ev.modelId;
   cur.phase = ev.phase;
+  if (ev.summary !== undefined) {
+    cur.summary = ev.summary.slice(0, 240);
+    if (cur.summary && cur.contentAt === undefined) cur.summaryAt ??= now;
+  }
+  if (ev.replace) {
+    cur.replace = true;
+    cur.content = "";
+  }
   if (ev.phase === "retry") {
     cur.retry = retryNotice(ev.attempt, ev.waitMs, now);
     cur.compacting = false;
@@ -137,11 +150,11 @@ export function applyGroupChatStreamBatch(
     const idx = list.findIndex((item) => item.streamId === q.streamId);
     const base = idx >= 0 ? list[idx] : undefined;
     const reset = !!q.retry && !base?.content.trim() && !q.content.trim();
-    const resumed = q.contentAt !== undefined || !!q.thinking;
+    const resumed = q.contentAt !== undefined || !!q.thinking || !!q.summary;
     const thinkingStartedAt = reset ? null : base?.thinkingStartedAt ?? q.thinkingStartedAt;
-    const thinkingDurationMs =
-      base?.thinkingDurationMs ??
-      (q.contentAt !== undefined && thinkingStartedAt !== null ? Math.max(0, q.contentAt - thinkingStartedAt) : undefined);
+    const reasoningEnd = q.summaryAt ?? q.contentAt;
+    const thinkingDurationMs = reset ? undefined : base?.thinkingDurationMs ??
+      (reasoningEnd !== undefined && thinkingStartedAt !== null ? Math.max(0, reasoningEnd - thinkingStartedAt) : undefined);
     const item: GroupChatStreamItem = {
       streamId: q.streamId,
       botId: base?.botId ?? q.botId,
@@ -151,7 +164,9 @@ export function applyGroupChatStreamBatch(
       thinking: reset ? "" : q.thinking || base?.thinking || "",
       thinkingDurationMs,
       thinkingStartedAt,
-      content: (base?.content ?? "") + q.content,
+      summary: reset ? undefined : q.summary ?? base?.summary,
+      firstTextAt: base?.firstTextAt ?? q.contentAt,
+      content: q.replace ? q.content : (base?.content ?? "") + q.content,
       modelId: q.modelId ?? base?.modelId,
       startedAt: base?.startedAt ?? q.startedAt
     };
@@ -219,7 +234,7 @@ export function queueGroupTaskStream(
   }
   const thinkingChunk = typeof ev.thinkingChunk === "string" ? ev.thinkingChunk : "";
   if (thinkingChunk) {
-    cur.thinking += thinkingChunk;
+    cur.thinking = "思考";
     if (cur.thinkingStartedAt === null) cur.thinkingStartedAt = now;
   }
   const outputChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
@@ -247,7 +262,9 @@ export function applyGroupTaskStreamBatch(
     let steps = cur.steps;
     if (q.nodeUpdates.size > 0) {
       for (const [nodeId, update] of q.nodeUpdates) {
-        if (steps?.some((step) => step.id === nodeId)) {
+        const existing = steps?.find(step => step.id === nodeId);
+        if (existing && steps) {
+          if (existing.status === update.status && (!update.title || existing.title === update.title)) continue;
           steps = steps.map((step) =>
             step.id === nodeId
               ? { ...step, status: update.status, ...(update.title ? { title: update.title } : {}) }
@@ -267,7 +284,7 @@ export function applyGroupTaskStreamBatch(
       ...(q.phase ? { phase: q.phase } : {}),
       ...(q.nodeTitle ? { nodeTitle: q.nodeTitle } : {}),
       ...(steps ? { steps } : {}),
-      thinking: cur.thinking + q.thinking,
+      thinking: q.thinking || cur.thinking,
       thinkingStartedAt,
       thinkingDurationMs,
       output: cur.output + q.output

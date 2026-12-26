@@ -1,5 +1,6 @@
 import type { GroupMemberState, GroupMemberStatus, WorkerInfo } from "./workspace-types";
 import type { GroupChatStreamItem, GroupTaskStreamItem } from "../hooks/useCollab";
+import { isActiveGroupTask } from "./group-recovery";
 
 export const GROUP_TEAM_STATUS: Record<GroupMemberState, string> = {
   idle: "空闲", queued: "排队中", running: "执行中", awaiting_approval: "待审批",
@@ -20,14 +21,16 @@ export function deriveTeamProgress<T extends { id: string; enabled: boolean }>(
       .sort((a, b) => Number(b.state === "awaiting_approval") - Number(a.state === "awaiting_approval") ||
         Number(b.state === "waiting_input") - Number(a.state === "waiting_input") ||
         Number(b.state === "running") - Number(a.state === "running") || b.updatedAt - a.updatedAt)[0];
-    const taskId = liveWorker ? liveWorker.taskId : state?.taskId;
+    const replying = speaking.has(bot.id);
+    const discussionOnly = replying && !liveWorker && !(state?.taskId && isActiveGroupTask(state.status));
+    const taskId = discussionOnly ? null : liveWorker ? liveWorker.taskId : state?.taskId;
     const worker = liveWorker ?? ownWorkers.find((item) => item.taskId && item.taskId === taskId);
     const stream = taskId ? taskStreams[taskId] : undefined;
-    const status: GroupMemberState = liveWorker && liveWorker.state !== "released" ? liveWorker.state : state?.status ?? "idle";
-    const replying = speaking.has(bot.id);
+    const status: GroupMemberState = discussionOnly ? "running"
+      : liveWorker && liveWorker.state !== "released" ? liveWorker.state : state?.status ?? "idle";
     const steps = stream?.steps ?? [];
     const done = steps.filter((step) => step.status === "completed").length;
-    const active = status === "running" || status === "queued" || status === "awaiting_approval" || status === "waiting_input";
+    const active = !discussionOnly && isActiveGroupTask(status);
     const label = active ? GROUP_TEAM_STATUS[status] : replying ? "讨论回复中" :
       status === "idle" && !bot.enabled ? "已暂停" : GROUP_TEAM_STATUS[status];
     return {

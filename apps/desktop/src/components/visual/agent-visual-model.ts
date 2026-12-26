@@ -1,9 +1,12 @@
 import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
+import { currentGroupTaskRound, isTerminalState } from "../../lib/group-batch";
+import { groupTaskOutcome, isActiveGroupTask, terminalDiscussionKey } from "../../lib/group-recovery";
 import {
   isSystemNodeId,
   type BotInfo,
   type EphemeralSwarmActionKind,
   type EphemeralSwarmView,
+  type GroupBoardTaskView,
   type GroupInfo,
   type GroupMemberState,
   type GroupMemberStatus,
@@ -615,6 +618,7 @@ export interface GroupAgentCard {
   avatar: string;
   persona: string;
   status: GroupMemberState;
+  replying: boolean;
   claimedTaskPrompt: string;
   latestProgress: string;
   progressFeed: Array<{ id: number; content: string; createdAt: number }>;
@@ -628,48 +632,66 @@ export interface GroupAgentCard {
   progressPct: number;
 }
 
+/** 聊天正文不能证明归属。批次只记录已创建的任务，任务板另看实际认领人。 */
+function groupDispatches(messages: GroupMessageView[]) {
+  return messages.flatMap(({ sender, meta, createdAt }) => {
+    if (sender !== "system" || !meta?.taskSessionBatch || meta.mode === "chat" ||
+      meta.mode === "board" || !Array.isArray(meta.dispatches)) return [];
+    return meta.dispatches.filter(d => d.taskId).map((d, index) => ({
+      ...d, createdAt, prompt: meta.goals?.[index] ?? meta.prompt ?? ""
+    }));
+  }).reverse();
+}
+
 /** 为群聊多机器人协作构建可视化的 Agent 认领与实时进度卡片 */
 export function buildGroupVisualAgents(
   group: GroupInfo,
   bots: BotInfo[],
   statuses: GroupMemberStatus[],
   workers: WorkerInfo[],
-  messages: GroupMessageView[]
+  messages: GroupMessageView[],
+  boardTasks: GroupBoardTaskView[] = [],
+  discussions: readonly { botId: string }[] = []
 ): GroupAgentCard[] {
   const botMap = new Map(bots.map((b) => [b.id, b]));
   const statusMap = new Map(statuses.map((s) => [s.botId, s]));
-  const workerByBot = new Map<string, WorkerInfo>();
-  for (const w of workers) {
-    if (w.groupId === group.id && w.botId) {
-      workerByBot.set(w.botId, w);
-    }
-  }
-
-  // 找到最近一条未定向 @ 特定机器人的全员派发消息作为默认任务说明
-  const memberNames = group.memberIds.map((id) => botMap.get(id)?.name).filter((n): n is string => Boolean(n));
-  const userMessages = messages.filter((m) => m.sender === "user" && m.kind === "text");
-  const lastBroadcastPrompt =
-    [...userMessages]
-      .reverse()
-      .find((m) => !memberNames.some((name) => m.content.includes(`@${name}`)))?.content ??
-    userMessages[userMessages.length - 1]?.content ??
-    "";
+  const history = messages.filter(m => m.groupId === group.id);
+  const dispatches = groupDispatches(history);
+  const claims = boardTasks.filter(t => t.groupId === group.id && t.claimedByBotId && t.taskId)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const available = workers.filter(w => w.groupId === group.id && w.taskId && w.state !== "released" && !w.releasedAt)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 
   return group.memberIds.map((botId) => {
     const bot = botMap.get(botId);
     const st = statusMap.get(botId);
-    const worker = workerByBot.get(botId);
     const botName = bot?.name ?? botId;
-
-    // 优先匹配最近一条 @ 了该机器人的用户指令，否则回退到最近一条全员指令
-    const directedPrompt = [...userMessages]
-      .reverse()
-      .find((m) => m.content.includes(`@${botName}`))?.content;
-    const claimedTaskPrompt = directedPrompt ?? lastBroadcastPrompt;
-
-    const botMessages = messages.filter((m) => m.botId === botId);
+    const ownWorkers = available.filter(w => w.botId === botId);
+    const live = ownWorkers.find(w => w.state !== "released" && isActiveGroupTask(w.state));
+    const ownClaims = claims.filter(t => t.claimedByBotId === botId);
+    const claim = ownClaims.find(t => ["claimed", "running", "submitted", "queued"].includes(t.status));
+    const ownDispatches = dispatches.filter(d => d.botId === botId);
+    const activeId = st?.taskId && isActiveGroupTask(st.status) ? st.taskId : live?.taskId ?? claim?.taskId;
+    const latest = ownDispatches[0];
+    const newDispatch = latest && latest.createdAt > Math.max(st?.updatedAt ?? 0, ownWorkers[0]?.updatedAt ?? 0);
+    const candidate = activeId ?? (newDispatch ? latest.taskId : st?.taskId ?? ownWorkers[0]?.taskId ?? latest?.taskId);
+    const dispatch = ownDispatches.find(d => d.taskId === candidate);
+    const board = ownClaims.find(t => t.taskId === candidate);
+    const matchedWorker = ownWorkers.find(w => w.taskId === candidate);
+    const ownMessages = history.filter(m => m.botId === botId);
+    const discussion = ownMessages.filter(m => terminalDiscussionKey(m) !== undefined).at(-1);
+    const replying = discussions.some(stream => stream.botId === botId) || (!st?.taskId && st?.status === "running");
+    // group.members 重连时会恢复上一次执行。后续讨论不沿用它的结果、分支和详情入口。
+    const updatedAt = Math.max(st?.taskId === candidate ? st?.updatedAt ?? 0 : 0,
+      matchedWorker?.updatedAt ?? 0, dispatch?.createdAt ?? 0, board?.updatedAt ?? 0);
+    const superseded = replying || (discussion && discussion.createdAt > updatedAt);
+    const taskId = !activeId && superseded ? null : candidate ?? null;
+    const worker = taskId ? matchedWorker : undefined;
+    const botMessages = taskId ? currentGroupTaskRound(ownMessages.filter(m => m.taskId === taskId)) : [];
+    const goal = botMessages.find(m => m.meta?.kind === "plan")?.meta?.goalSummary;
+    const claimedTaskPrompt = taskId ? board?.title || dispatch?.prompt || goal || "" : "";
     const progressMsgs = botMessages
-      .filter((m) => m.kind === "progress" || m.kind === "approval")
+      .filter((m) => m.kind === "progress" || m.kind === "approval" || m.meta?.boardAction === "progress")
       .slice(-4)
       .map((m) => ({ id: m.id, content: m.content, createdAt: m.createdAt }));
     const lastResultMsg = [...botMessages].reverse().find((m) => m.kind === "result");
@@ -678,19 +700,21 @@ export function buildGroupVisualAgents(
         ? lastResultMsg.meta.result
         : lastResultMsg?.content ?? "";
 
-    const status: GroupMemberState = st?.status ?? (worker && worker.state !== "released" ? worker.state : "idle");
+    const outcome = lastResultMsg && (groupTaskOutcome(lastResultMsg.meta?.status) ??
+      (lastResultMsg.meta?.error ? "failed" : "completed"));
+    const workerStatus = worker?.state !== "released" ? worker?.state : undefined;
+    const dispatchStatus = groupTaskOutcome(dispatch?.status) ?? (dispatch?.status === "queued" ? "queued" : "running");
+    const status: GroupMemberState = !taskId ? "idle"
+      : st?.taskId === taskId ? st.status
+      : outcome ?? workerStatus ?? dispatchStatus;
     const progressPct =
-      status === "completed"
+      isTerminalState(status)
         ? 100
-        : status === "failed" || status === "cancelled" || status === "interrupted"
-          ? 100
-          : status === "awaiting_approval"
-            ? 70
-            : status === "running"
-              ? Math.min(90, 25 + progressMsgs.length * 15)
-              : status === "queued"
-                ? 10
-                : 0;
+        : status === "awaiting_approval"
+          ? 70
+          : status === "running"
+            ? Math.min(90, 25 + progressMsgs.length * 15)
+            : status === "queued" ? 10 : 0;
 
     return {
       botId,
@@ -698,11 +722,12 @@ export function buildGroupVisualAgents(
       avatar: bot?.avatar ?? "bot",
       persona: bot?.persona ?? "",
       status,
+      replying: replying && !taskId,
       claimedTaskPrompt,
-      latestProgress: progressMsgs[progressMsgs.length - 1]?.content ?? (status === "idle" ? "待命中，发送消息即可认领任务" : ""),
+      latestProgress: progressMsgs.at(-1)?.content ?? "",
       progressFeed: progressMsgs,
       resultPreview,
-      taskId: st?.taskId ?? worker?.taskId ?? lastResultMsg?.taskId ?? null,
+      taskId,
       workerId: worker?.id ?? null,
       branchName: worker?.branchName ?? null,
       round: worker?.round ?? 0,

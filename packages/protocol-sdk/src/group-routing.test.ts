@@ -16,6 +16,13 @@ const bots = [
 ];
 
 describe("group message routing", () => {
+  it("六人群中单独 @产品 时，只唤醒产品", () => {
+    const members = ["后端", "产品", "全栈", "总控", "前端", "架构"].map(name => ({ id: name, name, enabled: true }));
+    for (const mode of ["chat", "task"] as const) {
+      expect(routeGroupTargets(members, "@产品 你再看看", mode)).toEqual([members[1]]);
+    }
+  });
+
   it("avoids default fan-out for discussion and write tasks", () => {
     for (const mode of ["chat", "task"] as const) {
       expect(routeGroupTargets(bots, "完成这个任务", mode).map(x => x.id)).toEqual(["lead"]);

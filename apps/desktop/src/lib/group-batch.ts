@@ -109,8 +109,16 @@ function resolveStatus(
   return groupTaskOutcome(dispatch.status) ?? (dispatch.status === "queued" ? "queued" : "running");
 }
 
-/** Aggregate both live events and durable receipts. Older results from the same worker must
- * not hide a new round: the daemon writes an explicit start receipt for each round. */
+/** A worker can reuse its task ID. Older results belong to the previous round. */
+export function currentGroupTaskRound(messages: GroupMessageView[]): GroupMessageView[] {
+  for (let i = messages.length - 1; i > 0; i--) {
+    const message = messages[i];
+    if (message.kind === "progress" && (message.meta?.kind === "task_started" ||
+      (message.meta?.status === "running" && message.content === "开始执行任务"))) return messages.slice(i);
+  }
+  return messages;
+}
+
 export function buildBatchItems({
   dispatches,
   taskMessages,
@@ -126,14 +134,7 @@ export function buildBatchItems({
 }): GroupBatchItem[] {
   return dispatches.map((dispatch) => {
     const messages = taskMessages.get(dispatch.taskId) ?? [];
-    let lastStart = messages.length - 1;
-    while (lastStart > 0) {
-      const message = messages[lastStart];
-      if (message.kind === "progress" && (message.meta?.kind === "task_started" ||
-        (message.meta?.status === "running" && message.content === "开始执行任务"))) break;
-      lastStart--;
-    }
-    const currentRound = lastStart === 0 ? messages : messages.slice(lastStart);
+    const currentRound = currentGroupTaskRound(messages);
     const resultMsg = [...currentRound].reverse().find((m) => m.kind === "result");
     const progressMsgs = currentRound.filter((m) => m.kind === "progress");
     const latestWait = progressMsgs.some((m) => m.meta?.status === "waiting_input");

@@ -6,7 +6,8 @@ import { modelPool } from "../../model-pool/gateway.js";
 import { timing, TurnTiming } from "../../context/turn-timing.js";
 import type { GroupDiscussionReply } from "../../system/group-auto-dispatch.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../../system/generated-assets.js";
-import { continueTextStream, replaceTextStep } from "../../model-pool/text-continuation.js";
+import { GroupReplyDraft, publicDiscussionError } from "./group-reply-draft.js";
+import { continueTextStream } from "../../model-pool/text-continuation.js";
 import { engineSettings } from "../../system/settings.js";
 import { snapshotGroupTurn, buildGroupReply } from "../context/group-context.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
@@ -54,13 +55,36 @@ export class GroupDiscussion {
             phase: "start"
           });
 
-          let replyText = "";
-          const stage = (phase: "compacting" | "ready" | "retry" | "thinking", details: { attempt?: number; waitMs?: number; active?: boolean } = {}) => {
-            this.services.events.emit({ type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id,
-              streamId, replyToId: options.replyToId, phase, ...details });
-          };
+          const startedAt = Date.now();
+          let retries = 0;
+          let didCompact = false;
           let routedModelId = "";
           let routedEndpointId = "";
+          const stage = (phase: "compacting" | "ready" | "retry" | "thinking", details: { attempt?: number; waitMs?: number; active?: boolean } = {}) => {
+            if (phase === "retry") retries++;
+            if (phase === "compacting") didCompact = true;
+            this.services.events.emit({ type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id, modelId: routedModelId || undefined,
+              streamId, replyToId: options.replyToId, phase, ...details });
+          };
+          const draft = new GroupReplyDraft(frame => {
+            if (frame.delta?.trim()) trace.mark("firstTextMs");
+            this.services.events.emit({ type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id,
+              streamId, replyToId: options.replyToId, modelId: routedModelId || undefined, ...frame });
+          });
+          const finishThinking = () => {
+            if (thinkingStartedAt === null) return;
+            thinkingDurationMs = (thinkingDurationMs ?? 0) + Math.round(performance.now() - thinkingStartedAt);
+            thinkingStartedAt = null;
+          };
+          const finishDraft = () => {
+            finishThinking();
+            const { body, summary, firstTextAt } = draft.finish();
+            const progress = {
+              thinkingDurationMs,
+              replyProgress: { summary, startedAt, firstTextAt, finishedAt: Date.now(), retries, didCompact }
+            };
+            return { body, progress };
+          };
           try {
             const { system, contextSources, messages, saveAssets, groupHandoff } = buildGroupReply(options, freshBot, snapshot);
             trace.mark("preparedMs");
@@ -94,33 +118,12 @@ export class GroupDiscussion {
               thinkingStartedAt = performance.now();
               stage("thinking", { active: true });
             };
-            const finishThinking = () => {
-              if (thinkingStartedAt === null) return;
-              thinkingDurationMs = (thinkingDurationMs ?? 0) + Math.round(performance.now() - thinkingStartedAt);
-              thinkingStartedAt = null;
-            };
-            const emitText = (delta: string) => {
-              if (!delta) return;
-              if (delta.trim()) trace.mark("firstTextMs");
-              finishThinking();
-              replyText += delta;
-              this.services.events.emit({
-                type: "group.chat_stream",
-                groupId: options.groupId,
-                botId: freshBot.id,
-                streamId,
-                replyToId: options.replyToId,
-                phase: "delta",
-                delta,
-                modelId: routedModelId || undefined
-              });
-            };
-
             for await (const part of continueTextStream(messages, startStream)) {
               if (part.type === "text-delta" && typeof part.textDelta === "string") {
-                emitText(part.textDelta);
-              } else if (part.type === "step-finish") {
-                replyText = replaceTextStep(replyText, part);
+                if (part.textDelta.trim()) finishThinking();
+                draft.append(part.textDelta);
+              } else if (part.type === "step-finish" && typeof part.replacement === "string") {
+                draft.correct(part.replacement, part.removeChars ?? 0);
               } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
                 emitThinking(part.textDelta);
               } else if (part.type === "error") {
@@ -128,8 +131,7 @@ export class GroupDiscussion {
               }
             }
 
-            finishThinking();
-            const finalText = replyText.trim();
+            const { body: finalText, progress } = finishDraft();
             if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
             const ingested = ingestGeneratedAssets({
               text: finalText, projectPath: options.projectPath, sandbox: saveAssets ? engineSettings.get().sandbox : undefined
@@ -138,7 +140,8 @@ export class GroupDiscussion {
             const planOptions = extractGroupPlanOptions(rawContent);
             const content = stripGroupDispatchBlocks(rawContent);
             if (ingested.assets.length > 0) {
-              emitText(`\n\n${formatGeneratedAssetsNotice(ingested.assets)}`);
+              draft.append(`\n\n${formatGeneratedAssetsNotice(ingested.assets)}`);
+              draft.finish();
             }
             const msg = daemonDb.appendGroupMessage({
               groupId: options.groupId,
@@ -152,7 +155,7 @@ export class GroupDiscussion {
                 modelId: routedModelId || undefined,
                 replyToId: options.replyToId,
                 ...(planOptions ? { planOptions } : {}),
-                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {})
+                ...progress
               }
             });
             this.services.events.emit({
@@ -170,12 +173,13 @@ export class GroupDiscussion {
             this.services.events.publishTiming("group", trace, "done");
             settledReplies.push({ messageId: msg.id, botId: freshBot.id, botName: freshBot.name, content: rawContent });
           } catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            if (replyText.trim()) {
+            const { body: replyText, progress } = finishDraft();
+            const errMsg = publicDiscussionError(err instanceof Error ? err.message : String(err));
+            if (replyText) {
               const partial = daemonDb.appendGroupMessage({
                 groupId: options.groupId, sender: "bot", botId: freshBot.id, kind: "text",
-                content: `${replyText.trim()}\n\n（回复中断，内容未完成）`, taskId: null,
-                meta: { mode: "chat", modelId: routedModelId || undefined, replyToId: options.replyToId, incomplete: true }
+                content: `${stripGroupDispatchBlocks(replyText)}\n\n（回复中断，内容未完成）`, taskId: null,
+                meta: { mode: "chat", modelId: routedModelId || undefined, replyToId: options.replyToId, incomplete: true, ...progress }
               });
               this.services.events.emit({ type: "group.message", groupId: options.groupId, message: partial });
             }
@@ -195,7 +199,7 @@ export class GroupDiscussion {
               kind: "text",
               content: `${freshBot.name} 回复失败：${errMsg}`,
               taskId: null,
-              meta: { error: errMsg, mode: "chat", replyToId: options.replyToId }
+              meta: { error: errMsg, mode: "chat", replyToId: options.replyToId, ...progress }
             });
             this.services.events.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
             this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });

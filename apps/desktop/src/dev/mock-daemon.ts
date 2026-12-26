@@ -2564,10 +2564,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         targets.forEach((bot, i) => {
           const streamId = `gstream_${Math.random().toString(36).slice(2, 8)}`;
           const angle = angles[i % angles.length];
-          const thinking = `${bot.name}：先对齐群上下文，再从「${angle}」视角整理观点。`;
+          const startedAt = Date.now();
+          const summary = `从「${angle}」检查登录流程，重点关注校验时机和错误反馈。`;
           const reply = `**${bot.name} · ${angle}**\n\n- 登录页当前的输入校验只在提交时触发，建议前移到 blur。\n- 错误提示固定在字段下方，避免布局抖动。\n- 需要覆盖空密码、超长输入与接口 401 回跳。`;
           setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "start" }), 120 + i * 100);
-          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "thinking", delta: thinking, modelId: "glm-4-flash" }), 450 + i * 100);
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "thinking", active: true, modelId: "glm-4-flash" }), 450 + i * 100);
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "summary", summary }), 700 + i * 100);
           // 输入含「模拟失败」时让第二位 Bot 失败，便于验证失败格子与自动收起
           if (content.includes("模拟失败") && i === 1) {
             setTimeout(() => {
@@ -2592,8 +2594,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
               mode: "chat",
               modelId: "glm-4-flash",
               replyToId: userMsg.id,
-              thinking,
-              thinkingDurationMs: 900
+              replyProgress: { summary, startedAt, firstTextAt: startedAt + 800 + i * 100, finishedAt: Date.now() },
+              thinkingDurationMs: 250
             });
             broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "done", modelId: "glm-4-flash", message: msg });
             emitMemberStatus(groupId, bot.id, null, "completed");

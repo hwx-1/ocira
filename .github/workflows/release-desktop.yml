@@ -8,34 +8,35 @@ on:
 
 jobs:
   build-desktop:
+    name: Build ${{ matrix.label }}
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
-      # 串行构建：tauri-action 会下载并合并 Release 里已有的 latest.json，
-      # 串行避免两个平台同时写入互相覆盖（保证 updater manifest 同时含 darwin 与 windows）
-      max-parallel: 1
+      # 各架构只上传自己的文件。发布任务统一生成 latest.json。
       matrix:
         include:
-          # ARM64 托管机曾连续排队超时。使用 Intel 宿主，Rust、Tauri 和 Bun 仍按目标架构构建。
+          # ARM64 托管机曾连续排队超时。使用 Intel 宿主交叉编译 M 系列。
           - platform: macos-26-intel
+            label: macOS Apple M 系列 (ARM64)
+            target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
-            sidecarTarget: aarch64-apple-darwin
-            rustTargets: "aarch64-apple-darwin"
           - platform: macos-26-intel
+            label: macOS Intel (x64)
+            target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
-            sidecarTarget: x86_64-apple-darwin
-            rustTargets: "x86_64-apple-darwin"
           - platform: windows-latest
+            label: Windows (x64)
+            target: x86_64-pc-windows-msvc
             args: "--bundles nsis"
-            sidecarTarget: x86_64-pc-windows-msvc
-            rustTargets: "x86_64-pc-windows-msvc"
 
     runs-on: ${{ matrix.platform }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -44,7 +45,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Test Windows engine diagnostic failure paths
         if: runner.os == 'Windows'
@@ -53,7 +53,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rustTargets }}
+          targets: ${{ matrix.target }}
 
       # 可选：在仓库 Variables 里配置 UPDATE_MIRROR_LATEST_JSON 后，构建出的客户端
       # 会优先从镜像读取更新清单，镜像不可达时回退到 GitHub Releases。
@@ -66,12 +66,13 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+          shared-key: desktop-${{ matrix.target }}
+          # 不同版本标签不能互相读取缓存，仅在 main 手动构建时保存共享缓存。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build protocol SDK (desktop 依赖其 dist 产物)
-        run: pnpm --filter @myagent/protocol-sdk build
+        # build:sidecar 会先编译 protocol-sdk 和 daemon。
+        run: pnpm install --frozen-lockfile --filter "@myagent/desktop..." --filter "@myagent/daemon..."
 
       - name: Setup Bun (编译单文件 Sidecar)
         uses: oven-sh/setup-bun@v2
@@ -79,58 +80,55 @@ jobs:
       - name: Build agent daemon sidecar
         working-directory: apps/desktop
         env:
-          SIDECAR_TARGET: ${{ matrix.sidecarTarget }}
+          SIDECAR_TARGET: ${{ matrix.target }}
         run: pnpm build:sidecar
 
-      - name: Build Tauri Installer (.dmg & -setup.exe)
-        id: tauri
-        uses: tauri-apps/tauri-action@v0
+      - name: Build installer and signed updater
+        working-directory: apps/desktop
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        with:
-          projectPath: apps/desktop
-          tagName: v__VERSION__
-          releaseName: "Ocira Desktop v__VERSION__"
-          releaseBody: "跨平台原生桌面安装包：macOS 按芯片提供 Apple Silicon (.dmg) 与 Intel (.dmg)，Windows 提供 x64 安装向导 (-setup.exe)。内置本机 Agent 执行引擎（Sidecar），可读写本机项目文件，账号与 Web / 手机端互通，支持应用内自动更新。"
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+        run: pnpm exec tauri build ${{ matrix.args }}
 
       - name: Verify packaged macOS engine signature
         if: runner.os == 'macOS'
         env:
-          TAURI_ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
-          MAC_TARGET: ${{ matrix.sidecarTarget }}
+          MAC_TARGET: ${{ matrix.target }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, subprocess, tarfile, tempfile
-          paths = json.loads(os.environ.get("TAURI_ARTIFACT_PATHS") or "[]")
-          packages = [p for p in paths if p.endswith(".app.tar.gz") and pathlib.Path(p).is_file()]
-          if not packages:
-              root = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "apps/desktop/src-tauri/target")
-              packages = list((root / os.environ["MAC_TARGET"] / "release/bundle/macos").glob("*.app.tar.gz"))
-          if not packages:
-              raise SystemExit("No macOS update archive to verify")
-          for path in packages:
-              with tarfile.open(path) as package, tempfile.TemporaryDirectory() as directory:
-                  engine = next(m for m in package if m.isfile() and m.name.endswith(".app/Contents/MacOS/agent-daemon"))
-                  target = pathlib.Path(directory, "agent-daemon")
-                  target.write_bytes(package.extractfile(engine).read())
-                  target.chmod(0o755)
-                  subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(target)], check=True)
+          import os, pathlib, subprocess, tarfile, tempfile
+          root = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "apps/desktop/src-tauri/target")
+          archive = root / os.environ["MAC_TARGET"] / "release/bundle/macos/Ocira.app.tar.gz"
+          arch = "arm64" if os.environ["MAC_TARGET"].startswith("aarch64-") else "x86_64"
+          with tarfile.open(archive) as package, tempfile.TemporaryDirectory() as directory:
+              engine = next(m for m in package if m.isfile() and m.name.endswith(".app/Contents/MacOS/agent-daemon"))
+              target = pathlib.Path(directory, "agent-daemon")
+              target.write_bytes(package.extractfile(engine).read())
+              target.chmod(0o755)
+              subprocess.run(["lipo", str(target), "-verify_arch", arch], check=True)
+              subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(target)], check=True)
           PY
 
       - name: Exercise installed Windows app, sidecar and crash recovery
         if: runner.os == 'Windows'
         timeout-minutes: 10
         shell: pwsh
-        env:
-          TAURI_ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
         run: ./scripts/diagnostics/windows-installer-smoke.ps1
 
+      - name: Label installers and collect updater signatures
+        run: node scripts/desktop-artifacts.mjs ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: desktop-assets/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
   publish-release:
+    if: github.ref_type == 'tag'
     # 各版本可并行构建。仅串行发布，避免较早的版本晚完工时覆盖客户端的 Latest。
     needs: build-desktop
     runs-on: ubuntu-latest
@@ -147,8 +145,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ">=22.18.0 <23"
-      - name: Test desktop release selection
-        run: node --test scripts/diagnostics/desktop-release-publish.test.mjs
+      - name: Test packaging and release selection
+        run: node --test scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: desktop-assets
+          merge-multiple: true
       - name: Publish release without regressing Latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

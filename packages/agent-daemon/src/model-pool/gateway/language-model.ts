@@ -16,7 +16,7 @@ export function createLanguageModel(pool: ModelPoolState, ep: ProviderEndpoint, 
   if (ep.providerType === "anthropic") {
     const anthropic = createAnthropic({
       apiKey: ep.platformFetch ? "platform-session" : ep.apiKey, baseURL: ep.baseUrl,
-      fetch: ep.platformFetch && platformWire(ep.platformFetch)
+      fetch: platformWire(ep.platformFetch)
     });
     return anthropic(ep.actualModelName);
   }

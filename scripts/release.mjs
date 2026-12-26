@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { desktopPackage } from "./desktop-artifacts.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DESKTOP = path.join(ROOT, "apps/desktop");
@@ -111,15 +112,15 @@ if (!fs.existsSync(tar) || !fs.existsSync(sig)) {
   console.error("[release] 未找到 updater 产物（.app.tar.gz / .sig），检查 bundle.createUpdaterArtifacts 与签名环境变量");
   process.exit(1);
 }
-const dmg = fs.existsSync(path.join(bundleDir, "dmg"))
-  ? fs.readdirSync(path.join(bundleDir, "dmg")).filter((f) => f.endsWith(".dmg") && f.includes(version)).map((f) => path.join(bundleDir, "dmg", f))[0]
-  : null;
+const { source, installer } = desktopPackage(hostTriple, version);
+const dmg = path.join(bundleDir, source);
 
 const outDir = path.join(ROOT, "release", tag);
 fs.mkdirSync(outDir, { recursive: true });
 fs.copyFileSync(tar, path.join(outDir, "Ocira.app.tar.gz"));
 fs.copyFileSync(sig, path.join(outDir, "Ocira.app.tar.gz.sig"));
-if (dmg) fs.copyFileSync(dmg, path.join(outDir, path.basename(dmg)));
+const dmgAsset = fs.existsSync(dmg) ? path.join(outDir, installer) : null;
+if (dmgAsset) fs.copyFileSync(dmg, dmgAsset);
 
 // 5. latest.json（Tauri updater 端点 manifest）
 const manifest = {
@@ -145,7 +146,7 @@ if (!flag("--no-publish")) {
     process.exit(1);
   }
   const ghEnv = { ...process.env, GH_TOKEN: token };
-  const assets = [path.join(outDir, "Ocira.app.tar.gz"), path.join(outDir, "Ocira.app.tar.gz.sig"), path.join(outDir, "latest.json"), ...(dmg ? [path.join(outDir, path.basename(dmg))] : [])];
+  const assets = [path.join(outDir, "Ocira.app.tar.gz"), path.join(outDir, "Ocira.app.tar.gz.sig"), path.join(outDir, "latest.json"), ...(dmgAsset ? [dmgAsset] : [])];
   const exists = execSync(`gh release view ${tag} --repo ${REPO} >/dev/null 2>&1 && echo yes || echo no`, { encoding: "utf8", env: ghEnv }).trim();
   if (exists === "yes") {
     run(`gh release upload ${tag} --repo ${REPO} --clobber ${assets.map((a) => `"${a}"`).join(" ")}`, { env: ghEnv });

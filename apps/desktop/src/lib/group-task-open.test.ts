@@ -99,6 +99,19 @@ describe("group-task-open", () => {
     });
   });
 
+  it("keeps an old task's failed receipt when the Bot has since moved on to a discussion", () => {
+    const seed = buildGroupTaskSeed("task-group-1", {
+      workers: [{ ...worker, state: "released", worktreePath: null, branchName: null }],
+      groups: [group], bots: [bot],
+      groupStatuses: { "grp-1": [{ botId: bot.id, taskId: null, status: "completed", updatedAt: 4000 }] },
+      groupMessages: { "grp-1": [{
+        id: 2, groupId: group.id, sender: "system", botId: bot.id, taskId: worker.taskId, kind: "result",
+        content: "工作树创建失败", meta: { status: "failed" }, createdAt: 3000
+      }] }
+    });
+    expect(seed).toMatchObject({ status: "failed", isolation: "worktree", worktreePath: null });
+  });
+
   it("returns undefined for unrelated task IDs", () => {
     expect(
       buildGroupTaskSeed("task-unknown", {

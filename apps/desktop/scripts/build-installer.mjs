@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { labelInstaller } from "../../../scripts/desktop-artifacts.mjs";
 
 // 本地打包安装包：先编译 sidecar，再执行 tauri build。
 // tauri.conf.json 开启了 createUpdaterArtifacts，签名私钥缺失会让构建最后一步直接失败；
@@ -29,3 +30,10 @@ function run(command, args) {
 
 run("node", ["scripts/build-sidecar.mjs"]);
 run("pnpm", ["exec", "tauri", "build"]);
+
+const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (\S+)/m)?.[1];
+if (["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"].includes(host)) {
+  const { version } = JSON.parse(fs.readFileSync(path.join(desktopDir, "src-tauri/tauri.conf.json"), "utf8"));
+  const targetDir = env.CARGO_TARGET_DIR || path.join(desktopDir, "src-tauri/target");
+  labelInstaller(path.join(targetDir, "release/bundle"), host, version);
+}

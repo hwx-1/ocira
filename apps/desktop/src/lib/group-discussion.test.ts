@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
-import { buildDiscussionGroups, discussionPreview, stripMarkdownForPreview } from "./group-discussion";
+import { buildDiscussionGroups, findDiscussionTurn, discussionPreview, stripMarkdownForPreview } from "./group-discussion";
 
 const bot = (id: string, name: string): BotInfo => ({
   id,
@@ -200,4 +200,18 @@ describe("discussionPreview", () => {
     const text = stripMarkdownForPreview("## 标题\n\n- **要点**：`pnpm test`\n- 第二点");
     expect(text).toBe("标题 · 要点：pnpm test · 第二点");
   });
+});
+
+it("keeps the selected question when the same Bot streams twice alongside an old failed task", () => {
+  const old: GroupMessageView = { ...botMessage(3, "b1", "旧失败"), kind: "result", taskId: "old", meta: { status: "failed" } };
+  const messages = [userMessage(), old, userMessage(4, "第二个问题")];
+  const streams = [stream("one", "b1", "一"), stream("two", "b1", "二", 4)];
+  const focus = { replyToId: 1, streamId: "one" };
+  expect(findDiscussionTurn("b1", messages, streams, focus)?.stream?.content).toBe("一");
+  messages.push(botMessage(5, "b1", "第一条完成"), botMessage(6, "b1", "第二条完成", 4));
+  const turn = findDiscussionTurn("b1", messages, [], focus);
+  expect(turn?.question?.id).toBe(1);
+  expect(turn?.answer?.id).toBe(5);
+  expect(turn?.error).toBeUndefined();
+  expect(findDiscussionTurn("b1", [old], [])).toBeUndefined();
 });

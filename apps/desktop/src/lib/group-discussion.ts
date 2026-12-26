@@ -12,6 +12,8 @@ import type { BotInfo, GroupMessageView } from "./workspace-types";
 export interface GroupDiscussionParticipant {
   botId: string;
   botName: string;
+  streamId?: string;
+  meta?: GroupMessageView["meta"];
   status: "streaming" | "completed" | "failed";
   content: string;
   thinking: string;
@@ -143,6 +145,8 @@ export function buildDiscussionGroups({
         const stream = entry.stream;
         return {
           botId,
+          streamId: stream?.streamId,
+          meta: message?.meta ?? entry.errorMessage?.meta,
           botName: bots.get(botId)?.name ?? "机器人",
           status: message?.meta?.incomplete === true || entry.error ? ("failed" as const) : message ? ("completed" as const) : ("streaming" as const),
           content: hideDispatchBlocks(message?.content ?? stream?.content ?? ""),
@@ -210,4 +214,33 @@ export function discussionPreview(participant: GroupDiscussionParticipant): stri
     return participant.thinking ? "正在推理…" : "等待模型回复…";
   }
   return text.length > 180 ? `${text.slice(0, 180)}…` : text;
+}
+
+export interface DiscussionFocus {
+  replyToId?: number;
+  messageId?: number;
+  streamId?: string;
+}
+
+/** Keep a clicked discussion attached to its question through stream completion.
+ * In particular, never look up a task by Bot ID as a substitute for this turn. */
+export function findDiscussionTurn(
+  botId: string, messages: GroupMessageView[], streams: GroupChatStreamItem[], focus?: DiscussionFocus
+) {
+  const matches = (m: GroupMessageView) => m.botId === botId && m.kind === "text" &&
+    m.meta?.mode === "chat" && (m.sender === "bot" || (m.sender === "system" && !!m.meta.error));
+  const latest = <T,>(items: T[], test: (item: T) => boolean) => {
+    for (let i = items.length - 1; i >= 0; i--) if (test(items[i])) return items[i];
+  };
+  const stream = latest(streams, s => s.botId === botId && (!focus ||
+    (focus.streamId ? s.streamId === focus.streamId : focus.replyToId !== undefined && s.replyToId === focus.replyToId)));
+  const selected = latest(messages, m => matches(m) && (!focus ||
+    (focus.messageId !== undefined ? m.id === focus.messageId : focus.replyToId !== undefined && m.meta?.replyToId === focus.replyToId)));
+  const replyToId = focus?.replyToId ?? stream?.replyToId ?? selected?.meta?.replyToId;
+  if (!stream && !selected && replyToId === undefined) return;
+  const question = messages.find(m => m.id === replyToId && m.sender === "user");
+  const sameTurn = (m: GroupMessageView) => matches(m) && (replyToId === undefined ? m === selected : m.meta?.replyToId === replyToId);
+  const answer = selected?.sender === "bot" && sameTurn(selected) ? selected : latest(messages, m => sameTurn(m) && m.sender === "bot");
+  const error = latest(messages, m => sameTurn(m) && m.sender === "system");
+  return { question, answer, error, stream: answer || error ? undefined : stream, replyToId };
 }
