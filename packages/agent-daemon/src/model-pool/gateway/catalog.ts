@@ -135,6 +135,15 @@ export function deleteEndpoint(pool: ModelPoolState, endpointId: string) {
   }
   pool.endpoints = pool.endpoints.filter((e) => e.endpointId !== endpointId);
   daemonDb.deleteEndpoint(endpointId);
+  // 个人独立添加的模型（personal-*）在删除其最后一条通道时一并移除逻辑模型，避免残留孤立的待激活条目
+  if (target && target.logicalModelId.startsWith("personal-")) {
+    const model = pool.logicalModels.get(target.logicalModelId);
+    const stillHasEndpoint = pool.endpoints.some((e) => e.logicalModelId === target.logicalModelId);
+    if (model && !model.builtIn && !model.official && !stillHasEndpoint) {
+      pool.logicalModels.delete(target.logicalModelId);
+      daemonDb.deleteLogicalModel?.(target.logicalModelId);
+    }
+  }
   return getSnapshot(pool);
 }
 

@@ -15,6 +15,8 @@ export interface TaskSummary {
   prompt: string;
   title?: string | null;
   workerId?: string | null;
+  groupId?: string | null;
+  botId?: string | null;
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
   extraRoots?: string[];

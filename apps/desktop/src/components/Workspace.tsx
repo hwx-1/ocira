@@ -39,6 +39,7 @@ import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, draftMatchesReturn, loadDraft, saveDraft } from "../lib/draft-store";
 import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
+import { buildGroupTaskSeed } from "../lib/group-task-open";
 import { DELEGATED_OVERLAY_EVENT, DelegatedOverlayAllowed } from "../lib/delegated-overlay";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
@@ -64,7 +65,7 @@ const GitPanel = lazy(() => import("./git/GitPanel").then(m => ({ default: m.Git
 const TaskChangesView = lazy(() => import("./changes/TaskChangesView").then(m => ({ default: m.TaskChangesView })));
 const ProjectArchiveDialog = lazy(() => import("./ProjectArchiveDialog").then(m => ({ default: m.ProjectArchiveDialog })));
 const MemoryPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.MemoryPanel })));
-const ModelsPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.ModelsPanel })));
+const ModelsModal = lazy(() => import("./models/ModelsModal").then(m => ({ default: m.ModelsModal })));
 const PluginsPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.PluginsPanel })));
 const AgentTeamPanel = lazy(() => import("./AgentTeamPanel").then(m => ({ default: m.AgentTeamPanel })));
 const BotsPanel = lazy(() => import("./BotsPanel").then(m => ({ default: m.BotsPanel })));
@@ -105,7 +106,13 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [ws.connState, ws.refreshModels, daemonSettings.ready, hiddenModelsKey]);
   useDesktopNotifications(daemonSettings.connected && ws.connState === "open", daemonSettings.settings.notifications);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  /** 从群聊协作/任务板跳入任务详情时记录来源群 ID，方便一键返回 */
+  const [returnGroupId, setReturnGroupId] = useState<string | null>(null);
+  const selectedTask =
+    ws.tasks.find((t) => t.id === selectedId) ??
+    (selectedId ? ws.externalTasks[selectedId] ?? null : null);
   const returnAttemptId = selectedTask?.status === "completed" ? selectedTask.returnAttemptId : undefined;
   const promptDraftKey = selectedId ? `task:${selectedId}` : "task:new";
   const [prompt, setPromptState] = useState(() => loadDraft("task:new"));
@@ -306,7 +313,13 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     : savedModel?.mode === "manual" ? savedModel.modelId : "";
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const execution = useExecutionActivity(view === "tasks" ? selectedId : null, selectedTask ? [selectedTask] : []);
-  const executionTasks = useMemo(() => new Map(ws.tasks.map(task => [task.id, task])), [ws.tasks]);
+  const executionTasks = useMemo(() => {
+    const map = new Map(ws.tasks.map((task) => [task.id, task]));
+    for (const task of Object.values(ws.externalTasks)) {
+      if (!map.has(task.id)) map.set(task.id, task);
+    }
+    return map;
+  }, [ws.tasks, ws.externalTasks]);
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
   const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
@@ -317,7 +330,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       .filter((a) => a.actionType === "fs.writeFile" && !a.payload.externalOutput && Boolean(a.payload.filePath))
       .map((a) => {
         const relPath = String(a.payload.filePath);
-        const task = ws.tasks.find((t) => t.id === a.taskId);
+        const task = ws.tasks.find((t) => t.id === a.taskId) ?? ws.externalTasks[a.taskId];
         // 多根工作区：引擎在审批里带出该改动所属的根，缺省回落任务主目录
         const root = a.payload.rootPath ?? task?.workspacePath ?? workspace;
         return {
@@ -331,7 +344,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           createdAt: a.createdAt
         };
       });
-  }, [ws.approvals, ws.tasks, workspace]);
+  }, [ws.approvals, ws.tasks, ws.externalTasks, workspace]);
 
   const recentWorkspaces = useMemo(() => {
     const set = new Set<string>();
@@ -432,6 +445,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [changesOpen, selectedId, wtChangedFiles, wtState]);
 
   const handleSelect = (taskId: string) => {
+    const fromGroups = view === "groups";
     setView("tasks");
     setSelectedId(taskId);
     if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
@@ -439,8 +453,30 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     setModelDraft(null);
     setSubmitError(null);
     setQueueNotice(null);
-    const task = ws.tasks.find((t) => t.id === taskId);
-    if (task) setWorkspace(task.workspacePath);
+    const mainTask = ws.tasks.find((t) => t.id === taskId);
+    if (mainTask) {
+      setReturnGroupId(null);
+      setWorkspace(mainTask.workspacePath);
+      return;
+    }
+    const existingExt = ws.externalTasks[taskId];
+    const seed =
+      existingExt ??
+      buildGroupTaskSeed(taskId, {
+        workers: collab.workers,
+        groups: collab.groups,
+        bots: collab.bots,
+        groupStatuses: collab.statuses,
+        groupMessages: collab.messages,
+        fallbackWorkspacePath: groupProjectPath || effectiveWorkspace
+      });
+    setReturnGroupId(seed?.groupId ?? (fromGroups ? collab.groups[0]?.id ?? null : null));
+    if (seed?.workspacePath) setWorkspace(seed.workspacePath);
+    void ws.ensureTask(taskId, seed).then((loaded) => {
+      if (!loaded || selectedIdRef.current !== taskId) return;
+      if (loaded.workspacePath) setWorkspace(loaded.workspacePath);
+      if (loaded.groupId) setReturnGroupId(loaded.groupId);
+    });
   };
 
   const openBotChat = (botId: string, options?: { kickoff?: boolean }) => {
@@ -813,7 +849,10 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
   const handleRefresh = useCallback(() => {
     void ws.reload();
-    if (selectedId) void ws.ensureDetail(selectedId, true);
+    if (selectedId) {
+      if (!ws.tasks.some((t) => t.id === selectedId)) void ws.ensureTask(selectedId);
+      void ws.ensureDetail(selectedId, true);
+    }
     if (changesOpen) void refreshWorktreeDiff();
   }, [ws, selectedId, changesOpen, refreshWorktreeDiff]);
 
@@ -1084,7 +1123,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             permissions={conversationPermissions}
           />
         </DeferredWorkspaceView>
-      ) : selectedTask ? (
+      ) : selectedTask ? (() => {
+        const taskGroupId = selectedTask.groupId ?? (ws.tasks.some((t) => t.id === selectedTask.id) ? null : returnGroupId);
+        const originGroup = taskGroupId ? collab.groups.find((g) => g.id === taskGroupId) : undefined;
+        const originBot = selectedTask.botId ? collab.bots.find((b) => b.id === selectedTask.botId) : undefined;
+        const canBackToGroup = Boolean(taskGroupId);
+        return (
         <TaskThread
           task={selectedTask}
           detail={detail}
@@ -1097,6 +1141,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           changesOpen={dockSplit}
           memoryDisabled={ws.connState !== "open"}
           toolbar={<DockToolsButton />}
+          backLabel={canBackToGroup ? (originGroup ? `返回 ${originGroup.name}` : "返回群聊") : undefined}
+          onBack={canBackToGroup ? () => {
+            openConversationView("groups");
+            if (taskGroupId) void collab.openGroup(taskGroupId);
+          } : undefined}
+          sourceLabel={canBackToGroup ? (originBot ? `群聊协作 · ${originBot.name}` : "群聊协作") : undefined}
           onOpenChanges={(filePath?: string) => {
             if (filePath) setFocusChangeFile({ path: filePath, nonce: Date.now() });
             setDockTab("changes");
@@ -1127,7 +1177,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           onOpenExecution={(nodeId) => execution.inspect(selectedTask.id, nodeId)}
           composer={composerBlock}
         />
-      ) : (
+        );
+      })() : (
         <NewThread composer={composerBlock} recentTask={recentUnfinishedTask} onResume={handleSelect} dockOpen={dockSplit} />
       )}
       </div>
@@ -1233,10 +1284,31 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       )}
       {panel === "models" && (
         <DeferredWorkspaceView onClose={() => setPanel(null)}>
-          <ModelsPanel
-            models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel} onUpdatePersonal={ws.updatePersonalModel}
+          <ModelsModal
+            models={ws.models}
+            taskModels={ws.taskModels}
+            snapshot={ws.modelSnapshot}
+            hiddenIds={daemonSettings.settings.models.hiddenIds}
+            connected={ws.connState === "open"}
+            onAddPersonal={ws.addPersonalModel}
+            onUpdatePersonal={ws.updatePersonalModel}
+            onAddEndpoint={ws.addModelEndpoint}
+            onDeleteEndpoint={ws.deleteModelEndpoint}
+            onProbeEndpoint={ws.probeModelEndpoint}
+            onUnimportLocal={ws.unimportLocalModel}
             onLoadRemoteModels={ws.loadRemoteModels}
-            onToggle={ws.toggleModel} onClose={() => setPanel(null)} onRefresh={ws.refreshModels}
+            onToggle={ws.toggleModel}
+            onUpdateHiddenIds={
+              daemonSettings.ready !== false
+                ? async (hiddenIds) => {
+                    await daemonSettings.update({ models: { hiddenIds } });
+                    await ws.refreshModels();
+                  }
+                : undefined
+            }
+            onOpenPlugins={() => setPanel("plugins")}
+            onClose={() => setPanel(null)}
+            onRefresh={ws.refreshModels}
           />
         </DeferredWorkspaceView>
       )}

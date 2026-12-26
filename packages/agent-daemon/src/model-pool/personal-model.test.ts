@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ModelPoolGateway } from "./gateway.js";
 
 const state = vi.hoisted(() => ({
-  save: vi.fn(), probe: vi.fn(), plan: vi.fn(), stream: vi.fn()
+  save: vi.fn(), probe: vi.fn(), plan: vi.fn(), stream: vi.fn(), deleteEndpoint: vi.fn(), deleteLogicalModel: vi.fn()
 }));
 vi.mock("ai", async (actual) => ({
   ...await actual<typeof import("ai")>(),
@@ -21,7 +21,7 @@ vi.mock("../db/sqlite.js", () => ({
       enabled: 0, weight: 7, extra_config: null
     }],
     getUsageStats: () => ({ perEndpoint: new Map() }),
-    saveModelWithEndpoint: state.save, deleteEndpoint: vi.fn()
+    saveModelWithEndpoint: state.save, deleteEndpoint: state.deleteEndpoint, deleteLogicalModel: state.deleteLogicalModel
   }
 }));
 vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { taskModels: () => [] } }));
@@ -117,5 +117,15 @@ describe("编辑个人模型", () => {
     state.probe.mockImplementationOnce(async () => { pool.deleteEndpoint(edit.endpointId); });
     await expect(pool.updatePersonalModel(edit)).rejects.toThrow("已变化");
     expect(state.save).not.toHaveBeenCalled();
+  });
+
+  it("删除个人模型唯一通道时一并清理对应逻辑模型，不残留待激活条目", () => {
+    const pool = new ModelPoolGateway();
+    const snap = pool.deleteEndpoint(edit.endpointId);
+    expect(state.deleteEndpoint).toHaveBeenCalledWith(edit.endpointId);
+    expect(state.deleteLogicalModel).toHaveBeenCalledWith("personal-123");
+    expect(snap.endpoints.some((ep) => ep.endpointId === edit.endpointId)).toBe(false);
+    expect(snap.logicalModels.some((m) => m.id === "personal-123")).toBe(false);
+    expect(snap.taskModels?.some((m) => m.logicalModelId === "personal-123")).toBe(false);
   });
 });

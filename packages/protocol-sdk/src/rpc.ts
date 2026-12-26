@@ -120,6 +120,7 @@ export const RpcRequestSchema = z.object({
     "task.start",
     "task.cancel",
     "task.list",
+    "task.get",
     "task.events",
     "task.delegation.read",
     "task.delegation.stop",

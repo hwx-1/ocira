@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { simplifyTaskTitle, type AddPersonalModelInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type WorktreeDiffResult } from "@myagent/protocol-sdk";
+import { simplifyTaskTitle, type AddPersonalModelInput, type CreateEndpointInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type UnimportLocalAgentInput, type WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { t } from "../lib/i18n";
 import type { ManagedMemory, MemoryPatch } from "../lib/memory-manager";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
@@ -16,6 +16,7 @@ import {
 } from "../lib/workspace-types";
 
 import { readTaskDetail, type TaskEventsResult } from "../lib/task-detail-replay";
+import { patchExternalTask } from "../lib/group-task-open";
 
 /**
  * 工作台数据源：任务列表 + 按任务聚合的时间线 + 专家 / 模型 / 待审批。
@@ -24,12 +25,15 @@ import { readTaskDetail, type TaskEventsResult } from "../lib/task-detail-replay
 export function useWorkspace(enabled: boolean) {
   const [connState, setConnState] = useState<ConnectionState>(daemonRpc.getState());
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  /** 群聊 / 归档等不展示在左侧项目栏、但用户在主区域打开查看的任务摘要 */
+  const [externalTasks, setExternalTasks] = useState<Record<string, TaskSummary>>({});
   const [tasksReady, setTasksReady] = useState(false);
   const [details, setDetails] = useState<Record<string, TaskDetail>>({});
   const [experts, setExperts] = useState<ExpertConfig[]>([]);
   const expertRead = useRef(0);
   const [models, setModels] = useState<LogicalModel[]>([]);
   const [taskModels, setTaskModels] = useState<TaskModelOption[] | null>(null);
+  const [modelSnapshot, setModelSnapshot] = useState<ModelPoolSnapshot | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [approvalsReady, setApprovalsReady] = useState(false);
   const approvalRead = useRef(0);
@@ -49,14 +53,63 @@ export function useWorkspace(enabled: boolean) {
   detailsRef.current = details;
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
+  const externalTasksRef = useRef(externalTasks);
+  externalTasksRef.current = externalTasks;
   /** 正在回放加载的任务：期间到达的实时事件先入缓冲，回放完成后按 seq 归并 */
   const loadingTasksRef = useRef(new Map<string, Record<string, unknown>[]>());
 
+  const patchTaskById = useCallback((taskId: string, updater: (task: TaskSummary) => TaskSummary) => {
+    setTasks((prev) => (prev.some((t) => t.id === taskId) ? prev.map((t) => (t.id === taskId ? updater(t) : t)) : prev));
+    setExternalTasks((prev) => patchExternalTask(prev, taskId, updater));
+  }, []);
+
+  const fetchTaskSummary = useCallback(async (taskId: string): Promise<TaskSummary | null> => {
+    try {
+      const single = await daemonRpc.request<TaskSummary | null>("task.get", { taskId, includeBotReview: true });
+      if (single) return single;
+    } catch {
+      // 兼容尚未重启的旧引擎（未提供 task.get）：回退用 includeGroupTasks 拉取定位
+    }
+    try {
+      const list = await daemonRpc.request<TaskSummary[]>("task.list", {
+        limit: 200,
+        includeGroupTasks: true,
+        includeBotReview: true
+      });
+      return list.find((t) => t.id === taskId) ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const refreshTasks = useCallback(async () => {
     const list = await daemonRpc.request<TaskSummary[]>("task.list", { limit: 100, includeBotReview: true });
-    setTasks(list.filter((t) => !(t as { groupId?: string | null }).groupId));
+    const mainTasks = list.filter((t) => !t.groupId);
+    setTasks(mainTasks);
     setTasksReady(true);
-  }, []);
+    const externalIds = Object.keys(externalTasksRef.current);
+    if (externalIds.length > 0) {
+      const mainIds = new Set(mainTasks.map((t) => t.id));
+      void Promise.all(
+        externalIds.map(async (id) => {
+          if (mainIds.has(id)) return [id, null] as const;
+          return [id, await fetchTaskSummary(id)] as const;
+        })
+      ).then((entries) => {
+        setExternalTasks((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [id, task] of entries) {
+            if (task) {
+              next[id] = task;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      });
+    }
+  }, [fetchTaskSummary]);
 
   const refreshExperts = useCallback(async () => {
     const version = ++expertRead.current;
@@ -117,6 +170,7 @@ export function useWorkspace(enabled: boolean) {
   }, [refreshExperts]);
 
   const applyModelSnapshot = useCallback((snap: ModelPoolSnapshot) => {
+    setModelSnapshot(snap);
     setModels(snap.logicalModels);
     setTaskModels(snap.taskModels ?? null);
   }, []);
@@ -131,6 +185,24 @@ export function useWorkspace(enabled: boolean) {
 
   const updatePersonalModel = useCallback(async (input: UpdatePersonalModelInput) => {
     applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.updatePersonal", input));
+  }, [applyModelSnapshot]);
+
+  const addModelEndpoint = useCallback(async (input: CreateEndpointInput) => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.addEndpoint", input));
+  }, [applyModelSnapshot]);
+
+  const deleteModelEndpoint = useCallback(async (endpointId: string) => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.deleteEndpoint", { endpointId }));
+  }, [applyModelSnapshot]);
+
+  const probeModelEndpoint = useCallback(async (endpointId: string) => {
+    const res = await daemonRpc.request<{ ok: boolean; latencyMs: number; message: string }>("models.probeEndpoint", { endpointId });
+    void refreshModels().catch(() => undefined);
+    return res;
+  }, [refreshModels]);
+
+  const unimportLocalModel = useCallback(async (input: UnimportLocalAgentInput) => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("local.unimportAgent", input));
   }, [applyModelSnapshot]);
 
   const loadRemoteModels = useCallback(async (input: Pick<AddPersonalModelInput, "providerType" | "baseUrl" | "apiKey">) => {
@@ -234,6 +306,23 @@ export function useWorkspace(enabled: boolean) {
     }
   }, []);
 
+  /** 按需拉取任意任务摘要（用于从群聊协作 / 任务板 / 变更页跳转打开群聊任务线程，不污染侧栏列表） */
+  const ensureTask = useCallback(async (taskId: string, seed?: TaskSummary): Promise<TaskSummary | null> => {
+    const existingMain = tasksRef.current.find((t) => t.id === taskId);
+    if (existingMain) return existingMain;
+    if (seed && !externalTasksRef.current[taskId]) {
+      setExternalTasks((prev) => (prev[taskId] ? prev : { ...prev, [taskId]: seed }));
+    }
+    const fetched = await fetchTaskSummary(taskId);
+    if (fetched) {
+      if (fetched.groupId || !tasksRef.current.some((t) => t.id === taskId)) {
+        setExternalTasks((prev) => ({ ...prev, [taskId]: fetched }));
+      }
+      return fetched;
+    }
+    return externalTasksRef.current[taskId] ?? seed ?? null;
+  }, [fetchTaskSummary]);
+
   useEffect(() => {
     if (!enabled) return;
 
@@ -309,36 +398,36 @@ export function useWorkspace(enabled: boolean) {
       }
 
       if (type === "task.queued") {
-        setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status: "queued" } : t)));
+        patchTaskById(taskId, (t) => ({ ...t, status: "queued" }));
       }
       if (type === "task.started" || type === "task.follow_up") {
-        setTasks((prev) =>
-          prev.map((t) =>
-            t.id === taskId
-              ? { ...t, returnAttemptId: undefined, status: "running", updatedAt: Date.now(), round: type === "task.follow_up" ? Number(ev.round ?? t.round) : t.round }
-              : t
-          )
-        );
+        patchTaskById(taskId, (t) => ({
+          ...t,
+          returnAttemptId: undefined,
+          status: "running",
+          updatedAt: Date.now(),
+          round: type === "task.follow_up" ? Number(ev.round ?? t.round) : t.round
+        }));
       }
       if (type === "task.finished") {
         const status = turnEndStatus(ev.status);
         setApprovals((prev) => prev.filter((a) => a.taskId !== taskId));
-        setTasks((prev) =>
-          prev.map((t) => (t.id === taskId ? { ...t, status, updatedAt: Date.now() } : t))
-        );
+        patchTaskById(taskId, (t) => ({ ...t, status, updatedAt: Date.now() }));
       }
       if (type === "task.model_selected") {
-        setTasks((prev) => prev.map((t) => t.id === taskId
-          ? { ...t, modelName: String(ev.modelName), modelSource: ev.modelSource as TaskSummary["modelSource"] }
-          : t));
+        patchTaskById(taskId, (t) => ({
+          ...t,
+          modelName: String(ev.modelName),
+          modelSource: ev.modelSource as TaskSummary["modelSource"]
+        }));
       }
       if (type === "task.renamed") {
         const nextTitle = typeof ev.title === "string" ? ev.title.trim() || null : null;
-        setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, title: nextTitle } : t)));
+        patchTaskById(taskId, (t) => ({ ...t, title: nextTitle }));
       }
       if (type === "worktree.applied" || type === "worktree.discarded") {
         const worktreeState = type === "worktree.applied" ? "applied" : "discarded";
-        setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, worktreeState } : t)));
+        patchTaskById(taskId, (t) => ({ ...t, worktreeState }));
       }
       // 其他端（Web / CLI / 手机）派发的新任务：补拉列表
       if (type === "dag.plan_created" && !tasksRef.current.some((t) => t.id === taskId)) {
@@ -373,7 +462,7 @@ export function useWorkspace(enabled: boolean) {
       window.clearInterval(modelsTimer);
       loadingTasksRef.current.clear();
     };
-  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories, ensureDetail]);
+  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories, ensureDetail, patchTaskById]);
 
   const startTask = useCallback(
     async (params: {
@@ -443,7 +532,7 @@ export function useWorkspace(enabled: boolean) {
       prompt: string,
       options: { expertId?: string; botId?: string; skillIds?: string[]; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }
     ): Promise<{ queued: boolean; round?: number; position?: number; steered?: boolean }> => {
-      const task = tasksRef.current.find(t => t.id === taskId);
+      const task = tasksRef.current.find(t => t.id === taskId) ?? externalTasksRef.current[taskId];
       const returnAttemptId = task?.status === "completed" ? task.returnAttemptId : undefined;
       const res = await daemonRpc.request<
         Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & {
@@ -466,18 +555,24 @@ export function useWorkspace(enabled: boolean) {
         modelChoice: options.modelChoice,
         attachmentIds: options.attachmentIds
       });
-      if (res.queued || res.forwarded) return { queued: true, position: res.position ?? 1, steered: res.steered };
-      setTasks((prev) =>
-        prev.map((t) =>
-          t.id === taskId
-            ? { ...t, status: res.status === "queued" ? "queued" : "running", round: res.round ?? t.round, updatedAt: Date.now(),
-                modelChoice: res.modelChoice, modelName: res.modelName, modelSource: res.modelSource }
-            : t
-        )
-      );
+      if (res.queued || res.forwarded) {
+        if (res.forwarded && task && task.status !== "running" && task.status !== "queued") {
+          patchTaskById(taskId, (t) => ({ ...t, status: "running", updatedAt: Date.now() }));
+        }
+        return { queued: true, position: res.position ?? 1, steered: res.steered };
+      }
+      patchTaskById(taskId, (t) => ({
+        ...t,
+        status: res.status === "queued" ? "queued" : "running",
+        round: res.round ?? t.round,
+        updatedAt: Date.now(),
+        modelChoice: res.modelChoice,
+        modelName: res.modelName,
+        modelSource: res.modelSource
+      }));
       return { queued: false, round: res.round };
     },
-    []
+    [patchTaskById]
   );
 
   const cancelTask = useCallback(async (taskId: string) => {
@@ -491,16 +586,16 @@ export function useWorkspace(enabled: boolean) {
   const applyWorktree = useCallback(async (taskId: string) => {
     const res = await daemonRpc.request<{ applied: boolean; changedFiles: number; message: string }>("worktree.apply", { taskId });
     if (res.applied) {
-      setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, worktreeState: "applied" } : t)));
+      patchTaskById(taskId, (t) => ({ ...t, worktreeState: "applied" }));
     }
     return res;
-  }, []);
+  }, [patchTaskById]);
 
   const discardWorktree = useCallback(async (taskId: string) => {
     const res = await daemonRpc.request<{ discarded: boolean }>("worktree.discard", { taskId });
-    setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, worktreeState: "discarded" } : t)));
+    patchTaskById(taskId, (t) => ({ ...t, worktreeState: "discarded" }));
     return res;
-  }, []);
+  }, [patchTaskById]);
 
   /** content：逐块接受时把合并后的最终内容交给引擎（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的行级批注 */
   const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string, feedback?: string) => {
@@ -593,6 +688,7 @@ export function useWorkspace(enabled: boolean) {
   return {
     connState,
     tasks,
+    externalTasks,
     details,
     experts,
     saveExpert,
@@ -604,8 +700,13 @@ export function useWorkspace(enabled: boolean) {
     importExperts,
     models,
     taskModels,
+    modelSnapshot,
     addPersonalModel,
     updatePersonalModel,
+    addModelEndpoint,
+    deleteModelEndpoint,
+    probeModelEndpoint,
+    unimportLocalModel,
     loadRemoteModels,
     toggleModel,
     approvals,
@@ -621,6 +722,7 @@ export function useWorkspace(enabled: boolean) {
     loading,
     error,
     ensureDetail,
+    ensureTask,
     startTask,
     followUp,
     cancelTask,

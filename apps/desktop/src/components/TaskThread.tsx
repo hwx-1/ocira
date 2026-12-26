@@ -5,6 +5,7 @@ import { useI18n } from "../lib/i18n";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
@@ -97,6 +98,10 @@ interface TaskThreadProps {
   onToggleExecution: () => void;
   /** 在右侧展开执行视图，并可选聚焦到某个任务节点 */
   onOpenExecution?: (nodeId?: string) => void;
+  /** 群聊任务跳转查看时提供返回群聊入口与来源标识 */
+  backLabel?: string;
+  onBack?: () => void;
+  sourceLabel?: string;
   composer: React.ReactNode;
 }
 
@@ -199,6 +204,9 @@ export function TaskThread(props: TaskThreadProps) {
     executionPanel,
     onToggleExecution,
     onOpenExecution,
+    backLabel,
+    onBack,
+    sourceLabel,
     composer
   } = props;
 
@@ -410,6 +418,22 @@ export function TaskThread(props: TaskThreadProps) {
   return (
     <div className="@container/thread flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
       <header data-thread-header className="flex h-12 min-w-0 shrink-0 items-center gap-1 px-2 @min-[480px]/thread:gap-2 @min-[480px]/thread:px-4">
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-subtle px-2 py-1 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+            title={backLabel || "返回群聊"}
+          >
+            <ArrowLeft size={12} aria-hidden />
+            <span className="max-w-[120px] truncate">{backLabel || "返回群聊"}</span>
+          </button>
+        )}
+        {sourceLabel && (
+          <span className="hidden shrink-0 rounded-full bg-blue/10 px-2 py-0.5 text-[11px] font-medium text-blue @min-[540px]/thread:inline">
+            {sourceLabel}
+          </span>
+        )}
         <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={task.prompt}>
           {displayTaskTitle(task)}
         </span>

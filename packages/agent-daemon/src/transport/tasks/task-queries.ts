@@ -49,6 +49,28 @@ export class TaskQueries {
       const receipt = await reviewBotResult();
       reply(receipt);
     },
+    "task.get": ({ params, remote, reply }) => {
+      const taskId = String(params.taskId || "").trim();
+      if (!taskId) throw new Error("task.get 必须提供 taskId");
+      const row = daemonDb.getTask(taskId) as (TaskRow & { attachmentIdsJson?: string | null }) | undefined;
+      if (!row) {
+        reply(null);
+        return;
+      }
+      const desktopReview = params.includeBotReview === true && !remote;
+      const execution = daemonDb.getTaskRound(row.id, row.round);
+      const { attachmentIdsJson, extraRootsJson, ...rest } = row;
+      reply({
+        ...rest,
+        ...(desktopReview && { returnAttemptId: currentReturnAttempt(row) }),
+        requirePlanApproval: Boolean(row.requirePlanApproval),
+        attachmentIds: attachmentIdsJson ? (JSON.parse(attachmentIdsJson) as string[]) : [],
+        extraRoots: extraRootsJson ? (JSON.parse(extraRootsJson) as string[]) : [],
+        modelChoice: execution?.modelChoice,
+        modelName: execution?.modelSelection?.displayName,
+        modelSource: execution?.modelSelection?.source
+      });
+    },
     "task.list": ({ params, remote, mobileReviewRows, reply }) => {
       const includeReviews = params.includeBotReview === true && !params.archived;
       const desktopReview = includeReviews && !remote;
