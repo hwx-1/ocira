@@ -1,3 +1,4 @@
+import { platformFetch } from "./platform-network.js";
 import { z } from "zod";
 import type { PlatformQuota, ModelCapability } from "@myagent/protocol-sdk";
 
@@ -36,7 +37,7 @@ export class PlatformExpired extends Error {
 
 /** OpenAI-compatible model discovery never sends a chat or any workspace content. */
 export async function listKeyModels(base: string, token: string) {
-  const response = await fetch(base + "/models", {
+  const response = await platformFetch(base + "/models", {
     headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(20_000), redirect: "error"
   }).catch(() => { throw new Error("无法连接模型平台，请检查网络和接口地址"); });
   if (response.status === 401) throw new PlatformExpired(true);
@@ -73,7 +74,7 @@ export function requestHeaders(token?: string, corpId?: string): Headers {
 export async function sdk<T extends z.ZodTypeAny>(
   origin: string, path: string, schema: T, options: { token?: string; corpId?: string; body?: object } = {}
 ): Promise<z.output<T>> {
-  const response = await fetch(origin + "/sdk/v1/" + path, {
+  const response = await platformFetch(origin + "/sdk/v1/" + path, {
     headers: requestHeaders(options.token, options.corpId),
     method: options.body ? "POST" : "GET", body: options.body ? JSON.stringify(options.body) : undefined,
     signal: AbortSignal.timeout(15_000), redirect: "error"

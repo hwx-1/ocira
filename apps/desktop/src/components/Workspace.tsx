@@ -149,7 +149,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [modelDraft, setModelDraft] = useState<{ taskId: string | null; modelId: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
+  const [panel, setPanel] = useState<"experts" | "models" | "platform" | "plugins" | "memory" | "bots" | null>(null);
   const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes">("tasks");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [projectArchive, setProjectArchive] = useState<{ path: string } | null>(null);
@@ -1012,7 +1012,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       busy: approvalBusy, resolve: handleResolve, cancel: ws.cancelTask, ensureDetail: ws.ensureDetail
     }}>
     <div ref={shellRow} className="flex h-full min-h-0 overflow-hidden">
-      {ws.connState === "open" && panel !== "models" && <PlatformNotice key={session?.user.id} openModels={() => setPanel("models")} />}
+      {ws.connState === "open" && panel !== "models" && panel !== "platform" && <PlatformNotice key={session?.user.id} openModels={() => setPanel("platform")} />}
       <div ref={sidebarFrame} className="flex h-full shrink-0">
       <Sidebar
         tasks={ws.tasks}
@@ -1282,9 +1282,10 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           />
         </DeferredWorkspaceView>
       )}
-      {panel === "models" && (
+      {(panel === "models" || panel === "platform") && (
         <DeferredWorkspaceView onClose={() => setPanel(null)}>
           <ModelsModal
+            initialTab={panel === "platform" ? "platform" : "catalog"}
             models={ws.models}
             taskModels={ws.taskModels}
             snapshot={ws.modelSnapshot}

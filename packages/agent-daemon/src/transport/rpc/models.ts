@@ -9,10 +9,12 @@ export class ModelRpc {
   }
 
   readonly routes: RpcRoutes = {
-    ...routeGroup(["platform.status", "platform.connectKey", "platform.rename", "platform.begin", "platform.complete", "platform.refresh", "platform.logout"],
+    ...routeGroup(["platform.status", "platform.configure", "platform.forget", "platform.connectKey", "platform.rename", "platform.begin", "platform.complete", "platform.refresh", "platform.logout"],
       async ({ method, params, reply, stdio, remote }) => {
         if (!stdio || remote) throw new Error("仅允许本机桌面端管理平台账号");
         const connection = modelPool.platform;
+        if (method === "platform.configure") return reply(connection.configure(params));
+        if (method === "platform.forget") return reply(await connection.forget());
         if (method === "platform.connectKey") return reply(await connection.connectKey(params));
         if (method === "platform.rename") return reply(await connection.rename(params.platformName));
         if (method === "platform.begin") return reply(await connection.begin(params));

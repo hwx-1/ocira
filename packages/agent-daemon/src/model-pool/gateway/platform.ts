@@ -1,8 +1,9 @@
+import { platformFetch } from "./platform-network.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PlatformChoice, PlatformProfile, PlatformStatus } from "@myagent/protocol-sdk";
 import { PlatformExpired, httpsOrigin, parseModels, quotaSchema, requestHeaders, sdk, platformName, compatibleBase, listKeyModels } from "./platform-api.js";
-import { PlatformSessionStore, type SavedPlatformSession } from "./platform-store.js";
+import { parsePlatformProfile, PlatformSessionStore, type SavedPlatformSession } from "./platform-store.js";
 import type { ModelPoolState } from "./state.js";
 
 interface Pending extends PlatformProfile {
@@ -46,13 +47,15 @@ export class PlatformConnection {
   private requiresLogin = false;
 
   constructor(private pool: ModelPoolState, private owner: () => string,
-    private store: Pick<PlatformSessionStore, "read" | "save" | "remove"> = new PlatformSessionStore()) {}
+    private store: Pick<PlatformSessionStore, "read" | "save" | "remove" | "readProfile" | "writeProfile"> = new PlatformSessionStore()) {}
 
   private async persist(session: Session) {
     const { owner, token, corpId, accountRef } = session;
     try {
       if (!owner) throw new Error();
       await this.store.save(owner, { ...publicProfile(session), token, corpId, accountRef });
+      if (this.session !== session) return;
+      this.store.writeProfile(owner, publicProfile(session));
       if (this.session === session) this.storageWarning = undefined;
     } catch {
       if (this.session === session) this.storageWarning = "未能保存平台登录，请检查系统凭据存储。当前会话仍可使用。";
@@ -68,12 +71,14 @@ export class PlatformConnection {
   }
 
   private async load(owner: string, revision: number) {
+    try { this.defaults = this.store.readProfile(owner); }
+    catch { this.error = "平台配置无法读取，请重新配置。"; }
     let saved: SavedPlatformSession | undefined;
     try {
       saved = await this.store.read(owner);
     } catch {
       if (revision === this.generation && owner === this.owner()) {
-        this.storageWarning = "无法读取已保存的平台登录，请解锁系统凭据存储后重试。";
+        this.storageWarning = "无法读取已保存的平台登录。请允许 Ocira 访问系统凭据后重试，或移除旧配置再重新连接。";
       }
       return;
     }
@@ -134,6 +139,34 @@ export class PlatformConnection {
     };
     const { organizations, corpId, member, quota } = this.session;
     return { linked: true, ...publicProfile(this.session), organizations, corpId, member, quota, ...flags };
+  }
+
+  configure(input: Record<string, unknown>) {
+    this.checkOwner();
+    if (this.session) throw new Error("更改连接方式或站点前，请先退出当前平台账号");
+    const profile = parsePlatformProfile(input);
+    if (!this.activeOwner) throw new Error("请先登录 Ocira");
+    try { this.store.writeProfile(this.activeOwner, profile); }
+    catch { throw new Error("未能保存平台配置，请检查本机数据目录"); }
+    ++this.generation;
+    this.pending = undefined;
+    this.defaults = profile;
+    this.error = undefined;
+    this.requiresLogin = false;
+    this.onChange?.();
+    return this.status();
+  }
+
+  async forget() {
+    this.checkOwner();
+    const owner = this.activeOwner;
+    if (owner) {
+      try { this.store.writeProfile(owner); }
+      catch { throw new Error("未能移除平台配置，请检查本机数据目录"); }
+    }
+    this.defaults = undefined;
+    await this.logout();
+    return this.status();
   }
 
   async rename(raw: unknown) {
@@ -343,7 +376,7 @@ export class PlatformConnection {
       ? { "Content-Type": "application/json", Authorization: "Bearer " + session.token }
       : requestHeaders(session.token, session.corpId);
     const path = keyed ? "/chat/completions" : "/sdk/v1/messages";
-    const response = await fetch(session.apiOrigin + path, {
+    const response = await platformFetch(session.apiOrigin + path, {
       method: "POST", headers, body: init?.body, redirect: "error",
       signal: init?.signal ? AbortSignal.any([scope.signal, init.signal]) : scope.signal
     });

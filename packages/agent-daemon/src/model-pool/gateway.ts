@@ -33,7 +33,7 @@ export class ModelPoolGateway {
   private readonly state = new ModelPoolState();
   readonly platform: PlatformConnection;
 
-  constructor(platformStore?: Pick<PlatformSessionStore, "read" | "save" | "remove">) {
+  constructor(platformStore?: Pick<PlatformSessionStore, "read" | "save" | "remove" | "readProfile" | "writeProfile">) {
     this.platform = new PlatformConnection(this.state, () => {
       const { cloudUrl, userId } = cloudSession.status();
       return userId ? JSON.stringify([cloudUrl, userId]) : "";

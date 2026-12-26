@@ -98,6 +98,30 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
+      - name: Verify packaged macOS engine signature
+        if: runner.os == 'macOS'
+        env:
+          TAURI_ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          MAC_TARGET: ${{ matrix.sidecarTarget }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, tarfile, tempfile
+          paths = json.loads(os.environ.get("TAURI_ARTIFACT_PATHS") or "[]")
+          packages = [p for p in paths if p.endswith(".app.tar.gz") and pathlib.Path(p).is_file()]
+          if not packages:
+              root = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "apps/desktop/src-tauri/target")
+              packages = list((root / os.environ["MAC_TARGET"] / "release/bundle/macos").glob("*.app.tar.gz"))
+          if not packages:
+              raise SystemExit("No macOS update archive to verify")
+          for path in packages:
+              with tarfile.open(path) as package, tempfile.TemporaryDirectory() as directory:
+                  engine = next(m for m in package if m.isfile() and m.name.endswith(".app/Contents/MacOS/agent-daemon"))
+                  target = pathlib.Path(directory, "agent-daemon")
+                  target.write_bytes(package.extractfile(engine).read())
+                  target.chmod(0o755)
+                  subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(target)], check=True)
+          PY
+
       - name: Exercise installed Windows app, sidecar and crash recovery
         if: runner.os == 'Windows'
         timeout-minutes: 10

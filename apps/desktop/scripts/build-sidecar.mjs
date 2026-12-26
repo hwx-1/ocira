@@ -73,6 +73,13 @@ function compileOne(triple) {
     const arch = triple.startsWith("aarch64-") ? "arm64" : "x86_64";
     // Xcode 26 treats all trailing arguments to -verify_arch as architecture names.
     execFileSync("lipo", [outputFile, "-verify_arch", arch], { stdio: "inherit" });
+    // Bun can leave the signature of its *unmodified* Intel runtime on the compiled
+    // executable. macOS silently rejects Keychain access for such invalid clients.
+    // Sign the actual bytes before bundling. A Developer ID bundle build may re-sign later.
+    execFileSync("/usr/bin/codesign", [
+      "--force", "--sign", "-", "--timestamp=none", "--identifier", "com.myagent.desktop.agent-daemon", outputFile
+    ], { stdio: "inherit" });
+    execFileSync("/usr/bin/codesign", ["--verify", "--strict", outputFile], { stdio: "inherit" });
   }
   return outputFile;
 }

@@ -29,7 +29,7 @@ import {
   type ModelCatalogItem
 } from "./model-pool-view";
 
-export type ModelPoolTab = "catalog" | "local" | "channels";
+export type ModelPoolTab = "catalog" | "platform" | "local" | "channels";
 
 export interface ModelsModalProps {
   models: LogicalModel[];
@@ -76,6 +76,7 @@ export function ModelsModal({
 }: ModelsModalProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<ModelPoolTab>(initialTab);
+  const [openedPlatform, setOpenedPlatform] = useState(initialTab === "platform");
   const [filters, setFilters] = useState<ModelCatalogFilters>(DEFAULT_MODEL_FILTERS);
   const [requestedKey, setRequestedKey] = useState<string | null>(null);
   const [mobileDetail, setMobileDetail] = useState(false);
@@ -314,7 +315,7 @@ export function ModelsModal({
           </div>
         </header>
 
-        {/* 三标签视图切换条 */}
+        {/* 模型池视图切换 */}
         <div
           role="tablist"
           aria-label={t("models.title")}
@@ -323,6 +324,7 @@ export function ModelsModal({
           {(
             [
               { id: "catalog" as const, label: t("models.tab.catalog"), badge: stats.total - stats.hidden },
+              ...(showPlatform ? [{ id: "platform" as const, label: t("platform.account"), badge: platformCount }] : []),
               { id: "local" as const, label: t("models.tab.local"), badge: stats.localImported },
               {
                 id: "channels" as const,
@@ -341,6 +343,7 @@ export function ModelsModal({
                 aria-selected={active}
                 onClick={() => {
                   setTab(entry.id);
+                  if (entry.id === "platform") setOpenedPlatform(true);
                   if (entry.id !== "catalog") setForm(null);
                   setError(null);
                 }}
@@ -390,9 +393,9 @@ export function ModelsModal({
           </div>
         )}
 
-        {/* Keep account state when users change tabs or filter the model list. */}
-        {showPlatform && (
-          <div hidden={tab !== "catalog"} className="shrink-0 border-b border-line/60 bg-subtle/30 px-4 pt-2.5 pb-1 sm:px-5">
+        {/* Load on demand. Keep an in-progress authorization when switching tabs. */}
+        {showPlatform && openedPlatform && (
+          <div hidden={tab !== "platform"} className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
             <PlatformAccount count={platformCount} connected={connected} />
           </div>
         )}

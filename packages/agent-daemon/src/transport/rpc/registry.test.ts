@@ -73,7 +73,7 @@ it("checks Bot ownership before reading a run or changing a session", async () =
 it("limits Platform account management to the local desktop transport", async () => {
   const runtime = createTestRuntime();
   const reply = vi.fn();
-  for (const method of ["platform.status", "platform.connectKey", "platform.rename", "platform.begin", "platform.complete", "platform.refresh", "platform.logout"] as const) {
+  for (const method of ["platform.status", "platform.configure", "platform.forget", "platform.connectKey", "platform.rename", "platform.begin", "platform.complete", "platform.refresh", "platform.logout"] as const) {
     for (const remote of [true, false]) {
       await expect(runtime.routes.get(method)!({
         method, params: {}, ws: {} as WebSocket, remote, stdio: false, localClient: !remote,

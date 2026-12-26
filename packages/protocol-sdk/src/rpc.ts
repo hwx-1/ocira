@@ -195,6 +195,8 @@ export const RpcRequestSchema = z.object({
     "experts.import",
     "experts.route",
     "platform.status",
+    "platform.configure",
+    "platform.forget",
     "platform.connectKey",
     "platform.rename",
     "platform.begin",

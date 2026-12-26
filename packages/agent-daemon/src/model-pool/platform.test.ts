@@ -223,11 +223,42 @@ describe("Platform desktop persistence", () => {
   beforeEach(() => { mocks.userId = "owner"; vault = mockStorage(); });
   afterEach(() => { vi.unstubAllGlobals(); vault.clean(); });
 
+  it("saves an unlinked profile without networking or credentials, scopes it by account and removes it on request", async () => {
+    const first = fixture(vault.store);
+    const config = { platformName: "Studio", authMethod: "apiKey", apiOrigin: "https://studio.example", apiKey: "not-a-real-key" };
+    expect(first.pool.platform.configure(config)).toMatchObject({ linked: false, apiOrigin: "https://studio.example/v1" });
+    expect(first.http).not.toHaveBeenCalled();
+    expect(vault.entries.size).toBe(0);
+    const files = readdirSync(vault.home);
+    expect(files).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(vault.home, files[0]), "utf8"))).toEqual({
+      platformName: "Studio", authMethod: "apiKey", apiOrigin: "https://studio.example/v1", webOrigin: ""
+    });
+    mocks.userId = "different";
+    const other = fixture(vault.store);
+    await other.pool.platform.restore();
+    expect(other.pool.platform.status().platformName).toBe("");
+    mocks.userId = "owner";
+    const next = fixture(vault.store);
+    await next.pool.platform.restore();
+    expect(next.pool.platform.status()).toMatchObject({ linked: false, platformName: "Studio", authMethod: "apiKey" });
+    expect(next.http).not.toHaveBeenCalled();
+    expect(next.pool.platform.configure(origins)).toMatchObject(origins);
+    await next.login();
+    expect(() => next.pool.platform.configure(config)).toThrow("退出");
+    await next.pool.platform.logout();
+    const signedOut = fixture(vault.store);
+    await signedOut.pool.platform.restore();
+    expect(signedOut.pool.platform.status()).toMatchObject({ ...origins, linked: false });
+    expect((await signedOut.pool.platform.forget()).platformName).toBe("");
+    expect(readdirSync(vault.home)).toHaveLength(0);
+  });
+
   it("restores pre-profile Lark credentials and lets users rename without changing task and Bot IDs", async () => {
     const first = fixture(vault.store);
     await first.login();
     const previous = first.options()[0].id;
-    const ref = readdirSync(vault.home)[0];
+    const ref = readdirSync(vault.home).find(f => f.endsWith(".ref"))!;
     renameSync(join(vault.home, ref), join(vault.home, ref.replace(/^platform-/, "evose-")));
     const [name, value] = [...vault.entries][0];
     const record = JSON.parse(value);
@@ -262,7 +293,7 @@ describe("Platform desktop persistence", () => {
     const model = first.options()[0];
     expect(model).toMatchObject({ displayName: "Lab · chat", available: true, source: "platform" });
     expect(model.personal).toBeUndefined();
-    expect(readFileSync(join(vault.home, readdirSync(vault.home)[0]), "utf8")).not.toContain(key.apiKey);
+    expect(readFileSync(join(vault.home, readdirSync(vault.home).find(f => f.endsWith(".ref"))!), "utf8")).not.toContain(key.apiKey);
     expect(JSON.stringify([status, first.pool.getSnapshot()])).not.toContain(key.apiKey);
     await first.pool.platform.rename("My lab");
     expect(first.http).toHaveBeenCalledTimes(1);
@@ -331,7 +362,7 @@ describe("Platform desktop persistence", () => {
     first.data.organizations.push({ id: "13", name: "Team B" });
     await first.login();
     await first.pool.platform.refresh("13");
-    const [ref] = readdirSync(vault.home);
+    const ref = readdirSync(vault.home).find(f => f.endsWith(".ref"))!;
     expect(readFileSync(join(vault.home, ref), "utf8")).toMatch(/^[0-9a-f-]{36}$/);
     expect(vault.entries.size).toBe(1);
     expect(JSON.parse([...vault.entries.values()][0])).toEqual({ ...origins, token: "sample-private-token", corpId: "13" });
@@ -433,7 +464,7 @@ describe("Platform desktop persistence", () => {
     expect(status.linked).toBe(true);
     expect(status.storageWarning).toContain("未能保存");
     expect(JSON.stringify(status)).not.toContain("sample-private-token");
-    expect(readdirSync(vault.home)).toHaveLength(0);
+    expect(readdirSync(vault.home).filter(f => f.endsWith(".ref"))).toHaveLength(0);
     vault.secrets.set.mockImplementation(async ({name, value}) => { vault.entries.set(name, value); });
     expect((await first.pool.platform.refresh()).storageWarning).toBeUndefined();
     const next = fixture(vault.store);
@@ -444,7 +475,7 @@ describe("Platform desktop persistence", () => {
     vault.secrets.delete.mockRejectedValueOnce(new Error("locked"));
     await next.pool.platform.logout();
     expect(next.pool.platform.status().storageWarning).toContain("清除");
-    expect(readdirSync(vault.home)).toHaveLength(0);
+    expect(readdirSync(vault.home).filter(f => f.endsWith(".ref"))).toHaveLength(0);
     const after = fixture(vault.store);
     await after.pool.platform.restore();
     expect(after.pool.platform.status().linked).toBe(false);
@@ -490,4 +521,16 @@ it("does not let a pending catalog refresh resurrect a logged-out account", asyn
   complete(Response.json({ code: 0, data: { user: { name: "A" }, staff: { id: "82", name: "B" } } }));
   expect((await refresh).linked).toBe(false);
   expect(options()).toHaveLength(0);
+});
+
+it("respects macOS proxy exceptions, disabled proxies, PAC and local endpoints", async () => {
+  const { macProxyForSite } = await import("./gateway/platform-network.js");
+  const settings = "HTTPSEnable : 1\nHTTPSPort : 8080\nHTTPSProxy : 127.0.0.1\nExceptionsList : <array> {\n  0 : *.internal.example\n  1 : 10.0.0.0/8\n}";
+  const site = "https://api.team.example";
+  expect(macProxyForSite(site, settings)).toBe("http://127.0.0.1:8080");
+  expect(macProxyForSite(site, settings + "\nProxyAutoConfigEnable : 1")).toBeUndefined();
+  expect(macProxyForSite(site, settings.replace("Enable : 1", "Enable : 0"))).toBeUndefined();
+  for (const name of ["foo.internal.example", "localhost", "10.1.2.3", "dev.local"]) {
+    expect(macProxyForSite("https://" + name, settings)).toBeUndefined();
+  }
 });

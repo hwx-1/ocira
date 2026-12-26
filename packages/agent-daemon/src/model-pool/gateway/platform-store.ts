@@ -1,9 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import type { PlatformProfile } from "@myagent/protocol-sdk";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { daemonConfig } from "../../config.js";
 import { compatibleBase, httpsOrigin, platformName } from "./platform-api.js";
+
+/** The public profile can be saved without an active credential. Never serialize raw RPC input. */
+export function parsePlatformProfile(raw: Record<string, unknown>): PlatformProfile {
+  const authMethod = raw.authMethod;
+  if (authMethod !== "apiKey" && authMethod !== "lark") throw new Error("请选择连接方式");
+  return {
+    authMethod, platformName: platformName(raw.platformName),
+    apiOrigin: authMethod === "apiKey" ? compatibleBase(raw.apiOrigin) : httpsOrigin(raw.apiOrigin),
+    webOrigin: authMethod === "apiKey" ? "" : httpsOrigin(raw.webOrigin)
+  };
+}
 
 // Records from earlier Lark-only releases have no authMethod or user-defined label.
 const saved = z.object({
@@ -45,9 +57,32 @@ export class PlatformSessionStore {
 
   constructor(private home = daemonConfig.homeDir, private secrets = systemSecrets) {}
 
+  private scope(owner: string) {
+    return createHash("sha256").update(JSON.stringify([resolve(this.home), owner])).digest("hex");
+  }
+
+  readProfile(owner: string): PlatformProfile | undefined {
+    const path = join(this.home, "platform-" + this.scope(owner) + ".json");
+    if (!existsSync(path)) return;
+    return parsePlatformProfile(JSON.parse(readFileSync(path, "utf8")));
+  }
+
+  writeProfile(owner: string, profile?: PlatformProfile) {
+    if (!owner) throw new Error("请先登录 Ocira");
+    const path = join(this.home, "platform-" + this.scope(owner) + ".json");
+    if (!profile) return rmSync(path, { force: true });
+    const data = JSON.stringify(parsePlatformProfile({ ...profile }));
+    mkdirSync(this.home, { recursive: true, mode: 0o700 });
+    const tmp = path + "." + randomUUID();
+    try {
+      writeFileSync(tmp, data, { mode: 0o600, flag: "wx" });
+      renameSync(tmp, path);
+    } finally { rmSync(tmp, { force: true }); }
+  }
+
   private run<T>(owner: string, operation: (path: string, key: SecretKey | null, scope: string) => Promise<T>) {
     const task = this.tail.then(() => {
-      const scope = createHash("sha256").update(JSON.stringify([resolve(this.home), owner])).digest("hex");
+      const scope = this.scope(owner);
       // Respect existing keychain ACLs and references. New connections use the generic namespace.
       const legacy = join(this.home, "evose-" + scope + ".ref");
       const path = existsSync(legacy) ? legacy : join(this.home, "platform-" + scope + ".ref");

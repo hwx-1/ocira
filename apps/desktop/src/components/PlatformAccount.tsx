@@ -4,7 +4,7 @@ import { Loader2, LogOut, Plus, RefreshCw, Settings2 } from "lucide-react";
 import type { PlatformChoice, PlatformAuth, PlatformQuota, PlatformStatus } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
-import { Button, INPUT_CLASS } from "./settings/primitives";
+import { Button, DangerConfirm, INPUT_CLASS } from "./settings/primitives";
 
 const action = "oc-button oc-button--subtle shrink-0 px-2.5 py-1.5 text-xs";
 
@@ -63,7 +63,7 @@ export function suggestedWebsite(api: string) {
   } catch { return ""; }
 }
 
-type Action = "login" | "connectKey" | "rename" | "logout" | "refresh";
+type Action = "configure" | "forget" | "login" | "connectKey" | "rename" | "logout" | "refresh";
 type Run = (action: Action, params?: Record<string, string>) => Promise<void>;
 
 export function PlatformForm({ status, busy, channels, resetChannels, run, cancel }: {
@@ -83,7 +83,8 @@ export function PlatformForm({ status, busy, channels, resetChannels, run, cance
   const apiOrigin = address.trim();
   const rename = status?.linked && status.authMethod === method && status.apiOrigin === apiOrigin &&
     status.webOrigin === webOrigin && status.platformName !== platformName && !apiKey;
-  const ready = !!(platformName && apiOrigin && (rename || (keyed ? apiKey.trim() : webOrigin && (!channels.length || channelId))));
+  const configured = !!(platformName && apiOrigin && (keyed || webOrigin));
+  const ready = configured && (rename || (keyed ? !!apiKey.trim() : !channels.length || !!channelId));
   function clearAuth() {
     setChannelId("");
     setApiKey("");
@@ -144,6 +145,10 @@ export function PlatformForm({ status, busy, channels, resetChannels, run, cance
         {t(status?.linked && !rename ? "platform.switchHint" : "platform.privacy")}
       </p>
       <Button disabled={busy} onClick={cancel}>{t("platform.cancel")}</Button>
+      {!status?.linked && <Button disabled={!configured || busy || !!apiKey}
+        onClick={() => void run("configure", { platformName, apiOrigin, webOrigin, authMethod: method })}>
+        {t("platform.save")}
+      </Button>}
       <Button variant="primary" type="submit" disabled={!ready || busy}>
         {t(rename ? "platform.rename" : keyed ? "platform.verify" : "platform.login")}
       </Button>
@@ -201,6 +206,14 @@ export function PlatformAccount({ count, connected }: { count: number; connected
     setError("");
     setBusy(kind);
     try {
+      // A failed first login should not lose the settings or persist an unverified API key.
+      if (!status?.linked && (kind === "login" || kind === "connectKey") && !channels.length) {
+        const profile = await daemonRpc.request<PlatformStatus>("platform.configure", {
+          platformName: params.platformName, apiOrigin: params.apiOrigin, webOrigin: params.webOrigin ?? "",
+          authMethod: kind === "login" ? "lark" : "apiKey"
+        });
+        setStatus(profile);
+      }
       const next = kind === "login"
         ? await invoke<PlatformStatus | { channels: PlatformChoice[] }>("platform_login", { options: params })
         : await daemonRpc.request<PlatformStatus>("platform." + kind, params);
@@ -220,47 +233,60 @@ export function PlatformAccount({ count, connected }: { count: number; connected
   const corp = status?.organizations.find(item => item.id === status.corpId);
   const summary = status?.quota?.summary;
   const details = [status?.member, corp?.name].filter(Boolean).join(" · ") || status?.apiOrigin.replace(/^https:\/\//, "");
-  return <div className="-mx-1 mb-1 grid max-h-[40vh] gap-2 overflow-y-auto px-1 pb-1 text-xs leading-relaxed text-fg-muted [&_p]:m-0" aria-busy={!!busy}>
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <h3 className="m-0 max-w-[35%] truncate text-[13px] font-semibold text-fg" title={status?.platformName}>
-        {status?.platformName || t("platform.account")}
-      </h3>
-      {linked && <span className="text-fg-muted">{status.authMethod === "apiKey" ? "API Key" : "Lark"} · {t("platform.models", { count })}</span>}
-      <span className="min-w-0 flex-1 truncate" title={status?.apiOrigin}>{details || t("platform.empty")}</span>
-      {busy && connected && <span role="status" className="flex items-center gap-1">
-        <Loader2 className="motion-safe:animate-spin" size={13} />
-        {t(busy === "read" ? "platform.read" : busy === "login" ? "platform.wait" : "platform.sync")}
-      </span>}
-      {!editing && <>
-        {linked && <button type="button" className="oc-button oc-button--icon size-7" disabled={disabled}
-          title={t("platform.refresh")} aria-label={t("platform.refresh")} onClick={() => void run("refresh")}><RefreshCw size={14} /></button>}
-        <button type="button" className={action} disabled={disabled} onClick={toggle}>
-          {linked ? <Settings2 size={14} /> : <Plus size={14} />}
-          {t(linked ? "platform.manage" : status?.requiresLogin ? "platform.reauth" : "platform.configure")}
-        </button>
-        {linked && <button type="button" className="oc-button oc-button--icon size-7" disabled={disabled}
-          title={t("platform.logout")} aria-label={t("platform.logout")} onClick={() => void run("logout")}><LogOut size={14} /></button>}
+  return <div className="grid gap-4 text-xs leading-relaxed text-fg-muted [&_p]:m-0" aria-busy={!!busy}>
+    <div>
+      <h3 className="m-0 mb-1 text-sm font-semibold text-fg">{t("platform.account")}</h3>
+      <p>{t("platform.intro")}</p>
+    </div>
+    <div className="grid gap-3 rounded-xl border border-line bg-subtle/30 p-4">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h3 className="m-0 max-w-[35%] truncate text-[13px] font-semibold text-fg" title={status?.platformName}>
+          {status?.platformName || t("platform.unconfigured")}
+        </h3>
+        {status?.platformName && <span className="text-fg-muted">
+          {status.authMethod === "apiKey" ? "API Key" : "Lark"} · {linked ? t("platform.models", { count }) : t("platform.disconnected")}
+        </span>}
+        <span className="min-w-0 flex-1 truncate" title={status?.apiOrigin}>{details || t("platform.empty")}</span>
+        {busy && connected && <span role="status" className="flex items-center gap-1">
+          <Loader2 className="motion-safe:animate-spin" size={13} />
+          {t(busy === "read" ? "platform.read" : busy === "login" ? "platform.wait" : "platform.sync")}
+        </span>}
+        {!editing && <>
+          {linked && <button type="button" className="oc-button oc-button--icon size-7" disabled={disabled}
+            title={t("platform.refresh")} aria-label={t("platform.refresh")} onClick={() => void run("refresh")}><RefreshCw size={14} /></button>}
+          <button type="button" className={action} disabled={disabled} onClick={toggle}>
+            {status?.platformName ? <Settings2 size={14} /> : <Plus size={14} />}
+            {t(linked ? "platform.manage" : status?.requiresLogin ? "platform.reauth" : status?.platformName ? "platform.edit" : "platform.configure")}
+          </button>
+          {linked && <button type="button" className="oc-button oc-button--icon size-7" disabled={disabled}
+            title={t("platform.logout")} aria-label={t("platform.logout")} onClick={() => void run("logout")}><LogOut size={14} /></button>}
+        </>}
+      </div>
+      {error && <p role="alert" className="text-red">{error}</p>}
+      {status?.storageWarning && <p role="alert" className="text-amber">{status.storageWarning}{" "}
+        {!editing && <button type="button" className="underline" disabled={disabled} onClick={() => void run("refresh")}>{t("platform.retry")}</button>}
+      </p>}
+      {editing ? <PlatformForm status={status} busy={disabled} channels={channels}
+        resetChannels={() => setChannels([])} run={run} cancel={toggle} /> : linked && status.authMethod === "lark" && <>
+        {status.organizations.length > 0 && (!corp || status.organizations.length > 1) &&
+          <label className="flex items-center gap-2">
+            <span className="shrink-0">{t("platform.company")}</span>
+            <select className={INPUT_CLASS} value={status.corpId ?? ""} disabled={disabled}
+              onChange={e => void run("refresh", { corpId: e.target.value })}>
+              <option value="" disabled>{t("platform.chooseCompany")}</option>
+              {status.organizations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>}
+        {corp && <PlatformUsage quota={status.quota} />}
+        {summary && <p className="text-fg-faint">{t("platform.tokens", {
+          calls: summary.month_calls, tokens: summary.month_tokens.toLocaleString(), cost: summary.month_cost
+        })}</p>}
       </>}
     </div>
-    {error && <p role="alert" className="text-red">{error}</p>}
-    {status?.storageWarning && <p role="alert">{status.storageWarning}{" "}
-      {!editing && <button type="button" className="underline" disabled={disabled} onClick={() => void run("refresh")}>{t("platform.retry")}</button>}
-    </p>}
-    {editing ? <PlatformForm status={status} busy={disabled} channels={channels}
-      resetChannels={() => setChannels([])} run={run} cancel={toggle} /> : linked && status.authMethod === "lark" && <>
-      {status.organizations.length > 0 && (!corp || status.organizations.length > 1) &&
-        <label className="flex items-center gap-2">
-          <span className="shrink-0">{t("platform.company")}</span>
-          <select className={INPUT_CLASS} value={status.corpId ?? ""} disabled={disabled}
-            onChange={e => void run("refresh", { corpId: e.target.value })}>
-            <option value="" disabled>{t("platform.chooseCompany")}</option>
-            {status.organizations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>}
-      {corp && <PlatformUsage quota={status.quota} />}
-      {summary && <p className="text-fg-faint">{t("platform.tokens", {
-        calls: summary.month_calls, tokens: summary.month_tokens.toLocaleString(), cost: summary.month_cost
-      })}</p>}
-    </>}
+    {!editing && (status?.platformName || status?.storageWarning) && <div className="flex flex-wrap items-center justify-between gap-3">
+      <p>{t("platform.removeHint")}</p>
+      <DangerConfirm label={t("platform.remove")} confirmLabel={t("platform.removeConfirm")}
+        onConfirm={() => void run("forget")} disabled={disabled} />
+    </div>}
   </div>;
 }
