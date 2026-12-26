@@ -56,7 +56,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @myagent/protocol-sdk build
-      - run: node --test scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
+      - run: node --test scripts/diagnostics/desktop-macos.test.mjs scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
       - name: Check the static login entry budget and deferred workspace
         run: |
           pnpm --dir apps/desktop exec vite build --manifest
@@ -156,6 +156,12 @@ jobs:
         run: |
           node -e "require('node:fs').writeFileSync('src-tauri/tauri.verify.json', JSON.stringify({bundle:{createUpdaterArtifacts:false}}))"
           pnpm exec tauri build ${{ matrix.args }} --config src-tauri/tauri.verify.json
+
+      - name: Verify macOS app and engine in the mounted DMG
+        if: runner.os == 'macOS'
+        run: |
+          node --test scripts/diagnostics/desktop-macos.test.mjs
+          node scripts/diagnostics/desktop-macos.mjs ${{ matrix.sidecarTarget }} --installer-only
 
       - name: Exercise installed Windows app, sidecar and crash recovery
         if: runner.os == 'Windows'

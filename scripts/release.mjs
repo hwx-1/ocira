@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { verifyMacBundles } from "./diagnostics/desktop-macos.mjs";
 import { desktopPackage } from "./desktop-artifacts.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -89,22 +90,18 @@ try {
 } catch {
   /* 无残留则忽略 */
 }
-run(`node_modules/.bin/tauri build --bundles app`, { cwd: DESKTOP, env: signEnv });
-// DMG 仅用于全新安装分发；macOS 偶发镜像卸载竞态导致打包失败，不阻断更新通道发布
-try {
-  run(`node_modules/.bin/tauri build --bundles dmg`, { cwd: DESKTOP, env: signEnv });
-} catch {
-  console.warn("[release] DMG 打包失败（不影响应用内更新通道），本次跳过 dmg 资产");
-}
+// 同一次打包生成安装镜像和更新包，避免混入上一次构建留下的 DMG。
+run(`node_modules/.bin/tauri build --bundles app,dmg`, { cwd: DESKTOP, env: signEnv });
 
 // 4. 收集产物
-const bundleDir = path.join(TAURI, "target/release/bundle");
+const bundleDir = path.join(process.env.CARGO_TARGET_DIR || path.join(TAURI, "target"), "release/bundle");
 const hostTriple = execSync("rustc -vV", { encoding: "utf8" }).match(/host:\s+(\S+)/)[1];
 const platformKey = hostTriple.startsWith("aarch64-apple") ? "darwin-aarch64" : hostTriple.startsWith("x86_64-apple") ? "darwin-x86_64" : null;
 if (!platformKey) {
   console.error(`[release] 当前 host ${hostTriple} 暂不支持发布（仅 macOS）`);
   process.exit(1);
 }
+await verifyMacBundles(bundleDir, hostTriple, version);
 const macosDir = path.join(bundleDir, "macos");
 const tar = path.join(macosDir, "Ocira.app.tar.gz");
 const sig = `${tar}.sig`;
@@ -119,8 +116,8 @@ const outDir = path.join(ROOT, "release", tag);
 fs.mkdirSync(outDir, { recursive: true });
 fs.copyFileSync(tar, path.join(outDir, "Ocira.app.tar.gz"));
 fs.copyFileSync(sig, path.join(outDir, "Ocira.app.tar.gz.sig"));
-const dmgAsset = fs.existsSync(dmg) ? path.join(outDir, installer) : null;
-if (dmgAsset) fs.copyFileSync(dmg, dmgAsset);
+const dmgAsset = path.join(outDir, installer);
+fs.copyFileSync(dmg, dmgAsset);
 
 // 5. latest.json（Tauri updater 端点 manifest）
 const manifest = {
@@ -146,7 +143,7 @@ if (!flag("--no-publish")) {
     process.exit(1);
   }
   const ghEnv = { ...process.env, GH_TOKEN: token };
-  const assets = [path.join(outDir, "Ocira.app.tar.gz"), path.join(outDir, "Ocira.app.tar.gz.sig"), path.join(outDir, "latest.json"), ...(dmgAsset ? [dmgAsset] : [])];
+  const assets = [path.join(outDir, "Ocira.app.tar.gz"), path.join(outDir, "Ocira.app.tar.gz.sig"), path.join(outDir, "latest.json"), dmgAsset];
   const exists = execSync(`gh release view ${tag} --repo ${REPO} >/dev/null 2>&1 && echo yes || echo no`, { encoding: "utf8", env: ghEnv }).trim();
   if (exists === "yes") {
     run(`gh release upload ${tag} --repo ${REPO} --clobber ${assets.map((a) => `"${a}"`).join(" ")}`, { env: ghEnv });

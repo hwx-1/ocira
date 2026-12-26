@@ -83,31 +83,36 @@ jobs:
           SIDECAR_TARGET: ${{ matrix.target }}
         run: pnpm build:sidecar
 
+      # With no Apple identity, Tauri still seals the entire .app before creating either artifact.
       - name: Build installer and signed updater
+        if: runner.os != 'macOS' || vars.APPLE_SIGNING_IDENTITY == ''
         working-directory: apps/desktop
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: pnpm exec tauri build ${{ matrix.args }}
 
-      - name: Verify packaged macOS engine signature
-        if: runner.os == 'macOS'
+      - name: Build, sign and notarize with Apple Developer ID
+        if: runner.os == 'macOS' && vars.APPLE_SIGNING_IDENTITY != ''
+        working-directory: apps/desktop
         env:
-          MAC_TARGET: ${{ matrix.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          python3 - <<'PY'
-          import os, pathlib, subprocess, tarfile, tempfile
-          root = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "apps/desktop/src-tauri/target")
-          archive = root / os.environ["MAC_TARGET"] / "release/bundle/macos/Ocira.app.tar.gz"
-          arch = "arm64" if os.environ["MAC_TARGET"].startswith("aarch64-") else "x86_64"
-          with tarfile.open(archive) as package, tempfile.TemporaryDirectory() as directory:
-              engine = next(m for m in package if m.isfile() and m.name.endswith(".app/Contents/MacOS/agent-daemon"))
-              target = pathlib.Path(directory, "agent-daemon")
-              target.write_bytes(package.extractfile(engine).read())
-              target.chmod(0o755)
-              subprocess.run(["lipo", str(target), "-verify_arch", arch], check=True)
-              subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(target)], check=True)
-          PY
+          for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!key}" ]]; then echo "::error::Missing $key for Developer ID release"; exit 1; fi
+          done
+          pnpm exec tauri build ${{ matrix.args }}
+
+      - name: Verify macOS app, engine and updater against the mounted DMG
+        if: runner.os == 'macOS'
+        run: node scripts/diagnostics/desktop-macos.mjs ${{ matrix.target }} ${{ vars.APPLE_SIGNING_IDENTITY != '' && '--developer-id' || '' }}
 
       - name: Exercise installed Windows app, sidecar and crash recovery
         if: runner.os == 'Windows'

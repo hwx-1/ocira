@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyMacBundles } from "../../../scripts/diagnostics/desktop-macos.mjs";
 import { labelInstaller } from "../../../scripts/desktop-artifacts.mjs";
 
 // 本地打包安装包：先编译 sidecar，再执行 tauri build。
@@ -35,5 +36,9 @@ const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: 
 if (["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"].includes(host)) {
   const { version } = JSON.parse(fs.readFileSync(path.join(desktopDir, "src-tauri/tauri.conf.json"), "utf8"));
   const targetDir = env.CARGO_TARGET_DIR || path.join(desktopDir, "src-tauri/target");
-  labelInstaller(path.join(targetDir, "release/bundle"), host, version);
+  const bundleDir = path.join(targetDir, "release/bundle");
+  if (host.endsWith("-apple-darwin")) {
+    await verifyMacBundles(bundleDir, host, version);
+  }
+  labelInstaller(bundleDir, host, version);
 }

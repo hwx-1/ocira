@@ -20,6 +20,8 @@ Ocira 把对话、代码编辑、终端和 Git 工作树放在同一个项目里
 
 Mac 在苹果菜单 → 关于本机查看芯片或处理器。Windows 在设置 → 系统 → 系统信息查看系统类型。目前没有 32 位 x86 安装包。
 
+**Mac 首次打开**　当前默认构建采用本地签名，未经过 Apple 公证。如果提示无法验证开发者，请先核对来源及 [GitHub Release](https://github.com/hwx-1/ocira/releases/latest) 中的 SHA-256，然后按 [Apple 官方指引](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」确认。若提示「已损坏」或摘要不匹配，请停止安装并反馈版本号和芯片型号。无需关闭系统安全保护。
+
 1. **安装并登录。** 在 [Releases](https://github.com/hwx-1/ocira/releases/latest) 选择对应的 `.dmg` 或 `-setup.exe`。安装包自带执行引擎，无需另装 Node.js、Bun 或启动服务。桌面端通过系统浏览器登录，入口取决于网关启用的 GitHub 或 Google 授权。
 2. **添加一个项目。** 首次进入可从 VS Code、Cursor 或 Codex 迁移，也可以跳过。在侧栏「项目」旁点 **+**，先选一个已有提交、工作区干净的 Git 仓库。
 3. **选择模型。** 在「新建任务」的模型选择器中选择可用模型。没有合适的模型时，点「管理模型 → 添加模型」，填入供应商或协议、API 地址、模型 ID 和自己的 API Key。先确认该模型支持工具调用。提交真实代码前，了解[哪些数据会离开电脑](#架构与数据边界)。
@@ -151,6 +153,17 @@ pnpm desktop:dev
 
 - **开发运行**：桌面宿主通过标准输入输出连接随应用启动的引擎，不依赖 `9527` 端口。不要再对同一数据目录启动一个独立引擎。
 - **生成安装包**：`pnpm desktop:build` 会重新编译 Sidecar 并构建 Tauri 安装包。默认还生成更新产物，需要更新签名私钥；只验证安装包时参考[无发布构建流程](./.github/workflows/verify-desktop.yml)。普通开发不需要发布私钥。
+
+<details>
+<summary>macOS 签名与发布检查</summary>
+
+Tauri 在生成 DMG 和更新包前先给引擎和应用签名。默认的 `signingIdentity: "-"` 用于校验资源完整性。更新包的 `.sig` 由独立的 Tauri 更新密钥生成。只有 Developer ID 签名及 Apple 公证可以满足站外分发的默认信任要求。
+
+在 GitHub Actions 配置 Developer ID 时，将仓库变量 `APPLE_SIGNING_IDENTITY` 设为完整的 `Developer ID Application` 身份，将 Base64 编码的证书及私钥导出文件、导出密码、Apple 账号、App 专用密码和团队 ID 分别存入 Secrets 的 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`。参考 [Tauri macOS 签名文档](https://v2.tauri.app/distribute/sign/macos/)。请勿将证书或密码提交到仓库。开启此模式后，凭据缺失、票据校验或 Gatekeeper 检查失败都会阻止上传。
+
+在 Mac 上从仓库根目录运行 `node scripts/diagnostics/desktop-macos.mjs aarch64-apple-darwin`，检查指定目标下的 DMG 与更新包。Intel 目标使用 `x86_64-apple-darwin`。仅验证安装包时加 `--installer-only`，验证正式公证时加 `--developer-id`。脚本只读挂载 DMG，检查整包签名、两份可执行文件的架构、版本和解包内容。在原生架构上还会使用临时数据目录测试引擎启动和重启。
+
+</details>
 
 ### Web 与云网关
 

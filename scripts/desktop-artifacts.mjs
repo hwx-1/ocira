@@ -80,6 +80,7 @@ export function assembleDesktopRelease(dir, repo, tag) {
   const body = [
     "## 下载安装包", "", ...links, "",
     "Mac 打开苹果菜单 → 关于本机，显示「芯片 Apple M…」选 M 系列，显示「处理器 Intel」选 Intel。", "",
+    "Mac 首次打开时，如果系统提示无法验证开发者，请先核对下载来源和发布文件的 SHA-256，再参考 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。如果提示应用已损坏，请停止安装并反馈版本号和芯片型号。", "",
     "Windows 打开设置 → 系统 → 系统信息，查看「系统类型」。仅提供 x64 版，32 位 x86 系统不支持。", "",
     "已有 Ocira 可在应用内更新。手动安装只需下载上方的 .dmg 或 .exe，无需下载 .sig、.tar.gz 或 latest.json。"
   ].join("\n");

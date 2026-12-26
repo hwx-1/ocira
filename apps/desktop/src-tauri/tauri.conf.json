@@ -59,6 +59,7 @@
       "binaries/agent-daemon"
     ],
     "macOS": {
+      "signingIdentity": "-",
       "minimumSystemVersion": "11.0",
       "infoPlist": "Info.plist"
     },
