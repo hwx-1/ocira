@@ -3,6 +3,7 @@ import type { EndpointStatusView, LogicalModel, ModelPoolSnapshot, TaskModelOpti
 import {
   DEFAULT_MODEL_FILTERS,
   buildModelCatalog,
+  canBatchProbe,
   computeModelPoolStats,
   filterModelCatalog,
   formatContextWindow,
@@ -286,4 +287,14 @@ describe("model-pool-view", () => {
     expect(selectModelByOffset(["a", "b", "c"], "b", "Home")).toBe("a");
     expect(selectModelByOffset(["a", "b", "c"], "b", "End")).toBe("c");
   });
+});
+
+it("keeps both legacy and new platform models out of billable batch probes", () => {
+  const ep = { enabled: true, providerType: "openai-compatible" as const, logicalModelId: "platform-personal" };
+  expect(canBatchProbe(ep)).toBe(true);
+  expect(canBatchProbe({ ...ep, enabled: false })).toBe(false);
+  expect(canBatchProbe({ ...ep, providerType: "official-cloud" })).toBe(false);
+  for (const prefix of ["platform-", "evose-"]) {
+    expect(canBatchProbe({ ...ep, logicalModelId: prefix + "a".repeat(24) })).toBe(false);
+  }
 });

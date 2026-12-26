@@ -60,7 +60,7 @@ interface ProviderGroup {
   labelEn: string;
   badge?: string;
   badgeTone?: "green" | "amber" | "muted";
-  kind: "local" | "byok" | "cloud" | "evose";
+  kind: "local" | "byok" | "cloud" | "platform";
   agent?: LocalAgentInfo;
   items: ModelEntry[];
 }
@@ -289,7 +289,7 @@ export function BotModelSelector({
     // 自带 Key / 已接入的其它模型
     const byokItems: ModelEntry[] = [];
     const cloudItems: ModelEntry[] = [];
-    const evoseItems: ModelEntry[] = [];
+    const platformItems: ModelEntry[] = [];
 
     for (const m of models) {
       if (coveredLogicalIds.has(m.id)) continue;
@@ -299,9 +299,9 @@ export function BotModelSelector({
       const isCloud = m.id.startsWith("cloud-") || options?.some((o) => o.source === "official");
       const available = options ? options.some((o) => o.enabled && o.available) : true;
 
-      if (options?.[0]?.source === "evose") {
-        evoseItems.push({
-          key: "evose:" + m.id, logicalModelId: m.id, label: m.displayName, iconName: options[0].actualModelName,
+      if (options?.[0]?.source === "platform") {
+        platformItems.push({
+          key: "platform:" + m.id, logicalModelId: m.id, label: m.displayName, iconName: options[0].actualModelName,
           sub: available ? options[0].actualModelName : options[0].unavailableReason, disabled: !available
         });
       } else if (isCloud) {
@@ -343,10 +343,10 @@ export function BotModelSelector({
       });
     }
 
-    if (evoseItems.length) {
+    if (platformItems.length) {
       result.push({
-        id: "evose", label: "EvoseAI", labelEn: "EvoseAI", kind: "evose",
-        badge: isEn ? "Company quota" : "企业额度", badgeTone: "green", items: evoseItems
+        id: "platform", label: "平台账号", labelEn: "Platform account", kind: "platform",
+        badge: isEn ? "Connected" : "已连接", badgeTone: "green", items: platformItems
       });
     }
     if (cloudItems.length > 0) {

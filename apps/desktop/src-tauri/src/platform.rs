@@ -9,7 +9,7 @@ use tauri::{
 };
 use tokio::sync::oneshot;
 
-const LABEL: &str = "evose-lark";
+const LABEL: &str = "platform-lark";
 const RPC_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn is_lark(url: &Url) -> bool {
@@ -30,7 +30,7 @@ fn is_callback(url: &Url, redirect: &Url) -> bool {
 }
 
 #[tauri::command]
-pub async fn evose_login(
+pub async fn platform_login(
     app: AppHandle,
     webview: Webview,
     options: Value,
@@ -42,7 +42,7 @@ pub async fn evose_login(
         let _ = existing.set_focus();
         return Err("请先完成或关闭已打开的 Lark 授权窗口".into());
     }
-    let flow = call_engine_rpc(&app, "evose.begin", options, RPC_TIMEOUT).await?;
+    let flow = call_engine_rpc(&app, "platform.begin", options, RPC_TIMEOUT).await?;
     if flow.get("channels").is_some() {
         return Ok(flow);
     }
@@ -50,19 +50,19 @@ pub async fn evose_login(
         flow[key]
             .as_str()
             .and_then(|s| Url::parse(s).ok())
-            .ok_or_else(|| "EvoseAI 授权地址无效".to_string())
+            .ok_or_else(|| "平台授权地址无效".to_string())
     };
     let start = parse("authorizeUrl")?;
     let redirect = parse("redirectUri")?;
     if !is_lark(&start) || redirect.scheme() != "https" || redirect.path() != "/login" {
-        return Err("EvoseAI 授权地址无效".into());
+        return Err("平台授权地址无效".into());
     }
 
     let (sender, receiver) = oneshot::channel::<Result<String, String>>();
     let pending = Arc::new(Mutex::new(Some(sender)));
     let navigation = pending.clone();
     let window = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::External(start))
-        .title("Ocira · 使用 Lark 登录 EvoseAI")
+        .title("Ocira · Lark 授权登录")
         // Lark hides the QR switch in its narrow mobile layout.
         .inner_size(1000., 720.)
         .center()
@@ -98,7 +98,7 @@ pub async fn evose_login(
         .map_err(|_| "Lark 登录已中断")??;
     call_engine_rpc(
         &app,
-        "evose.complete",
+        "platform.complete",
         json!({ "callback": callback }),
         RPC_TIMEOUT,
     )

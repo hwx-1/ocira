@@ -203,7 +203,7 @@ export type OfficialModelEntry = z.infer<typeof OfficialModelDirectorySchema>["d
 export interface TaskModelOption {
   id: string;
   displayName: string;
-  source: "official" | "byok" | "local" | "evose";
+  source: "official" | "byok" | "local" | "platform";
   actualModelName: string;
   /** 仅「我的模型」独立创建的通道可编辑。凭证始终留在引擎。 */
   personal?: { providerType: NonNullable<AddPersonalModelInput["providerType"]>; baseUrl: string; contextWindow?: number };

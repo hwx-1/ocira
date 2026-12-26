@@ -1,4 +1,4 @@
-// Evose extends Anthropic Messages with opaque tool-turn metadata. The stock SDK
+// Platform extends Anthropic Messages with opaque tool-turn metadata. The stock SDK
 // discards unknown tool fields and rejects replay_state_delta. Keep this state
 // within one LanguageModel adapter, never in history or the shared model pool.
 interface Block {
@@ -49,7 +49,7 @@ function restore(init: RequestInit | undefined, turns: Map<string, Turn>) {
   return { ...init, body: JSON.stringify(body) };
 }
 
-export function evoseWire(send: typeof fetch): typeof fetch {
+export function platformWire(send: typeof fetch): typeof fetch {
   const turns = new Map<string, Turn>();
   return async (url, init) => {
     const response = await send(url, restore(init, turns));

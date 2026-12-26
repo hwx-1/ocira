@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { EvoseSessionStore } from "./gateway/evose-store.js";
+import { PlatformSessionStore } from "./gateway/platform-store.js";
 import { ModelPoolGateway } from "./gateway.js";
-import { evoseWire } from "./gateway/evose-wire.js";
-import { parseModels } from "./gateway/evose-api.js";
+import { platformWire } from "./gateway/platform-wire.js";
+import { parseModels } from "./gateway/platform-api.js";
 
 const mocks = vi.hoisted(() => ({ userId: "owner", usage: vi.fn() }));
 vi.mock("../config.js", () => ({ daemonConfig: { homeDir: "/nonexistent/ocira-test" } }));
@@ -20,7 +20,7 @@ vi.mock("../system/cloud-session.js", () => ({ cloudSession: {
 vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { taskModels: () => [], routableModels: () => [] } }));
 vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ models: { hiddenIds: [] } }) } }));
 
-const origins = { apiOrigin: "https://api.test.example", webOrigin: "https://test.example" };
+const origins = { platformName: "Research", authMethod: "lark", apiOrigin: "https://api.test.example", webOrigin: "https://test.example" };
 const channel = { auth_app_id: "123", display_name: "Corp", provider: "lark" };
 const entry = { id: "45", model_id: "other/model-a", display_name: "Model A", sdk_messages_supported: true,
   properties: { context_window: { value: 32000 } }, capabilities: { tool_call: true, vision: true } };
@@ -44,18 +44,18 @@ function stream() {
 }
 
 function mockStorage() {
-  const home = mkdtempSync(join(tmpdir(), "ocira-evose-test-"));
+  const home = mkdtempSync(join(tmpdir(), "ocira-platform-test-"));
   const entries = new Map<string, string>();
   const secrets = {
     get: vi.fn(async ({ name }: { name: string }) => entries.get(name) ?? null),
     set: vi.fn(async ({ name, value }: { name: string; value: string }) => { entries.set(name, value); }),
     delete: vi.fn(async ({ name }: { name: string }) => entries.delete(name))
   };
-  const store = new EvoseSessionStore(home, () => secrets);
+  const store = new PlatformSessionStore(home, () => secrets);
   return { home, secrets, entries, store, clean: () => rmSync(home, { recursive: true, force: true }) };
 }
 
-function fixture(store?: EvoseSessionStore) {
+function fixture(store?: PlatformSessionStore) {
   const pool = new ModelPoolGateway(store);
   const data = {
     organizations: [{ id: "12", name: "Team" }], channels: [channel], quotaStatus: 200, status: 200,
@@ -94,19 +94,19 @@ function fixture(store?: EvoseSessionStore) {
   });
   vi.stubGlobal("fetch", http);
   const start = async () => {
-    const flow = await pool.evose.begin(origins);
+    const flow = await pool.platform.begin(origins);
     const state = new URL(flow.authorizeUrl!).searchParams.get("state");
     return origins.webOrigin + "/login?code=sample-code&state=" + state;
   };
-  const login = async () => pool.evose.complete(await start());
-  const options = () => pool.getSnapshot().taskModels!.filter(item => item.source === "evose");
+  const login = async () => pool.platform.complete(await start());
+  const options = () => pool.getSnapshot().taskModels!.filter(item => item.source === "platform");
   const plan = (id: string) => pool.generateStructuredWithFallback({
     preferredModelId: id, traceId: "t", expertId: "e", schema: z.object({ ready: z.boolean() }), system: "plan", prompt: "ok?"
   });
   return { data, http, pool, start, login, options, plan };
 }
 
-describe("EvoseAI desktop session", () => {
+describe("Platform desktop session", () => {
   beforeEach(() => { mocks.userId = "owner"; });
   afterEach(() => { vi.unstubAllGlobals(); });
   it("sends one isolated probe and reports the returned text and usage", async () => {
@@ -129,9 +129,9 @@ describe("EvoseAI desktop session", () => {
     expect(await login()).toMatchObject({ linked: true, member: "B", corpId: "12", quota });
     expect(data.login).toEqual([{ auth_app_id: "123", code: "sample-code", state: expect.any(String), redirect_uri: origins.webOrigin + "/login" }]);
     expect(data.calls).toHaveLength(0);
-    expect(JSON.stringify([pool.getSnapshot(), pool.evose.status()])).not.toContain("sample-private-token");
+    expect(JSON.stringify([pool.getSnapshot(), pool.platform.status()])).not.toContain("sample-private-token");
     const item = options()[0];
-    expect(item).toMatchObject({ source: "evose", available: true, actualModelName: "other/model-a" });
+    expect(item).toMatchObject({ source: "platform", available: true, actualModelName: "other/model-a" });
     const selection = await pool.selectTaskModel({ mode: "manual", modelId: item.id }, true);
     expect(selection.strict).toBe(true);
     await expect(plan(item.logicalModelId!)).resolves.toMatchObject({ object: { ready: true } });
@@ -149,7 +149,7 @@ describe("EvoseAI desktop session", () => {
       expect(JSON.parse(String(init.body)).model).toBe(entry.model_id);
     }
     expect(http.mock.calls.every(([url]) => url.startsWith(origins.apiOrigin + "/sdk/v1/"))).toBe(true);
-    pool.evose.logout();
+    pool.platform.logout();
     expect(options()).toHaveLength(0);
     await expect(plan(item.logicalModelId!)).rejects.toThrow();
     expect(data.calls).toHaveLength(2);
@@ -157,39 +157,39 @@ describe("EvoseAI desktop session", () => {
 
   it("refuses untrusted or replayed callbacks and changed Ocira accounts", async () => {
     const { pool, start, data } = fixture();
-    await expect(pool.evose.begin({ ...origins, apiOrigin: "http://api.example" })).rejects.toThrow("HTTPS");
+    await expect(pool.platform.begin({ ...origins, apiOrigin: "http://api.example" })).rejects.toThrow("HTTPS");
     for (const change of [(s: string) => s + "&code=fake", (s: string) => s + "&state=x",
       (s: string) => s.replace("/login", "/other"), (s: string) => s.replace("test.example", "spoof.example"),
       (s: string) => s.replace("state=", "state=x"), (s: string) => s + "&error=access_denied"]) {
       const callback = await start();
-      await expect(pool.evose.complete(change(callback))).rejects.toThrow();
-      await expect(pool.evose.complete(callback)).rejects.toThrow();
+      await expect(pool.platform.complete(change(callback))).rejects.toThrow();
+      await expect(pool.platform.complete(callback)).rejects.toThrow();
     }
     const callback = await start();
     mocks.userId = "owner2";
-    await expect(pool.evose.complete(callback)).rejects.toThrow();
+    await expect(pool.platform.complete(callback)).rejects.toThrow();
     expect(data.login).toHaveLength(0);
   });
 
   it("requires a deliberate channel/organization, isolates saved model choices, and never auto-routes to corporate quota", async () => {
     const { pool, data, login, options, plan } = fixture();
     data.channels.push({ ...channel, auth_app_id: "second" });
-    expect((await pool.evose.begin(origins)).channels).toHaveLength(2);
+    expect((await pool.platform.begin(origins)).channels).toHaveLength(2);
     data.channels.pop();
     data.organizations.push({ id: "13", name: "Other" });
     expect((await login()).corpId).toBeUndefined();
     expect(options()).toHaveLength(0);
-    await expect(pool.evose.refresh("14")).rejects.toThrow();
-    await pool.evose.refresh("12");
+    await expect(pool.platform.refresh("14")).rejects.toThrow();
+    await pool.platform.refresh("12");
     const first = options()[0];
     await expect(pool.selectTaskModel({ mode: "auto" }, false)).rejects.toThrow();
     await expect(plan("unknown")).rejects.toThrow();
-    await pool.evose.refresh("13");
+    await pool.platform.refresh("13");
     expect(options()[0].id).not.toBe(first.id);
     await expect(plan(first.logicalModelId!)).rejects.toThrow();
     expect(data.calls).toHaveLength(0);
     mocks.userId = "other";
-    pool.evose.checkOwner();
+    pool.platform.checkOwner();
     expect(options()).toHaveLength(0);
   });
 
@@ -212,22 +212,125 @@ describe("EvoseAI desktop session", () => {
     await expect(plan(item.logicalModelId!)).rejects.toThrow(/无权/);
     data.status = 401;
     await expect(plan(item.logicalModelId!)).rejects.toThrow(/已失效/);
-    expect(pool.evose.status().linked).toBe(false);
+    expect(pool.platform.status().linked).toBe(false);
     expect(options()).toHaveLength(0);
     expect(data.calls).toHaveLength(3);
   });
 });
 
-describe("EvoseAI desktop persistence", () => {
+describe("Platform desktop persistence", () => {
   let vault: ReturnType<typeof mockStorage>;
   beforeEach(() => { mocks.userId = "owner"; vault = mockStorage(); });
   afterEach(() => { vi.unstubAllGlobals(); vault.clean(); });
+
+  it("restores pre-profile Lark credentials and lets users rename without changing task and Bot IDs", async () => {
+    const first = fixture(vault.store);
+    await first.login();
+    const previous = first.options()[0].id;
+    const ref = readdirSync(vault.home)[0];
+    renameSync(join(vault.home, ref), join(vault.home, ref.replace(/^platform-/, "evose-")));
+    const [name, value] = [...vault.entries][0];
+    const record = JSON.parse(value);
+    delete record.platformName;
+    delete record.authMethod;
+    vault.entries.set(name, JSON.stringify(record));
+    const next = fixture(vault.store);
+    await next.pool.platform.restore();
+    expect(vault.secrets.get).toHaveBeenCalledWith({ name, service: "com.myagent.desktop.evose" });
+    expect(next.pool.platform.status()).toMatchObject({ linked: true, authMethod: "lark", platformName: "api.test.example", corpId: "12", quota });
+    expect(next.data.login).toHaveLength(0);
+    await next.pool.platform.rename("My organization");
+    expect(next.options()[0]).toMatchObject({ id: previous, displayName: "My organization · Model A" });
+    expect(JSON.parse(vault.entries.get(name)!)).toMatchObject({ platformName: "My organization", authMethod: "lark" });
+  });
+
+  const key = { platformName: "Lab", apiOrigin: "https://gateway.example/", apiKey: "sk-test-only-secret" };
+  const catalog = () => Response.json({ data: [{ id: "chat" }, { id: "chat" }, { id: "text-embedding-3-small" }] });
+
+  it("uses the OpenAI chat route, persists only in secure storage and restores stable models without generating text", async () => {
+    const first = fixture(vault.store);
+    expect(first.pool.platform.status()).toMatchObject({ linked: false, apiOrigin: "", webOrigin: "", platformName: "" });
+    first.http.mockResolvedValueOnce(catalog());
+    const status = await first.pool.platform.connectKey(key);
+    expect(status).toMatchObject({ linked: true, platformName: "Lab", authMethod: "apiKey", apiOrigin: "https://gateway.example/v1" });
+    expect(status.quota).toBeUndefined();
+    expect(first.http).toHaveBeenCalledTimes(1);
+    expect(first.http).toHaveBeenCalledWith("https://gateway.example/v1/models", expect.objectContaining({
+      headers: { Authorization: "Bearer " + key.apiKey }, redirect: "error"
+    }));
+    expect(first.options()).toHaveLength(1);
+    const model = first.options()[0];
+    expect(model).toMatchObject({ displayName: "Lab · chat", available: true, source: "platform" });
+    expect(model.personal).toBeUndefined();
+    expect(readFileSync(join(vault.home, readdirSync(vault.home)[0]), "utf8")).not.toContain(key.apiKey);
+    expect(JSON.stringify([status, first.pool.getSnapshot()])).not.toContain(key.apiKey);
+    await first.pool.platform.rename("My lab");
+    expect(first.http).toHaveBeenCalledTimes(1);
+    const next = fixture(vault.store);
+    next.http.mockResolvedValueOnce(catalog());
+    await next.pool.platform.restore();
+    expect(next.http).toHaveBeenCalledTimes(1);
+    expect(next.options()[0]).toMatchObject({ id: model.id, displayName: "My lab · chat" });
+    next.http.mockResolvedValueOnce(Response.json({
+      id: "completion", model: "chat", created: 1234, object: "chat.completion",
+      choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 }
+    }));
+    expect(await next.pool.probeEndpoint(model.id)).toMatchObject({ ok: true, message: expect.stringContaining("OK") });
+    const [url, request] = next.http.mock.calls[1];
+    expect(url).toBe("https://gateway.example/v1/chat/completions");
+    expect(request).toMatchObject({ method: "POST", redirect: "error", headers: {
+      Authorization: "Bearer " + key.apiKey, "Content-Type": "application/json"
+    } });
+    expect(JSON.parse(String(request.body))).toMatchObject({ model: "chat" });
+    expect(String(request.body)).not.toContain(key.apiKey);
+    for (const code of [403, 401]) {
+      next.http.mockResolvedValueOnce(Response.json({ error: { message: key.apiKey } }, { status: code }));
+      const result = await next.pool.probeEndpoint(model.id);
+      expect(result.ok).toBe(false);
+      expect(result.message).not.toContain(key.apiKey);
+      expect(vault.entries.size).toBe(code === 401 ? 0 : 1);
+    }
+    expect(next.pool.platform.status()).toMatchObject({ requiresLogin: true, linked: false, authMethod: "apiKey", platformName: "My lab" });
+    expect(next.options()).toHaveLength(0);
+  });
+
+  it("rejects malformed profiles locally, preserves the original on failed verification and clears it on a successful switch", async () => {
+    const { pool, login, options, http } = fixture(vault.store);
+    await login();
+    const saved = [...vault.entries.values()];
+    const previous = options()[0].id;
+    http.mockClear();
+    for (const invalid of [
+      { apiOrigin: "http://unsafe.example" }, { apiOrigin: "https://user:pass@unsafe.example" },
+      { apiOrigin: "https://host.example/v1?key=unsafe" }, { platformName: " " }, { apiKey: " " }
+    ]) await expect(pool.platform.connectKey({ ...key, ...invalid })).rejects.toThrow();
+    expect(http).not.toHaveBeenCalled();
+    http.mockResolvedValueOnce(Response.json({ error: key.apiKey }, { status: 401 }));
+    await expect(pool.platform.connectKey(key)).rejects.toThrow("API Key ");
+    http.mockResolvedValueOnce(Response.json({ data: [] }));
+    await expect(pool.platform.connectKey(key)).rejects.toThrow("没有可用");
+    expect([...vault.entries.values()]).toEqual(saved);
+    expect(options()[0].id).toBe(previous);
+    http.mockResolvedValueOnce(catalog());
+    await pool.platform.connectKey({ ...key, apiOrigin: "https://gateway.example/team/openai/v1/" });
+    expect(http.mock.calls.at(-1)?.[0]).toBe("https://gateway.example/team/openai/v1/models");
+    expect(options()).toHaveLength(1);
+    expect(options()[0].id).not.toBe(previous);
+    expect(JSON.stringify([...vault.entries.values()])).not.toContain("sample-private-token");
+    http.mockRejectedValueOnce(new Error("offline"));
+    expect(await pool.platform.refresh()).toMatchObject({ linked: true, requiresLogin: false });
+    expect(options()).toHaveLength(1);
+    http.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    expect(await pool.platform.refresh()).toMatchObject({ linked: false, requiresLogin: true });
+    expect(vault.entries.size).toBe(0);
+  });
 
   it("restores the chosen enterprise and catalog once without OAuth or model calls; logout survives a restart", async () => {
     const first = fixture(vault.store);
     first.data.organizations.push({ id: "13", name: "Team B" });
     await first.login();
-    await first.pool.evose.refresh("13");
+    await first.pool.platform.refresh("13");
     const [ref] = readdirSync(vault.home);
     expect(readFileSync(join(vault.home, ref), "utf8")).toMatch(/^[0-9a-f-]{36}$/);
     expect(vault.entries.size).toBe(1);
@@ -235,32 +338,32 @@ describe("EvoseAI desktop persistence", () => {
 
     const next = fixture(vault.store);
     next.data.organizations = first.data.organizations;
-    await Promise.all([next.pool.evose.restore(), next.pool.evose.restore()]);
+    await Promise.all([next.pool.platform.restore(), next.pool.platform.restore()]);
     expect(vault.secrets.get).toHaveBeenCalledTimes(1);
-    expect(next.pool.evose.status()).toMatchObject({ linked: true, corpId: "13", quota });
+    expect(next.pool.platform.status()).toMatchObject({ linked: true, corpId: "13", quota });
     expect(next.options()[0].id).toEqual(first.options()[0].id);
     expect(next.http).toHaveBeenCalledTimes(4);
     expect(next.data.calls).toHaveLength(0);
     expect(next.data.login).toHaveLength(0);
-    expect(JSON.stringify([next.pool.evose.status(), next.pool.getSnapshot()])).not.toContain("sample-private-token");
-    await next.pool.evose.logout();
+    expect(JSON.stringify([next.pool.platform.status(), next.pool.getSnapshot()])).not.toContain("sample-private-token");
+    await next.pool.platform.logout();
     expect(vault.entries.size).toBe(0);
     const after = fixture(vault.store);
-    await after.pool.evose.restore();
+    await after.pool.platform.restore();
     expect(after.http).not.toHaveBeenCalled();
-    expect(after.pool.evose.status().linked).toBe(false);
+    expect(after.pool.platform.status().linked).toBe(false);
   });
 
   it("keeps a login across a network failure, retries without scanning and expires on an SDK 401", async () => {
     await fixture(vault.store).login();
     const next = fixture(vault.store);
     next.http.mockRejectedValueOnce(new Error("offline"));
-    await next.pool.evose.restore();
-    expect(next.pool.evose.status()).toMatchObject({ linked: true, requiresLogin: false, error: expect.stringContaining("无法连接") });
+    await next.pool.platform.restore();
+    expect(next.pool.platform.status()).toMatchObject({ linked: true, requiresLogin: false, error: expect.stringContaining("无法连接") });
     expect(vault.entries.size).toBe(1);
-    expect((await next.pool.evose.refresh()).corpId).toBe("12");
+    expect((await next.pool.platform.refresh()).corpId).toBe("12");
     next.data.quotaStatus = 401;
-    expect(await next.pool.evose.refresh()).toMatchObject({ linked: false, requiresLogin: true });
+    expect(await next.pool.platform.refresh()).toMatchObject({ linked: false, requiresLogin: true });
     expect(vault.entries.size).toBe(0);
     expect(next.options()).toHaveLength(0);
     next.data.quotaStatus = 200;
@@ -271,8 +374,8 @@ describe("EvoseAI desktop persistence", () => {
     await fixture(vault.store).login();
     const next = fixture(vault.store);
     next.http.mockResolvedValueOnce(Response.json({ code: 401 }));
-    await next.pool.evose.restore();
-    expect(next.pool.evose.status()).toMatchObject({ linked: false, requiresLogin: true });
+    await next.pool.platform.restore();
+    expect(next.pool.platform.status()).toMatchObject({ linked: false, requiresLogin: true });
     expect(vault.entries.size).toBe(0);
     await next.login();
     const modelId = next.options()[0].id;
@@ -281,27 +384,27 @@ describe("EvoseAI desktop persistence", () => {
       expect((await next.pool.probeEndpoint(modelId)).ok).toBe(false);
       expect(vault.entries.size).toBe(code === 401 ? 0 : 1);
     }
-    expect(next.pool.evose.status().requiresLogin).toBe(true);
+    expect(next.pool.platform.status().requiresLogin).toBe(true);
   });
 
   it("never substitutes another enterprise or restores credentials to a different Ocira user", async () => {
     await fixture(vault.store).login();
     mocks.userId = "someone-else";
     const other = fixture(vault.store);
-    await other.pool.evose.restore();
+    await other.pool.platform.restore();
     expect(other.http).not.toHaveBeenCalled();
     mocks.userId = "owner";
     const next = fixture(vault.store);
     next.data.organizations = [{ id: "other", name: "Second" }];
-    await next.pool.evose.restore();
-    expect(next.pool.evose.status().corpId).toBeUndefined();
+    await next.pool.platform.restore();
+    expect(next.pool.platform.status().corpId).toBeUndefined();
     expect(next.options()).toHaveLength(0);
     expect(next.http).toHaveBeenCalledTimes(1);
-    await next.pool.evose.refresh("other");
+    await next.pool.platform.refresh("other");
     expect(next.options()).toHaveLength(1);
     mocks.userId = "switched";
-    next.pool.evose.checkOwner();
-    await next.pool.evose.restore();
+    next.pool.platform.checkOwner();
+    await next.pool.platform.restore();
     expect(vault.entries.size).toBe(0);
     expect(next.options()).toHaveLength(0);
   });
@@ -313,14 +416,14 @@ describe("EvoseAI desktop persistence", () => {
     vault.secrets.get.mockImplementationOnce(({name}) => new Promise(resolve => {
       unblock = () => resolve(vault.entries.get(name) ?? null);
     }));
-    const loading = next.pool.evose.restore();
+    const loading = next.pool.platform.restore();
     await Promise.resolve();
-    const logout = next.pool.evose.logout();
+    const logout = next.pool.platform.logout();
     unblock();
     await Promise.all([loading, logout]);
     expect(next.http).not.toHaveBeenCalled();
     expect(vault.entries.size).toBe(0);
-    expect(next.pool.evose.status().linked).toBe(false);
+    expect(next.pool.platform.status().linked).toBe(false);
   });
 
   it("warns about unavailable storage without leaking secrets and revokes the local reference even if deletion fails", async () => {
@@ -332,23 +435,23 @@ describe("EvoseAI desktop persistence", () => {
     expect(JSON.stringify(status)).not.toContain("sample-private-token");
     expect(readdirSync(vault.home)).toHaveLength(0);
     vault.secrets.set.mockImplementation(async ({name, value}) => { vault.entries.set(name, value); });
-    expect((await first.pool.evose.refresh()).storageWarning).toBeUndefined();
+    expect((await first.pool.platform.refresh()).storageWarning).toBeUndefined();
     const next = fixture(vault.store);
     vault.secrets.get.mockRejectedValueOnce(new Error("locked"));
-    await next.pool.evose.restore();
-    expect(next.pool.evose.status().storageWarning).toContain("无法读取");
-    expect((await next.pool.evose.refresh()).linked).toBe(true);
+    await next.pool.platform.restore();
+    expect(next.pool.platform.status().storageWarning).toContain("无法读取");
+    expect((await next.pool.platform.refresh()).linked).toBe(true);
     vault.secrets.delete.mockRejectedValueOnce(new Error("locked"));
-    await next.pool.evose.logout();
-    expect(next.pool.evose.status().storageWarning).toContain("清除");
+    await next.pool.platform.logout();
+    expect(next.pool.platform.status().storageWarning).toContain("清除");
     expect(readdirSync(vault.home)).toHaveLength(0);
     const after = fixture(vault.store);
-    await after.pool.evose.restore();
-    expect(after.pool.evose.status().linked).toBe(false);
+    await after.pool.platform.restore();
+    expect(after.pool.platform.status().linked).toBe(false);
   });
 });
 
-it("handles fragmented Evose extension frames, restores per-call metadata, and isolates another adapter", async () => {
+it("handles fragmented Platform extension frames, restores per-call metadata, and isolates another adapter", async () => {
   const events = [
     { type: "content_block_delta", delta: { type: "replay_state_delta", replay_state: "opaque" } },
     { type: "content_block_start", content_block: { type: "tool_use", id: "call", thought_signature: "sig" } },
@@ -365,7 +468,7 @@ it("handles fragmented Evose extension frames, restores per-call metadata, and i
       controller.close();
     }
   }), { headers: { "Content-Type": "text/event-stream" } }));
-  const adapter = evoseWire(send);
+  const adapter = platformWire(send);
   const result = await (await adapter("https://example.org", request)).text();
   expect(result).not.toContain("replay_state_delta");
   expect(result).toContain("完成");
@@ -373,7 +476,7 @@ it("handles fragmented Evose extension frames, restores per-call metadata, and i
   expect(JSON.parse(String(send.mock.calls[1][1]?.body)).messages[0].content).toEqual([
     { type: "thinking", thinking: "", replay_state: "opaque" }, { type: "tool_use", id: "call", thought_signature: "sig" }
   ]);
-  await evoseWire(send)("https://example.org", request);
+  await platformWire(send)("https://example.org", request);
   expect(send.mock.calls[2][1]?.body).toBe(request.body);
 });
 
@@ -382,8 +485,8 @@ it("does not let a pending catalog refresh resurrect a logged-out account", asyn
   await login();
   let complete!: (response: Response) => void;
   http.mockReturnValueOnce(new Promise<Response>(resolve => { complete = resolve; }));
-  const refresh = pool.evose.refresh();
-  pool.evose.logout();
+  const refresh = pool.platform.refresh();
+  pool.platform.logout();
   complete(Response.json({ code: 0, data: { user: { name: "A" }, staff: { id: "82", name: "B" } } }));
   expect((await refresh).linked).toBe(false);
   expect(options()).toHaveLength(0);

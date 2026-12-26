@@ -9,14 +9,14 @@ import { createOfficialModelFetch, createResponsesFetch } from "../official-fetc
 import { usesNativeResponses, withReasoningEffort } from "../reasoning-effort.js";
 import { createCompatibleReasoningFetch } from "../reasoning-fetch.js";
 import type { ProviderEndpoint } from "./types.js";
-import { evoseWire } from "./evose-wire.js";
+import { platformWire } from "./platform-wire.js";
 import type { ModelPoolState } from "./state.js";
 
 export function createLanguageModel(pool: ModelPoolState, ep: ProviderEndpoint, effort?: ReasoningEffort): LanguageModelV1 {
   if (ep.providerType === "anthropic") {
     const anthropic = createAnthropic({
-      apiKey: ep.evoseFetch ? "evose-session" : ep.apiKey, baseURL: ep.baseUrl,
-      fetch: ep.evoseFetch && evoseWire(ep.evoseFetch)
+      apiKey: ep.platformFetch ? "platform-session" : ep.apiKey, baseURL: ep.baseUrl,
+      fetch: ep.platformFetch && platformWire(ep.platformFetch)
     });
     return anthropic(ep.actualModelName);
   }
@@ -61,6 +61,13 @@ export function createLanguageModel(pool: ModelPoolState, ep: ProviderEndpoint, 
       fetch
     });
     return protocol === "responses" ? openai.responses(ep.actualModelName) : openai(ep.actualModelName);
+  }
+  if (ep.platformFetch) {
+    // The connection injects its credential into a fixed destination, including for SDK retries.
+    return createOpenAI({
+      apiKey: "platform-session", baseURL: ep.baseUrl, compatibility: "compatible",
+      fetch: withReasoningEffort(ep.platformFetch, "chat-completions", effort)
+    }).chat(ep.actualModelName);
   }
   const nativeResponses = usesNativeResponses(ep);
   const openai = createOpenAI({

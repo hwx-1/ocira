@@ -12,7 +12,7 @@ import type {
 import { useDialogFocus } from "../../lib/dialog-focus";
 import { useI18n } from "../../lib/i18n";
 import { LocalAppsImportPanel } from "../LocalAppsImportPanel";
-import { EvoseAccount } from "../EvoseAccount";
+import { PlatformAccount } from "../PlatformAccount";
 import { Button } from "../settings/primitives";
 import { ModelChannelsPane } from "./ModelChannelsPane";
 import { ModelDetailPane, type ProbeState } from "./ModelDetailPane";
@@ -98,8 +98,8 @@ export function ModelsModal({
   );
   const endpoints = snapshot?.endpoints ?? [];
   const stats = useMemo(() => computeModelPoolStats(catalog, endpoints), [catalog, endpoints]);
-  const evoseCount = useMemo(() => catalog.filter((item) => item.group === "evose" && !item.hidden).length, [catalog]);
-  const showEvose = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const platformCount = useMemo(() => catalog.filter((item) => item.group === "platform" && !item.hidden).length, [catalog]);
+  const showPlatform = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const visibleItems = useMemo(() => filterModelCatalog(catalog, filters), [catalog, filters]);
   const groups = useMemo(() => groupModelCatalog(visibleItems), [visibleItems]);
   const orderedKeys = useMemo(() => groups.flatMap((g) => g.items.map((item) => item.key)), [groups]);
@@ -390,10 +390,10 @@ export function ModelsModal({
           </div>
         )}
 
-        {/* EvoseAI 企业账号常驻挂载（保留 Lark 登录与额度状态，避免切 Tab/筛选重复请求） */}
-        {showEvose && (
+        {/* Keep account state when users change tabs or filter the model list. */}
+        {showPlatform && (
           <div hidden={tab !== "catalog"} className="shrink-0 border-b border-line/60 bg-subtle/30 px-4 pt-2.5 pb-1 sm:px-5">
-            <EvoseAccount count={evoseCount} />
+            <PlatformAccount count={platformCount} connected={connected} />
           </div>
         )}
 

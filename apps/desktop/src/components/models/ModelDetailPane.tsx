@@ -122,7 +122,7 @@ export function ModelDetailPane({
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-muted">
             <code className="rounded bg-subtle px-1.5 py-0.5 font-code text-[11px] text-fg">{item.modelId}</code>
-            {item.logicalModelId && item.logicalModelId !== item.modelId && (
+            {item.group !== "platform" && item.logicalModelId && item.logicalModelId !== item.modelId && (
               <code className="rounded bg-subtle px-1.5 py-0.5 font-code text-[11px] text-fg-muted">
                 {item.logicalModelId}
               </code>
@@ -153,8 +153,8 @@ export function ModelDetailPane({
       {item.group === "official" && !item.pending && !item.hidden && (
         <Note>{t("models.detail.officialReadonly")}</Note>
       )}
-      {item.group === "evose" && !item.hidden && (
-        <Note>{t("models.detail.evoseReadonly")}</Note>
+      {item.group === "platform" && !item.hidden && (
+        <Note>{t("models.detail.platformReadonly")}</Note>
       )}
       {item.providerId && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-subtle/60 px-3 py-2 text-xs text-fg-muted">

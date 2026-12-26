@@ -5,21 +5,23 @@ import { routeGroup, type RpcRoutes } from "./context.js";
 
 export class ModelRpc {
   constructor(private readonly services: Pick<DaemonRuntime, "events">) {
-    modelPool.evose.onChange = () => this.services.events.broadcast({ type: "models.updated" });
+    modelPool.platform.onChange = () => this.services.events.broadcast({ type: "models.updated" });
   }
 
   readonly routes: RpcRoutes = {
-    ...routeGroup(["evose.status", "evose.begin", "evose.complete", "evose.refresh", "evose.logout"],
+    ...routeGroup(["platform.status", "platform.connectKey", "platform.rename", "platform.begin", "platform.complete", "platform.refresh", "platform.logout"],
       async ({ method, params, reply, stdio, remote }) => {
-        if (!stdio || remote) throw new Error("仅允许本机桌面端管理 EvoseAI 授权");
-        const connection = modelPool.evose;
-        if (method === "evose.begin") return reply(await connection.begin(params));
-        if (method === "evose.complete") return reply(await connection.complete(params.callback));
-        if (method === "evose.refresh") return reply(await connection.refresh(
+        if (!stdio || remote) throw new Error("仅允许本机桌面端管理平台账号");
+        const connection = modelPool.platform;
+        if (method === "platform.connectKey") return reply(await connection.connectKey(params));
+        if (method === "platform.rename") return reply(await connection.rename(params.platformName));
+        if (method === "platform.begin") return reply(await connection.begin(params));
+        if (method === "platform.complete") return reply(await connection.complete(params.callback));
+        if (method === "platform.refresh") return reply(await connection.refresh(
           typeof params.corpId === "string" ? params.corpId : undefined
         ));
-        if (method === "evose.logout") await connection.logout();
-        if (method === "evose.status") await connection.restore();
+        if (method === "platform.logout") await connection.logout();
+        if (method === "platform.status") await connection.restore();
         reply(connection.status());
       }),
     "models.snapshot": async ({ reply }) => {

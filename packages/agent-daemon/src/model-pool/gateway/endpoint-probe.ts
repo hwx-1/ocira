@@ -12,7 +12,7 @@ export async function probeEndpoint(pool: ModelPoolState, endpointId: string): P
 
   const start = Date.now();
   try {
-    if (ep.evoseFetch) {
+    if (ep.platformFetch) {
       const result = await generateText({
         model: createLanguageModel(pool, ep), prompt: "Reply only with OK.",
         maxTokens: 32, maxRetries: 0, abortSignal: AbortSignal.timeout(45_000)

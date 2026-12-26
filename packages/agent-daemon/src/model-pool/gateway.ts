@@ -2,8 +2,8 @@ import type { LogicalModel, ModelPoolSnapshot, ReasoningEffort, TaskModelChoice 
 import type { ImportedEndpointRef } from "./local-agents.js";
 import type { ProviderEndpoint, StreamWithFallbackParams } from "./gateway/types.js";
 import { cloudSession } from "../system/cloud-session.js";
-import { EvoseConnection } from "./gateway/evose.js";
-import type { EvoseSessionStore } from "./gateway/evose-store.js";
+import { PlatformConnection } from "./gateway/platform.js";
+import type { PlatformSessionStore } from "./gateway/platform-store.js";
 import { ModelPoolState } from "./gateway/state.js";
 import { supportsChatTools, selectBotModel, selectTaskModel } from "./gateway/model-options.js";
 import { addPersonalModel, updatePersonalModel } from "./gateway/personal-models.js";
@@ -31,13 +31,13 @@ export type { ProviderEndpoint, ProviderRouteEndpoint } from "./gateway/types.js
 /** Stable API for the daemon. Catalog, route selection and model transports share only this pool’s state. */
 export class ModelPoolGateway {
   private readonly state = new ModelPoolState();
-  readonly evose: EvoseConnection;
+  readonly platform: PlatformConnection;
 
-  constructor(evoseStore?: Pick<EvoseSessionStore, "read" | "save" | "remove">) {
-    this.evose = new EvoseConnection(this.state, () => {
+  constructor(platformStore?: Pick<PlatformSessionStore, "read" | "save" | "remove">) {
+    this.platform = new PlatformConnection(this.state, () => {
       const { cloudUrl, userId } = cloudSession.status();
       return userId ? JSON.stringify([cloudUrl, userId]) : "";
-    }, evoseStore);
+    }, platformStore);
     bootstrapDefaultPool(this.state);
   }
 
@@ -120,7 +120,7 @@ export class ModelPoolGateway {
   }
 
   getSnapshot(): ModelPoolSnapshot {
-    this.evose.checkOwner();
+    this.platform.checkOwner();
     return getSnapshot(this.state);
   }
 

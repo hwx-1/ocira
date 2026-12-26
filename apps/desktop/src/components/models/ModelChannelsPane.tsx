@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from "react";
 import { Activity, Loader2, Power, RotateCcw } from "lucide-react";
-import type { EndpointStatusView, LogicalModel, ModelPoolSnapshot } from "@myagent/protocol-sdk";
+import { isPlatformRoute, type EndpointStatusView, type LogicalModel, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { useI18n } from "../../lib/i18n";
 import { formatCount } from "../../lib/workspace-types";
 import { ModelIcon } from "../ModelIcon";
 import { Button, DangerConfirm, Note } from "../settings/primitives";
+import { canBatchProbe } from "./model-pool-view";
 import type { ProbeState } from "./ModelDetailPane";
 
 export interface ModelChannelsPaneProps {
@@ -56,12 +57,12 @@ export function ModelChannelsPane({
   const issueCount = endpoints.filter((ep) => ep.enabled && ep.status !== "healthy").length;
   const totalTokens = (usageSummary?.totalInputTokens ?? 0) + (usageSummary?.totalOutputTokens ?? 0);
 
+  const batchTargets = sorted.filter(canBatchProbe);
   const probeAll = async () => {
     if (!connected || probingAll) return;
     setProbingAll(true);
     try {
-      const targets = sorted.filter((ep) => ep.enabled && ep.providerType !== "official-cloud");
-      for (const ep of targets) {
+      for (const ep of batchTargets) {
         await onProbe(ep.endpointId);
       }
     } finally {
@@ -101,7 +102,8 @@ export function ModelChannelsPane({
           {t("models.tab.channels")} ({endpoints.length})
         </span>
         <Button
-          disabled={!connected || probingAll || sorted.every((ep) => !ep.enabled || ep.providerType === "official-cloud")}
+          disabled={!connected || probingAll || !batchTargets.length}
+          title={t("models.channels.probeHint")}
           busy={probingAll}
           onClick={() => void probeAll()}
         >
@@ -120,9 +122,9 @@ export function ModelChannelsPane({
             const logical = logicalById.get(ep.logicalModelId);
             const probe = probes[ep.endpointId];
             const isCloud = ep.providerType === "official-cloud";
-            const isEvose = ep.logicalModelId.startsWith("evose-");
-            const canToggle = !isCloud && !isEvose;
-            const canDelete = !ep.official && !isCloud && !isEvose;
+            const isPlatform = isPlatformRoute(ep.logicalModelId);
+            const canToggle = !isCloud && !isPlatform;
+            const canDelete = !ep.official && !isCloud && !isPlatform;
             const statusText = !ep.enabled
               ? t("models.status.disabled")
               : ep.status === "circuit_open"

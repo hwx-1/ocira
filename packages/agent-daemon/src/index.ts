@@ -122,7 +122,7 @@ async function bootstrap() {
   // 云账号已登录时，把云网关官方模型目录同步进模型池（平台 Key 不落本地）
   void modelPool.syncCloudModels();
   // Restore only in the local desktop engine. Never hold up the startup handshake.
-  if (transport === "stdio") void modelPool.evose.restore();
+  if (transport === "stdio") void modelPool.platform.restore();
   // 历史上行仅在 Daemon 主进程显式启动；登录态由 cloudSession 提供，未登录时零网络请求。
   historySync.start();
 

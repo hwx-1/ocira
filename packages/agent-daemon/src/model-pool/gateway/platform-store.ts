@@ -3,15 +3,26 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { daemonConfig } from "../../config.js";
-import { httpsOrigin } from "./evose-api.js";
+import { compatibleBase, httpsOrigin, platformName } from "./platform-api.js";
 
+// Records from earlier Lark-only releases have no authMethod or user-defined label.
 const saved = z.object({
-  apiOrigin: z.string().transform(httpsOrigin),
-  webOrigin: z.string().transform(httpsOrigin),
+  platformName: z.string().optional(),
+  authMethod: z.enum(["lark", "apiKey"]).default("lark"),
+  apiOrigin: z.string(),
+  webOrigin: z.string(),
   token: z.string().min(1),
+  accountRef: z.string().uuid().optional(),
   corpId: z.string().min(1).optional()
+}).transform(data => {
+  const keyed = data.authMethod === "apiKey";
+  const apiOrigin = keyed ? compatibleBase(data.apiOrigin) : httpsOrigin(data.apiOrigin);
+  return {
+    ...data, apiOrigin, webOrigin: keyed ? "" : httpsOrigin(data.webOrigin),
+    platformName: data.platformName ? platformName(data.platformName) : new URL(apiOrigin).hostname
+  };
 });
-export type SavedEvoseSession = z.output<typeof saved>;
+export type SavedPlatformSession = z.output<typeof saved>;
 
 interface SecretKey { service: string; name: string }
 interface Secrets {
@@ -29,7 +40,7 @@ function systemSecrets() {
 
 /** Only an opaque reference lives in the profile. A logout unlinks it before OS cleanup,
  * so even a locked keychain cannot revive a signed-out session. Serialize mutations with reads. */
-export class EvoseSessionStore {
+export class PlatformSessionStore {
   private tail: Promise<void> = Promise.resolve();
 
   constructor(private home = daemonConfig.homeDir, private secrets = systemSecrets) {}
@@ -37,17 +48,19 @@ export class EvoseSessionStore {
   private run<T>(owner: string, operation: (path: string, key: SecretKey | null, scope: string) => Promise<T>) {
     const task = this.tail.then(() => {
       const scope = createHash("sha256").update(JSON.stringify([resolve(this.home), owner])).digest("hex");
-      const path = join(this.home, "evose-" + scope + ".ref");
+      // Respect existing keychain ACLs and references. New connections use the generic namespace.
+      const legacy = join(this.home, "evose-" + scope + ".ref");
+      const path = existsSync(legacy) ? legacy : join(this.home, "platform-" + scope + ".ref");
       const ref = existsSync(path) ? readFileSync(path, "utf8") : "";
-      const key = ref ? this.key(scope, z.string().uuid().parse(ref)) : null;
+      const key = ref ? this.key(scope, z.string().uuid().parse(ref), path === legacy) : null;
       return operation(path, key, scope);
     });
     this.tail = task.then(() => {}, () => {});
     return task;
   }
 
-  private key(scope: string, ref: string) {
-    return { service: "com.myagent.desktop.evose", name: scope + "-" + ref };
+  private key(scope: string, ref: string, legacy = false) {
+    return { service: legacy ? "com.myagent.desktop.evose" : "com.myagent.desktop.platform", name: scope + "-" + ref };
   }
 
   read(owner: string) {
@@ -59,7 +72,7 @@ export class EvoseSessionStore {
     });
   }
 
-  save(owner: string, session: SavedEvoseSession) {
+  save(owner: string, session: SavedPlatformSession) {
     return this.run(owner, async (path, existing, scope) => {
       const ref = randomUUID();
       const key = existing ?? this.key(scope, ref);

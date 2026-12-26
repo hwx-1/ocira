@@ -1,5 +1,6 @@
 import {
   PROVIDER_PRESETS,
+  isPlatformRoute,
   type EndpointStatusView,
   type ExplicitReasoningEffort,
   type LogicalModel,
@@ -11,7 +12,7 @@ import {
 } from "@myagent/protocol-sdk";
 import { isPendingModel, taskModelName } from "../../lib/task-models";
 
-export type ModelGroupId = "evose" | "byok" | "local" | "official" | "plugin";
+export type ModelGroupId = "platform" | "byok" | "local" | "official" | "plugin";
 
 export type ModelHealthStatus =
   | "healthy"
@@ -38,7 +39,7 @@ export const DEFAULT_MODEL_FILTERS: ModelCatalogFilters = {
   showHidden: false
 };
 
-export const MODEL_GROUP_ORDER: readonly ModelGroupId[] = ["evose", "byok", "local", "official", "plugin"];
+export const MODEL_GROUP_ORDER: readonly ModelGroupId[] = ["platform", "byok", "local", "official", "plugin"];
 
 export interface ModelCatalogItem {
   /** Stable UI selection key (endpointId, pending:<logicalId>, or logicalModelId) */
@@ -50,7 +51,7 @@ export interface ModelCatalogItem {
   logicalModelId?: string;
   endpointId?: string;
   group: ModelGroupId;
-  source: "official" | "byok" | "local" | "evose";
+  source: "official" | "byok" | "local" | "platform";
   providerId?: string;
   pending: boolean;
   hidden: boolean;
@@ -163,8 +164,13 @@ function inferStatus(opts: {
   return "healthy";
 }
 
+/** Probing a synced catalog could charge the entire account. Require a deliberate per-model probe. */
+export function canBatchProbe(ep: Pick<EndpointStatusView, "enabled" | "providerType" | "logicalModelId">) {
+  return ep.enabled && ep.providerType !== "official-cloud" && !isPlatformRoute(ep.logicalModelId);
+}
+
 function endpointGroup(ep: EndpointStatusView, logical?: LogicalModel): ModelGroupId {
-  if (ep.logicalModelId.startsWith("evose-")) return "evose";
+  if (isPlatformRoute(ep.logicalModelId)) return "platform";
   if (ep.providerType === "local-cli" || ep.logicalModelId.startsWith("local-")) return "local";
   if (ep.providerType === "official-cloud" || ep.official || logical?.official) return "official";
   return "byok";
@@ -215,7 +221,7 @@ export function buildModelCatalog(input: {
       const visibilityLegacyIds = [...new Set([tm.id, `pending:${visibilityId}`].filter((id) => id !== visibilityId))];
       const hidden = isHiddenItem(hiddenSet, visibilityId, visibilityLegacyIds);
       const status = inferStatus({ hidden, pending, enabled: tm.enabled, available: tm.available, endpoint });
-      const canToggle = !pending && !tm.providerId && group !== "official" && group !== "evose" && endpoint?.providerType !== "official-cloud";
+      const canToggle = !pending && !tm.providerId && group !== "official" && group !== "platform" && endpoint?.providerType !== "official-cloud";
       const windowDeclared = tm.personal ? tm.personal.contextWindow : logical?.contextWindow;
       const windowEstimated = Boolean(tm.personal && tm.personal.contextWindow === undefined);
 
@@ -252,7 +258,7 @@ export function buildModelCatalog(input: {
         canDelete: !pending && !tm.providerId && group === "byok" && Boolean(endpoint) && !endpoint?.official,
         canUnimport: !pending && group === "local" && Boolean(endpoint || logicalId),
         canToggle,
-        canProbe: !pending && (Boolean(endpoint) || group === "evose") && tm.enabled,
+        canProbe: !pending && (Boolean(endpoint) || group === "platform") && tm.enabled,
         canResetCircuit: Boolean(endpoint && endpoint.status === "circuit_open" && canToggle),
         visibilityId,
         visibilityLegacyIds
@@ -270,8 +276,8 @@ export function buildModelCatalog(input: {
       seenLogicals.add(ep.logicalModelId);
 
       const group = endpointGroup(ep, logical);
-      const source: "official" | "byok" | "local" | "evose" = group === "plugin" ? "byok" : group;
-      const canToggle = group !== "official" && group !== "evose" && ep.providerType !== "official-cloud";
+      const source: "official" | "byok" | "local" | "platform" = group === "plugin" ? "byok" : group;
+      const canToggle = group !== "official" && group !== "platform" && ep.providerType !== "official-cloud";
       items.push({
         key: ep.endpointId,
         name: logical?.displayName ?? ep.actualModelName,

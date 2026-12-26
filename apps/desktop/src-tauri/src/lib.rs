@@ -1,5 +1,5 @@
 mod engine_startup;
-mod evose;
+mod platform;
 mod window_state;
 
 use std::collections::{HashMap, VecDeque};
@@ -482,7 +482,7 @@ async fn daemon_rpc(
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
-    if matches!(method.as_str(), "evose.begin" | "evose.complete") {
+    if matches!(method.as_str(), "platform.begin" | "platform.complete") {
         return Err("请使用桌面 Lark 登录窗口".into());
     }
     if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
@@ -1106,7 +1106,7 @@ pub fn run() {
         .manage(WindowStateTracker::default())
         .invoke_handler(tauri::generate_handler![
             daemon_rpc,
-            evose::evose_login,
+            platform::platform_login,
             daemon_state,
             daemon_status,
             daemon_logs,
