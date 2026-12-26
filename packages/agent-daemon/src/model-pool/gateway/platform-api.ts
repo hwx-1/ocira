@@ -1,4 +1,4 @@
-import { platformFetch } from "./platform-network.js";
+import { platformFetch, platformRead } from "./platform-network.js";
 import { z } from "zod";
 import type { PlatformQuota, ModelCapability } from "@myagent/protocol-sdk";
 
@@ -37,9 +37,7 @@ export class PlatformExpired extends Error {
 
 /** OpenAI-compatible model discovery never sends a chat or any workspace content. */
 export async function listKeyModels(base: string, token: string) {
-  const response = await platformFetch(base + "/models", {
-    headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(20_000), redirect: "error"
-  }).catch(() => { throw new Error("无法连接模型平台，请检查网络和接口地址"); });
+  const response = await platformRead(base + "/models", { Authorization: "Bearer " + token }, 20_000).catch(() => { throw new Error("无法连接模型平台，请检查网络和接口地址"); });
   if (response.status === 401) throw new PlatformExpired(true);
   if (!response.ok) throw new Error("无法读取模型列表（HTTP " + response.status + "），请检查接口地址和权限");
   const list = z.object({ data: z.array(z.unknown()) }).safeParse(await response.json().catch(() => null));
@@ -74,11 +72,15 @@ export function requestHeaders(token?: string, corpId?: string): Headers {
 export async function sdk<T extends z.ZodTypeAny>(
   origin: string, path: string, schema: T, options: { token?: string; corpId?: string; body?: object } = {}
 ): Promise<z.output<T>> {
-  const response = await platformFetch(origin + "/sdk/v1/" + path, {
-    headers: requestHeaders(options.token, options.corpId),
-    method: options.body ? "POST" : "GET", body: options.body ? JSON.stringify(options.body) : undefined,
-    signal: AbortSignal.timeout(15_000), redirect: "error"
-  }).catch(() => { throw new Error("无法连接模型平台，请确认网络和 API 地址"); });
+  const url = origin + "/sdk/v1/" + path;
+  const headers = requestHeaders(options.token, options.corpId);
+  const request = options.body || path.includes("/authorize-url?")
+    ? platformFetch(url, {
+      headers, method: options.body ? "POST" : "GET", body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: AbortSignal.timeout(15_000), redirect: "error"
+    })
+    : platformRead(url, headers);
+  const response = await request.catch(() => { throw new Error("无法连接模型平台，请确认网络和 API 地址"); });
   const result = await response.json().catch(() => null) as { code?: number; data?: unknown } | null;
   if (options.token && (response.status === 401 || result?.code === 401)) throw new PlatformExpired();
   if (!response.ok || (result?.code !== undefined && result.code !== 0)) {

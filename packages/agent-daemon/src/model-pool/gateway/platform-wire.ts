@@ -67,11 +67,29 @@ export function platformWire(send: typeof fetch): typeof fetch {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let buffer = "";
+    let outputTokens = 0;
     function frame(text: string): string {
       const data = text.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
       if (!data.trim()) return text;
-      let event: { type: string; content_block?: Block; delta?: Block };
+      type Usage = { output_tokens?: number };
+      let event: Block & { content_block?: Block; delta?: Block; message?: { usage?: Usage }; usage?: Usage };
       try { event = JSON.parse(data); } catch { return text; }
+      // Some compatible providers emit out-of-band reasoning snapshots. These are
+      // not content blocks, and must not become assistant text or break tool calls.
+      if (event.type === "thinking") {
+        capture(event, turn, turns);
+        return "";
+      }
+      if (event.type === "message_start") outputTokens = event.message?.usage?.output_tokens ?? 0;
+      if (event.type === "message_delta") {
+        // Stop-only deltas can follow a usage update. Retain the last reported
+        // count for the SDK; account balances always come from the platform.
+        if (event.usage?.output_tokens == null) {
+          event.usage = { ...event.usage, output_tokens: outputTokens };
+          return "event: message_delta\ndata: " + JSON.stringify(event);
+        }
+        outputTokens = event.usage.output_tokens;
+      }
       if (event.type === "content_block_start" && event.content_block) capture(event.content_block, turn, turns);
       if (event.type === "content_block_delta" && event.delta?.type === "replay_state_delta") {
         if (event.delta.replay_state) turn.replay.push(event.delta.replay_state);

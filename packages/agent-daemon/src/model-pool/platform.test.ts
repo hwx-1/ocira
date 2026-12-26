@@ -124,6 +124,50 @@ describe("Platform desktop session", () => {
     expect((await pool.probeEndpoint(id)).ok).toBe(false);
     expect(data.calls).toHaveLength(2);
   });
+  it("streams text through provider snapshots and stop-only deltas while keeping the last reported usage", async () => {
+    const { login, pool, http, options } = fixture();
+    await login();
+    const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, false);
+    for (const count of [0, 11]) {
+      const events = [
+        { type: "message_start", message: answer },
+        { type: "thinking", thinking: "", snapshot: "" },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
+        { type: "content_block_stop", index: 0 },
+        ...(count ? [{ type: "message_delta", delta: {}, usage: { output_tokens: count } }] : []),
+        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null } },
+        { type: "message_stop" }
+      ];
+      const frames = events.map(e => "event: " + e.type + "\r\ndata: " + JSON.stringify(e) + "\r\n\r\n").join("");
+      http.mockResolvedValueOnce(new Response(frames, { headers: { "Content-Type": "text/event-stream" } }));
+      const response = pool.streamWithFallback({ ...selection, traceId: "t", expertId: "e", system: "chat", prompt: "hi" });
+      let reply = "";
+      for await (const token of response.textStream) reply += token;
+      expect(reply).toBe("done");
+      expect(await response.usage).toMatchObject({ promptTokens: 5, completionTokens: count });
+    }
+  });
+
+  it("recovers interrupted catalog GETs without resubmitting login codes or model requests", async () => {
+    const { pool, http, start, login, options } = fixture();
+    const reset = Object.assign(new Error("test reset"), { code: "ECONNRESET" });
+    const callback = await start();
+    http.mockClear();
+    http.mockRejectedValueOnce(reset);
+    await expect(pool.platform.complete(callback)).rejects.toThrow("无法连接");
+    expect(http).toHaveBeenCalledTimes(1);
+    await login();
+    http.mockClear();
+    http.mockRejectedValueOnce(reset);
+    expect(await pool.platform.refresh()).toMatchObject({ linked: true, quota, error: undefined });
+    expect(http.mock.calls.filter(([url]) => url.endsWith("/users/mine/info"))).toHaveLength(2);
+    http.mockClear();
+    http.mockRejectedValueOnce(reset);
+    expect((await pool.probeEndpoint(options()[0].id)).ok).toBe(false);
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
   it("uses a one-time callback, syncs the staff quota and routes the actual SDK planner and SSE through the chosen enterprise", async () => {
     const { login, pool, data, options, plan, http } = fixture();
     expect(await login()).toMatchObject({ linked: true, member: "B", corpId: "12", quota });
@@ -484,9 +528,11 @@ describe("Platform desktop persistence", () => {
 
 it("handles fragmented Platform extension frames, restores per-call metadata, and isolates another adapter", async () => {
   const events = [
+    { type: "thinking", thinking: "", snapshot: "" },
     { type: "content_block_delta", delta: { type: "replay_state_delta", replay_state: "opaque" } },
     { type: "content_block_start", content_block: { type: "tool_use", id: "call", thought_signature: "sig" } },
-    { type: "content_block_delta", delta: { type: "text_delta", text: "完成" } }
+    { type: "content_block_delta", delta: { type: "text_delta", text: "完成" } },
+    { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null } }
   ];
   const payload = new TextEncoder().encode(events.map(e => "data: " + JSON.stringify(e) + "\r\n\r\n").join(""));
   const request = { body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "call" }] }] }) };
@@ -502,6 +548,9 @@ it("handles fragmented Platform extension frames, restores per-call metadata, an
   const adapter = platformWire(send);
   const result = await (await adapter("https://example.org", request)).text();
   expect(result).not.toContain("replay_state_delta");
+  expect(result).not.toContain("snapshot");
+  expect(result).toContain('"stop_reason":"tool_use"');
+  expect(result).toContain('"usage":{"output_tokens":0}');
   expect(result).toContain("完成");
   expect(await (await adapter("https://example.org", request)).json()).toMatchObject({ content: [{ signature: "" }] });
   expect(JSON.parse(String(send.mock.calls[1][1]?.body)).messages[0].content).toEqual([

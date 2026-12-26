@@ -42,3 +42,19 @@ export async function platformFetch(url: string, init: RequestInit): Promise<Res
     return fetch(url, { ...init, proxy } as RequestInit);
   }
 }
+
+/** Only catalog/profile GETs are replayable. In particular never retry a chat or an OAuth code exchange. */
+export async function platformRead(url: string, headers: RequestInit["headers"], timeoutMs = 15_000) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await platformFetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      if (attempt >= 2 || ![502, 503, 504].includes(response.status)) return response;
+      await response.body?.cancel().catch(() => undefined);
+    } catch (error) {
+      const reason = error as NodeJS.ErrnoException;
+      const transient = reason?.name === "TimeoutError" || ["ECONNRESET", "EPIPE", "ETIMEDOUT", "EAI_AGAIN", "ConnectionClosed"].includes(reason?.code ?? "");
+      if (!transient || attempt >= 2) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+  }
+}
