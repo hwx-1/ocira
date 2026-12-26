@@ -26,7 +26,7 @@ export function sdkStream(pool: ModelPoolState, ep: ProviderEndpoint, params: St
   if (history) pool.stepModels.set(history, { endpointId: ep.endpointId, effort: params.reasoningEffort, model: adapter });
   // Preserve protocol state across tool turns but give each call its own retry budget and observer.
   let replacement: string | undefined;
-  const model = withModelRetries(adapter, params.onRetry, (text) => { replacement = text; });
+  const model = withModelRetries(adapter, params.onRetry, (text) => { replacement = text; }, params.onBufferedReplay);
   const toolEntries = params.tools ? Object.keys(params.tools) : [];
   const normalizedToolLookup = new Map<string, string>();
   for (const key of toolEntries) {

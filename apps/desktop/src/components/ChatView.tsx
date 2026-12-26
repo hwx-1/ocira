@@ -408,7 +408,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
     (updater: React.SetStateAction<ComposerAttachment[]>) => writeFiles(draftKey, updater),
     [writeFiles, draftKey]
   );
-  const [modelId, setModelId] = useState("");
+  const { modelId, setModelId } = chat;
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelChangeError, setModelChangeError] = useState<string | null>(null);
   const [boundExpertId, setBoundExpertId] = useState("");

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
-import { buildDiscussionGroups, findDiscussionTurn, discussionPreview, stripMarkdownForPreview } from "./group-discussion";
+import { buildDiscussionGroups, discussionTimeline, findDiscussionTurn, discussionPreview, stripMarkdownForPreview } from "./group-discussion";
 
 const bot = (id: string, name: string): BotInfo => ({
   id,
@@ -186,6 +186,34 @@ describe("buildDiscussionGroups", () => {
     expect([...groups.threads.keys()]).toEqual([1]);
     expect(groups.threads.get(1)?.participants).toHaveLength(2);
     expect(groups.hiddenMessageIds.has(9)).toBe(false);
+  });
+});
+
+describe("discussionTimeline", () => {
+  const timeline = (messages: GroupMessageView[], streams: GroupChatStreamItem[]) =>
+    discussionTimeline(messages, streams, buildDiscussionGroups({ messages, streams, bots, memberIds: [...bots.keys()] }));
+
+  it("keeps overlapping turns in question order through a late partial answer and error", () => {
+    const first = userMessage();
+    const second = userMessage(2, "新问题");
+    const slow = stream("one", "b1", "长文".repeat(1000));
+    const live = stream("two", "b1", "第二轮", 2);
+    expect(timeline([first, second], [slow, live])).toEqual([first, slow, second, live]);
+    const done = botMessage(3, "b1", "第二轮", 2);
+    expect(timeline([first, second, done], [slow])).toEqual([first, slow, second, done]);
+    const partial = botMessage(4, "b1", "中断前");
+    partial.meta!.incomplete = true;
+    const error = { ...botMessage(5, "b1", "失败"), sender: "system" as const, meta: { ...partial.meta, error: "失败" } };
+    expect(timeline([first, second, done, partial, error], [])).toEqual([first, partial, error, second, done]);
+  });
+
+  it("keeps unpaired rows and task batches, rendering split replies only inside the question", () => {
+    const old = botMessage(2, "b1", "历史");
+    const question = userMessage(3);
+    const batch = { ...botMessage(4, "b1", "派活", 3), sender: "system" as const, meta: { taskSessionBatch: true, replyToId: 3 } };
+    const orphan = stream("old", "b2", "旧消息");
+    expect(timeline([old, question, batch, botMessage(5, "b1", "回复", 3)], [stream("s", "b2", "", 3), orphan]))
+      .toEqual([old, question, batch, orphan]);
   });
 });
 

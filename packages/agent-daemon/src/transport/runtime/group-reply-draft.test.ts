@@ -1,7 +1,28 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { GroupReplyDraft } from "./group-reply-draft.js";
+import { GroupReplyDraft, watchGroupReply } from "./group-reply-draft.js";
 
 afterEach(() => vi.useRealTimers());
+
+it("bounds silence per Bot across retries without cutting off active reasoning or long answers", () => {
+  vi.useFakeTimers();
+  const stalled = watchGroupReply();
+  const live = watchGroupReply();
+  vi.advanceTimersByTime(110_000);
+  live.progress(false);
+  vi.advanceTimersByTime(15_000);
+  expect(stalled.signal.aborted).toBe(true);
+  expect(live.signal.aborted).toBe(false);
+  for (let i = 0; i < 10; i++) {
+    live.progress(true);
+    vi.advanceTimersByTime(55_000);
+    expect(live.signal.aborted).toBe(false);
+  }
+  vi.advanceTimersByTime(5_001);
+  expect(live.signal.reason.message).toContain("停止等待");
+  const completed = watchGroupReply();
+  completed.dispose();
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it("publishes a public outline separately even when the prefix is split and the answer is replayed", () => {
   vi.useFakeTimers();
@@ -16,6 +37,7 @@ it("publishes a public outline separately even when the prefix is split and the 
   draft.append("\n最终");
   expect(emit).toHaveBeenLastCalledWith({ phase: "delta", delta: "最终" });
   draft.append("草稿");
+  expect(draft.snapshot()).toEqual({ delta: "最终", summary: "依据公开的接口约定", replace: true });
   draft.correct("新消息", 100);
   expect(emit).toHaveBeenLastCalledWith({ phase: "delta", delta: "新消息", replace: true, summary: "" });
   expect(draft.finish()).toMatchObject({ body: "新消息", summary: undefined });

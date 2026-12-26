@@ -11,6 +11,20 @@ import {
 } from "./group-stream-coalesce";
 
 describe("群聊讨论流式合批", () => {
+  it("replays the published prefix without duplicating queued text or dropping the next token", () => {
+    const pending = new Map<string, PendingGroupChatStream>();
+    const stream = { groupId: "g", streamId: "s", botId: "b", phase: "delta", replyToId: 2 };
+    queueGroupChatStream(pending, { ...stream, delta: "开头" }, 1);
+    const previous = applyGroupChatStreamBatch({}, [...pending.values()]);
+    pending.clear();
+    queueGroupChatStream(pending, { ...stream, delta: "中" }, 2);
+    queueGroupChatStream(pending, { ...stream, delta: "开头中间", replace: true }, 3);
+    queueGroupChatStream(pending, { ...stream, delta: "结尾" }, 4);
+    for (const base of [previous, {}]) {
+      expect(applyGroupChatStreamBatch(base, [...pending.values()]).g[0].content).toBe("开头中间结尾");
+    }
+  });
+
   it("同一时间窗内的多个 token 合并为一个流条目，正文顺序不变", () => {
     const pending = new Map<string, PendingGroupChatStream>();
     queueGroupChatStream(pending, { groupId: "g1", streamId: "s1", botId: "b1", phase: "start", replyToId: 1 }, 1000);

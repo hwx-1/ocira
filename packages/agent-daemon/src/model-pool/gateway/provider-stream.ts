@@ -12,6 +12,7 @@ export function providerStream(pool: ModelPoolState, ep: ProviderRouteEndpoint, 
   const notify = () => { const resolve = wake; wake = undefined; resolve?.(); };
   const resultPromise = runProviderCandidate(pool, ep, {
     onRetry: params.onRetry,
+    onBufferedReplay: params.onBufferedReplay,
     system: params.system,
     prompt: params.prompt,
     messages: params.messages,

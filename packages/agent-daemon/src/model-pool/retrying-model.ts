@@ -11,7 +11,8 @@ const IDLE_MS = 300_000;
  * as soon as its JSON parses, well before the HTTP body has finished. Only release
  * those calls once this response is complete. A failed attempt owns no side effects.
  */
-export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener, onReplacement?: (text: string) => void): LanguageModelV1 {
+export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener,
+  onReplacement?: (text: string) => void, onBufferedReplay?: () => void): LanguageModelV1 {
   return wrapLanguageModel({
     model,
     middleware: {
@@ -32,7 +33,7 @@ export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener
         const cancelled = new AbortController();
         const signal = params.abortSignal ? AbortSignal.any([params.abortSignal, cancelled.signal]) : cancelled.signal;
         const budget = new ModelRetryBudget(signal, onRetry);
-        const replay = new ReplayText();
+        const replay = new ReplayText(onReplacement && onBufferedReplay);
         const connect = () => budget.run(async () => {
           trace?.attempt();
           const idle = new AbortController();

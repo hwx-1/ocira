@@ -33,6 +33,7 @@ import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/mi
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { taskRouteRequest } from "../lib/task-models";
+import { projectModelKey, taskPickerChoice, useModelPreferences, withChoice } from "../lib/model-preferences";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
@@ -146,7 +147,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [expertId, setExpertId] = useState("");
   const [turnBotId, setTurnBotId] = useState("");
   const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
-  const [modelDraft, setModelDraft] = useState<{ taskId: string | null; modelId: string } | null>(null);
+  const [modelChoices, setModelChoices] = useModelPreferences(session?.user.id, "task");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [panel, setPanel] = useState<"experts" | "models" | "platform" | "plugins" | "memory" | "bots" | null>(null);
@@ -251,7 +252,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   );
   const [attaching, setAttaching] = useState(false);
   const attachmentInFlight = useRef(false);
-  const chat = useChat(ws.connState === "open");
+  const chat = useChat(ws.connState === "open", undefined, { owner: session?.user.id, project: effectiveWorkspace });
   const collab = useCollab(ws.connState === "open");
   const syncTeam = useCallback(async () => {
     await Promise.all([collab.refreshBots(), collab.refreshGroups(), ws.refreshExperts(), ws.refreshModels(), ws.refreshProjects()]);
@@ -307,10 +308,15 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [ws.tasks, viewingTaskId]);
   const recentUnfinishedTask = ws.tasks.find((task) => task.workspacePath === effectiveWorkspace
     && !task.workerId && task.worktreeState !== "discarded" && (task.status === "interrupted" || task.status === "failed"));
-  const savedModel = selectedTask?.modelChoice;
-  const modelId = modelDraft && modelDraft.taskId === selectedId
-    ? modelDraft.modelId
-    : savedModel?.mode === "manual" ? savedModel.modelId : "";
+  const modelProject = selectedTask?.workspacePath ?? effectiveWorkspace;
+  const { modelId, changed: modelChanged } = taskPickerChoice(modelChoices, modelProject, selectedId, selectedTask?.modelChoice);
+  const chooseModel = (id: string) => {
+    setModelChoices(prev => {
+      const next = selectedTask?.groupId || selectedTask?.workerId
+        ? prev : withChoice(prev, projectModelKey(modelProject), id);
+      return selectedId ? withChoice(next, "task:" + selectedId, id) : next;
+    });
+  };
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const execution = useExecutionActivity(view === "tasks" ? selectedId : null, selectedTask ? [selectedTask] : []);
   const executionTasks = useMemo(() => {
@@ -450,7 +456,6 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     setSelectedId(taskId);
     if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
-    setModelDraft(null);
     setSubmitError(null);
     setQueueNotice(null);
     const mainTask = ws.tasks.find((t) => t.id === taskId);
@@ -510,7 +515,6 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     setSelectedId(null);
     if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
-    setModelDraft(null);
     setSubmitError(null);
     setQueueNotice(null);
   }, [toolsLayout.narrow, setDockMaximized]);
@@ -690,7 +694,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       skillIds: effectiveSkillIds,
       ...taskRouteRequest({
         modelId, hasModelDirectory: ws.taskModels !== null, followUp: Boolean(selectedTask),
-        changed: modelDraft?.taskId === selectedTask?.id, summoned: Boolean(effectiveBotId)
+        changed: modelChanged, summoned: Boolean(effectiveBotId)
       }),
       attachmentIds
     };
@@ -698,6 +702,11 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       if (selectedTask) {
         // 同任务追问保留历史上下文与原工作目录，执行时机由引擎按当前设置选择。
         const result = await ws.followUp(selectedTask.id, text, selection);
+        if (modelChanged && !result.queued && ws.taskModels !== null) {
+          // The acknowledged round now owns this choice. Preserve later picker edits.
+          const key = "task:" + selectedTask.id;
+          setModelChoices(prev => prev.get(key) === modelId ? withChoice(prev, key, null) : prev);
+        }
         if (result.steered) setQueueNotice(t("general.followUp.steering"));
         else if (result.queued) setQueueNotice(t("general.followUp.queued", { position: result.position ?? 1 }));
       } else {
@@ -719,13 +728,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       setTurnBotId("");
       setTurnSkillIds([]);
       setAttachments([]);
-      setModelDraft(null);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, promptDraftKey, returnAttemptId, t, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelDraft, isolation, setAttachments]);
+  }, [prompt, promptDraftKey, returnAttemptId, t, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelChanged, isolation, setAttachments]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -898,7 +906,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       taskModels={ws.taskModels}
       modelId={modelId}
       modelName={selectedTask?.modelName}
-      onModelChange={(id) => setModelDraft({ taskId: selectedId, modelId: id })}
+      onModelChange={chooseModel}
       onManageModels={() => setPanel("models")}
       mode={selectedTask ? "followUp" : "new"}
       taskId={selectedId}

@@ -13,6 +13,7 @@ import { markSuccess, recordUsage } from "./usage.js";
 
 export async function runProviderCandidate(pool: ModelPoolState, ep: ProviderRouteEndpoint, params: {
   onRetry?: RetryListener;
+  onBufferedReplay?: () => void;
   system: string;
   prompt?: string;
   messages?: CoreMessage[];
@@ -55,6 +56,7 @@ export async function runProviderCandidate(pool: ModelPoolState, ep: ProviderRou
     taskId: params.traceId,
     abortSignal: params.abortSignal,
     onRetry: params.onRetry,
+    onBufferedReplay: params.onBufferedReplay,
     onText: params.onText ?? (() => undefined),
     onToolCall: params.onCommit,
     onStepFinish: params.onStepFinish,

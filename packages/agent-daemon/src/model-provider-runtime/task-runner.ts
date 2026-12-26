@@ -26,6 +26,7 @@ export interface ProviderTaskRunnerParams {
   /** 模型已发出工具调用、宿主尚未执行时触发；此后不能透明切换模型重试。 */
   onToolCall?: () => void;
   onStepFinish?: (replacement?: string) => void;
+  onBufferedReplay?: () => void;
   /** Observable host-side tool execution, including validation and execution failures. */
   onToolEvent?: (event: { type: "tool-call" | "tool-result"; toolCallId: string; toolName: string; args?: unknown; result?: unknown }) => void;
   maxSteps?: number;
@@ -125,6 +126,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
         temperature: params.temperature,
         requestId: `${params.taskId}-step-${step}-${Date.now()}`,
         onRetry: params.onRetry,
+        onBufferedReplay: params.onBufferedReplay,
         tools,
         signal: params.abortSignal
       }, onEvent);

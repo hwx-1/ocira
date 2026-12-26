@@ -6,7 +6,7 @@ import { modelPool } from "../../model-pool/gateway.js";
 import { timing, TurnTiming } from "../../context/turn-timing.js";
 import type { GroupDiscussionReply } from "../../system/group-auto-dispatch.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../../system/generated-assets.js";
-import { GroupReplyDraft, publicDiscussionError } from "./group-reply-draft.js";
+import { GroupReplyDraft, publicDiscussionError, watchGroupReply } from "./group-reply-draft.js";
 import { continueTextStream } from "../../model-pool/text-continuation.js";
 import { engineSettings } from "../../system/settings.js";
 import { snapshotGroupTurn, buildGroupReply } from "../context/group-context.js";
@@ -14,6 +14,14 @@ import type { DaemonRuntime } from "./daemon-runtime.js";
 
 export class GroupDiscussion {
   constructor(private readonly services: Pick<DaemonRuntime, "autoDispatch" | "events" | "terminal">) {}
+
+  private readonly active = new Map<string, { groupId: string; replay: (notify: (event: unknown) => void) => void }>();
+
+  /** Send on the ordered event channel. A late history RPC response must never
+   * overwrite a newer delta, and other clients must not receive this replay. */
+  replayActive(groupId: string, notify: (event: unknown) => void) {
+    for (const item of this.active.values()) if (item.groupId === groupId) item.replay(notify);
+  }
 
   /**
    * 群聊轻量讨论模式：目标 Bot 使用同一份既有上下文并发发言。
@@ -40,36 +48,41 @@ export class GroupDiscussion {
           const freshBot = daemonDb.getBot(bot.id);
           if (!freshBot || !freshBot.enabled) return;
 
-          const streamId = `grpstream_${randomUUID().slice(0, 8)}`;
+          const streamId = `grpstream_${randomUUID()}`;
           const trace = timing()!;
           let thinkingStartedAt: number | null = null;
           let thinkingDurationMs: number | undefined;
 
           this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "running" });
-          this.services.events.emit({
-            type: "group.chat_stream",
-            groupId: options.groupId,
-            botId: freshBot.id,
-            streamId,
-            replyToId: options.replyToId,
-            phase: "start"
-          });
+          const stream = { type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id,
+            streamId, replyToId: options.replyToId };
+          this.services.events.emit({ ...stream, phase: "start" });
 
           const startedAt = Date.now();
           let retries = 0;
           let didCompact = false;
           let routedModelId = "";
           let routedEndpointId = "";
+          let lastStage: { phase: string; attempt?: number; retryAt?: number } | undefined;
           const stage = (phase: "compacting" | "ready" | "retry" | "thinking", details: { attempt?: number; waitMs?: number; active?: boolean } = {}) => {
             if (phase === "retry") retries++;
             if (phase === "compacting") didCompact = true;
-            this.services.events.emit({ type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id, modelId: routedModelId || undefined,
-              streamId, replyToId: options.replyToId, phase, ...details });
+            lastStage = { phase, attempt: details.attempt, retryAt: details.waitMs ? Date.now() + details.waitMs : undefined };
+            this.services.events.emit({ ...stream, modelId: routedModelId || undefined, phase, ...details });
           };
           const draft = new GroupReplyDraft(frame => {
             if (frame.delta?.trim()) trace.mark("firstTextMs");
-            this.services.events.emit({ type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id,
-              streamId, replyToId: options.replyToId, modelId: routedModelId || undefined, ...frame });
+            lastStage = undefined;
+            this.services.events.emit({ ...stream, modelId: routedModelId || undefined, ...frame });
+          });
+          this.active.set(streamId, {
+            groupId: options.groupId,
+            replay(notify) {
+              const meta = { ...stream, modelId: routedModelId || undefined };
+              notify({ ...meta, phase: "delta", ...draft.snapshot() });
+              if (lastStage) notify({ ...meta, phase: lastStage.phase, attempt: lastStage.attempt,
+                waitMs: lastStage.retryAt ? Math.max(0, lastStage.retryAt - Date.now()) : undefined });
+            }
           });
           const finishThinking = () => {
             if (thinkingStartedAt === null) return;
@@ -85,11 +98,14 @@ export class GroupDiscussion {
             };
             return { body, progress };
           };
+          const idle = watchGroupReply();
           try {
             const { system, contextSources, messages, saveAssets, groupHandoff } = buildGroupReply(options, freshBot, snapshot);
             trace.mark("preparedMs");
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
+              abortSignal: idle.signal,
+              onBufferedReplay: () => idle.progress(false),
               contextOwner: ["group", options.groupId, freshBot.id],
               groupHandoff,
               expertId: freshBot.expert_id ?? DEFAULT_GENERAL_EXPERT_ID,
@@ -118,19 +134,26 @@ export class GroupDiscussion {
               thinkingStartedAt = performance.now();
               stage("thinking", { active: true });
             };
-            for await (const part of continueTextStream(messages, startStream)) {
+            for await (const part of continueTextStream(messages, startStream, idle.signal)) {
+              idle.signal.throwIfAborted();
               if (part.type === "text-delta" && typeof part.textDelta === "string") {
-                if (part.textDelta.trim()) finishThinking();
+                if (part.textDelta.trim()) {
+                  idle.progress(true);
+                  finishThinking();
+                }
                 draft.append(part.textDelta);
               } else if (part.type === "step-finish" && typeof part.replacement === "string") {
                 draft.correct(part.replacement, part.removeChars ?? 0);
               } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
+                idle.progress(false);
                 emitThinking(part.textDelta);
               } else if (part.type === "error") {
                 throw part.error instanceof Error ? part.error : new Error(String(part.error));
               }
             }
 
+            // continueTextStream can return normally on cancellation.
+            idle.signal.throwIfAborted();
             const { body: finalText, progress } = finishDraft();
             if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
             const ingested = ingestGeneratedAssets({
@@ -159,11 +182,7 @@ export class GroupDiscussion {
               }
             });
             this.services.events.emit({
-              type: "group.chat_stream",
-              groupId: options.groupId,
-              botId: freshBot.id,
-              streamId,
-              replyToId: options.replyToId,
+              ...stream,
               phase: "done",
               modelId: routedModelId || undefined,
               message: msg
@@ -174,7 +193,8 @@ export class GroupDiscussion {
             settledReplies.push({ messageId: msg.id, botId: freshBot.id, botName: freshBot.name, content: rawContent });
           } catch (err) {
             const { body: replyText, progress } = finishDraft();
-            const errMsg = publicDiscussionError(err instanceof Error ? err.message : String(err));
+            const cause = idle.signal.aborted ? idle.signal.reason : err;
+            const errMsg = publicDiscussionError(cause instanceof Error ? cause.message : String(cause));
             if (replyText) {
               const partial = daemonDb.appendGroupMessage({
                 groupId: options.groupId, sender: "bot", botId: freshBot.id, kind: "text",
@@ -183,15 +203,6 @@ export class GroupDiscussion {
               });
               this.services.events.emit({ type: "group.message", groupId: options.groupId, message: partial });
             }
-            this.services.events.emit({
-              type: "group.chat_stream",
-              groupId: options.groupId,
-              botId: freshBot.id,
-              streamId,
-              replyToId: options.replyToId,
-              phase: "error",
-              error: errMsg
-            });
             const sysMsg = daemonDb.appendGroupMessage({
               groupId: options.groupId,
               sender: "system",
@@ -201,9 +212,13 @@ export class GroupDiscussion {
               taskId: null,
               meta: { error: errMsg, mode: "chat", replyToId: options.replyToId, ...progress }
             });
+            this.services.events.emit({ ...stream, phase: "error", error: errMsg, message: sysMsg });
             this.services.events.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
             this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
             this.services.events.publishTiming("group", trace, "error");
+          } finally {
+            this.active.delete(streamId);
+            idle.dispose();
           }
         }))
       );

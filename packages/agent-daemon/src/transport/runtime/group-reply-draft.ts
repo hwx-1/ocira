@@ -3,6 +3,28 @@
 const PREFIX = "【思路摘要】";
 const MAX_SUMMARY = 240;
 
+/** One idle window per Bot, across reconnects and provider fallbacks. A retry
+ * notice is not progress. Active reasoning and long answers may keep running. */
+export function watchGroupReply(): { signal: AbortSignal; progress(text: boolean): void; dispose(): void } {
+  const controller = new AbortController();
+  const expire = () => controller.abort(new Error("模型长时间没有返回新内容，已停止等待。请重试或切换模型。"));
+  let timer = setTimeout(expire, 120_000);
+  let started = false;
+  return {
+    signal: controller.signal,
+    progress(text: boolean) {
+      if (text && !started) {
+        started = true;
+        clearTimeout(timer);
+        timer = setTimeout(expire, 60_000);
+      } else {
+        timer.refresh();
+      }
+    },
+    dispose() { clearTimeout(timer); }
+  };
+}
+
 function splitAnswer(text: string, final: boolean) {
   const head = text.trimStart();
   if (!final && PREFIX.startsWith(head)) return { body: "", summary: "" };
@@ -35,6 +57,11 @@ export class GroupReplyDraft {
   private firstTextAt?: number;
 
   constructor(private readonly emit: (frame: PublicFrame) => void) {}
+
+  /** Only the prefix already emitted. The coalescing timer will send the tail. */
+  snapshot() {
+    return { delta: this.published, summary: this.summary, replace: true };
+  }
 
   append(delta: string) {
     this.text += delta;

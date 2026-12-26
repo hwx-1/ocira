@@ -39,7 +39,7 @@ import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummo
 import { buildBatchItems, cleanGroupSummary, type GroupBatchDispatch } from "../lib/group-batch";
 import { useStore } from "zustand";
 import { useGroupReply, type GroupStreamStore } from "../lib/group-stream-store";
-import { buildDiscussionGroups, findDiscussionTurn, type DiscussionFocus } from "../lib/group-discussion";
+import { buildDiscussionGroups, discussionTimeline, findDiscussionTurn, type DiscussionFocus } from "../lib/group-discussion";
 import {
   hideDispatchBlocks,
   pruneDispatchTargets,
@@ -781,15 +781,14 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
 
   const visibleMessages = useMemo(
     () =>
-      messages.filter((m) => {
-        if (discussion.hiddenMessageIds.has(m.id)) return false;
+      discussionTimeline(messages.filter((m) => {
         if (m.taskId && batchedTaskIds.has(m.taskId) && (m.kind === "progress" || m.kind === "result")) {
           return false;
         }
         if (!showProgress && m.kind === "progress") return false;
         return true;
-      }),
-    [messages, showProgress, batchedTaskIds, discussion]
+      }), streamingList, discussion),
+    [messages, showProgress, batchedTaskIds, streamingList, discussion]
   );
 
   // Keep callbacks current without invalidating hundreds of immutable history rows.
@@ -1518,10 +1517,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                       </p>
                     </div>
                   )}
-                  {visibleMessages.map(renderMessage)}
-                  {streamingList
-                    .filter((item) => !discussion.hiddenStreamIds.has(item.streamId))
-                    .map((item) => (
+                  {visibleMessages.map((item) => "streamId" in item ? (
                       <GroupStreamingMessageCard
                         key={item.streamId}
                         groupId={active.id} store={collab.streams}
@@ -1529,7 +1525,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                         bot={botOf.get(item.botId)}
                         onInspectBot={() => inspectBot(item.botId, { focus: { streamId: item.streamId, replyToId: item.replyToId } })}
                       />
-                    ))}
+                    ) : renderMessage(item))}
                   {runningBots.length > 0 && streamingList.length === 0 && !hasActiveBatch && (
                     <div className="flex w-full flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
                       <Loader2 size={12} className="shrink-0 animate-spin text-green" />
@@ -1684,7 +1680,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
 
                   <PromptTextarea
                     fieldRef={textareaRef}
-                    prediction={prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
+                    prediction={!sending && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
                       !skillTrigger && !turnSkillIds.length && !streamingList.length && !activeWorkers.length &&
                       !statuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
                         ? groupPrediction(active.id, messages.at(-1)) : null}
@@ -1697,7 +1693,8 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                         : "描述要完成的任务；将跳过讨论，直接并行派给所选成员（未选时按 @ 或首位成员）…"
                     }
                     value={text}
-                    disabled={disabled || sending}
+                    disabled={disabled}
+                    readOnly={sending}
                     onChange={(e) => {
                       setText(e.target.value);
                       setCursorPos(e.target.selectionStart ?? e.target.value.length);
@@ -1859,6 +1856,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                       type="button"
                       className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                       disabled={!text.trim() || sending || disabled}
+                      onMouseDown={event => event.preventDefault()}
                       title={
                         sendMode === "chat" ? "发送（讨论后自动派活）" : "立即并行开工"
                       }

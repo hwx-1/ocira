@@ -165,6 +165,7 @@ export class ProviderRegistry {
       requestId?: string;
       signal?: AbortSignal;
       onRetry?: RetryListener;
+      onBufferedReplay?: () => void;
       tools?: Array<{ name: string; description?: string; parameters: Record<string, unknown> }>;
     },
     onEvent?: (event: ProviderStreamEvent) => void
@@ -177,7 +178,7 @@ export class ProviderRegistry {
       const trace = timing();
       trace?.call();
       const budget = new ModelRetryBudget(params.signal, params.onRetry);
-      const text = new ReplayText();
+      const text = new ReplayText(params.onBufferedReplay);
       for (let attempt = 0; ; attempt++) {
         params.signal?.throwIfAborted();
         if (!entry.enabled || !entry.child.healthy) throw new Error("Provider 已停用或进程已停止");

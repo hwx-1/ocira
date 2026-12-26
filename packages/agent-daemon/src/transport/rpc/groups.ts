@@ -12,7 +12,7 @@ import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import { routeGroup, type RpcRoutes } from "./context.js";
 
 export class GroupRpc {
-  constructor(private readonly services: Pick<DaemonRuntime, "autoDispatch" | "bots" | "chat" | "events" | "tasks">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "autoDispatch" | "bots" | "chat" | "discussion" | "events" | "tasks">) {}
 
   /** 成员状态事实来源：最近一次群派发任务的状态 + 挂起审批 */
   groupMemberStateOf(task: TaskRow | undefined): GroupMemberState {
@@ -119,7 +119,7 @@ export class GroupRpc {
       this.services.events.emit({ type: "group.updated", groupId });
       reply({ groupId, content });
     },
-    "group.messages": ({ params, reply }) => {
+    "group.messages": ({ params, reply, notify, remote }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
       const messages = daemonDb.getGroupMessages(groupId, Number(params.limit || 300));
@@ -136,6 +136,7 @@ export class GroupRpc {
           }
         }
       }
+      if (!remote && params.includeActiveReplies === true) this.services.discussion.replayActive(groupId, notify);
       reply({ groupId, messages });
     },
     "group.botChat.open": ({ params, reply }) => {

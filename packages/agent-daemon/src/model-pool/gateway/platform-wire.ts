@@ -112,12 +112,14 @@ export function platformWire(platformFetch?: typeof fetch): typeof fetch {
     let buffer = "";
     let outputTokens = 0;
     let stopReason: string | undefined;
+    let stopped = false;
     function frame(text: string): string {
       const data = text.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
       if (!data.trim()) return text;
       let event: StreamEvent;
       try { event = JSON.parse(data); } catch { return text; }
       if (!event || typeof event !== "object") return text;
+      if (event.type === "message_stop") stopped = true;
       const normalized = normalizeSignature(event, text);
       if (normalized !== undefined) return normalized;
       // Python Messages.stream() emits convenience events in addition to the
@@ -160,6 +162,12 @@ export function platformWire(platformFetch?: typeof fetch): typeof fetch {
         for (const value of frames) {
           const output = frame(value);
           if (output) controller.enqueue(encoder.encode(output + "\n\n"));
+          // Messages ends at message_stop. Some gateways keep the HTTP body
+          // open afterwards, which would make the retry layer replay a finished turn.
+          if (stopped) {
+            controller.terminate();
+            return;
+          }
         }
       },
       flush(controller) {

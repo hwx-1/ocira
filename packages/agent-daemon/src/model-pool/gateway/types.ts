@@ -57,6 +57,8 @@ export interface StreamWithFallbackParams {
   isolatedTextOnly?: boolean;
   reasoningEffort?: ReasoningEffort;
   onRetry?: RetryListener;
+  /** Opt in only when the consumer applies the final step replacement. */
+  onBufferedReplay?: () => void;
   endpointId?: string;
   actualModelName?: string;
   source?: TaskModelOption["source"];

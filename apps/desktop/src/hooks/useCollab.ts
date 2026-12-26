@@ -253,7 +253,8 @@ export function useCollab(enabled: boolean) {
   }, [streams]);
 
   const refreshGroupMessages = useCallback(async (groupId: string) => {
-    const result = await daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages", { groupId, limit: 300 });
+    const result = await daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages",
+      { groupId, limit: 300, includeActiveReplies: true });
     if (result.groupId === groupId) acceptGroupMessages(groupId, result.messages);
     return result.messages;
   }, [acceptGroupMessages]);
@@ -506,16 +507,18 @@ export function useCollab(enabled: boolean) {
       if (streamFlushTimerRef.current !== null) return;
       streamFlushTimerRef.current = window.setTimeout(flushGroupStreams, STREAM_FLUSH_MS);
     };
+    const syncOnOpen = () => {
+      void refreshBotSync().catch(() => undefined);
+      void refreshBots().catch(() => undefined);
+      void refreshAutomations().catch(() => undefined);
+      void refreshBotRuns().catch(() => undefined);
+      void refreshGroups().catch(() => undefined);
+      void refreshWorkers().catch(() => undefined);
+      void refreshRuns().catch(() => undefined);
+      for (const id of loadedRef.current) void openGroup(id).catch(() => undefined);
+    };
     const unsubState = daemonRpc.onState((state) => {
-      if (state === "open") {
-        void refreshBotSync().catch(() => undefined);
-        void refreshBots().catch(() => undefined);
-        void refreshAutomations().catch(() => undefined);
-        void refreshBotRuns().catch(() => undefined);
-        void refreshGroups().catch(() => undefined);
-        void refreshWorkers().catch(() => undefined);
-        for (const id of [...loadedRef.current]) void openGroup(id).catch(() => undefined);
-      }
+      if (state === "open") syncOnOpen();
     });
     // Both final frames and group.message can carry the same persisted message ID.
     const acceptMessage = (groupId: string, message?: GroupMessageView) => {
@@ -567,7 +570,7 @@ export function useCollab(enabled: boolean) {
         const modelId = typeof ev.modelId === "string" && ev.modelId ? ev.modelId : undefined;
         const replyToId = typeof ev.replyToId === "number" ? ev.replyToId : undefined;
         if (!groupId || !streamId) return;
-        if (phase === "done") acceptMessage(groupId, ev.message as GroupMessageView | undefined);
+        if (phase === "done" || phase === "error") acceptMessage(groupId, ev.message as GroupMessageView | undefined);
         const receipt = discussionReceiptKey(botId, replyToId);
         if (phase !== "done" && phase !== "error" && receipt !== undefined &&
           settledDiscussionRef.current.has(JSON.stringify([groupId, receipt]))) return;
@@ -773,15 +776,8 @@ export function useCollab(enabled: boolean) {
         return;
       }
     });
-    if (daemonRpc.getState() === "open") {
-      void refreshBotSync().catch(() => undefined);
-      void refreshBots().catch(() => undefined);
-      void refreshAutomations().catch(() => undefined);
-      void refreshBotRuns().catch(() => undefined);
-      void refreshGroups().catch(() => undefined);
-      void refreshWorkers().catch(() => undefined);
-      void refreshRuns().catch(() => undefined);
-    }
+    // Workspace re-enables this hook *after* the open event has already fired.
+    if (daemonRpc.getState() === "open") syncOnOpen();
     return () => {
       unsubState();
       unsubEvent();
@@ -958,10 +954,11 @@ export function useCollab(enabled: boolean) {
       });
       // A confirmed send is not a failure just because a UI refresh is still pending.
       // Recover a missed push event without sending the work a second time.
-      if (result.duplicated || result.dispatchUnknown) void refreshGroupMessages(groupId).catch(() => undefined);
+      const received = streams.getState().messages[groupId]?.some(m => m.id === result.messageId);
+      if (!received || result.duplicated || result.dispatchUnknown) void refreshGroupMessages(groupId).catch(() => undefined);
       return result;
     },
-    [refreshGroupMessages]
+    [refreshGroupMessages, streams]
   );
 
   /** 任务板：发布（可一次多条）/ 取消 / 删除；Bot 侧认领与汇报由 daemon 工具写入 */

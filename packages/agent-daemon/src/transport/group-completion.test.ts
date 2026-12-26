@@ -18,7 +18,7 @@ beforeAll(async () => {
   ({ createGroupBoardTools } = await import("../system/group-board.js"));
   const { remoteManager } = await import("../system/remote.js");
   vi.spyOn(remoteManager, "notifyEvent").mockResolvedValue(undefined);
-  db.createBot({ id: botId, name: "Reporter", avatar: "", persona: "Test", preferredModelId: null, directory: home });
+  db.createBot({ id: botId, name: "Reporter", avatar: "", persona: "Test", preferredModelId: null, directory: path.join(home, "bots", botId) });
 }, 30_000);
 
 afterAll(() => {
@@ -26,6 +26,65 @@ afterAll(() => {
   db?.db.close();
   vi.unstubAllEnvs();
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+it("saves a stalled discussion's public prefix once and never dispatches the incomplete answer", async () => {
+  const { modelPool } = await import("../model-pool/gateway.js");
+  const groupId = "group_stalled";
+  db.createGroup({ id: groupId, name: "Stalled", projectPath: home, isolation: "local" });
+  db.addGroupMember(groupId, botId);
+  const question = db.appendGroupMessage({ groupId, sender: "user", botId: null, kind: "text",
+    content: "分析方案", taskId: null, meta: { mode: "chat" } });
+  const hub = createTestRuntime();
+  hub.terminal.keepAwake.acquire = vi.fn();
+  hub.terminal.keepAwake.release = vi.fn();
+  hub.autoDispatch.maybeAutoDispatchFromDiscussion = vi.fn();
+  const events = vi.spyOn(hub.events, "emit");
+  const model = vi.spyOn(modelPool, "streamWithFallback").mockImplementation(({ abortSignal }) => ({
+    fullStream: (async function* () {
+      yield { type: "text-delta", textDelta: "【思路摘要】公开概要\n已生成的正文" };
+      await new Promise(resolve => abortSignal!.addEventListener("abort", resolve, { once: true }));
+    })(),
+    textStream: (async function* () {})(),
+    usage: Promise.resolve(undefined)
+  }));
+  vi.useFakeTimers();
+  try {
+    const pending = hub.discussion.runGroupChatDiscussion({
+      groupId, projectPath: home, targets: [db.getBot(botId)!], userContent: question.content, replyToId: question.id
+    });
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ phase: "delta", delta: "已生成的正文", replyToId: question.id }));
+    expect(db.getGroupMessages(groupId)).toHaveLength(1);
+    const notify = vi.fn();
+    const reconnect = (id = groupId, remote = false) => hub.groups.routes["group.messages"]!({
+      params: { groupId: id, includeActiveReplies: true }, reply: vi.fn(), notify, remote
+    } as unknown as import("./rpc/context.js").RpcContext);
+    db.createGroup({ id: "group_other", name: "Other", projectPath: home, isolation: "local" });
+    reconnect("group_other");
+    reconnect(groupId, true);
+    expect(notify).not.toHaveBeenCalled();
+    reconnect();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: "group.chat_stream", phase: "delta", groupId, botId, replyToId: question.id,
+      replace: true, delta: "已生成的正文", summary: "公开概要"
+    }));
+    await vi.advanceTimersByTimeAsync(1_001);
+    await pending;
+    reconnect();
+    expect(notify).toHaveBeenCalledOnce();
+    expect(db.getGroupMessages(groupId)).toMatchObject([
+      { sender: "user" },
+      { sender: "bot", content: "已生成的正文\n\n（回复中断，内容未完成）", meta: { incomplete: true, replyToId: question.id } },
+      { sender: "system", meta: { error: expect.stringContaining("停止等待"), replyToId: question.id } }
+    ]);
+    expect(hub.autoDispatch.maybeAutoDispatchFromDiscussion).not.toHaveBeenCalled();
+    expect(hub.terminal.keepAwake.release).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    model.mockRestore();
+    events.mockRestore();
+  }
 });
 
 it("settles the board, messages and dependencies exactly once even if writing the receipt fails", async () => {

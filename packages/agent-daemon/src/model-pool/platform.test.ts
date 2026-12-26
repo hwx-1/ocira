@@ -9,6 +9,7 @@ import { createLanguageModel } from "./gateway/language-model.js";
 import { ModelPoolState } from "./gateway/state.js";
 import { platformWire } from "./gateway/platform-wire.js";
 import { parseModels } from "./gateway/platform-api.js";
+import { publicTextStream } from "./text-continuation.js";
 
 const mocks = vi.hoisted(() => ({ userId: "owner", usage: vi.fn() }));
 vi.mock("../config.js", () => ({ daemonConfig: { homeDir: "/nonexistent/ocira-test" } }));
@@ -111,6 +112,52 @@ function fixture(store?: PlatformSessionStore) {
 describe("Platform desktop session", () => {
   beforeEach(() => { mocks.userId = "owner"; });
   afterEach(() => { vi.unstubAllGlobals(); });
+  it("settles a complete Messages response even when the transport never closes", async () => {
+    const { login, pool, http, options } = fixture();
+    await login();
+    const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, false);
+    const wire = new TextEncoder().encode(await stream().text());
+    const cancel = vi.fn();
+    http.mockClear();
+    http.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(wire.slice(0, -4));
+        controller.enqueue(wire.slice(-4));
+      },
+      cancel
+    }), { headers: { "Content-Type": "text/event-stream" } }));
+    const response = pool.streamWithFallback({ ...selection, traceId: "t", expertId: "e", system: "chat", prompt: "hi" });
+    const parts = [];
+    for await (const part of response.fullStream) parts.push(part);
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.textDelta).join("")).toBe("hello");
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: "stop", usage: { completionTokens: 1 } });
+    expect(http).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("replaces a group draft exactly once when a truncated Messages response retries with different text", async () => {
+    const { login, pool, http, options } = fixture();
+    await login();
+    const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, false);
+    http.mockClear().mockResolvedValueOnce(stream([
+      { type: "message_start", message: answer },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "半段回复" } },
+      { type: "content_block_stop", index: 0 }
+    ])).mockResolvedValueOnce(stream());
+    const onBufferedReplay = vi.fn();
+    const response = pool.streamWithFallback({
+      ...selection, traceId: "t", expertId: "e", system: "chat", prompt: "hi", onBufferedReplay
+    });
+    const parts = [];
+    for await (const part of publicTextStream(response.fullStream)) parts.push(part);
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(onBufferedReplay).toHaveBeenCalled();
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.textDelta).join("")).toBe("半段回复");
+    expect(parts.filter(p => p.type === "step-finish")).toMatchObject([{ replacement: "hello", removeChars: 4 }]);
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: "stop" });
+  });
+
   it("streams one isolated Messages probe and reports the returned text and usage", async () => {
     const { login, pool, data, options } = fixture();
     await login();

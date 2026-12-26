@@ -93,6 +93,10 @@ export class ReplayText {
   private matched = 0;
   private diverged = false;
 
+  /** Consumers that apply step replacements can keep the published draft
+   * intact until a divergent attempt finishes. Report activity without text. */
+  constructor(private readonly onBufferedReplay?: () => void) {}
+
   restart() { this.matched = 0; }
 
   /** A partial answer can stay in the live event log, but must not enter the next model step. */
@@ -109,14 +113,23 @@ export class ReplayText {
         this.diverged = true;
         this.shown = this.shown.slice(0, this.matched) + text;
         this.matched = this.shown.length;
-        return "\n\n" + this.shown;
+        if (!this.onBufferedReplay) return "\n\n" + this.shown;
+        this.onBufferedReplay();
+        return "";
       }
       this.matched += length;
-      if (length === text.length) return "";
+      if (length === text.length) {
+        if (length) this.onBufferedReplay?.();
+        return "";
+      }
       text = text.slice(length);
     }
     this.shown += text;
     this.matched = this.shown.length;
+    if (this.diverged && this.onBufferedReplay) {
+      if (text) this.onBufferedReplay();
+      return "";
+    }
     return text;
   }
 }

@@ -7,6 +7,7 @@ import type { RetryNotice } from "./reply-progress";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import { parseGeneratedAssets } from "./generated-assets";
 import { hideDispatchBlocks } from "./group-dispatch";
+import { terminalDiscussionKey } from "./group-recovery";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
 
 export interface GroupDiscussionParticipant {
@@ -182,6 +183,37 @@ export function buildDiscussionGroups({
   }
 
   return result;
+}
+
+/** A slow single-Bot reply belongs under its question, even after another send.
+ * Keep unpaired history (e.g. the first row of a limited page) visible. */
+export function discussionTimeline(
+  messages: GroupMessageView[], streams: GroupChatStreamItem[], groups: DiscussionGroups
+) {
+  type Row = GroupMessageView | GroupChatStreamItem;
+  const replies = new Map<number, Row[]>();
+  const rows: (Row | Row[])[] = [];
+  for (const message of messages) {
+    if (groups.hiddenMessageIds.has(message.id)) continue;
+    const parent = message.meta?.replyToId;
+    const turn = parent === undefined ? undefined : replies.get(parent);
+    if (turn && terminalDiscussionKey(message)) {
+      turn.push(message);
+      continue;
+    }
+    rows.push(message);
+    if (message.sender === "user" && message.kind === "text" && message.meta?.mode === "chat") {
+      const bucket: Row[] = [];
+      replies.set(message.id, bucket);
+      rows.push(bucket);
+    }
+  }
+  for (const stream of streams) {
+    if (groups.hiddenStreamIds.has(stream.streamId)) continue;
+    const turn = stream.replyToId === undefined ? undefined : replies.get(stream.replyToId);
+    (turn ?? rows).push(stream);
+  }
+  return rows.flat();
 }
 
 /** 收起态预览用的纯文本：去掉 Markdown 标记，避免小卡片里出现 ** 与列表符号 */

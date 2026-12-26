@@ -1,6 +1,7 @@
 import { activeAgent, mergeAgentRun, retryableAgent } from "../lib/named-agent";
 import type { NamedAgentRun } from "@myagent/protocol-sdk";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
+import { projectModelKey, useModelPreferences, withChoice } from "../lib/model-preferences";
 import { t } from "../lib/i18n";
 import { startReplyTiming } from "../lib/reply-timing";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -28,6 +29,7 @@ export interface ChatCloudSync {
 
 interface ChatTurn {
   kind: "chat";
+  initialModelId?: string;
   requestId: string;
   chatId?: string;
   cancelRequested?: boolean;
@@ -69,9 +71,13 @@ function sameImages(a?: string[], b?: string[]) {
   return left.length === right.length && left.every((img, idx) => img === right[idx]);
 }
 
-export function useChat(enabled: boolean, botId?: string, options?: { fixedSession?: boolean }) {
+export function useChat(enabled: boolean, botId?: string, options?: { fixedSession?: boolean; owner?: string; project?: string }) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [modelChoices, setModelChoices] = useModelPreferences(options?.owner, "chat");
+  const modelKey = activeId ? "chat:" + activeId : projectModelKey(options?.project ?? "");
+  const modelId = modelChoices.get(modelKey) ?? "";
+  const setModelId = (id: string) => setModelChoices(prev => withChoice(prev, modelKey, id));
   const [historyProject, setHistoryProject] = useState<{ sessionId: string; path: string | null } | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
   const [queuedMessages, setQueuedMessages] = useState<QueuedChatMessage[]>([]);
@@ -107,6 +113,12 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
 
   const setSession = useCallback((sessionId: string | null) => {
     if (activeIdRef.current !== sessionId) {
+      // Either the first push or the RPC acknowledgement can allocate the session.
+      const turn = pending.current;
+      if (sessionId && !activeIdRef.current && turn?.kind === "chat" && turn.initialModelId) {
+        const id = turn.initialModelId;
+        setModelChoices(prev => withChoice(prev, "chat:" + sessionId, id));
+      }
       activeProjectRef.current = undefined;
       setHistoryProject(null);
       setAgentSyncError(false);
@@ -480,6 +492,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     const requestId = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
     const turn: ChatTurn = {
       kind: "chat",
+      initialModelId: !botId && !activeIdRef.current ? preferredModelId : undefined,
       timing: startReplyTiming(),
       requestId,
       images,
@@ -843,6 +856,8 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   return {
     sessions,
     activeId,
+    modelId,
+    setModelId,
     activeProjectPath,
     messages,
     queuedMessages,

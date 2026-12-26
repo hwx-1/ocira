@@ -147,4 +147,31 @@ describe("model transport retries", () => {
     expect(replay.push("第")).toBe("");
     expect(replay.push("二种方法")).toBe("\n\n第二种方法");
   });
+
+  it("keeps the visible draft through divergent retries and commits only the completed replacement", async () => {
+    const text = (textDelta: string) => ({ type: "text-delta", textDelta });
+    const interrupted = { type: "error", error: reset };
+    const send = vi.fn()
+      .mockResolvedValueOnce(stream(text("【思路摘要】初稿\n第一"), interrupted))
+      .mockResolvedValueOnce(stream(text("【思路摘要】"), text("改稿"), text("\n第二"), interrupted))
+      .mockResolvedValueOnce(stream(text("【思路摘要】终稿\n"), text("第三"), finish));
+    const replace = vi.fn();
+    const activity = vi.fn();
+    const parts = await read(withModelRetries(modelWith(send), undefined, replace, activity));
+    expect(parts.filter(p => p.type === "text-delta")).toEqual([text("【思路摘要】初稿\n第一")]);
+    expect(replace).toHaveBeenCalledExactlyOnceWith("【思路摘要】终稿\n第三");
+    expect(activity).toHaveBeenCalledTimes(5);
+    expect(activity.mock.calls.flat()).toEqual([]);
+  });
+
+  it("continues to stream a matching replay, but never appends a failed divergent attempt", async () => {
+    const replay = new ReplayText(vi.fn());
+    expect(replay.push("已经")).toBe("已经");
+    replay.restart();
+    expect(replay.push("已经收到")).toBe("收到");
+    replay.restart();
+    expect(replay.push("新的回复")).toBe("");
+    expect(replay.push("未完成")).toBe("");
+    expect(replay.replacement).toBe("新的回复未完成");
+  });
 });
