@@ -8,7 +8,8 @@ import { chatExecutionTasks, isLiveExecution, useExecutionActivity, type Activit
 import { ComputerUseMiniWindow, ComputerUseRecap } from "./visual/ComputerUseMiniWindow";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { getReplyTimingRef } from "../lib/reply-timing";
-import { ModelIcon } from "./ModelIcon";
+import { groupTaskModels, splitLegacyPlatformDisplay, taskModelName } from "../lib/task-models";
+import { ModelIcon, ProviderBrandIcon } from "./ModelIcon";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle, Archive, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
@@ -744,9 +745,11 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
     }
   };
 
-  const localChoice = taskModels?.find((m) => m.source === "local" && m.logicalModelId === chosenModel);
+  const matchedTaskModel = taskModels?.find((m) => m.logicalModelId === chosenModel || m.id === chosenModel);
   const modelLabel = chosenModel
-    ? (localChoice?.displayName ?? models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel)
+    ? (matchedTaskModel
+        ? taskModelName(matchedTaskModel)
+        : splitLegacyPlatformDisplay(models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel).model)
     : (bot ? (isEn ? "Chat default" : "聊天默认") : t("botChat.autoModel"));
 
   const handleBotModelChange = async (nextId: string, effort: ReasoningEffort = nextId === chosenModel ? reasoningEffort : "default") => {
@@ -1672,13 +1675,37 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
               {(close) => (
                 <>
                   <MenuItem primary="自动路由" icon={<Sparkles size={15} />} selected={!modelId} onClick={() => { setModelId(""); close(); }} />
-                  {models.map((m) => {
+                  {taskModels ? groupTaskModels(taskModels).map(({ key, label: group, iconId, entries }) => (
+                    <div key={key} role="group" aria-label={group} className="mt-1.5 border-t border-line/50 pt-1.5">
+                      <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[10.5px] font-medium text-fg-faint">
+                        {iconId && <ProviderBrandIcon id={iconId} size={11} />}
+                        <span className="truncate">{group}</span>
+                      </div>
+                      {entries.map((entry) => {
+                        const targetId = entry.logicalModelId ?? entry.id;
+                        const pending = entry.id.startsWith("pending:") || (activated !== null && !activated.has(targetId));
+                        const name = taskModelName(entry);
+                        return (
+                          <MenuItem
+                            key={entry.id}
+                            primary={name}
+                            icon={<ModelIcon name={entry.upstreamModelIds?.[0] || entry.actualModelName || name} baseUrl={entry.personal?.baseUrl} providerType={entry.personal?.providerType} />}
+                            hint={pending ? "待激活：去模型池配 Key" : undefined}
+                            disabled={pending || !entry.available}
+                            selected={targetId === modelId}
+                            onClick={() => { setModelId(targetId); close(); }}
+                          />
+                        );
+                      })}
+                    </div>
+                  )) : models.map((m) => {
                     const pending = activated !== null && !activated.has(m.id);
+                    const cleanName = splitLegacyPlatformDisplay(m.displayName).model;
                     return (
                       <MenuItem
                         key={m.id}
-                        primary={m.displayName}
-                        icon={<ModelIcon name={m.displayName} />}
+                        primary={cleanName}
+                        icon={<ModelIcon name={cleanName} />}
                         hint={pending ? "待激活：去模型池配 Key" : undefined}
                         disabled={pending}
                         selected={m.id === modelId}

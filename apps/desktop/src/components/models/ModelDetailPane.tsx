@@ -117,7 +117,7 @@ export function ModelDetailPane({
             <h3 className="m-0 text-[19px] font-semibold leading-tight tracking-[-0.02em] text-fg">{item.name}</h3>
             <span className={statusChipStyle(item.status)}>{statusLabel(item, t)}</span>
             <span className={`${CHIP} bg-subtle text-fg-muted`}>
-              {t(`models.source.${item.group}`)}
+              {item.platformLabel ?? t(`models.source.${item.group}`)}
             </span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-muted">

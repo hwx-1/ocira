@@ -298,3 +298,37 @@ it("keeps both legacy and new platform models out of billable batch probes", () 
     expect(canBatchProbe({ ...ep, logicalModelId: prefix + "a".repeat(24) })).toBe(false);
   }
 });
+
+it("groups multiple platform accounts by platform name and strips redundant platform prefixes", () => {
+  const multi: TaskModelOption[] = [
+    {
+      id: "ep-evose-1",
+      logicalModelId: "evose-" + "a".repeat(24),
+      displayName: "Claude Sonnet 4",
+      actualModelName: "claude-sonnet-4",
+      source: "platform",
+      platformAccountId: "default",
+      platformLabel: "研发平台",
+      capabilities: ["coding", "tool_use"],
+      enabled: true,
+      available: true
+    },
+    {
+      id: "ep-platform-2",
+      logicalModelId: "platform-" + "b".repeat(24),
+      displayName: "开放平台 · deepseek-chat",
+      actualModelName: "deepseek-chat",
+      source: "platform",
+      platformAccountId: "acct-2",
+      platformLabel: "开放平台",
+      capabilities: ["coding", "tool_use"],
+      enabled: true,
+      available: true
+    }
+  ];
+  const items = buildModelCatalog({ models: [], taskModels: multi, hiddenIds: [] });
+  const grouped = groupModelCatalog(items);
+  expect(grouped.map((g) => g.label)).toEqual(["研发平台", "开放平台"]);
+  expect(grouped[0].items[0].name).toBe("Claude Sonnet 4");
+  expect(grouped[1].items[0].name).toBe("deepseek-chat");
+});

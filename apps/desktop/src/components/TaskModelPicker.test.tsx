@@ -17,12 +17,12 @@ const personal: TaskModelOption = {
 };
 
 describe("任务与编辑器的紧凑模型菜单", () => {
-  it("仅显示图标和名称，识图限制、选中态及管理入口仍生效", () => {
+  it("按平台分组显示图标和纯模型名，识图限制、选中态及管理入口仍生效", () => {
     const html = renderToStaticMarkup(<TaskModelPicker title="模型" label="我的助手" modelId={personal.id} models={[]}
       hasImages taskModels={[personal, { ...personal, personal: undefined, id: "ep-2", source: "official",
         displayName: "不应展示的介绍", upstreamModelIds: ["glm-5.3"], capabilities: ["vision"],
         pricing: { input_per_1k: 10, output_per_1k: 20 } }]} onChange={vi.fn()} onManage={vi.fn()} />);
-    expect(html.replace(/<[^>]+>/g, "")).toBe("Autoglm-5.3我的助手管理模型");
+    expect(html.replace(/<[^>]+>/g, "")).toBe("Auto官方模型glm-5.3我的模型我的助手管理模型");
     expect(html).toContain('data-model-icon="glm"');
     expect(html).toContain('data-model-icon="claude-code"');
     expect(html).toContain('aria-pressed="true"');
@@ -37,13 +37,30 @@ describe("任务与编辑器的紧凑模型菜单", () => {
   });
 });
 
-it("groups connected enterprise models separately and shows their custom platform names", () => {
-  const platform: TaskModelOption = { ...personal, personal: undefined, id: "ep-platform-test",
-    source: "platform", displayName: "研发中心 · 研发模型" };
-  const html = renderToStaticMarkup(<TaskModelPicker title="模型" label={platform.displayName} modelId={platform.id}
-    models={[]} taskModels={[platform]} onChange={vi.fn()} />);
-  expect(html).toContain('aria-label="平台账号"');
-  expect(html).toContain(platform.displayName);
+it("按平台名称归类展示并在平台名称下直接显示纯模型名（不重复「平台名称 · 」前缀）", () => {
+  const platformA: TaskModelOption = {
+    ...personal,
+    personal: undefined,
+    id: "ep-platform-a",
+    source: "platform",
+    platformAccountId: "acct-a",
+    platformLabel: "研发中心",
+    displayName: "研发模型"
+  };
+  const platformB: TaskModelOption = {
+    ...personal,
+    personal: undefined,
+    id: "ep-platform-b",
+    source: "platform",
+    displayName: "业务平台 · 业务模型"
+  };
+  const html = renderToStaticMarkup(<TaskModelPicker title="模型" label={platformA.displayName} modelId={platformA.id}
+    models={[]} taskModels={[platformA, platformB]} onChange={vi.fn()} />);
+  expect(html).toContain('aria-label="研发中心"');
+  expect(html).toContain('aria-label="业务平台"');
+  expect(html).toContain(">研发模型<");
+  expect(html).toContain(">业务模型<");
+  expect(html).not.toContain("业务平台 · 业务模型");
   expect(html).toContain('aria-pressed="true"');
-  expect(taskModelSummary(platform)).toContain("claude-haiku");
+  expect(taskModelSummary(platformA)).toContain("claude-haiku");
 });

@@ -10,7 +10,7 @@ import {
   type ProviderPreset,
   type TaskModelOption
 } from "@myagent/protocol-sdk";
-import { isPendingModel, taskModelName } from "../../lib/task-models";
+import { inferClientPlatform, isPendingModel, splitLegacyPlatformDisplay, stripPlatformPrefix, taskModelName } from "../../lib/task-models";
 
 export type ModelGroupId = "platform" | "byok" | "local" | "official" | "plugin";
 
@@ -53,6 +53,12 @@ export interface ModelCatalogItem {
   group: ModelGroupId;
   source: "official" | "byok" | "local" | "platform";
   providerId?: string;
+  /** 所属平台账号 ID（用于按平台归类） */
+  platformAccountId?: string;
+  /** 所属平台名称（组标题直接显示该名称，组内不再重复该前缀） */
+  platformLabel?: string;
+  /** 所属平台品牌图标 ID */
+  platformIconId?: string;
   pending: boolean;
   hidden: boolean;
   enabled: boolean;
@@ -113,14 +119,14 @@ const PRESET_ICON_MAP: Record<string, string> = {
   moonshot: "kimi-cli",
   dashscope: "qwen",
   zhipu: "glm",
-  siliconflow: "cloud",
-  openrouter: "cloud",
-  groq: "cloud",
+  siliconflow: "siliconflow",
+  openrouter: "openrouter",
+  groq: "groq",
   openai: "codex",
   anthropic: "claude-code",
   google: "gemini-cli",
   ollama: "ollama",
-  fluxlane: "cloud"
+  fluxlane: "fluxlane"
 };
 
 /** Personal / quick-add provider presets derived from protocol-sdk PROVIDER_PRESETS + FluxLane. */
@@ -224,16 +230,32 @@ export function buildModelCatalog(input: {
       const canToggle = !pending && !tm.providerId && group !== "official" && group !== "platform" && endpoint?.providerType !== "official-cloud";
       const windowDeclared = tm.personal ? tm.personal.contextWindow : logical?.contextWindow;
       const windowEstimated = Boolean(tm.personal && tm.personal.contextWindow === undefined);
+      const legacyPlatform = group === "platform" && !tm.platformLabel && !endpoint?.platformLabel
+        ? splitLegacyPlatformDisplay(tm.displayName).platform
+        : undefined;
+      const inferredPlatform =
+        !tm.platformLabel && !endpoint?.platformLabel && group === "byok" && !tm.providerId
+          ? inferClientPlatform(tm.personal?.baseUrl ?? endpoint?.baseUrl, tm.personal?.providerType ?? endpoint?.providerType)
+          : undefined;
+      const platformAccountId =
+        tm.platformAccountId ?? endpoint?.platformAccountId ?? (inferredPlatform ? `inferred:${inferredPlatform.key}` : undefined);
+      const platformLabel =
+        tm.platformLabel ?? endpoint?.platformLabel ?? legacyPlatform ?? inferredPlatform?.label;
+      const platformIconId =
+        tm.platformIconId ?? endpoint?.platformIconId ?? inferredPlatform?.iconId;
 
       items.push({
         key: tm.id,
-        name: taskModelName(tm),
+        name: stripPlatformPrefix(taskModelName(tm), platformLabel),
         modelId: tm.actualModelName,
         logicalModelId: logicalId,
         endpointId: endpoint?.endpointId ?? (pending || tm.providerId ? undefined : tm.id),
         group,
         source: tm.source,
         providerId: tm.providerId,
+        platformAccountId,
+        platformLabel,
+        platformIconId,
         pending,
         hidden,
         enabled: tm.enabled,
@@ -278,14 +300,25 @@ export function buildModelCatalog(input: {
       const group = endpointGroup(ep, logical);
       const source: "official" | "byok" | "local" | "platform" = group === "plugin" ? "byok" : group;
       const canToggle = group !== "official" && group !== "platform" && ep.providerType !== "official-cloud";
+      const legacyPlatform = group === "platform" && !ep.platformLabel && logical
+        ? splitLegacyPlatformDisplay(logical.displayName).platform
+        : undefined;
+      const inferredPlatform =
+        !ep.platformLabel && group === "byok" ? inferClientPlatform(ep.baseUrl, ep.providerType) : undefined;
+      const platformAccountId = ep.platformAccountId ?? (inferredPlatform ? `inferred:${inferredPlatform.key}` : undefined);
+      const platformLabel = ep.platformLabel ?? legacyPlatform ?? inferredPlatform?.label;
+      const platformIconId = ep.platformIconId ?? inferredPlatform?.iconId;
       items.push({
         key: ep.endpointId,
-        name: logical?.displayName ?? ep.actualModelName,
+        name: stripPlatformPrefix(logical?.displayName ?? ep.actualModelName, platformLabel),
         modelId: ep.actualModelName,
         logicalModelId: ep.logicalModelId,
         endpointId: ep.endpointId,
         group,
         source,
+        platformAccountId,
+        platformLabel,
+        platformIconId,
         pending: false,
         hidden: true,
         enabled: ep.enabled,
@@ -419,6 +452,7 @@ export function filterModelCatalog(items: readonly ModelCatalogItem[], filters: 
       item.endpointId,
       item.description,
       item.providerId,
+      item.platformLabel,
       item.endpoint?.providerType,
       item.endpoint?.baseUrl,
       ...(item.upstreamModelIds ?? [])
@@ -431,15 +465,51 @@ export function filterModelCatalog(items: readonly ModelCatalogItem[], filters: 
   });
 }
 
-export function groupModelCatalog(items: readonly ModelCatalogItem[]): Array<{ group: ModelGroupId; items: ModelCatalogItem[] }> {
-  const map = new Map<ModelGroupId, ModelCatalogItem[]>();
-  for (const group of MODEL_GROUP_ORDER) map.set(group, []);
+export interface ModelCatalogGroup {
+  id: string;
+  group: ModelGroupId;
+  label?: string;
+  iconId?: string;
+  items: ModelCatalogItem[];
+}
+
+export function groupModelCatalog(items: readonly ModelCatalogItem[]): ModelCatalogGroup[] {
+  const rankOf = (group: ModelGroupId) => MODEL_GROUP_ORDER.indexOf(group);
+  const buckets = new Map<string, ModelCatalogGroup>();
+
   for (const item of items) {
-    map.get(item.group)?.push(item);
+    let id: string;
+    let label: string | undefined;
+    let iconId: string | undefined;
+    if (item.group === "platform" || (item.group === "byok" && item.platformLabel)) {
+      label = item.platformLabel;
+      id = item.platformAccountId
+        ? `platform:${item.platformAccountId}`
+        : label
+          ? `platform:${item.group}:${label}`
+          : `group:${item.group}`;
+      iconId = item.platformIconId ?? (item.group === "platform" ? "cloud" : "byok");
+    } else if (item.group === "local" && item.platformLabel) {
+      label = item.platformLabel;
+      id = item.platformAccountId ? `local:${item.platformAccountId}` : `local:${label}`;
+      iconId = item.platformIconId ?? "lm-studio";
+    } else if (item.group === "plugin" && item.providerId) {
+      label = item.providerId;
+      id = `plugin:${item.providerId}`;
+      iconId = "byok";
+    } else {
+      id = `group:${item.group}`;
+    }
+
+    let bucket = buckets.get(id);
+    if (!bucket) {
+      bucket = { id, group: item.group, label, iconId, items: [] };
+      buckets.set(id, bucket);
+    }
+    bucket.items.push(item);
   }
-  return MODEL_GROUP_ORDER
-    .map((group) => ({ group, items: map.get(group) ?? [] }))
-    .filter((entry) => entry.items.length > 0);
+
+  return Array.from(buckets.values()).sort((a, b) => rankOf(a.group) - rankOf(b.group));
 }
 
 export function computeModelPoolStats(

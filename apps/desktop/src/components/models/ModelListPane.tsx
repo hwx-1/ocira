@@ -1,12 +1,12 @@
 import React from "react";
 import { ChevronRight, Eye, EyeOff, Search } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
-import { ModelIcon } from "../ModelIcon";
+import { ModelIcon, ProviderBrandIcon } from "../ModelIcon";
 import {
   selectModelByOffset,
   type ModelCatalogFilters,
+  type ModelCatalogGroup,
   type ModelCatalogItem,
-  type ModelGroupId,
   type ModelHealthStatus,
   type ModelStatusFilter
 } from "./model-pool-view";
@@ -35,10 +35,13 @@ function itemSubtitle(item: ModelCatalogItem, t: (key: string, vars?: Record<str
 }
 
 export function CatalogItemIcon({ item, size = 16 }: { item: ModelCatalogItem; size?: number }) {
-  const fallback = item.source === "byok" ? "byok" : item.source === "official" ? "cloud" : "lm-studio";
+  const fallback =
+    item.source === "byok" ? "byok" : item.source === "official" || item.source === "platform" ? "cloud" : "lm-studio";
   return (
     <ModelIcon
       name={item.upstreamModelIds?.[0] || item.modelId || item.name}
+      baseUrl={item.taskModel?.personal?.baseUrl ?? item.endpoint?.baseUrl}
+      providerType={item.taskModel?.personal?.providerType ?? item.endpoint?.providerType}
       fallback={fallback}
       size={size}
     />
@@ -46,7 +49,7 @@ export function CatalogItemIcon({ item, size = 16 }: { item: ModelCatalogItem; s
 }
 
 export interface ModelListPaneProps {
-  groups: Array<{ group: ModelGroupId; items: ModelCatalogItem[] }>;
+  groups: ModelCatalogGroup[];
   orderedKeys: string[];
   selectedKey: string | null;
   filters: ModelCatalogFilters;
@@ -167,14 +170,19 @@ export function ModelListPane({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        {groups.map(({ group, items }) => (
-          <div key={group} className="mb-3 last:mb-0" role="group" aria-label={t(`models.group.${group}`)}>
-            <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-fg-faint">
-              <span>{t(`models.group.${group}`)}</span>
-              <span className="tabular-nums">{items.length}</span>
+        {groups.map((entry) => {
+          const groupTitle = entry.label ?? t(`models.group.${entry.group}`);
+          return (
+          <div key={entry.id} className="mb-3 last:mb-0" role="group" aria-label={groupTitle}>
+            <div className="flex items-center justify-between gap-1.5 px-2 py-1 text-[11px] font-medium text-fg-faint">
+              <span className="flex min-w-0 items-center gap-1.5">
+                {entry.iconId && <ProviderBrandIcon id={entry.iconId} size={12} />}
+                <span className="truncate">{groupTitle}</span>
+              </span>
+              <span className="shrink-0 tabular-nums">{entry.items.length}</span>
             </div>
             <div className="space-y-0.5">
-              {items.map((item) => {
+              {entry.items.map((item) => {
                 const selected = item.key === selectedKey;
                 const sub = itemSubtitle(item, t);
                 return (
@@ -220,7 +228,8 @@ export function ModelListPane({
               })}
             </div>
           </div>
-        ))}
+          );
+        })}
 
         {!orderedKeys.length && (
           <div className="grid justify-items-start gap-2 px-2.5 py-4 text-xs text-fg-muted" role="status">

@@ -49,6 +49,8 @@ export function getTaskModels(pool: ModelPoolState): TaskModelOption[] {
     result.push({
       id: ep.endpointId, displayName: model.displayName, actualModelName: ep.actualModelName,
       logicalModelId: model.id,
+      platformAccountId: ep.platformAccountId,
+      platformLabel: ep.platformName,
       personal: personalConfig(pool, ep, model),
       upstreamModelIds: cloud?.upstream_model_ids,
       reasoningEfforts: endpointEfforts(ep, cloud),

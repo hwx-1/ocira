@@ -14,6 +14,8 @@ export interface ProviderEndpoint {
   apiKey: string;
   /** Only created by the local Platform session. Never hydrated from a persisted endpoint. */
   platformFetch?: typeof fetch;
+  platformAccountId?: string;
+  platformName?: string;
   platformModelName?: string;
   weight: number;
   enabled: boolean;

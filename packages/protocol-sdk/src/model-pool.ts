@@ -162,6 +162,12 @@ export interface EndpointStatusView {
   circuitOpenRemainingSec: number;
   totalCalls: number;
   avgLatencyMs: number;
+  /** 所属平台账号 ID（用于按平台归类） */
+  platformAccountId?: string;
+  /** 所属平台名称（组标题直接显示该名称，组内显示纯模型名） */
+  platformLabel?: string;
+  /** 所属平台品牌图标标识 */
+  platformIconId?: string;
 }
 
 export interface ModelPoolSnapshot {
@@ -209,6 +215,12 @@ export interface TaskModelOption {
   personal?: { providerType: NonNullable<AddPersonalModelInput["providerType"]>; baseUrl: string; contextWindow?: number };
   /** 所属逻辑模型 id（待激活条目也带上，便于界面判断激活状态） */
   logicalModelId?: string;
+  /** 所属平台账号 ID（用于按平台账号归类） */
+  platformAccountId?: string;
+  /** 所属平台名称（组标题直接显示该名称，组内仅显示纯模型名） */
+  platformLabel?: string;
+  /** 所属平台品牌图标标识 */
+  platformIconId?: string;
   /** 第三方进程 Provider 的来源限定插件 ID；官方/普通 BYOK 通道无此字段。 */
   providerId?: string;
   /** 完整上游型号。官方通道的 actualModelName 是云网关请求所用的目录 ID。 */

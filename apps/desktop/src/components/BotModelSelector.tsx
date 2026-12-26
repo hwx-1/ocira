@@ -21,6 +21,7 @@ import type {
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { buildPendingLocal, localModelChoices, poolChoicesForBot, type PendingLocalSelection } from "../lib/local-model-selection";
+import { inferClientPlatform, splitLegacyPlatformDisplay, stripPlatformPrefix } from "../lib/task-models";
 import { useI18n } from "../lib/i18n";
 import { useDialogPortalRef } from "../lib/dialog-focus";
 
@@ -58,6 +59,7 @@ interface ProviderGroup {
   id: string;
   label: string;
   labelEn: string;
+  iconId?: string;
   badge?: string;
   badgeTone?: "green" | "amber" | "muted";
   kind: "local" | "byok" | "cloud" | "platform";
@@ -286,74 +288,127 @@ export function BotModelSelector({
       });
     }
 
-    // 自带 Key / 已接入的其它模型
-    const byokItems: ModelEntry[] = [];
+    // 平台账号 / 自带 Key / 云端模型按平台名称归类，组内直接显示纯模型名
+    const platformGroups = new Map<string, {
+      id: string;
+      label: string;
+      iconId?: string;
+      kind: "byok" | "platform";
+      items: ModelEntry[];
+    }>();
+    const byokFallbackItems: ModelEntry[] = [];
     const cloudItems: ModelEntry[] = [];
-    const platformItems: ModelEntry[] = [];
+
+    const pushPlatformItem = (
+      groupId: string,
+      label: string,
+      iconId: string | undefined,
+      kind: "byok" | "platform",
+      entry: ModelEntry
+    ) => {
+      let bucket = platformGroups.get(groupId);
+      if (!bucket) {
+        bucket = { id: groupId, label, iconId, kind, items: [] };
+        platformGroups.set(groupId, bucket);
+      }
+      bucket.items.push(entry);
+    };
 
     for (const m of models) {
       if (coveredLogicalIds.has(m.id)) continue;
       const options = taskModelByLogical.get(m.id);
       if (taskModels && !options) continue;
       if (!taskModels && m.id.startsWith("local-")) continue;
+      const opt = options?.[0];
       const isCloud = m.id.startsWith("cloud-") || options?.some((o) => o.source === "official");
       const available = options ? options.some((o) => o.enabled && o.available) : true;
 
-      if (options?.[0]?.source === "platform") {
-        platformItems.push({
-          key: "platform:" + m.id, logicalModelId: m.id, label: m.displayName, iconName: options[0].actualModelName,
-          sub: available ? options[0].actualModelName : options[0].unavailableReason, disabled: !available
+      if (opt?.source === "platform") {
+        const legacy = !opt.platformLabel ? splitLegacyPlatformDisplay(m.displayName) : undefined;
+        const pLabel = opt.platformLabel?.trim() || legacy?.platform || (isEn ? "Platform" : "平台账号");
+        const pId = opt.platformAccountId ? `platform:${opt.platformAccountId}` : `platform:${pLabel}`;
+        pushPlatformItem(pId, pLabel, opt.platformIconId ?? "cloud", "platform", {
+          key: "platform:" + m.id,
+          logicalModelId: m.id,
+          label: opt.platformLabel ? stripPlatformPrefix(m.displayName, pLabel) : (legacy?.model ?? m.displayName),
+          iconName: opt.actualModelName,
+          sub: available ? opt.actualModelName : opt.unavailableReason,
+          disabled: !available
         });
       } else if (isCloud) {
         cloudItems.push({
           key: `cloud:${m.id}`,
           logicalModelId: m.id,
           label: m.displayName,
-          iconName: options?.[0]?.upstreamModelIds?.[0] ?? options?.[0]?.actualModelName,
+          iconName: opt?.upstreamModelIds?.[0] ?? opt?.actualModelName,
           sub: m.priceTier === "premium" ? (isEn ? "Premium cloud model" : "旗舰 · 官方云通道") : (isEn ? "Official cloud model" : "官方云通道"),
           tag: m.priceTier === "free" ? (isEn ? "Free" : "免费") : (isEn ? "Cloud" : "云端"),
           disabled: !available
         });
       } else {
-        byokItems.push({
+        const inferred = !opt?.platformLabel && opt?.personal
+          ? inferClientPlatform(opt.personal.baseUrl, opt.personal.providerType)
+          : undefined;
+        const pLabel = opt?.platformLabel?.trim() || inferred?.label;
+        const rawLabel = opt?.personal ? m.displayName : m.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, "");
+        const entry: ModelEntry = {
           key: `byok:${m.id}`,
           logicalModelId: m.id,
-          label: options?.[0]?.personal ? m.displayName : m.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, ""),
-          iconName: options?.[0]?.actualModelName,
-          sub: available ? m.description || m.id : options?.[0]?.unavailableReason,
+          label: stripPlatformPrefix(rawLabel, pLabel),
+          iconName: opt?.actualModelName,
+          sub: available ? m.description || m.id : opt?.unavailableReason,
           tag: available ? (isEn ? "Ready" : "可用") : (isEn ? "Unavailable" : "不可用"),
           disabled: !available
-        });
+        };
+        if (pLabel) {
+          const pId = opt?.platformAccountId ? `byok:${opt.platformAccountId}` : `byok:${inferred?.key ?? pLabel}`;
+          pushPlatformItem(pId, pLabel, opt?.platformIconId ?? inferred?.iconId ?? "byok", "byok", entry);
+        } else {
+          byokFallbackItems.push(entry);
+        }
       }
     }
 
-    // 可用通道排在前面
-    byokItems.sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
+    for (const pg of platformGroups.values()) {
+      pg.items.sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
+      const readyCount = pg.items.filter((i) => !i.disabled).length;
+      result.push({
+        id: pg.id,
+        label: pg.label,
+        labelEn: pg.label,
+        iconId: pg.iconId,
+        badge: pg.kind === "platform"
+          ? (isEn ? "Connected" : "已连接")
+          : readyCount > 0 ? (isEn ? `${readyCount} ready` : `${readyCount} 个可用`) : (isEn ? "Needs Key" : "待配置"),
+        badgeTone: pg.kind === "platform" || readyCount > 0 ? "green" : "muted",
+        kind: pg.kind,
+        items: pg.items
+      });
+    }
 
-    if (byokItems.length > 0) {
-      const readyCount = byokItems.filter((i) => !i.disabled).length;
+    // 未归属具体平台的自带 Key 模型
+    byokFallbackItems.sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
+
+    if (byokFallbackItems.length > 0) {
+      const readyCount = byokFallbackItems.filter((i) => !i.disabled).length;
       result.push({
         id: "byok",
         label: "API Key 模型",
         labelEn: "API Key Models",
+        iconId: "byok",
         badge: readyCount > 0 ? (isEn ? `${readyCount} ready` : `${readyCount} 个可用`) : (isEn ? "Needs Key" : "待配置"),
         badgeTone: readyCount > 0 ? "green" : "muted",
         kind: "byok",
-        items: byokItems
+        items: byokFallbackItems
       });
     }
 
-    if (platformItems.length) {
-      result.push({
-        id: "platform", label: "平台账号", labelEn: "Platform account", kind: "platform",
-        badge: isEn ? "Connected" : "已连接", badgeTone: "green", items: platformItems
-      });
-    }
     if (cloudItems.length > 0) {
       result.push({
         id: "cloud",
         label: "云端官方",
         labelEn: "Official Cloud",
+        iconId: "cloud",
         badge: isEn ? "Unlimited" : "无限使用",
         badgeTone: "green",
         kind: "cloud",
@@ -633,7 +688,7 @@ export function BotModelSelector({
                       : "text-fg-muted hover:bg-hover/70 hover:text-fg"
                   }`}
                 >
-                  <ProviderBrandIcon id={g.id} size={17} />
+                  <ProviderBrandIcon id={g.iconId ?? g.id} size={17} />
                   {g.kind === "local" && (
                     <span
                       className={`absolute right-1.5 bottom-1.5 h-1.5 w-1.5 rounded-full ring-1 ring-surface ${

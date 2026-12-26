@@ -1,87 +1,189 @@
-import { Cloud, Cpu, KeyRound, Sparkles, Terminal } from "lucide-react";
+import { Cloud, KeyRound, Sparkles, Terminal } from "lucide-react";
+import claudeIcon from "../assets/provider-icons/claude.png";
+import cursorIcon from "../assets/provider-icons/cursor.svg";
+import deepseekIcon from "../assets/provider-icons/deepseek.svg";
+import doubaoIcon from "../assets/provider-icons/doubao.png";
+import fluxlaneIcon from "../assets/provider-icons/fluxlane.png";
+import geminiIcon from "../assets/provider-icons/gemini.svg";
+import glmIcon from "../assets/provider-icons/glm.png";
+import grokIcon from "../assets/provider-icons/grok.png";
+import groqIcon from "../assets/provider-icons/groq.svg";
+import kimiIcon from "../assets/provider-icons/kimi.png";
+import lmStudioIcon from "../assets/provider-icons/lm-studio.png";
+import metaIcon from "../assets/provider-icons/meta.svg";
+import minimaxIcon from "../assets/provider-icons/minimax.png";
+import mistralIcon from "../assets/provider-icons/mistral.png";
+import ollamaIcon from "../assets/provider-icons/ollama.png";
+import openaiIcon from "../assets/provider-icons/openai.svg";
+import openrouterIcon from "../assets/provider-icons/openrouter.png";
+import qwenIcon from "../assets/provider-icons/qwen.png";
+import siliconflowIcon from "../assets/provider-icons/siliconflow.png";
+import traeIcon from "../assets/provider-icons/trae.png";
 
-const families: [RegExp, string][] = [
+/** 第一层：按模型 ID / 展示名匹配模型家族 */
+const MODEL_FAMILIES: ReadonlyArray<[RegExp, string]> = [
   [/claude|anthropic|sonnet|haiku|opus/i, "claude-code"],
   [/gemini|gemma/i, "gemini-cli"],
   [/deepseek/i, "deepseek"],
-  [/glm|zhipu/i, "glm"],
+  [/glm|zhipu|chatglm/i, "glm"],
   [/kimi|moonshot/i, "kimi-cli"],
-  [/qwen|通义/i, "qwen"],
+  [/qwen|通义|qwq/i, "qwen"],
   [/doubao|豆包|seed[-.]/i, "doubao"],
   [/gpt|openai|codex|(?:^|\W)o[134](?:$|\W)/i, "codex"],
+  [/grok|xai/i, "grok"],
+  [/mistral|mixtral|codestral|pixtral/i, "mistral"],
+  [/minimax|abab/i, "minimax"],
+  [/llama|meta-llama/i, "llama"],
   [/ollama/i, "ollama"]
 ];
 
-/** 只根据型号与来源选取随应用打包的图标，不向外部服务发送自定义模型名称。 */
-export function ModelIcon({ name, fallback = "lm-studio", size = 15 }: { name: string; fallback?: string; size?: number }) {
-  const family = families.find(([pattern]) => pattern.test(name))?.[1] ?? fallback;
-  return <span className="inline-flex shrink-0 items-center justify-center" aria-hidden="true" data-model-icon={family}>
-    <ProviderBrandIcon id={family} size={size} />
-  </span>;
+/** 第二层：自定义别名模型按接口地址域名匹配平台官方图标 */
+const HOST_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
+  [/(^|\.)openai\.com$/i, "codex"],
+  [/(^|\.)anthropic\.com$/i, "claude-code"],
+  [/(^|\.)googleapis\.com$/i, "gemini-cli"],
+  [/(^|\.)deepseek\.com$/i, "deepseek"],
+  [/(^|\.)bigmodel\.cn$|(^|\.)chatglm\.cn$/i, "glm"],
+  [/(^|\.)moonshot\.(cn|ai)$|(^|\.)kimi\.com$/i, "kimi-cli"],
+  [/(^|\.)dashscope\.aliyuncs\.com$|(^|\.)qwen\.ai$/i, "qwen"],
+  [/(^|\.)volces\.com$|(^|\.)doubao\.com$/i, "doubao"],
+  [/(^|\.)siliconflow\.(cn|com)$/i, "siliconflow"],
+  [/(^|\.)openrouter\.ai$/i, "openrouter"],
+  [/(^|\.)groq\.com$/i, "groq"],
+  [/(^|\.)x\.ai$|(^|\.)grok\.com$/i, "grok"],
+  [/(^|\.)mistral\.ai$/i, "mistral"],
+  [/(^|\.)minimaxi\.com$|(^|\.)minimax\.(io|cn)$/i, "minimax"],
+  [/(^|\.)fluxlane\.ai$/i, "fluxlane"]
+];
+
+const PROTOCOL_PROVIDERS: Record<string, string> = {
+  anthropic: "claude-code",
+  google: "gemini-cli"
+};
+
+interface BundledIconSpec {
+  src: string;
+  rounded?: boolean;
+  darkMode?: "invert" | "brighten" | "dark-badge";
 }
 
-/** 简洁 Crisp 厂商 SVG 标识（对齐 Orca 左侧引擎图标栏） */
+const BUNDLED_ICONS: Record<string, BundledIconSpec> = {
+  codex: { src: openaiIcon, rounded: true },
+  openai: { src: openaiIcon, rounded: true },
+  "claude-code": { src: claudeIcon, rounded: true },
+  anthropic: { src: claudeIcon, rounded: true },
+  "gemini-cli": { src: geminiIcon },
+  google: { src: geminiIcon },
+  deepseek: { src: deepseekIcon },
+  glm: { src: glmIcon, rounded: true, darkMode: "dark-badge" },
+  zhipu: { src: glmIcon, rounded: true, darkMode: "dark-badge" },
+  "kimi-cli": { src: kimiIcon, rounded: true, darkMode: "dark-badge" },
+  moonshot: { src: kimiIcon, rounded: true, darkMode: "dark-badge" },
+  qwen: { src: qwenIcon },
+  dashscope: { src: qwenIcon },
+  doubao: { src: doubaoIcon, rounded: true },
+  siliconflow: { src: siliconflowIcon },
+  openrouter: { src: openrouterIcon, rounded: true, darkMode: "dark-badge" },
+  groq: { src: groqIcon, rounded: true },
+  ollama: { src: ollamaIcon, darkMode: "invert" },
+  "lm-studio": { src: lmStudioIcon, rounded: true },
+  cursor: { src: cursorIcon, rounded: true },
+  trae: { src: traeIcon, rounded: true, darkMode: "dark-badge" },
+  grok: { src: grokIcon, rounded: true, darkMode: "dark-badge" },
+  xai: { src: grokIcon, rounded: true, darkMode: "dark-badge" },
+  mistral: { src: mistralIcon },
+  minimax: { src: minimaxIcon, rounded: true },
+  llama: { src: metaIcon },
+  meta: { src: metaIcon },
+  fluxlane: { src: fluxlaneIcon, darkMode: "brighten" }
+};
+
+function matchBaseUrlHost(baseUrl?: string): string | undefined {
+  if (!baseUrl) return undefined;
+  try {
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.toLowerCase();
+    if ((host === "127.0.0.1" || host === "localhost") && parsed.port === "11434") return "ollama";
+    if ((host === "127.0.0.1" || host === "localhost") && parsed.port === "1234") return "lm-studio";
+    return HOST_PROVIDERS.find(([pattern]) => pattern.test(host))?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 3 级纯本地图标匹配（零运行时外网请求，不泄露自定义模型名或私有地址）：
+ * 1. 按模型 ID / 展示名匹配模型家族；
+ * 2. 按接口地址域名（baseUrl）或原生协议（providerType）匹配平台官方图标；
+ * 3. 回退到调用方指定的来源默认图标（byok / cloud / lm-studio 等）。
+ */
+export function resolveModelIconFamily(options: {
+  name: string;
+  baseUrl?: string;
+  providerType?: string;
+  fallback?: string;
+}): string {
+  const byModel = MODEL_FAMILIES.find(([pattern]) => pattern.test(options.name))?.[1];
+  if (byModel) return byModel;
+  const byHost = matchBaseUrlHost(options.baseUrl);
+  if (byHost) return byHost;
+  if (options.providerType && PROTOCOL_PROVIDERS[options.providerType]) {
+    return PROTOCOL_PROVIDERS[options.providerType];
+  }
+  return options.fallback ?? "lm-studio";
+}
+
+/** 只根据型号、接口域名与来源选取随应用打包的官方图标，不向外部服务发送任何请求。 */
+export function ModelIcon({
+  name,
+  baseUrl,
+  providerType,
+  fallback = "lm-studio",
+  size = 15
+}: {
+  name: string;
+  baseUrl?: string;
+  providerType?: string;
+  fallback?: string;
+  size?: number;
+}) {
+  const family = resolveModelIconFamily({ name, baseUrl, providerType, fallback });
+  return (
+    <span className="inline-flex shrink-0 items-center justify-center" aria-hidden="true" data-model-icon={family}>
+      <ProviderBrandIcon id={family} size={size} />
+    </span>
+  );
+}
+
+/** 官方标签页图标（随应用本地打包）与系统内置图标兜底 */
 export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number }) {
-  if (id === "glm") {
-    return <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M2 3h10l-3 4H2zm12 0h8L10 21H2zm1 14h7v4H12z" />
-    </svg>;
-  }
-  if (id === "deepseek") {
-    return <svg width={size} height={size} viewBox="0 0 24 24" fill="#4D6BFE" aria-hidden="true">
-      <path d="M2 11c3-4 8-4 12 0l3 2c0-3-1-5-2-6 2 0 3 0 4 1 1-2 3-3 4-3 0 3-1 5-3 6-1 7-7 10-12 8-3-1-5-4-6-8Zm4 1a1 1 0 1 0 2 0 1 1 0 0 0-2 0Z" fillRule="evenodd" />
-    </svg>;
-  }
-  if (id === "qwen") {
-    return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="#7657FA" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
-      <path d="m12 2 3 5h6l-3 5 3 5h-6l-3 5-3-5H3l3-5-3-5h6Zm0 7-2 4h4Z" />
-    </svg>;
-  }
-  if (id === "codex") {
+  const bundled = BUNDLED_ICONS[id];
+  if (bundled) {
+    const cls = [
+      "oc-provider-icon shrink-0",
+      bundled.rounded ? "rounded-[4px]" : "",
+      bundled.darkMode === "invert"
+        ? "oc-provider-icon--invert"
+        : bundled.darkMode === "brighten"
+          ? "oc-provider-icon--brighten"
+          : bundled.darkMode === "dark-badge"
+            ? "oc-provider-icon--dark-badge"
+            : ""
+    ]
+      .filter(Boolean)
+      .join(" ");
     return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path
-          d="M12 2.75a4.6 4.6 0 0 1 4.1 2.52 4.6 4.6 0 0 1 3.74 6.23 4.6 4.6 0 0 1-1.92 6.95 4.6 4.6 0 0 1-5.92 2.8 4.6 4.6 0 0 1-4.1-2.52 4.6 4.6 0 0 1-3.74-6.23 4.6 4.6 0 0 1 1.92-6.95A4.6 4.6 0 0 1 12 2.75Z"
-          stroke="currentColor"
-          strokeWidth="1.75"
-        />
-        <circle cx="12" cy="12" r="2.75" stroke="currentColor" strokeWidth="1.75" />
-      </svg>
+      <img
+        src={bundled.src}
+        alt=""
+        width={size}
+        height={size}
+        decoding="async"
+        draggable={false}
+        className={cls}
+        style={{ width: size, height: size }}
+      />
     );
-  }
-  if (id === "claude-code") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#D97757]">
-        <path
-          d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8M7.5 3.6l9 16.8M16.5 3.6l-9 16.8"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (id === "gemini-cli") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#3B82F6]">
-        <path
-          d="M12 2.5C12.8 8.2 15.8 11.2 21.5 12c-5.7.8-8.7 3.8-9.5 9.5-.8-5.7-3.8-8.7-9.5-9.5 5.7-.8 8.7-3.8 9.5-9.5Z"
-          fill="currentColor"
-        />
-      </svg>
-    );
-  }
-  if (id === "ollama") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <path d="M7.5 8.5V4.8c0-.8 1-.9 1.5-.3l2 2.3h2l2-2.3c.5-.6 1.5-.5 1.5.3v3.7a6 6 0 0 1 1.5 4c0 3.6-2.7 6.5-6 6.5s-6-2.9-6-6.5a6 6 0 0 1 1.5-4Z" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" />
-        <circle cx="9.8" cy="12.2" r="1" fill="currentColor" />
-        <circle cx="14.2" cy="12.2" r="1" fill="currentColor" />
-      </svg>
-    );
-  }
-  if (id === "lm-studio") {
-    return <Cpu size={size} strokeWidth={1.8} className="text-fg" />;
   }
   if (id === "antigravity") {
     return (
@@ -97,46 +199,6 @@ export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number
           d="M12 3L4.2 20.2h3.15l1.75-4h5.8l1.75 4h3.15L12 3Zm-1.65 10.4L12 9.2l1.65 4.2h-3.3Z"
           fill="url(#agy-grad)"
         />
-      </svg>
-    );
-  }
-  if (id === "cursor") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <path d="M12 2.5L20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5L12 2.5Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
-        <path d="M12 2.5v9.5m0 0l8.5-4.75M12 12L3.5 7.25m8.5 4.75v9.5" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
-        <path d="M12 7.2l4.5 2.55-4.5 6.85-4.5-6.85L12 7.2Z" fill="currentColor" opacity="0.85" />
-      </svg>
-    );
-  }
-  if (id === "trae") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#10B981]">
-        <rect x="3.5" y="4" width="17" height="16" rx="4" stroke="currentColor" strokeWidth="1.8" />
-        <path d="M7.5 8.8h9M12 8.8v7.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (id === "doubao") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#2563EB]">
-        <path
-          d="M12 3.2c4.8 0 8.5 3.5 8.5 8.1 0 4.5-3.4 8-8.1 8.4-.9.1-1.9.9-2.8 1.5-.3.2-.7 0-.6-.4l.3-1.4C5.8 18.4 3.5 15.2 3.5 11.3 3.5 6.7 7.2 3.2 12 3.2Z"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          fill="currentColor"
-          fillOpacity="0.12"
-        />
-        <circle cx="9.2" cy="11" r="1.2" fill="currentColor" />
-        <circle cx="14.8" cy="11" r="1.2" fill="currentColor" />
-      </svg>
-    );
-  }
-  if (id === "kimi-cli") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.75" />
-        <path d="M9 7.5v9M15.5 7.5L10 12l5.5 4.5" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     );
   }

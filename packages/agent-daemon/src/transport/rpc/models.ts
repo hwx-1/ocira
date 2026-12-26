@@ -13,16 +13,18 @@ export class ModelRpc {
       async ({ method, params, reply, stdio, remote }) => {
         if (!stdio || remote) throw new Error("仅允许本机桌面端管理平台账号");
         const connection = modelPool.platform;
+        const accountId = typeof params.accountId === "string" && params.accountId.trim() ? params.accountId.trim() : undefined;
         if (method === "platform.configure") return reply(connection.configure(params));
-        if (method === "platform.forget") return reply(await connection.forget());
+        if (method === "platform.forget") return reply(await connection.forget(accountId));
         if (method === "platform.connectKey") return reply(await connection.connectKey(params));
-        if (method === "platform.rename") return reply(await connection.rename(params.platformName));
+        if (method === "platform.rename") return reply(await connection.rename(params.platformName, accountId));
         if (method === "platform.begin") return reply(await connection.begin(params));
         if (method === "platform.complete") return reply(await connection.complete(params.callback));
         if (method === "platform.refresh") return reply(await connection.refresh(
-          typeof params.corpId === "string" ? params.corpId : undefined
+          typeof params.corpId === "string" ? params.corpId : undefined,
+          accountId
         ));
-        if (method === "platform.logout") await connection.logout();
+        if (method === "platform.logout") await connection.logout(undefined, undefined, accountId);
         if (method === "platform.status") await connection.restore();
         reply(connection.status());
       }),

@@ -100,6 +100,15 @@ export function ModelsModal({
   const endpoints = snapshot?.endpoints ?? [];
   const stats = useMemo(() => computeModelPoolStats(catalog, endpoints), [catalog, endpoints]);
   const platformCount = useMemo(() => catalog.filter((item) => item.group === "platform" && !item.hidden).length, [catalog]);
+  const platformCountsByAccount = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of catalog) {
+      if (item.group === "platform" && !item.hidden && item.platformAccountId) {
+        counts[item.platformAccountId] = (counts[item.platformAccountId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [catalog]);
   const showPlatform = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const visibleItems = useMemo(() => filterModelCatalog(catalog, filters), [catalog, filters]);
   const groups = useMemo(() => groupModelCatalog(visibleItems), [visibleItems]);
@@ -396,7 +405,7 @@ export function ModelsModal({
         {/* Load on demand. Keep an in-progress authorization when switching tabs. */}
         {showPlatform && openedPlatform && (
           <div hidden={tab !== "platform"} className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-            <PlatformAccount count={platformCount} connected={connected} />
+            <PlatformAccount count={platformCount} countsByAccount={platformCountsByAccount} connected={connected} />
           </div>
         )}
 

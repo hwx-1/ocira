@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Activity, Loader2, Power, RotateCcw } from "lucide-react";
 import { isPlatformRoute, type EndpointStatusView, type LogicalModel, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { useI18n } from "../../lib/i18n";
+import { stripPlatformPrefix } from "../../lib/task-models";
 import { formatCount } from "../../lib/workspace-types";
 import { ModelIcon } from "../ModelIcon";
 import { Button, DangerConfirm, Note } from "../settings/primitives";
@@ -144,15 +145,20 @@ export function ModelChannelsPane({
               <div key={ep.endpointId} className="flex flex-wrap items-center gap-3 px-3.5 py-2.5">
                 <ModelIcon
                   name={ep.actualModelName || logical?.displayName || ep.logicalModelId}
+                  baseUrl={ep.baseUrl}
+                  providerType={ep.providerType}
                   fallback={isCloud ? "cloud" : "byok"}
                   size={17}
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium text-fg">
-                      {logical?.displayName ?? ep.logicalModelId}
+                      {stripPlatformPrefix(logical?.displayName ?? ep.logicalModelId, ep.platformLabel)}
                     </span>
                     <span className={statusCls}>{statusText}</span>
+                    {ep.platformLabel && (
+                      <span className={`${CHIP} bg-subtle text-fg-muted`}>{ep.platformLabel}</span>
+                    )}
                     <span className={`${CHIP} bg-subtle text-fg-muted`}>{ep.providerType}</span>
                     <span className={`${CHIP} bg-subtle text-fg-muted`}>
                       {t("models.channels.weight", { w: ep.weight })}

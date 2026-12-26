@@ -178,7 +178,9 @@ export function getSnapshot(pool: ModelPoolState): ModelPoolSnapshot {
       consecutiveFailures: ep.consecutiveFailures,
       circuitOpenRemainingSec: isCircuitOpen ? Math.ceil((ep.circuitOpenUntil - now) / 1000) : 0,
       totalCalls: epStat?.calls ?? 0,
-      avgLatencyMs: Math.round(epStat?.avgLatency ?? 0)
+      avgLatencyMs: Math.round(epStat?.avgLatency ?? 0),
+      platformAccountId: ep.platformAccountId,
+      platformLabel: ep.platformName
     };
   });
 

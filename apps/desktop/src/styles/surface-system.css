@@ -87,6 +87,16 @@
     color: var(--text-primary);
     box-shadow: var(--oc-dialog-shadow);
   }
+
+  .oc-provider-icon {
+    display: block;
+    object-fit: contain;
+    user-select: none;
+    pointer-events: none;
+  }
+  :root[data-theme="dark"] .oc-provider-icon--invert { filter: invert(1); }
+  :root[data-theme="dark"] .oc-provider-icon--brighten { filter: brightness(1.75) saturate(1.15); }
+  :root[data-theme="dark"] .oc-provider-icon--dark-badge { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .14); }
 }
 
 /* Unlayered on purpose: don't lose keyboard focus to local 'outline-none'.

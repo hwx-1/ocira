@@ -2,8 +2,7 @@ import type { LogicalModel, ModelPoolSnapshot, ReasoningEffort, TaskModelChoice 
 import type { ImportedEndpointRef } from "./local-agents.js";
 import type { ProviderEndpoint, StreamWithFallbackParams } from "./gateway/types.js";
 import { cloudSession } from "../system/cloud-session.js";
-import { PlatformConnection } from "./gateway/platform.js";
-import type { PlatformSessionStore } from "./gateway/platform-store.js";
+import { PlatformConnection, type PlatformStoreAdapter } from "./gateway/platform.js";
 import { ModelPoolState } from "./gateway/state.js";
 import { supportsChatTools, selectBotModel, selectTaskModel } from "./gateway/model-options.js";
 import { addPersonalModel, updatePersonalModel } from "./gateway/personal-models.js";
@@ -33,7 +32,7 @@ export class ModelPoolGateway {
   private readonly state = new ModelPoolState();
   readonly platform: PlatformConnection;
 
-  constructor(platformStore?: Pick<PlatformSessionStore, "read" | "save" | "remove" | "readProfile" | "writeProfile">) {
+  constructor(platformStore?: PlatformStoreAdapter) {
     this.platform = new PlatformConnection(this.state, () => {
       const { cloudUrl, userId } = cloudSession.status();
       return userId ? JSON.stringify([cloudUrl, userId]) : "";

@@ -455,7 +455,7 @@ describe("Platform desktop persistence", () => {
     expect(next.pool.platform.status()).toMatchObject({ linked: true, authMethod: "lark", platformName: "api.test.example", corpId: "12", quota });
     expect(next.data.login).toHaveLength(0);
     await next.pool.platform.rename("My organization");
-    expect(next.options()[0]).toMatchObject({ id: previous, displayName: "My organization · Model A" });
+    expect(next.options()[0]).toMatchObject({ id: previous, displayName: "Model A", platformLabel: "My organization" });
     expect(JSON.parse(vault.entries.get(name)!)).toMatchObject({ platformName: "My organization", authMethod: "lark" });
   });
 
@@ -475,7 +475,7 @@ describe("Platform desktop persistence", () => {
     }));
     expect(first.options()).toHaveLength(1);
     const model = first.options()[0];
-    expect(model).toMatchObject({ displayName: "Lab · chat", available: true, source: "platform" });
+    expect(model).toMatchObject({ displayName: "chat", platformLabel: "Lab", available: true, source: "platform" });
     expect(model.personal).toBeUndefined();
     expect(readFileSync(join(vault.home, readdirSync(vault.home).find(f => f.endsWith(".ref"))!), "utf8")).not.toContain(key.apiKey);
     expect(JSON.stringify([status, first.pool.getSnapshot()])).not.toContain(key.apiKey);
@@ -485,7 +485,7 @@ describe("Platform desktop persistence", () => {
     next.http.mockResolvedValueOnce(catalog());
     await next.pool.platform.restore();
     expect(next.http).toHaveBeenCalledTimes(1);
-    expect(next.options()[0]).toMatchObject({ id: model.id, displayName: "My lab · chat" });
+    expect(next.options()[0]).toMatchObject({ id: model.id, displayName: "chat", platformLabel: "My lab" });
     next.http.mockResolvedValueOnce(Response.json({
       id: "completion", model: "chat", created: 1234, object: "chat.completion",
       choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
@@ -727,5 +727,70 @@ it("respects macOS proxy exceptions, disabled proxies, PAC and local endpoints",
   expect(macProxyForSite(site, settings.replace("Enable : 1", "Enable : 0"))).toBeUndefined();
   for (const name of ["foo.internal.example", "localhost", "10.1.2.3", "dev.local"]) {
     expect(macProxyForSite("https://" + name, settings)).toBeUndefined();
+  }
+});
+
+it("supports multiple concurrent platform accounts (Lark + API Key) with pure model names, independent rename/logout/forget, and restart persistence", async () => {
+  const vault = mockStorage();
+  try {
+    const first = fixture(vault.store);
+    // Account 1: Lark enterprise platform
+    await first.login();
+    expect(first.pool.platform.status().accounts).toHaveLength(1);
+
+    // Account 2: API Key platform added alongside Account 1
+    first.http.mockResolvedValueOnce(Response.json({ data: [{ id: "deepseek-chat" }, { id: "deepseek-reasoner" }] }));
+    const afterTwo = await first.pool.platform.connectKey({
+      createNew: true,
+      platformName: "DeepSeek",
+      apiOrigin: "https://api.deepseek.com/v1",
+      apiKey: "sk-ds-multi-secret"
+    });
+    expect(afterTwo.accounts).toHaveLength(2);
+    expect(first.options()).toHaveLength(3);
+    expect(first.options().find((m) => m.actualModelName === "other/model-a")).toMatchObject({
+      displayName: "Model A",
+      platformLabel: "Research"
+    });
+    expect(first.options().find((m) => m.actualModelName === "deepseek-chat")).toMatchObject({
+      displayName: "deepseek-chat",
+      platformLabel: "DeepSeek"
+    });
+
+    const dsAccount = afterTwo.accounts!.find((a) => a.platformName === "DeepSeek")!;
+    await first.pool.platform.rename("DeepSeek 团队", dsAccount.id);
+    expect(first.options().find((m) => m.actualModelName === "deepseek-chat")).toMatchObject({
+      displayName: "deepseek-chat",
+      platformLabel: "DeepSeek 团队"
+    });
+    // Account 1 unaffected
+    expect(first.options().find((m) => m.actualModelName === "other/model-a")?.platformLabel).toBe("Research");
+
+    // Restart restores both accounts
+    const next = fixture(vault.store);
+    next.http.mockImplementation(async (input: string, init: RequestInit) => {
+      const url = new URL(input);
+      if (url.hostname === "api.deepseek.com" && url.pathname.endsWith("/models")) {
+        return Response.json({ data: [{ id: "deepseek-chat" }] });
+      }
+      // Fallback to original Lark handler
+      const ok = (value: unknown) => Response.json({ code: 0, data: value });
+      if (url.pathname.endsWith("/corps/mine/list")) return ok(next.data.organizations);
+      if (url.pathname.endsWith("/users/mine/info")) return ok({ user: { name: "A" }, staff: { id: "82", name: "B" } });
+      if (url.pathname.endsWith("/models")) return Response.json({ data: next.data.models, has_more: false });
+      if (url.pathname.endsWith("/quota/mine/usage")) return ok(quota);
+      throw new Error("unexpected " + input + " " + String(init?.method));
+    });
+    await next.pool.platform.restore();
+    expect(next.pool.platform.status().accounts).toHaveLength(2);
+    expect(next.options()).toHaveLength(2);
+
+    // Forgetting only Account 2 preserves Account 1
+    await next.pool.platform.forget(dsAccount.id);
+    expect(next.pool.platform.status().accounts).toHaveLength(1);
+    expect(next.pool.platform.status().accounts![0].platformName).toBe("Research");
+    expect(next.options()).toHaveLength(1);
+  } finally {
+    vault.clean();
   }
 });

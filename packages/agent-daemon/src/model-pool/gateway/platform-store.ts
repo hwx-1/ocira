@@ -6,6 +6,12 @@ import { z } from "zod";
 import { daemonConfig } from "../../config.js";
 import { compatibleBase, httpsOrigin, platformName } from "./platform-api.js";
 
+export const DEFAULT_PLATFORM_ACCOUNT_ID = "default";
+
+export interface SavedPlatformProfile extends PlatformProfile {
+  id: string;
+}
+
 /** The public profile can be saved without an active credential. Never serialize raw RPC input. */
 export function parsePlatformProfile(raw: Record<string, unknown>): PlatformProfile {
   const authMethod = raw.authMethod;
@@ -17,8 +23,14 @@ export function parsePlatformProfile(raw: Record<string, unknown>): PlatformProf
   };
 }
 
+function parseSavedProfileEntry(raw: Record<string, unknown>): SavedPlatformProfile {
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : DEFAULT_PLATFORM_ACCOUNT_ID;
+  return { id, ...parsePlatformProfile(raw) };
+}
+
 // Records from earlier Lark-only releases have no authMethod or user-defined label.
 const saved = z.object({
+  id: z.string().trim().min(1).default(DEFAULT_PLATFORM_ACCOUNT_ID),
   platformName: z.string().optional(),
   authMethod: z.enum(["lark", "apiKey"]).default("lark"),
   apiOrigin: z.string(),
@@ -34,7 +46,30 @@ const saved = z.object({
     platformName: data.platformName ? platformName(data.platformName) : new URL(apiOrigin).hostname
   };
 });
-export type SavedPlatformSession = z.output<typeof saved>;
+export type SavedPlatformSession = Omit<z.output<typeof saved>, "id"> & { id?: string };
+export type SavedPlatformAccount = z.output<typeof saved>;
+
+const savedBundle = z.object({
+  version: z.literal(2),
+  accounts: z.array(saved)
+});
+
+function parseStoredSessions(raw: string): SavedPlatformAccount[] {
+  const parsed = JSON.parse(raw) as unknown;
+  if (parsed && typeof parsed === "object" && "accounts" in parsed) {
+    return savedBundle.parse(parsed).accounts;
+  }
+  return [saved.parse(parsed)];
+}
+
+function serializeSessions(sessions: SavedPlatformAccount[]): string {
+  const normalized = sessions.map((item) => saved.parse(item));
+  if (normalized.length === 1 && normalized[0].id === DEFAULT_PLATFORM_ACCOUNT_ID) {
+    const { id: _id, ...legacy } = normalized[0];
+    return JSON.stringify(legacy);
+  }
+  return JSON.stringify({ version: 2, accounts: normalized });
+}
 
 interface SecretKey { service: string; name: string }
 interface Secrets {
@@ -62,16 +97,39 @@ export class PlatformSessionStore {
   }
 
   readProfile(owner: string): PlatformProfile | undefined {
+    const first = this.readProfiles(owner)[0];
+    if (!first) return undefined;
+    const { id: _id, ...profile } = first;
+    return profile;
+  }
+
+  readProfiles(owner: string): SavedPlatformProfile[] {
     const path = join(this.home, "platform-" + this.scope(owner) + ".json");
-    if (!existsSync(path)) return;
-    return parsePlatformProfile(JSON.parse(readFileSync(path, "utf8")));
+    if (!existsSync(path)) return [];
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && "accounts" in parsed && Array.isArray((parsed as { accounts: unknown }).accounts)) {
+      return ((parsed as { accounts: Record<string, unknown>[] }).accounts).map(parseSavedProfileEntry);
+    }
+    return [parseSavedProfileEntry(parsed as Record<string, unknown>)];
   }
 
   writeProfile(owner: string, profile?: PlatformProfile) {
+    this.writeProfiles(owner, profile ? [{ id: DEFAULT_PLATFORM_ACCOUNT_ID, ...profile }] : []);
+  }
+
+  writeProfiles(owner: string, profiles: SavedPlatformProfile[]) {
     if (!owner) throw new Error("请先登录 Ocira");
     const path = join(this.home, "platform-" + this.scope(owner) + ".json");
-    if (!profile) return rmSync(path, { force: true });
-    const data = JSON.stringify(parsePlatformProfile({ ...profile }));
+    if (!profiles.length) return rmSync(path, { force: true });
+    const normalized = profiles.map((p) => parseSavedProfileEntry({ ...p }));
+    const data = normalized.length === 1 && normalized[0].id === DEFAULT_PLATFORM_ACCOUNT_ID
+      ? JSON.stringify({
+          platformName: normalized[0].platformName,
+          authMethod: normalized[0].authMethod,
+          apiOrigin: normalized[0].apiOrigin,
+          webOrigin: normalized[0].webOrigin
+        })
+      : JSON.stringify({ version: 2, accounts: normalized });
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
     const tmp = path + "." + randomUUID();
     try {
@@ -98,21 +156,30 @@ export class PlatformSessionStore {
     return { service: legacy ? "com.myagent.desktop.evose" : "com.myagent.desktop.platform", name: scope + "-" + ref };
   }
 
-  read(owner: string) {
+  read(owner: string): Promise<SavedPlatformAccount | undefined> {
+    return this.readAll(owner).then((list) => list[0]);
+  }
+
+  readAll(owner: string): Promise<SavedPlatformAccount[]> {
     return this.run(owner, async (_path, key) => {
-      if (!key) return undefined;
+      if (!key) return [];
       const value = await this.secrets().get(key);
       if (!value) throw new Error("无法读取已保存的登录");
-      return saved.parse(JSON.parse(value));
+      return parseStoredSessions(value);
     });
   }
 
   save(owner: string, session: SavedPlatformSession) {
+    return this.saveAll(owner, [saved.parse({ ...session, id: session.id ?? DEFAULT_PLATFORM_ACCOUNT_ID })]);
+  }
+
+  saveAll(owner: string, sessions: SavedPlatformAccount[]) {
+    if (!sessions.length) return this.remove(owner);
     return this.run(owner, async (path, existing, scope) => {
       const ref = randomUUID();
       const key = existing ?? this.key(scope, ref);
       const secrets = this.secrets();
-      await secrets.set({ ...key, value: JSON.stringify(saved.parse(session)), persist: "local" });
+      await secrets.set({ ...key, value: serializeSessions(sessions), persist: "local" });
       if (existing) return;
       try {
         mkdirSync(this.home, { recursive: true, mode: 0o700 });
