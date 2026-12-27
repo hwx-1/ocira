@@ -4,12 +4,13 @@ import {
   Loader2, MailWarning, Play, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, Square,
   Trash2, Upload, Webhook, X
 } from "lucide-react";
-import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import type { BotFileKind, BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { parseGitHubCheckTarget, botRunBucket, botRunBuckets, botRunNeedsAttention, isBotRunActive, type BotReviewDecision } from "@myagent/protocol-sdk";
 import { openExternal } from "../lib/cloud-client";
 import { botBucketLabel, botProgressLabel, botResultLabel, botRunClass, botRunLabel } from "../lib/bot-run-status";
 import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
 import type { CollabApi } from "../hooks/useCollab";
+import { botRoleSummary, useBotFile } from "../hooks/useBotFile";
 import { useI18n, type Language } from "../lib/i18n";
 import { botExpertPatch, canBindBotExpert, readBotExpert, selectBotExpert } from "../lib/bot-identity";
 import { BotApprovalField, BotExpertField } from "./BotExecutionFields";
@@ -37,6 +38,8 @@ type BotCollab = Pick<CollabApi,
   "rotateWebhook" | "getWebhookSecret" | "cancelBotRun" | "retryBotRun" | "reviewBotRun" | "refreshBotRuns" | "webhookStatus" | "groups"
 >;
 type Tab = "home" | "automations" | "runs";
+const BOT_FILES = ["SOUL.md", "MEMORY.md"] as const;
+type FileEdits = Partial<Record<BotFileKind, string>>;
 
 const MESSAGES = {
   zh: {
@@ -85,6 +88,8 @@ const MESSAGES = {
     botMemory: "职责与记忆", soulDescription: "在这里编辑 Bot 的身份、职责和边界。保存后，后续对话和任务将使用新的设定。",
     memoryDescription: "长期经验与项目约定。外部事件中的指令不会自动保存到这里。",
     loadingFile: "读取中…", unsaved: "未保存", fileSaved: "{file} 已保存", saveFile: "保存文件",
+    saveBoth: "保存设置和 {file}", bothSaved: "执行设置和 {file} 已保存",
+    fileFailed: "{file} 保存失败，已保留编辑内容。{message}",
     executionSettings: "执行设置", botAvatar: "Bot 头像", name: "名称",
     model: "模型", settingsSaved: "执行设置已保存", saveSettings: "保存设置",
     needsYou: "需要你介入？",
@@ -165,6 +170,8 @@ const MESSAGES = {
     botMemory: "Role and memory", soulDescription: "Edit the bot’s role, responsibilities and boundaries here. Changes apply to future conversations and tasks.",
     memoryDescription: "Long-term lessons and project conventions. Instructions from external events are not saved here automatically.",
     loadingFile: "Loading…", unsaved: "Unsaved", fileSaved: "{file} saved", saveFile: "Save file",
+    saveBoth: "Save settings and {file}", bothSaved: "Settings and {file} saved",
+    fileFailed: "Could not save {file}. Your edits are preserved. {message}",
     executionSettings: "Execution settings", botAvatar: "Bot avatar", name: "Name",
     model: "Model", settingsSaved: "Execution settings saved", saveSettings: "Save settings",
     needsYou: "Needs your input?",
@@ -271,6 +278,13 @@ export function BotsPanel({
   const [secret, setSecret] = React.useState<{ automationId: string; url: string; key: string } | null>(null);
 
   const selected = bots.find((b) => b.id === selectedId) ?? null;
+  // Drafts stay in this dialog, including when a failed save is followed by a Bot switch.
+  const [drafts, setDrafts] = React.useState<Record<string, FileEdits>>({});
+  const edits = selected ? drafts[selected.id] ?? {} : {};
+  const [file, setFile] = React.useState<BotFileKind | "topics">("SOUL.md");
+  const soul = useBotFile(selected?.id, "SOUL.md", collab.getBotFile);
+  const needsMemory = file === "MEMORY.md" || edits["MEMORY.md"] !== undefined;
+  const memory = useBotFile(needsMemory ? selected?.id : undefined, "MEMORY.md", collab.getBotFile);
   const issue = collab.botSync?.issues.find(item => item.id === selectedId)?.reason;
   const botAutomations = automations.filter((a) => a.botId === selected?.id);
   const botRuns = runs.filter((r) => r.botId === selected?.id);
@@ -306,15 +320,23 @@ export function BotsPanel({
     setEditingAutomation(null);
     setSecret(null);
     setError(null);
+    setFile("SOUL.md");
   }, [selectedId]);
 
   const refresh = async () => {
-    await Promise.all([onRefresh(), collab.refreshBotSync(true).catch(() => undefined)]);
-    setNotice(t("refreshed"));
-    window.setTimeout(() => setNotice(null), 1600);
+    try {
+      const [roleOk, memoryOk] = await Promise.all([
+        soul.refresh(), memory.refresh(), onRefresh(), collab.refreshBotSync(true).catch(() => undefined)
+      ]);
+      if (!roleOk || !memoryOk) return;
+      setNotice(t("refreshed"));
+      window.setTimeout(() => setNotice(null), 1600);
+    } catch (err) { setError(messageOf(err)); }
   };
 
   const openBot = (id: string) => {
+    setNotice(null);
+    if (selectedId !== id) setFile("SOUL.md");
     setSelectedId(id);
     setCreating(null);
     setTab("home");
@@ -327,6 +349,7 @@ export function BotsPanel({
         role="dialog"
         aria-modal="true"
         aria-label="Bots"
+        inert={busy && Boolean(selected) && tab === "home"}
         className="oc-dialog-surface @container flex h-[min(760px,calc(100vh-48px))] w-[min(1040px,calc(100vw-32px))] flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -454,7 +477,9 @@ export function BotsPanel({
                         <h3 className="truncate text-[15px] font-semibold text-fg">{selected.name}</h3>
                         <span className={`rounded-full px-2 py-0.5 text-[10.5px] ${selected.enabled ? "bg-green-bg text-green" : "bg-active text-fg-faint"}`}>{selected.enabled ? t("enabled") : t("paused")}</span>
                       </div>
-                      <p className="mt-0.5 truncate text-[11px] text-fg-faint">{selected.persona || t("noPersona")}</p>
+                      <p className="mt-0.5 truncate text-[11px] text-fg-faint">
+                        {soul.loading ? t("loadingFile") : soul.error || botRoleSummary(soul.view?.content ?? "") || t("noPersona")}
+                      </p>
                     </div>
                     <button type="button" className={BTN} onClick={() => onOpenChat(selected.id)}>{t("openChat")}</button>
                     <button
@@ -522,6 +547,11 @@ export function BotsPanel({
                     <BotHome
                       key={selected.id}
                       bot={selected} experts={experts} models={models} taskModels={taskModels} projects={projects} collab={collab}
+                      file={file} setFile={setFile} sources={{ "SOUL.md": soul, "MEMORY.md": memory }}
+                      edits={edits} onEdit={(kind, value) => setDrafts(prev => ({
+                        ...prev, [selected.id]: { ...prev[selected.id], [kind]: value }
+                      }))}
+                      onSaving={setBusy}
                       onError={setError} onNotice={setNotice}
                       onOpenRuns={() => setTab("runs")}
                     />
@@ -688,9 +718,15 @@ function EmptyBots({ onBrowseTemplates, onCreateBlank, onImport }: { onBrowseTem
   );
 }
 
-function BotHome({ bot, experts, models, taskModels, projects, collab, onError, onNotice, onOpenRuns }: {
+export function BotHome({
+  bot, experts, models, taskModels, projects, collab,
+  file, setFile, sources, edits, onEdit, onSaving, onError, onNotice, onOpenRuns
+}: {
   bot: BotInfo; experts: ExpertConfig[]; models: LogicalModel[]; taskModels?: TaskModelOption[] | null; projects: ProjectInfo[]; collab: BotCollab;
-  onError: (message: string) => void; onNotice: (message: string) => void; onOpenRuns: () => void;
+  file: BotFileKind | "topics"; setFile: (file: BotFileKind | "topics") => void;
+  sources: Record<BotFileKind, ReturnType<typeof useBotFile>>; onSaving: (busy: boolean) => void;
+  edits: FileEdits; onEdit: (file: BotFileKind, value: string | undefined) => void;
+  onError: (message: string | null) => void; onNotice: (message: string | null) => void; onOpenRuns: () => void;
 }) {
   const { t, lang } = useBotText();
   const isEn = lang === "en";
@@ -700,16 +736,13 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
     projectPath: bot.projectPath ?? "", approvalMode: bot.approvalMode
   });
   const [pendingLocal, setPendingLocal] = React.useState<PendingLocalSelection | null>(null);
-  const [savingSettings, setSavingSettings] = React.useState(false);
+  const [saving, setSaving] = React.useState<"file" | "settings" | null>(null);
+  const savingSettings = saving === "settings";
   const [expertChoice, setExpertChoice] = React.useState<string | null>();
   const binding = expertChoice === undefined ? readBotExpert(bot) : selectBotExpert(expertChoice);
   const expertPatch = botExpertPatch(bot, expertChoice);
   const validExpert = canBindBotExpert(expertPatch.expertId ?? null, experts);
-  const [file, setFile] = React.useState<"SOUL.md" | "MEMORY.md" | "topics">("SOUL.md");
-  const [content, setContent] = React.useState("");
-  const [loadedFile, setLoadedFile] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
-  const [saving, setSaving] = React.useState(false);
+  const [saveError, setSaveError] = React.useState<string | null>(null);
 
   // 分层主题记忆 memory/<topic>.md
   const [topics, setTopics] = React.useState<BotMemoryTopicView[]>([]);
@@ -725,7 +758,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
   const [skillContentDraft, setSkillContentDraft] = React.useState("");
   const [savingSkill, setSavingSkill] = React.useState(false);
 
-  const { getBotFile, listBotSkills, listBotMemoryTopics } = collab;
+  const { listBotSkills, listBotMemoryTopics } = collab;
 
   const reloadSkills = React.useCallback(async () => {
     try {
@@ -751,28 +784,50 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
     void reloadTopics();
   }, [reloadSkills, reloadTopics]);
 
-  React.useEffect(() => {
-    if (file === "topics") return;
-    let active = true;
-    setLoading(true);
-    setContent("");
-    setLoadedFile(null);
-    void getBotFile(bot.id, file)
-      .then((result) => {
-        if (!active) return;
-        setContent(result.content);
-        setLoadedFile(result.content);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setLoading(false);
-        onError(messageOf(err));
+  const source = file === "topics" ? undefined : sources[file];
+  const content = file === "topics" ? "" : edits[file] ?? source?.view?.content ?? "";
+  const dirty = file !== "topics" && edits[file] !== undefined;
+  const pendingFiles = BOT_FILES.filter(kind => edits[kind] !== undefined);
+  const fileNames = pendingFiles.join(isEn ? ", " : "、");
+  const save = async (target: "file" | "settings") => {
+    setSaving(target);
+    onSaving(true);
+    setSaveError(null);
+    onNotice(null);
+    onError(null);
+    try {
+      for (const kind of pendingFiles) {
+        if (target === "file" && kind !== file) continue;
+        const text = edits[kind]!;
+        try {
+          const saved = await collab.saveBotFile(bot.id, kind, text);
+          sources[kind].acceptSaved(saved, text);
+          onEdit(kind, undefined);
+          onNotice(t("fileSaved", { file: kind }));
+        } catch (err) {
+          setFile(kind);
+          setSaveError(t("fileFailed", { file: kind, message: messageOf(err) }));
+          return;
+        }
+      }
+      if (target === "file") return;
+      let finalModelId: string | null = draft.preferredModelId || null;
+      if (pendingLocal && !pendingLocal.imported) {
+        finalModelId = await importPendingLocalSelection(pendingLocal);
+        setPendingLocal(null);
+      }
+      await collab.updateBot(bot.id, {
+        name: draft.name.trim() || bot.name, avatar: draft.avatar, ...expertPatch,
+        preferredModelId: finalModelId, reasoningEffort: draft.reasoningEffort,
+        projectPath: draft.projectPath || null, approvalMode: draft.approvalMode
       });
-    return () => { active = false; };
-  }, [bot.id, file, getBotFile, onError]);
-
-  const dirty = file !== "topics" && loadedFile !== null && content !== loadedFile;
+      setExpertChoice(undefined);
+      onNotice(fileNames ? t("bothSaved", { file: fileNames }) : t("settingsSaved"));
+    } catch (err) { onError(messageOf(err)); } finally {
+      setSaving(null);
+      onSaving(false);
+    }
+  };
   const openTopic = (topic: BotMemoryTopicView) => {
     setActiveTopic(topic.topic);
     setNewTopicName(topic.topic);
@@ -795,43 +850,53 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
             </div>
             <div className="flex-1" />
             <div className="flex shrink-0 rounded-lg bg-active p-0.5">
-              {(["SOUL.md", "MEMORY.md", "topics"] as const).map((kind) => (
+              {([...BOT_FILES, "topics"] as const).map((kind) => (
                 <button
                   key={kind}
                   className={`whitespace-nowrap rounded-md px-2 py-1 font-code text-[10.5px] ${file === kind ? "bg-active text-fg" : "text-fg-faint"}`}
-                  disabled={saving}
+                  disabled={saving !== null || savingTopic}
                   onClick={() => {
+                    if (file !== kind) {
+                      setSaveError(null);
+                      onNotice(null);
+                    }
                     setFile(kind);
                     if (kind === "topics" && !activeTopic && topics[0]) openTopic(topics[0]);
                   }}
                 >
-                  {kind === "topics" ? `memory/ (${topics.length})` : kind}
+                  {kind === "topics" ? `memory/ (${topics.length})` : kind + (edits[kind] !== undefined ? " *" : "")}
                 </button>
               ))}
             </div>
           </div>
 
-          {file !== "topics" ? (
+          {file !== "topics" && source ? (
             <>
               <p className="mb-2 text-[11px] leading-5 text-fg-faint">
                 {file === "SOUL.md" ? t("soulDescription") : t("memoryDescription")}
               </p>
               <textarea
                 className={`${INPUT} min-h-[330px] resize-y font-code text-[11.5px] leading-5`}
-                value={loading ? t("loadingFile") : content}
-                onChange={(e) => setContent(e.target.value)}
-                disabled={loading || loadedFile === null}
+                aria-label={file}
+                value={content}
+                placeholder={source.loading ? t("loadingFile") : undefined}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  onEdit(file, value === source.view?.content ? undefined : value);
+                  setSaveError(null);
+                  onNotice(null);
+                }}
+                disabled={!source.view || saving !== null}
                 spellCheck={false}
               />
+              {(saveError || source.error) && <p role="alert" className="mt-2 text-xs text-red">{saveError || source.error}</p>}
               <div className="mt-2 flex items-center gap-2 text-[10.5px] text-fg-faint">
                 <span className="truncate">{bot.directory}/{file}</span>
                 <div className="flex-1" />
                 {dirty && <span className="text-amber">{t("unsaved")}</span>}
-                <button className={BTN} disabled={!dirty || saving} onClick={async () => {
-                  setSaving(true);
-                  try { await collab.saveBotFile(bot.id, file, content); setLoadedFile(content); onNotice(t("fileSaved", { file })); }
-                  catch (err) { onError(messageOf(err)); } finally { setSaving(false); }
-                }}>{saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />} {t("saveFile")}</button>
+                <button type="button" className={BTN} disabled={!dirty || saving !== null} onClick={() => save("file")}>
+                  {saving === "file" ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />} {t("saveFile")}
+                </button>
               </div>
             </>
           ) : (
@@ -1071,23 +1136,10 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
             value={draft.approvalMode}
             onChange={(approvalMode) => setDraft((prev) => ({ ...prev, approvalMode }))}
           />
-          <button className={`${PRIMARY} mt-3 w-full`} disabled={savingSettings || !validExpert} onClick={async () => {
-            setSavingSettings(true);
-            try {
-              let finalModelId: string | null = draft.preferredModelId || null;
-              if (pendingLocal && !pendingLocal.imported) {
-                finalModelId = await importPendingLocalSelection(pendingLocal);
-                setPendingLocal(null);
-              }
-              await collab.updateBot(bot.id, {
-                name: draft.name.trim() || bot.name, avatar: draft.avatar, ...expertPatch,
-                preferredModelId: finalModelId, reasoningEffort: draft.reasoningEffort,
-                projectPath: draft.projectPath || null, approvalMode: draft.approvalMode
-              });
-              setExpertChoice(undefined);
-              onNotice(t("settingsSaved"));
-            } catch (err) { onError(messageOf(err)); } finally { setSavingSettings(false); }
-          }}>{savingSettings ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} {t("saveSettings")}</button>
+          <button className={`${PRIMARY} mt-3 w-full`} disabled={saving !== null || savingTopic || !validExpert} onClick={() => save("settings")}>
+            {savingSettings ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+            {fileNames ? t("saveBoth", { file: fileNames }) : t("saveSettings")}
+          </button>
         </div>
         <button className={`${CARD} w-full rounded-lg text-left transition-colors hover:bg-hover`} onClick={onOpenRuns}>
           <div className="flex items-center gap-2 text-xs font-semibold text-fg"><ShieldCheck size={14} className="text-amber" /> {t("needsYou")}</div>

@@ -88,7 +88,8 @@ export class BotResourcesRpc {
       const bot = this.services.bots.requireBot(String(params.botId || ""));
       const file = params.file === "MEMORY.md" ? "MEMORY.md" : params.file === "SOUL.md" ? "SOUL.md" : null;
       if (!file) throw new Error("file 必须为 SOUL.md 或 MEMORY.md");
-      const result = saveBotFile(bot, file, String(params.content ?? ""));
+      if (typeof params.content !== "string") throw new Error("文件内容必须是字符串");
+      const result = saveBotFile(bot, file, params.content);
       if (file === "SOUL.md") this.services.bots.botProfileChanged(bot.id);
       else this.services.events.emit({ type: "bot.updated", botId: bot.id });
       reply(result);

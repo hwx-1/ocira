@@ -31,6 +31,7 @@ import {
 } from "@myagent/protocol-sdk";
 import { botBucketLabel, botProgressLabel, botResultLabel, botRunClass } from "../lib/bot-run-status";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { useBotFile } from "../hooks/useBotFile";
 import { useI18n } from "../lib/i18n";
 import { BotAvatar } from "./BotAvatar";
 
@@ -60,8 +61,7 @@ export function BotInspector({
   const [tab, setTab] = useState<InspectorTab>("home");
   const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<"SOUL.md" | "MEMORY.md">("SOUL.md");
-  const [fileContent, setFileContent] = useState<string>("");
-  const [loadingFile, setLoadingFile] = useState(false);
+  const preview = useBotFile(tab === "files" ? bot.id : undefined, activeFile);
   const [mcpServers, setMcpServers] = useState<BotMcpServerConfig[]>([]);
   const [connectors, setConnectors] = useState<BotConnectorView[]>([]);
   const [hosts, setHosts] = useState<RemoteHostInfo[]>([]);
@@ -109,26 +109,6 @@ export function BotInspector({
     void reloadToolsAndChats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, bot.id, bot.updatedAt]);
-
-  useEffect(() => {
-    if (tab !== "files") return;
-    let cancelled = false;
-    setLoadingFile(true);
-    void daemonRpc
-      .request<{ content: string }>("bot.files.get", { botId: bot.id, file: activeFile })
-      .then((res) => {
-        if (!cancelled) setFileContent(res.content ?? "");
-      })
-      .catch(() => {
-        if (!cancelled) setFileContent("");
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingFile(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, activeFile, bot.id, bot.updatedAt]);
 
   return (
     <aside className="hidden w-[296px] shrink-0 flex-col bg-sidebar xl:flex">
@@ -736,13 +716,15 @@ export function BotInspector({
                 </button>
               ))}
             </div>
-            {loadingFile ? (
+            {preview.loading ? (
               <div className="flex justify-center py-8 text-fg-faint">
                 <Loader2 size={16} className="animate-spin" />
               </div>
+            ) : preview.error ? (
+              <p role="alert" className="text-xs text-red">{preview.error}</p>
             ) : (
               <pre className="max-h-[380px] overflow-auto whitespace-pre-wrap rounded-xl bg-surface p-3 font-code text-[11px] leading-5 text-fg-muted">
-                {fileContent || (isEn ? "(empty)" : "（暂无内容）")}
+                {preview.view?.content || (isEn ? "(empty)" : "（暂无内容）")}
               </pre>
             )}
             <button

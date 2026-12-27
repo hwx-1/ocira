@@ -181,5 +181,8 @@ export function saveBotFile(row: Pick<BotRow, "id" | "name" | "persona" | "direc
   const filePath = fileOf(directory, file);
   assertNoSymlink(filePath);
   atomicWriteFile(filePath, content);
-  return readBotFile(row, file);
+  // Do not run initialization again: a missing file after rename is a failed save.
+  const saved = readBotFileFromDirectory(row.id, directory, file);
+  if (saved.content !== content) throw new Error(`${file} 写入后内容不一致，请重试`);
+  return saved;
 }

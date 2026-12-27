@@ -24,6 +24,7 @@ import { daemonRpc } from "../lib/daemon-rpc";
 import { BotActionCards } from "./BotActionCards";
 import { BotAvatar } from "./BotAvatar";
 import { BotInspector } from "./BotInspector";
+import { botRoleSummary, useBotFile } from "../hooks/useBotFile";
 import { BotModelSelector, type ReasoningEffort } from "./BotModelSelector";
 import { useChat } from "../hooks/useChat";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
@@ -784,6 +785,8 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
   const activeSessionTitle = chat.sessions.find((s) => s.id === chat.activeId)?.title || (isEn ? "Main chat" : "主聊天");
   const isOnlyKickoffFailed = Boolean(bot) && !working && chat.messages.length > 0 &&
     chat.messages.every((m) => m.role === "user" && isBotCreatedKickoff(m.content));
+  const showWelcome = !showingCloud && (chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory;
+  const welcomeRole = useBotFile(showWelcome ? bot?.id : undefined, "SOUL.md");
   const kickoffError = isOnlyKickoffFailed
     ? chat.error || (isEn ? "No reply yet. Retry the first message." : "首次对话尚未收到回复，可以重试。")
     : null;
@@ -1159,7 +1162,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
               {cloud.messagesError}
             </div>
           )}
-          {!showingCloud && (chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory && (
+          {showWelcome && (
             <div className="m-auto flex w-full max-w-[440px] flex-col items-center gap-3 py-6 text-center">
               {bot ? (
                 <BotAvatar avatar={bot.avatar} size="2xl" state={working ? "working" : "idle"} />
@@ -1172,7 +1175,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
                 </h2>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-fg-muted">
                   {bot
-                    ? (bot.persona || (isEn ? `Powered by ${modelLabel}` : `由 ${modelLabel} 驱动`))
+                    ? (botRoleSummary(welcomeRole.view?.content ?? "") || (isEn ? `Powered by ${modelLabel}` : `由 ${modelLabel} 驱动`))
                     : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
                 </p>
               </div>
