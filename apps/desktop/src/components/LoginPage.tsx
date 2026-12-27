@@ -24,6 +24,10 @@ import {
 } from "../lib/login-flow";
 import { loadPrefs } from "../lib/prefs";
 
+import { OciraMark } from "./OciraMark";
+
+const teamArt = Object.values(import.meta.glob<string>("../assets/welcome/b*.png", { eager: true, import: "default" }));
+
 interface LoginPageProps {
   busy: boolean;
   error: string | null;
@@ -211,14 +215,21 @@ export function LoginPage({
 
   return (
     <div
-      className="flex h-full flex-col items-center justify-center overflow-y-auto bg-surface px-4 py-8 text-center"
+      className="oc-login h-full bg-surface"
       data-tauri-drag-region
     >
-      <div className="flex w-[372px] max-w-[calc(100vw-32px)] flex-col items-center gap-4 px-2 py-4">
+      <div className="oc-welcome" aria-hidden data-tauri-drag-region>
+        <OciraMark animated />
+        <p>和你的智能体团队一起工作。</p>
+        <div>{teamArt.map(src => <img key={src} alt="" src={src} draggable={false} />)}</div>
+        <small>OCIRA　 /　 DESKTOP</small>
+      </div>
+      <div className="oc-login-scroll" data-tauri-drag-region>
+      <div className="oc-login-form flex flex-col gap-5">
         <div className="flex flex-col items-center">
-          <img src="/icon.png" alt="Ocira" width={54} height={54} className="rounded-[14px]" />
+          <OciraMark animated />
           <h1 className="m-0 mt-3 text-[21px] font-semibold tracking-[-0.02em] text-fg">
-            {step === "code" ? "输入验证码" : "登录或注册 Ocira"}
+            {step === "code" ? "输入验证码" : <>登录<span className="oc-login-name"> Ocira</span></>}
           </h1>
           <p className="m-0 mt-1 text-center text-xs leading-[1.5] text-fg-faint">
             {step === "code" && ticket
@@ -340,6 +351,7 @@ export function LoginPage({
             </div>
 
             <form className="flex w-full flex-col gap-2.5" onSubmit={(e) => void handleSendCode(e)}>
+              <span className="text-xs text-fg-muted">{channel === "email" ? "邮箱地址" : "手机号"}</span>
               {channel === "email" ? (
                 <div className="oc-field flex h-10 items-center gap-2 px-3">
                   <Mail size={14.5} className="shrink-0 text-fg-faint" />
@@ -453,6 +465,7 @@ export function LoginPage({
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-green" />
           <span>支持邮箱 / 手机号免密注册登录；本机文件读写仅桌面端可用</span>
         </div>
+      </div>
       </div>
     </div>
   );

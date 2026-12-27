@@ -58,7 +58,7 @@ it("saves a stalled discussion's public prefix once and never dispatches the inc
     expect(db.getGroupMessages(groupId)).toHaveLength(1);
     const notify = vi.fn();
     const reconnect = (id = groupId, remote = false) => hub.groups.routes["group.messages"]!({
-      params: { groupId: id, includeActiveReplies: true }, reply: vi.fn(), notify, remote
+      params: { groupId: id, includeActiveReplies: true }, reply: vi.fn(), notify, remote, clientOwner: () => remote ? undefined : "desktop"
     } as unknown as import("./rpc/context.js").RpcContext);
     db.createGroup({ id: "group_other", name: "Other", projectPath: home, isolation: "local" });
     reconnect("group_other");
@@ -209,7 +209,7 @@ it("replays a newer discussion independently of a failed worktree and preserves 
   const hub = createTestRuntime();
   const read = (method: "group.members" | "group.messages") => {
     const reply = vi.fn();
-    hub.groups.routes[method]!({ params: { groupId }, reply } as unknown as import("./rpc/context.js").RpcContext);
+    hub.groups.routes[method]!({ params: { groupId }, reply, clientOwner: () => "desktop" } as unknown as import("./rpc/context.js").RpcContext);
     return reply.mock.calls[0][0];
   };
   db.appendGroupMessage({ groupId, botId, sender: "bot", kind: "text", content: "Discussion", taskId: null,

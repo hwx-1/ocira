@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { GroupSendResult } from "@myagent/protocol-sdk";
+import { COMMAND_CONFLICT, RpcError, type GroupSendResult } from "@myagent/protocol-sdk";
 import { TASK_SELECT, type TaskRow } from "../tasks/records.js";
 
 export interface GroupMessageRow {
@@ -18,6 +18,7 @@ export function createGroupMessagesRepository(db: Database.Database) {
   function appendGroupMessage(row: {
     groupId: string;
     requestId?: string;
+    authorId?: string;
     sender: "user" | "bot" | "system";
     botId: string | null;
     kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
@@ -27,8 +28,8 @@ export function createGroupMessagesRepository(db: Database.Database) {
   }): GroupMessageRow {
     const now = Date.now();
     const res = db
-      .prepare("INSERT INTO group_messages (group_id, sender, bot_id, kind, content, task_id, meta, created_at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(row.groupId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now, row.requestId ?? null);
+      .prepare("INSERT INTO group_messages (group_id, sender, bot_id, kind, content, task_id, meta, created_at, request_id, author_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.groupId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now, row.requestId ?? null, row.authorId ?? null);
     db.prepare("UPDATE groups SET updated_at = ? WHERE id = ?").run(now, row.groupId);
     return {
       id: Number(res.lastInsertRowid),
@@ -49,11 +50,17 @@ export function createGroupMessagesRepository(db: Database.Database) {
       .get(groupId, requestId) as { id: number; meta: string; send_result: string | null } | undefined;
     if (!row) return undefined;
     const meta = JSON.parse(row.meta);
-    if (meta.requestHash !== hash) throw new Error("同一 requestId 不能用于不同的群消息");
+    if (meta.requestHash !== hash) throw new RpcError(COMMAND_CONFLICT, "同一 requestId 不能用于不同的群消息", { requestId });
     const result = row.send_result ? JSON.parse(row.send_result) : {
       groupId, messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: [], dispatchUnknown: true
     };
     return { ...result, duplicated: true };
+  }
+
+  function hasNewerGroupInstruction(groupId: string, source: number) {
+    return Boolean(db.prepare(`SELECT 1 FROM group_messages WHERE group_id=? AND id>? AND sender='user'
+      AND coalesce(json_extract(meta,'$.discussionOnly'),0)=0
+      AND coalesce(json_extract(meta,'$.intent'),'') <> 'progress' AND coalesce(json_extract(meta,'$.editState'),'') <> 'recalled' LIMIT 1`).get(groupId, source));
   }
 
   function saveGroupSendResult(result: GroupSendResult) {
@@ -68,11 +75,15 @@ export function createGroupMessagesRepository(db: Database.Database) {
       AND json_extract(meta, '$.sourceMessageId') = ? LIMIT 1`).get(groupId, sourceMessageId, sourceMessageId));
   }
 
-  function getGroupMessages(groupId: string, limit = 300): GroupMessageRow[] {
-    const rows = db
-      .prepare("SELECT id, group_id as groupId, sender, bot_id as botId, kind, content, task_id as taskId, meta, created_at as createdAt FROM group_messages WHERE group_id = ? ORDER BY id DESC LIMIT ?")
-      .all(groupId, limit) as (Omit<GroupMessageRow, "meta"> & { meta: string | null })[];
-    return rows.reverse().map((r) => ({ ...r, meta: r.meta ? (JSON.parse(r.meta) as Record<string, unknown>) : null }));
+  function getGroupMessages(groupId: string, limit = 300, viewer?: { owner?: string }): GroupMessageRow[] {
+    const rows = db.prepare(`SELECT id, group_id AS groupId, sender, bot_id AS botId, kind, content, task_id AS taskId,
+      meta, created_at AS createdAt, author_id AS author FROM group_messages WHERE group_id = ? ORDER BY id DESC LIMIT ?`)
+      .all(groupId, limit) as (Omit<GroupMessageRow, "meta"> & { meta: string | null; author: string | null })[];
+    return rows.reverse().map(({ author, meta: raw, ...row }) => {
+      const meta = raw ? JSON.parse(raw) as Record<string, unknown> : null;
+      if (viewer && meta?.editState === "discussion" && (!author || author !== viewer.owner)) meta.editState = "readonly";
+      return { ...row, meta };
+    });
   }
 
   /** A later discussion receipt supersedes a finished task on reconnect.
@@ -98,7 +109,7 @@ export function createGroupMessagesRepository(db: Database.Database) {
   }
 
   return {
-    appendGroupMessage, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
+    appendGroupMessage, hasNewerGroupInstruction, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
     latestGroupTask, latestGroupDiscussions
   };
 }

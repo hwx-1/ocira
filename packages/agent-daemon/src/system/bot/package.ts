@@ -1,4 +1,4 @@
-import type { BotAutomation, BotPackageBundle } from "@myagent/protocol-sdk";
+import { DEFAULT_BOT_AVATAR, readBotAvatarId, type BotAutomation, type BotPackageBundle } from "@myagent/protocol-sdk";
 import type { BotRow } from "../../db/sqlite.js";
 import { BOT_FILE_MAX_BYTES, safeSkillId, readBotMetadata, readBotFile } from "./files.js";
 import { listBotSkills } from "./skills.js";
@@ -94,7 +94,7 @@ export function parseBotPackageBundle(raw: unknown): BotPackageBundle {
     version: 1,
     exportedAt: typeof obj.exportedAt === "number" ? obj.exportedAt : Date.now(),
     name: name.slice(0, 40),
-    avatar: typeof obj.avatar === "string" && obj.avatar.trim() ? obj.avatar.trim().slice(0, 24) : "bot",
+    avatar: readBotAvatarId(obj.avatar) ?? DEFAULT_BOT_AVATAR,
     accentColor: typeof obj.accentColor === "string" ? obj.accentColor.slice(0, 24) : null,
     expertId: typeof obj.expertId === "string" ? obj.expertId.trim() : "",
     persona: typeof obj.persona === "string" ? obj.persona.slice(0, 2000) : "",

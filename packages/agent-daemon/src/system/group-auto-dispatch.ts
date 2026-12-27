@@ -6,7 +6,7 @@
 import {
   extractGroupDispatchPlans,
   groupPlanInstruction,
-  isUserExecutionGoAhead,
+  isUserExecutionGoAhead, isGroupDiscussionOnly, isGroupProgressQuery,
   type GroupBoardPlan
 } from "@myagent/protocol-sdk";
 
@@ -91,6 +91,9 @@ export function planDiscussionAutoDispatch(input: {
   windowMs?: number;
   maxPerWindow?: number;
 }): GroupAutoDispatchDecision {
+  if (input.userContent && (isGroupDiscussionOnly(input.userContent) || isGroupProgressQuery(input.userContent))) {
+    return { kind: "skip", reason: "no-conclusion" };
+  }
   if (input.dispatchedSourceIds.has(input.sourceMessageId)) {
     return { kind: "skip", reason: "duplicate-source" };
   }

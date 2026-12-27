@@ -1,22 +1,22 @@
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createTaskRecall, type TaskRecall } from "./task-recall.js";
+import { createTurnRetrieval } from "../rag/turn.js";
 import { selectMemory } from "./selection.js";
 import type { MemoryContextCandidate } from "./types.js";
 
 const projectPath = path.resolve("example");
-const claim: TaskRecall = { taskId: "task", audience: "project", botId: "bot", projectPath, query: "test", untrusted: false };
+const claim = { audience: "project", botId: "bot", projectPath, query: "test" } as const;
 
 it("checks trust and current consent on each claim before reading any sources", () => {
   const read = vi.fn(() => []);
   const consent = vi.fn(() => true);
-  const recall = createTaskRecall(consent, read);
-  expect(recall({ ...claim, untrusted: true })).toEqual([]);
+  const readers = { canReadMemory: consent, memory: read };
+  expect(createTurnRetrieval({ ...claim, audience: "external" }, readers).assemble()).toEqual([]);
   expect(consent).not.toHaveBeenCalled();
-  recall(claim);
+  createTurnRetrieval(claim, readers).assemble();
   expect(read).toHaveBeenCalledWith(projectPath, undefined, "test", { projectOnly: true });
   consent.mockReturnValue(false);
-  expect(recall(claim)).toEqual([]);
+  expect(createTurnRetrieval(claim, readers).assemble()).toEqual([]);
   expect(read).toHaveBeenCalledTimes(1);
 });
 

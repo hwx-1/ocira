@@ -137,6 +137,45 @@ test("email login stores a protected session; animated brush, UTF-8 SSE cloud re
   await page.waitForFunction(() => window.calls.some(c => c.method === "share" && c.params.message === "离线测试回复"));
 });
 
+test("settings switches the native theme inline and keeps account actions behind confirmation", async t => {
+  const page = await launch(t, { loggedIn: true }, {
+    colorScheme: "light", reducedMotion: "reduce", viewport: { width: 320, height: 568 }
+  });
+  await page.getByLabel("跳过欢迎动画").tap();
+  await tab(page, "设置");
+  const choice = name => page.getByRole("radio", { name, exact: true });
+  assert.equal(await choice("跟随系统").isChecked(), true);
+  for (const [label, value] of [["深色", "dark"], ["浅色", "light"], ["跟随系统", "system"]]) {
+    await choice(label).tap();
+    assert.equal(await choice(label).isChecked(), true);
+    await page.waitForFunction(pref => window.calls.filter(c =>
+      c.method === "prefs.set" && c.params.key === "myagent.pref.theme-mode"
+    ).at(-1)?.params.value === JSON.stringify(pref), value);
+    const mode = value === "system" ? "light" : value;
+    await page.waitForFunction(expected => window.calls.filter(c => c.method === "app.theme").at(-1)?.params.value === expected, mode);
+  }
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.waitForFunction(() => window.calls.filter(c => c.method === "app.theme").at(-1)?.params.value === "dark");
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  assert.equal(await text(page, "清空云端对话数据").count(), 0);
+  await text(page, "账号与数据").tap();
+  await text(page, "清空云端对话数据").tap();
+  await text(page, "永久清空").waitFor();
+  await text(page, "取消").tap();
+  await text(page, "退出登录").tap();
+  await text(page, "退出登录？").waitFor();
+  await text(page, "取消").tap();
+  await text(page, "清空云端对话数据").waitFor();
+  await back(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.calls.some(c =>
+    (c.method === "http.start" && ["/v1/chat/data", "/v1/auth/logout"].includes(new URL(c.params.url).pathname))
+    || (c.method === "secure.remove" && c.params.key === "myagent.cloud-session")
+  )), false);
+  await text(page, "桌面连接").tap();
+  await route(page, "/pair");
+});
+
 test("tab drafts, usage sheet, memories, project groups, cloud detail, history and pairing", async t => {
   const task = {
     id: "t", deviceId: "d", prompt: "任务内容", title: "测试任务", workspacePath: "/demo",
@@ -264,6 +303,18 @@ async function pairedPage(t, reviewMode = null, options = {}) {
   return page;
 }
 
+test("settings shows the connected desktop and returns to device controls after cancelling removal", async t => {
+  const page = await pairedPage(t, "allowed", { reducedMotion: "reduce" });
+  await tab(page, "设置");
+  await page.getByLabel("桌面连接，测试电脑，已连接").tap();
+  await text(page, "已配对设备").waitFor();
+  await page.getByLabel("移除 测试电脑").tap();
+  await text(page, "移除设备？").waitFor();
+  await text(page, "取消").tap();
+  await page.getByLabel("断开 测试电脑").waitFor();
+  await text(page, "配对新的桌面端").waitFor();
+});
+
 async function openReview(t, mode, width) {
   const page = await pairedPage(t, mode, { reducedMotion: "reduce", viewport: { width, height: 780 } });
   await tab(page, "任务");
@@ -339,8 +390,11 @@ test("changing the reviewed round preserves the draft but requires another edit"
   await editor.fill("按新结果补充用例");
   await page.getByLabel("发送", { exact: true }).tap();
   await page.waitForFunction(() => window.mockRpc.some(r => r.method === "task.followUp"));
-  assert.deepEqual(await reviewOperations(page), [{ method: "task.followUp",
-    params: { taskId: "bot-task", prompt: "按新结果补充用例", returnAttemptId: "attempt-two" } }]);
+  const operations = await reviewOperations(page);
+  const requestId = operations[0]?.params.requestId;
+  assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.deepEqual(operations, [{ method: "task.followUp",
+    params: { taskId: "bot-task", prompt: "按新结果补充用例", returnAttemptId: "attempt-two", requestId } }]);
   await back(page);
   await route(page, "/(tabs)/tasks");
   await page.getByRole("radio", { name: "进行中" }).tap();
@@ -512,4 +566,146 @@ test("pairing migration displays only verified devices and retries without revea
   assert.equal(await text(page, "未知设备名称").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.calls.filter(call => call.method === "secure.set" &&
     call.params.key.startsWith("myagent.pairing.")).map(call => call.params.key)), ["myagent.pairing.first"]);
+});
+
+test("login intro on a compact display leaves sign-in actionable and honors reduced motion", async t => {
+  const page = await launch(t, {}, { viewport: { width: 320, height: 568 }, reducedMotion: "reduce" });
+  await page.getByLabel("使用 GitHub 登录").waitFor();
+  const intro = page.locator('[data-route="/login"] svg[viewBox="0 0 340 234"]').last();
+  await intro.waitFor();
+  const planePosition = await intro.boundingBox();
+  const last = await text(page, "隐私政策").boundingBox();
+  assert.ok(last && last.y + last.height <= 568);
+  await text(page, "使用手机号继续").tap();
+  await page.getByLabel("手机号", { exact: true }).fill("138");
+  await text(page, "发送短信验证码").tap();
+  await page.getByText(/请输入有效的 11 位手机号/).waitFor();
+  await back(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.deepEqual(await intro.boundingBox(), planePosition);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.waitForFunction(x => document.querySelectorAll('svg[viewBox="0 0 340 234"]')[3]
+    .getBoundingClientRect().x < x - 10, planePosition.x);
+  await text(page, "使用邮箱继续").tap();
+  await page.getByLabel("邮箱地址").waitFor();
+});
+
+test("suggestions only edit a draft and switching models keeps it intact", async t => {
+  const page = await launch(t, { loggedIn: true, api: { "/v1/ai/models": { data: [
+    { id: "one", display_name: "模型一" }, { id: "two", display_name: "模型二" }
+  ] } } }, { viewport: { width: 320, height: 640 } });
+  await page.getByLabel("跳过欢迎动画").tap();
+  await text(page, "分析代码").tap();
+  const field = page.locator("textarea:visible");
+  const draft = await field.inputValue();
+  assert.match(draft, /解释这段代码/);
+  assert.equal(await text(page, "总结文档").count(), 0);
+  await page.getByLabel(/^切换云端模型/).tap();
+  await page.getByRole("dialog").getByText("模型二", { exact: true }).tap();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.getByLabel("切换云端模型，模型二").waitFor();
+  assert.equal(await field.inputValue(), draft);
+  assert.ok(!await page.evaluate(() => window.calls.some(c => c.params?.url?.includes("/chat/completions"))));
+});
+
+test("groups tab, member search, mentions and returning to a filtered list work in ArkWeb", async t => {
+  const page = await pairedPage(t, null, { viewport: { width: 320, height: 668 } });
+  await tab(page, "群聊");
+  await route(page, "/(tabs)/groups");
+  await text(page, "文档协作").waitFor();
+  // Local artwork must decode offline, including migrated animal and emoji IDs.
+  await page.waitForFunction(() => {
+    const portraits = Array.from(document.images).filter(img =>
+      img.src.startsWith("data:image/jpeg") && img.naturalWidth === 160 && img.naturalHeight === 160);
+    return new Set(portraits.map(img => img.src)).size === 4;
+  }, null, { timeout: 5000 });
+  const search = page.getByLabel("搜索群聊、项目或成员");
+  await search.fill("工程师");
+  await text(page, "文档协作").waitFor({ state: "hidden" });
+  await text(page, "移动端体验").tap();
+  await route(page, "/group/[id]");
+  await text(page, "登录页在小屏上表现怎么样？").waitFor();
+  await page.getByLabel("复制消息", { exact: true }).first().tap();
+  await page.waitForFunction(() => {
+    const copy = window.calls.findIndex(c => c.method === "clipboard.set" && c.params.value === "登录页在小屏上表现怎么样？");
+    return copy >= 0 && window.calls.slice(copy + 1).some(c => c.method === "haptic");
+  });
+  assert.equal(await text(page, "复制失败，请长按选择文字").count(), 0);
+  await page.getByLabel("群成员与规范").tap();
+  await text(page, "发布前检查小屏布局。").waitFor();
+  await back(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.getByLabel("提及成员").tap();
+  await text(page, "@工程师").tap();
+  const message = page.getByLabel("群消息", { exact: true });
+  assert.equal(await message.inputValue(), "@工程师 ");
+  await message.fill("@工程师 复查布局");
+  await page.getByLabel("切换为立即开工").tap();
+  assert.equal(await message.inputValue(), "@工程师 复查布局");
+  await page.getByLabel("派发任务", { exact: true }).tap();
+  await page.waitForFunction(() => window.mockRpc.some(r => r.method === "group.send" &&
+    r.params.groupId === "mobile" && r.params.content === "@工程师 复查布局" && r.params.mode === "task"));
+  await back(page);
+  await route(page, "/(tabs)/groups");
+  assert.equal(await search.inputValue(), "工程师");
+  await page.getByLabel("清空搜索").tap();
+  await text(page, "文档协作").waitFor();
+});
+
+test("dragging the login sheet by its handle closes it without losing the address", async t => {
+  const page = await launch(t, {}, { reducedMotion: "reduce" });
+  await text(page, "使用邮箱继续").tap();
+  await page.getByLabel("邮箱地址").fill("draft@example.com");
+  const title = await page.getByText("邮箱登录 / 注册").boundingBox();
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, distance) => client.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ x: 150, y: title.y - 20 + distance }]
+  });
+  await touch("touchStart", 0);
+  for (let distance = 10; distance < 140; distance += 10) await touch("touchMove", distance);
+  await touch("touchEnd");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await text(page, "使用邮箱继续").tap();
+  assert.equal(await page.getByLabel("邮箱地址").inputValue(), "draft@example.com");
+});
+
+test("nested model search, hardware back and drawer navigation keep the chat draft", async t => {
+  const models = Array.from({ length: 9 }, (_, index) => ({ id: "id-" + index, display_name: "候选模型 " + index }));
+  const page = await launch(t, { loggedIn: true, api: { "/v1/ai/models": { data: models } } },
+    { viewport: { width: 320, height: 568 }, reducedMotion: "no-preference" });
+  await page.getByLabel("跳过欢迎动画").tap();
+  const draft = page.locator("textarea:visible");
+  await draft.fill("保留草稿");
+  await page.getByLabel(/^发送到：/).tap();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("云端模型", { exact: true }).tap();
+  await page.getByLabel("搜索云端模型").fill("不匹配");
+  await text(page, "没有匹配的模型").waitFor();
+  await back(page);
+  await dialog.getByText("发送到", { exact: true }).waitFor();
+  await dialog.getByText("云端模型", { exact: true }).tap();
+  await page.getByLabel("搜索云端模型").fill("模型 8");
+  await dialog.getByText("候选模型 8", { exact: true }).tap();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByLabel("切换云端模型，候选模型 8").waitFor();
+  await page.getByLabel("打开历史与菜单").tap();
+  await text(page, "全部对话与归档").tap();
+  await route(page, "/chats");
+  await page.getByRole("tab", { name: "已归档" }).tap();
+  await text(page, "还没有归档对话").waitFor();
+  await back(page);
+  assert.equal(await draft.inputValue(), "保留草稿");
+});
+
+test("member sheet appends a mention without sending the draft", async t => {
+  const page = await pairedPage(t, "allowed", { viewport: { width: 320, height: 568 } });
+  await tab(page, "群聊");
+  await text(page, "移动端体验").tap();
+  const field = page.getByLabel("群消息", { exact: true });
+  await field.fill("一起确认");
+  await page.getByLabel("查看群资料").tap();
+  await page.getByLabel("在群消息中提及工程师").tap();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(await field.inputValue(), "一起确认 @工程师 ");
+  assert.equal(await page.evaluate(() => window.mockRpc.some(r => r.method === "group.send")), false);
 });

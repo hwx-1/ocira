@@ -8,7 +8,7 @@ import { useTheme } from "../theme/ThemeProvider";
 import { monoFont, pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
 import { DiffView } from "./DiffView";
 import { PlanSteps } from "./PlanReviewCard";
-import { Button, PressableScale, StatusDot } from "./ui";
+import { Appear, Button, PressableScale, StatusDot } from "./ui";
 
 /**
  * Codex 悬浮待审批卡片（Floating Approval Dock）：
@@ -62,7 +62,7 @@ export function FloatingApprovalDock({
 
   if (!expanded) {
     return (
-      <View style={styles.wrap}>
+      <Appear offset={6} style={styles.wrap}>
         <PressableScale
           accessibilityLabel={`${pending.length} 项待审批，${shortSummary}，点击展开`}
           accessibilityState={{ expanded: false }}
@@ -91,12 +91,12 @@ export function FloatingApprovalDock({
             <ChevronUp size={13} color={theme.amber} strokeWidth={2.2} />
           </View>
         </PressableScale>
-      </View>
+      </Appear>
     );
   }
 
   return (
-    <View style={styles.wrap}>
+    <Appear key={current.approvalId} offset={16} style={styles.wrap}>
       <View
         style={[
           styles.card,
@@ -116,7 +116,7 @@ export function FloatingApprovalDock({
           </Text>
 
           {pending.length > 1 ? (
-            <View style={[styles.pager, { backgroundColor: theme.bgSubtle }]}>
+            <View style={[styles.pager, { backgroundColor: theme.amberBg }]}>
               <PressableScale
                 accessibilityLabel="上一条待审批"
                 onPress={() => step(-1)}
@@ -218,7 +218,7 @@ export function FloatingApprovalDock({
           />
         </View>
       </View>
-    </View>
+    </Appear>
   );
 }
 

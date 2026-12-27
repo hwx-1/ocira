@@ -6,9 +6,10 @@ import { AccountRequestScope, errorText, useScopedSettingsData } from "./account
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { isMockPreview } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
+import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
 import { StringList } from "../StringList";
-import { Button, Card, DangerConfirm, Note, Row, SectionHeader, Switch } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionDescription, Switch } from "../primitives";
 
 function timeOf(ts: number): string {
   const d = new Date(ts);
@@ -139,168 +140,195 @@ export function ConnectionSection() {
 
   return (
     <div>
-      <SectionHeader title={t("connection.title")} desc={t("connection.desc")} />
+      <SectionDescription desc={t("connection.desc")} />
 
-      <Card title={t("connection.keepAwake")}>
-        <Row label={t("connection.keepAwakeAlways")} desc={t("connection.keepAwakeAlwaysDesc")}>
-          <Switch
-            checked={daemon.settings.connection.keepAwakeAlways}
-            disabled={!connected || busy || daemon.loading}
-            onChange={(keepAwakeAlways) => void update({ connection: { keepAwakeAlways } })}
-          />
-        </Row>
-      </Card>
-
-      <Card
-        title={t("connection.remote")}
-        right={
-          <Button onClick={() => void loadStatus()} disabled={!connected || busy} busy={loading}>
-            <RefreshCw size={13} />
-            {t("common.refresh")}
-          </Button>
-        }
-      >
-        <Row label={t("connection.remoteEnable")} desc={t("connection.remoteEnableDesc")}>
-          <Switch
-            checked={remote.enabled}
-            disabled={!connected || busy || daemon.loading}
-            onChange={(enabled) => void update({ remote: { enabled } })}
-          />
-        </Row>
-        <Row label={t("connection.remoteStatus")} desc={status ? `${t("connection.remoteHost")}: ${status.deviceName}` : undefined}>
-          <span className={`text-xs ${remote.enabled && cloudLinked && status?.connected ? "text-green" : "text-fg-faint"}`}>
-            {statusLabel}
-          </span>
-        </Row>
-        {remote.enabled && status && !session && <Note tone="warn">{t("connection.remoteNeedCloud")}</Note>}
-        {remote.enabled && status?.lastError && <Note tone="warn">{status.lastError}</Note>}
-        {statusError && <div role="alert"><Note tone="err">{statusError}</Note></div>}
-        {message && <div role={message.error ? "alert" : "status"}><Note tone={message.error ? "err" : "ok"}>{message.text}</Note></div>}
-        <Note>{t("connection.remoteDesc")}</Note>
-      </Card>
-
-      {remote.enabled && (
-        <Card
-          title={t("connection.remotePair")}
-          right={
-            <Button onClick={() => void createPairing()} disabled={!connected || busy || !cloudLinked || !status?.enabled || daemon.loading} busy={busy}>
-              {t("connection.remotePair")}
-            </Button>
-          }
-        >
-          {remote.e2eeV2 !== "only" && (
-            <Row label={t("connection.remotePairV2")} desc={t("connection.remotePairV2Desc")}>
+      {message && <div role={message.error ? "alert" : "status"}><Note tone={message.error ? "err" : "ok"}>{message.text}</Note></div>}
+      <SettingsTabs label={t("connection.title")}>
+        <SettingsTab value="pair" label={t("connection.pairing")}>
+          <Card
+            title={t("connection.remote")}
+            right={
+              <Button onClick={() => void loadStatus()} disabled={!connected || busy} busy={loading}>
+                <RefreshCw size={13} />
+                {t("common.refresh")}
+              </Button>
+            }
+          >
+            <Row label={t("connection.remoteEnable")} desc={t("connection.remoteEnableDesc")}>
               <Switch
-                checked={remote.e2eeV2 === "on"}
+                checked={remote.enabled}
                 disabled={!connected || busy || daemon.loading}
-                onChange={(on) => void update({ remote: { e2eeV2: on ? "on" : "off" } })}
+                onChange={(enabled) => void update({ remote: { enabled } })}
               />
             </Row>
-          )}
-          <Note>{t("connection.remotePairHint")}</Note>
-          {pair && !expired && !used && (
-            <div className="mt-3 flex flex-wrap items-start gap-4">
-              <div
-                className="rounded-lg bg-white p-2 [&_svg]:block [&_svg]:h-[168px] [&_svg]:w-[168px]"
-                dangerouslySetInnerHTML={{ __html: qr }}
-              />
-              <div className="min-w-0 flex-1">
-                <div className="text-[11.5px] text-fg-faint">{t("connection.remoteCode")}</div>
-                <div className="font-code text-lg tracking-[0.2em] text-fg">{pair.code}</div>
-                <div className="mt-2 text-[11.5px] text-fg-faint">{t("connection.remoteLink")}</div>
-                <div className="mt-1 flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate text-[11px] text-fg-muted">
-                    {en ? "Share only with your own device." : "仅在自己的设备上打开此链接。"}
-                  </span>
-                  <Button onClick={() => void copyLink()}>
-                    <Copy size={13} />
-                    {copyState?.pairingId === pair.pairingId && copyState.copied ? t("common.copied") : t("common.copy")}
-                  </Button>
-                </div>
-                {copyState?.pairingId === pair.pairingId && !copyState.copied && <div role="alert"><Note tone="err">
-                  {en ? "Clipboard access failed. Scan the code instead." : "无法复制链接，请直接扫码。"}
-                </Note></div>}
-                <Note>{t("connection.remoteExpires", { time: timeOf(pair.expiresAt) })}</Note>
-              </div>
-            </div>
-          )}
-          {pair && expired && <Note tone="warn">{t("connection.remoteExpired")}</Note>}
-          {used && <div role="status"><Note tone="ok">{en ? "This pairing offer is no longer active." : "此配对码已不能再次使用。"}</Note></div>}
-        </Card>
-      )}
-
-      {remote.enabled && (
-        <Card title={t("connection.remoteDevices")}>
-          {status && !pairings.length && (
-            <div className="text-xs text-fg-faint">{t("connection.remoteDevicesEmpty")}</div>
-          )}
-          {!status && <div className="text-xs text-fg-muted">{statusLabel}</div>}
-          {pairings.map((item) => (
-            <Row
-              key={item.id}
-              label={
-                <span className="flex items-center gap-1.5">
-                  <Smartphone size={13} className="text-fg-muted" />
-                  {item.clientName || t("connection.remotePending")}
-                </span>
-              }
-              desc={item.pairedAt ? timeOf(item.pairedAt) : t("connection.remotePairHint")}
-            >
-              <span className={`text-xs ${item.online ? "text-green" : "text-fg-faint"}`}>
-                {item.online ? t("connection.remoteOnline") : t("connection.remoteOffline")}
+            <Row label={t("connection.remoteStatus")} desc={status ? `${t("connection.remoteHost")}: ${status.deviceName}` : undefined}>
+              <span className={`text-xs ${remote.enabled && cloudLinked && status?.connected ? "text-green" : "text-fg-faint"}`}>
+                {statusLabel}
               </span>
-              <DangerConfirm
-                label={t("connection.remoteRevoke")}
-                confirmLabel={t("connection.remoteRevokeConfirm")}
-                disabled={!connected || !cloudLinked || busy || daemon.loading}
-                onConfirm={() => void revoke(item.id)}
+            </Row>
+            {remote.enabled && status && !session && <Note tone="warn">{t("connection.remoteNeedCloud")}</Note>}
+            {remote.enabled && status?.lastError && <Note tone="warn">{status.lastError}</Note>}
+            {statusError && <div role="alert"><Note tone="err">{statusError}</Note></div>}
+            <Note>{t("connection.remoteDesc")}</Note>
+          </Card>
+
+          {remote.enabled && (
+            <Card
+              title={t("connection.remotePair")}
+              right={
+                <Button onClick={() => void createPairing()} disabled={!connected || busy || !cloudLinked || !status?.enabled || daemon.loading} busy={busy}>
+                  {t("connection.remotePair")}
+                </Button>
+              }
+            >
+              {remote.e2eeV2 !== "only" && (
+                <Row label={t("connection.remotePairV2")} desc={t("connection.remotePairV2Desc")}>
+                  <Switch
+                    checked={remote.e2eeV2 === "on"}
+                    disabled={!connected || busy || daemon.loading}
+                    onChange={(on) => void update({ remote: { e2eeV2: on ? "on" : "off" } })}
+                  />
+                </Row>
+              )}
+              <Note>{t("connection.remotePairHint")}</Note>
+              {pair && !expired && !used && (
+                <div className="mt-3 flex flex-wrap items-start gap-4">
+                  <div
+                    className="rounded-lg bg-white p-2 [&_svg]:block [&_svg]:h-[168px] [&_svg]:w-[168px]"
+                    dangerouslySetInnerHTML={{ __html: qr }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11.5px] text-fg-faint">{t("connection.remoteCode")}</div>
+                    <div className="font-code text-lg tracking-[0.2em] text-fg">{pair.code}</div>
+                    <div className="mt-2 text-[11.5px] text-fg-faint">{t("connection.remoteLink")}</div>
+                    <div className="mt-1 flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-[11px] text-fg-muted">
+                        {en ? "Share only with your own device." : "仅在自己的设备上打开此链接。"}
+                      </span>
+                      <Button onClick={() => void copyLink()}>
+                        <Copy size={13} />
+                        {copyState?.pairingId === pair.pairingId && copyState.copied ? t("common.copied") : t("common.copy")}
+                      </Button>
+                    </div>
+                    {copyState?.pairingId === pair.pairingId && !copyState.copied && <div role="alert"><Note tone="err">
+                      {en ? "Clipboard access failed. Scan the code instead." : "无法复制链接，请直接扫码。"}
+                    </Note></div>}
+                    <Note>{t("connection.remoteExpires", { time: timeOf(pair.expiresAt) })}</Note>
+                  </div>
+                </div>
+              )}
+              {pair && expired && <Note tone="warn">{t("connection.remoteExpired")}</Note>}
+              {used && <div role="status"><Note tone="ok">{en ? "This pairing offer is no longer active." : "此配对码已不能再次使用。"}</Note></div>}
+            </Card>
+          )}
+
+          {remote.enabled && (
+            <Card title={t("connection.remoteDevices")}>
+              {status && !pairings.length && (
+                <div className="text-xs text-fg-faint">{t("connection.remoteDevicesEmpty")}</div>
+              )}
+              {!status && <div className="text-xs text-fg-muted">{statusLabel}</div>}
+              {pairings.map((item) => (
+                <Row
+                  key={item.id}
+                  label={
+                    <span className="flex items-center gap-1.5">
+                      <Smartphone size={13} className="text-fg-muted" />
+                      {item.clientName || t("connection.remotePending")}
+                    </span>
+                  }
+                  desc={item.pairedAt ? timeOf(item.pairedAt) : t("connection.remotePairHint")}
+                >
+                  <span className={`text-xs ${item.online ? "text-green" : "text-fg-faint"}`}>
+                    {item.online ? t("connection.remoteOnline") : t("connection.remoteOffline")}
+                  </span>
+                  <DangerConfirm
+                    label={t("connection.remoteRevoke")}
+                    confirmLabel={t("connection.remoteRevokeConfirm")}
+                    disabled={!connected || !cloudLinked || busy || daemon.loading}
+                    onConfirm={() => void revoke(item.id)}
+                  />
+                </Row>
+              ))}
+            </Card>
+          )}
+        </SettingsTab>
+        <SettingsTab value="permissions" label={t("connection.permissions")}>
+          {remote.enabled ? (
+            <Card title={t("connection.remoteScope")}>
+              <Row label={t("connection.remoteAllowDispatch")} desc={t("connection.remoteAllowDispatchDesc")}>
+                <Switch
+                  checked={remote.allowDispatch}
+                  disabled={!connected || busy || daemon.loading}
+                  onChange={(allowDispatch) => void update({ remote: { allowDispatch } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowApprovals")} desc={t("connection.remoteAllowApprovalsDesc")}>
+                <Switch
+                  checked={remote.allowApprovals}
+                  disabled={!connected || busy || daemon.loading}
+                  onChange={(allowApprovals) => void update({ remote: { allowApprovals } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowGroupRead")} desc={t("connection.remoteAllowGroupReadDesc")}>
+                <Switch
+                  checked={remote.allowGroupRead === true}
+                  disabled={!connected || busy || daemon.loading}
+                  onChange={(allowGroupRead) => void update({ remote: { allowGroupRead } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowGroupDispatch")} desc={t("connection.remoteAllowGroupDispatchDesc")}>
+                <Switch
+                  checked={remote.allowGroupDispatch === true}
+                  disabled={!connected || busy || daemon.loading || !remote.allowGroupRead || !remote.allowDispatch}
+                  onChange={(allowGroupDispatch) => void update({ remote: { allowGroupDispatch } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowGroupDecisions")} desc={t("connection.remoteAllowGroupDecisionsDesc")}>
+                <Switch
+                  checked={remote.allowGroupDecisions === true}
+                  disabled={!connected || busy || daemon.loading || !remote.allowGroupRead || !remote.allowGroupDispatch || !remote.allowDispatch || !remote.allowApprovals}
+                  onChange={(allowGroupDecisions) => void update({ remote: { allowGroupDecisions } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowBotReview")} desc={t("connection.remoteAllowBotReviewDesc")}>
+                <Switch
+                  checked={remote.allowBotReview === true}
+                  disabled={!connected || busy || daemon.loading}
+                  onChange={(allowBotReview) => void update({ remote: { allowBotReview } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowTerminal")} desc={t("connection.remoteAllowTerminalDesc")}>
+                <Switch
+                  checked={remote.allowTerminal}
+                  disabled={!connected || busy || daemon.loading || remote.allowedProjects.length > 0}
+                  onChange={(allowTerminal) => void update({ remote: { allowTerminal } })}
+                />
+              </Row>
+              <Row label={t("connection.remoteAllowedProjects")} desc={t("connection.remoteAllowedProjectsDesc")} stacked>
+                <StringList
+                  items={remote.allowedProjects}
+                  placeholder="/Users/me/projects/demo"
+                  disabled={!connected || busy || daemon.loading}
+                  onChange={(allowedProjects) => void update({ remote: { allowedProjects } })}
+                />
+              </Row>
+              <Note>{t("connection.remoteE2eNote")}</Note>
+            </Card>
+          ) : <Note>{en ? "Enable remote access in Device pairing to manage permissions." : "在「设备配对」中启用远程操作后，可在这里管理权限。"}</Note>}
+        </SettingsTab>
+        <SettingsTab value="power" label={t("connection.power")}>
+          <Card title={t("connection.keepAwake")}>
+            <Row label={t("connection.keepAwakeAlways")} desc={t("connection.keepAwakeAlwaysDesc")}>
+              <Switch
+                checked={daemon.settings.connection.keepAwakeAlways}
+                disabled={!connected || busy || daemon.loading}
+                onChange={(keepAwakeAlways) => void update({ connection: { keepAwakeAlways } })}
               />
             </Row>
-          ))}
-        </Card>
-      )}
-
-      {remote.enabled && (
-        <Card title={t("connection.remoteScope")}>
-          <Row label={t("connection.remoteAllowDispatch")} desc={t("connection.remoteAllowDispatchDesc")}>
-            <Switch
-              checked={remote.allowDispatch}
-              disabled={!connected || busy || daemon.loading}
-              onChange={(allowDispatch) => void update({ remote: { allowDispatch } })}
-            />
-          </Row>
-          <Row label={t("connection.remoteAllowApprovals")} desc={t("connection.remoteAllowApprovalsDesc")}>
-            <Switch
-              checked={remote.allowApprovals}
-              disabled={!connected || busy || daemon.loading}
-              onChange={(allowApprovals) => void update({ remote: { allowApprovals } })}
-            />
-          </Row>
-          <Row label={t("connection.remoteAllowBotReview")} desc={t("connection.remoteAllowBotReviewDesc")}>
-            <Switch
-              checked={remote.allowBotReview === true}
-              disabled={!connected || busy || daemon.loading}
-              onChange={(allowBotReview) => void update({ remote: { allowBotReview } })}
-            />
-          </Row>
-          <Row label={t("connection.remoteAllowTerminal")} desc={t("connection.remoteAllowTerminalDesc")}>
-            <Switch
-              checked={remote.allowTerminal}
-              disabled={!connected || busy || daemon.loading}
-              onChange={(allowTerminal) => void update({ remote: { allowTerminal } })}
-            />
-          </Row>
-          <Row label={t("connection.remoteAllowedProjects")} desc={t("connection.remoteAllowedProjectsDesc")} stacked>
-            <StringList
-              items={remote.allowedProjects}
-              placeholder="/Users/me/projects/demo"
-              disabled={!connected || busy || daemon.loading}
-              onChange={(allowedProjects) => void update({ remote: { allowedProjects } })}
-            />
-          </Row>
-          <Note>{t("connection.remoteE2eNote")}</Note>
-        </Card>
-      )}
+          </Card>
+        </SettingsTab>
+      </SettingsTabs>
     </div>
   );
 }

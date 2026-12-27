@@ -9,7 +9,7 @@ import {
   type TaskTurnIntent
 } from "../prompt-intent.js";
 import type { TaskModelSelection } from "../agent/contracts.js";
-import { NO_DELEGATION } from "../step-controls.js";
+import { NO_DELEGATION } from "../tool-policy.js";
 import type { DagEngineHooks } from "./contracts.js";
 import type { WorkflowServices } from "./services.js";
 import { describeRoots, GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";

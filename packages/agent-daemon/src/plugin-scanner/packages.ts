@@ -132,7 +132,7 @@ export async function scanPackageRoot(
   let raw: unknown;
   let rawText = "";
   let size = 0;
-  let isDsh = Boolean(options.dsh);
+  let isDsh = Boolean(options.dsh) || primaryPath === dshJsonPath;
 
   if (options.explicitManifestFile) {
     if (json && isRecord(json.value)) {
@@ -178,7 +178,11 @@ export async function scanPackageRoot(
   }
   if (!isRecord(raw)) return;
 
-  const meta = parseDeclaredPackage(raw, isDsh);
+  const plainPackage = primaryPath === packageJsonPath && !isDsh && !isRecord(raw.plugin)
+    && !stringArray(raw.kinds).length && !stringArray(raw.provides).length && !isRecord(raw.dsh)
+    && !stringArray(raw.inject).length && !raw.runtime;
+  const declaration = isRecord(raw.plugin) ? { ...raw, ...raw.plugin } : raw;
+  const meta = parseDeclaredPackage(declaration, isDsh);
   if (!meta) return;
   const scripts = safeScripts(raw.scripts);
   for (const lifecycle of ["preinstall", "install", "postinstall", "prepare"]) {
@@ -202,6 +206,17 @@ export async function scanPackageRoot(
   if (meta.homepage) manifestExtra.homepage = meta.homepage;
 
   try {
+    // The registry is visible to the desktop and diagnostics. Only persist a public endpoint.
+    const optionsRaw = declaration.providerOptions;
+    let providerOptions: { baseUrl: string } | undefined;
+    if (meta.kinds.includes("model-provider") && isRecord(optionsRaw) && optionsRaw.baseUrl !== undefined) {
+      const url = new URL(String(optionsRaw.baseUrl));
+      if (url.protocol !== "https:" || url.search || url.hash || url.username || url.password ||
+        !meta.permissions.some(p => p.permission === "network" && p.hosts?.includes(url.host))) {
+        throw new Error("Provider 必须声明 HTTPS 公开端点和对应的精确网络权限");
+      }
+      providerOptions = { baseUrl: url.href };
+    }
     const compatibility = meta.dsh || meta.kinds.includes("dsh-plugin")
       ? analyzeDshCompatibility({
           name: meta.name,
@@ -234,7 +249,10 @@ export async function scanPackageRoot(
       fingerprintMaterial: { type: "package-metadata", packageDirectory, size, raw: rawText },
       now,
       inferred: meta.inferred,
-      compatibility,
+      compatibility: plainPackage ? {
+        status: "incompatible", supportedServices: [], missingServices: [], unsupportedApis: [],
+        reason: "普通 npm 包缺少 Ocira 插件声明。MCP 服务请通过 Bot 的 MCP 配置接入。"
+      } : compatibility,
       metadata: {
         packageDirectory,
         manifestPath: primaryPath,
@@ -242,6 +260,7 @@ export async function scanPackageRoot(
         ...(options.dsh ? { dshDirectory: true } : {}),
         lifecycleScriptsPresent: scripts,
         entryExecuted: false,
+        ...(providerOptions ? { providerOptions } : {}),
         dependencies: isRecord(raw.dependencies) ? Object.keys(raw.dependencies).sort() : [],
         ...(isRecord(raw.dsh) ? {
           dsh: {

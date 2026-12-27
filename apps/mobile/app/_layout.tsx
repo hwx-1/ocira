@@ -1,7 +1,7 @@
-import { Stack, useRootNavigationState, useRouter, useSegments } from "expo-router";
+import { useRootNavigationState, useRouter, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, View } from "react-native";
+import { ActivityIndicator, Platform, View } from "react-native";
 import * as Notifications from "expo-notifications";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { routeNotificationData } from "@/lib/notification-navigation";
@@ -9,7 +9,7 @@ import { PermissionSheet } from "@/components/PermissionSheet";
 import { WelcomeOverlay } from "@/components/WelcomeOverlay";
 import { dismissWelcome, INITIAL_WELCOME, syncWelcomeAccount } from "@/lib/welcome-transition";
 import { HistoryDrawer } from "@/components/HistoryDrawer";
-import { useReducedMotion } from "@/components/ui";
+import { Routes } from "@/navigation/Routes";
 import { ChatProvider } from "@/state/chat";
 import { DrawerProvider } from "@/state/drawer";
 import { RemoteProvider } from "@/state/remote";
@@ -36,7 +36,6 @@ export default function RootLayout() {
 
 function RootNavigator() {
   const { theme } = useTheme();
-  const reducedMotion = useReducedMotion();
   const { ready, session } = useSession();
   const segments = useSegments();
   const router = useRouter();
@@ -52,7 +51,7 @@ function RootNavigator() {
 
   // 登录门禁：未登录只放行 /login，登录后回到主界面
   useEffect(() => {
-    if (!ready || !rootKey) return;
+    if (Platform.OS === "ios" || !ready || !rootKey) return;
     if (!session && !onLogin) router.replace("/login");
     else if (session && onLogin) router.replace("/");
   }, [ready, rootKey, session, onLogin, router]);
@@ -99,11 +98,7 @@ function RootNavigator() {
       <View style={{ flex: 1 }} accessibilityElementsHidden={showingWelcome}
         importantForAccessibility={showingWelcome ? "no-hide-descendants" : "auto"}
         pointerEvents={showingWelcome ? "none" : "auto"}>
-        <Stack screenOptions={{
-          headerShown: false,
-          animation: reducedMotion ? "none" : "default",
-          contentStyle: { backgroundColor: theme.bg }
-        }} />
+        <Routes />
         {session ? <>
           <HistoryDrawer />
           <PermissionSheet />

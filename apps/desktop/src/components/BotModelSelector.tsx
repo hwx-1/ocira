@@ -50,6 +50,7 @@ export interface BotModelSelectorProps {
   onReasoningEffortChange?: (effort: ReasoningEffort) => void;
   /** 触发器样式：field = 表单下拉框（新建/设置页），compact = 聊天栏紧凑触发器 */
   variant?: "field" | "compact";
+  separateEffort?: boolean;
   disabled?: boolean;
   align?: "left" | "right";
   className?: string;
@@ -82,13 +83,19 @@ interface ModelEntry {
 
 const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; zh: string; en: string }> = [
   { id: "default", zh: "默认", en: "Default" },
-  { id: "minimal", zh: "Minimal", en: "Minimal" },
-  { id: "low", zh: "Low", en: "Low" },
-  { id: "medium", zh: "Medium", en: "Medium" },
-  { id: "high", zh: "High", en: "High" },
-  { id: "xhigh", zh: "XHigh", en: "XHigh" },
-  { id: "max", zh: "Max", en: "Max" }
+  { id: "minimal", zh: "最低", en: "Minimal" },
+  { id: "low", zh: "低", en: "Low" },
+  { id: "medium", zh: "中", en: "Medium" },
+  { id: "high", zh: "高", en: "High" },
+  { id: "xhigh", zh: "超高", en: "XHigh" },
+  { id: "max", zh: "最高", en: "Max" }
 ];
+
+export function botEffortLabel(id: ReasoningEffort, isEn: boolean) {
+  const option = EFFORT_OPTIONS.find(item => item.id === id);
+  if (!option) return id;
+  return isEn ? option.en : option.zh;
+}
 
 /** 轻量级前端缓存，避免多个 BotModelSelector 实例重复触发 local.scanAgents */
 let cachedLocalScan: { data: LocalScanResult; at: number } | null = null;
@@ -121,6 +128,7 @@ export function BotModelSelector({
   reasoningEffort = "default",
   onReasoningEffortChange,
   variant = "field",
+  separateEffort = false,
   disabled = false,
   align = "left",
   className = ""
@@ -572,7 +580,7 @@ export function BotModelSelector({
   // Keep the reset action available when an endpoint changed under a saved Bot.
   const staleEffort = !supported.some(({ id }) => id === reasoningEffort);
   const effortSuffix = staleEffort ? (isEn ? " · Reset effort" : " · 请重置档位")
-    : reasoningEffort !== "default" ? ` · ${supported.find((e) => e.id === reasoningEffort)?.en}` : "";
+    : reasoningEffort !== "default" ? ` · ${botEffortLabel(reasoningEffort, isEn)}` : "";
 
   const renderModel = (group: ProviderGroup, item: ModelEntry) => {
     const selected = value === item.logicalModelId;
@@ -773,7 +781,7 @@ export function BotModelSelector({
           </div>
 
           {/* Always scope options to the selected model, not the group being browsed. */}
-          {(supported.length > 1 || staleEffort) && onReasoningEffortChange && (
+          {!separateEffort && (supported.length > 1 || staleEffort) && onReasoningEffortChange && (
             <div className="flex w-[124px] shrink-0 flex-col bg-subtle/30 px-1.5 py-2">
               <div className="px-2 pb-1.5 text-[11px] font-medium text-fg-faint">
                 {isEn ? "Reasoning" : "推理强度"}
@@ -837,6 +845,15 @@ export function BotModelSelector({
         </span>
         <ChevronDown size={13} className={`shrink-0 text-fg-faint transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
+      {separateEffort && onReasoningEffortChange && <label className="min-w-0">
+        <span className="mb-1.5 block text-[13px] font-medium">{isEn ? "Reasoning effort" : "推理强度"}</span>
+        <select className="oc-field w-full" value={reasoningEffort}
+          disabled={disabled || Boolean(importingKey) || (supported.length === 1 && !staleEffort)}
+          onChange={e => onReasoningEffortChange(e.target.value as ReasoningEffort)}>
+          {staleEffort && <option disabled value={reasoningEffort}>{isEn ? "Reset effort" : "请重置档位"}</option>}
+          {supported.map(opt => <option key={opt.id} value={opt.id}>{isEn ? opt.en : opt.zh}</option>)}
+        </select>
+      </label>}
       {popoverNode}
     </>
   );

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { BotReviewAttemptIdSchema, TaskModelChoiceSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
+import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
@@ -19,6 +20,7 @@ import { engineSettings } from "../../system/settings.js";
 import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
+import { commitTaskTurn, requireTaskTurn } from "./task-turn-target.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
 
 export class TaskCommands {
@@ -31,10 +33,12 @@ export class TaskCommands {
   ) {}
 
   readonly routes: TaskRoutes = {
-    "task.start": async ({ params, remote, stdio, clientOwner, reply }) => {
+    "task.start": async ({ params, connection, admission: online, remote, stdio, clientOwner, reply }) => {
+      const admission = online ?? admissions.get(connection);
       const taskId = `task_${randomUUID().slice(0, 8)}`;
       const owner = clientOwner();
-      const prompt = String(params.prompt || "");
+      if (params.prompt !== undefined && typeof params.prompt !== "string") throw new Error("任务指令必须是文本");
+      const prompt = params.prompt ?? "";
       const summonedBot = params.botId ? this.host.requireBot(String(params.botId)) : undefined;
       if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
       const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
@@ -67,33 +71,36 @@ export class TaskCommands {
         }
       }
 
-      // 计划批准任务的工作树延迟到批准后创建；普通任务保持原有“先建工作树再落任务”行为。
+      // Idempotent commands materialize worktrees in TaskPreparation, after durable admission.
       const requirePlanApproval = params.requirePlanApproval === true || summonedBot?.approval_mode === "manual";
       let worktree: WorktreeInfo | null = null;
-      if (isolation === "worktree" && !requirePlanApproval) {
+      if (isolation === "worktree" && !requirePlanApproval && !admission) {
         worktree = createWorktree(workspace, taskId);
       }
       const initialTitle = simplifyTaskTitle(prompt) || undefined;
-      daemonDb.createTask({
-        id: taskId,
-        prompt,
-        title: initialTitle,
-        status: "queued",
-        workspacePath: workspace,
-        extraRoots,
-        isolation,
-        worktreePath: worktree?.worktreePath,
-        branchName: worktree?.branch,
-        baseRef: worktree?.baseRef,
-        worktreeState: worktree ? "active" : undefined,
-        attachmentIds,
-        expertId,
-        botId: summonedBot?.id,
-        requirePlanApproval,
-        execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection,
-          desktopOwner: owner, disableDocumentOutput: remote }
+      daemonDb.transaction(() => {
+        daemonDb.createTask({
+          id: taskId,
+          prompt,
+          title: initialTitle,
+          status: "queued",
+          workspacePath: workspace,
+          extraRoots,
+          isolation,
+          worktreePath: worktree?.worktreePath,
+          branchName: worktree?.branch,
+          baseRef: worktree?.baseRef,
+          worktreeState: worktree ? "active" : undefined,
+          attachmentIds,
+          expertId,
+          botId: summonedBot?.id,
+          requirePlanApproval,
+          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection,
+            desktopOwner: owner, disableDocumentOutput: remote }
+        });
+        daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
+        admission?.accept({ taskId, status: "queued", round: 1 });
       });
-      daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
       if (worktree) {
         this.host.broadcast({
           type: "worktree.created",
@@ -116,7 +123,8 @@ export class TaskCommands {
         modelName: modelSelection?.displayName, modelSource: modelSelection?.source
       });
     },
-    "task.followUp": async ({ params, remote, stdio, clientOwner, reply }) => {
+    "task.followUp": async ({ params, connection, admission: online, remote, stdio, clientOwner, reply }) => {
+      const admission = online ?? admissions.get(connection);
       const taskId = String(params.taskId || "");
       const followUpAttachmentIds = parseTaskAttachmentIds(params.attachmentIds);
       if (remote && requireAttachments(followUpAttachmentIds).some((row) => !isImageAttachment(row))) {
@@ -127,7 +135,7 @@ export class TaskCommands {
       const returnAttemptId = params.returnAttemptId === undefined ? undefined : BotReviewAttemptIdSchema.parse(params.returnAttemptId);
       if (returnAttemptId && !task.workerId) throw new Error("任务与退回记录不匹配，请刷新后核对");
       // A card reply is never queued as a new instruction, and cannot change agent, tools or model.
-      if (params.inputReply !== undefined && Object.keys(params).some(k => k !== "taskId" && k !== "inputReply")) {
+      if (params.inputReply !== undefined && Object.keys(params).some(k => k !== "taskId" && k !== "inputReply" && k !== "requestId")) {
         throw new Error("请单独提交本轮回答");
       }
       const input = params.inputReply !== undefined ? this.tasks.followUps.requirePendingInput(taskId, params.inputReply) : undefined;
@@ -139,10 +147,10 @@ export class TaskCommands {
         const forwarded = await this.host.instructWorker(task.workerId, {
           desktopOwner: clientOwner(),
           prompt,
-          followUpTaskId: task.id,
+          followUpTaskId: task.id, admission,
           returnAttemptId,
           source: "user",
-          requestId: params.requestId ? String(params.requestId) : null,
+          requestId: admission?.requestKey ?? (params.requestId ? String(params.requestId) : null),
           expertId: params.expertId ? String(params.expertId) : undefined,
           attachmentIds: followUpAttachmentIds,
           modelChoice: params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined
@@ -185,10 +193,14 @@ export class TaskCommands {
         }
         const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
         const attachmentIds = followUpAttachmentIds;
-        const queued = daemonDb.enqueueFollowUp(taskId, {
-          prompt, expertId, attachmentIds, modelChoice: choice,
-          context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || remote || override
-            ? { guidanceOwner, desktopOwner, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: remote, modelSelection: override } : undefined
+        const queued = daemonDb.transaction(() => {
+          const queued = daemonDb.enqueueFollowUp(taskId, {
+            prompt, expertId, attachmentIds, modelChoice: choice,
+            context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || remote || override
+              ? { guidanceOwner, desktopOwner, skillIds, summonedBotId: summonedBot?.id, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: remote, modelSelection: override } : undefined
+          });
+          admission?.accept({ taskId, queued: true, followUpId: queued.id });
+          return queued;
         });
         // A different model, Bot or desktop source needs a separate turn.
         const steered = followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0
@@ -219,18 +231,26 @@ export class TaskCommands {
       const { modelChoice, modelSelection } = await followUpRoute(
         previous, attachmentIds, choice, override
       );
+      // A recall preserves round numbers. Never reuse its old task.prompt after an async route.
+      if (!input && previous?.prompt !== daemonDb.getTaskRound(taskId, task.round)?.prompt) {
+        throw new Error("对话已更新，请刷新后重试");
+      }
       // A different client may have answered, cancelled or rewritten this same round during routing.
       if (input) this.tasks.followUps.requirePendingInput(taskId, params.inputReply);
       const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, prompt, task.round + 1, {
         botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt
       });
-      const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-        prompt: effectivePrompt, rawPrompt: prompt, turnIntent: input ? "default" : turnIntent,
-        expertId, attachmentIds, modelChoice, modelSelection,
-        desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
-        disableDocumentOutput: remote || Boolean(input && previous?.disableDocumentOutput)
+      const round = daemonDb.transaction(() => {
+        const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
+          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: input ? "default" : turnIntent,
+          expertId, attachmentIds, modelChoice, modelSelection,
+          desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
+          disableDocumentOutput: remote || Boolean(input && previous?.disableDocumentOutput)
+        });
+        daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
+        admission?.accept({ taskId, status: "queued", round });
+        return round;
       });
-      daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
       if (input && task.workerId) {
         // Resume the waiting worker before (not in place of) older queued instructions.
         const workerId = task.workerId;
@@ -262,63 +282,70 @@ export class TaskCommands {
         taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
       });
     },
-    "task.editTurn": ({ params, remote, clientOwner, reply }) => {
-      const taskId = String(params.taskId || "");
-      const prompt = String(params.prompt || "").trim();
-      const round = Number(params.round);
+    "task.editTurn": async ({ params, remote, clientOwner, reply }) => {
+      const { task, taskId, round, boundary, previous } = requireTaskTurn(params);
+      const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
       if (!prompt) throw new Error("编辑内容不能为空");
-      if (!Number.isInteger(round) || round < 1) throw new Error("轮次非法");
-      const task = daemonDb.getTask(taskId);
-      if (!task) throw new Error(`任务不存在: ${taskId}`);
-      if (this.tasks.state.isBusy(taskId) ||
-          task.status === "running" || task.status === "queued") {
-        throw new Error("任务执行中，请等待本轮结束后再编辑");
-      }
-      if (round > task.round) throw new Error("该轮对话已不存在，请刷新后重试");
-      if (task.workerId) throw new Error("该任务由 Worker 驱动，暂不支持覆盖编辑");
+      const assertIdle = (current: typeof task) => {
+        if (this.tasks.state.isBusy(taskId) || current.status === "running" || current.status === "queued") {
+          throw new Error("任务执行中，请等待本轮结束后再编辑");
+        }
+        if (current.worktreePath !== task.worktreePath || current.worktreeState !== task.worktreeState) {
+          throw new Error("工作树已更新，请刷新后重试");
+        }
+      };
+      assertIdle(task);
       if (task.isolation === "worktree" && task.worktreeState === "discarded") {
         throw new Error("该任务的隔离工作树已丢弃，无法重新执行");
       }
       if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
         throw new Error("隔离工作树目录已不存在（可能被手动清理），无法重新执行");
       }
-      if (daemonDb.countQueuedFollowUps(taskId) > 0) {
-        throw new Error("还有排队中的追问，请先发送或撤回后再编辑");
-      }
-      const previous = daemonDb.getTaskRound(taskId, round);
-      if (!previous) throw new Error("找不到该轮对话记录，请刷新后重试");
-      const boundary = round > 1 ? daemonDb.followUpBoundary(taskId, round) : 0;
-      if (boundary === undefined) throw new Error("找不到该轮对话起点，请刷新后重试");
+      const guidanceOwner = clientOwner();
       const attachmentIds = parseTaskAttachmentIds(params.attachmentIds ?? previous.attachmentIds);
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
-      const expertId = params.expertId ? String(params.expertId) : previous.expertId;
+      const { modelChoice, modelSelection } = await followUpRoute(previous, attachmentIds);
+      assertIdle(requireTaskTurn(params).task);
+      requireAttachments(attachmentIds);
+      if (clientOwner() !== guidanceOwner) throw new Error("账号已切换，请重新打开项目");
+      const summonedBotId = previous.summonedBotId ?? (round === 1 ? task.botId ?? undefined : undefined);
+      const bot = summonedBotId ? this.host.requireBot(summonedBotId) : undefined;
+      if (bot && !bot.enabled) throw new Error("Bot 已暂停，请先启用");
+      const skillIds = previous.skillIds ?? [];
+      const skillPrompt = requireSummonedSkillsPrompt(skillIds,
+        this.host.localSkillScanOptions({ workspacePath: task.workspacePath, bot })).prompt;
+      const botPrompt = bot && bot.id !== task.botId
+        ? loadBotPrompt(bot, { projectPath: task.workspacePath, includeMemory: false }) : undefined;
+      const expertId = previous.expertId;
       const { prompt: effectivePrompt, turnIntent } = round === 1
-        ? {
-            prompt: `【任务指令】${prompt}`,
-            turnIntent: resolveTurnIntent(prompt, "")
-          }
-        : buildFollowUpContext(task, prompt, round);
-      // 覆盖本轮：删除该轮及之后的事件/对话记录，再用新内容重新执行同一轮。
-      const guidanceOwner = clientOwner();
-      const edited = daemonDb.editTaskTurn(taskId, round, boundary, {
-        desktopOwner: guidanceOwner,
-        prompt: effectivePrompt,
-        rawPrompt: prompt,
-        disableDocumentOutput: remote,
-        turnIntent,
-        expertId,
-        attachmentIds,
-        modelChoice: previous.modelChoice,
-        modelSelection: previous.modelSelection
+        ? { prompt: [skillPrompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n"),
+            turnIntent: resolveTurnIntent(prompt, skillPrompt) }
+        : buildFollowUpContext(task, prompt, round, { skillPrompt, botPrompt });
+      const edited = commitTaskTurn(params, boundary, current => {
+        assertIdle(current.task);
+        return daemonDb.editTaskTurn(taskId, round, boundary, {
+          desktopOwner: previous.desktopOwner === guidanceOwner ? guidanceOwner : undefined,
+          skillIds, summonedBotId,
+          prompt: effectivePrompt,
+          rawPrompt: prompt,
+          disableDocumentOutput: remote || previous.disableDocumentOutput,
+          turnIntent,
+          expertId,
+          attachmentIds,
+          modelChoice,
+          modelSelection
+        });
       });
       this.tasks.dag.clearCollaborators(taskId);
+      modelPool.clearContextSummaries();
+      historySync.poke();
       for (const { event, seq } of edited) this.host.broadcast(event, seq);
       const status = this.tasks.lifecycle.launchTask(
         taskId,
         effectivePrompt,
         task.worktreePath ?? task.workspacePath,
         expertId,
-        previous.modelSelection,
+        modelSelection,
         round,
         attachmentIds,
         task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], { guidanceOwner }

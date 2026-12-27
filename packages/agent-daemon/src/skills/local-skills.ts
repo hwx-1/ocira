@@ -22,6 +22,7 @@ export interface LocalSkillScanOptions {
   projectPaths?: string[];
   /** 已登记的 Plugin V2 记录（提取已启用的插件 Skill） */
   pluginRecords?: PluginRecordView[];
+  excludedSkillFiles?: string[];
   /** 额外扫描的 Bot 专属技能（例如 ~/.myagent/bots/<id>/skills） */
   botSkillsDir?: string;
   botName?: string;
@@ -347,7 +348,7 @@ function walkSkillRoot(
 export function scanLocalSkills(options: LocalSkillScanOptions = {}): LocalSkillView[] {
   const out: LocalSkillView[] = [];
   const visitedDirs = new Set<string>();
-  const seenFiles = new Set<string>();
+  const seenFiles = new Set<string>(options.excludedSkillFiles);
   const seenNames = new Set<string>();
 
   for (const spec of buildSkillRoots(options)) {
@@ -485,6 +486,15 @@ export function buildSummonedSkillsPrompt(
 export function scopedSkillOptions(options: LocalSkillScanOptions): LocalSkillScanOptions {
   return {
     ...options, projectPaths: [],
+    // A disabled or untrusted registry entry cannot be reintroduced through
+    // the same physical SKILL.md in a default directory or an alias.
+    excludedSkillFiles: [...(options.excludedSkillFiles ?? []), ...(options.pluginRecords ?? []).flatMap(record => {
+      if (!record.kinds.includes("skill") || visibleSkillRecord(record, options.workspacePath)) return [];
+      if (record.status === "discovered" && !record.projectPath && record.trusted) return [];
+      const file = record.manifest.metadata.skillFile ?? record.source.manifestPath;
+      const real = typeof file === "string" && file.toLowerCase().endsWith(".md") && safeRealpath(file);
+      return real ? [real] : [];
+    })],
     pluginRecords: options.pluginRecords?.filter(record => visibleSkillRecord(record, options.workspacePath))
   };
 }

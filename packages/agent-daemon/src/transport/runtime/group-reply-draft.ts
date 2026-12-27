@@ -5,14 +5,18 @@ const MAX_SUMMARY = 240;
 
 /** One idle window per Bot, across reconnects and provider fallbacks. A retry
  * notice is not progress. Active reasoning and long answers may keep running. */
-export function watchGroupReply(): { signal: AbortSignal; progress(text: boolean): void; dispose(): void } {
+export function watchGroupReply(maxMs = 180_000): { signal: AbortSignal; progress(text: boolean): void; dispose(): void } {
   const controller = new AbortController();
   const expire = () => controller.abort(new Error("模型长时间没有返回新内容，已停止等待。请重试或切换模型。"));
+  const deadline = setTimeout(() => controller.abort(new Error("本轮讨论已达时限，已停止等待。请重试或切换模型。")), maxMs);
   let timer = setTimeout(expire, 120_000);
   let started = false;
+  const dispose = () => { clearTimeout(timer); clearTimeout(deadline); };
+  controller.signal.addEventListener("abort", dispose, { once: true });
   return {
     signal: controller.signal,
     progress(text: boolean) {
+      if (controller.signal.aborted) return;
       if (text && !started) {
         started = true;
         clearTimeout(timer);
@@ -21,8 +25,32 @@ export function watchGroupReply(): { signal: AbortSignal; progress(text: boolean
         timer.refresh();
       }
     },
-    dispose() { clearTimeout(timer); }
+    dispose
   };
+}
+
+/** An adapter ignoring abort must not retain a turn or publish a late response. */
+export async function* boundedReply<T>(source: AsyncIterable<T>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const iterator = source[Symbol.asyncIterator]();
+  let rejectPending: ((reason: unknown) => void) | undefined;
+  const stop = () => rejectPending?.(signal.reason);
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const part = await new Promise<IteratorResult<T>>((resolve, reject) => {
+        rejectPending = reject;
+        iterator.next().then(resolve, reject);
+      });
+      rejectPending = undefined;
+      if (part.done) return;
+      yield part.value;
+    }
+  } finally {
+    signal.removeEventListener("abort", stop);
+    void iterator.return?.().catch(() => {});
+  }
 }
 
 function splitAnswer(text: string, final: boolean) {

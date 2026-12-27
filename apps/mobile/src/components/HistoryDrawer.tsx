@@ -1,8 +1,10 @@
+import { Orbit } from "./OciraArt";
+import { Compose, Talk } from "./OciraIcons";
 import { useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Animated, Easing, FlatList, Modal, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Animated, Easing, FlatList, Modal, PanResponder, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { ChevronRight, Search, Settings2, SquarePen, X } from "lucide-react-native";
+import { ChevronRight, Search, Settings2, X } from "lucide-react-native";
 import { formatRelativeTime } from "../lib/format";
 import { useChat } from "../state/chat";
 import { userAccountLabel } from "../lib/login-flow";
@@ -12,7 +14,7 @@ import { useSession } from "../state/session";
 import { useTheme } from "../theme/ThemeProvider";
 import { monoFont, motion, pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { CircleButton } from "./ChatChrome";
-import { PressableScale, StatusDot, useReducedMotion } from "./ui";
+import { Appear, PressableScale, StatusDot, useReducedMotion } from "./ui";
 
 /** 只负责快速切换。归档、搜索和管理共用 /chats，不再重复底部导航。 */
 export function HistoryDrawer() {
@@ -34,6 +36,24 @@ export function HistoryDrawer() {
     navigate?.();
   };
   const slide = useRef(new Animated.Value(isOpen ? 1 : 0)).current;
+
+  const swipe = useMemo(() => {
+    const reset = () => {
+      if (reduced) slide.setValue(1);
+      else Animated.spring(slide, { toValue: 1, bounciness: 0, speed: 32, useNativeDriver: true }).start();
+    };
+    return PanResponder.create({
+      onMoveShouldSetPanResponder: (_, g) => isOpen && g.dx < -12 && -g.dx > 1.5 * Math.abs(g.dy),
+      onPanResponderMove: (_, g) => {
+        if (!reduced) slide.setValue(Math.max(0, Math.min(1, 1 + g.dx / panelWidth)));
+      },
+      onPanResponderRelease: (_, g) => {
+        if (g.dx < -panelWidth * .28 || (g.dx < -40 && g.vx < -.75)) closeDrawer();
+        else reset();
+      },
+      onPanResponderTerminate: reset
+    });
+  }, [isOpen, closeDrawer, panelWidth, reduced, slide]);
 
   useEffect(() => {
     if (isOpen) void refresh();
@@ -89,11 +109,15 @@ export function HistoryDrawer() {
           <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={closeDrawer} />
         </Animated.View>
         <Animated.View
+          {...swipe.panHandlers}
           accessibilityViewIsModal
           style={[
             styles.panel,
             {
               width: panelWidth,
+              ...(Platform.OS === "ios" && {
+                borderTopRightRadius: 32, borderBottomRightRadius: 32, borderCurve: "continuous", overflow: "hidden"
+              }),
               backgroundColor: theme.bgSidebar,
               borderRightColor: theme.border,
               paddingLeft: spacing.l + insets.left,
@@ -104,14 +128,12 @@ export function HistoryDrawer() {
           ]}
         >
           <View style={styles.header}>
-            <View style={styles.brand}>
-              <View style={[styles.brandBadge, { backgroundColor: theme.accent }]}>
-                <Text style={[styles.brandLetter, { color: theme.accentContrast }]}>O</Text>
-              </View>
+            <Appear key={String(isOpen)} offset={-6} style={styles.brand}>
+              <Orbit size={42} />
               <Text accessibilityRole="header" style={[styles.heading, { color: theme.text }]}>对话</Text>
-            </View>
+            </Appear>
             <View style={styles.headerActions}>
-              <CircleButton flat icon={SquarePen} label="新建对话" onPress={() => openConversation(null)} />
+              <CircleButton flat icon={Compose} label="新建对话" onPress={() => openConversation(null)} />
               <CircleButton flat icon={X} label="关闭侧栏" onPress={closeDrawer} />
             </View>
           </View>
@@ -120,7 +142,7 @@ export function HistoryDrawer() {
             accessibilityLabel="搜索对话"
             onPress={() => openHistory(true)}
             scaleTo={pressScale.subtle}
-            style={[styles.search, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
+            style={[styles.search, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
           >
             <Search size={16} color={theme.textSecondary} strokeWidth={1.8} />
             <Text style={[typeScale.callout, { color: theme.textSecondary }]}>搜索对话</Text>
@@ -131,7 +153,7 @@ export function HistoryDrawer() {
               accessibilityLabel={`桌面设备 ${active.hostName}，${peerOnline ? "在线" : "离线"}`}
               onPress={() => leave(() => router.navigate("/(tabs)/tasks"))}
               scaleTo={pressScale.subtle}
-              style={[styles.deviceBadge, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
+              style={[styles.deviceBadge, { backgroundColor: theme.accentSoft, borderColor: theme.border }]}
             >
               <StatusDot color={peerOnline ? theme.green : theme.textTertiary} pulse={peerOnline} size={7} />
               <Text style={[styles.deviceName, { color: theme.text }]} numberOfLines={1}>{active.hostName}</Text>
@@ -160,9 +182,10 @@ export function HistoryDrawer() {
                   scaleTo={pressScale.subtle}
                   style={(pressed) => [
                     styles.row,
-                    { backgroundColor: selected ? theme.bgActive : pressed ? theme.bgHover : "transparent" }
+                    { backgroundColor: selected ? theme.accentSoft : pressed ? theme.bgHover : "transparent" }
                   ]}
                 >
+                  <Talk size={18} color={selected ? theme.accent : theme.textSecondary} />
                   <Text style={[styles.title, { color: theme.text, fontWeight: selected ? "600" : "400" }]} numberOfLines={1}>
                     {title}
                   </Text>
@@ -220,6 +243,7 @@ const styles = StyleSheet.create({
   panel: {
     flex: 1,
     paddingRight: spacing.l,
+    borderTopRightRadius: 28, borderBottomRightRadius: 28, overflow: "hidden",
     borderRightWidth: StyleSheet.hairlineWidth
   },
   header: {
@@ -234,18 +258,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: spacing.s
   },
-  brandBadge: {
-    width: 26,
-    height: 26,
-    borderRadius: 7,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  brandLetter: {
-    fontSize: 13,
-    fontWeight: "700"
-  },
-  heading: { ...typeScale.headline },
+  heading: { ...typeScale.title },
   headerActions: {
     flexDirection: "row",
     alignItems: "center"
@@ -254,7 +267,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.s,
-    minHeight: 42,
+    minHeight: 48,
     borderRadius: radius.m,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: spacing.m,

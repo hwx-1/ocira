@@ -1,0 +1,7 @@
+.gc-app-rail { border-right: 1px solid var(--border); overflow-y: auto; }
+.gc-app-rail .oc-sidebar-tools { display: flex; flex-direction: column; align-items: center; }
+.gc-app-rail button { justify-content: center; height: 39px; padding: 0; }
+.gc-app-rail button > span:nth-child(2) { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+.gc-app-rail svg { width: 18px; height: 18px; }
+.gc-app-rail button[aria-current] { background: color-mix(in srgb, var(--blue) 12%, var(--bg-main)); }
+.gc-app-rail button[aria-current] svg { color: var(--blue); }

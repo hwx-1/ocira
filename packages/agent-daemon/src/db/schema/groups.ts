@@ -10,6 +10,15 @@ export const groupTables = `
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS group_plans (
+        source_id INTEGER PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        coordinator_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        review_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_plans ON group_plans(group_id,source_id);
       CREATE TABLE IF NOT EXISTS group_members (
         group_id TEXT NOT NULL,
         bot_id TEXT NOT NULL,
@@ -42,6 +51,9 @@ export const groupTables = `
 
 export function migrateGroups(db: Database.Database) {
   const groupCols = db.prepare("PRAGMA table_info(groups)").all() as { name: string }[];
+  if (!groupCols.some(c => c.name === "coordinator_id")) {
+    db.exec("ALTER TABLE groups ADD COLUMN coordinator_id TEXT");
+  }
   if (!groupCols.some((c) => c.name === "group_soul")) {
     db.exec("ALTER TABLE groups ADD COLUMN group_soul TEXT NOT NULL DEFAULT ''");
   }

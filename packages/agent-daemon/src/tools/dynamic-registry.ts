@@ -1,9 +1,15 @@
+import { toModelFunctionName } from "./identity.js";
 import type { ToolTrace } from "./trace.js";
 import type { z } from "zod";
 import type { CoreTool } from "ai";
 import { DynamicToolIdSchema, type SystemToolName } from "@myagent/protocol-sdk/plugin-kernel";
 
-export type DynamicToolContext = ToolTrace & { taskId: string; abortSignal?: AbortSignal };
+/** Never serialize the live task catalog into IPC, audit fields or MCP arguments. */
+export type PluginExecution = ToolTrace & {
+  abortSignal?: AbortSignal;
+  getTools?: () => Record<string, CoreTool>;
+};
+export type DynamicToolContext = PluginExecution & { taskId: string };
 
 export interface DynamicToolDefinition {
   id: string;
@@ -24,6 +30,23 @@ export class DynamicToolRegistry {
     if (!parsed.success) throw new Error(`非法动态工具 ID: ${tool.id}`);
     if (this.tools.has(tool.id)) throw new Error(`动态工具已存在: ${tool.id}`);
     this.tools.set(tool.id, tool);
+  }
+
+  /** Stage the entire registration, including model-name collisions, before replacing anything. */
+  public replace(pluginId: string, definitions: DynamicToolDefinition[]): void {
+    const next = new DynamicToolRegistry();
+    for (const item of this.tools.values()) if (item.pluginId !== pluginId) next.register(item);
+    for (const item of definitions) {
+      if (item.pluginId !== pluginId) throw new Error("工具来源与注册插件不一致");
+      next.register(item);
+    }
+    const names = new Set<string>();
+    for (const key of next.tools.keys()) {
+      const name = toModelFunctionName(key);
+      if (names.has(name)) throw new Error("模型工具名冲突: " + name);
+      names.add(name);
+    }
+    this.tools = next.tools;
   }
 
   public unregisterByPlugin(pluginId: string): void {
@@ -51,10 +74,10 @@ export class DynamicToolRegistry {
     return resolved;
   }
 
-  public toCoreTools(taskId: string, abortSignal?: AbortSignal, trace: ToolTrace = {}): Record<string, CoreTool> {
+  public toCoreTools(taskId: string, abortSignal?: AbortSignal, trace: ToolTrace = {}, getTools?: PluginExecution["getTools"]): Record<string, CoreTool> {
     const result: Record<string, CoreTool> = {};
     for (const definition of this.list()) {
-      const modelName = definition.id.replaceAll(".", "_").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 160);
+      const modelName = toModelFunctionName(definition.id);
       if (result[modelName]) throw new Error(`模型工具名冲突: ${modelName}`);
       result[modelName] = {
         description: definition.description.slice(0, 2000),
@@ -64,7 +87,7 @@ export class DynamicToolRegistry {
           const signal = abortSignal && callSignal && callSignal !== abortSignal
             ? AbortSignal.any([abortSignal, callSignal]) : callSignal ?? abortSignal;
           signal?.throwIfAborted();
-          return definition.execute(args, { ...trace, taskId, toolCallId: options?.toolCallId, abortSignal: signal });
+          return definition.execute(args, { ...trace, ...(definition.source === "plugin" && getTools ? { getTools } : {}), taskId, toolCallId: options?.toolCallId, abortSignal: signal });
         }
       } as CoreTool;
     }

@@ -6,6 +6,7 @@ import { setLanguage } from "../../../lib/i18n";
 import { SettingsProvider, type SettingsContextValue } from "../context";
 import {
   buildEnableConfirmation,
+  decidePluginPermission,
   canRestartPlugin,
   exportPluginDiagnostics,
   PluginCenter,
@@ -13,6 +14,7 @@ import {
   PluginDiagnosticNotes,
   installLocalPlugin,
   installNpmPlugin,
+  installedRecord,
   removePluginWithConfirmation,
   PluginRuntimeError,
   PluginStatusBadge,
@@ -71,6 +73,8 @@ describe("插件安装确认", () => {
     const request = vi.fn().mockResolvedValue({});
     const input = {
       packageName: "@scope/plugin",
+      mcpBin: "demo",
+      registry: "https://registry.npmjs.org",
       version: "1.2.3",
       expectedIntegrity: "sha512-verified",
       confirmed: false
@@ -83,6 +87,8 @@ describe("插件安装确认", () => {
     expect(request).toHaveBeenCalledWith("pluginV2.install", {
       sourceType: "npm",
       packageName: "@scope/plugin",
+      mcpBin: "demo",
+      registry: "https://registry.npmjs.org",
       version: "1.2.3",
       expectedIntegrity: "sha512-verified",
       confirmSource: true,
@@ -97,6 +103,12 @@ describe("高风险权限确认与运行时状态", () => {
     { permission: "file.write", paths: ["/Users/me/project/.plugin-data"] },
     { permission: "env.read", envKeys: ["PLUGIN_API_TOKEN"] }
   ];
+
+  it("启用远程 MCP 时展示目标主机", () => {
+    const plugin = makePlugin([{ permission: "network", hosts: ["localhost:3845"] }]);
+    plugin.manifest.kinds = ["mcp-server"];
+    expect(buildEnableConfirmation(plugin)).toContain("localhost:3845");
+  });
 
   it("确认文案展示真实 command/path/env；取消不启用，确认后 approvePermissions:true", async () => {
     const plugin = makePlugin(permissions);
@@ -208,7 +220,7 @@ describe("故障状态与诊断导出", () => {
 });
 
 describe("插件中心安装表单", () => {
-  it("首屏提供分开的本地和 npm 确认框，默认未勾选", () => {
+  it("npm 版本摘要解析前不显示确认及下载入口", () => {
     const settings = { connected: true } as SettingsContextValue;
     const html = renderToStaticMarkup(
       <SettingsProvider value={settings}>
@@ -219,8 +231,9 @@ describe("插件中心安装表单", () => {
     expect(html).toContain("我已核对来源、版本和权限，确认安装");
     expect(html).toContain("导入文件夹");
     expect(html).toContain("选择 zip");
-    expect(html).toContain("下载并安装指定版本");
-    expect(html.match(/type="checkbox"/g)).toHaveLength(2);
+    expect(html).toContain("获取版本与摘要");
+    expect(html).not.toContain("下载并安装指定版本");
+    expect(html.match(/type="checkbox"/g)).toHaveLength(1);
     expect(html).not.toMatch(/type="checkbox"[^>]*\schecked(?:=|\s|\/>)/);
   });
 });
@@ -240,4 +253,59 @@ it("uninstalls migrated expert packs from the legacy owner instead of the regene
   plugin.manifest.metadata = { legacyPluginId: "expert-pack" };
   await removePluginWithConfirmation(plugin, () => true, request);
   expect(request).toHaveBeenCalledWith("plugin.uninstall", { pluginId: "expert-pack" });
+});
+
+describe("两个插件入口使用相同的登记回执和授权", () => {
+  it("拒绝空或多条安装回执", () => {
+    const plugin = makePlugin();
+    expect(() => installedRecord({ scanned: [] })).toThrow();
+    expect(() => installedRecord({ scanned: [plugin, plugin] })).toThrow();
+    expect(installedRecord({ scanned: [plugin] })).toBe(plugin);
+  });
+
+  it("告知确切参数和目录，绑定确认版本，并显示引擎的注册失败", async () => {
+    const plugin = makePlugin([{ permission: "process.spawn", commands: ["node"] }]);
+    plugin.fingerprint = "verified";
+    plugin.manifest.metadata = { command: "node", args: ["my server.js", "--stdio"], cwd: "/demo" };
+    const approval = vi.fn(() => true);
+    const request = vi.fn().mockResolvedValue({ runtimeState: { status: "error", lastError: "registration failed" } });
+    await expect(setPluginEnabledWithConfirmation(plugin, true, approval, request)).rejects.toThrow("registration failed");
+    expect(approval).toHaveBeenCalledWith(expect.stringContaining('["my server.js","--stdio"]'));
+    expect(approval).toHaveBeenCalledWith(expect.stringContaining("/demo"));
+    expect(request).toHaveBeenCalledWith("pluginV2.setEnabled", expect.objectContaining({ fingerprint: "verified" }));
+  });
+
+  it("显式选择卸载并清理受管文件", async () => {
+    const plugin = makePlugin();
+    plugin.manifest.metadata = { managed: true };
+    const request = vi.fn().mockResolvedValue({});
+    await removePluginWithConfirmation(plugin, vi.fn(() => true), request);
+    expect(request).toHaveBeenCalledWith("pluginV2.uninstall", { pluginId: plugin.id, deleteFiles: true });
+  });
+});
+
+it("单项撤销只提交已复核的权限和版本，取消时不发请求", async () => {
+  const plugin = makePlugin([{ permission: "process.spawn", commands: ["node"] }]);
+  plugin.fingerprint = "confirmed-version";
+  const permission = plugin.manifest.permissions[0];
+  const request = vi.fn().mockResolvedValue(undefined);
+  expect(await decidePluginPermission(plugin, permission, "deny", () => false, request)).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  await decidePluginPermission(plugin, permission, "deny", () => true, request);
+  expect(request).toHaveBeenCalledWith("pluginV2.setPermissions", {
+    pluginId: plugin.id, fingerprint: "confirmed-version", permission: "process.spawn", decision: "deny"
+  });
+});
+
+it("异步确认必须等待明确同意，取消不写入授权、信任或卸载", async () => {
+  const plugin = makePlugin([{ permission: "process.spawn", commands: ["node"] }]);
+  plugin.manifest.metadata = { managed: true };
+  const request = vi.fn();
+  const decline = async () => false;
+  await setPluginEnabledWithConfirmation(plugin, true, decline, request);
+  await decidePluginPermission(plugin, plugin.manifest.permissions[0], "allow", decline, request);
+  await removePluginWithConfirmation(plugin, decline, request);
+  expect(request).not.toHaveBeenCalled();
+  await removePluginWithConfirmation(plugin, async () => "keep" as const, request);
+  expect(request).toHaveBeenCalledWith("pluginV2.uninstall", { pluginId: plugin.id, deleteFiles: false });
 });

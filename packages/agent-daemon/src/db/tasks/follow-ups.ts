@@ -1,14 +1,15 @@
 import type Database from "better-sqlite3";
-import type { TaskModelChoice } from "@myagent/protocol-sdk";
+import { MAX_TASK_ATTACHMENTS, type TaskModelChoice } from "@myagent/protocol-sdk";
 import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
 import type { TaskRoundExecution } from "./rounds.js";
 import type { createTranscriptRepository } from "./transcript.js";
 
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
-  context?: Pick<TaskRoundExecution, "desktopOwner"> & { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
+  context?: Pick<TaskRoundExecution, "desktopOwner" | "skillIds" | "summonedBotId"> & { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
     /** Local desktop only. Not derived from prompts or from client-supplied options. */
     guidanceOwner?: string };
+  lastError?: string;
   id: number;
   taskId: string;
   prompt: string;
@@ -19,6 +20,7 @@ export interface QueuedFollowUp {
 }
 
 interface FollowUpRow {
+  last_error: string | null;
   prompt_context: string | null;
   id: number;
   task_id: string;
@@ -36,6 +38,7 @@ export function createFollowUpsRepository(
   function followUpRow(row: FollowUpRow): QueuedFollowUp {
     return {
       context: row.prompt_context ? JSON.parse(row.prompt_context) : undefined,
+      ...(row.last_error && { lastError: row.last_error }),
       id: row.id,
       taskId: row.task_id,
       prompt: row.prompt,
@@ -70,7 +73,7 @@ export function createFollowUpsRepository(
   /** 取出并删除最早的一条排队追问 */
   function shiftQueuedFollowUp(taskId: string): QueuedFollowUp | undefined {
     const row = db.prepare(
-      "SELECT id, task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC LIMIT 1"
+      "SELECT id, task_id, last_error, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC LIMIT 1"
     ).get(taskId) as FollowUpRow | undefined;
     if (!row) return undefined;
     db.prepare("DELETE FROM task_followups WHERE id = ?").run(row.id);
@@ -83,16 +86,20 @@ export function createFollowUpsRepository(
 
   function listQueuedFollowUps(taskId: string): QueuedFollowUp[] {
     const rows = db
-      .prepare("SELECT id, task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC")
+      .prepare("SELECT id, task_id, last_error, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC")
       .all(taskId) as FollowUpRow[];
     return rows.map((row) => followUpRow(row));
   }
 
   function getQueuedFollowUp(taskId: string, id: number): QueuedFollowUp | undefined {
     const row = db
-      .prepare("SELECT id, task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? AND id = ?")
+      .prepare("SELECT id, task_id, last_error, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? AND id = ?")
       .get(taskId, id) as FollowUpRow | undefined;
     return row ? followUpRow(row) : undefined;
+  }
+
+  function markQueuedFollowUpFailed(taskId: string, id: number, error: string) {
+    db.prepare("UPDATE task_followups SET last_error = ? WHERE task_id = ? AND id = ?").run(error, taskId, id);
   }
 
   function updateQueuedFollowUp(taskId: string, id: number, prompt: string): boolean {
@@ -134,7 +141,10 @@ export function createFollowUpsRepository(
         delete context.desktopOwner;
       }
       const mergedPrompt = items.map((item) => item.prompt.trim()).filter(Boolean).join("\n\n");
-      const mergedAttachments = [...new Set(items.flatMap((item) => item.attachmentIds ?? []))].slice(0, 4);
+      const mergedAttachments = [...new Set(items.flatMap((item) => item.attachmentIds ?? []))];
+      if (mergedAttachments.length > MAX_TASK_ATTACHMENTS) {
+        throw new Error(`合并后超过 ${MAX_TASK_ATTACHMENTS} 个附件，请逐条发送`);
+      }
       db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
       return enqueueFollowUp(taskId, {
         prompt: mergedPrompt,
@@ -162,7 +172,7 @@ export function createFollowUpsRepository(
 
   return {
     enqueueFollowUp, countQueuedFollowUps, shiftQueuedFollowUp, clearQueuedFollowUps,
-    listQueuedFollowUps, getQueuedFollowUp, updateQueuedFollowUp, consumeSteering, deleteQueuedFollowUp,
+    listQueuedFollowUps, getQueuedFollowUp, updateQueuedFollowUp, markQueuedFollowUpFailed, consumeSteering, deleteQueuedFollowUp,
     collapseQueuedFollowUps, prioritizeQueuedFollowUp
   };
 }

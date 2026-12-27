@@ -1,3 +1,4 @@
+import { upstreamRequest } from "./upstream.js";
 import {
   MODEL_PROVIDER_PROTOCOL_VERSION,
   type ProviderErrorCode,
@@ -19,8 +20,7 @@ interface ActiveCall {
 }
 
 /**
- * Provider 子进程入口。实现者只接收已校验的请求；没有 callHost 通道，
- * 因此即使恶意插件尝试发 capability.*，Daemon 也会拒绝。
+ * 上游流仅关联当前宿主请求。没有通用 HTTP、文件或其他宿主能力。
  */
 export function createProviderMain(handler: {
   listModels: () => Promise<unknown>;
@@ -53,6 +53,31 @@ export function createProviderMain(handler: {
     });
   }
 
+  const streams = new Map<string, (frame: Frame) => void>();
+  function upstream(parentId: string | number) {
+    const id = "stream-" + crypto.randomUUID();
+    return new Promise<Response>((resolve, reject) => {
+      let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+      streams.set(id, frame => {
+        if (frame.error) {
+          streams.delete(id);
+          const error = new Error(frame.error.message);
+          if (controller) controller.error(error); else reject(error);
+        } else if (frame.event) {
+          const { status, retryAfter, data } = frame.event as { status?: number; retryAfter?: string; data?: string };
+          if (status) {
+            const body = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+            resolve(new Response(body, { status, headers: retryAfter ? { "retry-after": retryAfter } : {} }));
+          } else if (data) controller?.enqueue(Buffer.from(data, "base64"));
+        } else {
+          streams.delete(id);
+          controller?.close();
+        }
+      });
+      send({ id, method: "provider.upstream", params: { parentId } });
+    });
+  }
+
   function fail(id: string | number, code: ProviderErrorCode, message: string, retryAfterMs?: number): void {
     const data = Number.isFinite(retryAfterMs) ? { retryAfterMs } : undefined;
     respond(id, undefined, { code, message: message.slice(0, 2000), data });
@@ -65,6 +90,8 @@ export function createProviderMain(handler: {
     }
     if (frame.method === undefined) {
       if (frame.id !== undefined) {
+        const stream = streams.get(String(frame.id));
+        if (stream) return stream(frame);
         const pending = hostPending.get(frame.id);
         if (!pending) return;
         hostPending.delete(frame.id);
@@ -75,6 +102,10 @@ export function createProviderMain(handler: {
     }
     if (frame.id === undefined) return;
     const id = frame.id;
+    return upstreamRequest.run(() => upstream(id), () => handle(frame, id));
+  }
+
+  async function handle(frame: Frame, id: string | number) {
     try {
       switch (frame.method) {
         case "provider.hello":

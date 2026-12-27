@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Folder } from "lucide-react-native";
-import { StyleSheet, Text, View } from "react-native";
+import { Platform, StyleSheet, Text, View } from "react-native";
 import { taskRecencyLabel, type TaskProjectGroup } from "@/lib/task-project-groups";
 import type { CloudTaskSummary, PendingApproval, TaskSummary } from "@/lib/types";
 import { useTheme } from "@/theme/ThemeProvider";
-import { monoFont, spacing, typeScale } from "@/theme/tokens";
+import { monoFont, radius, spacing, typeScale } from "@/theme/tokens";
 import { TaskRow } from "./TaskRow";
-import { PressableScale } from "./ui";
+import { Appear, PressableScale } from "./ui";
 
-/** 无框极简目录流（对标 Linear / Codex）：轻透目录头 + 左缩进发丝线任务行，告别盒套盒 */
+const ios = Platform.OS === "ios";
+
 export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ groups, expanded, onToggle, approvals, readOnly, onTask }: {
   groups: ReadonlyArray<TaskProjectGroup<T>>;
   expanded: ReadonlyMap<string, boolean>;
@@ -18,6 +19,7 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
   onTask: (task: T) => void;
 }) {
   const { theme } = useTheme();
+  const Rows = ios ? Appear : View;
   const firstKey = groups[0]?.key;
   const [initialKey, setInitialKey] = useState<string>();
   useEffect(() => {
@@ -36,7 +38,7 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
         ].filter(Boolean).join(" · ");
 
         return (
-          <View key={group.key} style={styles.groupBlock}>
+          <View key={group.key} style={ios ? [styles.card, { backgroundColor: theme.bgElevated }] : styles.groupBlock}>
             <PressableScale
               accessibilityLabel={[`项目：${group.title}`, titleMeta, `${group.tasks.length} 条已加载任务`, taskRecencyLabel(group.latest, true)].filter(Boolean).join("，")}
               accessibilityState={{ expanded: open }}
@@ -45,13 +47,13 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
                 styles.header,
                 {
                   borderBottomColor: theme.border,
-                  backgroundColor: pressed ? theme.bgSubtle : "transparent"
+                  backgroundColor: pressed ? theme.bgHover : ios ? theme.bgElevated : theme.bgSubtle,
+                  ...(ios && { borderRadius: 0, paddingVertical: 13, borderBottomWidth: open ? StyleSheet.hairlineWidth : 0 })
                 }
               ]}
               scaleTo={0.99}
             >
-              <Chevron size={14} color={theme.textTertiary} strokeWidth={2.1} />
-              <Folder size={14} color={theme.textSecondary} strokeWidth={1.9} />
+              <Folder size={21} fill={ios ? theme.accentSoft : "none"} color={theme.accent} strokeWidth={1.9} />
               <View style={styles.details}>
                 <View style={styles.titleRow}>
                   <Text numberOfLines={1} style={[styles.name, { color: theme.text }]}>{group.title}</Text>
@@ -63,12 +65,13 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
                   </Text>
                 ) : null}
               </View>
-              <Text style={[styles.recency, { color: theme.textTertiary }]} numberOfLines={1}>
+              {!ios && <Text style={[styles.recency, { color: theme.textTertiary }]} numberOfLines={1}>
                 {taskRecencyLabel(group.latest)}
-              </Text>
+              </Text>}
+              <Chevron size={17} color={theme.textSecondary} />
             </PressableScale>
             {open ? (
-              <View style={styles.tasks}>
+              <Rows style={ios ? styles.inset : styles.tasks}>
                 {group.tasks.map((task, idx) => (
                   <TaskRow
                     key={task.id}
@@ -80,7 +83,7 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
                     onPress={() => onTask(task)}
                   />
                 ))}
-              </View>
+              </Rows>
             ) : null}
           </View>
         );
@@ -91,6 +94,8 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
 
 const styles = StyleSheet.create({
   groups: { gap: spacing.m },
+  inset: { paddingHorizontal: 14 },
+  card: { borderRadius: 21, borderCurve: "continuous", overflow: "hidden" },
   groupBlock: { gap: 0 },
   header: {
     minHeight: 42,
@@ -98,14 +103,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: spacing.s,
     paddingVertical: spacing.s,
-    paddingHorizontal: 2,
-    borderBottomWidth: StyleSheet.hairlineWidth
+    paddingHorizontal: spacing.m,
+    borderRadius: radius.m
   },
   details: { flex: 1, minWidth: 0, gap: 2 },
   titleRow: { flexDirection: "row", alignItems: "baseline", gap: 6 },
-  name: { ...typeScale.footnote, fontWeight: "600", flexShrink: 1 },
+  name: { ...(ios ? typeScale.body : typeScale.callout), fontWeight: "600", flexShrink: 1 },
   count: { fontFamily: monoFont, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] },
   pathMeta: { fontFamily: monoFont, fontSize: 11 },
   recency: { ...typeScale.caption, fontWeight: "400", fontVariant: ["tabular-nums"] },
-  tasks: { paddingLeft: 2 }
+  tasks: { paddingHorizontal: 6 }
 });

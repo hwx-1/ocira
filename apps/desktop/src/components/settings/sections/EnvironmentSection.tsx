@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Terminal } from "lucide-react";
 import type { ProjectInfo } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { useSettingsDraft } from "../use-settings-draft";
-import { Button, Card, Note, Row, SectionHeader, TextArea, TextInput } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription, Select, TextArea, TextInput } from "../primitives";
 
 export function environmentTimeout(value: string): number | null {
   const text = value.trim();
@@ -43,12 +43,17 @@ function ProjectEnvRow({ path, name }: { path: string; name: string }) {
     }
   };
   return (
-    <Row label={name} desc={<span className="break-all">{path}</span>} stacked>
-      <TextArea rows={3} aria-label={t("environment.setupPlaceholder")} value={setup.draft} disabled={disabled}
-        placeholder={t("environment.setupPlaceholder")} onChange={e => { setup.setDraft(e.target.value); setConfirming(false); }} />
-      <div className="mt-2 flex flex-wrap items-center justify-end gap-2 text-xs text-fg-muted">
+    <Card plain title={t("environment.setup")}>
+      <div className="settings-editor">
+        <TextArea rows={7} spellCheck={false} aria-label={t("environment.setupPlaceholder")} value={setup.draft} disabled={disabled}
+          placeholder={t("environment.setupPlaceholder")} onChange={e => { setup.setDraft(e.target.value); setConfirming(false); }} />
+        <div className="flex items-center gap-2 text-xs text-fg-muted">
+          <Terminal size={16} />Shell · {name}
+        </div>
+      </div>
+      <div className="settings-panel mt-4 flex flex-wrap items-center justify-end gap-2 text-[13px]">
         <label className="mr-auto flex flex-wrap items-center gap-2">{t("environment.timeout")}
-          <TextInput className="w-20" inputMode="decimal" value={timeout.draft} disabled={disabled}
+          <TextInput className="max-w-20" aria-label={t("environment.timeout")} inputMode="decimal" value={timeout.draft} disabled={disabled}
             onChange={e => { timeout.setDraft(e.target.value); setConfirming(false); }} />{t("hooks.seconds")}
         </label>
         {dirty && <Button disabled={saving} onClick={() => { setup.restore(); timeout.restore(); setConfirming(false); setError(null); }}>{t("common.cancel")}</Button>}
@@ -57,16 +62,18 @@ function ProjectEnvRow({ path, name }: { path: string; name: string }) {
           {confirming ? (lang === "zh" ? "确认保存脚本" : "Confirm script") : t("common.save")}
         </Button>
       </div>
+      <Note tone="warn">{lang === "zh" ? "脚本失败或超时会终止任务。请只为信任的项目配置脚本。" : "A failed or timed-out script stops the task. Only configure scripts for trusted projects."}</Note>
       {ms === null && <Note tone="err">{lang === "zh" ? "超时须在 1 至 600 秒之间。" : "Enter a timeout between 1 and 600 seconds."}</Note>}
       {confirming && <Note tone="warn">{lang === "zh" ? "此脚本会在此项目的任务开始前运行。请确认命令和来源可信。" : "This will run before tasks in this project. Verify the commands and their source."}</Note>}
       {error && <p role="alert" className="m-0 text-xs text-red">{error}</p>}
-    </Row>
+    </Card>
   );
 }
 
 export function EnvironmentSection() {
   const { t } = useI18n();
   const { connected } = useSettings();
+  const [selected, setSelected] = useState("");
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,14 +93,21 @@ export function EnvironmentSection() {
   }, [connected]);
   useEffect(() => { void load(); return () => { ++latest.current; }; }, [load]);
 
+  const current = projects.find(p => p.path === selected) ?? projects[0];
   return <div>
-    <SectionHeader title={t("environment.title")} desc={t("environment.desc")} />
+    <SectionDescription desc={t("environment.desc")} />
     <Card title={t("environment.projects")} right={<Button onClick={() => void load()} disabled={!connected} busy={loading}>
       <RefreshCw size={13} /> {t("common.refresh")}
     </Button>}>
       {error && <p role="alert" className="m-0 mb-2 text-xs text-red">{error}</p>}
       {!projects.length && !loading && !error && connected && <Note>{t("environment.empty")}</Note>}
-      {projects.map(project => <ProjectEnvRow key={project.path} path={project.path} name={project.name} />)}
+      {current && <Row label={current.name} desc={current.path}>
+        <Select label={t("environment.projects")} value={current.path} onChange={setSelected}
+          options={projects.map(project => [project.path, project.name])} />
+      </Row>}
     </Card>
+    {projects.map(project => <div key={project.path} hidden={current?.path !== project.path}>
+      <ProjectEnvRow path={project.path} name={project.name} />
+    </div>)}
   </div>;
 }

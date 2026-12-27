@@ -251,10 +251,9 @@ test("job 按 jobId 原位更新；worktree、队列与视觉事件可归并", (
   assert.equal(itemsOf(state, "queued")[0].prompt, "补测试");
   assert.deepEqual(itemsOf(state, "vision")[0].attachmentIds, ["img1", "img2"]);
 
-  const unchanged = applyTaskEvent(state, event(6, "task.follow_ups_changed", { reason: "deleted" }));
-  assert.deepEqual(unchanged.items, state.items);
-  assert.equal(unchanged.lastSeq, 6);
-  state = unchanged;
+  const deleted = applyTaskEvent(state, event(6, "task.follow_ups_changed", { reason: "deleted" }));
+  assert.deepEqual(deleted.items, state.items.filter(item => item.kind !== "queued"));
+  assert.equal(deleted.lastSeq, 6);
 });
 
 test("task.finished 保留结束项；新一轮 follow_up 清除 finished", () => {
@@ -413,4 +412,28 @@ test("远程查看的非常规终态按已结束处理，避免过程一直展�
   assert.equal(normalizeTurnStatus("interrupted"), "failed");
   assert.equal(normalizeTurnStatus("waiting_input"), "waiting_input");
   assert.equal(normalizeTurnStatus(undefined), "completed");
+});
+
+test("recall drops only the recalled answers and ignores late completion", () => {
+  const state = applyTaskEvents(createEmptyTimeline(), [
+    { type: "task.finished", round: 1, finalAnswer: "keep", seq: 1 },
+    { type: "task.follow_up", round: 2, prompt: "redacted", seq: 2 },
+    { type: "task.finished", round: 2, finalAnswer: "redacted", seq: 3 },
+    { type: "task.round_recalled", round: 2, throughRound: 2, seq: 4 },
+    { type: "task.finished", round: 2, finalAnswer: "redacted", seq: 3 }
+  ]);
+  assert.equal(getFinalAnswer(state, 1), "keep");
+  assert.equal(getFinalAnswer(state, 2), "");
+  assert.equal(state.lastSeq, 4);
+  assert.ok(!JSON.stringify(state).includes("redacted"));
+});
+
+test("queue deletion removes only its matching queued event", () => {
+  const state = applyTaskEvents(createEmptyTimeline(), [
+    { type: "task.follow_up_queued", prompt: "redacted", followUpId: 1, seq: 1 },
+    { type: "task.follow_up_queued", prompt: "keep", followUpId: 2, seq: 2 },
+    { type: "task.follow_ups_changed", reason: "deleted", followUpId: 1, seq: 3 }
+  ]);
+  assert.equal(state.items.length, 1);
+  assert.ok(!JSON.stringify(state).includes("redacted"));
 });

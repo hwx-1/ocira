@@ -1,3 +1,4 @@
+import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
 import { requireScopedDelivery } from "../../sandbox/write-scope.js";
 import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import { ModelConnectionError } from "../../model-pool/model-retry.js";
@@ -6,7 +7,6 @@ import { assessNodeOutput, describeNodeOutputProblem } from "../output-guards.js
 import { assessVerification, type ToolLedgerEntry } from "../dependency-handoff.js";
 import { buildNodeContext } from "./node-context.js";
 import { executeAgentLoop } from "../agent/execution.js";
-import { createStepControls } from "../step-controls.js";
 import type { DagEngineHooks, RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import { GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
 import { isTransientModelLinkError, throwIfAborted } from "./failure-policy.js";
@@ -14,60 +14,50 @@ import { emitNodeStatus } from "./events.js";
 import { spawnAutoFixLoop } from "./repair.js";
 import type { PreparedWorkflow } from "./prepare.js";
 import { resolveDependency } from "./dependencies.js";
+import { captureInterviewQuestion } from "./questions.js";
 import { prepareNodeTools } from "./node-tools.js";
 
 export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkflow,
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
-  const { taskId, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, round,
-    groupHandoff, turn } = run;
-  const expert = node.expertId === DEFAULT_GENERAL_EXPERT_ID
-    ? GENERAL_ASSISTANT_EXPERT
-    : (host.services.experts.getExpert(node.expertId) ?? GENERAL_ASSISTANT_EXPERT);
-  node.expertId = expert.id;
+  const { taskId, nodeMap, workspaceRoot, modelSelection, abortSignal, round,
+    groupHandoff } = run;
   node.status = "running";
   node.toolLedger = [];
-  host.hooks.onNodeProgress?.(taskId, abortSignal, nodeMap.values());
-  const taskRecord = host.services.tasks.getTask(taskId);
-  const bot = taskRecord?.botId ? host.services.tasks.getBot(taskRecord.botId) : undefined;
-  const executorLabel = bot ? `${bot.name} (${expert.name})` : expert.name;
-  emitNodeStatus(host, taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${executorLabel}\n`);
-
-  const catalog = prepareNodeTools(host, run, node, expert, swarm, taskRecord, bot);
-  const { skillSources, contract, noDelegation, canSwarmDelegate, rootHistory, allNodeTools, toolProfile, botStepTools, tools } = catalog;
-  const { contextSources, systemPrompt, promptWithContext } = buildNodeContext(host.services, {
-    node, expert, contextPrefix, run, taskRecord, bot, catalog
-  });
-
   try {
-    contextSources.push(...skillSources);
+    throwIfAborted(abortSignal);
+    const expert = node.expertId === DEFAULT_GENERAL_EXPERT_ID
+      ? GENERAL_ASSISTANT_EXPERT
+      : (host.services.experts.getExpert(node.expertId) ?? GENERAL_ASSISTANT_EXPERT);
+    node.expertId = expert.id;
+    host.hooks.onNodeProgress?.(taskId, abortSignal, nodeMap.values());
+    const taskRecord = host.services.tasks.getTask(taskId);
+    const bot = taskRecord?.botId ? host.services.tasks.getBot(taskRecord.botId) : undefined;
+    const executorLabel = bot ? `${bot.name} (${expert.name})` : expert.name;
+    emitNodeStatus(host, taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${executorLabel}\n`);
+
+    const catalog = prepareNodeTools(host, run, node, expert, swarm, taskRecord, bot);
+    const { canSwarmDelegate, rootHistory, controls } = catalog;
+    const { contextSources, systemPrompt, promptWithContext } = buildNodeContext(host.services, {
+      node, expert, contextPrefix, run, bot, catalog
+    });
+
     const structuredHistory = rootHistory
       ? host.hooks.getConversationMessages?.(taskId, round, promptWithContext)
       : undefined;
-    const sandboxReadOnly = host.services.settings.get().sandbox?.mode === "read-only";
-    const expertCanWrite = host.services.hasCapability(expert, "code") || host.services.hasCapability(expert, "terminal");
-    const hasWritableTool =
-      Object.keys(allSystemTools).length === 0
-        ? expertCanWrite
-        : Object.keys(allNodeTools).some((name) => {
-            const canonical = name.replaceAll("_", ".");
-            return canonical === "fs.editFile" || canonical === "fs.writeFile" || canonical === "fs.writeAsset" || canonical === "pty.execCommand";
-          });
-    const allowWrite = !contract && !sandboxReadOnly && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && expertCanWrite && hasWritableTool;
-    const scopedWriteAllowed = Array.isArray(node.writePaths) && node.writePaths.length > 0 && !sandboxReadOnly && !node.clarification && !turn?.limits?.noWrite && hasWritableTool;
-    node.canWriteWorkspace = allowWrite || scopedWriteAllowed;
+    node.canWriteWorkspace = controls.canWriteWorkspace;
     const execute: NonNullable<DagEngineHooks["runAgentLoop"]> = host.hooks.runAgentLoop ?? (input => executeAgentLoop(input, host.services.models));
-    const stepOptions = createStepControls({
-      noDelegation, limits: turn?.limits, snapshot: botStepTools ?? toolProfile?.snapshot, steer: toolProfile?.steer
-    });
-    let { fullOutput, finalText, continuedBody, finishReason } = await execute({
-      taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt: promptWithContext,
-      allowWrite,
-      systemPrompt, contextSources, structuredHistory, groupHandoff, tools,
-      ...stepOptions,
+    // All attempts share the original ceiling, including plugin hooks and verification retries.
+    const runAttempt = (prompt: string, history?: typeof structuredHistory) => execute({
+      taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt,
+      get allowWrite() { return controls.cliWritable(); },
+      readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
+      systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: controls.getStepTools(),
+      getStepTools: controls.getStepTools, onSteering: controls.onSteering,
       broadcast: host.hooks.broadcast,
       consumeSteeringMessages: host.hooks.consumeSteeringMessages,
       progress: (chunk, retry) => emitNodeStatus(host, taskId, node, chunk, retry)
     });
+    let { fullOutput, finalText, continuedBody, finishReason } = await runAttempt(promptWithContext, structuredHistory);
     throwIfAborted(abortSignal);
 
     // A generated summary is not proof that an implementation or verification happened.
@@ -84,6 +74,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       return;
     }
 
+    captureInterviewQuestion(node, continuedBody + finalText);
     if (!node.requestedUserInput) requireScopedDelivery(node.writePaths, node.toolLedger);
     if (node.isVerificationStep && !node.requestedUserInput) {
       // 收集直接上游节点在最后一次写入之后实际观测到的验证命令回执（不含已过时的写前检查）
@@ -93,7 +84,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         const depLedger = dep?.toolLedger ?? [];
         let lastWriteIdx = -1;
         for (let i = depLedger.length - 1; i >= 0; i--) {
-          if (/^(?:fs[_.](?:editFile|writeFile))$/u.test(depLedger[i].toolName)) {
+          if (isWorkspaceWriteTool(depLedger[i].toolName)) {
             lastWriteIdx = i;
             break;
           }
@@ -108,24 +99,16 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         !verdict.passed &&
         !verdict.recoverableFailure &&
         node.toolEventsObservable === true &&
-        Boolean(allNodeTools["pty_execCommand"]) &&
-        !turn?.limits?.noTerminal &&
+        controls.available("pty_execCommand") &&
         !(node.toolLedger ?? []).some((entry) => entry.workspaceWritePathDenied || entry.status === "rejected" || entry.executionBlocked);
       if (canRetryVerification) {
         const retryHint = verdict.reason === "缺少独立的验证结果标记"
           ? "验证命令回执已记录，但回复缺少独立的验证标记。请简短总结并在最后单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
           : "尚未观察到受识别的通过验证命令（如 pnpm typecheck、pnpm test、npx tsc --noEmit、vitest run 等；不要用 || true 或管道屏蔽退出码）。请直接调用 pty_execCommand 运行实际验证命令，并在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。";
         emitNodeStatus(host, taskId, node, `\n↪ [补充验证] ${verdict.reason}，正在本节点内补齐真实检查…\n`);
-        const retryResult = await execute({
-          taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal,
-          prompt: `${promptWithContext}\n\n【上一次回复摘录】\n${finalText.slice(-2000)}\n\n【补充验证要求】${retryHint}`,
-          allowWrite: !contract && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && (host.services.hasCapability(expert, "code") || host.services.hasCapability(expert, "terminal")),
-          systemPrompt, contextSources, groupHandoff, tools,
-          ...stepOptions,
-          broadcast: host.hooks.broadcast,
-          consumeSteeringMessages: host.hooks.consumeSteeringMessages,
-          progress: (chunk, retry) => emitNodeStatus(host, taskId, node, chunk, retry)
-        });
+        const retryResult = await runAttempt(
+          `${promptWithContext}\n\n【上一次回复摘录】\n${finalText.slice(-2000)}\n\n【补充验证要求】${retryHint}`
+        );
         throwIfAborted(abortSignal);
         const retryAssessment = assessNodeOutput(retryResult.finalText, { finishReason: retryResult.finishReason ?? "interrupted" });
         if (retryAssessment.ok) {
@@ -136,7 +119,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? [], { upstreamChecks });
         }
       }
-      if (!verdict.passed) {
+      if (!verdict.passed && !node.requestedUserInput) {
         node.status = "failed";
         node.output = fullOutput;
         node.error = verdict.reason;
@@ -146,9 +129,10 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         if (verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) spawnAutoFixLoop(host, taskId, node, finalText, nodeMap);
         return;
       }
-      node.verification = verdict.evidence;
+      if (verdict.passed && !node.requestedUserInput) node.verification = verdict.evidence;
     }
 
+    if (node.requestedUserInput && !node.inputSections?.length) throw new Error("未收到本轮可回答的问题，请核对执行记录。");
     if (canSwarmDelegate && swarm && !node.requestedUserInput) {
       const delegated = await swarm.waitTasks({ publisherAgentId: node.id, signal: abortSignal, requireClaimant: true });
       if (!delegated.completed || delegated.tasks.some((task) => task.status !== "completed")) {

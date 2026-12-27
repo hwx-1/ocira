@@ -1,3 +1,4 @@
+import { McpHttpClient } from "./http-client.js";
 import { McpStdioClient } from "./client.js";
 import type { McpApprovalHandler, McpAuditSink, McpServerConfig, McpToolEventSink, McpClientFactory, McpCallContext } from "./types.js";
 import { ToolGrants } from "./grants.js";
@@ -11,15 +12,22 @@ export class McpManager {
 
   constructor(
     approve?: McpApprovalHandler,
-    audit?: McpAuditSink,
+    private readonly audit?: McpAuditSink,
     public onUnexpectedExit?: (pluginId: string, error: string) => void,
     emitToolEvent?: McpToolEventSink,
-    createClient: McpClientFactory = (config, onExit) => new McpStdioClient(config, onExit)
+    createClient: McpClientFactory = (config, onExit) => config.url
+      ? new McpHttpClient(config) : new McpStdioClient(config, onExit)
   ) {
     const grants = new ToolGrants();
     this.servers = new McpServerPool(createClient, id => grants.clear(id),
       (id, error) => this.onUnexpectedExit?.(id, error), audit);
     this.invoker = new McpToolInvoker(this.servers, grants, approve, audit, emitToolEvent);
+  }
+
+  /** Borrow a live connection without reusing grants or changing its owner's approval handler. */
+  scopedCaller(approve: McpApprovalHandler, emit: McpToolEventSink) {
+    const invoker = new McpToolInvoker(this.servers, new ToolGrants(), approve, this.audit, emit);
+    return { callTool: invoker.call.bind(invoker) };
   }
 
   startServer(config: McpServerConfig) { return this.servers.startServer(config); }

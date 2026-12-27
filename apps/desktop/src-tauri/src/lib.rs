@@ -40,7 +40,7 @@ struct EngineState {
     // Serialize generation validation + state transitions. Never held over an await.
     lifecycle: Mutex<()>,
     child: Mutex<Option<CommandChild>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
     alive: Mutex<bool>,
     /// 引擎生命周期代次：每次拉起或停止递增，防止旧子进程的 Terminated 误伤新实例
@@ -130,21 +130,47 @@ fn reject_all_pending(app: &AppHandle, reason: &str) {
     let state = app.state::<EngineState>();
     let mut pending = state.pending.lock().unwrap();
     for (_, sender) in pending.drain() {
-        let _ = sender.send(Err(reason.to_string()));
+        let _ = sender.send(Err(transport_error(reason, true)));
     }
 }
 
-/// Shared JSON-RPC transport for native invocations and the readiness probe.
+fn transport_error(message: &str, sent: bool) -> Value {
+    json!({
+        "code": -32000, "message": message, "source": "transport",
+        "acceptance": if sent { "unknown" } else { "not_sent" }, "retryable": !sent
+    })
+}
+
+fn rpc_outcome(msg: &Value) -> Result<Value, Value> {
+    match msg.get("error") {
+        Some(error) => Err(error.clone()),
+        None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+#[test]
+fn rpc_error_survives_native_bridge() {
+    let error = json!({"code": -32602, "message": "invalid", "data": {"key": 1}, "requestId": "r"});
+    assert_eq!(rpc_outcome(&json!({"error": error})), Err(error));
+    assert_eq!(transport_error("timeout", true)["acceptance"], "unknown");
+    assert_eq!(transport_error("not ready", false)["acceptance"], "not_sent");
+}
+
+// Native sign-in and readiness probes only use a human-readable diagnostic.
 async fn call_engine_rpc(
-    app: &AppHandle,
-    method: &str,
-    params: Value,
-    timeout: Duration,
+    app: &AppHandle, method: &str, params: Value, timeout: Duration,
 ) -> Result<Value, String> {
+    engine_request(app, method, params, timeout).await.map_err(|error|
+        error["message"].as_str().unwrap_or("引擎调用失败").to_owned())
+}
+
+async fn engine_request(
+    app: &AppHandle, method: &str, params: Value, timeout: Duration,
+) -> Result<Value, Value> {
     let state = app.state::<EngineState>();
     let generation = state.generation.load(Ordering::SeqCst);
     if method != "system.ping" && !*state.alive.lock().unwrap() {
-        return Err("本机引擎尚未就绪，本次请求未发送".to_string());
+        return Err(transport_error("本机引擎尚未就绪，本次请求未发送", false));
     }
     let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = json!({
@@ -160,24 +186,24 @@ async fn call_engine_rpc(
         let mut guard = state.child.lock().unwrap();
         if state.generation.load(Ordering::SeqCst) != generation {
             state.pending.lock().unwrap().remove(&id);
-            return Err("引擎已重新启动，本次请求未发送".to_string());
+            return Err(transport_error("引擎已重新启动，本次请求未发送", false));
         }
         let Some(child) = guard.as_mut() else {
             state.pending.lock().unwrap().remove(&id);
-            return Err("本机引擎未运行".to_string());
+            return Err(transport_error("本机引擎未运行", false));
         };
         if let Err(e) = child.write(format!("{payload}\n").as_bytes()) {
             state.pending.lock().unwrap().remove(&id);
-            return Err(format!("写入引擎失败: {e}"));
+            return Err(transport_error(&format!("写入引擎失败: {e}"), true));
         }
     }
 
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("本机引擎连接已断开".to_string()),
+        Ok(Err(_)) => Err(transport_error("本机引擎连接已断开", true)),
         Err(_) => {
             state.pending.lock().unwrap().remove(&id);
-            Err("引擎响应超时".to_string())
+            Err(transport_error("引擎响应超时", true))
         }
     }
 }
@@ -279,14 +305,7 @@ fn handle_engine_line(app: &AppHandle, line: &str) {
     let state = app.state::<EngineState>();
     let sender = state.pending.lock().unwrap().remove(&id);
     if let Some(sender) = sender {
-        let result = match msg.get("error") {
-            Some(err) => Err(err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("引擎调用失败")
-                .to_string()),
-            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-        };
+        let result = rpc_outcome(&msg);
         let _ = sender.send(result);
     }
 }
@@ -481,14 +500,20 @@ async fn daemon_rpc(
     app: AppHandle,
     method: String,
     params: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, Value> {
     if matches!(method.as_str(), "platform.begin" | "platform.complete") {
-        return Err("请使用桌面 Lark 登录窗口".into());
+        return Err(transport_error("请使用桌面 Lark 登录窗口", false));
     }
     if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
         eprintln!("[engine:rpc] {method}");
     }
-    call_engine_rpc(&app, &method, params.unwrap_or_else(|| json!({})), Duration::from_secs(120)).await
+    // A connection test can include a desktop approval and the first browser OAuth login.
+    let timeout = match method.as_str() {
+        "bot.mcp.inspect" => 245,
+        "pluginV2.install" => 210,
+        _ => 120,
+    };
+    engine_request(&app, &method, params.unwrap_or_else(|| json!({})), Duration::from_secs(timeout)).await
 }
 
 /// 引擎是否在运行（保留向后兼容）

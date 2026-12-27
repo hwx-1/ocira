@@ -1,6 +1,6 @@
 import WebSocket from "ws";
 import {
-  AUTH_RPC_ERRORS,
+  AUTH_RPC_ERRORS, commandParams, RpcError,
   drainTaskEvents,
   type AuthSession,
   type AuthStatusResult,
@@ -237,14 +237,29 @@ export class CliRpcClient {
   }
 
   public call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    const input = commandParams(method, params, () => crypto.randomUUID());
+    const requestId = typeof input.requestId === "string" ? input.requestId : undefined;
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        reject(new Error("Daemon 未连接"));
+        reject(RpcError.transport("Daemon 未连接", requestId, false));
         return;
       }
       const id = this.reqId++;
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(RpcError.transport(method + " 超时", requestId));
+      }, method === "bot.mcp.inspect" ? 245_000 : 120_000);
+      this.pending.set(id, {
+        resolve: value => { clearTimeout(timer); resolve(value as T); },
+        reject: error => { clearTimeout(timer); reject(RpcError.from(error, requestId)); }
+      });
+      try {
+        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params: input }));
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(RpcError.transport(String(error), requestId, false));
+      }
     });
   }
 

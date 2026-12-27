@@ -8,6 +8,7 @@ export function MessageEditor({
   onCancel,
   onSave,
   busy = false,
+  saveDisabled = false,
   saveLabel = "保存",
   hint
 }: {
@@ -16,6 +17,7 @@ export function MessageEditor({
   onCancel: () => void;
   onSave: () => void;
   busy?: boolean;
+  saveDisabled?: boolean;
   saveLabel?: string;
   hint?: string;
 }) {
@@ -43,7 +45,7 @@ export function MessageEditor({
           if (e.nativeEvent.isComposing) return;
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
-            if (value.trim() && !busy) onSave();
+            if (value.trim() && !busy && !saveDisabled) onSave();
           } else if (e.key === "Escape") {
             e.preventDefault();
             onCancel();
@@ -51,7 +53,7 @@ export function MessageEditor({
         }}
       />
       <div className="mt-1 flex min-w-0 items-center gap-2">
-        {hint && <span className="min-w-0 flex-1 truncate text-[10.5px] text-fg-faint">{hint}</span>}
+        {hint && <span className="min-w-0 flex-1 text-[11px] text-fg-faint">{hint}</span>}
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
           <button
             type="button"
@@ -63,7 +65,7 @@ export function MessageEditor({
           </button>
           <button
             type="button"
-            disabled={busy || !value.trim()}
+            disabled={busy || saveDisabled || !value.trim()}
             onClick={onSave}
             className="inline-flex h-6 items-center gap-1 rounded-full bg-accent px-2.5 text-[11.5px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:opacity-50"
           >

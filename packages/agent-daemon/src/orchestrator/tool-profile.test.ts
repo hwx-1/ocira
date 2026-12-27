@@ -1,4 +1,5 @@
-import { createStepControls } from "./step-controls.js";
+import { ToolPolicy } from "./tool-policy.js";
+import { createToolSession } from "./tool-session.js";
 import { tool } from "ai";
 import { expect, test, vi } from "vitest";
 import { z } from "zod";
@@ -212,7 +213,7 @@ test("compact profiles release launch schemas only after a successful full join 
 
 test("steering updates limits and blocks new delegation across tool snapshots while keeping wait", () => {
   const limits = { noTerminal: false, noWrite: false };
-  const controls = createStepControls({ snapshot: () => catalog, noDelegation: false, limits });
+  const controls = createToolSession({ catalog, policy: new ToolPolicy(limits, false) });
   expect(controls.getStepTools!()).toHaveProperty("agent_create");
   controls.onSteering(["不要派发子任务", "只读"]);
   controls.onSteering(["继续"]);

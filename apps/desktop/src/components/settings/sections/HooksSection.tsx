@@ -3,7 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 import type { HookEvent, HookRule } from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription, Select, Switch, TextInput } from "../primitives";
 import { environmentTimeout } from "./EnvironmentSection";
 
 const EVENTS: HookEvent[] = ["pre-task", "post-task", "pre-tool", "post-tool"];
@@ -48,8 +48,8 @@ export function HooksSection() {
   };
 
   return <div>
-    <SectionHeader title={t("hooks.title")} desc={t("hooks.desc")} />
-    <Card title={t("hooks.enable")}>
+    <SectionDescription desc={t("hooks.desc")} />
+    <Card>
       <Row label={t("hooks.enable")} desc={t("hooks.enableDesc")}>
         <Switch label={t("hooks.enable")} checked={hooks.enabled} disabled={disabled || (!hooks.enabled && dirty)}
           onChange={next => { if (next) setArmed("enable"); else void update({ enabled: false }); }} />
@@ -58,25 +58,26 @@ export function HooksSection() {
         <Button variant="danger" disabled={disabled} onClick={() => void update({ enabled: true })}>{t("hooks.confirmEnable")}</Button>
         <Button disabled={saving} onClick={() => setArmed(null)}>{t("common.cancel")}</Button>
       </Row>}
-      <Note tone="warn">{t("hooks.safety")}</Note>
     </Card>
-    <Card title={t("hooks.rules")} right={<Button disabled={disabled || rules.length >= 50}
+    <div className="mb-6"><Note tone="warn">{t("hooks.safety")}</Note></div>
+    <Card plain title={t("hooks.rules")} right={<Button variant="primary" disabled={disabled || rules.length >= 50}
       onClick={() => edit([...rules, { event: "pre-task", command: "", seconds: "60" }])}>
       <Plus size={13} /> {t("hooks.addRule")}
     </Button>}>
       {!rules.length && <Note>{t("hooks.empty")}</Note>}
-      {rules.map((rule, index) => <div key={index} className="flex flex-wrap items-center gap-2 py-2">
+      {rules.map((rule, index) => <div key={index} className="settings-panel mb-4 flex flex-wrap items-center gap-3">
         <Select label={lang === "zh" ? `第 ${index + 1} 条触发时机` : `Trigger ${index + 1}`}
           value={rule.event} disabled={disabled}
           options={EVENTS.map(event => [event, t(`hooks.event.${event}`)] as [string, string])}
           onChange={event => setRule(index, { event: event as HookEvent })} />
-        <TextInput className="min-w-36 flex-1" aria-label={t("hooks.commandPlaceholder")} value={rule.command}
+        <button type="button" className="ml-auto oc-button oc-button--icon size-7" aria-label={t("common.delete")}
+          disabled={disabled} onClick={() => edit(rules.filter((_, i) => i !== index))}><Trash2 size={13} /></button>
+        <TextInput className="font-code" aria-label={t("hooks.commandPlaceholder")} value={rule.command}
           disabled={disabled} placeholder={t("hooks.commandPlaceholder")} onChange={e => setRule(index, { command: e.target.value })} />
-        <TextInput className="w-20" aria-label={t("environment.timeout")} inputMode="decimal" value={rule.seconds}
+        <span className="ml-auto text-xs text-fg-muted">{t("environment.timeout")}</span>
+        <TextInput className="max-w-20" aria-label={t("environment.timeout")} inputMode="decimal" value={rule.seconds}
           disabled={disabled} onChange={e => setRule(index, { seconds: e.target.value })} />
         <span className="text-xs text-fg-muted">{t("hooks.seconds")}</span>
-        <button type="button" className="oc-button oc-button--icon size-7" aria-label={t("common.delete")}
-          disabled={disabled} onClick={() => edit(rules.filter((_, i) => i !== index))}><Trash2 size={13} /></button>
       </div>)}
       {dirty && <div className="mt-2 flex flex-wrap justify-end gap-2">
         <Button disabled={saving} onClick={() => edit(draftsOf(hooks.events))}>{t("common.cancel")}</Button>

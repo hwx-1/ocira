@@ -21,9 +21,20 @@ import {
 import { projectMemoryClaim } from "./project-claims.js";
 import { memoryIndexer } from "./indexer.js";
 import { memoryContextCandidates } from "./candidates.js";
+import type { EmbeddingModel } from "../../rag/vector.js";
+import { localModel } from "../../rag/model.js";
+import { vectorTree } from "./vector-tree.js";
+import { VECTOR_BATCH_SIZE, withBulkCache } from "./vectors.js";
+
+// UUIDv7 keeps adjacent captures on nearby B-tree pages, including the
+// per-term posting lists. Keep the random tail and RFC variant of UUIDv4.
+function captureId() {
+  const ms = Date.now().toString(16).padStart(12, "0");
+  return `mem_${ms.slice(0, 8)}-${ms.slice(8)}-7${randomUUID().slice(15)}`;
+}
 
 export class MemoryStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: Database.Database, private readonly embeddings: () => EmbeddingModel | undefined = localModel) {}
 
   private assertMemorySubject(identity: MemoryIdentity): void {
     if (identity.botId !== null && !this.db.prepare("SELECT 1 FROM bots WHERE id = ?").get(identity.botId)) {
@@ -39,6 +50,8 @@ export class MemoryStore {
   public addMemory(row: MemoryScopeInput & { id: string; content: string; pinned?: boolean }): MemoryRow {
     const identity = memoryIdentity(row);
     const content = memoryContent(row.content);
+    // Resolve cold model assets before acquiring the SQLite write lock.
+    const index = memoryIndexer(this.db, this.embeddings());
     const now = Date.now();
     return this.db.transaction(() => {
       this.assertMemorySubject(identity);
@@ -47,7 +60,7 @@ export class MemoryStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(row.id, identity.scope, identity.projectPath, identity.botId, content, memoryContentKey(content), row.pinned === true ? 1 : 0, now, now);
       const saved = this.getMemory(row.id)!;
-      memoryIndexer(this.db)(saved);
+      index.single(saved);
       return saved;
     }).immediate();
   }
@@ -71,6 +84,7 @@ export class MemoryStore {
           ON CONFLICT(memory_id) DO UPDATE SET superseded_at=excluded.superseded_at,superseded_by=excluded.superseded_by`)
           .run(prior.id, Date.now(), id);
         this.suppressMemoryCapture(prior);
+        vectorTree(this.db).repair(memoryIdentity(prior));
       }
       this.db.prepare("INSERT INTO project_memory_provenance(memory_id,evidence,evidence_owner) VALUES (?,?,?)").run(id, JSON.stringify(evidence), owner);
       const claim = evidence.edited === false && isMemorySummaryInsight(insight) &&
@@ -89,10 +103,10 @@ export class MemoryStore {
     operationId?: string;
   }): number {
     const identity = memoryIdentity(row);
-    const contents = row.contents.map((item) => item.trim() ? memoryContent(item) : "").filter(Boolean);
-    if (!contents.length) return 0;
+    if (!row.contents.some(item => item.trim())) return 0;
+    const index = memoryIndexer(this.db, this.embeddings());
     const now = Date.now();
-    return this.db.transaction(() => {
+    const capture = this.db.transaction(() => {
       this.assertMemorySubject(identity);
       if (row.operationId) {
         const registered = this.db.prepare(`
@@ -111,22 +125,30 @@ export class MemoryStore {
         INSERT INTO memories (id, scope, project_path, bot_id, content, content_key, source, source_task_id, source_session_id, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, 'automatic', ?, ?, ?, ?)
       `);
-      const index = memoryIndexer(this.db);
       let count = 0;
-      for (const content of contents) {
+      const batch: MemoryRow[] = [];
+      for (const raw of row.contents) {
+        if (!raw.trim()) continue;
+        const content = memoryContent(raw);
         const key = memoryContentKey(content);
         if (alreadyExists.get(identity.scope, identity.projectPath, identity.botId, key, identity.scope, identity.scopeId, key)) continue;
-        const id = `mem_${randomUUID()}`;
+        const id = captureId();
         insert.run(id, identity.scope, identity.projectPath, identity.botId, content, key, row.sourceTaskId ?? null, row.sourceSessionId ?? null, now, now);
-        index({
+        batch.push({
           id, scope: identity.scope, projectPath: identity.projectPath, botId: identity.botId,
           content, createdAt: now, updatedAt: now, source: "automatic", pinned: false,
           sourceTaskId: row.sourceTaskId ?? null, sourceSessionId: row.sourceSessionId ?? null
         });
+        if (batch.length >= VECTOR_BATCH_SIZE) {
+          index.batch(identity, batch);
+          batch.length = 0;
+        }
         count++;
       }
+      if (batch.length) index.batch(identity, batch);
       return count;
-    }).immediate();
+    });
+    return row.contents.length >= 4096 ? withBulkCache(this.db, () => capture.immediate()) : capture.immediate();
   }
 
   /** Keep the previous call shape for existing integrations. */
@@ -135,6 +157,7 @@ export class MemoryStore {
     const content = changes.content === undefined ? undefined : memoryContent(changes.content);
     const pin = changes.pinned === undefined ? undefined : (changes.pinned ? 1 : 0);
     if (content === undefined && pin === undefined) return false;
+    const index = memoryIndexer(this.db, this.embeddings());
     return this.db.transaction(() => {
       const before = this.getMemory(id);
       if (!before || before.provenance?.supersededAt !== undefined) return false;
@@ -148,7 +171,7 @@ export class MemoryStore {
         UPDATE memories SET content = COALESCE(?, content), content_key = COALESCE(?, content_key),
           pinned = COALESCE(?, pinned), updated_at = ? WHERE id = ?
       `).run(content ?? null, content === undefined ? null : memoryContentKey(content), pin ?? null, Math.max(Date.now(), before.updatedAt + 1), id).changes > 0;
-      if (updated) memoryIndexer(this.db)(this.getMemory(id)!);
+      if (updated) index.single(this.getMemory(id)!);
       return updated;
     }).immediate();
   }
@@ -172,14 +195,22 @@ export class MemoryStore {
       const before = this.getMemory(id);
       if (!before) return false;
       this.suppressMemoryCapture(before);
-      return this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes > 0;
+      const removed = this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes > 0;
+      let identity: MemoryIdentity;
+      try { identity = memoryIdentity(before); } catch { return removed; }
+      vectorTree(this.db).repair(identity);
+      return removed;
     }).immediate();
   }
 
   public deleteMemoriesByBot(botId: string): number {
-    this.db.prepare("DELETE FROM memory_tombstones WHERE scope = 'bot' AND scope_id = ?").run(botId);
-    this.db.prepare("DELETE FROM memory_capture_operations WHERE scope = 'bot' AND scope_id = ?").run(botId);
-    return this.db.prepare("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?").run(botId).changes;
+    return this.db.transaction(() => {
+      this.db.prepare("DELETE FROM memory_tombstones WHERE scope = 'bot' AND scope_id = ?").run(botId);
+      this.db.prepare("DELETE FROM memory_capture_operations WHERE scope = 'bot' AND scope_id = ?").run(botId);
+      this.db.prepare("DELETE FROM memory_vector_nodes WHERE scope='bot' AND owner=?").run(botId);
+      this.db.prepare("DELETE FROM memory_vector_state WHERE scope='bot' AND owner=?").run(botId);
+      return this.db.prepare("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?").run(botId).changes;
+    }).immediate();
   }
 
   public projectMemoryHasReviewedClaim(projectPath: string, owner: string, insight: MemorySummaryInsight): boolean {
@@ -224,7 +255,7 @@ export class MemoryStore {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
-  public memoryContextCandidates(projectPath?: string, botId?: string, options?: { projectOnly?: boolean; query?: string }): MemoryRow[] {
-    return memoryContextCandidates(this.db, projectPath, botId, options);
+  public memoryContextCandidates(projectPath?: string, botId?: string, options?: { projectOnly?: boolean; query?: string }) {
+    return memoryContextCandidates(this.db, projectPath, botId, options, options?.query?.trim() ? this.embeddings() : undefined);
   }
 }

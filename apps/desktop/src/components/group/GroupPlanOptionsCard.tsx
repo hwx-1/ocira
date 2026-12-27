@@ -17,6 +17,7 @@ export interface GroupPlanOptionsCardProps {
   disabled?: boolean;
   onDispatchOption: (option: GroupPlanOption, targetBotIds: string[], note: string) => void;
   onReplyOption: (option: GroupPlanOption, note: string) => void;
+  expandRequest?: number;
   onDismiss: () => void;
 }
 
@@ -34,6 +35,7 @@ export function GroupPlanOptionsCard({
   disabled,
   onDispatchOption,
   onReplyOption,
+  expandRequest,
   onDismiss
 }: GroupPlanOptionsCardProps) {
   const titleId = useId();
@@ -46,6 +48,7 @@ export function GroupPlanOptionsCard({
   const [selectedKey, setSelectedKey] = useState(defaultKey);
   const [note, setNote] = useState("");
   const [collapsed, setCollapsed] = useState(false);
+  React.useEffect(() => { if (expandRequest) setCollapsed(false); }, [expandRequest]);
 
   const activeOption = options.find((opt) => opt.key === selectedKey) ?? options[0];
   if (!activeOption) return null;

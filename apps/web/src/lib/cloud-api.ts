@@ -164,7 +164,7 @@ export const cloudApi = {
   ) => {
     const query = new URLSearchParams({ limit: String(options.limit ?? 100) });
     if (options.before) query.set("before", options.before);
-    return requestAuth<{ messages: CloudHistoryMessage[]; hasMore: boolean; nextCursor: string | null }>(
+    return requestAuth<{ historyRevision?: number; messages: CloudHistoryMessage[]; hasMore: boolean; nextCursor: string | null }>(
       `/v1/history/conversations/${encodeURIComponent(conversationId)}/messages?${query.toString()}`,
       { signal: options.signal }
     );

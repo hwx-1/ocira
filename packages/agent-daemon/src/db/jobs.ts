@@ -1,3 +1,4 @@
+import { listVisible } from "./visible-rows.js";
 import type Database from "better-sqlite3";
 
 const JOB_SELECT =
@@ -32,10 +33,9 @@ export function createJobsRepository(db: Database.Database) {
     return db.prepare(`${JOB_SELECT} WHERE id = ?`).get(id) as JobRow | undefined;
   }
 
-  function listJobs(taskId?: string, limit = 50): JobRow[] {
-    return (taskId
-      ? db.prepare(`${JOB_SELECT} WHERE task_id = ? ORDER BY created_at DESC LIMIT ?`).all(taskId, limit)
-      : db.prepare(`${JOB_SELECT} ORDER BY created_at DESC LIMIT ?`).all(limit)) as JobRow[];
+  function listJobs(taskId?: string, limit = 50, visible?: (row: JobRow) => boolean): JobRow[] {
+    const sql = `${JOB_SELECT} ${taskId ? "WHERE task_id = ?" : ""} ORDER BY created_at DESC`;
+    return listVisible(db, sql, taskId ? [taskId] : [], limit, visible);
   }
 
   function listRunningJobs(): JobRow[] {

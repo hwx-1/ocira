@@ -112,6 +112,7 @@ export function resolveSeccompArch(arch: string = process.arch): LinuxSeccompArc
 export function buildSeccompFilterInstructions(opts: {
   arch: LinuxSeccompArch;
   denyNetworkSockets: boolean;
+  plugin?: boolean;
 }): SockFilter[] {
   const table = ARCH_TABLES[opts.arch];
   const insns: SockFilter[] = [];
@@ -125,21 +126,33 @@ export function buildSeccompFilterInstructions(opts: {
   // 3: load syscall nr
   insns.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_NR });
 
+  if (opts.plugin) {
+    // Keep pthread_create usable. libc retries clone after ENOSYS on clone3.
+    const deny = { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
+    const match = (nr: number, skip = 1) => ({ code: BPF_JMP_JEQ_K, jt: 0, jf: skip, k: nr });
+    if (opts.arch === "x64") insns.push(match(57), deny, match(58), deny);
+    insns.push(match(435), { ...deny, k: 0x00050026 },
+      match(opts.arch === "x64" ? 56 : 220, 3),
+      { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARG0_LO },
+      { code: 0x45, jt: 1, jf: 0, k: 0x10000 }, deny,
+      { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+  }
+  const start = insns.length;
   const deniedCount = table.deniedSyscalls.length;
   const socketBlockLen = opts.denyNetworkSockets ? 3 : 0;
-  // 尾部固定三条返回： [ALLOW, DENY_EPERM]
+  // 尾部固定两条返回： [ALLOW, DENY_EPERM]
   // 布局：
-  //   [4 .. 4+deniedCount-1]        : JEQ deniedSyscall -> jump to DENY_EPERM
+  //   [start .. start+deniedCount-1]        : JEQ deniedSyscall -> jump to DENY_EPERM
   //   (optional if denyNetworkSockets):
   //     idx S   : JEQ socketNr -> jt=0 (fall through to S+1), jf=2 (jump to ALLOW)
   //     idx S+1 : LD args[0] (socket domain)
   //     idx S+2 : JEQ AF_UNIX -> jt=0 (fall through to ALLOW), jf=1 (jump to DENY_EPERM)
-  //   idx A = 4 + deniedCount + socketBlockLen     : RET ALLOW
+  //   idx A = start + deniedCount + socketBlockLen     : RET ALLOW
   //   idx D = A + 1                                : RET ERRNO|EPERM
-  const denyIndex = 4 + deniedCount + socketBlockLen + 1;
+  const denyIndex = start + deniedCount + socketBlockLen + 1;
 
   for (let i = 0; i < deniedCount; i++) {
-    const currentIndex = 4 + i;
+    const currentIndex = start + i;
     const jt = denyIndex - currentIndex - 1;
     insns.push({ code: BPF_JMP_JEQ_K, jt, jf: 0, k: table.deniedSyscalls[i] });
   }
@@ -180,10 +193,11 @@ export function encodeSeccompBpf(filters: readonly SockFilter[]): Buffer {
 export function openSeccompBpfFd(opts: {
   arch?: string;
   denyNetworkSockets: boolean;
+  plugin?: boolean;
 }): { fd: number; cleanup: () => void } | null {
   const arch = resolveSeccompArch(opts.arch);
   if (!arch) return null;
-  const bpf = encodeSeccompBpf(buildSeccompFilterInstructions({ arch, denyNetworkSockets: opts.denyNetworkSockets }));
+  const bpf = encodeSeccompBpf(buildSeccompFilterInstructions({ arch, denyNetworkSockets: opts.denyNetworkSockets, plugin: opts.plugin }));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-seccomp-"));
   const file = path.join(dir, "filter.bpf");
   fs.writeFileSync(file, bpf, { mode: 0o600 });

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, AppState, Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { openBrowserAsync } from "expo-web-browser";
-import { Globe, KeyRound, Mail, Smartphone } from "lucide-react-native";
+import { Globe } from "lucide-react-native";
 import { GitHubIcon, GoogleIcon } from "@/components/BrandIcons";
-import { AppMark, Appear, Button, Field, PressableScale, Screen, Sheet } from "@/components/ui";
+import { LoginLanding, VerificationCode } from "@/views/LoginLanding";
+import { Letter, Phone } from "@/components/OciraIcons";
+import { Appear, Button, Field, PressableScale, Screen, Sheet } from "@/components/ui";
 import type { OAuthProvider } from "@/lib/cloud-api";
 import {
   COUNTRY_CODES,
@@ -66,7 +67,6 @@ function useCooldown(
 
 export default function LoginScreen() {
   const { theme } = useTheme();
-  const insets = useSafeAreaInsets();
   const { sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, api } = useSession();
   const [panel, setPanel] = useState<Panel>("email");
   const [channel, setChannel] = useState<Channel>("email");
@@ -254,73 +254,7 @@ export default function LoginScreen() {
 
   return (
     <Screen>
-      <ScrollView
-        contentContainerStyle={[styles.page, { paddingBottom: Math.max(insets.bottom, spacing.l) }]}
-        showsVerticalScrollIndicator={false}
-      >
-        <Appear style={styles.main} offset={8}>
-          <View style={styles.identity}>
-            <AppMark size={72} />
-            <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>登录或注册 Ocira</Text>
-            <Text style={[styles.subtitle, { color: theme.textSecondary }]}>在手机上继续桌面端的对话和任务。</Text>
-          </View>
-
-          <View style={styles.methods}>
-            <Button
-              size="lg"
-              icon={Mail}
-              label={resumeEmail ? "继续邮箱验证" : "使用邮箱继续"}
-              onPress={() => open(resumeEmail ? "code" : "email", "email")}
-              disabled={busy}
-            />
-            <Button
-              size="lg"
-              variant="secondary"
-              icon={Smartphone}
-              label={resumePhone ? "继续手机号验证" : "使用手机号继续"}
-              onPress={() => open(resumePhone ? "code" : "phone", "phone")}
-              disabled={busy}
-            />
-            {configured.length > 0 ? (
-              <Appear style={styles.oauthWrap} offset={4}>
-                <View style={styles.oauthDivider}>
-                  <View style={[styles.oauthLine, { backgroundColor: theme.border }]} />
-                  <Text style={[styles.oauthDividerText, { color: theme.textTertiary }]}>或使用以下方式</Text>
-                  <View style={[styles.oauthLine, { backgroundColor: theme.border }]} />
-                </View>
-                <View style={styles.row}>
-                  {configured.map(({ id, name }) => (
-                    <PressableScale
-                      key={id}
-                      accessibilityLabel={`使用 ${name} 登录`}
-                      accessibilityState={{ busy: pending === id, disabled: busy }}
-                      disabled={busy}
-                      onPress={() => void run(id, () => loginWithProvider(id))}
-                      containerStyle={styles.providerContainer}
-                      style={[
-                        styles.provider,
-                        {
-                          backgroundColor: theme.bgSubtle,
-                          borderColor: theme.border,
-                          opacity: busy && pending !== id ? 0.45 : 1
-                        }
-                      ]}
-                    >
-                      {pending === id ? <ActivityIndicator color={theme.text} /> : id === "google" ? (
-                        <GoogleIcon size={18} />
-                      ) : <GitHubIcon size={18} color={theme.text} />}
-                      <Text style={[styles.providerName, { color: theme.text }]}>{name}</Text>
-                    </PressableScale>
-                  ))}
-                </View>
-              </Appear>
-            ) : null}
-            {!visible && error ? (
-              <Text accessibilityRole="alert" style={[styles.subtitle, { color: theme.red }]}>{error}</Text>
-            ) : null}
-          </View>
-        </Appear>
-
+      <LoginLanding footer={
         <View style={styles.footer}>
           {__DEV__ ? (
             <PressableScale
@@ -336,17 +270,72 @@ export default function LoginScreen() {
           <View style={styles.consent}>
             <Text style={[styles.legal, { color: theme.textSecondary }]}>继续即表示同意</Text>
             <PressableScale accessibilityRole="link" disabled={busy} onPress={() => showPolicy("terms")} style={styles.link}>
-              <Text style={[styles.legal, { color: theme.text }]}>服务条款</Text>
+              <Text style={[styles.legal, { color: theme.accent, fontWeight: "600" }]}>服务条款</Text>
             </PressableScale>
             <Text style={[styles.legal, { color: theme.textSecondary }]}>和</Text>
             <PressableScale accessibilityRole="link" disabled={busy} onPress={() => showPolicy("privacy")} style={styles.link}>
-              <Text style={[styles.legal, { color: theme.text }]}>隐私政策</Text>
+              <Text style={[styles.legal, { color: theme.accent, fontWeight: "600" }]}>隐私政策</Text>
             </PressableScale>
           </View>
         </View>
-      </ScrollView>
+      }>
+        <View style={styles.methods}>
+          <Button
+            size="lg"
+            icon={Letter}
+            label={resumeEmail ? "继续邮箱验证" : "使用邮箱继续"}
+            onPress={() => open(resumeEmail ? "code" : "email", "email")}
+            disabled={busy}
+          />
+          <Button
+            size="lg"
+            variant="secondary"
+            icon={Phone}
+            label={resumePhone ? "继续手机号验证" : "使用手机号继续"}
+            onPress={() => open(resumePhone ? "code" : "phone", "phone")}
+            disabled={busy}
+          />
+          {configured.length > 0 ? (
+            <Appear style={styles.oauthWrap} offset={4}>
+              <View style={styles.oauthDivider}>
+                <View style={[styles.oauthLine, { backgroundColor: theme.border }]} />
+                <Text style={[styles.oauthDividerText, { color: theme.textTertiary }]}>其他登录方式</Text>
+                <View style={[styles.oauthLine, { backgroundColor: theme.border }]} />
+              </View>
+              <View style={styles.row}>
+                {configured.map(({ id, name }) => (
+                  <PressableScale
+                    key={id}
+                    accessibilityLabel={`使用 ${name} 登录`}
+                    accessibilityState={{ busy: pending === id, disabled: busy }}
+                    disabled={busy}
+                    onPress={() => void run(id, () => loginWithProvider(id))}
+                    containerStyle={styles.providerContainer}
+                    style={[
+                      styles.provider,
+                      {
+                        backgroundColor: theme.bgElevated,
+                        borderColor: theme.borderStrong,
+                        opacity: busy && pending !== id ? 0.45 : 1
+                      }
+                    ]}
+                  >
+                    {pending === id ? <ActivityIndicator color={theme.text} /> : id === "google" ? (
+                      <GoogleIcon size={18} />
+                    ) : <GitHubIcon size={18} color={theme.text} />}
+                    <Text style={[styles.providerName, { color: theme.text }]}>{name}</Text>
+                  </PressableScale>
+                ))}
+              </View>
+            </Appear>
+          ) : null}
+          {!visible && error ? (
+            <Text accessibilityRole="alert" style={[styles.subtitle, { color: theme.red }]}>{error}</Text>
+          ) : null}
+        </View>
+      </LoginLanding>
 
-      <Sheet visible={visible} dismissible={!busy} onClose={() => { if (!locked.current) close(); }} title={title}>
+      <Sheet art={panel === "code" ? "key" : panel === "server" ? "privacy" : panel === "phone" ? "phone" : "mail"} visible={visible} dismissible={!busy} onClose={() => { if (!locked.current) close(); }} title={title}>
         <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={styles.sheet}>
           <Appear key={`${panel}-${channel}`} offset={4} style={styles.step}>
             {panel === "code" ? (
@@ -354,25 +343,11 @@ export default function LoginScreen() {
                 <Text accessibilityLiveRegion="polite" style={[styles.detail, { color: theme.textSecondary }]}>
                   验证码已发至 {codeTargetDisplay}
                 </Text>
-                <Field
-                  accessibilityLabel={channel === "phone" ? "短信验证码" : "邮箱验证码"}
-                  icon={KeyRound}
-                  autoFocus
-                  textContentType="oneTimeCode"
-                  autoComplete="one-time-code"
-                  keyboardType="number-pad"
-                  returnKeyType="go"
-                  autoCorrect={false}
-                  placeholder="6 位数字"
-                  value={code}
-                  editable={!busy}
-                  onChangeText={(value) => { setError(null); setCode(loginDigits(value)); }}
-                  onSubmitEditing={verify}
-                  error={error}
-                  style={styles.code}
-                />
+                <VerificationCode label={channel === "phone" ? "短信验证码" : "邮箱验证码"}
+                  code={code} busy={busy} error={error} onSubmit={verify}
+                  onChange={value => { setError(null); setCode(loginDigits(value)); }} />
                 <Button
-                  label="登录 / 注册"
+                  label="登录"
                   size="lg"
                   onPress={verify}
                   disabled={code.length !== 6 || pending === "send"}
@@ -399,7 +374,7 @@ export default function LoginScreen() {
                 <Text style={[styles.detail, { color: theme.textSecondary }]}>首次验证会自动创建账号，无需密码。</Text>
                 <Field
                   accessibilityLabel="邮箱地址"
-                  icon={Mail}
+                  icon={Letter}
                   autoFocus
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -466,7 +441,7 @@ export default function LoginScreen() {
                 </ScrollView>
                 <Field
                   accessibilityLabel="手机号"
-                  icon={Smartphone}
+                  icon={Phone}
                   autoFocus
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -518,21 +493,17 @@ export default function LoginScreen() {
 }
 
 const styles = StyleSheet.create({
-  page: { flexGrow: 1, alignItems: "center", paddingHorizontal: spacing.xl, paddingTop: spacing.xl },
-  main: { flexGrow: 1, width: "100%", maxWidth: 400, justifyContent: "center", gap: 44, paddingVertical: spacing.xxl },
-  identity: { alignItems: "center", gap: spacing.s },
-  title: { ...typeScale.largeTitle, marginTop: spacing.m, textAlign: "center" },
-  subtitle: { ...typeScale.callout, textAlign: "center" },
+  subtitle: { fontSize: 15, lineHeight: 22, textAlign: "center" },
   methods: { gap: spacing.m },
-  oauthWrap: { gap: spacing.m },
+  oauthWrap: { gap: spacing.m, marginTop: 4 },
   oauthDivider: { flexDirection: "row", alignItems: "center", gap: spacing.m },
   oauthLine: { flex: 1, height: StyleSheet.hairlineWidth },
   oauthDividerText: { ...typeScale.caption, fontWeight: "400" },
   row: { flexDirection: "row", gap: spacing.s },
   providerContainer: { flex: 1 },
   provider: {
-    minHeight: 46,
-    borderRadius: radius.m,
+    minHeight: 50,
+    borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
     alignItems: "center",
@@ -546,7 +517,7 @@ const styles = StyleSheet.create({
   serverUrl: { ...typeScale.footnote, flexShrink: 1 },
   consent: { flexDirection: "row", justifyContent: "center", flexWrap: "wrap", alignItems: "center" },
   link: { minHeight: 44, paddingHorizontal: spacing.xs, justifyContent: "center" },
-  legal: { ...typeScale.footnote },
+  legal: { ...typeScale.caption, fontWeight: "400" },
   sheet: { paddingHorizontal: spacing.l, paddingVertical: spacing.m, alignItems: "center" },
   step: { width: "100%", maxWidth: 460, gap: spacing.l },
   detail: { ...typeScale.callout },
@@ -558,6 +529,5 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth
   },
   countryChipText: { ...typeScale.footnote, fontWeight: "500" },
-  code: { letterSpacing: 3, fontSize: 18, fontVariant: ["tabular-nums"] },
   codeActions: { flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap" }
 });

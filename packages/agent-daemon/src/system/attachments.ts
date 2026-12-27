@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AttachmentInfo } from "@myagent/protocol-sdk";
+import { MAX_TASK_ATTACHMENTS, type AttachmentInfo } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import type { DocumentFormat } from "../documents/generate.js";
@@ -14,7 +14,7 @@ const ALLOWED_MIME: Record<string, string> = {
   "image/gif": ".gif"
 };
 const MAX_BYTES = 8 * 1024 * 1024;
-export const MAX_TASK_ATTACHMENTS = 4;
+export { MAX_TASK_ATTACHMENTS };
 export const MAX_DOCUMENT_BYTES = 6 * 1024 * 1024;
 const documents = {
   ".pdf": ["pdf", "application/pdf"],

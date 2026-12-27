@@ -10,7 +10,7 @@ const arches = { "aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64
 const run = (tool, args) => execFileSync(tool, args, { stdio: "inherit" });
 
 // A valid Mach-O signature on the sidecar alone missed the v0.2.93 failure.
-// Require the resource seal of the outer app and check both executables.
+// Require the resource seal of the outer app and check each executable.
 export function verifyMacApp(app, target, version, developerId = false) {
   const arch = arches[target];
   if (!arch) throw new Error("Unexpected macOS target " + target);
@@ -27,13 +27,16 @@ export function verifyMacApp(app, target, version, developerId = false) {
     const value = execFileSync("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", plist], { encoding: "utf8" }).trim();
     if (value !== expected) throw new Error(`Unexpected ${key} in ${app}: ${value}`);
   }
-  for (const binary of ["myagent-desktop", "agent-daemon"]) {
+  for (const binary of ["myagent-desktop", "agent-daemon", "ocira-plugin-node"]) {
     const file = path.join(contents, "MacOS", binary);
     if (!fs.lstatSync(file).isFile()) throw new Error("Missing executable " + file);
     fs.accessSync(file, fs.constants.X_OK);
     run("/usr/bin/lipo", [file, "-verify_arch", arch]);
   }
-  run("/usr/bin/codesign", ["--verify", "--strict", path.join(contents, "MacOS/agent-daemon")]);
+  for (const binary of ["agent-daemon", "ocira-plugin-node"]) {
+    run("/usr/bin/codesign", ["--verify", "--strict", path.join(contents, "MacOS", binary)]);
+  }
+  fs.accessSync(path.join(contents, "Resources/binaries/Node-LICENSE.txt"));
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
   if (developerId) {
     run("/usr/bin/xcrun", ["stapler", "validate", app]);
@@ -69,7 +72,15 @@ export async function verifyMacBundles(bundleDir, target, version, {
     // Cross-builds always get the static checks above. Execution is opt-in
     // for a non-native binary (e.g. a Mac with Rosetta installed).
     if (smoke) {
+      // A properly sealed binary may still trap during V8 startup, or fail
+      // asynchronously when initializing the provider response stream.
+      run(path.join(installed, "Contents/MacOS/ocira-plugin-node"), [
+        "--jitless", "--permission", "-e",
+        "if (!process.permission || process.permission.has('child') || process.permission.has('net')) process.exit(1); " +
+        "new Response('ok').text().then(s => { if (s !== 'ok') process.exit(2) })"
+      ]);
       const engine = path.join(installed, "Contents/MacOS/agent-daemon");
+      run(process.execPath, [fileURLToPath(new URL("./stdio-plugin-zip.mjs", import.meta.url)), engine]);
       console.log("Packaged engine startup and restart", await smokeEngine(engine, { readyMs: 60_000 }));
     }
   } finally {

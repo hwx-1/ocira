@@ -1,5 +1,7 @@
 import fs from "node:fs";
-import { TaskInputSchema, TaskInputKeySchema, type TaskInput } from "@myagent/protocol-sdk";
+import { TaskModelChoiceSchema, type TaskModelChoice, TaskInputSchema, TaskInputKeySchema, type TaskInput } from "@myagent/protocol-sdk";
+import { requireAttachments } from "../../system/attachments.js";
+import { redactProviderText } from "../../model-provider-runtime/protocol.js";
 import { daemonDb } from "../../db/sqlite.js";
 import type { TaskRpcContext, TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -36,49 +38,70 @@ export class TaskFollowUps {
     return input.data;
   }
 
-  /** 排队追问续跑：取出最早一条追问，按同任务续跑语义起下一轮（本轮结束后自动触发） */
-  async continueQueuedFollowUp(taskId: string) {
-    const next = daemonDb.shiftQueuedFollowUp(taskId);
-    if (!next) return;
-    this.host.broadcast({ type: "task.follow_ups_changed", taskId, reason: "shifted", followUpId: next.id });
+  /** Keep the editable head until model selection and the entire new turn have succeeded. */
+  async continueQueuedFollowUp(taskId: string, retryChoice?: TaskModelChoice) {
+    if (this.tasks.state.isBusy(taskId)) return;
     const task = daemonDb.getTask(taskId);
-    if (!task) return;
-    const worktreeGone = task.isolation === "worktree" && (
-      task.worktreeState === "discarded" ||
-      (task.worktreePath ? !fs.existsSync(task.worktreePath) : !task.requirePlanApproval)
-    );
-    if (worktreeGone) {
-      this.tasks.receipts.recordOutcome(task, { status: "failed", discardQueued: true, betweenRounds: true });
-      return;
-    }
+    if (!task || task.archivedAt || ["waiting_input", "interrupted", "running", "queued"].includes(task.status)) return;
+    const next = daemonDb.listQueuedFollowUps(taskId)[0];
+    if (!next) return;
     const resuming = { cancelled: false };
     this.tasks.state.resumingFollowUps.set(taskId, resuming);
+    let committed = false;
+    let changed = false;
+    const sameHead = () => {
+      const head = daemonDb.listQueuedFollowUps(taskId)[0];
+      // Editing only changes prompt. Merging creates a fresh ID.
+      return head?.id === next.id && head.prompt === next.prompt;
+    };
     try {
-      const attachmentIds = next.attachmentIds ?? [];
-      const { modelChoice, modelSelection } = await followUpRoute(
-        daemonDb.getTaskRound(taskId, task.round), attachmentIds, next.modelChoice, next.context?.modelSelection
-      );
+      if (task.isolation === "worktree" && (task.worktreeState === "discarded" ||
+          (task.worktreePath ? !fs.existsSync(task.worktreePath) : !task.requirePlanApproval))) {
+        throw new Error("隔离工作树已不可用，请复制追问到新任务");
+      }
+      const extraRoots = task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [];
+      const { attachmentIds, expertId, prompt, context } = next;
+      const route = await followUpRoute(daemonDb.getTaskRound(taskId, task.round), attachmentIds,
+        retryChoice ?? next.modelChoice, retryChoice ? undefined : context?.modelSelection);
       if (resuming.cancelled) return;
-      const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, next.prompt, task.round + 1, next.context);
-      const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-        prompt: effectivePrompt, rawPrompt: next.prompt, turnIntent,
-        expertId: next.expertId,
-        attachmentIds,
-        desktopOwner: next.context?.desktopOwner,
-        disableDocumentOutput: next.context?.disableDocumentOutput,
-        modelChoice,
-        modelSelection
+      const saved = daemonDb.transaction(() => {
+        if (!sameHead()) return;
+        requireAttachments(attachmentIds);
+        const current = daemonDb.getTask(taskId);
+        if (!current || current.archivedAt || current.round !== task.round || current.status !== task.status) {
+          throw new Error("任务状态已变化，请刷新后重试");
+        }
+        const turn = buildFollowUpContext(current, prompt, task.round + 1, context);
+        const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
+          ...turn, ...route, rawPrompt: prompt, expertId, attachmentIds,
+          skillIds: context?.skillIds, summonedBotId: context?.summonedBotId,
+          desktopOwner: context?.desktopOwner, disableDocumentOutput: context?.disableDocumentOutput
+        });
+        daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
+        if (!daemonDb.deleteQueuedFollowUp(taskId, next.id)) throw new Error("队列已更新，请刷新");
+        const event = { type: "task.follow_up", taskId, prompt, round, attachmentIds, followUpId: next.id };
+        return { round, turn, event, seq: daemonDb.appendTaskEvent(taskId, event) };
       });
-      daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: next.prompt });
-      this.host.broadcast({ type: "task.follow_up", taskId, prompt: next.prompt, round, attachmentIds });
-      this.tasks.lifecycle.launchTask(taskId, effectivePrompt, task.worktreePath ?? task.workspacePath, next.expertId, modelSelection, round, attachmentIds,
-        task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], { guidanceOwner: next.context?.guidanceOwner });
+      if (!saved) { changed = true; return; }
+      committed = true;
+      this.host.broadcast(saved.event, saved.seq);
+      this.host.broadcast({ type: "task.follow_ups_changed", taskId, reason: "shifted", followUpId: next.id });
+      this.tasks.lifecycle.launchTask(taskId, saved.turn.prompt, task.worktreePath ?? task.workspacePath,
+        expertId, route.modelSelection, saved.round, attachmentIds, extraRoots, { guidanceOwner: context?.guidanceOwner });
     } catch (err) {
       if (resuming.cancelled) return;
-      console.error(`[Daemon] 排队追问续跑失败（任务 ${taskId}）: ${String(err)}`);
-      this.tasks.receipts.recordOutcome(daemonDb.getTask(taskId) ?? task, { status: "failed", betweenRounds: true });
+      if (!committed && !sameHead()) { changed = true; return; }
+      const error = redactProviderText(err instanceof Error ? err.message : String(err)).slice(0, 600) || "无法发送追问";
+      console.error(`[Daemon] 排队追问续跑失败（任务 ${taskId}）: ${error}`);
+      if (committed) {
+        this.tasks.receipts.recordOutcome(daemonDb.getTask(taskId)!, { status: "failed", betweenRounds: true, error });
+      } else {
+        daemonDb.markQueuedFollowUpFailed(taskId, next.id, error);
+        this.host.broadcast({ type: "task.follow_ups_changed", taskId, reason: "failed", followUpId: next.id });
+      }
     } finally {
       this.tasks.state.resumingFollowUps.delete(taskId);
+      if (changed && !resuming.cancelled) void this.continueQueuedFollowUp(taskId);
     }
   }
 
@@ -91,14 +114,25 @@ export class TaskFollowUps {
     "task.followUp.update": rpc => this.editQueued(rpc),
     "task.followUp.delete": rpc => this.editQueued(rpc),
     "task.followUp.prioritize": rpc => this.editQueued(rpc),
-    "task.followUp.sendNow": ({ params, reply }) => {
+    "task.followUp.sendNow": ({ params, clientOwner, reply }) => {
       const taskId = String(params.taskId || "");
-      if (!daemonDb.getTask(taskId)) throw new Error(`任务不存在: ${taskId}`);
+      const task = daemonDb.getTask(taskId);
+      if (!task) throw new Error(`任务不存在: ${taskId}`);
+      if (task.archivedAt || task.status === "waiting_input" || task.status === "interrupted") {
+        throw new Error("请先恢复任务或处理当前问题");
+      }
+      if (this.tasks.state.resumingFollowUps.has(taskId)) throw new Error("正在发送追问，请稍候");
+      const retryChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
+      if (retryChoice && params.followUpId === undefined) throw new Error("请选择一条失败的追问重试");
       const rawFollowUpId = params.followUpId !== undefined ? Number(params.followUpId) : undefined;
       if (rawFollowUpId !== undefined) {
         if (!Number.isInteger(rawFollowUpId) || rawFollowUpId <= 0) throw new Error("追问记录 id 非法");
         const existing = daemonDb.getQueuedFollowUp(taskId, rawFollowUpId);
         if (!existing) throw new Error("这条追问已执行或不存在，请刷新队列");
+        if (retryChoice && (!existing.lastError || this.tasks.state.isActive(taskId) ||
+            (existing.context?.guidanceOwner && existing.context.guidanceOwner !== clientOwner()))) {
+          throw new Error("请在原窗口选择尚未发出的失败追问重试");
+        }
         daemonDb.prioritizeQueuedFollowUp(taskId, rawFollowUpId);
       } else {
         const collapsed = daemonDb.collapseQueuedFollowUps(taskId);
@@ -112,7 +146,7 @@ export class TaskFollowUps {
         this.tasks.lifecycle.abortTaskRound(taskId, "task-steered");
         stoppedCurrent = true;
       } else if (!taskEntry && !this.tasks.state.resumingFollowUps.has(taskId)) {
-        void this.continueQueuedFollowUp(taskId);
+        void this.continueQueuedFollowUp(taskId, retryChoice);
       }
       this.host.broadcast({ type: "task.follow_ups_changed", taskId, reason: "prioritized", followUpId: rawFollowUpId });
       reply({ items: this.queuedFollowUpViews(taskId), stoppedCurrent });

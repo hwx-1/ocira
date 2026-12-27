@@ -5,7 +5,9 @@ export interface GroupSoulDialogProps {
   groupId: string;
   groupName: string;
   initialContent: string;
-  onSave: (groupId: string, content: string) => Promise<void>;
+  members: Array<{ id: string; name: string; enabled: boolean }>;
+  coordinatorSetting?: string | null;
+  onSave: (groupId: string, content: string, coordinatorBotId?: string | null) => Promise<void>;
   onClose: () => void;
 }
 
@@ -16,7 +18,8 @@ const MAX_CHARS = 12_000;
  * 在群聊维度维护团队公共约定（编码规范、测试门禁、分支策略、禁区），
  * 自动同步注入本群所有 Bot 的讨论与工作树执行上下文。
  */
-export function GroupSoulDialog({ groupId, groupName, initialContent, onSave, onClose }: GroupSoulDialogProps) {
+export function GroupSoulDialog({ groupId, groupName, initialContent, members, coordinatorSetting, onSave, onClose }: GroupSoulDialogProps) {
+  const [coordinator, setCoordinator] = useState(coordinatorSetting ?? "__auto__");
   const [content, setContent] = useState(initialContent);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,7 +29,8 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, onSave, on
     setSaving(true);
     setError(null);
     try {
-      await onSave(groupId, content);
+      const setting = coordinator === "__auto__" ? null : coordinator;
+      await onSave(groupId, content, setting === (coordinatorSetting ?? null) ? undefined : setting);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -49,7 +53,7 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, onSave, on
         <header className="flex items-center gap-2 border-b border-line/70 px-4 py-3">
           <BookText size={15} className="shrink-0 text-fg-muted" />
           <div className="min-w-0 flex-1">
-            <h2 className="m-0 truncate text-[13.5px] font-semibold text-fg">群级共享规范（GROUP_SOUL.md）</h2>
+            <h2 className="m-0 truncate text-[13.5px] font-semibold text-fg">群总控与共享规范</h2>
             <p className="m-0 mt-0.5 text-[11px] text-fg-faint">
               对「{groupName}」内全部 Bot 自动生效，避免在每个 Bot 的 SOUL.md 中重复维护团队规则
             </p>
@@ -66,6 +70,20 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, onSave, on
         </header>
 
         <div className="flex flex-col gap-2 p-4">
+          <label className="flex items-center gap-3 text-xs font-medium text-fg">
+            群总控
+            <select className="oc-field min-w-0 flex-1 rounded-lg px-2 py-1.5" value={coordinator}
+              disabled={saving} onChange={event => setCoordinator(event.target.value)}>
+              <option value="__auto__">自动识别唯一的总控成员</option>
+              <option value="">不设总控</option>
+              {coordinator && coordinator !== "__auto__" && !members.some(b => b.id === coordinator) &&
+                <option disabled value={coordinator}>原总控已离群</option>}
+              {members.map(b => <option key={b.id} value={b.id} disabled={!b.enabled}>{b.name}{b.enabled ? "" : "（已暂停）"}</option>)}
+            </select>
+          </label>
+          <p className="m-0 mb-2 text-[11.5px] text-fg-muted">
+            @所有人 开工时由总控先选人、按依赖派活并验收。点名成员可直接交办。
+          </p>
           <textarea
             aria-label="群级共享规范正文"
             className="oc-field min-h-[240px] w-full resize-y rounded-xl p-3 font-code text-[12px] leading-[1.6] text-fg"
@@ -97,7 +115,7 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, onSave, on
             onClick={() => void handleSave()}
           >
             {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
-            <span>保存规范</span>
+            <span>保存设置</span>
           </button>
         </footer>
       </div>

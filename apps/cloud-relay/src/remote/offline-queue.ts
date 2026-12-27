@@ -1,4 +1,5 @@
 import {
+  canonicalJson,
   AckOfflineCommandInputSchema,
   EnqueueOfflineCommandInputSchema,
   REMOTE_ERRORS,
@@ -123,17 +124,6 @@ export class OfflineCommandService {
       throw new CloudApiError(REMOTE_ERRORS.HOST_NOT_FOUND, 404, "目标桌面宿主不存在或不属于当前账号");
     }
 
-    if (input.clientCommandId) {
-      const existing = await this.db.query<OfflineCommandRow>(
-        `SELECT * FROM remote_offline_commands
-         WHERE user_id = $1 AND host_id = $2 AND client_command_id = $3`,
-        [userId, input.hostId, input.clientCommandId]
-      );
-      if (existing[0]) {
-        return { command: toView(existing[0]), deduplicated: true };
-      }
-    }
-
     const now = Date.now();
     const id = randomId("offcmd");
     const expiresAt = now + (input.ttlMs ?? DEFAULT_OFFLINE_TTL_MS);
@@ -142,6 +132,7 @@ export class OfflineCommandService {
          (id, user_id, host_id, pairing_id, client_command_id, action_type, target_task_id,
           payload_json, sealed_envelope_json, status, created_at, updated_at, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $10, $11)
+       ON CONFLICT (user_id, host_id, client_command_id) WHERE client_command_id IS NOT NULL DO NOTHING
        RETURNING *`,
       [
         id,
@@ -157,7 +148,19 @@ export class OfflineCommandService {
         expiresAt
       ]
     );
-    return { command: toView(rows[0]), deduplicated: false };
+    if (rows[0]) return { command: toView(rows[0]), deduplicated: false };
+    const [original] = await this.db.query<OfflineCommandRow>(
+      `SELECT * FROM remote_offline_commands WHERE user_id=$1 AND host_id=$2 AND client_command_id=$3`,
+      [userId, input.hostId, input.clientCommandId]
+    );
+    if (!original || original.action_type !== input.actionType ||
+        original.target_task_id !== (input.targetTaskId ?? null) ||
+        original.pairing_id !== (input.pairingId ?? input.sealedEnvelope?.pairingId ?? null) ||
+        canonicalJson(parseJsonObject(original.payload_json)) !== canonicalJson(input.payload ?? null) ||
+        canonicalJson(parseJsonObject(original.sealed_envelope_json)) !== canonicalJson(input.sealedEnvelope ?? null)) {
+      throw new CloudApiError(-32602, 409, "同一 clientCommandId 不能用于不同指令");
+    }
+    return { command: toView(original), deduplicated: true };
   }
 
   /** 客户端查看账号下的离线指令队列与执行结果 */
@@ -260,7 +263,15 @@ export class OfflineCommandService {
       ]
     );
     if (!rows[0]) {
-      throw new CloudApiError(REMOTE_ERRORS.OFFLINE_COMMAND_NOT_FOUND, 404, "离线指令不存在或已结束");
+      const [old] = await this.db.query<OfflineCommandRow>(
+        "SELECT * FROM remote_offline_commands WHERE id=$1 AND host_id=$2", [commandId, hostId]
+      );
+      if (!old) throw new CloudApiError(REMOTE_ERRORS.OFFLINE_COMMAND_NOT_FOUND, 404, "离线指令不存在");
+      if (old.status === input.status && old.error_message === (input.errorMessage ?? null) &&
+          canonicalJson(parseJsonObject(old.result_json)) === canonicalJson(input.result ?? null)) {
+        return toView(old, false);
+      }
+      throw new CloudApiError(-32602, 409, "离线指令已有不同终态");
     }
     return toView(rows[0], false);
   }

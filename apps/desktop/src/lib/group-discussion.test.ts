@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
-import { buildDiscussionGroups, discussionTimeline, findDiscussionTurn, discussionPreview, stripMarkdownForPreview } from "./group-discussion";
+import { buildDiscussionGroups, groupTaskOrigin, discussionTimeline, findDiscussionTurn, discussionPreview, stripMarkdownForPreview } from "./group-discussion";
 
 const bot = (id: string, name: string): BotInfo => ({
   id,
@@ -58,6 +58,20 @@ const stream = (streamId: string, botId: string, content: string, replyToId = 1)
 });
 
 describe("buildDiscussionGroups", () => {
+  it("单人回复与多人分屏共享忙碌状态，落库的回复优先于过时的流", () => {
+    const active = stream("s1", "b1", "正在回复");
+    const build = (messages: GroupMessageView[], streams: GroupChatStreamItem[]) =>
+      buildDiscussionGroups({ messages: [userMessage(), ...messages], streams, bots, memberIds: ["b1", "b2"] });
+    const one = build([], [active]);
+    expect(one.threads.size).toBe(0);
+    expect(one.replyingTo.has(1)).toBe(true);
+    const done = botMessage(2, "b1", "已落库");
+    expect(build([done], [active]).replyingTo.has(1)).toBe(false);
+    const two = build([done], [active, stream("s2", "b2", "")]);
+    expect(two.replyingTo.has(1)).toBe(true);
+    expect(two.threads.get(1)?.live).toBe(true);
+  });
+
   it("同一轮的多位 Bot 回复归组，并按群成员顺序排列", () => {
     const groups = buildDiscussionGroups({
       messages: [userMessage(), botMessage(2, "b2", "后端意见"), botMessage(3, "b1", "前端意见")],
@@ -242,4 +256,15 @@ it("keeps the selected question when the same Bot streams twice alongside an old
   expect(turn?.answer?.id).toBe(5);
   expect(turn?.error).toBeUndefined();
   expect(findDiscussionTurn("b1", [old], [])).toBeUndefined();
+});
+
+it("locates the original dispatch by task ID even when parallel discussions use the same text", () => {
+  const source = userMessage(7);
+  const receipt: GroupMessageView = { ...userMessage(9), sender: "system", meta: {
+    taskSessionBatch: true, replyToId: 7,
+    dispatches: [{ botId: "b1", taskId: "task-1", botName: "Frontend", workerId: "w1", status: "running" }]
+  } };
+  expect(groupTaskOrigin([source, userMessage(8), receipt], "task-1")).toBe(7);
+  expect(groupTaskOrigin([userMessage(8), receipt], "task-1")).toBe(9);
+  expect(groupTaskOrigin([source, receipt], "missing")).toBeUndefined();
 });

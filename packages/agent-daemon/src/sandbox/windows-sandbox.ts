@@ -527,9 +527,12 @@ namespace OciraWindowsSandbox
             string pszAppContainerName,
             out IntPtr ppsidAppContainerSid);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int id);
+
         private static int RunIcacls(string arguments)
         {
-            var psi = new ProcessStartInfo("icacls.exe", arguments);
+            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"), arguments);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.RedirectStandardOutput = true;
@@ -631,7 +634,7 @@ namespace OciraWindowsSandbox
             }
         }
 
-        private static IntPtr CreateConfinedJob()
+        private static IntPtr CreateConfinedJob(bool plugin)
         {
             IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
             if (job == IntPtr.Zero)
@@ -644,7 +647,7 @@ namespace OciraWindowsSandbox
                 JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION |
                 JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
                 JOB_OBJECT_LIMIT_JOB_MEMORY;
-            ext.BasicLimitInformation.ActiveProcessLimit = 64;
+            ext.BasicLimitInformation.ActiveProcessLimit = plugin ? 1U : 64U;
             // 4 GiB 作业总内存上限，防止恶意/失控子进程耗尽宿主内存
             ext.JobMemoryLimit = new UIntPtr(4UL * 1024UL * 1024UL * 1024UL);
             int extSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
@@ -688,12 +691,14 @@ namespace OciraWindowsSandbox
             var writableRoots = new List<string>();
             var protectedSubpaths = new List<string>();
             var denyReadPaths = new List<string>();
+            bool plugin = false;
             var loweredRoots = new List<string>();
 
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
                 if (a == "--probe") { probeOnly = true; }
+                else if (a == "--plugin") { plugin = true; noNetwork = true; }
                 else if (a == "--no-network") { noNetwork = true; }
                 else if (a == "--mode" && i + 1 < args.Length) { mode = args[++i]; }
                 else if (a == "--cwd" && i + 1 < args.Length) { cwd = args[++i]; }
@@ -712,10 +717,19 @@ namespace OciraWindowsSandbox
             try
             {
                 token = CreateLowIntegrityRestrictedToken();
-                job = CreateConfinedJob();
+                job = CreateConfinedJob(plugin);
                 if (noNetwork)
                 {
-                    appContainerSid = EnsureNoNetAppContainerSid();
+                    if (plugin)
+                    {
+                        // Unique SID. Only the launcher's ephemeral read-only copy gets an ACL.
+                        if (DeriveAppContainerSidFromAppContainerName("Ocira.Plugin." + Guid.NewGuid().ToString("N"), out appContainerSid) != 0)
+                            throw new InvalidOperationException("Cannot derive plugin SID");
+                        var sid = new System.Security.Principal.SecurityIdentifier(appContainerSid);
+                        if (RunIcacls("\\"" + cwd + "\\" /grant *" + sid.Value + ":(OI)(CI)RX /Q") != 0)
+                            throw new InvalidOperationException("Cannot authorize plugin staging area");
+                    }
+                    else appContainerSid = EnsureNoNetAppContainerSid();
                     if (appContainerSid == IntPtr.Zero)
                     {
                         Console.Error.WriteLine("[WindowsSandbox] AppContainer network isolation unavailable");
@@ -766,6 +780,13 @@ namespace OciraWindowsSandbox
 
                 var si = new STARTUPINFOEX();
                 si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+                if (plugin)
+                {
+                    si.StartupInfo.dwFlags = 0x100;
+                    si.StartupInfo.hStdInput = GetStdHandle(-10);
+                    si.StartupInfo.hStdOutput = GetStdHandle(-11);
+                    si.StartupInfo.hStdError = GetStdHandle(-12);
+                }
                 uint creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
 
                 if (noNetwork && appContainerSid != IntPtr.Zero)
@@ -878,7 +899,7 @@ function findCscCompiler(): string | null {
   return null;
 }
 
-function ensureWindowsSandboxHelper(cacheDir: string): string | null {
+export function ensureWindowsSandboxHelper(cacheDir: string): string | null {
   if (process.platform !== "win32") return null;
   const source = buildWindowsSandboxLauncherSource();
   const hash = createHash("sha256").update(source).digest("hex").slice(0, 12);

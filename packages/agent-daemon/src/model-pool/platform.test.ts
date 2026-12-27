@@ -433,6 +433,12 @@ describe("Platform desktop session", () => {
     expect(await pool.platform.refresh()).toMatchObject({ linked: true, quota, error: undefined });
     expect(http.mock.calls.filter(([url]) => url.endsWith("/users/mine/info"))).toHaveLength(2);
     http.mockClear();
+    http.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.error(new DOMException("catalog body stalled", "TimeoutError")); }
+    }), { status: 200 }));
+    expect(await pool.platform.refresh()).toMatchObject({ linked: true, quota, error: undefined });
+    expect(http.mock.calls.filter(([url]) => url.endsWith("/users/mine/info"))).toHaveLength(2);
+    http.mockClear();
     http.mockRejectedValueOnce(reset);
     expect((await pool.probeEndpoint(options()[0].id)).ok).toBe(false);
     expect(http).toHaveBeenCalledTimes(1);

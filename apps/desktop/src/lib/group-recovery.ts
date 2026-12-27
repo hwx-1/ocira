@@ -1,16 +1,21 @@
 import type { GroupChatStreamItem, GroupTaskStreamItem } from "../hooks/useCollab";
-import type { GroupMemberState, GroupMemberStatus, GroupMessageView } from "./workspace-types";
+import type { DecisionGateView, GroupMemberState, GroupMemberStatus, GroupMessageView } from "./workspace-types";
 
-/** History and live events share one append-only ID space. A late snapshot must not erase a newer event. */
+/** Revision wins over arrival order. Keep empty tombstones in this bounded
+ * store so a snapshot started before a recall cannot restore the text. */
 export function mergeGroupMessages(previous: GroupMessageView[] | undefined, incoming: GroupMessageView[], limit = 300): GroupMessageView[] {
   if (incoming.length === 0) return previous ?? [];
   if (incoming.length === 1 && previous) {
     const message = incoming[0];
-    if (previous.some((item) => item.id === message.id)) return previous;
+    const prior = previous.find(item => item.id === message.id);
+    if (prior && (prior.meta?.revision ?? 1) >= (message.meta?.revision ?? 1)) return previous;
     if (!previous.length || previous[previous.length - 1].id < message.id) return [...previous, message].slice(-limit);
   }
   const messages = new Map((previous ?? []).map((message) => [message.id, message]));
-  for (const message of incoming) messages.set(message.id, message);
+  for (const message of incoming) {
+    const prior = messages.get(message.id);
+    if (!prior || (prior.meta?.revision ?? 1) < (message.meta?.revision ?? 1)) messages.set(message.id, message);
+  }
   return [...messages.values()].sort((a, b) => a.id - b.id).slice(-limit);
 }
 
@@ -83,4 +88,18 @@ export function isUnconfirmedGroupSendError(message: string): boolean {
   return message === "请求 group.send 超时" || message === "引擎响应超时" ||
     message === "连接已断开" || message === "本机引擎连接已断开" ||
     message.startsWith("请求发送失败:");
+}
+
+/** 缺失的快照不能覆盖实时决策。已解决的决策不能被较早的 pending 响应重新打开。 */
+export function reconcileGroupGates(groupId: string, previous: DecisionGateView[] | undefined,
+  incoming: DecisionGateView[] | undefined): DecisionGateView[] {
+  if (!Array.isArray(incoming)) return previous ?? [];
+  const byId = new Map((previous ?? []).map(gate => [gate.id, gate]));
+  for (const gate of incoming) {
+    if (!gate?.id || gate.groupId !== groupId) continue;
+    const existing = byId.get(gate.id);
+    if (existing && existing.status !== "pending" && gate.status === "pending") continue;
+    byId.set(gate.id, gate);
+  }
+  return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
 }

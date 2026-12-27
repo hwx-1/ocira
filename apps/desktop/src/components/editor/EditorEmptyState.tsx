@@ -22,7 +22,7 @@ const Hint = ({ keys, label, icon }: { keys: string; label: string; icon: React.
 /** 未打开文件时的引导页（Codex 风格：居中图标 + 主操作 + 快捷键提示） */
 export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, onQuickOpen, onShowTree, treeOpen = true }: EditorEmptyStateProps) {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+    <div className="oc-file-empty flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
       {hasRoot ? <FileText size={26} className="text-fg-faint" /> : <FolderOpen size={26} className="text-fg-faint" />}
       <div className="text-sm font-medium text-fg">{hasRoot ? "文件" : "引入一个文件夹开始"}</div>
       <p className="max-w-md text-xs text-fg-muted">

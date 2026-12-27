@@ -112,8 +112,8 @@ async function bootstrap() {
 
   await load("startup.ready", async () => {
     const hub = new DaemonControlHub(transport);
-    remoteManager.attachHub(hub);
     if (!(await hub.ready)) process.exit(0);
+    remoteManager.attachHub(hub);
     writePidFile();
     if (transport === "stdio") hub.attachStdio();
   });

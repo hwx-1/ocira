@@ -6,10 +6,10 @@ import { executeSubagent } from "./subagent.js";
 
 export function createDelegation(host: WorkflowHost, run: PreparedWorkflow) {
   const { taskId, workspaceRoot, extraRoots, round, delegationAttemptId, abortSignal, turn } = run;
-  const { collaborators, maxConcurrent, publicHandoff, guidance, recallRoot } = run.delegation;
+  const { collaborators, maxConcurrent, publicHandoff, guidance, recallClaim } = run.delegation;
   const context = {
     taskId, workspaceRoot, extraRoots, modelSelection: run.modelSelection,
-    limits: turn.limits, publicHandoff, guidance, recallRoot
+    policy: turn.policy, publicHandoff, guidance, recallClaim
   };
   const swarm: EphemeralAgentSwarm = new EphemeralAgentSwarm({
     collaborators, round,
@@ -23,16 +23,16 @@ export function createDelegation(host: WorkflowHost, run: PreparedWorkflow) {
     maxConcurrentPerDepth: Math.min(maxConcurrent, Math.max(1, host.services.settings.get().execution.maxNodesPerTask)),
     resolveScopedTools: (agent, signal) => EphemeralAgentSwarm.filterSystemTools(
       agent.capabilities.flatMap(capability => {
-        if (turn.limits.noWrite && capability === "code") return ["read" as const];
-        if (turn.limits.noTerminal && capability === "terminal") return [];
+        if (turn.policy.limits.noWrite && capability === "code") return ["read" as const];
+        if (turn.policy.limits.noTerminal && capability === "terminal") return [];
         return [capability];
       }),
       host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, signal, { delegated: true })
     ),
     runSubagent: async input => {
       const prepared = prepareSubagentContext({
-        recall: claim => host.services.recall(claim),
         directives: () => host.services.directives(),
+        sandboxWritable: () => host.services.settings.get().sandbox?.mode !== "read-only",
         groupSource: () => host.hooks.getExtraTools?.(taskId)?.["group.readSource"]
       }, context, input);
       return executeSubagent(host.services.models, swarm, prepared);

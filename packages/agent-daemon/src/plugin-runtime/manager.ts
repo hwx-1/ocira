@@ -1,8 +1,16 @@
+import { resolvePluginEntry } from "./isolation.js";
+import type { PluginExecution } from "../tools/dynamic-registry.js";
+import { assertLaunchPermissions, launchValues } from "../plugin-registry/activation.js";
+import type { RetrievalQuery } from "../rag/hybrid.js";
+import { pluginToolId } from "../tools/identity.js";
+import type { DynamicToolDefinition } from "../tools/dynamic-registry.js";
+import type { RegisteredToolDescriptor } from "./process-registry.js";
 import { registerMcpTools } from "./mcp-registration.js";
 import { SkillAccess } from "./skill-access.js";
 import { decorateRecord } from "./status.js";
-import type { McpApprovalHandler, McpToolEventSink, ToolTrace } from "../mcp/types.js";
+import type { McpApprovalHandler, McpToolEventSink } from "../mcp/types.js";
 import path from "node:path";
+import fs from "node:fs";
 import type { CoreTool } from "ai";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonDb } from "../db/sqlite.js";
@@ -12,6 +20,16 @@ import { dshRuntime } from "../dsh/runtime.js";
 import { PluginProcessRegistry } from "./process-registry.js";
 import { jsonSchemaToZod, DynamicToolRegistry } from "./tool-registry.js";
 
+function registrationKey(record: PluginRecordView) {
+  return JSON.stringify([record.fingerprint, record.permissions, record.source.root, record.runtime, record.kinds]);
+}
+
+function matchesWorkspace(record: PluginRecordView, projectPath?: string) {
+  const roots = [record.projectPath, record.source.projectPath].filter((root): root is string => !!root);
+  if (!roots.length) return !record.source.kind.startsWith("project-");
+  return !!projectPath && roots.every(root => path.resolve(root) === path.resolve(projectPath));
+}
+
 /**
  * Daemon 进程内的插件能力协调器。
  * 第三方代码仍由 McpManager/PluginProcessHost 独立进程运行；本类只处理已登记记录、
@@ -19,7 +37,16 @@ import { jsonSchemaToZod, DynamicToolRegistry } from "./tool-registry.js";
  */
 export class PluginRuntimeManager {
   readonly dynamicTools = new DynamicToolRegistry();
-  readonly processes = new PluginProcessRegistry();
+  private invalidate(id: string, reason: string) {
+    this.dynamicTools.unregisterByPlugin(id);
+    this.active.delete(id);
+    this.syncErrors.set(id, reason);
+  }
+
+  readonly processes = new PluginProcessRegistry(
+    (id, reason) => this.invalidate(id, reason),
+    (record, tools) => this.registerTools(record, tools, false)
+  );
   /** 由传输层注入人工审批，未注入时拒绝调用。 */
   public mcpApprovalHandler?: McpApprovalHandler;
   public mcpToolEventHandler?: McpToolEventSink;
@@ -38,181 +65,137 @@ export class PluginRuntimeManager {
         summary: entry.summary
       });
     },
-    (pluginId, error) => {
-      this.dynamicTools.unregisterByPlugin(pluginId);
-      this.syncErrors.set(pluginId, error);
-    },
+    (pluginId, error) => this.invalidate(pluginId, error),
     (event) => this.mcpToolEventHandler?.(event)
   );
 
   private readonly skills = new SkillAccess(() => daemonDb.pluginRegistry, (id, name) => this.recordDynamicToolCall(id, name));
   private readonly syncErrors = new Map<string, string>();
 
-  /** 根据数据库中的启用记录对账：启动新 MCP、移除停用来源、同步插件进程。 */
-  public async sync(records = daemonDb.pluginRegistry.list()): Promise<{ started: string[]; errors: Array<{ pluginId: string; error: string }> }> {
+  private pending = Promise.resolve();
+  private readonly active = new Map<string, string>();
+
+  /** Serialize publication, revocation, teardown and reconciliation. Downloads
+   * and scans happen outside the queue. A failed operation cannot poison it. */
+  public exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const task = this.pending.then(operation);
+    this.pending = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  public sync(records?: PluginRecordView[]) {
+    return this.exclusive(() => this.reconcile(records));
+  }
+
+  /** Called only from the lifecycle queue. Remove visibility before any await. */
+  public async retire(id: string, retainProvider = false) {
+    this.active.delete(id);
+    this.syncErrors.delete(id);
+    this.dynamicTools.unregisterByPlugin(id);
+    this.mcp.stopServer(id);
+    await this.processes.stop(id);
+    if (dshRuntime.runningIds().includes(id)) await dshRuntime.stop(id);
+    const provider = providerRegistry.list().find(item => item.providerId === id);
+    if (provider && !retainProvider) await providerRegistry.unregister(id);
+    else if (provider?.enabled) await providerRegistry.setEnabled(id, false);
+  }
+
+  public async reconcile(records = daemonDb.pluginRegistry.list(), only?: ReadonlySet<string>) {
+    this.processes.records = daemonDb.pluginRegistry;
     const started: string[] = [];
     const errors: Array<{ pluginId: string; error: string }> = [];
-    const enabledMcp = new Set<string>();
-    const enabledChildPlugins = new Set<string>();
-    const currentIds = new Set(records.map((record) => record.id));
-    this.processes.records = daemonDb.pluginRegistry;
-
-    // 已删除登记或遗留的旧进程也必须回收，不能只遍历当前仍存在的记录。
-    for (const running of this.processes.list()) {
-      if (!currentIds.has(running.pluginId)) await this.processes.stop(running.pluginId);
+    const current = new Map(records.map(item => [item.id, item]));
+    const live = new Set([
+      ...this.active.keys(), ...this.syncErrors.keys(), ...this.mcp.serverIds(), ...dshRuntime.runningIds(),
+      ...this.processes.list().map(p => p.pluginId), ...this.dynamicTools.list().map(t => t.pluginId),
+      ...providerRegistry.list().map(p => p.providerId)
+    ]);
+    for (const id of live) {
+      if (only && !only.has(id)) continue;
+      const record = current.get(id);
+      if (!record?.enabled || !record.trusted) await this.retire(id, record?.kinds.includes("model-provider"));
     }
-    for (const tool of this.dynamicTools.list()) {
-      if (!currentIds.has(tool.pluginId)) this.dynamicTools.unregisterByPlugin(tool.pluginId);
-    }
-    for (const pluginId of this.mcp.serverIds()) {
-      if (!currentIds.has(pluginId)) this.mcp.stopServer(pluginId);
-    }
-    for (const provider of providerRegistry.list()) {
-      if (!currentIds.has(provider.providerId)) await providerRegistry.unregister(provider.providerId);
-    }
-    for (const pluginId of dshRuntime.runningIds()) {
-      if (!currentIds.has(pluginId)) await dshRuntime.stop(pluginId);
-    }
-
     for (const record of records) {
-      if (!record.enabled) {
-        this.syncErrors.delete(record.id);
-        this.dynamicTools.unregisterByPlugin(record.id);
-        this.mcp.stopServer(record.id);
-        await this.processes.stop(record.id);
-        if (record.manifest.kinds.includes("dsh-plugin")) await dshRuntime.stop(record.id);
-        if (record.manifest.kinds.includes("model-provider") && providerRegistry.list().some((p) => p.providerId === record.id)) {
-          await providerRegistry.setEnabled(record.id, false);
-        }
-        continue;
-      }
-      if (record.manifest.kinds.includes("model-provider")) {
-        try {
-          const directory = record.source.root ?? path.dirname(record.source.manifestPath ?? "");
-          const entry = record.manifest.entry;
-          if (!entry) throw new Error("Provider 缺少入口");
-          const entryPath = path.isAbsolute(entry) ? entry : path.resolve(directory, entry);
-          if (!providerRegistry.list().some((p) => p.providerId === record.id)) {
-            await providerRegistry.register({
-              providerId: record.id,
-              entry: entryPath,
-              cwd: directory,
-              env: {},
-              enableNodePermissions: true,
-              readRoots: [directory],
-              // 清单/登记元数据可被扫描与导出，绝不能承载 API Key。
-              // Provider 凭据的独立加密配置通道尚未实现，因此这里只传非敏感运行配置。
-              ...(record.manifest.metadata.providerOptions !== undefined
-                ? { providerConfig: record.manifest.metadata.providerOptions }
-                : {})
-            });
-          } else {
-            await providerRegistry.setEnabled(record.id, true);
-          }
-          started.push(record.id);
-          this.syncErrors.delete(record.id);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.syncErrors.set(record.id, message);
-          errors.push({ pluginId: record.id, error: message });
-        }
-      }
-      if (record.manifest.kinds.includes("dsh-plugin")) {
-        try {
-          const directory = record.source.root ?? path.dirname(record.source.manifestPath ?? "");
-          const entryPath = record.manifest.entry
-            ? (path.isAbsolute(record.manifest.entry) ? record.manifest.entry : path.resolve(directory, record.manifest.entry))
-            : "";
-          const dsh = await dshRuntime.start(record.id, {
-            entry: entryPath,
-            inject: record.manifest.inject,
-            ...(record.manifest.metadata.dsh as { inject?: string[] } | undefined)?.inject
-              ? { inject: (record.manifest.metadata.dsh as { inject?: string[] }).inject }
-              : {}
+      const { id, manifest } = record;
+      if ((only && !only.has(id)) || !record.enabled || !record.trusted) continue;
+      const provider = manifest.kinds.includes("model-provider");
+      const dsh = manifest.kinds.includes("dsh-plugin");
+      const mcp = manifest.kinds.includes("mcp-server");
+      if (!provider && !dsh && !mcp && record.runtime !== "node-child") continue;
+      const key = registrationKey(record);
+      const authorized = () => {
+        const live = daemonDb.pluginRegistry.get(id);
+        return !!live?.enabled && live.trusted && registrationKey(live) === key;
+      };
+      try {
+        assertLaunchPermissions(record);
+        if ([mcp, provider, dsh].filter(Boolean).length > 1) throw new Error("一个插件只能选择一种执行后端");
+        // MCP revalidates its source before reusing an existing connection.
+        if (this.active.get(id) === key && !mcp && this.decorate(record).runtimeState?.status === "running") continue;
+        if (this.active.get(id) !== key && live.has(id)) await this.retire(id);
+        const root = record.source.root ?? (record.source.manifestPath ? path.dirname(record.source.manifestPath) : "");
+        const directory = mcp ? root : fs.realpathSync(root);
+        const entry = provider || dsh ? resolvePluginEntry(directory, manifest.entry) : "";
+        if (mcp) {
+          await registerMcpTools(record, this.mcp, this.dynamicTools, (task, name) => this.recordDynamicToolCall(task, name), authorized);
+        } else if (provider) {
+          await providerRegistry.register({
+            providerId: id, entry, readRoots: [directory],
+            upstream: { hosts: launchValues(record, "network"), current: authorized },
+            ...(manifest.metadata.providerOptions !== undefined ? { providerConfig: manifest.metadata.providerOptions } : {})
           });
-          this.dynamicTools.unregisterByPlugin(record.id);
-          for (const tool of dsh.tools) {
-            const name = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_");
-            this.dynamicTools.register({
-              id: `plugin:${record.id}:${name}`,
-              name,
-              description: tool.description ?? `DSH tool ${tool.name}`,
-              inputSchema: jsonSchemaToZod(tool.inputSchema as Record<string, unknown> | undefined),
-              source: "plugin",
-              pluginId: record.id,
-              execute: async (args, context) => {
-                this.recordDynamicToolCall(context.taskId, name);
-                return dshRuntime.callTool(record.id, tool.name, args, context.taskId);
-              }
-            });
-          }
-          this.syncErrors.delete(record.id);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.syncErrors.set(record.id, message);
-          errors.push({ pluginId: record.id, error: message });
-          this.dynamicTools.unregisterByPlugin(record.id);
+        } else {
+          const running = dsh
+            ? await dshRuntime.start(id, { entry, inject: (manifest.metadata.dsh as { inject?: string[] } | undefined)?.inject ?? manifest.inject }, reason => this.invalidate(id, reason))
+            : await this.processes.start(record);
+          if (!running.host.snapshot().running) throw new Error("插件在注册完成前已退出");
+          this.registerTools(record, running.tools, dsh);
         }
-      }
-      if (record.runtime === "node-child"
-        && !record.manifest.kinds.includes("model-provider")
-        && !record.manifest.kinds.includes("dsh-plugin")) {
-        enabledChildPlugins.add(record.id);
-        const existing = this.processes.get(record.id);
-        if (existing?.record.fingerprint === record.fingerprint && existing.host.snapshot().running) {
-          this.syncErrors.delete(record.id);
-          continue;
-        }
+        this.active.set(id, key);
+        this.syncErrors.delete(id);
+        started.push(id);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await this.retire(id, provider);
+        this.syncErrors.set(id, message);
         try {
-          const running = await this.processes.start(record);
-          this.dynamicTools.unregisterByPlugin(record.id);
-          for (const tool of running.tools) {
-            const name = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_");
-            this.dynamicTools.register({
-              id: `plugin:${record.id}:${name}`,
-              name,
-              description: tool.description ?? `Plugin tool ${tool.name}`,
-              inputSchema: jsonSchemaToZod(tool.inputSchema as Record<string, unknown> | undefined),
-              source: "plugin",
-              pluginId: record.id,
-              execute: async (args, context) => {
-                this.recordDynamicToolCall(context.taskId, name);
-                return this.processes.callTool(record.id, tool.name, args, context.taskId);
-              }
-            });
-          }
-          started.push(record.id);
-          this.syncErrors.delete(record.id);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.syncErrors.set(record.id, message);
-          errors.push({ pluginId: record.id, error: message });
-          this.dynamicTools.unregisterByPlugin(record.id);
-        }
-      }
-      if (record.manifest.kinds.includes("mcp-server")) {
-        enabledMcp.add(record.id);
-        try {
-          await registerMcpTools(record, this.mcp, this.dynamicTools, (id, name) => this.recordDynamicToolCall(id, name));
-          started.push(record.id);
-          this.syncErrors.delete(record.id);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.syncErrors.set(record.id, message);
-          errors.push({ pluginId: record.id, error: message });
-        }
-      }
-    }
-    for (const record of records) {
-      if (!enabledMcp.has(record.id)) this.mcp.stopServer(record.id);
-      if (!enabledChildPlugins.has(record.id)
-        && record.runtime === "node-child"
-        && !record.manifest.kinds.includes("model-provider")
-        && !record.manifest.kinds.includes("dsh-plugin")) {
-        await this.processes.stop(record.id);
+          daemonDb.pluginRegistry.audit({ pluginId: id, action: "runtime_error", decision: "denied",
+            summary: "插件启动或注册失败", metadata: { runtime: record.runtime, version: record.version } });
+        } catch { /* Report the original runtime error. */ }
+        errors.push({ pluginId: id, error: message });
       }
     }
     return { started, errors };
+  }
+
+  private registerTools(record: PluginRecordView, tools: RegisteredToolDescriptor[], dsh: boolean) {
+    const pluginId = record.id;
+    if (!tools.length && (record.provides.includes("tools") || record.kinds.includes("tool"))) {
+      throw new Error("插件声明提供工具，但未返回任何工具");
+    }
+    this.dynamicTools.replace(pluginId, tools.map(tool => {
+      if (typeof tool?.name !== "string" || !tool.name.trim() || tool.name.length > 128) throw new Error("插件工具名无效");
+      const name = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const id = pluginToolId(pluginId, name);
+      const definition: DynamicToolDefinition = {
+        id, name, description: tool.description ?? `Plugin tool ${tool.name}`,
+        inputSchema: jsonSchemaToZod(tool.inputSchema as Record<string, unknown> | undefined),
+        source: "plugin", pluginId,
+        execute: async (args, context) => {
+          const current = daemonDb.pluginRegistry.get(pluginId);
+          if (this.dynamicTools.get(id) !== definition || !current?.enabled || !current.trusted ||
+            current.fingerprint !== record.fingerprint) throw new Error("插件授权或运行实例已变化，请重新选择工具");
+          if (!matchesWorkspace(current) && !matchesWorkspace(current, daemonDb.getTask(context.taskId)?.workspacePath)) {
+            throw new Error("插件不属于当前任务工作区");
+          }
+          this.recordDynamicToolCall(context.taskId, name);
+          return dsh
+            ? dshRuntime.callTool(pluginId, tool.name, args, context.taskId)
+            : this.processes.callTool(pluginId, tool.name, args, context.taskId, context);
+        }
+      };
+      return definition;
+    }));
   }
 
   public decorate(record: PluginRecordView): PluginRecordView {
@@ -226,8 +209,8 @@ export class PluginRuntimeManager {
     return records.map((record) => this.decorate(record));
   }
 
-  public skillSources(projectPath?: string, records = daemonDb.pluginRegistry.list()) {
-    return this.skills.skillSources(projectPath, records);
+  public skillSources(projectPath?: string, records = daemonDb.pluginRegistry.list(), query?: string | RetrievalQuery) {
+    return this.skills.skillSources(projectPath, records, query);
   }
 
   public skillPrompt(records = daemonDb.pluginRegistry.list()) {
@@ -251,24 +234,47 @@ export class PluginRuntimeManager {
     try { daemonDb.recordToolCall(taskId, name); } catch { /* 统计失败不影响工具执行 */ }
   }
 
-  public dynamicCoreTools(taskId: string, allowed?: string[], context?: ToolTrace & { abortSignal?: AbortSignal }): Record<string, CoreTool> {
-    const { abortSignal, ...trace } = context ?? {};
-    if (!allowed) return this.dynamicTools.toCoreTools(taskId, abortSignal, trace);
+  /** Check the stable workspace (never a temporary worktree), trust and the
+   * running registration version for both direct and discovered tools. */
+  public registeredMcpTools(projectPath?: string) {
+    const running = this.mcp.listTools();
+    if (!running.length) return [];
+    const plugins = new Set(daemonDb.pluginRegistry.list().filter(record => {
+      if (!record.enabled || !record.trusted || !record.manifest.kinds.includes("mcp-server")) return false;
+      const current = this.mcp.status(record.id);
+      if (!current?.running || current.version !== record.fingerprint) return false;
+      if (this.active.get(record.id) !== registrationKey(record)) return false;
+      return matchesWorkspace(record, projectPath);
+    }).map(record => record.id));
+    return running.filter(item => plugins.has(item.pluginId) && this.dynamicTools.get(item.qualifiedId)?.pluginId === item.pluginId);
+  }
+
+  public dynamicCoreTools(taskId: string, allowed?: string[], context?: PluginExecution, projectPath?: string): Record<string, CoreTool> {
+    const { abortSignal, getTools, ...trace } = context ?? {};
     const registry = new DynamicToolRegistry();
-    for (const name of new Set(allowed)) {
+    for (const name of new Set(allowed ?? this.dynamicTools.list().map(tool => tool.id))) {
       // Qualified IDs are permissions. A lossy model-name conversion must never
       // turn a different plugin or tool into an authorized one.
       const tool = this.dynamicTools.get(name);
-      if (tool) registry.register(tool);
+      if (!tool) continue;
+      if (tool.source === "plugin") {
+        const record = daemonDb.pluginRegistry.get(tool.pluginId);
+        if (!record?.enabled || !record.trusted || !matchesWorkspace(record, projectPath)) continue;
+      }
+      registry.register(tool);
     }
-    return registry.toCoreTools(taskId, abortSignal, trace);
+    return registry.toCoreTools(taskId, abortSignal, trace, getTools);
   }
 
   public async shutdown(): Promise<void> {
-    await this.mcp.shutdown();
-    await this.processes.shutdown();
-    await dshRuntime.shutdown();
-    this.dynamicTools.list().forEach((tool) => this.dynamicTools.unregisterByPlugin(tool.pluginId));
+    await this.exclusive(async () => {
+      this.active.clear();
+      this.syncErrors.clear();
+      await this.mcp.shutdown();
+      await this.processes.shutdown();
+      await dshRuntime.shutdown();
+      this.dynamicTools.list().forEach((tool) => this.dynamicTools.unregisterByPlugin(tool.pluginId));
+    });
   }
 }
 

@@ -10,10 +10,15 @@ export const setItemAsync = (key: string, value: string) => invoke("secure.set",
 export const deleteItemAsync = (key: string) => invoke("secure.remove", { key });
 
 export const getStringAsync = () => invoke<string | null>("clipboard.get");
-export const setStringAsync = (value: string) => invoke("clipboard.set", { value });
+export async function setStringAsync(value: string): Promise<boolean> {
+  await invoke("clipboard.set", { value });
+  return true;
+}
 export const ImpactFeedbackStyle = { Light: "light" };
+export const NotificationFeedbackType = { Success: "success" };
 export const selectionAsync = () => invoke("haptic").catch(() => undefined);
 export const impactAsync = selectionAsync;
+export const notificationAsync = selectionAsync;
 
 export function getRandomBytes(length: number) {
   return crypto.getRandomValues(new Uint8Array(length));

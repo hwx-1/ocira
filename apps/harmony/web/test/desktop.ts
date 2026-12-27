@@ -30,6 +30,21 @@ const replies = {
   "task.list": [], "task.start": { taskId: "fixture-task" },
   "project.list": [{ name: "fixture-project", path: "/demo/project" }, { name: "fixture-other", path: "/demo/other" }],
   "approval.list": [], "models.snapshot": {},
+  "group.list": [
+    { id: "mobile", name: "移动端体验", projectPath: "/demo/Ocira", memberIds: ["design", "product", "dev"],
+      coordinatorBotId: "product", groupSoul: "发布前检查小屏布局。", updatedAt: Date.now() },
+    { id: "docs", name: "文档协作", projectPath: "/demo/Docs", memberIds: ["writer", "product"], updatedAt: Date.now() - 2400000 }
+  ],
+  "bot.list": [
+    { id: "design", name: "设计师", avatar: "sparkles", enabled: true }, { id: "product", name: "产品经理", avatar: "rabbit-3d", enabled: true },
+    { id: "dev", name: "工程师", avatar: "🛠️", enabled: true }, { id: "writer", name: "技术编辑", avatar: "book", enabled: true }
+  ],
+  "group.messages": { messages: [
+    { id: 1, sender: "user", botId: null, kind: "text", content: "登录页在小屏上表现怎么样？", createdAt: Date.now() - 60000 },
+    { id: 2, sender: "bot", botId: "design", kind: "text", content: "在 320 像素宽的屏幕上，登录按钮和协议链接都可以直接看到。", createdAt: Date.now() - 40000 },
+    { id: 3, sender: "bot", botId: "product", kind: "text", content: "再看一下键盘弹起时，验证码输入框会不会被遮住。", createdAt: Date.now() - 20000 }
+  ].map(message => ({ ...message, groupId: "mobile", taskId: null, meta: null })) },
+  "group.members": [{ botId: "dev", status: "running" }],
   "computer.remoteScreenshot": {
     width: 800, height: 600, logicalWidth: 400, logicalHeight: 300,
     dataUrl: "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="teal"/></svg>')

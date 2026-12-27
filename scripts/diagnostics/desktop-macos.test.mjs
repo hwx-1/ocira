@@ -12,6 +12,8 @@ const target = process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple
 test("Tauri signs the outer application even without a Developer ID", () => {
   assert.equal(config.bundle.macOS.signingIdentity, "-");
   assert.ok(config.bundle.createUpdaterArtifacts);
+  assert.ok(config.bundle.externalBin.includes("binaries/ocira-plugin-node"));
+  assert.ok(config.bundle.resources.includes("binaries/Node-LICENSE.txt"));
 });
 
 test("an application without a resource seal cannot pass the release check", t => {
@@ -27,7 +29,8 @@ test("a signed engine cannot mask a broken outer app or altered resources", { sk
   const contents = path.join(app, "Contents");
   const macos = path.join(contents, "MacOS");
   fs.mkdirSync(macos, { recursive: true });
-  fs.mkdirSync(path.join(contents, "Resources"));
+  fs.mkdirSync(path.join(contents, "Resources", "binaries"), { recursive: true });
+  fs.writeFileSync(path.join(contents, "Resources", "binaries", "Node-LICENSE.txt"), "fixture");
   const resource = path.join(contents, "Resources", "message.txt");
   fs.writeFileSync(resource, "original");
   const info = path.join(contents, "Info.plist");
@@ -41,7 +44,7 @@ test("a signed engine cannot mask a broken outer app or altered resources", { sk
   const binary = path.join(root, "fixture");
   execFileSync("/usr/bin/clang", ["-x", "c", "-", "-o", binary], { input: "int main(void) { return 0; }" });
   sign(binary);
-  for (const name of ["myagent-desktop", "agent-daemon"]) fs.copyFileSync(binary, path.join(macos, name));
+  for (const name of ["myagent-desktop", "agent-daemon", "ocira-plugin-node"]) fs.copyFileSync(binary, path.join(macos, name));
   assert.throws(() => verifyMacApp(app, target, config.version), /resource seal/);
   sign(app);
   verifyMacApp(app, target, config.version);

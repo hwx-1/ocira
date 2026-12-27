@@ -10,6 +10,8 @@ export interface MemoryContextCandidate {
   source: "manual" | "automatic";
   pinned: boolean;
   updatedAt: number;
+  /** Query-local cosine similarity. Never serialized into prompts or memory records. */
+  similarity?: number;
   provenance?: ProjectMemoryProvenance;
 }
 export interface MemoryContextVisibility {

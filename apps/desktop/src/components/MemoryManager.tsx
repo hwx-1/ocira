@@ -122,7 +122,7 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
   }
 
   return (
-    <section aria-label={t("personalization.memories")} className="flex min-w-0 flex-col gap-2" data-memory-manager>
+    <section aria-label={t("personalization.memories")} className="flex min-w-0 flex-col gap-2" data-memory-manager data-editing={Boolean(add || edit)}>
       <ProjectGuidanceControls projects={projects} connected={connected} />
       <p className="m-0 text-xs leading-relaxed text-fg-muted">{t("memory.scopeHelp")}</p>
       <MemoryCandidateReview connected={connected} projects={projects} onMemorySaved={onRefresh}

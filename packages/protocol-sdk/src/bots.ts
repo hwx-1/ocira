@@ -3,6 +3,7 @@
  * 所有时间戳均为 Unix ms；View 不暴露数据库行结构。
  */
 
+import { readBotAvatarId } from "./bot-avatars.js";
 import type { ReasoningEffort } from "./model-pool.js";
 import type { TaskCheckpoint } from "./rpc.js";
 
@@ -266,7 +267,7 @@ function normalizeProposal(raw: unknown): BotChatActionProposal | null {
       name: obj.name.trim().slice(0, 60),
       purpose: obj.purpose.trim().slice(0, 300),
       persona: typeof obj.persona === "string" && obj.persona.trim() ? obj.persona.trim().slice(0, 4000) : undefined,
-      avatar: typeof obj.avatar === "string" && obj.avatar.trim() ? obj.avatar.trim().slice(0, 8) : undefined,
+      avatar: readBotAvatarId(obj.avatar),
       templateId: typeof obj.templateId === "string" && obj.templateId.trim() ? obj.templateId.trim() : null,
       preferredModelId:
         typeof obj.preferredModelId === "string" && obj.preferredModelId.trim() ? obj.preferredModelId.trim() : null,

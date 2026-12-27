@@ -1,3 +1,4 @@
+import { commandParams, RpcError } from "@myagent/protocol-sdk";
 import { normalizeEngineDiagnostic, type EngineDiagnostic } from "./engine-diagnostic";
 import { recordEngineTiming, replyTimings } from "./reply-timing";
 /**
@@ -52,12 +53,7 @@ export function nativeConnectionDetail(status: {
   };
 }
 
-export class RpcError extends Error {
-  constructor(public code: number, message: string) {
-    super(message);
-    this.name = "RpcError";
-  }
-}
+export { RpcError };
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -155,18 +151,20 @@ class DaemonRpcClient {
     this.connect();
   }
 
-  public request<T>(method: string, params?: object): Promise<T> {
+  public request<T>(method: string, input?: object): Promise<T> {
+    const params = commandParams(method, input, () => crypto.randomUUID());
+    const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
     if (isTauri) {
       return invoke<unknown>("daemon_rpc", { method, params: params ?? {} }).then(
         (result) => result as T,
         (err) => {
-          throw new RpcError(-32000, typeof err === "string" ? err : String(err));
+          throw RpcError.from(err, requestId);
         }
       );
     }
 
     if (this.state !== "open" || !this.ws) {
-      return Promise.reject(new RpcError(-32000, "本机 Agent 引擎未连接"));
+      return Promise.reject(RpcError.transport("本机 Agent 引擎未连接", requestId, false));
     }
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} });
@@ -174,8 +172,8 @@ class DaemonRpcClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new RpcError(-32000, `请求 ${method} 超时`));
-      }, REQUEST_TIMEOUT_MS);
+        reject(RpcError.transport(`请求 ${method} 超时`, requestId));
+      }, method === "bot.mcp.inspect" ? 245_000 : REQUEST_TIMEOUT_MS);
 
       this.pending.set(id, {
         resolve: (value) => {
@@ -184,7 +182,7 @@ class DaemonRpcClient {
         },
         reject: (err) => {
           clearTimeout(timer);
-          reject(err);
+          reject(RpcError.from(err, requestId));
         },
         timer
       });
@@ -194,7 +192,7 @@ class DaemonRpcClient {
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
-        reject(new RpcError(-32000, `请求发送失败: ${String(err)}`));
+        reject(RpcError.transport(`请求发送失败: ${String(err)}`, requestId, false));
       }
     });
   }
@@ -278,7 +276,7 @@ class DaemonRpcClient {
         this.pending.delete(msg.id);
         clearTimeout(pending.timer);
         if (msg.error) {
-          pending.reject(new RpcError(Number(msg.error.code ?? -32603), String(msg.error.message ?? "未知错误")));
+          pending.reject(RpcError.from(msg.error));
         } else {
           pending.resolve(msg.result);
         }
@@ -309,7 +307,7 @@ class DaemonRpcClient {
   private failAllPending() {
     for (const [, pending] of this.pending) {
       clearTimeout(pending.timer);
-      pending.reject(new RpcError(-32000, "连接已断开"));
+      pending.reject(RpcError.transport("连接已断开"));
     }
     this.pending.clear();
   }

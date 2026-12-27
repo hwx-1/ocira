@@ -17,7 +17,7 @@ import {
   Palette,
   Plug,
   Settings2,
-  Sliders,
+  SlidersHorizontal,
   Smile,
   Sparkles,
   Terminal,
@@ -88,30 +88,26 @@ export const GROUPS: Array<{ id: GroupId; labelKey: string }> = [
 ];
 
 export const SECTIONS: SectionDef[] = [
-  // 个人设置：个人主页固定在第一位，其余按使用频率排序
-  { id: "account", group: "personal", icon: CircleUser, Component: AccountSection },
   { id: "general", group: "personal", icon: Settings2, Component: GeneralSection },
   { id: "appearance", group: "personal", icon: Palette, Component: AppearanceSection },
-  { id: "profile", group: "personal", icon: Activity, Component: ProfileSection },
-  { id: "import", group: "personal", icon: Download, Component: ImportSection },
-  { id: "voice", group: "personal", icon: Mic, Component: VoiceSection },
-  { id: "configuration", group: "personal", icon: Sliders, Component: ConfigurationSection },
   { id: "personalization", group: "personal", icon: Sparkles, Component: PersonalizationSection },
-  { id: "pets", group: "personal", icon: Smile, Component: PetsSection },
-  { id: "shortcuts", group: "personal", icon: Keyboard, Component: ShortcutsSection },
+  { id: "voice", group: "personal", icon: Mic, Component: VoiceSection },
   { id: "notifications", group: "personal", icon: Bell, Component: NotificationsSection },
-  { id: "billing", group: "personal", icon: CreditCard, Component: BillingSection },
-  { id: "usage", group: "personal", icon: BarChart3, Component: UsageSection },
-  // 集成
+  { id: "shortcuts", group: "personal", icon: Keyboard, Component: ShortcutsSection },
+  { id: "pets", group: "personal", icon: Smile, Component: PetsSection },
+  { id: "configuration", group: "integrations", icon: SlidersHorizontal, Component: ConfigurationSection },
   { id: "computerUse", group: "integrations", icon: Monitor, Component: ComputerUseSection },
-  { id: "plugins", group: "integrations", icon: Package, Component: PluginsSection },
   { id: "browser", group: "integrations", icon: Globe, Component: BrowserSection },
-  // 编码
-  { id: "hooks", group: "coding", icon: Webhook, Component: HooksSection },
-  { id: "connection", group: "coding", icon: Plug, Component: ConnectionSection },
+  { id: "plugins", group: "integrations", icon: Package, Component: PluginsSection },
+  { id: "connection", group: "integrations", icon: Plug, Component: ConnectionSection },
   { id: "git", group: "coding", icon: GitBranch, Component: GitSection },
-  { id: "environment", group: "coding", icon: Terminal, Component: EnvironmentSection },
   { id: "worktrees", group: "coding", icon: FolderGit2, Component: WorktreesSection },
-  // 已归档
-  { id: "archivedChats", group: "archived", icon: Archive, Component: ArchivedSection }
+  { id: "environment", group: "coding", icon: Terminal, Component: EnvironmentSection },
+  { id: "hooks", group: "coding", icon: Webhook, Component: HooksSection },
+  { id: "profile", group: "archived", icon: Activity, Component: ProfileSection },
+  { id: "usage", group: "archived", icon: BarChart3, Component: UsageSection },
+  { id: "billing", group: "archived", icon: CreditCard, Component: BillingSection },
+  { id: "import", group: "archived", icon: Download, Component: ImportSection },
+  { id: "archivedChats", group: "archived", icon: Archive, Component: ArchivedSection },
+  { id: "account", group: "archived", icon: CircleUser, Component: AccountSection }
 ];

@@ -19,6 +19,7 @@ $install = Join-Path $root '程序'
 $profileDir = Join-Path $root 'profile'
 $state = Join-Path $profileDir '.myagent'
 $daemon = Join-Path $install 'agent-daemon.exe'
+$pluginNode = Join-Path $install 'ocira-plugin-node.exe'
 $uninstaller = Join-Path $install 'uninstall.exe'
 
 function Invoke-Setup([string]$File, [string]$Options, [string]$Stage) {
@@ -69,15 +70,20 @@ try {
   New-Item -ItemType Directory -Path $state | Out-Null
   # NSIS /D= must be the final argument, unquoted even when the path contains spaces.
   Invoke-Setup $installer "/S /NS /D=$install" 'install'
-  foreach ($file in @($daemon, $uninstaller)) {
+  foreach ($file in @($daemon, $pluginNode, $uninstaller)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed binary: $(Split-Path $file -Leaf)" }
   }
   $apps = @(Get-ChildItem -LiteralPath $install -File -Filter '*.exe' |
-    Where-Object { $_.FullName -notin @($daemon, $uninstaller) })
+    Where-Object { $_.FullName -notin @($daemon, $pluginNode, $uninstaller) })
   if ($apps.Count -ne 1) { throw "Expected one installed desktop executable, found $($apps.Count)" }
   $expected = Get-FileHash "$repo/apps/desktop/src-tauri/binaries/agent-daemon-x86_64-pc-windows-msvc.exe"
   if ((Get-FileHash -LiteralPath $daemon).Hash -ne $expected.Hash) { throw 'Installed engine differs from build' }
   Write-Host "PASS installed engine SHA256: $($expected.Hash)"
+  if (-not (Test-Path -LiteralPath "$install/binaries/Node-LICENSE.txt" -PathType Leaf)) { throw 'Missing Node license' }
+  $expectedNode = Get-FileHash "$repo/apps/desktop/src-tauri/binaries/ocira-plugin-node-x86_64-pc-windows-msvc.exe"
+  if ((Get-FileHash -LiteralPath $pluginNode).Hash -ne $expectedNode.Hash) { throw 'Installed plugin runtime differs from build' }
+  & node "$PSScriptRoot/stdio-plugin-zip.mjs" $daemon
+  if ($LASTEXITCODE -ne 0) { throw 'Installed plugin runtime failed' }
   & node "$PSScriptRoot/stdio-engine-smoke.mjs" $daemon
   if ($LASTEXITCODE -ne 0) { throw 'Installed stdio smoke failed' }
 

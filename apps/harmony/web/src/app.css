@@ -11,9 +11,19 @@ html, body, #root {
 #root { background-color: Canvas; color: CanvasText; }
 input, textarea { font: inherit; }
 @media (prefers-reduced-motion: no-preference) {
-  .route:not([hidden]) { animation: enter 145ms ease-out; }
+  .route:not([hidden]) { animation: enter 160ms ease-out; }
+  .route[data-depth="detail"]:not([hidden]) { animation: forward 255ms cubic-bezier(.17,.82,.26,1); }
+  .route[data-motion="return"]:not([hidden]) { animation: returnToList 185ms ease-out; }
 }
+@keyframes forward { from { opacity: 0; transform: translateX(38px); } }
+@keyframes returnToList { from { opacity: .6; transform: translateX(-14px); } }
 @keyframes enter {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* ArkWeb uses a one-row textarea for RN multiline. Let the bounded composer grow. */
+textarea { field-sizing: content; min-width: 0; resize: none; }
+textarea:focus:not(:focus-visible), input:focus:not(:focus-visible) { outline: none; }
+textarea:focus-visible, input:focus-visible { outline: 1px solid #7778ef; outline-offset: 1px; }
+:focus-visible:not(input):not(textarea) { outline: 2px solid #7778ef; outline-offset: -2px; }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { clearDraft, draftMatchesReturn, saveDraft } from "./draft-store";
+import { clearDraft, draftMatchesReturn, loadDraft, saveDraft, taskDraftKey } from "./draft-store";
 
 describe("task drafts after Bot review", () => {
   it("retains the reviewed attempt across a reload, until edited or cleared", async () => {
@@ -27,4 +27,22 @@ describe("task drafts after Bot review", () => {
       vi.unstubAllGlobals();
     }
   });
+});
+
+it("keeps each account and primary project in a distinct new task draft", () => {
+  const a = taskDraftKey("alice", "/a", null);
+  const b = taskDraftKey("alice", "/b", null);
+  const other = taskDraftKey("bob", "/a", null);
+  try {
+    saveDraft(a, "project A");
+    expect(loadDraft(b)).toBe("");
+    saveDraft(b, "project B");
+    expect(loadDraft(taskDraftKey("alice", "/a", null))).toBe("project A");
+    expect(loadDraft(b)).toBe("project B");
+    expect(loadDraft(other)).toBe("");
+    expect(taskDraftKey("a:b", "c", null)).not.toBe(taskDraftKey("a", "b:c", null));
+  } finally {
+    clearDraft(a);
+    clearDraft(b);
+  }
 });

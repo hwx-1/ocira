@@ -39,6 +39,7 @@ export class GroupBoardRpc {
       instruction: row.instruction,
       publisher: row.publisher,
       status: row.status,
+      planSourceId: row.planSourceId, dependencyIds: row.dependencyIds,
       prerequisiteId: row.prerequisiteId,
       assigneeBotId: row.assigneeBotId,
       claimedByBotId: row.claimedByBotId,
@@ -157,6 +158,9 @@ export class GroupBoardRpc {
           meta: { boardTaskId: cancelled.id, boardAction: "cancelled", boardTitle: cancelled.title }
         });
         this.emitBoardUpdated(cancelled);
+        if (cancelled.planSourceId && cancelled.planSourceId === daemonDb.currentGroupPlan(existing.groupId)?.sourceId) {
+          this.services.autoDispatch.coordinator.control(existing.groupId, "cancel");
+        }
       }
       reply({ cancelled: Boolean(cancelled), task: cancelled ? this.boardTaskView(cancelled) : null });
     },

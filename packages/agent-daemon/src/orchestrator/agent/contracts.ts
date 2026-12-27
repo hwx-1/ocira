@@ -31,6 +31,7 @@ export interface AgentLoopInput {
   modelSelection?: TaskModelSelection;
   expert: Pick<ExpertConfig, "id" | "modelPreference">;
   allowWrite: boolean;
+  readOnlyGroupAnalysis?: boolean;
   tools: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
   onSteering?: (updates: string[]) => void;

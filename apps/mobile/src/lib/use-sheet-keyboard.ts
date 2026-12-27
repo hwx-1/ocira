@@ -72,7 +72,7 @@ export function useSheetKeyboardLayout({
         windowHeight,
         baselineWindowHeight: baselineRef.current,
         insetsBottom,
-      insetsTop
+        insetsTop
       }),
     [insetsBottom, insetsTop, keyboardHeight, windowHeight]
   );

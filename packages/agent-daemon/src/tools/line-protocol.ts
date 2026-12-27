@@ -1,32 +1,50 @@
+/** Newline-delimited JSON. Count wire bytes before decoding a complete frame:
+ * UTF-8 can straddle reads, and a complete oversized line can arrive in one read. */
 export class LineProtocolParser {
-  private buffer = "";
-  /** 非法 JSON/超长行属于协议违规；宿主可选择隔离该插件，而不是当作普通消息处理。 */
+  private parts: Buffer[] = [];
+  private bytes = 0;
+  private discarding = false;
   public onProtocolError?: (message: string) => void;
 
-  constructor(private readonly onMessage: (value: unknown) => void) {}
+  constructor(private readonly onMessage: (value: unknown) => void, private readonly maxBytes = 8 * 1024 * 1024) {}
 
   push(chunk: string | Buffer): void {
-    this.buffer += String(chunk);
-    let index = this.buffer.indexOf("\n");
-    while (index >= 0) {
-      const line = this.buffer.slice(0, index).trim();
-      this.buffer = this.buffer.slice(index + 1);
-      if (line) {
-        try {
-          this.onMessage(JSON.parse(line));
-        } catch {
-          // 非法帧不能终止宿主；由上层决定拒绝该插件并保留其他插件。
-          if (this.onProtocolError) this.onProtocolError("插件发送了非法 JSON 帧");
-          else this.onMessage({ protocol: 1, id: null, error: { code: "PROTOCOL_MISMATCH", message: "插件发送了非法 JSON 帧" } });
+    const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let offset = 0;
+    while (offset < input.length) {
+      const newline = input.indexOf(10, offset);
+      const end = newline < 0 ? input.length : newline;
+      if (!this.discarding) {
+        this.bytes += end - offset;
+        if (this.bytes > this.maxBytes) {
+          this.parts = [];
+          this.bytes = 0;
+          this.discarding = true;
+          this.fail("IPC 单行超过限制");
+        } else if (end > offset) {
+          this.parts.push(input.subarray(offset, end));
         }
       }
-      index = this.buffer.indexOf("\n");
+      if (newline < 0) return;
+      offset = newline + 1;
+      if (this.discarding) {
+        this.discarding = false;
+        continue;
+      }
+      if (this.bytes === 0) continue;
+      const line = Buffer.concat(this.parts, this.bytes).toString("utf8").trim();
+      this.parts = [];
+      this.bytes = 0;
+      if (!line) continue;
+      let message: unknown;
+      try { message = JSON.parse(line); }
+      catch { this.fail("插件发送了非法 JSON 帧"); continue; }
+      this.onMessage(message);
     }
-    // 防止恶意插件无限发送无换行数据。
-    if (this.buffer.length > 8 * 1024 * 1024) {
-      this.buffer = "";
-      if (this.onProtocolError) this.onProtocolError("IPC 单行超过 8MB");
-      else this.onMessage({ protocol: 1, id: null, error: { code: "PROTOCOL_MISMATCH", message: "IPC 单行超过 8MB" } });
-    }
+  }
+
+  private fail(message: string) {
+    if (this.onProtocolError) this.onProtocolError(message);
+    else this.onMessage({ protocol: 1, id: null, error: { code: "PROTOCOL_MISMATCH", message } });
   }
 }

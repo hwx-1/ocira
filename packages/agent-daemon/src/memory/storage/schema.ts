@@ -49,6 +49,8 @@ export function initializeMemory(db: Database.Database) {
       ON memories(scope, project_path, bot_id, pinned, source, updated_at DESC, id);
     CREATE INDEX IF NOT EXISTS idx_memories_scope_content
       ON memories(scope, project_path, bot_id, content_key);
+    CREATE INDEX IF NOT EXISTS idx_memories_vector_scope
+      ON memories(scope, project_path, bot_id, id);
 
     CREATE TABLE IF NOT EXISTS memory_tombstones (
       scope TEXT NOT NULL,
@@ -109,7 +111,9 @@ function initMemorySearch(db: Database.Database) {
       PRIMARY KEY (scope, scope_id, term, memory_id)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_memory_search_row ON memory_search_terms(memory_id);
-    CREATE TABLE IF NOT EXISTS memory_search_rows (memory_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS memory_search_rows (
+      memory_id TEXT PRIMARY KEY, version INTEGER NOT NULL, embedding_model TEXT, embedding BLOB
+    );
 
     CREATE TRIGGER IF NOT EXISTS memory_search_delete AFTER DELETE ON memories BEGIN
       DELETE FROM memory_search_terms WHERE memory_id = OLD.id;
@@ -119,6 +123,23 @@ function initMemorySearch(db: Database.Database) {
       AFTER UPDATE OF id, scope, project_path, bot_id, content, source, pinned ON memories BEGIN
       DELETE FROM memory_search_terms WHERE memory_id = OLD.id;
       DELETE FROM memory_search_rows WHERE memory_id = OLD.id;
+    END;
+  `);
+  // Keep both indexes on the same lifecycle. Existing edit/delete triggers
+  // invalidate the entire search row, including on older installations.
+  const columns = new Set((db.prepare("PRAGMA table_info(memory_search_rows)").all() as { name: string }[]).map(c => c.name));
+  if (!columns.has("embedding_model")) db.exec("ALTER TABLE memory_search_rows ADD COLUMN embedding_model TEXT");
+  if (!columns.has("embedding")) db.exec("ALTER TABLE memory_search_rows ADD COLUMN embedding BLOB");
+  initVectorPartitions(db);
+  if (!columns.has("embedding") || !columns.has("embedding_model")) db.exec("DELETE FROM memory_vector_state");
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS memory_vector_archive_insert AFTER INSERT ON project_memory_provenance
+      WHEN NEW.superseded_at IS NOT NULL BEGIN
+      UPDATE memory_search_rows SET embedding=NULL, embedding_model=NULL WHERE memory_id=NEW.memory_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_vector_archive_update AFTER UPDATE OF superseded_at ON project_memory_provenance
+      WHEN NEW.superseded_at IS NOT NULL BEGIN
+      UPDATE memory_search_rows SET embedding=NULL, embedding_model=NULL WHERE memory_id=NEW.memory_id;
     END;
   `);
   backfillProjectMemoryClaims(db);
@@ -132,9 +153,68 @@ function initMemorySearch(db: Database.Database) {
       ? first.all(MEMORY_SEARCH_INDEX_VERSION)
       : next.all(cursor, MEMORY_SEARCH_INDEX_VERSION)) as StoredMemoryRow[];
     if (!batch.length) break;
-    for (const row of batch) index(parseMemoryRow(row));
+    for (const row of batch) index.single(parseMemoryRow(row));
     cursor = batch[batch.length - 1].id;
   }
+}
+
+function initVectorPartitions(db: Database.Database) {
+  // A NULL leaf is the durable work queue. The trigger runs on direct SQL
+  // edits and on writes by older daemons that know only the lexical index.
+  const invalidate = `
+    UPDATE memory_vector_nodes SET dirty=1
+      WHERE id=(SELECT leaf FROM memory_vector_entries WHERE memory_id=OLD.memory_id);
+    DELETE FROM memory_vector_entries WHERE memory_id=OLD.memory_id;`;
+  const enqueue = `
+    INSERT INTO memory_vector_entries(memory_id,scope,owner)
+      SELECT id,scope,COALESCE(project_path,bot_id,'') FROM memories WHERE id=NEW.memory_id
+        AND NOT EXISTS (SELECT 1 FROM project_memory_provenance WHERE memory_id=NEW.memory_id AND superseded_at IS NOT NULL)
+      ON CONFLICT(memory_id) DO UPDATE SET scope=excluded.scope,owner=excluded.owner,leaf=NULL;`;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_vector_state (
+      scope TEXT NOT NULL, owner TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(scope,owner)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS memory_vector_nodes (
+      id INTEGER PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, bucket TEXT NOT NULL,
+      parent INTEGER NOT NULL, leaf INTEGER NOT NULL, size INTEGER NOT NULL, total BLOB NOT NULL,
+      dirty INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_vector_children ON memory_vector_nodes(scope,owner,parent,bucket);
+    CREATE INDEX IF NOT EXISTS idx_memory_vector_dirty ON memory_vector_nodes(scope,owner) WHERE dirty=1;
+    CREATE TABLE IF NOT EXISTS memory_vector_blocks (
+      leaf INTEGER PRIMARY KEY, ids TEXT NOT NULL, codes BLOB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS memory_vector_outliers (
+      leaf INTEGER NOT NULL, memory_id TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL,
+      bucket TEXT NOT NULL, similarity REAL NOT NULL, PRIMARY KEY(leaf,memory_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_memory_vector_outliers
+      ON memory_vector_outliers(scope,owner,bucket,similarity,memory_id);
+    CREATE TRIGGER IF NOT EXISTS vector_outlier_delete AFTER DELETE ON memory_vector_blocks BEGIN
+      DELETE FROM memory_vector_outliers WHERE leaf=OLD.leaf;
+    END;
+    CREATE TRIGGER IF NOT EXISTS vector_block_delete AFTER DELETE ON memory_vector_nodes WHEN OLD.leaf=1 BEGIN
+      DELETE FROM memory_vector_blocks WHERE leaf=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS vector_block_dirty AFTER UPDATE OF dirty ON memory_vector_nodes WHEN NEW.dirty=1 BEGIN
+      DELETE FROM memory_vector_blocks WHERE leaf=NEW.id;
+    END;
+    CREATE TABLE IF NOT EXISTS memory_vector_entries (
+      memory_id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, leaf INTEGER
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_memory_vector_pending ON memory_vector_entries(scope,owner,memory_id) WHERE leaf IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_memory_vector_leaf ON memory_vector_entries(leaf,memory_id);
+    CREATE TRIGGER IF NOT EXISTS vector_entry_insert AFTER INSERT ON memory_search_rows BEGIN
+      ${enqueue}
+    END;
+    CREATE TRIGGER IF NOT EXISTS vector_entry_change AFTER UPDATE OF embedding,embedding_model ON memory_search_rows BEGIN
+      ${invalidate}
+      ${enqueue}
+    END;
+    CREATE TRIGGER IF NOT EXISTS vector_entry_delete AFTER DELETE ON memory_search_rows BEGIN
+      ${invalidate}
+    END;
+  `);
 }
 
 /** Upgrade already-reviewed entries only. An exact canonical generated

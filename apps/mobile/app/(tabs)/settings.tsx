@@ -1,3 +1,4 @@
+import { useSheetExit } from "@/navigation/useSheetExit";
 import { requireHttpsGateway } from "@/lib/cloud-api";
 import Constants from "expo-constants";
 import * as Haptics from "expo-haptics";
@@ -6,20 +7,15 @@ import { useEffect, useRef, useState } from "react";
 import { AppState, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Bell,
-  Brain,
-  Check,
   Laptop,
   LogOut,
-  Menu,
-  Moon,
-  Pencil,
-  QrCode,
-  Smartphone,
-  Sun,
   Trash2
 } from "lucide-react-native";
-import { CircleButton, ListRow, SectionLabel, TopBar } from "@/components/ChatChrome";
-import { Appear, Banner, Button, Field, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
+import { SettingsOverview } from "@/views/SettingsOverview";
+import { Scan } from "@/components/OciraIcons";
+import type { ChatBillingOverview } from "@/lib/types";
+import { ListRow, PageHeader } from "@/components/ChatChrome";
+import { Banner, Button, Field, Screen, Sheet, StatusDot } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
 import { userAccountLabel } from "@/lib/login-flow";
 import { openPushSettings, readPushPermission, type PushPermission } from "@/lib/push";
@@ -27,33 +23,32 @@ import { useChat } from "@/state/chat";
 import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
 import { useSession } from "@/state/session";
-import { useTheme, type ThemePreference } from "@/theme/ThemeProvider";
-import { monoFont, pressScale, radius, spacing, typeScale } from "@/theme/tokens";
-
-const APPEARANCE_OPTIONS = [
-  { value: "system", label: "跟随系统", icon: Smartphone },
-  { value: "light", label: "浅色", icon: Sun },
-  { value: "dark", label: "深色", icon: Moon }
-] as const;
+import { useTheme } from "@/theme/ThemeProvider";
+import { radius, spacing, typeScale } from "@/theme/tokens";
 
 const GATEWAY_UNLOCK_TAPS = 7;
 
 const TITLES = {
   profile: "修改昵称",
+  usage: "用量与套餐",
   devices: "已配对设备",
   forget: "移除设备？",
   notifications: "推送通知",
-  appearance: "外观",
+  account: "账号与数据",
   clear: "清空云端对话数据？",
   logout: "退出登录？",
   gateway: "自建网关"
 } as const;
 
 type Panel = keyof typeof TITLES;
+const PANEL_ART = {
+  profile: "edit", usage: "usage", devices: "device", forget: "warning", notifications: "alert",
+  account: "account", clear: "warning", logout: "warning", gateway: "privacy"
+} as const;
 
 export default function ProfileScreen() {
   const router = useRouter();
-  const { theme, preference, setPreference } = useTheme();
+  const { theme } = useTheme();
   const { openDrawer } = useDrawer();
   const { session, logout, api } = useSession();
   const { open: openChat, refresh: refreshChats } = useChat();
@@ -80,7 +75,9 @@ export default function ProfileScreen() {
   const device = pairings.find((item) => item.pairingId === forgetId);
   const connecting = state === "connecting" || state === "handshaking" || state === "reconnecting";
   const connectionLabel = online ? `加密连接 v${protocol}` : connecting ? "连接中" : "离线";
-  const appearance = APPEARANCE_OPTIONS.find((option) => option.value === preference) ?? APPEARANCE_OPTIONS[0];
+  const hasDevices = pairings.length > 0;
+  const deviceStatus = active ? (online ? "已连接" : connecting ? "连接中" : "离线")
+    : hasDevices ? `${pairings.length} 台已配对` : "扫码配对";
   const pushSummary = permission === "granted"
     ? pushState.remote ? "在线和离线" : "已允许通知"
     : permission === "channel-blocked" ? "任务与审批通知已关闭"
@@ -102,18 +99,30 @@ export default function ProfileScreen() {
     return () => { revision++; subscription.remove(); };
   }, [pushState.permission]);
 
+  const [usage, setUsage] = useState<ChatBillingOverview | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (panel !== "usage") return;
+    let current = true;
+    void api.fetchBillingOverview().then(data => {
+      if (current) setUsage(data);
+    }).catch(err => {
+      if (current) setError(err instanceof Error ? err.message : "暂时无法读取用量");
+    });
+    return () => { current = false; };
+  }, [api, panel, retry]);
+
   const show = (next: Panel | null) => {
     if (savingRef.current) return;
     setError(null);
     if (next) setNotice(null);
+    setUsage(null);
     setPanel(next);
     setDraft(next === "profile" ? user?.displayName ?? "" : next === "gateway" ? api.getServerUrl() : "");
   };
 
-  const chooseAppearance = (next: ThemePreference) => {
-    setPreference(next);
-    show(null);
-  };
+  const deviceExit = useSheetExit(() => show(null));
+  const pair = () => deviceExit.leave(() => router.push("/pair"));
 
   const tapVersion = () => {
     const now = Date.now();
@@ -190,155 +199,46 @@ export default function ProfileScreen() {
 
   return (
     <Screen>
-      <TopBar left={<CircleButton icon={Menu} label="打开历史与菜单" onPress={openDrawer} />} title="设置" />
-      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        <Appear style={styles.stack}>
-          {/* Personal Profile Card */}
-          <PressableScale
-            accessibilityLabel={`${displayName}，${accountLabel}，修改昵称`}
-            onPress={() => show("profile")}
-            scaleTo={pressScale.subtle}
-            style={[styles.profileCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
-          >
-            <View style={[styles.avatar, { backgroundColor: theme.accent }]}>
-              <Text style={[styles.initial, { color: theme.accentContrast }]}>
-                {Array.from(displayName)[0]?.toUpperCase()}
-              </Text>
-            </View>
-            <View style={styles.profileCopy}>
-              <Text style={[typeScale.headline, { color: theme.text }]} numberOfLines={1}>{displayName}</Text>
-              <Text style={[typeScale.footnote, { color: theme.textSecondary }]} numberOfLines={1}>{accountLabel}</Text>
-            </View>
-            <View style={[styles.editBadge, { backgroundColor: theme.bgHover }]}>
-              <Pencil size={15} color={theme.textSecondary} strokeWidth={1.9} />
-            </View>
-          </PressableScale>
+      <PageHeader title="设置" onMenu={openDrawer} />
+      <SettingsOverview displayName={displayName} accountLabel={accountLabel} version={version}
+        notice={notice} dismissNotice={() => setNotice(null)} tapVersion={tapVersion} show={show}
+        host={active?.hostName} deviceStatus={deviceStatus} pushSummary={pushSummary}
+        deviceColor={online ? theme.green : connecting ? theme.amber : hasDevices ? theme.textSecondary : theme.accent}
+        openDevices={() => hasDevices ? show("devices") : router.push("/pair")}
+        openMemories={() => router.push("/memories")} />
 
-          {notice ? <Banner tone="green" text={notice} onDismiss={() => setNotice(null)} /> : null}
-
-          {/* Section 1: Desktop Connection */}
-          <View style={styles.groupBlock}>
-            <SectionLabel style={styles.groupLabel}>桌面连接</SectionLabel>
-            <View style={[styles.groupCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              {active ? (
-                <ListRow
-                  dotColor={online ? theme.green : connecting ? theme.amber : theme.textTertiary}
-                  dotPulse={online}
-                  title={active.hostName}
-                  subtitle={`${active.platform} · ${online ? "已连接" : connecting ? "连接中" : "离线"}`}
-                  hideBorder={false}
-                  right={
-                    online ? (
-                      <View style={[styles.protoBadge, { backgroundColor: theme.greenBg }]}>
-                        <Text style={[styles.protoText, { color: theme.green }]}>E2EE v{protocol}</Text>
-                      </View>
-                    ) : undefined
-                  }
-                  onPress={() => show("devices")}
-                />
-              ) : null}
-              {pairings.length > 0 ? (
-                <ListRow
-                  icon={Laptop}
-                  title="管理已配对设备"
-                  time={`${pairings.length} 台`}
-                  hideBorder={false}
-                  chevron
-                  accessibilityLabel={`管理已配对设备，${pairings.length} 台`}
-                  onPress={() => show("devices")}
-                />
-              ) : null}
-              <ListRow
-                icon={QrCode}
-                title={pairings.length > 0 ? "扫码配对新的桌面端" : "扫码配对桌面端"}
-                subtitle={pairings.length === 0 ? "连接电脑以远程派发任务和处理审批" : undefined}
-                hideBorder
-                chevron
-                onPress={() => router.push("/pair")}
-              />
-            </View>
-          </View>
-
-          {/* Section 2: Preferences & Experience */}
-          <View style={styles.groupBlock}>
-            <SectionLabel style={styles.groupLabel}>偏好与体验</SectionLabel>
-            <View style={[styles.groupCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              <ListRow
-                icon={appearance.icon}
-                title="外观"
-                time={appearance.label}
-                hideBorder={false}
-                chevron
-                accessibilityLabel={`外观，${appearance.label}`}
-                onPress={() => show("appearance")}
-              />
-              <ListRow
-                icon={Bell}
-                title="推送通知"
-                time={pushSummary}
-                hideBorder
-                chevron
-                accessibilityLabel={`推送通知，${pushSummary}`}
-                onPress={() => show("notifications")}
-              />
-            </View>
-          </View>
-
-          {/* Section 3: Data & Privacy */}
-          <View style={styles.groupBlock}>
-            <SectionLabel style={styles.groupLabel}>数据与隐私</SectionLabel>
-            <View style={[styles.groupCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              <ListRow
-                icon={Brain}
-                title="记忆管理"
-                hideBorder={false}
-                chevron
-                onPress={() => router.push("/memories")}
-              />
-              <ListRow
-                icon={Trash2}
-                title="清空云端对话数据"
-                hideBorder
-                chevron
-                onPress={() => show("clear")}
-              />
-            </View>
-          </View>
-
-          {/* Isolated Destructive Card */}
-          <View style={[styles.groupCard, styles.dangerBlock, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-            <ListRow
-              icon={LogOut}
-              title="退出登录"
-              hideBorder
-              destructive
-              onPress={() => show("logout")}
-            />
-          </View>
-
-          <PressableScale
-            accessibilityLabel={`Ocira ${version}`}
-            accessibilityHint="连续点击七次可打开自建网关设置"
-            onPress={tapVersion}
-            style={styles.version}
-          >
-            <Text style={[typeScale.caption, { color: theme.textTertiary }]}>Ocira {version}</Text>
-          </PressableScale>
-        </Appear>
-      </ScrollView>
-
-      <Sheet
-        visible={panel !== null}
+      <Sheet art={panel ? PANEL_ART[panel] : "account"} centered={!!confirmation}
+        visible={panel !== null} onDismiss={deviceExit.onDismiss}
+        onBack={confirmation ? () => show(panel === "forget" ? "devices" : "account") : undefined}
         dismissible={!saving}
         onClose={() => show(null)}
         title={panel ? TITLES[panel] : ""}
       >
         <ScrollView key={panel} contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+          {panel === "usage" && (usage ? (
+            <View>
+              <View style={[styles.balance, { backgroundColor: theme.mode === "dark" ? "#373581" : "#514BDB" }]}>
+                <View style={styles.profileCopy}>
+                  <Text style={[typeScale.footnote, { color: "#EEEDFF" }]}>剩余积分</Text>
+                  <Text style={[typeScale.largeTitle, { color: "#FFF" }]}>{usage.balance.toLocaleString()}</Text>
+                </View>
+                <View style={styles.planName}>
+                  <Text style={[typeScale.footnote, { color: "#EEEDFF" }]}>当前套餐</Text>
+                  <Text style={[typeScale.headline, { color: "#FFDC78" }]}>{usage.plan.name}</Text>
+                </View>
+              </View>
+              <ListRow title="近 30 天请求" time={usage.usage30d.requests.toLocaleString() + " 次"} hideBorder={false} />
+              <ListRow title="近 30 天消耗" time={usage.usage30d.credits.toLocaleString() + " 积分"} />
+            </View>
+          ) : error ? (
+            <Button variant="secondary" label="重新加载用量" onPress={() => { setError(null); setRetry(value => value + 1); }} />
+          ) : <Text accessibilityLiveRegion="polite" style={[typeScale.body, { color: theme.textSecondary }]}>正在读取用量…</Text>)}
           {panel === "profile" ? (
             <>
               <Field
                 label="显示名称"
+                hint={`${Array.from(draft.trim()).length} / 64`}
                 value={draft}
                 autoFocus
                 editable={!saving}
@@ -348,7 +248,7 @@ export default function ProfileScreen() {
                 returnKeyType="done"
                 onSubmitEditing={() => void submit()}
               />
-              <Button label="保存昵称" loading={saving} disabled={!draft.trim()} onPress={() => void submit()} />
+              <Button label="保存昵称" loading={saving} disabled={!draft.trim() || Array.from(draft.trim()).length > 64} onPress={() => void submit()} />
             </>
           ) : null}
           {panel === "gateway" ? (
@@ -374,20 +274,39 @@ export default function ProfileScreen() {
               />
             </>
           ) : null}
-          {panel === "appearance" ? APPEARANCE_OPTIONS.map((option) => (
-            <ListRow
-              key={option.value}
-              title={option.label}
-              icon={option.icon}
-              hideBorder
-              selected={preference === option.value}
-              right={preference === option.value ? <Check size={19} color={theme.text} /> : undefined}
-              onPress={() => chooseAppearance(option.value)}
-            />
-          )) : null}
+          {panel === "account" ? (
+            <View>
+              <View style={[styles.plan, { backgroundColor: theme.bgSubtle }]}>
+                <Text style={[typeScale.headline, { color: theme.text }]}>{displayName}</Text>
+                {accountLabel && accountLabel !== displayName ? (
+                  <Text selectable style={[typeScale.callout, { color: theme.textSecondary }]}>{accountLabel}</Text>
+                ) : null}
+              </View>
+              <ListRow
+                icon={LogOut}
+                title="退出登录"
+                subtitle="移除本机的登录信息和配对凭证"
+                chevron
+                hideBorder={false}
+                onPress={() => show("logout")}
+              />
+              <ListRow
+                icon={Trash2}
+                title="清空云端对话数据"
+                subtitle="永久删除所有云端对话、消息和记忆"
+                destructive
+                chevron
+                onPress={() => show("clear")}
+              />
+            </View>
+          ) : null}
           {panel === "notifications" ? (
             <>
-              <Text style={[typeScale.body, { color: theme.text }]}>
+              <View style={[styles.notification, { backgroundColor: permission === "granted" ? theme.greenBg : theme.amberBg }]}>
+                <StatusDot color={permission === "granted" ? theme.green : theme.amber} />
+                <Text style={[typeScale.callout, { color: theme.text, fontWeight: "600", flex: 1 }]}>{pushSummary}</Text>
+              </View>
+              <Text style={[typeScale.callout, { color: theme.textSecondary }]}>
                 {permission === "channel-blocked" ? "系统已关闭「任务与审批」通知渠道。请在系统设置中重新开启，才能收到任务进度和审批提醒。" :
                   permission === "denied" ? "通知权限已关闭。请在系统设置中允许 Ocira 发送通知。" :
                   permission === "granted" ? pushState.remote ? "可以接收在线与离线通知。" : "系统允许发送通知。离线提醒还需要桌面端连接和推送配置。" :
@@ -401,8 +320,8 @@ export default function ProfileScreen() {
                   label={pairings.length ? "选择桌面端" : "配对桌面端"}
                   icon={Laptop}
                   onPress={() => {
-                    show(pairings.length ? "devices" : null);
-                    if (!pairings.length) router.push("/pair");
+                    if (pairings.length) show("devices");
+                    else pair();
                   }}
                 />
               ) : (
@@ -475,14 +394,14 @@ export default function ProfileScreen() {
                   </View>
                 );
               })}
-              <Button label="配对新的桌面端" icon={QrCode} onPress={() => { show(null); router.push("/pair"); }} />
+              <Button label="配对新的桌面端" icon={Scan} onPress={pair} />
             </>
           ) : null}
           {confirmation ? (
             <>
-              <Text style={[typeScale.body, { color: theme.text }]}>{confirmation.message}</Text>
+              <Text style={[typeScale.callout, { textAlign: "center", lineHeight: 22, color: theme.textSecondary }]}>{confirmation.message}</Text>
               <Button label={confirmation.action} variant="danger" loading={saving} onPress={() => void submit()} />
-              <Button label="取消" disabled={saving} variant="ghost" onPress={() => show(panel === "forget" ? "devices" : null)} />
+              <Button label="取消" disabled={saving} variant="ghost" onPress={() => show(panel === "forget" ? "devices" : "account")} />
             </>
           ) : null}
         </ScrollView>
@@ -493,61 +412,11 @@ export default function ProfileScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  content: {
-    width: "100%",
-    maxWidth: 640,
-    alignSelf: "center",
-    paddingHorizontal: spacing.l,
-    paddingTop: spacing.s,
-    paddingBottom: spacing.xxl
-  },
-  stack: { gap: spacing.m },
-  profileCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.m,
-    padding: spacing.l,
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth
-  },
-  avatar: {
-    width: 50,
-    height: 50,
-    borderRadius: radius.pill,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  initial: { fontSize: 21, fontWeight: "600" },
+  notification: { flexDirection: "row", alignItems: "center", gap: 10, padding: 14, borderRadius: radius.m },
+  balance: { flexDirection: "row", gap: spacing.m, alignItems: "center", padding: 20, borderRadius: radius.l },
+  planName: { maxWidth: "45%", alignItems: "flex-end", gap: 4 },
+  plan: { padding: spacing.l, borderRadius: radius.l, gap: spacing.xs },
   profileCopy: { flex: 1, minWidth: 0, gap: 2 },
-  editBadge: {
-    width: 34,
-    height: 34,
-    borderRadius: radius.pill,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  groupBlock: { gap: spacing.xs },
-  groupLabel: { marginTop: spacing.xs, marginBottom: 2, paddingHorizontal: 4 },
-  groupCard: {
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.m,
-    overflow: "hidden"
-  },
-  protoBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: radius.xs
-  },
-  protoText: {
-    fontFamily: monoFont,
-    fontSize: 11,
-    fontWeight: "600"
-  },
-  dangerBlock: {
-    marginTop: spacing.xs
-  },
-  version: { paddingVertical: spacing.l, alignItems: "center" },
   sheetBody: { paddingHorizontal: spacing.l, paddingBottom: spacing.l, gap: spacing.m },
   deviceCard: {
     borderRadius: radius.m,

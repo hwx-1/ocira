@@ -14,37 +14,32 @@ function useRowA11y(explicitLabel?: string) {
   };
 }
 
-/** 设置页通用控件：全部走 Tailwind 工具类，风格与 Codex 设置页一致（紧凑行、分段控件、胶囊按钮） */
-
-export function SectionHeader({ title, desc }: { title: string; desc?: string }) {
-  return (
-    <header className="mb-5">
-      <h2 className="m-0 text-[22px] font-semibold tracking-[-0.02em] text-fg">{title}</h2>
-      {desc && <p className="m-0 mt-1.5 text-[13px] leading-[1.6] text-fg-muted">{desc}</p>}
-    </header>
-  );
+export function SectionDescription({ desc }: { desc: string }) {
+  return <p className="settings-description">{desc}</p>;
 }
 
 export function Card({
   title,
   right,
+  plain,
   children,
   className = ""
 }: {
   title?: string;
   right?: React.ReactNode;
+  plain?: boolean;
   children: React.ReactNode;
   className?: string;
 }) {
   return (
-    <section className={`mb-6 ${className}`}>
+    <section className={`oc-pref-card mb-6 ${className}`}>
       {(title || right) && (
-        <div className="mb-2 flex items-center justify-between gap-2 pb-1">
+        <div className="oc-pref-card-head">
           {title && <h3 className="m-0 text-[13px] font-semibold text-fg">{title}</h3>}
           {right}
         </div>
       )}
-      {children}
+      {plain ? children : <div className="settings-panel">{children}</div>}
     </section>
   );
 }
@@ -65,13 +60,13 @@ export function Row({
   const heading = { labelId, descriptionId: desc ? `${labelId}-description` : undefined };
   return (
     <div
-      className={`gap-x-4 gap-y-2 py-2.5 ${
+      className={`oc-pref-row gap-x-4 gap-y-2 py-2.5 ${
         stacked ? "flex flex-col items-stretch" : "flex flex-wrap items-center justify-between"
       }`}
     >
       <div className={stacked ? "min-w-0" : "min-w-0 flex-1 basis-40"}>
-        <div id={heading.labelId} className="text-[13px] font-medium text-fg">{label}</div>
-        {desc && <div id={heading.descriptionId} className="mt-0.5 text-[12px] leading-[1.55] text-fg-muted">{desc}</div>}
+        <div id={heading.labelId} className="oc-pref-label text-[13px] font-medium text-fg">{label}</div>
+        {desc && <div id={heading.descriptionId} className="settings-hint mt-0.5 text-[12px] leading-[1.55] text-fg-muted">{desc}</div>}
       </div>
       {children && (
         <div className={stacked ? "min-w-0" : "flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-2"}>
@@ -103,7 +98,7 @@ export function Switch({
       {...ari}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="relative inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-50"
+      className="settings-switch relative inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-50"
     >
       <span aria-hidden className={`relative h-5 w-9 rounded-full motion-safe:transition-colors ${checked ? "bg-green" : "bg-active"}`}>
         <span className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-surface shadow-sm motion-safe:transition-transform ${checked ? "translate-x-4" : ""}`} />
@@ -127,7 +122,7 @@ export function Segmented<T extends string>({
 }) {
   const ari = useRowA11y(label);
   return (
-    <div role="group" aria-label={label} {...ari} className="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-subtle p-0.5"
+    <div role="group" aria-label={label} {...ari} className="settings-segmented inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-subtle p-0.5"
       onKeyDown={event => {
         if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || disabled) return;
         const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
@@ -215,6 +210,8 @@ export function Button({
   type = "button",
   title,
   buttonRef,
+  expanded,
+  controls,
   ariaLabel
 }: {
   children: React.ReactNode;
@@ -225,6 +222,8 @@ export function Button({
   type?: "button" | "submit";
   title?: string;
   buttonRef?: React.Ref<HTMLButtonElement>;
+  expanded?: boolean;
+  controls?: string;
   ariaLabel?: string;
 }) {
   const tone =
@@ -239,6 +238,8 @@ export function Button({
       type={type}
       title={title}
       aria-label={ariaLabel}
+      aria-expanded={expanded}
+      aria-controls={controls}
       onClick={onClick}
       disabled={disabled || busy}
       aria-busy={busy || undefined}
@@ -253,7 +254,7 @@ export function Button({
 export function Note({ tone = "muted", children }: { tone?: "muted" | "ok" | "err" | "warn"; children: React.ReactNode }) {
   const cls =
     tone === "ok" ? "text-green" : tone === "err" ? "text-red" : tone === "warn" ? "text-amber" : "text-fg-muted";
-  return <p className={`m-0 mt-2 text-xs leading-[1.6] ${cls}`}>{children}</p>;
+  return <p className={`oc-pref-note m-0 mt-2 text-xs leading-[1.6] ${cls}`}>{children}</p>;
 }
 
 /** 危险操作：点一次进入确认态，再点一次才执行（Esc 取消） */

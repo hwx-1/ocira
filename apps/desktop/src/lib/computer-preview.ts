@@ -1,6 +1,9 @@
 import type { ApprovalItem, ComputerActionEntry, TaskDetail } from "./workspace-types";
 
 export const actionLabels = new Map([
+  ["computer.apps", "查看授权应用"], ["computer.activate", "打开或切换应用"],
+  ["computer.cursor", "查看鼠标位置"], ["computer.wait", "等待界面响应"],
+  ["computer.move", "鼠标悬停"], ["computer.drag", "鼠标拖动"],
   ["computer.screenshot", "截屏观察"], ["computer.click", "鼠标点击"],
   ["computer.type", "输入文本"], ["computer.keys", "发送按键"], ["computer.scroll", "页面滚动"]
 ]);
@@ -49,7 +52,10 @@ export function mergeComputerAction(
     rejected: status === "failed" && typeof event.error === "string" && event.error.startsWith("用户拒绝"),
     x: typeof event.x === "number" ? event.x : prev?.x,
     y: typeof event.y === "number" ? event.y : prev?.y,
-    direction: event.direction === "up" || event.direction === "down" ? event.direction : prev?.direction,
+    toX: typeof event.toX === "number" ? event.toX : prev?.toX,
+    toY: typeof event.toY === "number" ? event.toY : prev?.toY,
+    direction: event.direction === "up" || event.direction === "down" ||
+      event.direction === "left" || event.direction === "right" ? event.direction : prev?.direction,
     amount: typeof event.amount === "number" ? event.amount : prev?.amount,
     logicalWidth: typeof event.logicalWidth === "number" ? event.logicalWidth : prev?.logicalWidth,
     logicalHeight: typeof event.logicalHeight === "number" ? event.logicalHeight : prev?.logicalHeight,

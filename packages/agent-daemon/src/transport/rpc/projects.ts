@@ -1,6 +1,8 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { ProjectActivityQuery } from "@myagent/protocol-sdk";
 import { z } from "zod";
 import { daemonDb } from "../../db/sqlite.js";
 import { ProjectGuidanceStore } from "../../system/project-guidance.js";
@@ -35,6 +37,11 @@ export class ProjectRpc {
   }
 
   readonly routes: RpcRoutes = {
+    "project.activity": ({ params, clientOwner, reply }) => {
+      const owner = clientOwner();
+      if (!owner) throw new Error("项目会话仅在本机桌面端可用");
+      reply(daemonDb.listProjectActivity(ProjectActivityQuery.parse(params), owner));
+    },
     ...routeGroup(["project.guidance.get", "project.guidance.update"], ({ method, params, clientOwner, reply }) => {
       const owner = clientOwner();
       if (!owner) throw new Error("AGENTS.md 设置仅在本机桌面端可用");
@@ -127,8 +134,9 @@ export class ProjectRpc {
       }
       reply({ removed });
     },
-    "project.list": ({ reply }) => {
-      reply(daemonDb.listProjects());
+    "project.list": ({ remote, reply }) => {
+      const policy = remote ? new RemotePolicy() : undefined;
+      reply(daemonDb.listProjects().filter(row => !policy?.workspaceDenial(row.path)));
     }
   };
 }

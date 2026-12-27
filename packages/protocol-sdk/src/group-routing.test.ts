@@ -3,7 +3,7 @@ import {
   extractGroupConclusion,
   extractGroupDispatchPlans,
   extractGroupPlanOptions,
-  isUserExecutionGoAhead,
+  isGroupDiscussionOnly, isGroupProgressQuery, isGroupResume, isUserExecutionGoAhead,
   routeGroupTargets,
   stripGroupDispatchBlocks
 } from "./group-discussion.js";
@@ -39,6 +39,8 @@ describe("group message routing", () => {
     expect(routeGroupTargets(bots, "@review.c++ pro @领队", "task").map(x => x.id)).toEqual(["lead", "review2"]);
     expect(routeGroupTargets(bots, "@all 看一下", "chat")).toHaveLength(3);
     expect(routeGroupTargets(bots, "@休眠 修复", "task")).toEqual([]);
+    expect(routeGroupTargets(bots, "＠ 休眠 修复", "task")).toEqual([]);
+    expect(routeGroupTargets(bots, "＠ review.c++，修复", "task")).toEqual([bots[2]]);
     expect(routeGroupTargets(bots, "team@all.example", "chat")).toHaveLength(1);
   });
 
@@ -179,5 +181,29 @@ describe("group conclusion and multi-bot dispatch extraction", () => {
     const cn = "方案一：最小修复\n只改正则。\n方案二：彻底重构\n引入结构化协议。";
     const cnProposal = extractGroupPlanOptions(cn);
     expect(cnProposal?.options.map((o) => o.key)).toEqual(["A", "B"]);
+  });
+});
+
+describe("群聊开工意图", () => {
+  it.each([
+    "@所有人 开始干活，但先不要修改文件", "@all 先给出方案，确认后开始",
+    "开始实现，但要等我的确认", "@所有人 不要改无关文件，等我说开始",
+    "@所有人 只需要分析，不需要执行", "@all 先给我实现方案，等我确认后再执行",
+    "@所有人 优化方案有哪些", "@all 讨论一下，帮我优化登录页",
+    "@所有人 请不要开始干活", "@all 我们讨论一下怎么实现这个 fix",
+    "请先分析，等我批准再动手", "可以开始开发了吗", "先分析再执行可以吗"
+  ])("暂缓和询问优先于动作关键词 %s", text => {
+    expect(isGroupDiscussionOnly(text)).toBe(true);
+    expect(isUserExecutionGoAhead(text)).toBe(false);
+  });
+  it.each(["@所有人 开始干活，先分析哪些人参与", "@总控 现在开始按照刚才的分工干活",
+    "@资深后端工程师 你也根据架构师下发的任务进行开发", "@all 先分析再执行",
+    "@所有人 开始干活，不要改无关文件", "＠所有人开始开发，不要修改其他模块",
+    "@所有人 开始实现我的这个体验优化"])("识别明确授权 %s", text => {
+    expect(isUserExecutionGoAhead(text)).toBe(true);
+  });
+  it("支持中文标点分隔指令", () => {
+    expect(isGroupResume("@总控，继续")).toBe(true);
+    expect(isGroupProgressQuery("@总控：查看进度")).toBe(true);
   });
 });

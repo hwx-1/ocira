@@ -19,16 +19,14 @@ import {
   Image as ImageIcon,
   Loader2,
   Network,
-  Pencil,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   Trash2,
-  Undo2,
   X
 } from "lucide-react";
-import { DEFAULT_GENERAL_EXPERT_ID, displayTaskTitle, type ExpertConfig } from "@myagent/protocol-sdk";
+import { DEFAULT_GENERAL_EXPERT_ID, displayTaskTitle, MAX_TASK_ATTACHMENTS, type TaskModelChoice, type ExpertConfig } from "@myagent/protocol-sdk";
 import { DocumentCards } from "./thread/DocumentCards";
 import { isImageAttachment, type AttachmentDisplay } from "../lib/document-attachments";
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
@@ -36,7 +34,6 @@ import { daemonRpc } from "../lib/daemon-rpc";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { chatScrollColumn } from "../lib/layout-column";
 import { SCROLL_PIN_THRESHOLD_PX, useScrollAnchor } from "../lib/scroll-anchor";
-import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import {
   baseName,
   getFinalAnswer,
@@ -54,26 +51,34 @@ import {
 import { DiffView } from "./DiffView";
 import { ThreadActions } from "./thread/ThreadActions";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
+import { ExecutionTimeline } from "./thread/ExecutionTimeline";
 import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { LiveActivityDock } from "./thread/LiveActivityDock";
-import { CopyButton, Markdown } from "./thread/Markdown";
+import { Markdown } from "./thread/Markdown";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { AssistantReply } from "./thread/AssistantReply";
 import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
-import { MessageEditor } from "./thread/MessageEditor";
+import { MessageControls } from "./thread/MessageControls";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import {
-  classifyToolLabel,
   describeCurrentActivity,
   formatDuration,
   splitFinalAnswer,
   summarizeSteps
 } from "./thread/activity-model";
 
+interface WaitingFollowUp {
+  id: number;
+  prompt: string;
+  attachmentIds?: string[];
+  lastError?: string;
+}
+
 interface TaskThreadProps {
+  files: FileChangeStat[];
   task: TaskSummary;
   detail: TaskDetail | undefined;
   experts: ExpertConfig[];
@@ -89,7 +94,7 @@ interface TaskThreadProps {
   onOpenFiles?: () => void;
   onDiscardWorktree?: () => void;
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
-  onCancelRunning?: () => void;
+  retryChoice?: TaskModelChoice;
   computerWindowNonce?: number;
   /** 对话内悬浮执行面板 */
   executionOpen: boolean;
@@ -198,7 +203,7 @@ export function TaskThread(props: TaskThreadProps) {
     onOpenChanges,
     onDiscardWorktree,
     onEditPrompt,
-    onCancelRunning,
+    retryChoice,
     computerWindowNonce,
     executionOpen,
     executionPanel,
@@ -212,8 +217,9 @@ export function TaskThread(props: TaskThreadProps) {
 
   const [lightboxImage, setLightboxImage] = useState<AttachmentPreview | null>(null);
   const narrowChat = changesOpen;
-  const [queuedFollowUps, setQueuedFollowUps] = useState<Array<{ id: number; prompt: string; attachmentIds?: string[] }>>([]);
-  const [recalledKeys, setRecalledKeys] = useState<Set<string>>(() => new Set());
+  const [queuedFollowUps, setQueuedFollowUps] = useState<WaitingFollowUp[]>([]);
+  const [recalling, setRecalling] = useState(false);
+  const [recallError, setRecallError] = useState<string | null>(null);
   // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
   const forceBottomRef = useRef(true);
   // 执行视图改为右侧面板后聊天流不再卸载，仅在任务切换时按离开前的锚点恢复位置
@@ -226,17 +232,20 @@ export function TaskThread(props: TaskThreadProps) {
   // 实时同步当前任务的等待处理消息队列（支持编辑 / 删除 / 一键发送打断当前未完成任务）
   useEffect(() => {
     let cancelled = false;
+    let generation = 0;
     const loadQueue = () => {
+      const request = ++generation;
       daemonRpc
-        .request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>("task.followUp.list", {
+        .request<{ items: WaitingFollowUp[] }>("task.followUp.list", {
           taskId: task.id
         })
         .then((res) => {
-          if (!cancelled) setQueuedFollowUps(Array.isArray(res?.items) ? res.items : []);
+          if (!cancelled && request === generation) setQueuedFollowUps(Array.isArray(res?.items) ? res.items : []);
         })
         .catch(() => undefined);
     };
     loadQueue();
+    const offState = daemonRpc.onState(state => { if (state === "open") loadQueue(); });
     const unsub = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
       if (
@@ -248,67 +257,12 @@ export function TaskThread(props: TaskThreadProps) {
     });
     return () => {
       cancelled = true;
+      offState();
       unsub();
     };
   }, [task.id]);
 
-  const effectiveWorktreePath = detail?.worktree?.worktreePath ?? task.worktreePath;
-  const effectiveBaseRef = detail?.worktree?.baseRef ?? task.baseRef ?? undefined;
-  const isWorktreeTask = task.isolation === "worktree" && Boolean(effectiveWorktreePath);
-  const changesSource = useMemo<ChangesSource | null>(() => {
-    if (isWorktreeTask && effectiveWorktreePath) {
-      return { kind: "worktree", cwd: effectiveWorktreePath, taskId: task.id, baseRef: effectiveBaseRef };
-    }
-    return task.workspacePath ? { kind: "local", cwd: task.workspacePath } : null;
-  }, [task.id, isWorktreeTask, effectiveWorktreePath, effectiveBaseRef, task.workspacePath]);
-  // The thread only needs file statistics, not a full preview of the first file.
-  const repoChanges = useRepoChanges(changesSource, true, { listOnly: true });
-
-  /** 提取当前对话实际编辑过的文件路径集合（用于本地目录模式下严格隔离其他对话的改动） */
-  const ownEditedTargets = useMemo(() => {
-    const targets: string[] = [];
-    const seen = new Set<string>();
-    const add = (raw?: string) => {
-      const norm = raw?.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-      if (!norm || seen.has(norm)) return;
-      seen.add(norm);
-      targets.push(norm);
-    };
-    for (const node of Object.values(detail?.nodes ?? {})) {
-      if (isSystemNodeId(node.nodeId)) continue;
-      for (const step of node.steps ?? []) {
-        if (step.kind !== "tool") continue;
-        const info = classifyToolLabel(step.label);
-        if (info.category === "edit" && info.target) add(info.target);
-      }
-    }
-    for (const item of detail?.items ?? []) {
-      if (item.kind === "approval" && item.approval.actionType === "fs.writeFile" && item.approved === true) {
-        add(item.approval.payload.filePath);
-      }
-    }
-    return targets;
-  }, [detail?.nodes, detail?.items]);
-
-  // worktree 模式天然隔离；本地目录模式严格只展示当前对话实际改过的文件，不混入其他对话改动
-  const fileStats = useMemo<FileChangeStat[]>(() => {
-    const rawFiles = (repoChanges.changes?.files ?? []).map((f) => ({
-      path: f.path,
-      additions: f.additions ?? 0,
-      deletions: f.deletions ?? 0
-    }));
-    if (isWorktreeTask) return rawFiles;
-    if (ownEditedTargets.length === 0) return [];
-    const wsNorm = (task.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    return rawFiles.filter((f) => {
-      const rel = f.path.replace(/\\/g, "/").replace(/^\.\//, "");
-      return ownEditedTargets.some((t) => {
-        const cleanT = wsNorm && t.startsWith(`${wsNorm}/`) ? t.slice(wsNorm.length + 1) : t;
-        return rel === cleanT || rel.endsWith(`/${cleanT}`) || cleanT.endsWith(`/${rel}`);
-      });
-    });
-  }, [repoChanges.changes?.files, isWorktreeTask, ownEditedTargets, task.workspacePath]);
-
+  const fileStats = props.files;
   const totalAdditions = useMemo(
     () => fileStats.reduce((s, f) => s + f.additions, 0),
     [fileStats]
@@ -346,7 +300,7 @@ export function TaskThread(props: TaskThreadProps) {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
     setLightboxImage(null);
-    setRecalledKeys(new Set());
+    setRecallError(null);
   }, [task.id]);
 
   const pendingIds = useMemo(() => new Set(pendingApprovals.map((a) => a.approvalId)), [pendingApprovals]);
@@ -360,8 +314,30 @@ export function TaskThread(props: TaskThreadProps) {
    * 「N 条新消息 / 回到最新消息」悬浮按钮：本组件自己的贴底跟随（pinnedRef +
    * useLayoutEffect）保持不变，这里只统计用户离开底部后的新增条目并浮出按钮。
    */
-  // 撤回的轮次不再参与展示（同时作为「本轮」判定的基准，避免已撤回轮次的残留继续显示）
-  const visibleTurns = useMemo(() => turns.filter((turn) => !recalledKeys.has(turn.key)), [turns, recalledKeys]);
+  const visibleTurns = useMemo(() => turns.filter(turn => turn.round !== 1 || turn.prompt || turn.attachmentIds.length), [turns]);
+  const mutable = detail?.loaded && !task.workerId && !task.groupId && !task.parentTaskId && !task.untrustedEvent
+    && !recalling && !queuedFollowUps.length && !pendingApprovals.length;
+  const recallTurn = async (round: number) => {
+    if (recalling) return;
+    const later = visibleTurns.some(turn => turn.round > round);
+    const count = visibleTurns.filter(turn => turn.round >= round).length;
+    const stopping = task.status === "running" || task.status === "queued";
+    const scope = later ? `本轮及之后的 ${count} 轮对话` : "本轮对话";
+    if (!window.confirm(`${stopping ? "停止当前执行并" : ""}撤回${scope}？已执行的文件修改会保留。`)) return;
+    setRecalling(true);
+    setRecallError(null);
+    try {
+      await daemonRpc.request("task.recallTurn", {
+        taskId: task.id, round, expectedRound: task.round ?? 1, lastSeq: detail?.lastSeq, attemptId: detail?.activeAttemptId,
+        stopRunning: task.status === "running" || task.status === "queued"
+      });
+      // The daemon broadcasts the committed boundary. useWorkspace rebuilds from that event.
+    } catch (err) {
+      setRecallError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecalling(false);
+    }
+  };
   const currentRoundItems = visibleTurns[visibleTurns.length - 1]?.items ?? [];
   const activePlan = useMemo(() => {
     const latestTurn = visibleTurns[visibleTurns.length - 1];
@@ -416,8 +392,8 @@ export function TaskThread(props: TaskThreadProps) {
   };
 
   return (
-    <div className="@container/thread flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header data-thread-header className="flex h-12 min-w-0 shrink-0 items-center gap-1 px-2 @min-[480px]/thread:gap-2 @min-[480px]/thread:px-4">
+    <div className="oc-task @container/thread flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+      <header data-thread-header className="oc-thread flex min-w-0 shrink-0 items-center gap-2">
         {onBack && (
           <button
             type="button"
@@ -434,14 +410,13 @@ export function TaskThread(props: TaskThreadProps) {
             {sourceLabel}
           </span>
         )}
-        <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={task.prompt}>
-          {displayTaskTitle(task)}
-        </span>
-        {(baseName(task.workspacePath) || task.modelName) && (
-          <span className="hidden min-w-0 shrink truncate text-[11.5px] text-fg-faint @min-[680px]/thread:inline">
-            {[baseName(task.workspacePath), task.modelName].filter(Boolean).join(" · ")}
-          </span>
-        )}
+        <div className="min-w-0 flex-auto">
+          <h1 title={task.prompt} className="truncate">{displayTaskTitle(task)}</h1>
+          <small className="mt-1 block truncate">
+            {[new Date(task.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
+              baseName(task.workspacePath), task.modelName].filter(Boolean).join("　·　")}
+          </small>
+        </div>
         {task.status === "running" && (
           <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-blue">
             <Loader2 size={11} aria-hidden className="animate-spin" />
@@ -520,11 +495,8 @@ export function TaskThread(props: TaskThreadProps) {
                   attachmentPreviews={attachmentPreviews}
                   fallbackArtifacts={fallbackArtifacts.filter((file) => file.round == null || !turns.some((entry) => entry.round === file.round) ? idx === visibleTurns.length - 1 : file.round === turn.round)}
                   onPreviewImage={setLightboxImage}
-                  onEditPrompt={onEditPrompt}
-                  onRecallTurn={(turnKey, wasRunning) => {
-                    if (wasRunning) onCancelRunning?.();
-                    setRecalledKeys((prev) => new Set(prev).add(turnKey));
-                  }}
+                  onEditPrompt={mutable && task.status !== "queued" && task.status !== "running" ? onEditPrompt : undefined}
+                  onRecallTurn={mutable ? () => recallTurn(turn.round) : undefined}
                   onResolve={onResolve}
                   onOpenChanges={onOpenChanges}
                   onOpenVisual={openVisualForNode}
@@ -551,62 +523,69 @@ export function TaskThread(props: TaskThreadProps) {
           />
         </div>
 
-      <div className={`${chatScrollColumn(narrowChat)} relative z-20 shrink-0 px-5 pt-2 pb-4`}>
-        {/* 等待处理消息栏：支持编辑排队消息、撤回、一键发送（停止当前未完成任务并立刻执行最新队列） */}
-        {queuedFollowUps.length > 0 && (
-          <WaitingQueueBar
-            items={queuedFollowUps.map((q) => ({
-              id: String(q.id),
-              text: q.prompt,
-              imageCount: q.attachmentIds?.length ?? 0
-            }))}
-            onUpdate={async (id, newText) => {
-              const res = await daemonRpc.request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>(
-                "task.followUp.update",
-                { taskId: task.id, followUpId: Number(id), prompt: newText }
-              );
-              if (Array.isArray(res?.items)) setQueuedFollowUps(res.items);
-            }}
-            onDelete={async (id) => {
-              const res = await daemonRpc.request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>(
-                "task.followUp.delete",
-                { taskId: task.id, followUpId: Number(id) }
-              );
-              if (Array.isArray(res?.items)) setQueuedFollowUps(res.items);
-            }}
-            onSendNow={async (id) => {
-              const res = await daemonRpc.request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>(
-                "task.followUp.sendNow",
-                { taskId: task.id, ...(id ? { followUpId: Number(id) } : {}) }
-              );
-              if (Array.isArray(res?.items)) setQueuedFollowUps(res.items);
-            }}
-          />
-        )}
-        {/* 仅在任务进行中时展示实时进度行，不与汇总卡叠加 */}
-        {!isTaskFinished && (
-          <LiveActivityDock
-            task={task}
-            detail={detail}
-            items={currentRoundItems}
-            hidePlanNodes={Boolean(activePlan)}
-            onOpenChanges={() => onOpenChanges()}
-            onOpenVisual={openVisualForNode}
-          />
-        )}
-        {/* 悬浮式计划进度卡片：位于对话框上方，独立于对话页滚动流 */}
-        {activePlan && (
-          <PlanChecklist
-            key={`${task.id}:${activePlan.round}`}
-            nodes={activePlan.nodes}
-            expertName={expertName}
-            onOpenNode={openVisualForNode}
-            goal={activePlan.goal}
-            variant="floating"
-          />
-        )}
-        <DecisionCard key={task.id} tasks={[{ ...task, label: task.title || task.prompt }]} />
-        <div className="relative z-10">{composer}</div>
+      <div className={`oc-task-footer ${chatScrollColumn(narrowChat)} relative z-20 flex min-h-0 flex-col px-5 pt-2 pb-4`}>
+        <div className="oc-task-activity">
+          {recallError && <div role="alert" className="mb-2 text-xs text-red">{recallError}</div>}
+          {detail?.syncError && (
+            <div role="alert" className="mb-2 text-xs text-amber">
+              {detail.syncError}
+              <button type="button" className="ml-2 underline" onClick={onRefresh}>重新同步</button>
+            </div>
+          )}
+          {/* 等待处理消息栏：支持编辑排队消息、撤回、一键发送（停止当前未完成任务并立刻执行最新队列） */}
+          {queuedFollowUps.length > 0 && (
+            <WaitingQueueBar
+              items={queuedFollowUps.map((q) => ({
+                id: String(q.id),
+                text: q.prompt,
+                attachmentCount: q.attachmentIds?.length ?? 0,
+                error: q.lastError ? `未发送 · ${q.lastError}。可切换模型后重试。` : undefined
+              }))}
+              onUpdate={async (id, prompt) => {
+                await daemonRpc.request("task.followUp.update", { taskId: task.id, followUpId: Number(id), prompt });
+              }}
+              onDelete={async (id) => {
+                await daemonRpc.request("task.followUp.delete", { taskId: task.id, followUpId: Number(id) });
+              }}
+              onSendNow={async (id) => {
+                if (!id && new Set(queuedFollowUps.flatMap(item => item.attachmentIds ?? [])).size > MAX_TASK_ATTACHMENTS) {
+                  throw new Error(`合并后超过 ${MAX_TASK_ATTACHMENTS} 个附件，请逐条发送`);
+                }
+                const item = id ? queuedFollowUps.find(q => q.id === Number(id))
+                  : queuedFollowUps.length === 1 ? queuedFollowUps[0] : undefined;
+                if (id && !item) throw new Error("这条追问已不在队列中，请刷新");
+                await daemonRpc.request("task.followUp.sendNow", {
+                  taskId: task.id, followUpId: item?.id,
+                  modelChoice: item?.lastError ? retryChoice : undefined
+                });
+              }}
+            />
+          )}
+          {/* 仅在任务进行中时展示实时进度行，不与汇总卡叠加 */}
+          {!isTaskFinished && (
+            <LiveActivityDock
+              task={task}
+              detail={detail}
+              items={currentRoundItems}
+              hidePlanNodes={Boolean(activePlan)}
+              onOpenChanges={() => onOpenChanges()}
+              onOpenVisual={openVisualForNode}
+            />
+          )}
+          {/* 悬浮式计划进度卡片：位于对话框上方，独立于对话页滚动流 */}
+          {activePlan && (
+            <PlanChecklist
+              key={`${task.id}:${activePlan.round}`}
+              nodes={activePlan.nodes}
+              expertName={expertName}
+              onOpenNode={openVisualForNode}
+              goal={activePlan.goal}
+              variant="floating"
+            />
+          )}
+          <DecisionCard key={task.id} tasks={[{ ...task, label: task.title || task.prompt }]} />
+        </div>
+        <div className="relative z-10 shrink-0">{composer}</div>
       </div>
 
       {/* 图片大图预览弹层 */}
@@ -685,16 +664,13 @@ function TurnSection({
   fallbackArtifacts: AttachmentDisplay[];
   onPreviewImage: (img: AttachmentPreview) => void;
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
-  onRecallTurn?: (turnKey: string, wasRunning: boolean) => void;
+  onRecallTurn?: () => void;
   onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
 }) {
   const [manualProcessOpen, setManualProcessOpen] = useState<boolean | null>(null);
-  const [editingPrompt, setEditingPrompt] = useState(false);
-  const [promptDraft, setPromptDraft] = useState(turn.prompt);
-  const [editBusy, setEditBusy] = useState(false);
-  const [editError, setEditError] = useState<string | null>(null);
+
 
   const finishItem = useMemo(
     () => [...turn.items].reverse().find((it): it is Extract<TimelineItem, { kind: "finished" }> => it.kind === "finished"),
@@ -896,21 +872,6 @@ function TurnSection({
     ...turn.items.flatMap((item) => item.kind === "artifact" ? [[item.artifact.id, item.artifact] as const] : [])
   ]).values());
 
-  const commitEditPrompt = async () => {
-    const trimmed = promptDraft.trim();
-    if (!trimmed || !onEditPrompt) return;
-    setEditBusy(true);
-    setEditError(null);
-    try {
-      await onEditPrompt(trimmed, turn.attachmentIds, turn.round);
-      setEditingPrompt(false);
-    } catch (err) {
-      setEditError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setEditBusy(false);
-    }
-  };
-
   return (
     <div className="flex flex-col gap-3">
       {/* 用户消息（已上传图片缩略图 + 文本气泡，支持复制、编辑、撤回） */}
@@ -935,58 +896,19 @@ function TurnSection({
           </div>
         )}
         <DocumentCards files={turnDocuments} alignEnd />
-        {editingPrompt ? (
-          <div className="flex w-full flex-col items-end gap-1">
-            <MessageEditor
-              value={promptDraft}
-              onChange={setPromptDraft}
-              onCancel={() => {
-                setEditingPrompt(false);
-                setEditError(null);
-              }}
-              onSave={() => void commitEditPrompt()}
-              busy={editBusy}
-              saveLabel="保存并重发"
-              hint={turn.round < (task.round ?? 1) ? "覆盖本轮及之后的对话，不回滚已改文件" : "覆盖本轮并重新执行，不回滚已改文件"}
-            />
-            {editError && <div className="max-w-[85%] text-[11.5px] text-red">{editError}</div>}
+        <MessageControls text={turn.prompt} version={JSON.stringify([task.id, turn.round, task.round, detail?.lastSeq])}
+          editTitle="编辑此消息并覆盖本轮"
+          hint={isLastTurn ? "重新执行本轮，已改文件会保留" : "将覆盖本轮及后续对话，已改文件会保留"}
+          recallTitle={isRunning ? "停止当前任务并撤回此消息" : "撤回此消息"}
+          onEdit={onEditPrompt && isFinished ? async value => {
+            if (!isLastTurn && !window.confirm("将重新执行这条指令，并移出之后的所有对话。已改文件会保留。继续吗？")) return false;
+            await onEditPrompt(value, turn.attachmentIds, turn.round);
+          } : undefined}
+          onRecall={onRecallTurn}>
+          <div className="max-w-[85%] rounded-[18px] bg-bubble px-5 py-3.5 text-[14px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+            {turn.prompt}
           </div>
-        ) : (
-          <>
-            <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[14px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
-              {turn.prompt}
-            </div>
-            <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100">
-              <CopyButton text={turn.prompt} className="h-6 px-1.5" label="复制" />
-              {onEditPrompt && isFinished && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPromptDraft(turn.prompt);
-                    setEditError(null);
-                    setEditingPrompt(true);
-                  }}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-                  title="编辑此消息并覆盖本轮"
-                >
-                  <Pencil size={12} />
-                  <span>编辑</span>
-                </button>
-              )}
-              {onRecallTurn && (
-                <button
-                  type="button"
-                  onClick={() => onRecallTurn(turn.key, isRunning)}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-red"
-                  title={isRunning ? "停止当前任务并撤回此消息" : "撤回此消息"}
-                >
-                  <Undo2 size={12} />
-                  <span>撤回</span>
-                </button>
-              )}
-            </div>
-          </>
-        )}
+        </MessageControls>
       </div>
 
       {/* 图片分析是结论，始终完整展示，不参与折叠 */}
@@ -1016,6 +938,9 @@ function TurnSection({
           tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
         />
       )}
+      {multiStep && (isRunning || processOpen) && (
+        <ExecutionTimeline nodes={workNodes} live={isRunning} expertName={expertName} inspect={onOpenVisual} />
+      )}
       {hasVisibleProcess && processOpen && flow && (
         <div aria-label="执行过程" className="thread-enter min-w-0 border-l border-line pl-3">
           {flow}
@@ -1041,7 +966,8 @@ function TurnSection({
       ))}
 
       {(artifacts.length > 0 || (isFinished && finalResult)) && (
-        <AssistantReply artifacts={artifacts} body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResult : undefined}
+        <AssistantReply artifacts={artifacts} body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResultBody : undefined}
+          shareProject={!task.groupId && !task.untrustedEvent ? task.workspacePath : undefined}
           state={turnStatus === "completed" ? "final" : "partial"}
           ariaLabel={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}
           label={turnStatus === "completed" ? undefined : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
@@ -1431,7 +1357,7 @@ export function ApprovalCard({
         : "执行命令";
 
   return (
-    <div className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "bg-amber-bg"}`}>
+    <div className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "oc-approval"}`}>
       <div className={`mb-1.5 flex items-center gap-2 text-[13px] font-semibold ${isResolved ? "text-fg-muted" : "text-amber"}`}>
         {isResolved ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
         <span>
@@ -1471,7 +1397,7 @@ export function ApprovalCard({
       )}
       {!isResolved && <ApprovalOnceNote />}
       {!isResolved && (
-        <div className="mt-2.5 flex gap-2">
+        <div className="oc-approval-actions mt-2.5 flex gap-2">
           <button
             type="button"
             className="flex items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"

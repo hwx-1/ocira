@@ -83,3 +83,14 @@ describe("Agent Team roster", () => {
     expect(empty).not.toContain("Writing style");
   });
 });
+
+it("returns to the member opened in settings or chat while retaining the roster", () => {
+  const other = { ...bot, id: "ops", name: "Release manager", enabled: false };
+  const output = html({ bots: [bot, other], initialMemberId: other.id, onCreateFrom: vi.fn() });
+  expect(output).toContain('data-team-detail="ops"');
+  expect(output).toContain('data-team-select="editor"');
+  expect(output).toContain("成员已停用");
+  expect(output).toContain("场景模板");
+  expect(output).toContain("导入成员配置");
+  expect(html({ initialMemberId: "deleted" })).toContain('data-team-detail="editor"');
+});

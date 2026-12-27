@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  CloudHistoryChange,
   CloudMessageSyncInput,
   CloudSyncBatchRequest,
   CloudSyncBatchResult,
@@ -13,6 +14,7 @@ import type {
   CloudTaskRoundSyncInput,
   CloudTaskSyncInput
 } from "@myagent/protocol-sdk";
+import { readChanges, reconcileLegacy } from "../db/history-journal.js";
 import { daemonDb, type TaskRow } from "../db/sqlite.js";
 import { cloudSession, type CloudSessionStatus } from "./cloud-session.js";
 import { daemonConfig } from "../config.js";
@@ -86,6 +88,8 @@ interface PendingAttachmentEntry {
 }
 
 interface AccountSyncState {
+  historyRevision: number;
+  reconcileLegacy: boolean;
   conversations: CursorMap<ConversationCursor>;
   tasks: CursorMap<TaskCursor>;
   followUps: Record<string, string>;
@@ -234,6 +238,8 @@ function emptyAccount(): AccountSyncState {
   return {
     conversations: {},
     tasks: {},
+    historyRevision: 0,
+    reconcileLegacy: false,
     followUps: {},
     approvals: {},
     tombstones: { conversations: {}, tasks: {} },
@@ -440,6 +446,8 @@ export class HistorySyncManager {
     for (const [userId, rawAccount] of Object.entries(accounts)) {
       const raw = asObject(rawAccount);
       const account = emptyAccount();
+      account.historyRevision = Number.isSafeInteger(raw.historyRevision) ? Number(raw.historyRevision) : 0;
+      account.reconcileLegacy = raw.historyRevision == null || raw.reconcileLegacy === true;
       account.conversations = { ...asObject(raw.conversations) } as CursorMap<ConversationCursor>;
       account.tasks = { ...asObject(raw.tasks) } as CursorMap<TaskCursor>;
       account.followUps = { ...asObject(raw.followUps) } as Record<string, string>;
@@ -497,12 +505,13 @@ export class HistorySyncManager {
     return folder;
   }
 
-  private saveState(state = this.state): void {
+  private saveState(state = this.state): boolean {
     let temporary: string | undefined;
     try {
       temporary = path.join(this.stateWriteDirectory(), randomUUID() + ".tmp");
       fs.writeFileSync(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600, flag: "wx" });
       fs.renameSync(temporary, this.stateFile);
+      return true;
     } catch (err) {
       console.error(`[HistorySync] 状态落盘失败: ${safeErrorMessage(err)}`);
       try {
@@ -510,6 +519,7 @@ export class HistorySyncManager {
       } catch {
         // ignore
       }
+      return false;
     }
   }
 
@@ -775,12 +785,17 @@ export class HistorySyncManager {
       await this.syncTaskDeletes(userId, account);
       this.assertSameAccount(userId);
 
-      while (await this.syncConversationBatch(userId, account)) {
-        this.assertSameAccount(userId);
+      if (account.reconcileLegacy) {
+        reconcileLegacy(this.db.db, JSON.stringify([this.state.installationId, userId]), account);
+        account.reconcileLegacy = false;
       }
-      while (await this.syncOneTaskBatch(userId, account)) {
-        this.assertSameAccount(userId);
-      }
+      // A recall can commit while an upload is in flight. Drain until a full
+      // append pass has observed no new cuts, including after its last await.
+      do {
+        while (await this.syncChanges(userId, account)) this.assertSameAccount(userId);
+        while (await this.syncConversationBatch(userId, account)) this.assertSameAccount(userId);
+        while (await this.syncOneTaskBatch(userId, account)) this.assertSameAccount(userId);
+      } while (this.pendingChanges(userId, account).length);
 
       account.lastSuccessAt = Date.now();
       // 正文同步成功；附件失败只保留错误，不进入退避重试。
@@ -820,6 +835,7 @@ export class HistorySyncManager {
     // getAccessToken 可能触发刷新；若期间账号已切换，绝不能把旧账号数据发给新 token。
     this.assertSameAccount(userId);
     if (!accessToken) throw new Error("云账号 accessToken 不可用");
+    batch.historyRevision ??= this.ensureAccount(userId).historyRevision;
     const response = await fetch(`${cloudUrl}/v1/history/sync`, {
       method: "POST",
       headers: {
@@ -837,8 +853,58 @@ export class HistorySyncManager {
     }
     if (!response.ok) throw new Error(`云端历史同步失败（HTTP ${response.status}）`);
     const result = (await response.json()) as CloudSyncBatchResult;
+    this.assertSameAccount(userId);
     if (result?.accepted !== true) throw new Error("云端历史同步响应未被接受");
+    if ((result.historyRevision ?? 0) !== batch.historyRevision) {
+      throw new Error("云端未确认历史修订，请检查中继版本后重试");
+    }
     return result;
+  }
+
+  private pendingChanges(userId: string, account: AccountSyncState): CloudHistoryChange[] {
+    const db = this.db.db;
+    return readChanges(db, account.historyRevision, change => {
+      const chat = change.kind === "messages";
+      const row = db.prepare(chat
+        ? "SELECT created_at FROM chat_sessions WHERE id=? AND group_id IS NULL"
+        : "SELECT created_at FROM tasks WHERE id=?").get(change.localId) as { created_at: number } | undefined;
+      return !!row && this.owns(chat ? "conversations" : "tasks", change.localId, row.created_at, account, userId);
+    });
+  }
+
+  private async syncChanges(userId: string, account: AccountSyncState) {
+    const changes = this.pendingChanges(userId, account);
+    if (!changes.length) return false;
+    const historyRevision = changes[changes.length - 1].seq;
+    await this.sendBatch(userId, { ...this.baseBatch(), previousRevision: account.historyRevision,
+      historyRevision, historyChanges: changes });
+    for (const change of changes) {
+      const id = change.localId;
+      if (change.kind === "messages") {
+        for (const [key, item] of Object.entries(account.pendingAttachments)) {
+          if (item.sessionId === id && item.messageId >= change.fromId && item.messageId <= change.throughId &&
+              !change.keep?.includes(item.messageId)) delete account.pendingAttachments[key];
+        }
+        const cursor = account.conversations[id];
+        if (cursor) cursor.metaSignature = "refresh";
+      } else if (change.kind === "followUp") {
+        delete account.followUps[`${id}:${change.followUpId}`];
+      } else {
+        for (const approvalId of change.approvalIds ?? []) delete account.approvals[approvalId];
+        const cursor = account.tasks[id];
+        if (cursor) {
+          cursor.signature = "refresh";
+          cursor.roundsMax = Math.min(cursor.roundsMax, change.fromRound - 1);
+          cursor.eventSeq = Math.min(cursor.eventSeq, Math.max(0, change.fromSeq - 1));
+        }
+      }
+    }
+    account.historyRevision = historyRevision;
+    // Retain only unconfirmed changes. Never delete another account's interleaved rows.
+    if (!this.saveState()) throw new Error("无法保存历史修订确认");
+    this.db.db.prepare(`DELETE FROM history_changes WHERE seq IN (${changes.map(() => "?").join(",")})`)
+      .run(...changes.map(change => change.seq));
+    return true;
   }
 
   private baseBatch(): CloudSyncBatchRequest {
@@ -1186,7 +1252,9 @@ export class HistorySyncManager {
   private listApprovalRows(): ApprovalRow[] {
     return this.db.db
       .prepare(
-        "SELECT id, task_id, action_type, summary, payload, status, resolved_by, created_at, resolved_at FROM approvals ORDER BY created_at ASC, id ASC"
+        `SELECT id, task_id, action_type, summary, payload, status, resolved_by, created_at, resolved_at
+          FROM approvals a WHERE NOT EXISTS (SELECT 1 FROM history_retired_approvals r
+            WHERE r.task_id=a.task_id AND r.approval_id=a.id) ORDER BY created_at ASC, id ASC`
       )
       .all() as ApprovalRow[];
   }
@@ -1492,6 +1560,9 @@ export class HistorySyncManager {
     let pending = { conversations: 0, tasks: 0, events: 0 };
     try {
       pending = this.computePending(userId, account);
+      const changes = this.pendingChanges(userId, account);
+      pending.conversations = Math.max(pending.conversations, new Set(changes.filter(c => c.kind === "messages").map(c => c.localId)).size);
+      pending.tasks = Math.max(pending.tasks, new Set(changes.filter(c => c.kind !== "messages").map(c => c.localId)).size);
     } catch (err) {
       account.lastError = safeErrorMessage(err);
     }

@@ -1,3 +1,4 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { decisionGateView } from "../../system/group-collab-tools.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
@@ -7,10 +8,12 @@ export class GroupGateRpc {
   constructor(private readonly services: Pick<DaemonRuntime, "board" | "dispatch" | "events">) {}
 
   readonly routes: RpcRoutes = {
-    "group.gate.list": ({ params, reply }) => {
+    "group.gate.list": ({ params, remote, reply }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
-      const gates = daemonDb.listDecisionGates(groupId).map(decisionGateView);
+      const policy = remote ? new RemotePolicy() : undefined;
+      const gates = daemonDb.listDecisionGates(groupId)
+        .filter(row => !policy || policy.groups.gate(groupId, row)).map(decisionGateView);
       reply({ groupId, gates });
     },
     "group.gate.resolve": ({ params, reply }) => {

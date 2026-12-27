@@ -8,6 +8,7 @@ import { useChat } from "../../hooks/useChat";
 import { loadDraft, saveDraft } from "../../lib/draft-store";
 import { shouldSendPrompt } from "../../lib/shortcuts";
 import { usePrefs } from "../../hooks/usePrefs";
+import { MessageControls } from "../thread/MessageControls";
 import { AssistantReply } from "../thread/AssistantReply";
 import { ReplyList } from "../thread/ReplyProgressRow";
 import { useJumpToLatest } from "../../hooks/useJumpToLatest";
@@ -32,7 +33,7 @@ export function GroupBotPrivateChat({ groupId, bot, disabled }: { groupId: strin
     return () => { active = false; };
   }, [groupId, bot.id, disabled, attempt]);
 
-  if (session) return <PrivateThread sessionId={session.id} bot={bot} disabled={disabled} />;
+  if (session) return <PrivateThread key={session.id} sessionId={session.id} bot={bot} disabled={disabled} />;
   return (
     <div className="grid min-h-0 flex-1 place-items-center p-4 text-center text-xs text-fg-muted">
       {loadError ? <div role="alert">{loadError}<button type="button" onClick={() => setAttempt((n) => n + 1)}
@@ -86,7 +87,15 @@ function PrivateThread({ sessionId, bot, disabled }: { sessionId: string; bot: B
             {!chat.loadingHistory && chat.messages.length === 0 &&
               <div className="rounded-xl bg-subtle px-3 py-3 text-xs text-fg-muted">给「{bot.name}」发一条单聊消息，群消息和 Bot 任务照常运行。</div>}
             <ReplyList messages={chat.messages} progress={chat.progress}>{(msg, index) => msg.role === "user"
-              ? <div key={`${index}:${msg.id}`} className="ml-auto max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-bubble px-3 py-2 text-sm text-fg">{msg.content}</div>
+              ? <div key={msg.id} className="flex w-full flex-col items-end gap-1">
+                  <MessageControls text={msg.content}
+                    retryText={msg.id === chat.failedEdit?.target.messageId ? chat.failedEdit.text : undefined} version={String(chat.messages.at(-1)?.id)}
+                    hint="重新回答成功后替换本轮和后续对话。仅在此私聊生效"
+                    onEdit={chat.streaming || msg.id < 1 ? undefined : value => chat.editMessage(msg.id, value, msg.images, bot.preferredModelId ?? undefined)}
+                    onRecall={chat.streaming || msg.id < 1 ? undefined : () => chat.recallMessage(msg.id)}>
+                    <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-bubble px-3 py-2 text-sm text-fg">{msg.content}</div>
+                  </MessageControls>
+                </div>
               : <AssistantReply key={`${index}:${msg.id}`} body={msg.content} bodyRef={getReplyTimingRef(msg)} copyText={msg.content}
                   state={msg.id === -1 && chat.streaming ? "streaming" : "final"} codeCursor />}</ReplyList>
             {chat.error && <div role="alert" className="rounded-xl bg-red-bg px-3 py-2 text-xs text-red">{chat.error}</div>}

@@ -16,6 +16,7 @@ export function openDatabase(dbPath: string): Database.Database {
     // bun:sqlite 遇 undefined 会抛错，这里统一归一化，保持两侧语义一致。
     const normalizeArgs = (args: unknown[]) => args.map((a) => (a === undefined ? null : a));
     const adapter = {
+      get inTransaction() { return raw.inTransaction; },
       exec: (sql: string) => raw.exec(sql),
       pragma: (source: string) => raw.query(`PRAGMA ${source}`).all(),
       prepare: (sql: string) => {

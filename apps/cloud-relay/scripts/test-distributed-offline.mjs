@@ -205,6 +205,7 @@ test("Offline command mailbox persists E2EE/structured commands while host is of
 
     // Idempotent duplicate retry
     const r1Dup = await offline.enqueue("user_1", {
+      targetTaskId: "task_99",
       hostId: host.hostId,
       clientCommandId: "cmd-appr-1",
       actionType: "approval.resolve",
@@ -250,6 +251,14 @@ test("Offline command mailbox persists E2EE/structured commands while host is of
       result: { resolved: true }
     });
     assert.equal(acked.status, "completed");
+    assert.deepEqual(await offline.ackFromHost(host.hostId, r1.command.id, {
+      status: "completed", result: { resolved: true }
+    }), acked);
+    await assert.rejects(offline.ackFromHost(host.hostId, r1.command.id, { status: "failed" }), /不同终态/);
+    await assert.rejects(offline.enqueue("user_1", {
+      hostId: host.hostId, clientCommandId: "cmd-appr-1", actionType: "approval.resolve",
+      targetTaskId: "task_99", payload: { approvalId: "appr_1", approved: false }
+    }), /不同指令/);
 
     // Second command was never ACKed (host disconnected again) -> maintenance requeues it after timeout
     const maint = await offline.maintenance(Date.now() + 120_000);

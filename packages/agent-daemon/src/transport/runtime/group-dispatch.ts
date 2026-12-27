@@ -21,6 +21,9 @@ export class GroupDispatch {
    */
   async dispatchGroupWork(params: {
     desktopOwner?: string;
+    groupStepId?: string;
+    /** Keep policy/intent parsing on the user turn. Worker briefs and receipts are model context only. */
+    userRequest?: string;
     groupId: string;
     projectPath: string;
     content: string;
@@ -48,6 +51,7 @@ export class GroupDispatch {
       try {
         // BYOS 异构 CLI Bot（codex / claude / gemini / kimi）：直接在独立 worktree + 真 PTY 中运行
         const runner = bot.agent_runner ?? "builtin";
+        if (params.groupStepId && runner !== "builtin") throw new Error("总控计划需要受管执行器");
         if (runner !== "builtin") {
           const cliSpec = buildGroupCliPrompt(bot, groupId, projectPath, content, effectivePrompt);
           const cliDispatched = await this.services.tasks.cli.startCliWorker({
@@ -70,13 +74,15 @@ export class GroupDispatch {
         }
         // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
         const dispatched = this.services.tasks.workers.createWorkerAndLaunch({
-          desktopOwner: params.auto ? undefined : params.desktopOwner,
+          // Only live desktop commands carry an owner. Autonomous board claims and mail never do.
+          desktopOwner: params.desktopOwner,
+          groupStepId: params.groupStepId,
           groupId,
           groupBeforeMessageId: params.sourceMessageId,
           groupBoardMode: mode === "board",
           botId: bot.id,
           projectPath,
-          prompt: `[${bot.name}] ${content}`,
+          prompt: `[${bot.name}] ${params.userRequest ?? content}`,
           effectivePrompt,
           skillPrompt,
           expertId: bot.expert_id ?? undefined,

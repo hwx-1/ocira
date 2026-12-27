@@ -1,14 +1,19 @@
+import { taskToolRestrictions, ToolPolicy } from "./tool-policy.js";
+import { isComputerRequest } from "./computer-guidance.js";
+import { COMPUTER_TOOL_NAMES } from "@myagent/protocol-sdk";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { estimateContextTokens } from "../context/compaction.js";
 
+export { taskToolRestrictions };
 export const SELECT_TOOL_PROFILE = "tools_select";
 type ToolCatalog = Record<string, CoreTool>;
 
 const profiles = [
   { id: "edit", prefixes: ["fs_editFile", "fs_writeFile", "fs_writeAsset"] },
   { id: "terminal", prefixes: ["pty_", "job_"] },
+  { id: "computer", prefixes: ["computer_"] },
   { id: "browser", prefixes: ["browser_"] },
   { id: "agents", prefixes: ["agent_", "task_spawn", "task_query", "worker_"] }
 ] as const;
@@ -17,25 +22,12 @@ const matchGroup = (name: string): Profile | undefined => profiles.find((p) =>
   p.prefixes.some((prefix) => prefix.endsWith("_") ? name.startsWith(prefix) : name === prefix)
 )?.id;
 
-const READ_ONLY = /(?:只读(?=$|[\s，,。；;！!]|(?:审查|排查|检查|模式))|(?:只|仅)(?:做|进行|给|输出)?(?:分析|定位|审查|评审|解释|建议|方案)(?=$|[\s，,。；;！!])|\b(?:read[- ]only|(?:review|analy[sz]e|explain)[ -]only)\b)/iu;
-const NO_WRITE = /(?:(?:(?:不要|不需要|禁止|无需|先不|暂不|(?<!分)别|不得)(?:分别)?|部分别)(?:修改|改动|更改|写入|编辑|动手)(?:任何(?:文件|代码)|文件|代码)?(?=$|[\s，,。；;！!])|\b(?:do not|don't|without|never)\s+(?:modify|edit|write|change)\s*(?:any files|files|code)?(?=$|[.!;,\n]))/iu;
-const NO_TERMINAL = /(?:(?:(?:不要|不需要|禁止|无需|先不|暂不|(?<!分)别|不得)(?:分别)?|部分别)(?:运行|执行|使用终端|调用命令)(?:任何(?:命令|脚本)|命令|终端命令)?(?=$|[\s，,。；;！!])|\b(?:do not|don't|without|never)\s+(?:run|execute|use (?:the )?(?:terminal|shell))\s*(?:any commands|commands)?(?=$|[.!;,\n]))/iu;
 const WRITE = /(?:修改|修复|实现|改写|重构|改造|写入|新增|编辑|落实|开发|落地|\b(?:implement|refactor|modify|edit|write|patch|fix|add|create)\b)/iu;
 const RUN = /(?:运行|执行|跑一下|构建|编译|类型检查|安装依赖|(?:同步|更新|提交|推送|拉取|合并|切换|检出).{0,12}(?:分支|仓库|远端|main|master|代码)|\b(?:run|execute|build|compile|typecheck|pnpm|npm|yarn|pytest|curl|cargo|git\s+(?:fetch|pull|push|checkout|switch|merge|commit|rebase|status|log))\b)/iu;
 const MULTI_FILE = /(?:多(?:个)?文件|跨(?:项目|目录|仓库|文件)|(?:同时|一起|批量|对比).{0,16}(?:读|文件)|multi[- ]?file|across (?:files|projects)|read (?:both|multiple)|\.[a-z0-9]{1,8}\b.{1,80}\.[a-z0-9]{1,8}\b)/iu;
 const BROWSE = /(?:网页|网址|浏览器|联网|上网|线上文档|官方网站|(?<![\w./-])(?:browse|website|web search|browser)(?![\w./-])|https?:\/\/)/iu;
 const DIAGNOSIS = /^(?:请(?:先|你)?\s*)?(?:定位|排查).{0,60}(?:方案|建议|复现步骤)(?:\s|[。！!]|$)/u;
 const DELEGATE = /(?:多智能体|子智能体|并发|并行|派发|分工|子\s*(?:agent|任务)|多\s*agent|智能体团队|(?<![\w./-])(?:agent|agents|delegate|swarm|parallel)(?![\w./-]))/iu;
-
-const PHASED_EDIT_OR_RUN = /(?:随后|然后|之后|接着|最后|再).{0,24}(?:修改|修复|实现|重构|改写|落实|改动|运行|执行|验证|测试|typecheck|vitest|pytest|build)/iu;
-
-/** Derive negative limits only from the real user turn, never a worker brief.
- * A shell is not a read-only escape hatch when writes are prohibited. */
-export function taskToolRestrictions(request: string) {
-  const globalReadOnly = READ_ONLY.test(request) && !PHASED_EDIT_OR_RUN.test(request);
-  const noWrite = globalReadOnly || NO_WRITE.test(request);
-  return { noWrite, noTerminal: noWrite || NO_TERMINAL.test(request) };
-}
 
 function exactMention(text: string, name: string): boolean {
   const pattern = Array.from(name, char => char === "_" || char === "." ? "[._]"
@@ -55,24 +47,19 @@ const compactGroups = {
   browser: ["browser_fetch", "browser_open"],
   agents: coordination,
   git: ["git_status", "git_diff"],
-  computer: ["computer_screenshot", "computer_click"],
+  computer: COMPUTER_TOOL_NAMES.map(name => name.replace(".", "_")),
   document: ["create_document"],
   ask: ["user_ask"]
 };
 type CompactGroup = keyof typeof compactGroups;
-const restrictedToolsAllowed = new Set([...essentials, ...coordination, ...compactGroups.read, ...compactGroups.git,
-  ...compactGroups.browser, "agent_boardStatus", "agent_reportProgress", "agent_destroy",
-  "skill_host_readResource", "user_ask", "task_query"]);
-
 /** The selector can swap one bounded set of already scoped tools, not invoke
  * them. Keep source readers and settlement available across changes. */
 function compactProfile(options: ToolProfileOptions) {
   const { signal } = options;
   const indexed = new Map(Object.entries(options.catalog).filter(([name]) => name !== SELECT_TOOL_PROFILE));
-  let noWrite = false, noTerminal = false, delegated = false;
-  const permitted = (name: string) => indexed.has(name)
-    && (!noWrite || restrictedToolsAllowed.has(name))
-    && (!noTerminal || restrictedToolsAllowed.has(name) || compactGroups.edit.includes(name) || name === "create_document");
+  const policy = options.policy ?? ToolPolicy.forRequest(options.userRequest);
+  let delegated = false;
+  const permitted = (name: string) => indexed.has(name) && policy.permits(name);
   let active: string[] = [];
   let ordinary: string[] = [];
   // Once every child has delivered, keep handoff readers and wait available
@@ -93,9 +80,6 @@ function compactProfile(options: ToolProfileOptions) {
     } });
   }
   const update = (user: string, directive = "", edit = false, verify = false) => {
-    const limits = taskToolRestrictions(user);
-    noWrite ||= limits.noWrite;
-    noTerminal ||= limits.noTerminal;
     const text = user + "\n" + directive;
     const explicit: string[] = [];
     for (const name of indexed.keys()) {
@@ -109,6 +93,7 @@ function compactProfile(options: ToolProfileOptions) {
     // Delegation requests describe the children's tasks, not tools their parent needs.
     const initial: string[] = [...explicit];
     if (!delegated) {
+      if (isComputerRequest(text)) active = compactGroups.computer.filter(permitted);
       // The host already scoped this tool to a document request for this round.
       if (permitted("create_document")) initial.push("create_document");
       const diagnosis = DIAGNOSIS.test(user.trim());
@@ -160,7 +145,8 @@ function compactProfile(options: ToolProfileOptions) {
       query: z.string().trim().min(1).max(96).optional()
     }).strict().refine(v => Object.values(v).filter(x => x !== undefined).length === 1);
     return tool({
-      description: "仅切换下步工具，不执行。三选一：profile 组（none 清除）、name 精确名、query 关键词检索。仍须审批。",
+      description: "仅切换下步工具，不执行。三选一：profile 组（none 清除）、name 精确名、query 关键词检索。仍须审批。"
+        + (groups().includes("computer") ? "电脑操作选 computer，可加载全部获准的应用、截屏和键鼠工具。" : ""),
       parameters,
       execute: async (args) => {
         signal?.throwIfAborted();
@@ -200,6 +186,8 @@ function compactProfile(options: ToolProfileOptions) {
     },
     steer: (updates: string[]) => {
       signal?.throwIfAborted();
+      // A session already applied its live policy. A standalone profile owns its own.
+      if (!options.policy) policy.restrict(updates);
       for (const text of updates) update(text);
     },
     canDelegate: () => delegated && permitted("agent_create")
@@ -213,6 +201,7 @@ interface ToolProfileOptions {
   edit?: boolean;
   verify?: boolean;
   compact?: boolean;
+  policy?: ToolPolicy;
   signal?: AbortSignal;
 }
 
@@ -236,7 +225,7 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapsh
   const applyRestrictions = (user: string) => {
     const { noWrite, noTerminal } = taskToolRestrictions(user);
     if (noWrite) prohibited.add("edit");
-    if (noTerminal) prohibited.add("terminal");
+    if (noTerminal) { prohibited.add("terminal"); prohibited.add("computer"); }
   };
   applyRestrictions(userRequest);
   function activateImplied(user: string, directive: string, edit = false, verify = false) {
@@ -246,6 +235,7 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapsh
     const diagnosis = DIAGNOSIS.test(user.trim());
     if (authorized.has("edit") && !diagnosis && (edit || WRITE.test(instruction))) requested.add("edit");
     if (authorized.has("terminal") && !diagnosis && (edit || verify || RUN.test(instruction))) requested.add("terminal");
+    if (authorized.has("computer") && isComputerRequest(instruction)) requested.add("computer");
     if (authorized.has("browser") && BROWSE.test(instruction)) requested.add("browser");
     if (authorized.has("agents") && DELEGATE.test(instruction)) requested.add("agents");
   }
@@ -267,7 +257,7 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapsh
   });
   const selector = optionalIds.length === 0 ? undefined : tool({
     description: "按需调整下一步的工具组，不执行操作。每次只选一个：" + optionalIds.map(id =>
-      ({ edit: "edit=文件编辑", terminal: "terminal=命令与后台任务", browser: "browser=网页", agents: "agents=任务协作" })[id]
+      ({ edit: "edit=文件编辑", terminal: "terminal=命令与后台任务", browser: "browser=网页", computer: "computer=电脑操控", agents: "agents=任务协作" })[id]
     ).join("，") + "；不再需要时传 none。",
     parameters: z.object({ profile: z.enum(["none", ...optionalIds]) }).strict(),
     execute: async ({ profile }) => {

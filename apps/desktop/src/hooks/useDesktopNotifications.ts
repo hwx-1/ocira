@@ -40,6 +40,10 @@ export function useDesktopNotifications(enabled: boolean, settings: EngineSettin
     const unsubscribe = daemonRpc.onEvent((event) => {
       if (event.botReminder === true) { pump.wake(); return; }
       if (onlyWhenUnfocused && document.visibilityState === "visible" && document.hasFocus()) return;
+      if (event.type === "plugin.notification" && typeof event.message === "string" && onTaskComplete) {
+        void deliverDesktopNotification(`Ocira · ${event.pluginId}`, event.message).catch(() => undefined);
+        return;
+      }
       let message: string | undefined;
       if (event.type === "approval.required" && onApprovalNeeded) {
         message = t("notifications.approvalMessage");

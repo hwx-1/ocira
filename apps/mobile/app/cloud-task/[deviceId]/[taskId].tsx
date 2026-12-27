@@ -1,7 +1,8 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { ListChecks } from "lucide-react-native";
+import { DetailBanner } from "@/components/DetailBanner";
 import { TopBar } from "@/components/ChatChrome";
 import { TaskConversation } from "@/components/TaskConversation";
 import { Banner, Button, EmptyState, Pill, Screen, Sheet, StatusDot, toneColors } from "@/components/ui";
@@ -73,7 +74,7 @@ export default function CloudTaskDetailScreen() {
   const taskId = Array.isArray(params.taskId) ? params.taskId[0] ?? "" : params.taskId ?? "";
   if (!session) return null;
   if (!deviceId || !taskId) return (
-    <Screen>
+    <Screen bottomInset>
       <TopBar title="云端任务详情" onBack={goBack} />
       <EmptyState icon={ListChecks} title="任务链接不完整" subtitle="链接缺少设备或任务 ID。"
         actionLabel="返回任务列表" onAction={goBack} />
@@ -91,6 +92,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
   const [detail, setDetail] = useState<CloudTaskDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [historyReset, setHistoryReset] = useState(0);
   const [showRawEvents, setShowRawEvents] = useState(false);
   const [showMissingApprovals, setShowMissingApprovals] = useState(false);
 
@@ -109,13 +111,22 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
       if (!request.signal.aborted) setDetailError(err instanceof Error ? err.message : String(err));
     });
     return () => request.abort();
-  }, [api, deviceId, taskId, attempt]);
+  }, [api, deviceId, taskId, attempt, historyReset]);
 
+  const eventRevision = useRef(0);
   const fetchEvents = useCallback(async (beforeSeq: number | null, signal: AbortSignal) => {
     const page = await api.fetchCloudTaskEvents(deviceId, taskId, { limit: PAGE_SIZE, beforeSeq, signal });
     if (page.events.some((event) => event.taskId !== taskId)) throw new Error("事件与当前任务不符，请重新加载。");
+    if (!signal.aborted && beforeSeq !== null && eventRevision.current !== (page.historyRevision ?? 0)) {
+      setDetail(null);
+      // A revision change invalidates both views. A manual detail retry only
+      // retries that request and keeps the event list and its own retry action.
+      setHistoryReset(n => n + 1);
+      return { rows: [], next: null };
+    }
+    if (!signal.aborted) eventRevision.current = page.historyRevision ?? 0;
     return { rows: page.events, next: page.hasMore ? page.nextBeforeSeq : null };
-  }, [api, deviceId, taskId]);
+  }, [api, deviceId, taskId, historyReset]);
   const history = useHistoryPages(fetchEvents, eventKey);
   const rawEvents = useMemo(() => [...history.rows].sort((a, b) => a.seq - b.seq), [history.rows]);
   const timeline = useMemo(() => applyTaskEvents(createEmptyTimeline(true),
@@ -143,7 +154,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
   const dotColor = tone === "neutral" ? theme.textTertiary : toneColors(theme, tone).fg;
 
   return (
-    <Screen>
+    <Screen bottomInset>
       <TopBar title="云端任务详情" onBack={goBack} />
       <ScrollView
         contentContainerStyle={styles.content}
@@ -164,26 +175,15 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
           </Text>
         ) : (
           <>
-            <View style={[styles.titleBlock, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>{title}</Text>
-              <View style={styles.metaRow}>
-                <StatusDot color={dotColor} size={8} />
-                <Text style={[styles.meta, { color: theme.textSecondary }]}>
-                  {taskStatusLabel(status)} · {task.deviceName || "未知设备"}
-                </Text>
-                <Pill label="云端只读" tone="neutral" />
-              </View>
-              <Text style={[styles.meta, { color: theme.textTertiary }]} numberOfLines={2}>
-                {task.workspaceName || basename(taskProjectPath(task.workspacePath)) || "未归类项目"} · 第 {task.round ?? 0} 轮 · 更新于 {formatRelativeTime(task.updatedAt)}
-              </Text>
-              <View style={[styles.readonlyDivider, { borderTopColor: theme.border }]}>
-                <Text style={[styles.meta, { color: theme.textSecondary }]}>
-                  这是上次同步的记录。要追问、审批或停止任务，请打开对应电脑的实时会话。
-                </Text>
-              </View>
+            <DetailBanner art="cloud" title={title}
+              detail={`${task.workspaceName || basename(taskProjectPath(task.workspacePath)) || "未归类项目"} · 第 ${task.round ?? 0} 轮 · ${formatRelativeTime(task.updatedAt)}`} />
+            <View style={styles.metaRow}>
+              <StatusDot color={dotColor} size={8} />
+              <Text style={[styles.meta, { color: theme.textSecondary }]}>{taskStatusLabel(status)} · {task.deviceName || "未知设备"}</Text>
+              <Pill label="云端只读" tone="blue" />
             </View>
-
-            <View style={styles.promptBlock}>
+            <Text style={[styles.meta, { color: theme.textSecondary }]}>这是上次同步的记录。打开实时任务可追问、审批或停止执行。</Text>
+            <View style={[styles.promptBlock, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}>
               <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>原始指令</Text>
               <Text style={[styles.prompt, { color: theme.text }]} selectable>
                 {task.prompt}
@@ -256,7 +256,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
           </>
         )}
       </ScrollView>
-      <Sheet visible={showRawEvents} onClose={() => setShowRawEvents(false)} title="原始事件">
+      <Sheet art="files" visible={showRawEvents} onClose={() => setShowRawEvents(false)} title="原始事件">
         <ScrollView contentContainerStyle={styles.content}>
           {rawEvents.map(({ seq, event }) => (
             <View key={seq} style={[styles.rawEvent, { borderColor: theme.border }]}>
@@ -268,7 +268,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
           ))}
         </ScrollView>
       </Sheet>
-      <Sheet visible={showMissingApprovals} onClose={() => setShowMissingApprovals(false)} title="其他审批记录">
+      <Sheet art="review" visible={showMissingApprovals} onClose={() => setShowMissingApprovals(false)} title="其他审批记录">
         <ScrollView contentContainerStyle={styles.content}>
           {missingApprovals.map((approval) => (
             <View key={approval.approvalId} style={[styles.approvalFallback, { borderColor: theme.border }]}>
@@ -285,24 +285,13 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
 const styles = StyleSheet.create({
   content: { paddingHorizontal: spacing.l, paddingBottom: spacing.xxl, gap: spacing.m },
   centerHint: { ...typeScale.footnote, textAlign: "center", paddingVertical: spacing.xl },
-  titleBlock: {
-    gap: spacing.s,
-    padding: spacing.l,
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth
-  },
-  readonlyDivider: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: spacing.s
-  },
-  title: { ...typeScale.headline, fontWeight: "700", lineHeight: 27 },
   metaRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, flexWrap: "wrap" },
   meta: { ...typeScale.footnote, flexShrink: 1 },
-  promptBlock: { paddingVertical: spacing.s, gap: 6 },
-  prompt: { ...typeScale.callout, lineHeight: 21 },
+  promptBlock: { borderWidth: 1, borderRadius: radius.m, padding: spacing.l, gap: 8 },
+  prompt: { ...typeScale.body },
   section: { gap: spacing.s },
   sectionHeading: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" },
-  sectionLabel: { ...typeScale.footnote, fontWeight: "700" },
+  sectionLabel: { ...typeScale.callout, fontWeight: "600" },
   followUp: { borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: spacing.m, gap: 4 },
   followUpMeta: { ...typeScale.caption },
   approvalFallback: { borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: spacing.m, gap: 6 },

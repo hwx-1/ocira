@@ -38,6 +38,8 @@ export interface GroupDiscussionThread {
 }
 
 export interface DiscussionGroups {
+  /** Replies can be running even when there is only one speaker and no split. */
+  replyingTo: Set<number>;
   /** key = 用户消息 id */
   threads: Map<number, GroupDiscussionThread>;
   /** 已被分屏接管的 Bot 回复消息 */
@@ -130,12 +132,14 @@ export function buildDiscussionGroups({
 
   const order = new Map(memberIds.map((id, idx) => [id, idx]));
   const result: DiscussionGroups = {
+    replyingTo: new Set(),
     threads: new Map(),
     hiddenMessageIds: new Set(),
     hiddenStreamIds: new Set()
   };
 
   for (const [userId, bucket] of entriesByUser) {
+    if ([...bucket.values()].some(e => e.stream && !e.message && !e.error)) result.replyingTo.add(userId);
     if (bucket.size < 2) continue;
     const user = userMessages.get(userId);
     if (!user) continue;
@@ -178,7 +182,7 @@ export function buildDiscussionGroups({
       prompt: user.content,
       createdAt: user.createdAt,
       participants,
-      live: participants.some((p) => p.status === "streaming")
+      live: result.replyingTo.has(userId)
     });
   }
 
@@ -275,4 +279,15 @@ export function findDiscussionTurn(
   const answer = selected?.sender === "bot" && sameTurn(selected) ? selected : latest(messages, m => sameTurn(m) && m.sender === "bot");
   const error = latest(messages, m => sameTurn(m) && m.sender === "system");
   return { question, answer, error, stream: answer || error ? undefined : stream, replyToId };
+}
+
+/** Use persisted relations only. Similar text and adjacent timestamps are
+ * ambiguous in a group, especially with parallel task batches. */
+export function groupTaskOrigin(messages: GroupMessageView[], taskId: string) {
+  const receipt = messages.find(row => row.meta?.dispatches?.some(d => d.taskId === taskId))
+    ?? messages.find(row => row.taskId === taskId && row.kind === "result");
+  if (!receipt) return;
+  const sourceId = receipt.meta?.sourceMessageId ?? receipt.meta?.replyToId;
+  const source = messages.find(row => row.id === sourceId && row.sender === "user" && row.meta?.editState !== "recalled");
+  return source?.id ?? receipt.id;
 }

@@ -23,7 +23,7 @@ function isForeground(state = AppState.currentState) {
 /** Only this shell mounts during login redirection; the router never suspends. */
 export function WelcomeOverlay({ running, onFinish }: { running: boolean; onFinish: () => void }) {
   const { theme } = useTheme();
-  const dark = theme.mode === "dark";
+
   const insets = useSafeAreaInsets();
   const preference = useMotionPreference();
   const [foreground, setForeground] = useState(isForeground);
@@ -80,9 +80,9 @@ export function WelcomeOverlay({ running, onFinish }: { running: boolean; onFini
   }, [foreground, ready, fallback, reduced, clock, time, complete]);
 
   return (
-    <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.screen, { backgroundColor: dark ? "#111216" : "#faf9f5" }]}>
+    <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.screen, { backgroundColor: theme.bg }]}>
       {fallback ? (
-        <Text accessibilityRole="header" style={[styles.fallback, { color: theme.text }]}>{"welcome\nto\norica"}</Text>
+        <Text accessibilityRole="header" style={[styles.fallback, { color: theme.text }]}>{"welcome\nto\nocira"}</Text>
       ) : Artwork && preference !== null ? (
         <ArtworkBoundary onError={() => setFallback(true)}>
           <Artwork time={time} reduced={reduced} onReady={() => setLaidOut(true)} />
@@ -93,7 +93,7 @@ export function WelcomeOverlay({ running, onFinish }: { running: boolean; onFini
         onPress={complete}
         style={[styles.skip, { bottom: insets.bottom + 12 }]}
       >
-        <Text style={[styles.skipLabel, { color: dark ? "#b5afbf" : "#635968" }]}>跳过</Text>
+        <Text style={[styles.skipLabel, { color: theme.textSecondary }]}>跳过</Text>
       </Pressable>
     </View>
   );

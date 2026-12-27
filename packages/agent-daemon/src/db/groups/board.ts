@@ -6,7 +6,7 @@ import type { createBotsRepository } from "../bots/profiles.js";
 
 // Shared SQL for directed and automatic claim. Recheck the authoritative
 // predecessor at UPDATE time, even if a stale client thought the item was open.
-const BOARD_CLAIMABLE = `status='open' AND claimed_by_bot_id IS NULL AND proposal IS NULL
+const BOARD_CLAIMABLE = `plan_source IS NULL AND status='open' AND claimed_by_bot_id IS NULL AND proposal IS NULL
   AND (assignee_bot_id IS NULL OR assignee_bot_id=?)
   AND (prerequisite_id IS NULL OR EXISTS (
     SELECT 1 FROM group_board_tasks parent WHERE parent.id=group_board_tasks.prerequisite_id
@@ -70,7 +70,7 @@ export function createBoardRepository(
         WHERE id = ? AND group_id = ? AND status = 'waiting_dependency'`);
       const waiting = db.prepare(`SELECT c.id, p.status, p.title
         FROM group_board_tasks c LEFT JOIN group_board_tasks p ON p.id=c.prerequisite_id AND p.group_id=c.group_id
-        WHERE c.group_id=? AND c.status='waiting_dependency'
+        WHERE c.group_id=? AND c.plan_source IS NULL AND c.status='waiting_dependency'
           AND (p.id IS NULL OR p.status IN ('completed','failed','cancelled'))`);
       for (;;) {
         const rows = waiting.all(groupId) as { id: string; status: string | null; title: string | null }[];
@@ -162,7 +162,7 @@ export function createBoardRepository(
     note?: string | null
   ): GroupBoardTaskRow | undefined {
     const row = getGroupBoardTask(id);
-    if (!row) return undefined;
+    if (!row || row.planSourceId) return undefined;
     if (!["pending_approval", "submitted", "claimed", "running", "completed", "failed", "revising"].includes(row.status)) {
       return undefined;
     }
@@ -200,6 +200,8 @@ export function createBoardRepository(
   function deleteGroupBoardTask(id: string): boolean {
     return db.prepare(`DELETE FROM group_board_tasks WHERE id = ?
       AND status IN ('completed','failed','cancelled')
+      AND NOT EXISTS (SELECT 1 FROM group_plans p WHERE p.source_id=group_board_tasks.plan_source
+        AND p.state NOT IN ('completed','cancelled'))
       AND NOT EXISTS (SELECT 1 FROM group_board_tasks child WHERE child.prerequisite_id=group_board_tasks.id
         AND child.group_id=group_board_tasks.group_id AND child.status NOT IN ('completed','failed','cancelled'))`).run(id).changes > 0;
   }

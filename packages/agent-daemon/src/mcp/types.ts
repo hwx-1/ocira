@@ -5,15 +5,20 @@ export interface McpServerConfig {
   /** 来源限定的插件记录 ID。 */
   pluginId: string;
   name: string;
-  command: string;
+  command?: string;
+  url?: string;
   args?: string[];
   cwd?: string;
+  /** Internal only. Set by the managed npm deployment after verifying its content digest. */
+  managedNodeRoot?: string;
   /** 用户在配置中显式声明的环境变量；不会继承 Daemon 的密钥。 */
   env?: Record<string, string>;
   enabled?: boolean;
   timeoutMs?: number;
   /** 授权缓存绑定的插件版本/清单指纹；未知时仅允许 once/session。 */
   pluginVersion?: string;
+  /** Host-only live grant check. Never serialized into plugin IPC. */
+  current?: () => boolean;
 }
 
 export interface McpToolDefinition {
@@ -47,6 +52,7 @@ export type { ToolTrace };
 
 export type McpApprovalHandler = (request: ToolTrace & {
   abortSignal?: AbortSignal;
+  endpoint?: string;
   startProcess?: { command: string; args: string[]; cwd: string };
   pluginId: string;
   serverName: string;

@@ -1,24 +1,24 @@
 /* 极简无边框浅色主题（留白与轻色阶分层，替代多余线条与卡片） */
 :root {
-  --sidebar-base: #f7f7f8;
+  --sidebar-base: #f6f6f4;
   --bg-sidebar: var(--sidebar-base);
-  --bg-hover: #eeeff2;
-  --bg-active: #e8eaee;
-  --bg-bubble: #f1f2f5;
-  --bg-subtle: #f4f5f7;
+  --bg-hover: #eeeeec;
+  --bg-active: #e9e9e6;
+  --bg-bubble: #f3f3f1;
+  --bg-subtle: #f7f7f6;
   --bg-thinking: #f5f6fa;
   --bg-thinking-hover: #eceef6;
-  --text-primary: #111318;
-  --text-secondary: #555c68;
-  --text-tertiary: #8c93a0;
+  --text-primary: #202226;
+  --text-secondary: #696d74;
+  --text-tertiary: #85888e;
   --text-thinking: #5c6578;
   --text-thinking-head: #697386;
   --thinking-accent: #6366f1;
-  --border: rgba(15, 23, 42, 0.055);
-  --border-strong: rgba(15, 23, 42, 0.1);
-  --accent: #111318;
+  --border: #e8e8e6;
+  --border-strong: #dddedc;
+  --accent: #202226;
   --accent-contrast: #ffffff;
-  --green: #16794b;
+  --green: #137a59;
   --green-bg: #eaf7f0;
   --red: #c92a2a;
   --red-bg: #fdf0f0;
@@ -41,7 +41,7 @@
   --syn-inline-border: rgba(15, 23, 42, 0.08);
   /* 布局尺寸：侧栏宽度。侧栏本体与贴靠它的浮层（如更新卡片）都读这一个变量，
      窄窗口的收窄值在 @media (max-width: 980px) 里改这一处即可，别在组件里重复写死像素。 */
-  --sidebar-w: 264px;
+  --sidebar-w: 244px;
   --radius-s: 8px;
   --radius-m: 12px;
   --radius-l: 22px;
@@ -155,83 +155,33 @@ button {
   }
 }
 
-/* ---------- Bot 角色头像状态动效（拟人动物角色 + 状态语义） ---------- */
-/* 分工：BotAvatar.tsx 负责「能不能动」（尺寸门槛 / 同屏播放预算 / 状态映射），
-   这里只负责「动起来是什么样子」。所有关键帧都写在 prefers-reduced-motion: no-preference 里，
-   系统要求减少动态效果时天然退化为静态首帧，不需要 React 参与判断。
-   动效只用 transform / opacity，容器宽高由工具类固定，不会产生任何 layout shift。 */
-.bot-avatar .ba-body,
-.bot-avatar .ba-eyes {
-  transform-box: fill-box;
-  transform-origin: center;
+/* The portrait fills the frame. Draw state feedback above it, even at 20 px. */
+.bot-avatar[data-state]:not([data-state="idle"])::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--ba-ring);
 }
-.bot-avatar .ba-body {
-  transform-origin: 50% 88%;
-}
-
-/* 状态色描边：出错与完成这两个「一次性」状态即使在小尺寸静态头像上也要看得出来 */
-.bot-avatar[data-state="error"] {
-  box-shadow: inset 0 0 0 1.5px var(--red);
-}
-.bot-avatar[data-state="done"] {
-  box-shadow: inset 0 0 0 1.5px var(--green);
-}
+.bot-avatar[data-state="working"] { --ba-ring: var(--ba-accent, var(--blue)); }
+.bot-avatar[data-state="waiting"] { --ba-ring: var(--amber); }
+.bot-avatar[data-state="done"] { --ba-ring: var(--green); }
+.bot-avatar[data-state="error"] { --ba-ring: var(--red); }
 
 @media (prefers-reduced-motion: no-preference) {
-  /* 工作中：身体打字式小幅上下 + 眼睛左右扫读，一眼能和「空闲」区分开 */
-  .bot-avatar[data-motion="on"][data-state="working"] .ba-body {
-    animation: bot-avatar-bob 1.15s ease-in-out infinite;
-    animation-delay: var(--ba-delay, 0s);
+  .bot-avatar[data-motion="on"][data-state="working"]::after,
+  .bot-avatar[data-motion="on"][data-state="waiting"]::after {
+    animation: bot-avatar-pulse 1.4s ease-in-out var(--ba-delay, 0s) infinite;
   }
-  .bot-avatar[data-motion="on"][data-state="working"] .ba-eyes {
-    animation: bot-avatar-scan 1.4s ease-in-out infinite;
-    animation-delay: var(--ba-delay, 0s);
-  }
-  /* 等待中：只在慢慢呼吸，不抢注意力，但明显比空闲「有生命」 */
-  .bot-avatar[data-motion="on"][data-state="waiting"] .ba-body {
-    animation: bot-avatar-breathe 3.4s ease-in-out infinite;
-    animation-delay: var(--ba-delay, 0s);
-  }
-  /* 空闲 / 等待：低频眨眼（≥5s 一次），列表里不会变成噪音 */
-  .bot-avatar[data-motion="on"][data-state="idle"] .ba-eyes,
-  .bot-avatar[data-motion="on"][data-state="waiting"] .ba-eyes {
-    animation: bot-avatar-blink 5.6s step-end infinite;
-    animation-delay: var(--ba-delay, 0s);
-  }
-  /* 完成 / 出错：一次性反馈，不循环，回放到结束就停 */
-  .bot-avatar[data-motion="on"][data-state="done"] {
-    animation: bot-avatar-pop 0.62s cubic-bezier(0.34, 1.56, 0.64, 1) 1;
-  }
-  .bot-avatar[data-motion="on"][data-state="error"] {
-    animation: bot-avatar-shake 0.46s ease-in-out 2;
+  .bot-avatar[data-motion="on"][data-state="waiting"]::after { animation-duration: 3.4s; }
+  .bot-avatar[data-motion="on"][data-state="done"]::after,
+  .bot-avatar[data-motion="on"][data-state="error"]::after {
+    animation: bot-avatar-pulse .5s ease-in-out 2;
   }
 }
-
-@keyframes bot-avatar-bob {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-1.4px); }
-}
-@keyframes bot-avatar-scan {
-  0%, 100% { transform: translateX(-0.7px); }
-  50% { transform: translateX(0.7px); }
-}
-@keyframes bot-avatar-breathe {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.035); }
-}
-@keyframes bot-avatar-blink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  94%, 96% { transform: scaleY(0.12); }
-}
-@keyframes bot-avatar-pop {
-  0% { transform: scale(1); }
-  45% { transform: scale(1.14) rotate(-2deg); }
-  100% { transform: scale(1); }
-}
-@keyframes bot-avatar-shake {
-  0%, 100% { transform: translateX(0); }
-  25% { transform: translateX(-1.5px) rotate(-2deg); }
-  75% { transform: translateX(1.5px) rotate(2deg); }
+@keyframes bot-avatar-pulse {
+  50% { opacity: .45; }
 }
 
 /* ---------- 应用骨架 ---------- */
@@ -2715,115 +2665,4 @@ button {
 @media (max-width: 1100px) {
   .change-file-actions { opacity: 1; }
   .change-file-row.has-file-actions .change-file-stats { opacity: 0; }
-}
-
-/* Offline animated character portraits: play a bundled strip, not a WebGL
-   context. The untransformed frame is also the reduced-motion fallback. */
-.bot-avatar .ba-3d-strip {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 2400%;
-  max-width: none;
-  height: 100%;
-  pointer-events: none;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .bot-avatar[data-motion="on"]:not([data-state="done"]):not([data-state="error"]) .ba-3d-strip {
-    animation: bot-avatar-3d-frames 2.832s steps(24, end) infinite;
-    animation-delay: var(--ba-delay, 0ms);
-  }
-
-  .bot-avatar[data-motion="on"][data-state="working"] .ba-3d-strip {
-    animation-duration: 1.65s;
-  }
-}
-
-@keyframes bot-avatar-3d-frames {
-  to { transform: translateX(-100%); }
-}
-
-/* Only the explicit picker preview uses depth. Sidebar and chat avatars stay clipped. */
-.ba-pop {
-  display: grid;
-  place-items: center;
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  box-sizing: border-box;
-  height: 154px;
-  margin-bottom: 5px;
-  perspective: 430px;
-  border-radius: 14px;
-  background: radial-gradient(ellipse at 50% 74%, color-mix(in srgb, var(--ba-pop-tint) 15%, transparent), transparent 72%);
-}
-
-.ba-pop-glow {
-  position: absolute;
-  width: 106px;
-  height: 24px;
-  bottom: 14px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--ba-pop-tint) 40%, transparent);
-  filter: blur(10px);
-  opacity: .75;
-}
-
-.ba-pop-deck {
-  position: relative;
-  display: block;
-  width: 94px;
-  height: 94px;
-  transform-style: preserve-3d;
-  transform: rotateX(7deg) translateY(5px);
-}
-
-.ba-pop-portal,
-.ba-pop-foreground {
-  position: absolute;
-  inset: 0;
-  display: block;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.ba-pop-portal {
-  border-radius: 20px;
-  outline: 2px solid color-mix(in srgb, var(--ba-pop-tint) 57%, white);
-  outline-offset: 3px;
-  box-shadow: 0 11px 22px rgb(0 0 0 / .31);
-  filter: brightness(.65) saturate(.85);
-}
-
-.ba-pop-foreground {
-  clip-path: ellipse(45% 47% at 52% 49%);
-  transform: translate3d(0, -8px, 50px) scale(1.08);
-}
-
-.ba-pop-strip {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 2400%;
-  max-width: none;
-  height: 100%;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .ba-pop-strip { animation: bot-avatar-3d-frames 2.832s steps(24, end) infinite; }
-  .ba-pop-foreground {
-    animation: oc-avatar-pop-in 690ms cubic-bezier(.16,.82,.24,1) both;
-  }
-  .ba-pop-glow { animation: oc-avatar-pop-glow 690ms ease-out both; }
-}
-
-@keyframes oc-avatar-pop-in {
-  0% { transform: translate3d(0, 0, 0) scale(.91); opacity: .3; }
-  64% { transform: translate3d(0, -13px, 88px) scale(1.16); opacity: 1; }
-  100% { transform: translate3d(0, -8px, 50px) scale(1.08); opacity: 1; }
-}
-
-@keyframes oc-avatar-pop-glow {
-  0% { transform: scale(.55); opacity: .2; }
-  64% { transform: scale(1.18); opacity: .94; }
-  100% { transform: scale(1); opacity: .75; }
 }

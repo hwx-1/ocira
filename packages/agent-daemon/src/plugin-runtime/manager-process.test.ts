@@ -14,6 +14,7 @@ vi.mock("../db/sqlite.js", () => ({
       get: (id: string) => state.records.find((record) => record.id === id),
       audit: vi.fn()
     },
+    getTask: () => ({ workspacePath: "/other-project" }),
     recordToolCall: vi.fn()
   }
 }));
@@ -43,6 +44,8 @@ let manager: PluginRuntimeManager;
 function record(enabled = true): PluginRecordView {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-manager-process-"));
   directories.push(root);
+  fs.mkdirSync(path.join(root, "dist"));
+  fs.copyFileSync(entry, path.join(root, "dist", "general-plugin.mjs"));
   return {
     id: "plugin-general-1",
     manifestId: "general-fixture",
@@ -68,7 +71,7 @@ function record(enabled = true): PluginRecordView {
       kinds: ["tool"],
       provides: ["tools"],
       runtime: "node-child",
-      entry,
+      entry: "dist/general-plugin.mjs",
       inject: [],
       depends: [],
       apiVersion: "1.0.0",
@@ -87,11 +90,6 @@ function record(enabled = true): PluginRecordView {
 beforeEach(() => {
   state.records = [record()];
   manager = new PluginRuntimeManager();
-  // 纯 JS fixture 不需要 tsx；测试只关闭 OS 权限参数，CapabilityBroker 仍默认拒绝。
-  const originalStart = manager.processes.start.bind(manager.processes);
-  vi.spyOn(manager.processes, "start").mockImplementation(async (current) =>
-    originalStart(current, { nodePermissionArgs: [] })
-  );
 });
 
 afterEach(async () => {
@@ -118,4 +116,53 @@ describe("PluginRuntimeManager 通用进程对账", () => {
     expect(manager.dynamicTools.list().some((tool) => tool.pluginId === state.records[0].id)).toBe(false);
     expect(manager.decorate(state.records[0]).runtimeState?.status).toBe("disabled");
   }, 30_000);
+  it("真实多段来源 ID 可调用，撤销后旧模型工具引用失效", async () => {
+    const item = { ...state.records[0], id: "explicit-path:code:42b02677" };
+    state.records = [item];
+    await Promise.all([manager.sync(), manager.sync()]);
+    const [tool] = manager.dynamicTools.list();
+    expect(tool.id.split(":")).toHaveLength(3);
+    expect(manager.decorate(item).runtimeState).toMatchObject({ status: "running", toolCount: 1, toolIds: [tool.id] });
+    const [core] = Object.values(manager.dynamicCoreTools("task-12", [tool.id]));
+    const invoke = () => core.execute!({ text: "hello" }, { toolCallId: "call", messages: [] });
+    expect(await invoke()).toMatchObject({ content: [{ text: "hello" }], taskId: "task-12" });
+    state.records = [];
+    await manager.sync();
+    await expect(invoke()).rejects.toThrow(/已变化/);
+  });
+
+  it("重复的工具声明整批失败，重试不会伪装为已运行", async () => {
+    const item = state.records[0];
+    const invalid = path.join(item.source.root!, "invalid.mjs");
+    fs.writeFileSync(invalid, fs.readFileSync(entry, "utf8").replace("tools: [{", 'tools: [{ name: "echo" }, {'));
+    item.manifest.entry = invalid;
+    for (let i = 0; i < 2; i++) {
+      expect((await manager.sync()).errors).toHaveLength(1);
+      expect(manager.decorate(item).runtimeState).toMatchObject({ status: "error", toolCount: 0 });
+      expect(manager.processes.list()).toHaveLength(0);
+      expect(manager.dynamicTools.list()).toHaveLength(0);
+    }
+  });
+  it("运行中重新发布工具失败保留上一批，成功时同步更新目录", async () => {
+    await manager.sync();
+    const current = state.records[0];
+    const { host } = manager.processes.get(current.id)!;
+    const before = manager.dynamicTools.list()[0];
+    await expect(host.call("test.register", { tools: [{ name: "dup" }, { name: "dup" }] })).rejects.toThrow();
+    expect(manager.dynamicTools.list()[0]).toBe(before);
+    await host.call("test.register", { tools: [{ name: "echo", description: "updated" }] });
+    expect(manager.dynamicTools.list()[0].description).toBe("updated");
+    expect(manager.decorate(current).runtimeState?.toolCount).toBe(1);
+  });
+});
+
+it("项目插件在发现与执行时都检查任务实际所属的工作区", async () => {
+  const current = state.records[0];
+  current.projectPath = "/only-this-project";
+  await manager.sync();
+  const [tool] = manager.dynamicTools.list();
+  expect(manager.dynamicCoreTools("task", [tool.id], {}, "/other-project")).toEqual({});
+  const [exposed] = Object.values(manager.dynamicCoreTools("task", [tool.id], {}, current.projectPath));
+  expect(exposed).toBeDefined();
+  await expect(exposed.execute!({ text: "hello" }, { messages: [], toolCallId: "id" })).rejects.toThrow(/工作区/);
 });

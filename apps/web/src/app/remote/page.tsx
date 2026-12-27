@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { drainTaskEvents } from "@myagent/protocol-sdk";
+import { RemoteEventRecovery } from "@myagent/protocol-sdk";
 import { ChevronRight, Loader2, MessageSquareText, PlugZap, Send, ShieldCheck, Square } from "lucide-react";
 import { AuthDialog } from "@/components/AuthDialog";
 import { RemoteTaskThread } from "@/components/RemoteTaskThread";
@@ -22,7 +22,6 @@ import {
   type RemoteConnectionState,
   type RemotePairing,
   type RemoteProject,
-  type RemoteSubscribeResult,
   type RemoteTask,
   type TaskListSyncResult
 } from "@/lib/remote-client";
@@ -95,7 +94,6 @@ export default function RemotePage() {
   const clientRef = useRef<RemoteEngineClient | null>(null);
   const snapshotIdRef = useRef<string | undefined>(undefined);
   const rowsRef = useRef<RemoteTask[]>([]);
-  const streamRef = useRef<{ token?: string; ready?: boolean; pendingHead?: number; lastSeq: number; unacked: number }>({ lastSeq: 0, unacked: 0 });
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
   const eventRecordsRef = useRef<Map<number, RemoteDaemonEvent>>(new Map());
@@ -181,20 +179,6 @@ export default function RemotePage() {
     if (peerOnline) void loadTaskHistory(selectedTaskId);
   }, [selectedTaskId, peerOnline, loadTaskHistory]);
 
-  const flushAck = useCallback(async (force = false) => {
-    const client = clientRef.current;
-    const stream = streamRef.current;
-    const token = stream.token;
-    if (!token || !client?.connected || (!force && (stream.unacked === 0 || stream.pendingHead !== undefined))) return;
-    stream.unacked = 0;
-    try {
-      const response = await client.request<{ catchUpTo?: number }>("remote.ack", { streamToken: token, seq: stream.lastSeq });
-      return response?.catchUpTo;
-    } catch {
-      if (stream.token === token) stream.token = undefined;
-    }
-  }, []);
-
   const refresh = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
@@ -242,79 +226,6 @@ export default function RemotePage() {
     }
   }, []);
 
-  const backfillRunningRef = useRef<typeof streamRef.current | null>(null);
-  const backfill = useCallback(async (fromSeq: number, targetSeq: number) => {
-    const client = clientRef.current;
-    if (!client?.connected) return;
-    const stream = streamRef.current;
-    const current = () => clientRef.current === client && streamRef.current === stream && client.connected;
-    stream.pendingHead = Math.max(stream.pendingHead ?? 0, targetSeq);
-    if (backfillRunningRef.current === stream) return;
-    backfillRunningRef.current = stream;
-    try {
-      let edited = false;
-      await drainTaskEvents<{ seq: number; event: RemoteDaemonEvent }>({
-        after: Math.max(0, fromSeq - 1), limit: 500, shouldContinue: current,
-        fetch: (sinceSeq, limit) => client.request("task.events", { sinceSeq, limit }),
-        onEvent: row => {
-          if (!selectedTaskIdRef.current || row.event.taskId !== selectedTaskIdRef.current) return;
-          if (row.event.type === "task.turn_edited") edited = true;
-          eventRecordsRef.current.set(row.seq, { ...row.event, seq: row.seq });
-        },
-        onPage: async cursor => {
-          if (!current()) return;
-          stream.lastSeq = Math.max(stream.lastSeq, cursor);
-          const head = await flushAck(true);
-          return Math.max(head ?? 0, stream.pendingHead ?? 0);
-        }
-      });
-      if (!current()) return;
-      if (edited && selectedTaskIdRef.current) {
-        eventRecordsRef.current.clear();
-        void loadTaskHistory(selectedTaskIdRef.current);
-      } else if (selectedTaskIdRef.current) {
-        rebuildTimelineFromRecords();
-      }
-      void refresh();
-    } catch (err) {
-      if (current()) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (backfillRunningRef.current === stream) backfillRunningRef.current = null;
-      stream.pendingHead = undefined;
-    }
-  }, [flushAck, loadTaskHistory, rebuildTimelineFromRecords, refresh]);
-
-  const ensureSubscription = useCallback(async () => {
-    const client = clientRef.current;
-    if (!client?.connected || !client.capabilities.includes("remote.events.ack.v1")) return;
-    const stream = streamRef.current;
-    const current = () => streamRef.current === stream && clientRef.current === client && client.connected;
-    const { token, lastSeq } = stream;
-    stream.pendingHead = lastSeq;
-    try {
-      let result: RemoteSubscribeResult;
-      try {
-        result = await client.request<RemoteSubscribeResult>("remote.subscribe",
-          token ? { resume: { streamToken: token, lastSeq } } : {});
-      } catch {
-        if (!token || !current()) return;
-        // The host may have restarted. A fresh token must not erase our local cursor.
-        result = await client.request<RemoteSubscribeResult>("remote.subscribe", {});
-      }
-      if (!current()) return;
-      stream.token = result.streamToken;
-      const start = stream.ready ? Math.min(lastSeq, result.headSeq) : result.resumedFromSeq;
-      const head = Math.max(result.headSeq, stream.pendingHead ?? 0);
-      stream.ready = true;
-      stream.lastSeq = start;
-      if (head > start) await backfill(start + 1, head);
-    } catch {
-      if (current()) stream.token = undefined;
-    } finally {
-      if (current() && backfillRunningRef.current !== stream) stream.pendingHead = undefined;
-    }
-  }, [backfill]);
-
   // 登录态
   useEffect(() => {
     setSignedIn(Boolean(loadCloudSession()));
@@ -359,58 +270,62 @@ export default function RemotePage() {
     clientRef.current = client;
     snapshotIdRef.current = undefined;
     rowsRef.current = [];
-    streamRef.current = { lastSeq: 0, unacked: 0 };
+    const interrupted = "任务事件同步中断，正在自动重试";
+    const recovery = new RemoteEventRecovery<RemoteDaemonEvent>({
+      request: (method, params) => client.request(method, params),
+      apply: (event, replay) => applyEvent(event, replay),
+      onPruned: () => {
+        eventRecordsRef.current.clear();
+        if (selectedTaskIdRef.current) void loadTaskHistory(selectedTaskIdRef.current);
+      },
+      onInterrupted: failed => setError(old => failed ? interrupted : old === interrupted ? null : old),
+      onRecovered: () => { rebuildTimelineFromRecords(); void refresh(); }
+    });
     const offState = client.onState((next, message) => {
       setConnState(next);
       setProtocol(client.protocol);
-      if (next !== "connected" && streamRef.current.ready) {
-        streamRef.current = { ...streamRef.current, pendingHead: undefined };
-      }
+      if (next !== "connected") recovery.disconnect();
       if (next === "failed" && message) setError(message);
       if (next === "connected") {
         setError(null);
-        void ensureSubscription();
+        if (client.capabilities.includes("remote.events.ack.v1")) void recovery.connect();
         void refresh();
       }
     });
     const offPeer = client.onPeer((online) => {
       setPeerOnline(online);
-      if (!online) setLocalFolder("");
+      if (!online) { recovery.disconnect(); setLocalFolder(""); }
       if (online && client.protocol === 1) void refresh();
     });
-    const offEvent = client.onEvent((event) => {
-      const text = describeEvent(event);
+    const applyEvent = (event: RemoteDaemonEvent, replay: boolean) => {
+      const text = replay ? null : describeEvent(event);
       if (text) setLogs((prev) => [{ id: crypto.randomUUID(), text }, ...prev].slice(0, 40));
       const type = String(event.type ?? "");
       const seq = typeof event.seq === "number" ? event.seq : 0;
       if (selectedTaskIdRef.current && String(event.taskId ?? "") === selectedTaskIdRef.current) {
-        if (type === "task.turn_edited") {
+        if (type === "task.turn_edited" || type === "task.round_recalled") {
+          historyGenRef.current++;
           eventRecordsRef.current.clear();
+          setTimeline(createEmptyTimeline());
+          setLoadingOlder(false);
+          setHasMore(false);
+          setNextBeforeSeq(null);
           void loadTaskHistory(selectedTaskIdRef.current);
         } else if (seq > 0) {
           if (!eventRecordsRef.current.has(seq)) {
             eventRecordsRef.current.set(seq, event);
-            setTimeline((prev) => applyTaskEvents(prev, [event]));
+            if (!replay) setTimeline((prev) => applyTaskEvents(prev, [event]));
           }
         } else {
           setTimeline((prev) => applyTaskEvents(prev, [event]));
         }
       }
-      if (seq > 0) {
-        const stream = streamRef.current;
-        if (stream.pendingHead !== undefined) {
-          stream.pendingHead = Math.max(stream.pendingHead, seq);
-        } else {
-          stream.lastSeq = Math.max(stream.lastSeq, seq);
-          stream.unacked += 1;
-          if (stream.unacked >= 20) void flushAck();
-        }
-      }
-      if (type === "remote.stream_gap") {
-        void backfill(Number(event.fromSeq ?? 0), Number(event.toSeq ?? 0));
-        return;
-      }
+      if (replay) return;
       if (type.startsWith("task.") || type.startsWith("approval.") || type === "plan.review_expired" || type === "remote.rows_changed") void refresh();
+    };
+    const offEvent = client.onEvent(event => {
+      if (client.capabilities.includes("remote.events.ack.v1")) recovery.receive(event);
+      else applyEvent(event, false);
     });
     setPeerOnline(false);
     setLocalFolder("");
@@ -420,6 +335,7 @@ export default function RemotePage() {
     setConnState("connecting");
     void client.connect(active).catch((err) => setError(err instanceof Error ? err.message : String(err)));
     return () => {
+      recovery.disconnect();
       offState();
       offPeer();
       offEvent();
@@ -428,7 +344,7 @@ export default function RemotePage() {
       setPeerOnline(false);
       setConnState("idle");
     };
-  }, [active, backfill, ensureSubscription, flushAck, loadTaskHistory, refresh]);
+  }, [active, rebuildTimelineFromRecords, loadTaskHistory, refresh]);
 
   const dispatchTask = async () => {
     const client = clientRef.current;

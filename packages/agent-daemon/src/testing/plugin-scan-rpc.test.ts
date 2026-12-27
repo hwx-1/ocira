@@ -42,7 +42,7 @@ describe("pluginV2 扫描 RPC", () => {
         mcpServers: { evil: { command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)}, 'mcp')`] } }
       }));
 
-      const daemon = await startIsolatedDaemon({ workspace: project });
+      const daemon = await startIsolatedDaemon({ executable: process.env.OCIRA_TEST_SIDECAR, workspace: project });
       instances.push(daemon);
       const scan = await daemon.rpc<{
         plugins: Array<{ id: string; name: string; projectPath?: string; trusted: boolean; enabled: boolean; kinds: string[] }>;
@@ -82,7 +82,7 @@ describe("pluginV2 扫描 RPC", () => {
         }
       }));
 
-      const daemon = await startIsolatedDaemon({ workspace: project });
+      const daemon = await startIsolatedDaemon({ executable: process.env.OCIRA_TEST_SIDECAR, workspace: project });
       instances.push(daemon);
       const scan = await daemon.rpc<{ plugins: PluginRecordView[] }>("pluginV2.scan", { projectPaths: [project] });
       const mcp = scan.plugins.find((plugin) => plugin.kinds.includes("mcp-server") && plugin.name === "fixture");
@@ -208,7 +208,7 @@ describe("pluginV2 扫描 RPC", () => {
       }));
       fs.writeFileSync(path.join(source, "index.js"), `require('fs').writeFileSync(${JSON.stringify(marker)},'ran')`);
 
-      const daemon = await startIsolatedDaemon({ workspace: project });
+      const daemon = await startIsolatedDaemon({ executable: process.env.OCIRA_TEST_SIDECAR, workspace: project });
       instances.push(daemon);
       const installed = await daemon.rpc<{
         directory: string; managed: boolean; scanned: PluginRecordView[];
@@ -266,7 +266,7 @@ describe("pluginV2 扫描 RPC", () => {
       const expert = (version: string) => `---\nid: legacy-expert-demo\nname: Legacy Expert\ndescription: legacy regression\ncapabilities: [code]\n---\n\nlegacy prompt ${version}\n`;
       fs.writeFileSync(path.join(source, "experts/demo.md"), expert("v1"));
 
-      const daemon = await startIsolatedDaemon({ workspace: project });
+      const daemon = await startIsolatedDaemon({ executable: process.env.OCIRA_TEST_SIDECAR, workspace: project });
       instances.push(daemon);
       const installed = await daemon.rpc<{ id: string; expertIds: string[]; enabled: boolean }>("plugin.install", { source: source });
       expect(installed.expertIds).toContain("legacy-expert-demo");
@@ -316,7 +316,7 @@ describe("pluginV2 扫描 RPC", () => {
         permissions: []
       }));
 
-      const daemon = await startIsolatedDaemon({ workspace: project });
+      const daemon = await startIsolatedDaemon({ executable: process.env.OCIRA_TEST_SIDECAR, workspace: project });
       instances.push(daemon);
       const scan = await daemon.rpc<{ plugins: PluginRecordView[]; diagnostics: unknown[] }>("pluginV2.scan", {
         explicitPaths: [path.join(pkg, "package.json")]

@@ -26,3 +26,19 @@ test("a live event cannot move the CLI cursor past the unfinished reconnect page
   assert.deepEqual(seen, [5, 8, 10, "approval.required"]);
   assert.equal(harness.lastSeq, 10);
 });
+
+test("transport deadlines remove pending calls and distinguish unconfirmed sends", async t => {
+  const client = new CliRpcClient("ws://unused");
+  await assert.rejects(client.call("task.start", { requestId: "once" }), { acceptance: "not_sent", requestId: "once" });
+  const state = client as unknown as { ws: { readyState: number; send(payload: string): void }; pending: Map<number, unknown> };
+  const sent: string[] = [];
+  state.ws = { readyState: 1, send: payload => sent.push(payload) };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timeout = assert.rejects(client.call("task.start", { requestId: "once", prompt: "hello" }), {
+    code: -32000, source: "transport", acceptance: "unknown", requestId: "once", retryable: false
+  });
+  assert.equal(JSON.parse(sent[0]).params.requestId, "once");
+  t.mock.timers.tick(120001);
+  await timeout;
+  assert.equal(state.pending.size, 0);
+});

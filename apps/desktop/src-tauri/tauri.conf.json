@@ -54,9 +54,10 @@
       "dmg",
       "nsis"
     ],
-    "resources": ["notices/NotoSansSC-OFL.txt"],
+    "resources": ["notices/NotoSansSC-OFL.txt", "notices/Model2Vec-MIT.txt", "binaries/Node-LICENSE.txt"],
     "externalBin": [
-      "binaries/agent-daemon"
+      "binaries/agent-daemon",
+      "binaries/ocira-plugin-node"
     ],
     "macOS": {
       "signingIdentity": "-",

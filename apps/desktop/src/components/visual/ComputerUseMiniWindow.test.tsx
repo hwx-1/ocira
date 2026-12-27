@@ -34,6 +34,12 @@ function render(detail: TaskDetail, approvals: ApprovalItem[] = [], connected = 
   return html;
 }
 describe("scoped computer use", () => {
+  it("does not retain the live approval payload in timeline items", () => {
+    const detail = build({ ...approval, type: "approval.required", desktopOnly: true, summary: "输入文本" });
+    expect(JSON.stringify(detail.items)).not.toContain("secret");
+    expect(detail.items[0]).toMatchObject({ kind: "approval", approval: { approvalId: "a1", payload: {} } });
+    expect(render(detail, [approval])).toContain("查看申请");
+  });
   it("uses only running tasks belonging to this conversation", () => {
     const other = { ...event, taskId: "b" };
     const details = { [task.id]: build(other), b: build(other) };
@@ -114,4 +120,14 @@ describe("scoped computer use", () => {
     expect(actionStatus(running, false, true)).toBe("未完成");
     expect(render(detail)).not.toContain("secret");
   });
+});
+
+it("shows both drag endpoints and the scroll location and direction without exposing command text", () => {
+  const detail = build({ ...event, actionType: "computer.drag", x: 91, y: 41, toX: 215, toY: 67 });
+  const drag = render(detail);
+  expect(drag).toContain("鼠标拖动");
+  expect(drag).toContain("(91, 41) → (215, 67)");
+  const scroll = render(build({ ...event, actionType: "computer.scroll", x: 41, y: 10, direction: "left", amount: 3 }));
+  expect(scroll).toContain("(41, 10) · 向左 × 3");
+  expect(scroll).not.toContain("secret");
 });

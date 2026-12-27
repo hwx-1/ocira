@@ -5,6 +5,7 @@ import type { TaskRow } from "../../db/sqlite.js";
 export interface TaskRpcContext {
   method: string;
   params: Record<string, unknown>;
+  admission?: import("../../db/command-receipts.js").Admission;
   /** Opaque identity for lease cleanup on disconnect. */
   connection: object;
   stdio: boolean;

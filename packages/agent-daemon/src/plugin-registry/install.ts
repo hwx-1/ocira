@@ -50,7 +50,7 @@ export interface ImportedPluginPackage {
 }
 
 function readPackageIdentity(directory: string): { manifestPath: string; packageName: string; version: string } {
-  for (const file of ["plugin.json", "package.json", "dsh-plugin.json"]) {
+  for (const file of ["plugin.json", "dsh-plugin.json", "package.json"]) {
     const manifestPath = path.join(directory, file);
     if (!fs.existsSync(manifestPath)) continue;
     try {
@@ -65,16 +65,18 @@ function readPackageIdentity(directory: string): { manifestPath: string; package
   throw new Error("导入目录缺少可识别的 plugin.json/package.json/dsh-plugin.json");
 }
 
-function directoryIntegrity(directory: string): string {
+export function directoryIntegrity(directory: string): string {
   const hash = createHash("sha256");
   const walk = (current: string) => {
     const entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (current === directory && entry.name === ".myagent-install.json" && entry.isFile()) continue;
       const full = path.join(current, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`导入包不允许符号链接: ${entry.name}`);
       hash.update(`${path.relative(directory, full).replaceAll("\\", "/")}\0`);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) hash.update(fs.readFileSync(full));
+      else if (entry.isFile()) hash.update(createHash("sha256").update(fs.readFileSync(full)).digest());
+      else throw new Error("插件包包含不支持的文件类型");
     }
   };
   walk(directory);

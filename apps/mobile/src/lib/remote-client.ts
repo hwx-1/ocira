@@ -1,3 +1,4 @@
+import { commandParams, remoteRequestTimeout, RpcError } from "../../../../packages/protocol-sdk/src/rpc-client";
 import { fromBase64Url } from "./bytes";
 import { getRandomBytes } from "expo-crypto";
 import { importPairingKey, newRequestId, openFrame, sealFrame, type RelayFrame } from "./crypto";
@@ -223,9 +224,11 @@ export class RemoteEngineClient {
   }
 
   public request<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    params = commandParams(method, params, newRequestId);
+    const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
     const ws = this.ws;
     if (!ws || ws.readyState !== 1 || !this.connected) {
-      return Promise.reject(new Error("尚未连接到桌面端"));
+      return Promise.reject(RpcError.transport("尚未连接到桌面端", requestId, false));
     }
     const id = newRequestId();
     const plaintext = JSON.stringify({ jsonrpc: "2.0", id, method, params });
@@ -234,18 +237,18 @@ export class RemoteEngineClient {
       const timeout =
         method.startsWith("computer.remote") || method === "computer.sessionStart" || method === "approval.resolve"
           ? 0
-          : REQUEST_TIMEOUT_MS;
+          : remoteRequestTimeout(method, REQUEST_TIMEOUT_MS);
       const timer = timeout > 0 ? setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method} 超时`));
+        reject(RpcError.transport(`${method} 超时`, requestId));
       }, timeout) : null;
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject: err => reject(RpcError.from(err, requestId)), timer });
       try {
         this.sendPlaintext(plaintext);
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(RpcError.transport(err instanceof Error ? err.message : String(err), requestId, false));
       }
     });
   }
@@ -499,7 +502,7 @@ export class RemoteEngineClient {
       const entry = this.pending.get(String(message.id))!;
       this.pending.delete(String(message.id));
       clearTimeout(entry.timer);
-      if (message.error) entry.reject(new Error(message.error.message ?? "引擎调用失败"));
+      if (message.error) entry.reject(RpcError.from(message.error));
       else entry.resolve(message.result);
       return;
     }

@@ -5,6 +5,7 @@ import type { WebSocket } from "ws";
 export interface RpcContext {
   method: RpcRequest["method"];
   params: Record<string, unknown>;
+  admission?: import("../../db/command-receipts.js").Admission;
   ws: WebSocket;
   stdio: boolean;
   remote: boolean;

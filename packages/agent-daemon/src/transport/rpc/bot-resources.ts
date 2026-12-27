@@ -3,6 +3,8 @@ import {
   readBotFile, readBotMemoryTopic, saveBotFile, saveBotMemoryTopic, saveBotSkill
 } from "../../system/bot-store.js";
 import { deleteBotMcpServer, listBotMcpServers, saveBotMcpServer } from "../../system/bot-mcp.js";
+import { modelPool } from "../../model-pool/gateway.js";
+import { mcpBlocker, mcpAccess, mcpSources } from "../mcp-access.js";
 import { daemonDb } from "../../db/sqlite.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
@@ -27,9 +29,17 @@ export class BotResourcesRpc {
       if (deleted) this.services.bots.botProfileChanged(bot.id);
       reply({ deleted });
     },
-    "bot.mcp.list": ({ params, reply }) => {
+    "bot.mcp.list": ({ params, reply, clientOwner }) => {
       const bot = this.services.bots.requireBot(String(params.botId || ""));
-      reply({ botId: bot.id, servers: listBotMcpServers(bot) });
+      const selection = modelPool.selectBotModel(bot.preferred_model_id, bot.reasoning_effort);
+      const access = mcpAccess([bot.expert_id]);
+      const blocker = mcpBlocker() ?? (access.allowed?.length === 0 ? "expert"
+        : !modelPool.supportsChatTools(selection) ? "model" : undefined);
+      const shared = clientOwner() ? mcpSources(bot.id, bot.project_path ?? undefined, () => true).shared.tools()
+        .filter(tool => (!access.allowed || access.allowed.includes(tool.qualifiedId)) &&
+          (!access.readOnly || tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint)) : [];
+      reply({ botId: bot.id, servers: listBotMcpServers(bot), blocker,
+        readOnly: access.readOnly, shared: [...new Set(shared.map(tool => tool.serverName))] });
     },
     "bot.mcp.save": ({ params, reply }) => {
       const bot = this.services.bots.requireBot(String(params.botId || ""));

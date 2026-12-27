@@ -125,7 +125,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
   };
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div className="gc-runs flex min-h-0 min-w-0 flex-1">
       <div className="flex w-[260px] shrink-0 flex-col border-r border-line bg-sidebar">
         <div className="flex flex-col gap-1.5 px-2.5 pt-2.5 pb-2">
           <input
@@ -167,6 +167,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
             <button
               type="button"
               key={r.id}
+              aria-current={r.id === collab.openRunId}
               className={`flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] ${
                 r.id === collab.openRunId ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
               }`}
@@ -194,7 +195,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
         )}
         {run ? (
           <>
-            <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+            <div className="flex flex-wrap items-center gap-2 border-b border-line pl-4 pr-12 py-2.5">
               <Workflow size={15} className="shrink-0 text-fg-muted" />
               <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={run.objective}>
                 {run.objective}

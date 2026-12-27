@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { GroupTaskStreamItem } from "../../hooks/useCollab";
 import { extractStructuredSteps, useTaskDetailStream } from "../../hooks/useTaskDetailStream";
-import { parseGeneratedAssets } from "../../lib/generated-assets";
+import { groupAnswer } from "../../lib/group-presentation";
 import { GeneratedAssetCards, GeneratedAssetChip } from "../thread/GeneratedAssetCards";
 import {
   relativeTime,
@@ -32,7 +32,8 @@ import {
 } from "../../lib/group-batch";
 import { splitFinalAnswer } from "../thread/activity-model";
 import { ActivityLog } from "../thread/ActivityLog";
-import { Markdown } from "../thread/Markdown";
+import { CopyButton, Markdown } from "../thread/Markdown";
+import { GroupReplyTile } from "./GroupReplyTile";
 import { WorkingIndicator } from "../thread/ThreadPrimitives";
 import { useGroupScroll } from "../../hooks/useGroupScroll";
 import { useElementWidth } from "../../hooks/useElementWidth";
@@ -298,7 +299,8 @@ function CollapsedTile({
     return cleanGroupSummary(splitFinalAnswer(steps).finalText);
   }, [detail, item.result, item.status]);
   const summary = batchItemSummary(item) || resultFallback;
-  const assetCount = parseGeneratedAssets(item.result || resultFallback).assets.length;
+  const { body, assets } = groupAnswer(item.result || resultFallback);
+  const assetCount = assets.length;
   const stepPercent = item.steps.length > 0 ? Math.round((item.completedSteps / item.steps.length) * 100) : 0;
   const tone =
     item.status === "awaiting_approval"
@@ -308,12 +310,12 @@ function CollapsedTile({
         : "bg-surface/70 ring-line/50 hover:bg-surface hover:ring-line-strong";
 
   return (
-    <button
-      type="button"
-      onClick={onExpand}
+    <GroupReplyTile
+      body={item.terminal ? body : ""}
+      onExpand={onExpand}
       title={`展开分屏查看「${name}」的完整过程与结论`}
-      aria-label={`展开查看 ${name} 的工作进度：${item.currentLabel}`}
-      className={`group/tile flex min-w-0 flex-col gap-1 rounded-xl px-2.5 py-2 text-left ring-1 transition-colors ${tone}`}
+      label={`展开查看 ${name} 的工作进度：${item.currentLabel}`}
+      tone={tone}
     >
       <span className="flex min-w-0 items-center gap-1.5">
         <BotAvatar avatar={bot?.avatar} size="sm" />
@@ -360,7 +362,7 @@ function CollapsedTile({
           <span className="shrink-0 text-[10px] text-fg-faint">展开可预览 / 打开</span>
         </span>
       )}
-    </button>
+    </GroupReplyTile>
   );
 }
 
@@ -392,7 +394,7 @@ function BatchPane({
   const cleanResult = cleanGroupSummary(item.result);
   const summary = live && processSteps.length > 0 ? "" : cleanResult || (!live ? cleanGroupSummary(split.finalText) : "");
   // 结论里带「已生成素材」清单时，摘出来渲染成可打开 / 可预览的卡片
-  const { body: summaryBody, assets: summaryAssets } = parseGeneratedAssets(summary);
+  const { body: summaryBody, assets: summaryAssets } = groupAnswer(summary);
   const { ref, bodyRef } = useGroupScroll(live);
   const stepPercent = item.steps.length > 0 ? Math.round((item.completedSteps / item.steps.length) * 100) : 0;
 
@@ -530,7 +532,8 @@ function BatchPane({
       </div>
 
       {(item.taskId || item.resultMessageId !== undefined) && (
-        <footer className="mt-auto flex min-w-0 items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
+        <footer className="mt-auto flex min-w-0 flex-wrap items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
+          {!live && summaryBody.trim() && <CopyButton text={summaryBody} label="复制" className="px-1 py-0.5" />}
           {item.resultMessageId !== undefined && (
             <button
               type="button"

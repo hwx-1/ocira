@@ -10,6 +10,8 @@ import type { AttachmentDisplay } from "./document-attachments";
 import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
 export interface TaskSummary {
+  untrustedEvent?: boolean | number;
+  parentTaskId?: string | null;
   id: string;
   returnAttemptId?: string;
   prompt: string;
@@ -31,6 +33,8 @@ export interface TaskSummary {
   round?: number;
   attachmentIds?: string[];
   modelChoice?: TaskModelChoice;
+  pinnedModelId?: string;
+  workerReleased?: boolean;
   modelName?: string;
   modelSource?: TaskModelOption["source"];
 }
@@ -43,6 +47,7 @@ export interface ApprovalItem {
   actionType: string;
   summary: string;
   payload: {
+    args?: unknown;
     command?: string;
     filePath?: string;
     unifiedDiff?: string;
@@ -62,12 +67,16 @@ export interface ApprovalItem {
     y?: number;
     text?: string;
     keys?: string;
-    direction?: "up" | "down";
+    direction?: "up" | "down" | "left" | "right";
     amount?: number;
     reason?: string;
     source?: "agent" | "remote";
-    button?: "left" | "right";
-    clicks?: 1 | 2;
+    toX?: number;
+    toY?: number;
+    ms?: number;
+    bundleId?: string;
+    button?: "left" | "right" | "middle";
+    clicks?: 1 | 2 | 3;
     mode?: "view" | "control";
     durationMinutes?: number;
   };
@@ -354,7 +363,9 @@ export interface ComputerActionEntry {
   rejected?: boolean;
   x?: number;
   y?: number;
-  direction?: "up" | "down";
+  toX?: number;
+  toY?: number;
+  direction?: "up" | "down" | "left" | "right";
   amount?: number;
   logicalWidth?: number;
   logicalHeight?: number;
@@ -369,6 +380,7 @@ export interface TaskDetail {
   lastSeq: number;
   loaded: boolean;
   historyPruned?: boolean;
+  syncError?: string;
   finished?: TurnEndStatus;
   activeAttemptId?: string;
   input?: TaskInput;
@@ -810,6 +822,9 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       break;
     }
     case "approval.required": {
+      // The pending approval list owns the live input. The timeline outlives
+      // that decision and must not retain key combinations or typed text.
+      const computerReview = ev.desktopOnly === true && String(ev.actionType).startsWith("computer.");
       next.items.push({
         kind: "approval",
         approval: {
@@ -818,7 +833,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           riskLevel: ev.riskLevel as ApprovalItem["riskLevel"],
           actionType: String(ev.actionType),
           summary: String(ev.summary ?? ""),
-          payload: (ev.payload ?? {}) as ApprovalItem["payload"]
+          payload: computerReview ? {} : (ev.payload ?? {}) as ApprovalItem["payload"]
         }
       });
       break;

@@ -14,6 +14,7 @@ import { WebSocket, type RawData } from "ws";
  */
 export interface IsolatedDaemonOptions {
   workspace?: string;
+  executable?: string;
   env?: Record<string, string>;
   /** 启动超时，默认 20 秒（首次 tsx 编译可能较慢） */
   startupTimeoutMs?: number;
@@ -100,7 +101,7 @@ export async function startIsolatedDaemon(options: IsolatedDaemonOptions = {}): 
   // Use the same loader as the stdio fixtures. The CLI starts a separate IPC
   // listener which is unavailable on restricted test runners.
   const loader = pathToFileURL(nodeRequire.resolve("tsx")).href;
-  const child = spawn(process.execPath, ["--import", loader, entry], {
+  const child = spawn(options.executable ?? process.execPath, options.executable ? [] : ["--import", loader, entry], {
     cwd: workspace,
     env,
     stdio: ["ignore", "pipe", "pipe"]

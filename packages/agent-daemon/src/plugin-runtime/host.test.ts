@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
-import { afterEach, describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { prepareAdapter } from "../plugin-runtime/adapter.js";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { PLUGIN_MANIFEST_SCHEMA_VERSION, type PluginManifest } from "@myagent/protocol-sdk/plugin-kernel";
 import { CapabilityBroker } from "./broker.js";
 import { PluginProcessHost } from "./host.js";
@@ -11,8 +11,8 @@ import { PluginProcessHost } from "./host.js";
 const hosts: PluginProcessHost[] = [];
 const here = path.dirname(fileURLToPath(import.meta.url));
 const entry = path.join(here, "fixtures/echo-plugin.mjs");
-const tsxImport = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
-const nodeArgs = ["--import", tsxImport];
+const compiled = prepareAdapter(entry);
+afterAll(compiled.cleanup);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-host-"));
 
 function manifest(permissions: PluginManifest["permissions"] = []): PluginManifest {
@@ -49,9 +49,7 @@ describe("PluginProcessHost 真实子进程", () => {
     const host = new PluginProcessHost({
       pluginId: "echo-id",
       manifest: manifest([{ permission: "file.read", paths: [tmp] }]),
-      entry,
-      nodeArgs,
-      nodePermissionArgs: [],
+      entry: compiled.entry,
       adapter: {
         onCapability: async (request) => broker.request({
           pluginId: "echo-id",
@@ -78,9 +76,7 @@ describe("PluginProcessHost 真实子进程", () => {
     const host = new PluginProcessHost({
       pluginId: "echo-id",
       manifest: manifest(),
-      entry,
-      nodeArgs,
-      nodePermissionArgs: [],
+      entry: compiled.entry,
       adapter: { onCapability: async () => undefined }
     });
     hosts.push(host);

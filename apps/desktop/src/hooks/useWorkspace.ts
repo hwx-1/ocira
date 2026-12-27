@@ -288,19 +288,26 @@ export function useWorkspace(enabled: boolean) {
   /** 拉取任务全部历史事件并重建时间线（按 seq 分页拉满，避免超过单页 2000 条被截断；force=true 时强制重建） */
   const ensureDetail = useCallback(async (taskId: string, force = false) => {
     const existing = detailsRef.current[taskId];
-    if (!force && (existing?.loaded || loadingTasksRef.current.has(taskId))) return;
+    if (!force && ((existing?.loaded && !existing.syncError) || loadingTasksRef.current.has(taskId))) return;
     const buffer: Record<string, unknown>[] = [];
     loadingTasksRef.current.set(taskId, buffer);
     const current = () => loadingTasksRef.current.get(taskId) === buffer;
     try {
       const detail = await readTaskDetail(taskId,
         (sinceSeq, limit) => daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq, limit }),
-        current, buffer);
+        current, buffer, retrying => {
+          // Keep showing live replies even if every history request fails. A successful
+          // replay replaces the provisional timeline and deduplicates the same buffer.
+          const base = detailsRef.current[taskId] ?? emptyDetail(false);
+          const partial = buffer.reduce<TaskDetail>(applyTaskEvent, base);
+          const next = { ...partial, loaded: true, syncError: retrying
+            ? "历史同步失败，正在重试。当前记录可能不完整。" : "历史同步失败，当前记录可能不完整。" };
+          detailsRef.current = { ...detailsRef.current, [taskId]: next };
+          setDetails(prev => ({ ...prev, [taskId]: next }));
+        });
       if (!detail || !current()) return;
       detailsRef.current = { ...detailsRef.current, [taskId]: detail };
       setDetails((prev) => ({ ...prev, [taskId]: detail }));
-    } catch {
-      if (current()) setDetails((prev) => ({ ...prev, [taskId]: prev[taskId] ?? emptyDetail(false) }));
     } finally {
       if (current()) loadingTasksRef.current.delete(taskId);
     }
@@ -354,6 +361,7 @@ export function useWorkspace(enabled: boolean) {
         void refreshSkills().catch(() => undefined);
         return;
       }
+      if (type === "pluginV2.changed" && ev.phase === "scan-progress") return;
       if (type === "plugin.installed" || type === "plugin.uninstalled" || type === "pluginV2.changed") {
         void refreshPlugins().catch(() => undefined);
         void refreshExperts().catch(() => undefined);
@@ -387,11 +395,18 @@ export function useWorkspace(enabled: boolean) {
       const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
       if (!taskId) return;
 
-      if (type === "bot.run.updated" && ev.status === "completed") {
+      if ((type === "bot.run.updated" && ev.status === "completed") ||
+          (type === "task.follow_ups_changed" && ev.reason === "failed")) {
         void refreshTasks().catch(() => undefined);
       }
       if (type === "task.turn_edited" || type === "task.round_recalled") {
         // 某一轮被覆盖：旧时间线已从事件流删除，必须从头回放，避免残留旧轮次。
+        if (type === "task.round_recalled") {
+          const reset = emptyDetail(false);
+          detailsRef.current = { ...detailsRef.current, [taskId]: reset };
+          setDetails(prev => ({ ...prev, [taskId]: reset }));
+          if (ev.round === 1) patchTaskById(taskId, t => ({ ...t, prompt: "", title: null, attachmentIds: [] }));
+        }
         void ensureDetail(taskId, true);
         void refreshTasks().catch(() => undefined);
         return;
@@ -403,6 +418,8 @@ export function useWorkspace(enabled: boolean) {
       if (type === "task.started" || type === "task.follow_up") {
         patchTaskById(taskId, (t) => ({
           ...t,
+          ...(type === "task.follow_up" && !t.prompt && !t.title && typeof ev.prompt === "string"
+            ? { title: simplifyTaskTitle(ev.prompt) || null } : {}),
           returnAttemptId: undefined,
           status: "running",
           updatedAt: Date.now(),

@@ -19,8 +19,9 @@ function boundToolResult(name: string, result: unknown): unknown {
 /** Reconstruct completed model/tool turns without ever executing a tool twice. */
 export class StreamContinuationCapture {
   private text = "";
-  private calls: Array<{ type: "tool-call"; toolCallId: string; toolName: string; args: unknown }> = [];
-  private results: Array<{ type: "tool-result"; toolCallId: string; toolName: string; result: unknown }> = [];
+  private readonly calls = new Map<string, { type: "tool-call"; toolCallId: string; toolName: string; args: unknown }>();
+  private readonly results = new Map<string, { type: "tool-result"; toolCallId: string; toolName: string; result: unknown }>();
+  private duplicate = false;
   readonly messages: CoreMessage[] = [];
   lastText = "";
   lastStepHadTools = false;
@@ -28,75 +29,52 @@ export class StreamContinuationCapture {
 
   addText(text: string) { this.text += text; }
   addCall(id: unknown, name: unknown, args: unknown) {
-    if (typeof id !== "string" || typeof name !== "string") { this.safe = false; return; }
-    this.calls.push({ type: "tool-call", toolCallId: id, toolName: name, args });
+    if (typeof id !== "string" || !id || typeof name !== "string" || !name) { this.safe = false; return; }
+    if (this.calls.has(id)) { this.duplicate = true; this.safe = false; return; }
+    this.calls.set(id, { type: "tool-call", toolCallId: id, toolName: name, args });
   }
+
+  /** Conversation history and the evidence ledger use exactly the same pairing. */
   addResult(id: unknown, name: unknown, result: unknown) {
-    if (typeof id !== "string" || typeof name !== "string") { this.safe = false; return; }
-    this.results.push({ type: "tool-result", toolCallId: id, toolName: name, result: boundToolResult(name, result) });
+    if (typeof id !== "string" || !id || typeof name !== "string" || !name) { this.safe = false; return; }
+    if (this.results.has(id)) { this.duplicate = true; this.safe = false; return; }
+    const call = this.calls.get(id);
+    if (!call || call.toolName !== name) { this.safe = false; return; }
+    this.results.set(id, { type: "tool-result", toolCallId: id, toolName: name, result: boundToolResult(name, result) });
+    return this.safe ? call : undefined;
   }
-  /**
-   * 异常中断（例如某个工具调用参数校验失败）时关闭当前步：
-   * - 已经执行完并拿到结果的调用原样保留（不重放，避免重复副作用）；
-   * - 还没拿到结果的调用补一条「未执行」的工具结果，让 tool-call / tool-result 成对、消息序列合法。
-   * 重复的 toolCallId 无法构成合法序列时返回空数组（宁可丢掉这一步，也不能伪造结果）。
-   */
+
+  /** Only a format error permits a missing result to be marked unexecuted. */
   closeUnfinishedStep(unexecutedReason: string): CoreMessage[] {
-    const calls = this.calls;
-    const results = this.results;
-    const text = this.text;
-    this.text = "";
-    this.calls = [];
-    this.results = [];
-    const callIds = new Set(calls.map((call) => call.toolCallId));
-    const duplicated = callIds.size !== calls.length || new Set(results.map((r) => r.toolCallId)).size !== results.length;
-    if (duplicated) {
-      this.safe = false;
-      return [];
-    }
-    const resultsById = new Map(results.map((result) => [result.toolCallId, result]));
-    const messages: CoreMessage[] = [];
-    const content = [
-      ...(text ? [{ type: "text" as const, text }] : []),
-      ...calls
-    ];
-    if (content.length) messages.push({ role: "assistant", content });
-    const toolResults = calls.map((call) => {
-      const existing = resultsById.get(call.toolCallId);
-      if (existing && existing.toolName === call.toolName) return existing;
-      return {
-        type: "tool-result" as const,
-        toolCallId: call.toolCallId,
-        toolName: call.toolName,
-        result: { isError: true, error: unexecutedReason }
-      };
-    });
-    if (toolResults.length) messages.push({ role: "tool", content: toolResults });
-    return messages;
+    return this.drain(unexecutedReason);
   }
 
   finishStep(force = false, replacement?: string) {
     if (replacement !== undefined) this.text = replacement;
-    if (!this.text && !this.calls.length && !this.results.length) {
-      if (force) { this.lastText = ""; this.lastStepHadTools = false; }
-      return;
-    }
+    if (!force && !this.text && !this.calls.size && !this.results.size) return;
     this.lastText = this.text;
-    this.lastStepHadTools = this.calls.length > 0;
-    const calls = this.calls;
-    const results = this.results;
-    const ids = new Set(calls.map((call) => call.toolCallId));
-    if (ids.size !== calls.length || results.length !== calls.length ||
-        results.some((result) => !ids.has(result.toolCallId) || calls.find((call) => call.toolCallId === result.toolCallId)?.toolName !== result.toolName) ||
-        new Set(results.map((result) => result.toolCallId)).size !== results.length) this.safe = false;
-    const content = [
-      ...(this.text ? [{ type: "text" as const, text: this.text }] : []),
-      ...calls
-    ];
-    if (content.length) this.messages.push({ role: "assistant", content });
-    if (results.length) this.messages.push({ role: "tool", content: results });
+    this.lastStepHadTools = this.calls.size > 0;
+    this.messages.push(...this.drain());
+  }
+
+  private drain(unexecuted?: string): CoreMessage[] {
+    const calls = [...this.calls.values()];
+    // Interrupted steps are reconstructed in call order, even for parallel completions.
+    const results = unexecuted === undefined ? [...this.results.values()] : calls.map(({ toolCallId, toolName }) =>
+      this.results.get(toolCallId) ?? {
+        type: "tool-result" as const, toolCallId, toolName, result: { isError: true, error: unexecuted }
+      });
+    if (calls.length !== results.length) this.safe = false;
+    const messages: CoreMessage[] = [];
+    if (!this.duplicate) {
+      const content = [...(this.text ? [{ type: "text" as const, text: this.text }] : []), ...calls];
+      if (content.length) messages.push({ role: "assistant", content });
+      if (results.length) messages.push({ role: "tool", content: results });
+    }
     this.text = "";
-    this.calls = [];
-    this.results = [];
+    this.calls.clear();
+    this.results.clear();
+    this.duplicate = false;
+    return messages;
   }
 }

@@ -22,6 +22,9 @@ export class WorkerInstructions {
     const expertId = input.expertId ?? bot?.expert_id ?? null;
     const source = input.source ?? "user";
     const task = input.followUpTaskId && source === "user" ? daemonDb.getTask(input.followUpTaskId) : undefined;
+    const accept = (row: WorkerInstructionRow, position: number) => input.admission?.accept({
+      taskId: input.followUpTaskId, forwarded: true, workerId: row.worker_id, instructionId: row.id, position
+    });
     const currentReturn = task && currentReturnAttempt(task);
     const returnAttemptId = input.returnAttemptId ?? currentReturn;
     if (returnAttemptId) {
@@ -36,7 +39,9 @@ export class WorkerInstructions {
             previous.model_choice !== (input.modelChoice ? JSON.stringify(input.modelChoice) : null)) {
           throw new Error("本轮退回已收到不同的补充要求，内容不一致，请刷新后核对");
         }
-        return { instruction: this.services.workers.instructionView(previous), position: daemonDb.countQueuedWorkerInstructions(worker.id), duplicated: true };
+        const position = daemonDb.countQueuedWorkerInstructions(worker.id);
+        if (input.admission) daemonDb.transaction(() => accept(previous, position));
+        return { instruction: this.services.workers.instructionView(previous), position, duplicated: true };
       }
       if (currentReturn !== returnAttemptId) throw new Error("退回记录已变化，请刷新后核对");
     }
@@ -44,11 +49,13 @@ export class WorkerInstructions {
     if (worker.released_at && !replace) throw new Error("worker 已释放，无法追加指令（请重新派发，或在释放前开启 keepOpen）");
     const { instruction, position, duplicated } = daemonDb.db.transaction(() => {
       if (replace) workerId = replace();
-      return daemonDb.enqueueWorkerInstruction(workerId, {
+      const result = daemonDb.enqueueWorkerInstruction(workerId, {
         prompt, source, expertId, attachmentIds, returnAttemptId, desktopOwner: input.desktopOwner,
         requestId: input.requestId ?? null,
         modelChoice: input.modelChoice
       });
+      accept(result.instruction, result.position);
+      return result;
     })();
     if (replace) this.services.events.emit({ type: "worker.created", worker: this.services.workers.workerView(this.services.workers.requireWorker(workerId)) });
     if (duplicated) return { instruction: this.services.workers.instructionView(instruction), position, duplicated: true };

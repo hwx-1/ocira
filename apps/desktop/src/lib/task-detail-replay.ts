@@ -20,8 +20,29 @@ export async function readTaskDetail(
   taskId: string,
   fetch: (sinceSeq: number, limit: number) => Promise<TaskEventsResult>,
   current: () => boolean,
-  live: Record<string, unknown>[]
+  live: Record<string, unknown>[],
+  onFailure?: (retrying: boolean) => void
 ): Promise<TaskDetail | undefined> {
+  const backoff = [250, 750, 1500, 3000];
+  for (let attempt = 0; current(); attempt++) {
+    try {
+      return await readOnce(taskId, fetch, current, live);
+    } catch {
+      if (!current()) return;
+      const retrying = attempt < backoff.length;
+      onFailure?.(retrying);
+      if (!retrying) return;
+      await new Promise(resolve => setTimeout(resolve, backoff[attempt]));
+    }
+  }
+}
+
+async function readOnce(
+  taskId: string,
+  fetch: (sinceSeq: number, limit: number) => Promise<TaskEventsResult>,
+  current: () => boolean,
+  live: Record<string, unknown>[]
+) {
   let detail = emptyDetail(true);
   await drainTaskEvents<TaskEventRow>({
     after: 0, limit: 2000, fetch, shouldContinue: current,

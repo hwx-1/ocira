@@ -2,6 +2,7 @@ import React, { memo } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { DocumentCards, DocumentLink } from "./DocumentCards";
 import type { AttachmentDisplay } from "../../lib/document-attachments";
+import { ShareReply } from "../ProjectActivity";
 import { ArtifactLinks, CopyButton, Markdown } from "./Markdown";
 
 /** Shared, unboxed answer layout; process entries are rendered separately by the owning turn. */
@@ -10,6 +11,7 @@ export const AssistantReply = memo(function AssistantReply({
   bodyRef,
   artifacts,
   copyText,
+  shareProject,
   state,
   label,
   ariaLabel,
@@ -21,6 +23,7 @@ export const AssistantReply = memo(function AssistantReply({
   bodyRef?: React.Ref<HTMLDivElement>;
   artifacts?: AttachmentDisplay[];
   copyText?: string;
+  shareProject?: string;
   state: "streaming" | "final" | "partial";
   label?: string;
   /** 不显示装饰标签时仍保留无障碍名称（Codex 式无标题答案区：视觉上只有正文） */
@@ -57,6 +60,7 @@ export const AssistantReply = memo(function AssistantReply({
       {state !== "streaming" && copyText?.trim() && (
         <div className="flex items-center gap-1">
           <CopyButton text={copyText} className="h-6 px-1.5" />
+          {shareProject && state === "final" && <ShareReply projectPath={shareProject} text={copyText} />}
         </div>
       )}
       {actions}

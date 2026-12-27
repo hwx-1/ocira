@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import type { ProjectMemoryProvenance } from "@myagent/protocol-sdk";
 
+export const ACTIVE_MEMORY = "NOT EXISTS (SELECT 1 FROM project_memory_provenance e WHERE e.memory_id=memories.id AND e.superseded_at IS NOT NULL)";
+
 export const MEMORY_SELECT = `
   SELECT id, scope, project_path AS projectPath, bot_id AS botId, content,
     created_at AS createdAt, updated_at AS updatedAt, source, pinned,

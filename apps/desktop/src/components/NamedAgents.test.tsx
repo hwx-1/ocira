@@ -10,10 +10,15 @@ const live: NamedAgentRun = {
   createdAt: 1, updatedAt: 2, userMessageId: 3, messageId: 4
 };
 const render = (patch: Partial<NamedAgentRun>, offline = false) => renderToStaticMarkup(
-  <NamedAgentCard run={{ ...live, ...patch }} disabled={offline} stale={false} busy={false}
+  <NamedAgentCard avatar="🛡️" run={{ ...live, ...patch }} disabled={offline} stale={false} busy={false}
     onCancel={async () => undefined} onRetry={async () => false} />);
 
 describe("agent cards", () => {
+  it("resolves the same member portrait in the message and the live activity list", () => {
+    const list = renderToStaticMarkup(<AgentActivity runs={[live]} stale={false}
+      botsById={new Map([[live.botId, { avatar: "shield" }]])} />);
+    for (const html of [render({}), list]) expect(html).toContain('data-avatar="shield"');
+  });
   it("exposes only the matching action and marks stale/offline state", () => {
     expect(render({})).toContain("取消 Review");
     expect(render({})).not.toContain("重试 Review");

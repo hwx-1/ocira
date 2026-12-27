@@ -169,7 +169,7 @@ function readLocalPluginPreview(resolvedPath: string): PluginInstallCandidate | 
   }
   if (!stat.isDirectory()) return null;
 
-  for (const manifestFile of ["plugin.json", "package.json", "dsh-plugin.json"]) {
+  for (const manifestFile of ["plugin.json", "dsh-plugin.json", "package.json"]) {
     const full = path.join(resolvedPath, manifestFile);
     if (!fs.existsSync(full)) continue;
     try {
@@ -295,7 +295,7 @@ export async function resolvePluginSource(
   const npmUrl = parseNpmUrlInput(input);
   if (npmUrl) {
     try {
-      const meta = await resolveNpmVersion(npmUrl.packageName, npmUrl.version ?? "latest", registry);
+      const meta = await resolveNpmVersion(npmUrl.packageName, npmUrl.version ?? "latest", registry, options.signal);
       const integrity = meta.dist.integrity ?? meta.dist.shasum;
       return {
         input,
@@ -335,7 +335,7 @@ export async function resolvePluginSource(
   const errors: string[] = [];
 
   const [exactResult, searchResult] = await Promise.allSettled([
-    spec ? resolveNpmVersion(spec.packageName, spec.version ?? "latest", registry) : Promise.resolve(null),
+    spec ? resolveNpmVersion(spec.packageName, spec.version ?? "latest", registry, options.signal) : Promise.resolve(null),
     searchNpmPlugins(spec ? spec.packageName : input, { registry, size: limit, signal: options.signal })
   ]);
 
@@ -468,7 +468,7 @@ export async function installGitHubPlugin(options: {
       throw new Error(`GitHub 仓库中不存在目标子目录: ${options.subpath}`);
     }
 
-    const manifest = ["plugin.json", "package.json", "dsh-plugin.json"]
+    const manifest = ["plugin.json", "dsh-plugin.json", "package.json"]
       .find((name) => fs.lstatSync(path.join(packageRoot, name), { throwIfNoEntry: false })?.isFile());
     if (!manifest) throw new Error("GitHub 插件缺少清单，请核对仓库或选择包含插件的子目录");
     let parsed: Record<string, unknown>;

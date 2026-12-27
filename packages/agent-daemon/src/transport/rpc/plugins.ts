@@ -1,3 +1,5 @@
+import { missingLaunchPermissions } from "../../plugin-registry/activation.js";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { daemonConfig } from "../../config.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -6,10 +8,8 @@ import { PluginCenterService } from "../../plugin-registry/service.js";
 import { buildPluginDiagnosticsExport } from "../../plugin-registry/diagnostics.js";
 import { syncLegacyPlugins } from "../../plugin-registry/legacy.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
-import { managedPluginKey, removeManagedPluginDir } from "../../plugin-registry/install.js";
+import { recoverDeployments, removeDeployment } from "../../plugin-registry/deployment.js";
 import { searchNpmPlugins } from "../../plugin-registry/npm.js";
-import { providerRegistry } from "../../model-provider-runtime/global.js";
-import { dshRuntime } from "../../dsh/runtime.js";
 import { PluginScanner } from "../../plugin-scanner/scanner.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
@@ -26,6 +26,30 @@ export class PluginRpc {
   });
   private activeScans = new Map<string, AbortController>();
 
+  start() {
+    recoverDeployments(daemonConfig.homeDir);
+    syncLegacyPlugins(daemonDb.pluginRegistry, listPlugins());
+    this.pluginRuntimeReady = pluginRuntime.sync().catch(error => ({ error: String(error) }));
+  }
+
+  private notify(pluginId?: string) {
+    this.services.events.broadcast({ type: "pluginV2.changed", pluginId, phase: "registry", status: "completed" });
+    this.services.events.broadcast({ type: "models.updated" });
+  }
+
+  public change(id: string, update: () => void, fingerprint?: unknown) {
+    return pluginRuntime.exclusive(async () => {
+      const previous = this.pluginCenter.get(id);
+      if (previous.source.sourceKey.startsWith("legacy-plugin:")) throw new Error("请通过旧版专家包入口操作");
+      if (fingerprint !== undefined && fingerprint !== previous.fingerprint) throw new Error("插件已更新，请重新核对权限");
+      daemonDb.transaction(update);
+      await pluginRuntime.reconcile(undefined, new Set([id]));
+      const result = pluginRuntime.decorate(this.pluginCenter.get(id));
+      this.notify(id);
+      return result;
+    });
+  }
+
   readonly routes: RpcRoutes = {
     "plugin.list": ({ reply }) => {
       reply(listPlugins());
@@ -33,86 +57,104 @@ export class PluginRpc {
     "plugin.install": ({ params, reply }) => {
       const info = installPlugin(String(params.source || ""));
       this.services.events.broadcast({ type: "plugin.installed", pluginId: info.id, name: info.name, expertIds: info.expertIds });
+      syncLegacyPlugins(daemonDb.pluginRegistry, listPlugins());
       this.services.events.broadcast({ type: "experts.updated" });
       reply(info);
     },
     "plugin.uninstall": ({ params, reply }) => {
       const res = uninstallPlugin(String(params.pluginId || ""));
       this.services.events.broadcast({ type: "plugin.uninstalled", pluginId: String(params.pluginId), expertIds: res.expertIds });
+      syncLegacyPlugins(daemonDb.pluginRegistry, listPlugins());
       this.services.events.broadcast({ type: "experts.updated" });
       reply(res);
     },
     "plugin.toggle": ({ params, reply }) => {
       const info = setPluginEnabled(String(params.pluginId || ""), Boolean(params.enabled));
       this.services.events.broadcast({ type: "plugin.toggled", pluginId: info.id, enabled: info.enabled });
+      syncLegacyPlugins(daemonDb.pluginRegistry, listPlugins());
       this.services.events.broadcast({ type: "experts.updated" });
       reply(info);
     },
     "pluginV2.scan": async ({ params, reply }) => {
       const controller = new AbortController();
-      const scan = await this.pluginScanner.scan({
-        signal: controller.signal,
-        projectPaths: Array.isArray(params.projectPaths)
-          ? params.projectPaths.map(String)
-          : daemonDb.listProjects().map((project) => project.path),
-        explicitPaths: Array.isArray(params.explicitPaths)
-          ? params.explicitPaths.map(String)
-          : Array.isArray(params.paths) ? params.paths.map(String) : undefined,
-        onPlugin: () => this.services.events.broadcast({ type: "pluginV2.changed", phase: "scan-progress", status: "running" })
-      });
-      this.activeScans.set(scan.scanId, controller);
-      const result = this.pluginCenter.ingestScan(scan);
-      this.activeScans.delete(scan.scanId);
-      if (!scan.canceled) {
-        this.pluginRuntimeReady = pluginRuntime.sync();
-        await this.pluginRuntimeReady;
+      const scanId = typeof params.scanId === "string" && /^[\w-]{1,80}$/.test(params.scanId) ? params.scanId : randomUUID();
+      if (this.activeScans.has(scanId)) throw new Error("扫描任务已存在");
+      this.activeScans.set(scanId, controller);
+      let last = 0;
+      const progress = () => {
+        if (Date.now() - last < 250) return;
+        last = Date.now();
+        this.services.events.broadcast({ type: "pluginV2.changed", scanId, phase: "scan-progress", status: "running" });
+      };
+      try {
+        progress();
+        const result = await pluginRuntime.exclusive(async () => {
+          const scan = await this.pluginScanner.scan({
+            scanId, signal: controller.signal,
+            projectPaths: Array.isArray(params.projectPaths) ? params.projectPaths.map(String) : daemonDb.listProjects().map(p => p.path),
+            explicitPaths: Array.isArray(params.explicitPaths) ? params.explicitPaths.map(String)
+              : Array.isArray(params.paths) ? params.paths.map(String) : undefined,
+            onPlugin: progress
+          });
+          scan.canceled ||= controller.signal.aborted;
+          this.activeScans.delete(scanId);
+          const snapshot = daemonDb.transaction(() => this.pluginCenter.ingestScan(scan));
+          if (!scan.canceled) {
+            await pluginRuntime.reconcile();
+            this.services.events.broadcast({ type: "models.updated" });
+          }
+          return { ...snapshot, plugins: pluginRuntime.listWithRuntime(snapshot.plugins), scannedPaths: scan.scannedPaths,
+            durationMs: scan.durationMs, canceled: scan.canceled };
+        });
+        this.services.events.broadcast({ type: "pluginV2.changed", scanId, phase: "scan-finished", status: result.canceled ? "canceled" : "completed" });
+        reply(result);
+      } finally { if (this.activeScans.get(scanId) === controller) this.activeScans.delete(scanId); }
+    },
+    "pluginV2.cancelScan": ({ params, reply }) => {
+      let canceled = 0;
+      for (const [id, controller] of this.activeScans) {
+        if ((!params.scanId || params.scanId === id) && !controller.signal.aborted) {
+          controller.abort();
+          canceled++;
+        }
       }
-      this.services.events.broadcast({ type: "pluginV2.changed", scanId: scan.scanId, phase: "scan-finished", status: scan.canceled ? "canceled" : "completed" });
-      reply({ ...result, scannedPaths: scan.scannedPaths, durationMs: scan.durationMs });
+      reply({ canceled });
     },
-    "pluginV2.cancelScan": ({ reply }) => {
-      for (const controller of this.activeScans.values()) controller.abort();
-      reply({ canceled: this.activeScans.size });
-    },
-    "pluginV2.list": ({ reply }) => {
-      syncLegacyPlugins(daemonDb.pluginRegistry, listPlugins());
+    "pluginV2.list": async ({ reply }) => {
+      await this.pluginRuntimeReady;
       const snapshot = this.pluginCenter.list();
       reply({ ...snapshot, plugins: pluginRuntime.listWithRuntime(snapshot.plugins) });
     },
-    "pluginV2.get": ({ params, reply }) => {
-      const info = this.pluginCenter.get(String(params.pluginId || ""));
-      reply(pluginRuntime.decorate(info));
+    "pluginV2.get": async ({ params, reply }) => {
+      await this.pluginRuntimeReady;
+      reply(pluginRuntime.decorate(this.pluginCenter.get(String(params.pluginId || ""))));
     },
-    "pluginV2.approvePermissions": ({ params, reply }) => {
-      const info = this.pluginCenter.approveDeclaredPermissions(String(params.pluginId || ""));
-      reply(info);
+    "pluginV2.approvePermissions": async ({ params, reply }) => {
+      const id = String(params.pluginId || "");
+      reply(await this.change(id, () => this.pluginCenter.approveDeclaredPermissions(id), params.fingerprint));
     },
     "pluginV2.setEnabled": async ({ params, reply }) => {
-      if (params.approvePermissions === true) this.pluginCenter.approveDeclaredPermissions(String(params.pluginId || ""));
-      const info = this.pluginCenter.setEnabled(String(params.pluginId || ""), Boolean(params.enabled));
-      if (info.manifest.kinds.includes("model-provider")) {
-        if (info.enabled && providerRegistry.list().some((entry) => entry.providerId === info.id)) {
-          await providerRegistry.setEnabled(info.id, true);
-        } else if (!info.enabled) {
-          if (providerRegistry.list().some((entry) => entry.providerId === info.id)) await providerRegistry.setEnabled(info.id, false);
-        }
-      }
-      this.pluginRuntimeReady = pluginRuntime.sync();
-      await this.pluginRuntimeReady;
-      const runtimeInfo = pluginRuntime.decorate(this.pluginCenter.get(info.id));
-      this.services.events.broadcast({ type: "pluginV2.changed", pluginId: info.id, phase: "runtime", status: runtimeInfo.status });
-      reply(runtimeInfo);
+      const id = String(params.pluginId || "");
+      reply(await this.change(id, () => {
+        if (params.enabled === true && params.approvePermissions === true) this.pluginCenter.approveDeclaredPermissions(id, true);
+        this.pluginCenter.setEnabled(id, params.enabled === true);
+      }, params.fingerprint));
     },
     "pluginV2.trustProject": async ({ params, reply }) => {
-      const trust = this.pluginCenter.trustProject({
-        projectPath: String(params.projectPath || ""),
-        trusted: Boolean(params.trusted),
-        confirmed: params.confirmed === true,
-        pluginIds: Array.isArray(params.pluginIds) ? params.pluginIds.map(String) : undefined
+      const trust = await pluginRuntime.exclusive(async () => {
+        if (params.fingerprint !== undefined && (!Array.isArray(params.pluginIds) || params.pluginIds.length !== 1 ||
+          this.pluginCenter.get(String(params.pluginIds[0])).fingerprint !== params.fingerprint)) {
+          throw new Error("配置已变化，请重新确认来源");
+        }
+        const value = daemonDb.transaction(() => this.pluginCenter.trustProject({
+          projectPath: String(params.projectPath || ""), trusted: params.trusted === true,
+          confirmed: params.confirmed === true,
+          pluginIds: Array.isArray(params.pluginIds) ? params.pluginIds.map(String) : undefined
+        }));
+        await pluginRuntime.reconcile();
+        return value;
       });
-      this.pluginRuntimeReady = pluginRuntime.sync().catch((error) => ({ error: String(error) }));
-      await this.pluginRuntimeReady;
-      this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      this.notify();
       reply(trust);
     },
     "pluginV2.setPriority": ({ params, reply }) => {
@@ -129,40 +171,30 @@ export class PluginRpc {
       this.services.events.broadcast({ type: "pluginV2.changed", pluginId: info.id, phase: "registry", status: "completed" });
       reply(info);
     },
-    "pluginV2.setPermissions": ({ params, reply }) => {
-      const info = this.pluginCenter.setPermissions(String(params.pluginId || ""), params.permissions);
-      this.services.events.broadcast({ type: "pluginV2.changed", pluginId: info.id, phase: "registry", status: "completed" });
-      reply(info);
+    "pluginV2.setPermissions": async ({ params, reply }) => {
+      const id = String(params.pluginId || "");
+      reply(await this.change(id, () => {
+        const record = params.permission !== undefined
+          ? this.pluginCenter.decidePermission(id, params.fingerprint, params.permission, params.decision)
+          : this.pluginCenter.setPermissions(id, params.permissions);
+        if (record.enabled && missingLaunchPermissions(record).length) this.pluginCenter.setEnabled(id, false);
+      }, params.fingerprint));
     },
     "pluginV2.uninstall": async ({ params, reply }) => {
       const pluginId = String(params.pluginId || "");
-      const info = this.pluginCenter.get(pluginId);
-      const key = params.deleteFiles === true && managedPluginKey(daemonConfig.homeDir, info.source);
-      const filesDeleted = Boolean(key && removeManagedPluginDir(daemonConfig.homeDir, key));
-      this.pluginCenter.remove(pluginId);
-      this.pluginRuntimeReady = pluginRuntime.sync();
-      await this.pluginRuntimeReady;
-      this.services.events.broadcast({ type: "pluginV2.changed", pluginId, phase: "registry", status: "completed" });
-      reply({ removed: true, filesDeleted });
+      const result = await removeDeployment(daemonConfig.homeDir, pluginId, params.deleteFiles === true, params.fingerprint);
+      this.notify(pluginId);
+      reply(result);
     },
     "pluginV2.restart": async ({ params, reply }) => {
-      const info = this.pluginCenter.get(String(params.pluginId || ""));
-      if (!info.enabled) throw new Error("插件未启用，不能重启");
-      if (info.manifest.kinds.includes("mcp-server")) pluginRuntime.mcp.stopServer(info.id);
-      if (info.runtime === "node-child"
-        && !info.manifest.kinds.includes("model-provider")
-        && !info.manifest.kinds.includes("dsh-plugin")) {
-        await pluginRuntime.processes.stop(info.id);
-      }
-      if (info.manifest.kinds.includes("dsh-plugin")) await dshRuntime.stop(info.id);
-      if (info.manifest.kinds.includes("model-provider") && providerRegistry.list().some((p) => p.providerId === info.id)) {
-        await providerRegistry.unregister(info.id);
-      }
-      this.pluginRuntimeReady = pluginRuntime.sync();
-      const sync = await this.pluginRuntimeReady;
-      const error = "errors" in sync ? sync.errors.find((item) => item.pluginId === info.id) : undefined;
-      if (error) throw new Error(error.error);
-      this.services.events.broadcast({ type: "pluginV2.changed", pluginId: info.id, phase: "runtime", status: "running" });
+      const id = String(params.pluginId || "");
+      await pluginRuntime.exclusive(async () => {
+        if (!this.pluginCenter.get(id).enabled) throw new Error("插件未启用，不能重启");
+        await pluginRuntime.retire(id);
+        const { errors } = await pluginRuntime.reconcile(undefined, new Set([id]));
+        this.notify(id);
+        if (errors.length) throw new Error(errors[0].error);
+      });
       reply({ restarted: true });
     },
     "pluginV2.registry.search": async ({ params, reply }) => {

@@ -1,3 +1,6 @@
+import { HostCapabilities } from "../../plugin-runtime/host-capabilities.js";
+import { PluginPanelBridge } from "../../plugin-panels/bridge.js";
+import { modelPool } from "../../model-pool/gateway.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -12,6 +15,10 @@ export class PluginApprovals {
   bind() {
     pluginRuntime.mcpApprovalHandler = async (request) => {
       if (!request.taskId) return false;
+      const task = daemonDb.getTask(request.taskId);
+      const registered = () => !!task && pluginRuntime.registeredMcpTools(task.workspacePath)
+        .some(item => item.pluginId === request.pluginId && item.name === request.toolName);
+      if (!registered()) return false;
       const decision = await this.tasks.approvals.requestApproval({
         taskId: request.taskId,
         riskLevel: request.riskLevel ?? (request.readOnly ? "medium" : "high"),
@@ -23,24 +30,49 @@ export class PluginApprovals {
           nodeId: request.nodeId, toolCallId: request.toolCallId, round: request.round, attemptId: request.attemptId
         }
       }, request.abortSignal);
-      return decision.approved;
+      return decision.approved && registered();
     };
     pluginRuntime.mcpToolEventHandler = (event) => {
       this.host.broadcast({ type: "plugin.tool", ...event });
     };
+    const panels = new PluginPanelBridge({ getPlugin: id => daemonDb.pluginRegistry.get(id) });
+    pluginRuntime.processes.capabilities = new HostCapabilities({
+      getTask: id => daemonDb.getTask(id),
+      storage: daemonDb.pluginRegistry,
+      panel: (id, method) => panels.invoke(id, method),
+      note: ({ taskId, round, nodeId, toolCallId, attemptId }, pluginId, note) => {
+        this.host.broadcast({ type: "plugin.tool", taskId, round, nodeId, toolCallId, attemptId,
+          pluginId, toolName: "task.write", phase: "completed", result: { note } });
+      },
+      notify: (taskId, pluginId, message) => this.host.broadcast({ type: "plugin.notification", taskId, pluginId, message }),
+      generate: async (call, task, prompt) => {
+        const round = daemonDb.getTaskRound(task.id, task.round);
+        const selection = round?.modelSelection;
+        if (!selection?.preferredModelId && !selection?.logicalModelId && !selection?.endpointId) {
+          throw new Error("当前任务未指定可用于插件的模型");
+        }
+        const result = await modelPool.generateWithFallback({
+          traceId: task.id, expertId: round?.expertId ?? "plugin",
+          preferredModelId: selection.preferredModelId, logicalModelId: selection.logicalModelId,
+          pluginRoute: { endpointId: selection.endpointId, actualModelName: selection.actualModelName, source: selection.source },
+          strict: true,
+          prompt, system: "仅根据本条提示返回文本。", maxSteps: 1, abortSignal: call.abortSignal
+        });
+        return result.text;
+      }
+    });
     pluginRuntime.processes.approvalHandler = async (request) => {
-      // 通用 capability 审批尚未携带 taskId/session 指纹；没有任务上下文时不得自动放行。
-      // 已持久化的 plugin-version/session 授权由 CapabilityBroker 自行匹配，不会走到这里。
-      if (!request.params?.taskId) return false;
+      // The child controls all of params, including any taskId or permission it places there.
+      if (!request.taskId || request.signal?.aborted) return false;
+      const task = daemonDb.getTask(request.taskId);
+      if (!task || task.status !== "running" || task.archivedAt || task.untrustedEvent) return false;
       const decision = await this.tasks.approvals.requestApproval({
-        taskId: String(request.params.taskId),
-        riskLevel: request.permission === "computer.use" ? "high" : "medium",
-        actionType: request.permission === "computer.use" ? "terminal.input" : "mcp.tool",
-        requireHuman: request.permission === "computer.use",
+        taskId: task.id, riskLevel: "high", actionType: "mcp.tool", requireHuman: true,
         summary: `插件能力请求：${request.pluginId}/${request.permission}`,
-        payload: { pluginId: request.pluginId, permission: request.permission, ...request.params }
-      });
-      return decision.approved;
+        payload: { pluginId: request.pluginId, permission: request.permission, args: request.params }
+      }, request.signal);
+      const latest = daemonDb.getTask(task.id);
+      return decision.approved && !request.signal?.aborted && latest?.status === "running" && latest.round === task.round;
     };
     pluginRuntime.processes.auditSink = (entry) => {
       daemonDb.pluginRegistry.audit({

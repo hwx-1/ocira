@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WebSocket } from "ws";
-import { simplifyTaskTitle, type ChatSendInput, isBotCreatedKickoff } from "@myagent/protocol-sdk";
+import { simplifyTaskTitle, type ChatSendInput, type ChatTurnTarget, isBotCreatedKickoff } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -21,7 +21,9 @@ export class ChatTurns {
     | "bots" | "chat" | "chatStream" | "connections" | "projects" | "skills"
   >) {}
 
-  async acceptChatTurn(ws: WebSocket, reply: (result: unknown) => void, input: ChatSendInput) {
+  async acceptChatTurn(ws: WebSocket, reply: (result: unknown) => void, input: ChatSendInput, edit?: ChatTurnTarget,
+    admission?: import("../../db/command-receipts.js").Admission) {
+    const desktopOwner = this.services.connections.agentOwner(ws);
     const bot = input.botId ? this.services.bots.requireBot(input.botId) : undefined;
     if (bot && !bot.enabled) throw new Error("Bot 已暂停，请先启用");
     const existing = this.services.chat.chatSessionForTurn(input.sessionId, bot?.id);
@@ -53,6 +55,13 @@ export class ChatTurns {
       await buildAttachmentContext(attached, true);
       if (existing) this.services.chat.chatSessionForTurn(existing.id, bot?.id);
     }
+    if (edit) {
+      if (desktopOwner !== this.services.connections.agentOwner(ws) || this.services.chat.namedAgents.busy(sessionId)) {
+        throw new Error("会话已更新，请重新打开");
+      }
+      daemonDb.checkChatTarget(edit, true);
+      if (!lastText && !lastImages.length && !docIds.length) throw new Error("编辑内容不能为空");
+    }
     const firstUser = input.messages.find((message) => message.role === "user");
     const isFirstRunKickoff = Boolean(bot && isBotCreatedKickoff(lastText));
     // 重试未收到回复的首聊引导或失败消息时复用已落库的最后一条用户消息，避免每次重试都追加同一条消息。
@@ -81,25 +90,34 @@ export class ChatTurns {
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
       : simplifyTaskTitle(chatTextOf(firstUser?.content)) || attachmentTitle(attached) || "新对话";
-    const appended = daemonDb.appendChatTurn({
-      sessionId,
-      botId: bot?.id,
-      newTitle: existing ? undefined : defaultTitle,
-      projectPath: this.services.connections.remotePairingIds.has(ws) ? undefined : sessionProject,
-      messages: incoming.flatMap((message) => message.role === "system" ? [] : [{
-        role: message.role,
-        content: chatTextOf(message.content),
-        images: message === last ? lastImages : chatImagesOf(message.content),
-        attachmentIds: message === last && docIds.length ? docIds : undefined
-      }])
+    // Build edits from a temporary prefix. Persist both sides only after a complete answer.
+    const chatId = `chat_${randomUUID()}`;
+    const receipt = { chatId, sessionId, status: "accepted" };
+    const pairingId = this.services.connections.remotePairingIds.get(ws);
+    const appended = edit ? [] : daemonDb.transaction(() => {
+      const rows = daemonDb.appendChatTurn({
+        sessionId,
+        botId: bot?.id,
+        newTitle: existing ? undefined : defaultTitle,
+        projectPath: pairingId ? undefined : sessionProject,
+        messages: incoming.flatMap((message) => message.role === "system" ? [] : [{
+          role: message.role,
+          content: chatTextOf(message.content),
+          images: message === last ? lastImages : chatImagesOf(message.content),
+          attachmentIds: message === last && docIds.length ? docIds : undefined
+        }])
+      });
+      if (pairingId && !existing) daemonDb.recordRemoteChatOrigin(sessionId, pairingId, sessionProject);
+      if ((existing?.title === "新对话" || existing?.title === "初始化向导") && lastText && !isFirstRunKickoff) {
+        daemonDb.renameChatSession(sessionId, simplifyTaskTitle(lastText) || lastText.slice(0, 40));
+      }
+      admission?.accept(receipt);
+      return rows;
     });
-    if ((existing?.title === "新对话" || existing?.title === "初始化向导") && lastText && !isFirstRunKickoff) {
-      daemonDb.renameChatSession(sessionId, simplifyTaskTitle(lastText) || lastText.slice(0, 40));
-    }
     historySync.poke();
     // Fast reconciliation is opt-in, local-only, and never repeats image data
     // over IPC. A scripted/imported multi-message turn uses full history.
-    const committedUserId = input.committedTurnV1 && this.services.connections.isStdio(ws) && !this.services.connections.remotePairingIds.has(ws)
+    const committedUserId = !edit && input.committedTurnV1 && this.services.connections.isStdio(ws) && !this.services.connections.remotePairingIds.has(ws)
       && input.messages.length === 1 && last?.role === "user" && lastText.length <= 32_768
       && lastImages.length === 0 && !docIds.length && !previous?.attachmentIds?.length
         ? (reusePreviousUser ? previous?.id : appended.length === 1 ? appended[0] : undefined)
@@ -117,12 +135,15 @@ export class ChatTurns {
         ? { userMessageId: rememberUserId, rawUserMessage: lastText, revision: explicitRevision,
             projectPath: input.projectPath ?? memoryProjectPath ?? undefined, botId: bot?.id }
         : undefined;
-    const chatId = `chat_${randomUUID()}`;
-    reply({ chatId, sessionId, status: "accepted" });
+    reply(receipt);
     void this.services.chatStream.runChatStream(ws, chatId, sessionId, {
       bot,
       activeBotId: activeBot?.id,
+      mcpOwner: !existing?.groupId && !isFirstRunKickoff && last?.role === "user" ? desktopOwner : undefined,
       committedUserId,
+      replacement: edit ? { target: edit, owner: desktopOwner, user: {
+        role: "user", content: lastText, images: lastImages, attachmentIds: docIds
+      } } : undefined,
       memoryCapture,
       summaryTurn: sessionProject && this.services.connections.isStdio(ws) && rememberUserId && !bot && !summonedBot && !existing?.groupId && !input.retry && !input.skillIds?.length
         && input.messages.length === 1 && last?.role === "user" && !lastImages.length && !attached.length && Boolean(lastText)

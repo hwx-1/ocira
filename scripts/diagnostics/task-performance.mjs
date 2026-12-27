@@ -147,6 +147,7 @@ async function run(caseId,{single=false,picture=false,edit=false,dag=false,tools
     getAllSystemTools:()=>({}),getTurnIntent:()=>waiting?'clarify':edit?'edit':'default',
     onTurnCompleted:turn=>{
       outcomes.push(turn.status);
+      if (exhausted) assert.match(turn.assistantOutput, /未检测到本轮工作区的文件改动/);
       if(turn.status==='completed') {
         mark('delivery');
         deliveries.push(turn.assistantOutput);
@@ -162,9 +163,9 @@ async function run(caseId,{single=false,picture=false,edit=false,dag=false,tools
   if(dag) assert.ok(track.C_start>=track.A_end && track.C_start<track.B_end);
   if(short) assert.equal(calls,1);
   assert.equal(track.retry_start!==undefined,recovery);
-  // Exhaustion rejects at workspace verification, before onTurnCompleted.
+  // Settlement reports a single failed turn before rejecting verification.
   if(exhausted)assert.ok(track.orchestrator_error!==undefined);
-  assert.deepEqual(outcomes,exhausted?[]:[interrupted?'failed':waiting?'waiting_input':'completed']);
+  assert.deepEqual(outcomes,[exhausted||interrupted?'failed':waiting?'waiting_input':'completed']);
   assert.deepEqual(completedTools,interrupted?['write_1']:recovery&&!exhausted?['write_2']:Array.from({length:tools},(_,i)=>'call_'+(i+1)));
   assert.equal(writes,(edit&&!exhausted)||interrupted?1:0);
   assert.ok(readFileSync(target).equals(writes?Buffer.alloc(4096,interrupted?'w':'v'):payload),caseId);

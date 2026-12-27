@@ -1,12 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { GroupReplyDraft, watchGroupReply } from "./group-reply-draft.js";
+import { boundedReply, GroupReplyDraft, watchGroupReply } from "./group-reply-draft.js";
 
 afterEach(() => vi.useRealTimers());
 
 it("bounds silence per Bot across retries without cutting off active reasoning or long answers", () => {
   vi.useFakeTimers();
   const stalled = watchGroupReply();
-  const live = watchGroupReply();
+  const live = watchGroupReply(900_000);
   vi.advanceTimersByTime(110_000);
   live.progress(false);
   vi.advanceTimersByTime(15_000);
@@ -57,4 +57,21 @@ it("coalesces token bursts, drains the last chunk once and never swallows a sing
   const single = new GroupReplyDraft(emit);
   single.append("【思路摘要】唯一的一行");
   expect(single.finish().body).toBe("【思路摘要】唯一的一行");
+});
+
+it("stops a provider which ignores cancellation even if it keeps announcing progress", async () => {
+  vi.useFakeTimers();
+  const watch = watchGroupReply();
+  const close = vi.fn(async () => ({ done: true as const, value: undefined }));
+  const reply = boundedReply({ [Symbol.asyncIterator]: () => ({
+    next: () => new Promise<IteratorResult<string>>(() => {}), return: close
+  }) }, watch.signal);
+  const finished = expect(reply.next()).rejects.toThrow("已达时限");
+  for (let i = 0; i < 4; i++) {
+    watch.progress(true);
+    await vi.advanceTimersByTimeAsync(45_000);
+  }
+  await finished;
+  expect(close).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
 });

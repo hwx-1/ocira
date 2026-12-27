@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonRpc } from "../lib/daemon-rpc";
 
@@ -95,6 +95,10 @@ export function PluginPanelIframe({
       title={plugin.name}
       sandbox="allow-scripts"
       srcDoc={session.html}
+      key={session.nonce}
+      onLoad={event => event.currentTarget.contentWindow?.postMessage({
+        type: "init", protocol: 1, pluginId: plugin.id, nonce: session.nonce
+      }, "*")}
       className="h-[420px] w-full rounded-lg border border-line bg-white"
       referrerPolicy="no-referrer"
     />
@@ -119,9 +123,9 @@ export function PluginPanelFrame({ plugin }: { plugin: PluginRecordView }) {
       setSession,
       (message) => setError(message)
     );
-  }, [plugin.id]);
+  }, [plugin.id, plugin.fingerprint]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!session) return;
     const onMessage = createPanelMessageListener({
       pluginId: plugin.id,

@@ -95,8 +95,9 @@ export function GroupGateCard({
 
   return (
     <section
+      id={"group-gate-" + gateId} tabIndex={-1}
       aria-label={`决策门：${question}`}
-      className="my-1.5 w-full rounded-2xl border border-amber-border/75 bg-surface p-3 shadow-2xs"
+      className="gc-gate my-1.5 w-full rounded-2xl border border-line bg-surface p-4 shadow-2xs"
     >
       <div className="flex items-start gap-2">
         <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-bg text-amber">
@@ -112,12 +113,13 @@ export function GroupGateCard({
       </div>
 
       {effectiveOptions.length > 0 && (
-        <div className="mt-2.5 grid gap-1.5">
+        <div className="gc-options mt-3 grid gap-2">
           {effectiveOptions.map((opt) => {
             const active = selectedKey === opt.key;
             return (
               <button
                 key={opt.key}
+                aria-pressed={active}
                 type="button"
                 disabled={busy || disabled}
                 onClick={() => setSelectedKey(opt.key)}

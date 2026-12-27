@@ -1,3 +1,4 @@
+import type { RetrievalQuery } from "../rag/hybrid.js";
 import type { CoreTool } from "ai";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import type { DaemonDatabase } from "../db/sqlite.js";
@@ -11,8 +12,14 @@ export class SkillAccess {
     private readonly recordDynamicToolCall: (taskId: string, name: string) => void
   ) {}
 
-  public skillSources(projectPath: string | undefined, records: PluginRecordView[]) {
-    return buildSkillSources(listEnabledSkills(records.filter(record => visibleSkillRecord(record, projectPath))));
+  public skillSources(projectPath: string | undefined, records: PluginRecordView[], query?: string | RetrievalQuery) {
+    const visible = listEnabledSkills(records.filter(record => visibleSkillRecord(record, projectPath)));
+    return buildSkillSources(visible, query, skill => {
+      // The catalog can outlive a plugin disable, update or unpin while a node waits.
+      const current = this.registry().get(skill.pluginId);
+      return !!current && visibleSkillRecord(current, projectPath) && current.fingerprint === skill.fingerprint
+        && (!skill.pinned || current.pinnedSkills.includes(skill.name) || current.pinnedSkills.includes(skill.pluginId));
+    });
   }
 
   public skillPrompt(records: PluginRecordView[]): string {

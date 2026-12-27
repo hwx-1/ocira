@@ -7,6 +7,19 @@ import { useTheme } from "../theme/ThemeProvider";
 import { monoFont, pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { PressableScale, StatusDot, toneColors } from "./ui";
 
+export type TaskRowProps = {
+  task: TaskSummary | CloudTaskSummary;
+  approvals?: PendingApproval[];
+  onPress: () => void;
+  hideBorder?: boolean;
+  /** 云端记录可显示来源设备，避免与当前在线设备混淆。 */
+  showDevice?: boolean;
+  /** 只读历史不显示实时脉冲。 */
+  readOnly?: boolean;
+  grouped?: boolean;
+  spotlight?: boolean;
+};
+
 /**
  * Codex 任务行：
  * - 默认态：高呼吸感无框行 + 左缩进 22pt 极细发丝分隔线
@@ -21,18 +34,7 @@ export function TaskRow({
   readOnly = false,
   grouped = false,
   spotlight = false
-}: {
-  task: TaskSummary | CloudTaskSummary;
-  approvals?: PendingApproval[];
-  onPress: () => void;
-  hideBorder?: boolean;
-  /** 云端记录可显示来源设备，避免与当前在线设备混淆。 */
-  showDevice?: boolean;
-  /** 只读历史不显示实时脉冲。 */
-  readOnly?: boolean;
-  grouped?: boolean;
-  spotlight?: boolean;
-}) {
+}: TaskRowProps) {
   const { theme } = useTheme();
   const { width, fontScale } = useWindowDimensions();
   const stackTime = width / Math.max(1, fontScale) < 375;
@@ -63,8 +65,8 @@ export function TaskRow({
         style={(pressed) => [
           styles.spotlightCard,
           {
-            backgroundColor: pressed ? theme.bgHover : theme.bgSubtle,
-            borderColor: attention ? theme.amberBorder : theme.border
+            backgroundColor: pressed ? theme.bgHover : attention ? theme.amberBg : theme.accentSoft,
+            borderColor: attention ? theme.amberBorder : theme.accentSoft
           }
         ]}
       >
@@ -145,7 +147,7 @@ export function TaskRow({
             ]}
             numberOfLines={1}
           >
-            {statusText}
+            {statusText}{task.branchName ? ` · ${task.branchName}` : ""}
           </Text>
           {showDevice ? (
             <Text style={[styles.subText, { color: theme.textTertiary }]} numberOfLines={1}>
@@ -160,11 +162,6 @@ export function TaskRow({
           {!grouped && workspaceName ? (
             <Text style={[styles.monoMeta, { color: theme.textTertiary }]} numberOfLines={1}>
               · {workspaceName}
-            </Text>
-          ) : null}
-          {task.branchName ? (
-            <Text style={[styles.monoMeta, styles.branchFlex, { color: theme.textTertiary }]} numberOfLines={1}>
-              · {task.branchName}
             </Text>
           ) : null}
         </View>
@@ -213,6 +210,7 @@ const styles = StyleSheet.create({
     flexWrap: "nowrap"
   },
   statusInline: {
+    flexShrink: 1,
     ...typeScale.caption,
     fontWeight: "600"
   },
@@ -234,9 +232,6 @@ const styles = StyleSheet.create({
     fontFamily: monoFont,
     fontSize: 11.5,
     flexShrink: 1
-  },
-  branchFlex: {
-    flexShrink: 2
   },
   time: {
     ...typeScale.caption,

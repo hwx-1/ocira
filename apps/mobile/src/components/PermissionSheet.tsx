@@ -26,7 +26,7 @@ export function PermissionSheet() {
   }), []);
   const [title, message] = notice ? COPY[notice] : ["权限设置", ""];
   return (
-    <Sheet visible={notice !== null} onClose={() => setNotice(null)} title={title}>
+    <Sheet art="privacy" centered visible={notice !== null} onClose={() => setNotice(null)} title={title}>
       <ScrollView contentContainerStyle={{ paddingHorizontal: spacing.l, paddingBottom: spacing.l, gap: spacing.m }}>
         <Text style={{ ...typeScale.body, color: theme.textSecondary }}>{message}</Text>
         {error ? <Text accessibilityRole="alert" style={{ ...typeScale.footnote, color: theme.red }}>无法打开设置，请手动进入系统设置。</Text> : null}

@@ -1,3 +1,4 @@
+import { listVisible } from "../visible-rows.js";
 import type Database from "better-sqlite3";
 import { TASK_SELECT, type TaskRow } from "./records.js";
 import { type TaskRoundExecution, saveTaskRound } from "./rounds.js";
@@ -105,14 +106,16 @@ export function createTasksRepository(db: Database.Database) {
     db.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
   }
 
-  function listTasks(limit = 50) {
+  function listTasks(limit = 50, includeGroupTasks = true, visible?: (row: TaskRow) => boolean) {
+    return listByArchive(false, limit, includeGroupTasks, visible);
+  }
+
+  function listByArchive(archived: boolean, limit: number, includeGroupTasks: boolean, visible?: (row: TaskRow) => boolean) {
     // 最近活跃优先：老会话里再发一条消息（updated_at 被刷新）也会排回最前面，
     // 同时也避免续跑过的老任务因为 created_at 太早被 limit 截掉。
-    return db
-      .prepare(
-        `${TASK_SELECT} WHERE archived_at IS NULL ORDER BY (CASE WHEN updated_at > created_at THEN updated_at ELSE created_at END) DESC, created_at DESC LIMIT ?`
-      )
-      .all(limit);
+    const order = archived ? "archived_at DESC" : "(CASE WHEN updated_at > created_at THEN updated_at ELSE created_at END) DESC, created_at DESC";
+    const sql = `${TASK_SELECT} WHERE archived_at IS ${archived ? "NOT " : ""}NULL ${includeGroupTasks ? "" : "AND group_id IS NULL"} ORDER BY ${order}`;
+    return listVisible(db, sql, [], limit, visible);
   }
 
   /** Cleanup must not mistake a task outside the sidebar's existing limit for an orphan. */
@@ -134,10 +137,8 @@ export function createTasksRepository(db: Database.Database) {
   }
 
   /** 已归档任务（设置页「已归档会话」）；按归档时间倒序 */
-  function listArchivedTasks(limit = 100) {
-    return db
-      .prepare(`${TASK_SELECT} WHERE archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT ?`)
-      .all(limit);
+  function listArchivedTasks(limit = 100, includeGroupTasks = true, visible?: (row: TaskRow) => boolean) {
+    return listByArchive(true, limit, includeGroupTasks, visible);
   }
 
   /** 归档 / 取消归档（archived = false 时同时清掉归档时间） */

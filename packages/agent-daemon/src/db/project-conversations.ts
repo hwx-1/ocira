@@ -1,3 +1,7 @@
+import type { ProjectActivityItem, ProjectActivityQuery, ProjectActivityPage } from "@myagent/protocol-sdk";
+import { botCloudOwner } from "../system/bot-identity.js";
+import { VISIBLE_BOT } from "./bots/records.js";
+import { visibleTaskTitle } from "./tasks/records.js";
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import type { ProjectConversation, ProjectConversationSnapshot, ProjectConversationSummary, ProjectConversationMessage, ProjectConversationImportResult } from "@myagent/protocol-sdk";
@@ -11,6 +15,45 @@ export function createProjectConversationsRepository(
   db: Database.Database,
   projects: Pick<ReturnType<typeof createProjectsRepository>, "getProject">
 ) {
+  // Read live identities. Never populate this list from backup snapshots or
+  // from a client's incomplete task/session cache.
+  function listProjectActivity(query: ProjectActivityQuery, owner: string): ProjectActivityPage {
+    const { projectPath, kind, before, limit } = query;
+    if (!projects.getProject(projectPath)) throw new Error("目标项目未登记或已移除");
+    const cloudOwner = botCloudOwner();
+    const items = db.prepare(`
+      WITH activity AS (
+        SELECT 'task' AS kind, id, COALESCE(title, '') AS title,
+          bot_id AS botId, group_id AS groupId, status, updated_at AS updatedAt
+        FROM tasks WHERE workspace_path=? AND archived_at IS NULL AND untrusted_event=0
+          AND (bot_id IS NULL OR bot_id ${VISIBLE_BOT})
+          AND (group_id IS NULL OR EXISTS (SELECT 1 FROM groups g WHERE g.id=tasks.group_id AND g.project_path=tasks.workspace_path))
+        UNION ALL
+        SELECT 'chat', s.id, s.title, s.bot_id, NULL, NULL, s.updated_at
+        FROM chat_sessions s WHERE s.project_path=? AND s.archived_at IS NULL AND s.group_id IS NULL
+          AND (s.bot_id IS NULL OR s.bot_id ${VISIBLE_BOT})
+          AND NOT EXISTS (SELECT 1 FROM named_agent_runs a WHERE a.session_id=s.id AND a.owner IS NOT ?)
+        UNION ALL
+        SELECT 'group', id, name, NULL, id, NULL, updated_at FROM groups WHERE project_path=?
+      )
+      SELECT *, CASE WHEN kind='task' AND TRIM(title)='' THEN
+        (SELECT prompt FROM tasks WHERE id=activity.id) END AS firstPrompt
+      FROM activity WHERE (? IS NULL OR kind=?)
+        AND (? IS NULL OR (updatedAt, kind, id) < (?, ?, ?))
+      ORDER BY updatedAt DESC, kind DESC, id DESC LIMIT ?
+    `).all(projectPath, cloudOwner, projectPath, cloudOwner, owner, projectPath, kind ?? null, kind ?? null,
+      before?.updatedAt ?? null, before?.updatedAt ?? null, before?.kind ?? null, before?.id ?? null, limit + 1)
+      .map(row => {
+        const { firstPrompt, ...item } = row as ProjectActivityItem & { firstPrompt: string | null };
+        if (item.kind === "task") item.title = visibleTaskTitle(db, item.id, item.title, firstPrompt ?? undefined) ?? "未命名对话";
+        return item;
+      });
+    if (items.length <= limit) return { items };
+    items.pop();
+    const { updatedAt, kind: lastKind, id } = items[items.length - 1];
+    return { items, next: { updatedAt, kind: lastKind, id } };
+  }
+
   function readProjectConversationSources(projectPath: string, maxConversations: number, maxMessages: number): ProjectConversation[] {
     // Never materialize tool logs, paths, prompt envelopes, group progress, approvals or attachment payloads.
     // Native sessions without recorded ownership (including private group-member chats) are intentionally excluded.
@@ -119,7 +162,7 @@ export function createProjectConversationsRepository(
   }
 
   return {
-    readProjectConversationSources, projectConversationFingerprints, storeProjectConversationSnapshots,
+    listProjectActivity, readProjectConversationSources, projectConversationFingerprints, storeProjectConversationSnapshots,
     listImportedProjectConversations, readImportedProjectConversation, deleteImportedProjectConversation
   };
 }

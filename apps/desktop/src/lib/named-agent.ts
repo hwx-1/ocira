@@ -1,6 +1,12 @@
 import type { BotInfo, ChatMessageView, NamedAgentRun } from "@myagent/protocol-sdk";
 import { chatProjectMismatch } from "./chat-project";
 
+/** Templates may seed public fields only. Binding, instructions and capabilities stay separate. */
+export function agentProfilePrefill(name: string, description: string): Pick<BotInfo, "name" | "persona"> {
+  const limit = (text: string, size: number) => text.slice(0, size).replace(/[\uD800-\uDBFF]$/, "");
+  return { name: limit(name, 40), persona: limit(description, 2000) };
+}
+
 export function agentAvailable(bot: BotInfo, projectPath: string) {
   return bot.enabled && !chatProjectMismatch(projectPath, bot.projectPath);
 }

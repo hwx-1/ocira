@@ -10,6 +10,7 @@ import {
   Keyboard,
   Mic,
   Palette,
+  Pencil,
   RefreshCw,
   Settings2,
   Sparkles
@@ -19,19 +20,10 @@ import { cloudRequiresEngine } from "../../../lib/cloud-client";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatCount, type AccountOverview } from "../../../lib/workspace-types";
-import { BarList } from "../charts";
+import { BalanceBar, BarList, StatTile } from "../charts";
 import { useSettings } from "../context";
-import { Button, Card, DangerConfirm, Note, Row, SectionHeader } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionDescription } from "../primitives";
 import { useCloudOverview, useScopedSettingsData } from "./account-data";
-
-function Metric({ value, label, hint }: { value: string; label: string; hint?: string }) {
-  return (
-    <div className="min-w-0 py-2">
-      <div className="truncate text-[20px] leading-6 font-semibold tracking-[-0.02em] text-fg tabular-nums">{value}</div>
-      <div className="mt-1 truncate text-[11.5px] text-fg-faint" title={hint}>{label}</div>
-    </div>
-  );
-}
 
 function QuickLink({
   icon: Icon,
@@ -62,7 +54,7 @@ function QuickLink({
   );
 }
 
-/** 个人主页（去卡片极简布局，对齐图三） */
+
 export function AccountSection() {
   const { lang } = useI18n();
   const en = lang === "en";
@@ -76,6 +68,7 @@ export function AccountSection() {
     onOpenWeb,
     onNavigate
   } = useSettings();
+  const [editing, setEditing] = useState(false);
   const [nickname, setNickname] = useState(prefs.nickname);
   const { data: cloud, loading: cloudLoading, error: cloudError, refresh: refreshCloud } =
     useCloudOverview(prefs.cloudRelayUrl, session, connected);
@@ -87,7 +80,7 @@ export function AccountSection() {
 
   const contact = session?.user.email || (session?.user.phone ? formatCloudPhone(session.user.phone) : undefined);
   const displayName = prefs.nickname.trim() || session?.user.displayName || contact || overview?.device.name || "M";
-  const avatar = displayName.slice(0, 1).toUpperCase();
+  const avatar = Array.from(displayName)[0]?.toUpperCase() ?? "O";
   const isVerified = Boolean(session?.user.emailVerified || session?.user.phoneVerified);
   const nicknameDirty = nickname.trim() !== prefs.nickname;
   const usage = overview?.usage30d;
@@ -105,6 +98,7 @@ export function AccountSection() {
   const saveNickname = () => {
     const next = nickname.trim().slice(0, 24);
     setNickname(next);
+    setEditing(false);
     if (next !== prefs.nickname) updatePrefs({ nickname: next });
   };
 
@@ -118,17 +112,16 @@ export function AccountSection() {
 
   return (
     <div>
-      <SectionHeader title={t("account.title")} desc={t("account.desc")} />
+      <SectionDescription desc={t("account.desc")} />
 
-      {/* 账户与额度：无外框，平铺展示 */}
-      <section className="mb-8">
-        <div className="flex items-center gap-4 pb-5">
-          <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent text-[19px] font-semibold text-accent-contrast">
+      <Card>
+        <div className="flex flex-wrap items-center gap-4 py-2.5">
+          <span className="oc-pref-avatar settings-large-avatar">
             {avatar}
           </span>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 basis-36">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 className="m-0 max-w-full truncate text-[17px] font-semibold tracking-[-0.02em] text-fg">{displayName}</h3>
+              <h3 className="m-0 max-w-full truncate text-[21px] font-semibold tracking-[-0.02em] text-fg">{displayName}</h3>
               {isVerified && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-2 py-0.5 text-[10.5px] font-medium text-green">
                   <BadgeCheck size={11} />
@@ -141,36 +134,43 @@ export function AccountSection() {
                 </span>
               )}
             </div>
-            <div className="mt-0.5 truncate text-[12px] text-fg-muted">
+            <div className="mt-0.5 truncate text-[13.5px] text-fg-muted">
               {contact ?? t("account.notLoggedIn")}
               {overview ? ` · ${overview.device.name}` : ""}
             </div>
           </div>
-          <Button
-            onClick={() => {
-              void refreshLocal();
-              void refreshCloud();
-            }}
-            busy={cloudLoading || localLoading}
-            disabled={!connected && (!session || cloudRequiresEngine)}
-            title={t("common.refresh")}
-          >
-            <RefreshCw size={13} />
-            <span className="max-sm:hidden">{t("common.refresh")}</span>
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button onClick={() => { setNickname(prefs.nickname); setEditing(!editing); }}>
+              <Pencil size={14} />{t(editing ? "common.cancel" : "account.editName")}
+            </Button>
+            <Button
+              onClick={() => {
+                void refreshLocal();
+                void refreshCloud();
+              }}
+              busy={cloudLoading || localLoading}
+              disabled={!connected && (!session || cloudRequiresEngine)}
+              ariaLabel={t("common.refresh")} title={t("common.refresh")}
+            >
+              <RefreshCw size={13} />
+            </Button>
+          </div>
         </div>
-
-        {/* 昵称行 */}
-        <div className="border-t border-line">
+        {editing && <div className="mt-3 border-t border-line">
           <Row label={t("account.nickname")}>
             <div className="flex w-60 max-w-full items-center gap-2">
               <input
-                value={nickname}
+                autoFocus value={nickname}
                 maxLength={24}
                 placeholder={t("account.nicknamePlaceholder")}
                 aria-label={t("account.nickname")}
                 onChange={(e) => setNickname(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setEditing(false);
+                  }
                   if (e.key === "Enter") {
                     e.preventDefault();
                     saveNickname();
@@ -185,44 +185,37 @@ export function AccountSection() {
               )}
             </div>
           </Row>
-        </div>
+        </div>}
+      </Card>
 
-        {/* 关键指标：纯排版平铺，无框线无竖线 */}
-        <div className="grid grid-cols-2 gap-x-6 gap-y-2 border-t border-line py-3.5 sm:grid-cols-4">
-          <Metric
-            value={cloud ? formatCount(cloud.balance) : "—"}
-            label={t("billing.balance")}
-            hint={cloud ? t("account.cloudUsage30d", { count: cloud.usage30d.requests }) : undefined}
-          />
-          <Metric
+      <Card title={t("account.last30")} right={
+        <button type="button" className="settings-link" onClick={() => onNavigate("usage")}>
+          {t("account.viewUsage")}<ChevronRight size={15} />
+        </button>
+      }>
+        <div className="settings-stats">
+          <StatTile
             value={cloud ? formatCount(cloud.usage30d.requests) : "—"}
             label={t("account.cloudRequests")}
           />
-          <Metric value={usage ? formatCount(usage.requests) : "—"} label={t("account.localRequests")} />
-          <Metric value={overview ? String(overview.tasks.done30d) : "—"} label={t("account.tasksDone30d")} />
+          <StatTile value={usage ? formatCount(usage.requests) : "—"} label={t("account.localRequests")} />
+          <StatTile value={overview ? String(overview.tasks.done30d) : "—"} label={t("account.tasksDone30d")} />
+          <StatTile value={overview ? String(overview.tasks.active) : "—"} label={t("account.activeTasks")} />
         </div>
-
-        {cloud && (
-          <button
-            type="button"
-            onClick={() => onNavigate("billing")}
-            className="block w-full rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
-            title={t("account.openBilling")}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[12px]">
-              <span className="text-fg-muted">
-                {en ? "Credits used in the last 30 days" : "最近 30 天消耗算力点"}{" · "}
-                <strong className="font-medium text-fg">{formatCount(cloud.usage30d.credits)}</strong>
-              </span>
-              <span className="inline-flex items-center gap-0.5 text-fg-faint">
-                {cloud.planExpiresAt !== null
-                  ? `${t("billing.expires")} ${new Date(cloud.planExpiresAt).toLocaleDateString()}`
-                  : t("account.openBilling")}
-                <ChevronRight size={12} className="shrink-0" />
-              </span>
-            </div>
-          </button>
-        )}
+        {cloud && <div className="mt-3 border-t border-line pt-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span>{t("billing.balance")} <strong className="ml-2 text-blue">{formatCount(cloud.balance)}</strong>
+              {cloud.plan.periodCredits > 0 && cloud.balance <= cloud.plan.periodCredits && <span className="text-fg-muted"> / {formatCount(cloud.plan.periodCredits)}</span>}</span>
+            <button type="button" className="settings-link" onClick={() => onNavigate("billing")}>
+              {t("billing.title")}<ChevronRight size={15} />
+            </button>
+          </div>
+          <BalanceBar balance={cloud.balance} allowance={cloud.plan.periodCredits} />
+          <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs text-fg-muted">
+            <span>{en ? "Credits used in the last 30 days" : "近 30 天消耗算力点"} {formatCount(cloud.usage30d.credits)}</span>
+            {cloud.planExpiresAt !== null && <span>{t("billing.expires")} {new Date(cloud.planExpiresAt).toLocaleDateString()}</span>}
+          </div>
+        </div>}
         {cloudLoading && !cloud && <p role="status" className="mt-2 text-xs text-fg-muted">{t("common.loading")}</p>}
         {session && cloudRequiresEngine && !connected && <Note tone="warn">{en ? "Signed in, but the local engine is offline. Cloud balance is unavailable." : "云账号已登录，但本机引擎未连接，暂时无法读取余额。"}</Note>}
         {cloudError && (
@@ -230,9 +223,26 @@ export function AccountSection() {
             <div role="alert"><Note tone="err">{cloudError}</Note></div>
           </div>
         )}
-      </section>
+      </Card>
 
-      {/* 常用设置：无卡片边框的简洁两列列表 */}
+      <Card title={t("account.cloudAndDevice")}>
+        <Row
+          label={t("account.engine")}
+          desc={overview ? `${overview.device.name} · v${overview.device.version} · ${overview.device.platform}` : undefined}
+        >
+          <span className={`text-xs ${connected ? "text-green" : "text-fg-muted"}`}>
+            {connected ? (en ? "Connected" : "已连接") : t("nav.engineOffline")}
+          </span>
+        </Row>
+        <Row label={<span className="inline-flex items-center gap-2"><Cloud size={16} />{t("account.cloud")}</span>}
+          desc={<>{contact ?? t("account.notLoggedIn")} · {t("account.openWebDesc")}</>}>
+          <Button onClick={onOpenWeb}><ExternalLink size={14} />{t("account.openWeb")}</Button>
+        </Row>
+        {session && <Row label={t("account.logout")} desc={t("account.logoutDesc")}>
+          <DangerConfirm label={t("account.logout")} confirmLabel={en ? "Confirm sign out" : "确认退出登录"} onConfirm={onLogout} />
+        </Row>}
+      </Card>
+
       <Card
         title={t("account.quickSettings")}
         right={
@@ -268,14 +278,13 @@ export function AccountSection() {
         </div>
       </Card>
 
-      {/* 使用概览：扁平呈现 */}
       <Card
         title={t("account.localActivity")}
         right={
           <button
             type="button"
             onClick={() => onNavigate("usage")}
-            className="flex items-center gap-1 text-[12px] text-fg-faint hover:text-fg"
+            className="settings-link"
           >
             <BarChart3 size={12} />
             {t("account.viewUsage")}
@@ -308,30 +317,6 @@ export function AccountSection() {
             {!connected ? t("nav.engineOffline") : localLoading ? t("common.loading") : localError ? <span role="alert">{localError}</span> : t("common.empty")}
           </div>
         )}
-      </Card>
-
-      {/* 账号与设备：与图三底部完全对齐的纯行样式 */}
-      <Card title={t("account.cloudAndDevice")}>
-        <Row label={t("account.cloud")} desc={contact ?? t("account.notLoggedIn")}>
-          <Cloud size={15} className="text-fg-muted" />
-        </Row>
-        <Row
-          label={t("account.engine")}
-          desc={overview ? `v${overview.device.version} · ${overview.device.platform}` : undefined}
-        >
-          <span className={`text-xs ${connected ? "text-green" : "text-fg-muted"}`}>
-            {connected ? (en ? "Connected" : "已连接") : t("nav.engineOffline")}
-          </span>
-        </Row>
-        <Row label={t("account.openWeb")} desc={t("account.openWebDesc")}>
-          <Button onClick={onOpenWeb}>
-            <ExternalLink size={13} />
-            <span>{t("common.open")}</span>
-          </Button>
-        </Row>
-        {session && <Row label={t("account.logout")} desc={t("account.logoutDesc")}>
-          <DangerConfirm label={t("account.logout")} confirmLabel={en ? "Confirm sign out" : "确认退出登录"} onConfirm={onLogout} />
-        </Row>}
       </Card>
     </div>
   );

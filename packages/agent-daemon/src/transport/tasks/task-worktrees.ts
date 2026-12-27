@@ -1,3 +1,4 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { initializeRunCandidate } from "../../system/run-candidates.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -22,7 +23,8 @@ export class TaskWorktrees {
 
   /** Attach an isolated checkout only once the job can run (and, for manual mode, after review). */
   materializeTaskWorktree(task: TaskRow): WorktreeInfo {
-    const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id, checkForTask(task.id));
+    const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id, checkForTask(task.id),
+      task.groupId ? daemonDb.groupDependencyCommits(task.id) : undefined);
     daemonDb.attachTaskWorktree(task.id, worktree);
     if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
     if (task.workerId) initializeRunCandidate(task, worktree);
@@ -201,7 +203,7 @@ export class TaskWorktrees {
         throw err;
       }
     },
-    "worktree.list": ({ params, reply }) => {
+    "worktree.list": ({ params, remote, reply }) => {
       const repoRoot = repoRootOf(String(params.cwd || ""));
       const tasks = daemonDb.listTaskWorktrees();
       const real = (target: string) => {
@@ -224,7 +226,9 @@ export class TaskWorktrees {
           exists: fs.existsSync(item.worktreePath)
         };
       });
-      reply({ repoRoot, worktrees: items });
+      const policy = remote ? new RemotePolicy() : undefined;
+      reply({ repoRoot, worktrees: items.filter(item => !policy ||
+        (item.taskId ? policy.taskId(item.taskId) : !policy.workspaceDenial(item.worktreePath))) });
     },
     "worktree.prune": ({ params, reply }) => {
       const repoRoot = repoRootOf(String(params.cwd || ""));

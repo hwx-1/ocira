@@ -16,6 +16,7 @@ export interface DiscussionDispatchInput {
   sourceMessageId: number;
   /** 触发本轮讨论的用户发言原文 */
   userContent?: string;
+  desktopOwner?: string;
   replies: GroupDiscussionReply[];
 }
 
@@ -29,6 +30,7 @@ interface DispatchHost {
     targets: BotRow[];
     sourceMessageId: number;
     auto: true;
+    desktopOwner?: string;
   }): Promise<GroupSendResult["dispatches"]>;
   emit(event: { type: "group.message"; groupId: string; message: GroupMessageRow }): void;
 }
@@ -117,6 +119,7 @@ export class DiscussionDispatcher {
     const launchedGoals: string[] = [];
     const prompts: string[] = [];
     for (const item of decision.items) {
+      if (daemonDb.hasNewerGroupInstruction(params.groupId, params.sourceMessageId)) return;
       const target = members.find((bot) => bot.id === item.botId);
       if (!target) continue;
       const content = `【依据群聊讨论结论自动派活】\n${item.instruction}`;
@@ -127,6 +130,7 @@ export class DiscussionDispatcher {
         mode: "task",
         targets: [target],
         sourceMessageId: params.sourceMessageId,
+        desktopOwner: params.desktopOwner,
         auto: true
       });
       dispatches.push(...batch);

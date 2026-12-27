@@ -1,5 +1,5 @@
 import { activeAgent, mergeAgentRun, retryableAgent } from "../lib/named-agent";
-import type { NamedAgentRun } from "@myagent/protocol-sdk";
+import type { ChatTurnTarget, NamedAgentRun } from "@myagent/protocol-sdk";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { projectModelKey, useModelPreferences, withChoice } from "../lib/model-preferences";
 import { t } from "../lib/i18n";
@@ -28,6 +28,7 @@ export interface ChatCloudSync {
 }
 
 interface ChatTurn {
+  replacement?: { original: ChatMessageView[]; target: ChatTurnTarget; text: string };
   kind: "chat";
   initialModelId?: string;
   requestId: string;
@@ -42,6 +43,7 @@ interface ChatTurn {
 
 /** 普通对话的可选参数：召唤 Bot / Skill、重试、以及 AI 生成素材落盘的项目目录 */
 export interface ChatSendOptions {
+  replacement?: ChatTurnTarget;
   reasoningEffort?: ReasoningEffort;
   attachments?: AttachmentInfo[];
   retry?: boolean;
@@ -80,6 +82,11 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const setModelId = (id: string) => setModelChoices(prev => withChoice(prev, modelKey, id));
   const [historyProject, setHistoryProject] = useState<{ sessionId: string; path: string | null } | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
+  const [failedEdit, setFailedEdit] = useState<{ target: ChatTurnTarget; text: string }>();
+  const restoreEdit = useCallback((change: NonNullable<ChatTurn["replacement"]>) => {
+    setMessages(change.original);
+    setFailedEdit({ text: change.text, target: change.target });
+  }, []);
   const [queuedMessages, setQueuedMessages] = useState<QueuedChatMessage[]>([]);
   const [sending, setSending] = useState<"chat" | "task" | null>(null);
   const [progress, setProgress] = useState<ReplyProgress | null>(null);
@@ -119,6 +126,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         const id = turn.initialModelId;
         setModelChoices(prev => withChoice(prev, "chat:" + sessionId, id));
       }
+      setFailedEdit(undefined);
       activeProjectRef.current = undefined;
       setHistoryProject(null);
       setAgentSyncError(false);
@@ -196,6 +204,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       // 先撤下旧账号 ID 与缓存视图，再向引擎确认新会话，避免退出/换号后的短暂串号。
       setCloudStatus(null);
       setCloudUserId(null);
+      setFailedEdit(undefined);
       if (agentAck.current || messagesRef.current.some(message => message.agentRun)) {
         historyVersion.current++;
         if (pending.current?.kind === "chat") pending.current.stream.cancel();
@@ -298,9 +307,11 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         }
         // Uncertain delivery is reconciled by reading history after auth, never by resending.
         immediateNextRef.current = null;
+        const turn = pending.current;
         pending.current = null;
         setSending(null);
-        setMessages((prev) => prev.filter((message) => message.id >= 0));
+        if (turn.kind === "chat" && turn.replacement) restoreEdit(turn.replacement);
+        else setMessages((prev) => prev.filter((message) => message.id >= 0));
         setProgress(null);
         setError("连接已断开");
       }
@@ -388,6 +399,22 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         return;
       }
 
+      if (turn.replacement && (type === "chat.error" || event.cancelled)) {
+        turn.stream.cancel();
+        restoreEdit(turn.replacement);
+        const immediate = immediateNextRef.current;
+        if (immediate) {
+          immediateNextRef.current = null;
+          setQueuedMessages(prev => [immediate, ...prev]);
+        }
+        pending.current = null;
+        setSending(null);
+        setProgress(null);
+        setError(type === "chat.error" ? String(event.message ?? "重新回答失败") + "，原对话已保留" : "已停止，原对话已保留");
+        if (sessionId) void loadHistory(sessionId, true);
+        return;
+      }
+      if (turn.replacement) setFailedEdit(undefined);
       const committed = sessionId ? parseCommittedChat(event.committedTurn, sessionId, event.messageId) : null;
       advance({ type: "done", messageId: typeof event.messageId === "number" ? event.messageId : undefined,
         cancelled: event.cancelled === true || type === "chat.error" });
@@ -432,7 +459,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       }
     });
     return unsubscribe;
-  }, [enabled, botId, refreshSessions, loadHistory, setSession]);
+  }, [enabled, botId, refreshSessions, loadHistory, setSession, restoreEdit]);
 
   // 事件订阅可能随配置变更重新绑定；仅卸载时取消当前轮的待渲染帧。
   useEffect(() => () => {
@@ -475,6 +502,9 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   ) => {
     const trimmed = text.trim();
     if (!trimmed && !images.length && !options?.attachments?.length) return false;
+    const edit = options?.replacement;
+    if (edit && (pending.current || activeIdRef.current !== edit.sessionId ||
+        messagesRef.current.at(-1)?.id !== edit.expectedLastId)) return false;
     // 上一条消息仍在处理中时，自动进入等待发送队列，支持用户编辑或一键打断并发送
     if (pending.current) {
       const queued: QueuedChatMessage = {
@@ -491,6 +521,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     }
     const requestId = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
     const turn: ChatTurn = {
+      replacement: edit ? { original: messagesRef.current, target: edit, text: trimmed } : undefined,
       kind: "chat",
       initialModelId: !botId && !activeIdRef.current ? preferredModelId : undefined,
       timing: startReplyTiming(),
@@ -523,7 +554,8 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         ]
       : trimmed;
     const kickoff = botId && isBotCreatedKickoff(trimmed);
-    const reuseLastUser = Boolean(kickoff || options?.retry);
+    const reuseLastUser = !edit && Boolean(kickoff || options?.retry);
+    if (edit) setMessages(prev => prev.filter(message => message.id < edit.messageId));
     setMessages((prev) => {
       const last = prev.at(-1);
       if (reuseLastUser && last?.role === "user" && last.content === trimmed && sameImages(last.images, images)) return prev;
@@ -534,7 +566,8 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     });
 
     try {
-      const res = await daemonRpc.request<{ chatId: string; sessionId: string }>("chat.send", {
+      const res = await daemonRpc.request<{ chatId: string; sessionId: string }>(edit ? "chat.editMessage" : "chat.send", {
+        ...edit,
         messages: [{ role: "user", content }],
         attachmentIds: options?.attachments?.length ? options.attachments.map((file) => file.id) : undefined,
         sessionId: activeIdRef.current ?? undefined,
@@ -566,11 +599,12 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         setProgress(null);
         setError(err instanceof Error ? err.message : String(err));
         // 引导消息没有输入框草稿，RPC 未受理时也保留它供用户重试。
-        if (!kickoff) setMessages((prev) => prev.filter((message) => message.id !== -2));
+        if (turn.replacement) restoreEdit(turn.replacement);
+        else if (!kickoff) setMessages((prev) => prev.filter((message) => message.id !== -2));
       }
       return false;
     }
-  }, [botId, setSession]);
+  }, [botId, setSession, restoreEdit]);
 
   const dispatch = useCallback(async (prompt: string, projectPath: string, skillIds?: string[], attachmentIds?: string[]) => {
     if (!botId || pending.current) return false;
@@ -748,81 +782,46 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     }
   }, [cancel, send]);
 
-  /** Confirm the daemon's destructive recall before replacing local history.
-   * forEdit enables the server's current Bot/project check before deletion. */
-  const recallMessage = useCallback(async (messageId: number, forEdit = false) => {
+  // A chat mutation is scoped to the exact tail the user saw. Never cancel a
+  // different in-flight request or discard a temporary local bubble as a recall.
+  const targetFor = useCallback((messageId: number): ChatTurnTarget => {
     const sessionId = activeIdRef.current;
-    const turn = pending.current;
-    if (turn?.kind === "task" || messagesRef.current.some(row =>
-      row.agentRun && (row.agentRun.userMessageId === messageId || activeAgent(row.agentRun)))) return false;
-    if (forEdit && turn) return false;
-    if (turn?.kind === "chat") {
-      immediateNextRef.current = null;
-      await cancel();
-      if ((pending.current && pending.current !== turn) || (sessionId && activeIdRef.current !== sessionId)) return false;
-      turn.stream.cancel();
-      pending.current = null;
-      setSending(null);
+    const rows = messagesRef.current;
+    const expectedLastId = rows.at(-1)?.id;
+    if (!sessionId || !expectedLastId || expectedLastId < 0 || pending.current || queuedRef.current.length ||
+        !rows.some(row => row.id === messageId && row.sessionId === sessionId && row.role === "user" && row.id > 0)) {
+      throw new Error("对话已更新或仍有待发送的消息，请稍后重试");
     }
-    if (messageId < 0) {
-      if (forEdit) return false;
-      setMessages(prev => prev.filter(message => message.id >= 0));
-      setProgress(null);
-      return true;
-    }
-    if (!sessionId) return false;
-    try {
-      const result = await daemonRpc.request<{ deleted: number }>("chat.recallMessage", {
-        sessionId, messageId, ...(forEdit ? { forEdit: true } : {})
-      });
-      if (activeIdRef.current !== sessionId) return false;
-      if (forEdit && !(result.deleted > 0)) {
-        setError(t("projectArchive.editUnavailable"));
-        void loadHistory(sessionId, true);
-        return false;
-      }
-      setProgress(null);
-      setMessages(prev => {
-        const idx = prev.findIndex(message => message.id === messageId);
-        return idx >= 0 ? prev.slice(0, idx) : prev;
-      });
-      void refreshSessions().catch(() => undefined);
-      return true;
-    } catch (err) {
-      if (activeIdRef.current === sessionId) {
-        setError(err instanceof Error ? err.message : String(err));
-        if (!forEdit) void loadHistory(sessionId, true);
-      }
-      return false;
-    }
-  }, [cancel, loadHistory, refreshSessions]);
+    return { sessionId, messageId, expectedLastId };
+  }, []);
 
-  /** Validate scope before calling a destructive recall, and do not send
-   * unless the exact active session's recall succeeded. */
-  const editMessage = useCallback(
-    async (
-      messageId: number,
-      newText: string,
-      images: string[] = [],
-      preferredModelId?: string,
-      expertId?: string,
-      options?: ChatSendOptions,
-      botProjectPath?: string | null
-    ) => {
-      const trimmed = newText.trim();
-      if ((!trimmed && images.length === 0 && !options?.attachments?.length) ||
-        !activeIdRef.current || messageId < 0 || pending.current) return false;
-      const bound = activeProjectRef.current;
-      if (chatProjectMismatch(bound, options?.projectPath) || chatProjectMismatch(bound, botProjectPath)) {
-        setError(t("projectArchive.chatProjectMismatch"));
-        return false;
-      }
-      if (!await recallMessage(messageId, true)) return false;
-      historyVersion.current += 1;
-      return send(trimmed, images, preferredModelId, expertId, { ...options, projectPath: undefined });
-    },
-    [recallMessage, send]
-  );
+  const recallMessage = useCallback(async (messageId: number) => {
+    const target = targetFor(messageId);
+    const count = messagesRef.current.filter(row => row.id >= messageId && row.role === "user").length;
+    if (!window.confirm(`撤回${count > 1 ? "本轮及后续 " + (count - 1) + " 轮" : "本轮"}提问与回答？已执行的操作会保留。`)) return false;
+    historyVersion.current++;
+    await daemonRpc.request("chat.recallMessage", target);
+    if (activeIdRef.current !== target.sessionId) return false;
+    historyVersion.current++;
+    setFailedEdit(undefined);
+    setMessages(rows => rows.filter(row => row.id < messageId || row.id > target.expectedLastId));
+    void refreshSessions().catch(() => undefined);
+    return true;
+  }, [targetFor, refreshSessions]);
+
+  const editMessage = useCallback(async (
+    messageId: number, newText: string, images: string[] = [], preferredModelId?: string,
+    expertId?: string, options?: ChatSendOptions, botProjectPath?: string | null
+  ) => {
+    const target = targetFor(messageId);
+    const bound = activeProjectRef.current;
+    if (chatProjectMismatch(bound, options?.projectPath) || chatProjectMismatch(bound, botProjectPath)) {
+      throw new Error(t("projectArchive.chatProjectMismatch"));
+    }
+    const later = messagesRef.current.filter(row => row.id > messageId && row.role === "user").length;
+    if (later && !window.confirm(`重新生成成功后将替换本轮和后续 ${later} 轮对话。已执行的操作会保留。继续吗？`)) return false;
+    return send(newText, images, preferredModelId, expertId, { ...options, projectPath: undefined, replacement: target });
+  }, [send, targetFor]);
 
   const changeSession = useCallback(async (method: string, sessionId: string, title?: string) => {
     if (pending.current) return;
@@ -855,6 +854,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
 
   return {
     sessions,
+    failedEdit: failedEdit?.target.sessionId === activeId ? failedEdit : undefined,
     activeId,
     modelId,
     setModelId,

@@ -1,23 +1,26 @@
 import * as Haptics from "expo-haptics";
-import { useState, type ReactNode } from "react";
-import { ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
-import { ArrowUp, AudioLines, Camera, Check, ChevronLeft, ChevronRight, Image as ImageIcon, Paperclip, Plus, Square, X } from "lucide-react-native";
+import { useState, type ReactNode, type Ref, type ComponentRef } from "react";
+import { Platform, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
+import { ArrowUp, Camera, Check, ArrowLeft, ChevronLeft, ChevronRight, Image as ImageIcon, Paperclip, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
-import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
+import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
+import { Send, SoundWave, Inbox } from "./OciraIcons";
 import { Appear, PressableScale, StatusDot, useReducedMotion, type IconComponent } from "./ui";
+
+const ios = Platform.OS === "ios";
 
 /** 图标按钮共享 44pt 点击区域，按压时才亮起。 */
 export function CircleButton({
   icon: Icon,
   label,
   onPress,
-  disabled
+  disabled,
+  flat
 }: {
   icon: IconComponent;
   label: string;
   onPress?: () => void;
   disabled?: boolean;
-  /** 兼容既有调用，所有图标现在都使用无框样式。 */
   flat?: boolean;
 }) {
   const { theme } = useTheme();
@@ -30,12 +33,35 @@ export function CircleButton({
       haptic={Haptics.ImpactFeedbackStyle.Light}
       style={(pressed) => [
         styles.circleBtn,
-        pressed ? { backgroundColor: theme.bgHover } : null,
+        { backgroundColor: pressed ? theme.bgHover : flat ? "transparent" : ios ? theme.bgElevated : theme.bgSubtle },
         disabled ? styles.disabled : null
       ]}
     >
-      <Icon size={19} color={theme.text} strokeWidth={1.9} />
+      <Icon size={21} color={theme.text} strokeWidth={1.9} />
     </PressableScale>
+  );
+}
+
+/** Shared first-level navigation. Secondary pages keep their own back button. */
+export function PageHeader({ title, onMenu, right, children }: {
+  title: string; onMenu: () => void; right?: ReactNode; children?: ReactNode;
+}) {
+  const { theme } = useTheme();
+  if (ios) return (
+    <View style={styles.largeHeader}>
+      <Text accessibilityRole="header" style={[styles.largeTitle, { color: theme.text }]}>{title}</Text>
+      <View style={styles.headerContext}>{children}</View>
+      <CircleButton icon={Inbox} label="打开历史与菜单" onPress={onMenu} />
+      {right}
+    </View>
+  );
+  return (
+    <View style={styles.pageHeader}>
+      <CircleButton flat icon={Inbox} label="打开历史与菜单" onPress={onMenu} />
+      <Text accessibilityRole="header" style={[typeScale.title, { color: theme.text }]}>{title}</Text>
+      <View style={styles.headerContext}>{children}</View>
+      {right}
+    </View>
   );
 }
 
@@ -71,13 +97,13 @@ export function TopBar({
       ]}
     >
       <View style={styles.topSideLeft}>
-        {onBack ? <CircleButton icon={ChevronLeft} label="返回" onPress={onBack} /> : left}
+        {onBack ? <CircleButton flat={!ios} icon={ios ? ChevronLeft : ArrowLeft} label="返回" onPress={onBack} /> : left}
       </View>
       {titleNode ? (
-        <View style={styles.topCenter}>{titleNode}</View>
+        <View style={[styles.topCenter, onBack && !ios && styles.detailTitle]}>{titleNode}</View>
       ) : title ? (
-        <View style={styles.topCenter}>
-          <Text accessibilityRole="header" style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
+        <View style={[styles.topCenter, onBack && !ios && styles.detailTitle]}>
+          <Text accessibilityRole="header" style={[styles.topTitle, onBack && !ios && styles.detailText, { color: theme.text }]} numberOfLines={1}>
             {title}
           </Text>
           {subtitle ? (
@@ -137,12 +163,13 @@ export function ListRow({
         styles.listRow,
         disabled && styles.disabled,
         !hideBorder && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
-        pressed ? { backgroundColor: theme.bgSubtle } : null
+        pressed || selected ? { backgroundColor: selected ? theme.accentSoft : theme.bgSubtle, borderRadius: radius.m } : null,
+        selected && { paddingHorizontal: 10 }
       ]}
     >
       {Icon ? (
-        <View style={styles.rowLead}>
-          <Icon size={20} color={destructive ? theme.red : iconColor ?? theme.textSecondary} strokeWidth={1.8} />
+        <View style={[styles.rowLead, { backgroundColor: destructive ? theme.redBg : selected ? theme.bgElevated : theme.accentSoft }]}>
+          <Icon size={20} color={destructive ? theme.red : iconColor ?? theme.accent} strokeWidth={1.8} />
         </View>
       ) : dotColor ? (
         <View style={styles.rowDotWrap}>
@@ -297,6 +324,7 @@ function formatVoiceDuration(sec: number): string {
 
 /** 同一个输入区容纳附件、语音和发送动作。 */
 export function PillComposer({
+  inputRef,
   value,
   onChangeText,
   placeholder = "问点什么",
@@ -320,6 +348,7 @@ export function PillComposer({
   leftSlot,
   bottomSlot
 }: {
+  inputRef?: Ref<ComponentRef<typeof TextInput>>;
   value: string;
   onChangeText: (text: string) => void;
   placeholder?: string;
@@ -360,16 +389,20 @@ export function PillComposer({
       <View
         style={[
           styles.composerCard,
+          ios && { borderRadius: 28, borderCurve: "continuous", borderWidth: focused ? 1.5 : StyleSheet.hairlineWidth },
+          shadow("card", theme),
           {
-            backgroundColor: theme.bgSubtle,
-            borderColor: voiceListening ? theme.red : focused ? theme.borderStrong : theme.border
+            backgroundColor: theme.bgElevated,
+            borderColor: voiceListening ? theme.red : focused ? theme.accent : theme.borderStrong
           }
         ]}
       >
         {topSlot ? <View style={styles.composerTopSlot}>{topSlot}</View> : null}
 
         <TextInput
+          ref={inputRef}
           accessibilityLabel={placeholder}
+          selectionColor={theme.accent}
           value={value}
           onChangeText={onChangeText}
           placeholder={voiceListening ? "正在聆听，请说话…" : placeholder}
@@ -456,7 +489,7 @@ export function PillComposer({
                   onPress={onPressPlus}
                   scaleTo={pressScale.strong}
                   haptic={Haptics.ImpactFeedbackStyle.Light}
-                  style={[styles.composerSecondaryBtn, plusActive && { backgroundColor: theme.bgHover }, disabled && styles.disabled]}
+                  style={[styles.composerSecondaryBtn, { backgroundColor: plusActive ? theme.accentSoft : theme.bgSubtle }, disabled && styles.disabled]}
                 >
                   {plusActive ? (
                     <X size={16} color={theme.text} strokeWidth={2.2} />
@@ -499,7 +532,8 @@ export function PillComposer({
                     { backgroundColor: theme.accent, opacity: allowSend ? 1 : 0.28 }
                   ]}
                 >
-                  <ArrowUp size={18} color={theme.accentContrast} strokeWidth={2.4} />
+                  {ios ? <ArrowUp size={23} color={theme.accentContrast} strokeWidth={2.6} />
+                    : <Send size={21} color={theme.accentContrast} strokeWidth={2} />}
                 </PressableScale>
               ) : (
                 <PressableScale
@@ -514,7 +548,7 @@ export function PillComposer({
                     { backgroundColor: theme.accent, opacity: disabled ? 0.4 : 1 }
                   ]}
                 >
-                  <AudioLines size={17} color={theme.accentContrast} strokeWidth={2.2} />
+                  <SoundWave size={21} color={theme.accentContrast} strokeWidth={2.2} />
                 </PressableScale>
               )}
             </View>
@@ -558,9 +592,12 @@ export function ComposerAttachTray({
             onPress={item.onPress}
             scaleTo={pressScale.strong}
             haptic={Haptics.ImpactFeedbackStyle.Light}
-            style={(pressed) => [styles.attachTile, pressed && { backgroundColor: theme.bgHover }]}
+            style={(pressed) => [styles.attachTile, { backgroundColor: pressed ? theme.bgHover :
+              item.key === "file" ? theme.amberBg : item.key === "camera" ? theme.accentSoft : theme.greenBg }]}
           >
-            <Icon size={20} color={theme.text} strokeWidth={1.75} />
+            <Appear offset={8} delay={item.key === "camera" ? 0 : item.key === "library" ? 35 : 70}>
+              <Icon size={23} color={item.key === "file" ? theme.amber : item.key === "camera" ? theme.accent : theme.green} strokeWidth={1.85} />
+            </Appear>
             <Text style={[styles.attachTileLabel, { color: theme.text }]}>{item.label}</Text>
           </PressableScale>
         );
@@ -572,23 +609,32 @@ export function ComposerAttachTray({
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   disabled: { opacity: 0.4 },
+  largeHeader: { minHeight: 66, flexDirection: "row", gap: 8, alignItems: "center", paddingHorizontal: 17, paddingVertical: 8 },
+  largeTitle: { fontSize: 31, fontWeight: "700", letterSpacing: -.85 },
+  pageHeader: {
+    minHeight: 64, flexDirection: "row", alignItems: "center", gap: spacing.s,
+    paddingLeft: spacing.s, paddingRight: spacing.l, paddingVertical: spacing.s
+  },
+  headerContext: { flex: 1, minWidth: 0, alignItems: "flex-start" },
   topBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: spacing.s,
     paddingVertical: spacing.xs,
-    minHeight: 52,
+    minHeight: ios ? 56 : 60,
     gap: spacing.s
   },
-  topSideLeft: { minWidth: 42, flexDirection: "row", alignItems: "center" },
-  topSideRight: { minWidth: 42, flexDirection: "row", alignItems: "center", justifyContent: "flex-end" },
+  topSideLeft: { minWidth: 44, flexDirection: "row", alignItems: "center" },
+  topSideRight: { minWidth: 44, flexDirection: "row", alignItems: "center", justifyContent: "flex-end" },
   topCenter: {
     flex: 1,
     minWidth: 0,
     alignItems: "center",
     justifyContent: "center"
   },
+  detailTitle: { alignItems: "stretch" },
+  detailText: { textAlign: "left", fontSize: 19, lineHeight: 25, fontWeight: "700" },
   topTitle: {
     textAlign: "center",
     ...typeScale.headline,
@@ -611,11 +657,11 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.m,
-    paddingVertical: 14,
+    paddingVertical: 12,
     paddingHorizontal: 2
   },
   rowLead: {
-    width: 24,
+    width: 36, height: 36, borderRadius: 12,
     alignItems: "center",
     justifyContent: "center"
   },
@@ -639,6 +685,7 @@ const styles = StyleSheet.create({
     lineHeight: 18
   },
   rowTime: {
+    maxWidth: "42%",
     ...typeScale.caption,
     fontWeight: "400"
   },
@@ -652,8 +699,8 @@ const styles = StyleSheet.create({
   sectionText: {
     flexShrink: 1,
     marginRight: spacing.s,
-    ...typeScale.footnote,
-    fontWeight: "500"
+    ...typeScale.callout,
+    fontWeight: "600"
   },
   sectionActionTarget: {
     minHeight: 44,
@@ -679,12 +726,12 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs
   },
   chip: {
-    minHeight: 36,
+    minHeight: 40,
     flexDirection: "row",
     gap: 5,
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 13,
+    paddingHorizontal: 12,
     alignItems: "center",
     justifyContent: "center"
   },
@@ -697,6 +744,7 @@ const styles = StyleSheet.create({
     fontVariant: ["tabular-nums"]
   },
   composerWrap: {
+    maxWidth: 750, width: "100%", alignSelf: "center",
     paddingHorizontal: spacing.m,
     paddingTop: spacing.xs,
     paddingBottom: spacing.s,
@@ -704,9 +752,9 @@ const styles = StyleSheet.create({
   },
   composerCard: {
     borderRadius: radius.xl,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 1,
     paddingHorizontal: spacing.m,
-    paddingTop: spacing.s + 2,
+    paddingTop: 13,
     paddingBottom: spacing.s,
     gap: spacing.s
   },
@@ -715,12 +763,12 @@ const styles = StyleSheet.create({
   },
   composerInput: {
     maxHeight: 132,
-    minHeight: 38,
-    fontSize: 16,
+    minHeight: ios ? 33 : 38,
+    fontSize: ios ? 17 : 16,
     lineHeight: 23,
     paddingTop: 2,
     paddingBottom: 2,
-    paddingHorizontal: 2,
+    paddingHorizontal: 4,
     textAlignVertical: "top"
   },
   composerToolbar: {
@@ -743,15 +791,15 @@ const styles = StyleSheet.create({
     gap: spacing.s
   },
   composerSecondaryBtn: {
-    width: 36,
-    height: 36,
+    width: 40,
+    height: 40,
     borderRadius: radius.pill,
     alignItems: "center",
     justifyContent: "center"
   },
   composerPrimaryBtn: {
-    width: 36,
-    height: 36,
+    width: ios ? 44 : 40,
+    height: ios ? 44 : 40,
     borderRadius: radius.pill,
     alignItems: "center",
     justifyContent: "center"
@@ -795,9 +843,8 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xs
   },
   attachTile: {
-    minHeight: 54,
-    flexDirection: "row",
-    flexWrap: "wrap",
+    minHeight: 74,
+    flexDirection: "column",
     borderRadius: radius.m,
     alignItems: "center",
     justifyContent: "center",

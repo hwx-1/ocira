@@ -21,7 +21,7 @@ type EventRow = {
 const LIMIT = 30;
 // Every JSON expression is independently safe: SQLite may reorder WHERE predicates.
 const json = (field: string) => `CASE WHEN json_valid(event_json) THEN json_extract(event_json, '$.${field}') END`;
-const visible = `task_id = ? AND ${json("boardTaskId")} = ?
+const visible = `recalled_at IS NULL AND task_id = ? AND ${json("boardTaskId")} = ?
   AND CASE WHEN json_valid(event_json) THEN
     (json_extract(event_json, '$.type') GLOB 'ephemeral.task_*' OR json_extract(event_json, '$.type') = 'ephemeral.progress') ELSE 0 END
   AND ${json("type")} IN

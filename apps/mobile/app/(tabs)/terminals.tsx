@@ -1,14 +1,17 @@
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useRef, useState } from "react";
 import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
-import { Lock, Monitor, PlugZap, RefreshCw, Terminal } from "lucide-react-native";
+import { DetailBanner } from "@/components/DetailBanner";
+import { ConnectionArt } from "@/components/OciraArt";
+import { Computer } from "@/components/OciraIcons";
+import { Lock, PlugZap, RefreshCw, Terminal } from "lucide-react-native";
 import { CircleButton, ListRow, SectionLabel, TopBar } from "@/components/ChatChrome";
-import { Banner, EmptyState, Screen, StatusDot } from "@/components/ui";
+import { Banner, EmptyState, Screen } from "@/components/ui";
 import { basename } from "@/lib/format";
 import type { TerminalInfo } from "@/lib/types";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { monoFont, radius, spacing, typeScale } from "@/theme/tokens";
+import { radius, spacing, typeScale } from "@/theme/tokens";
 
 export default function TerminalsScreen() {
   const router = useRouter();
@@ -68,7 +71,7 @@ export default function TerminalsScreen() {
       >
         {!active ? (
           <EmptyState
-            icon={PlugZap}
+            icon={PlugZap} artwork={<ConnectionArt />}
             title="连接你的电脑"
             subtitle="配对后可以查看桌面端的终端和屏幕。"
             actionLabel="配对桌面端"
@@ -76,15 +79,12 @@ export default function TerminalsScreen() {
           />
         ) : (
           <>
-            <View style={[styles.device, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              <StatusDot color={peerOnline ? theme.green : theme.textSecondary} pulse={peerOnline} size={7} />
-              <Text numberOfLines={1} style={[styles.deviceName, { color: theme.text }]}>{active.hostName}</Text>
-              <Text style={[typeScale.caption, { color: theme.textSecondary }]}>{peerOnline ? "在线 · 端到端加密" : "离线"}</Text>
-            </View>
+            <DetailBanner dark art="terminal" title={active.hostName}
+              detail={peerOnline ? `端到端加密 · ${terminals.length} 个终端` : "离线 · 等待重新连接"} />
             {peerOnline && computerSupported ? (
-              <View style={[styles.cardGroup, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+              <View style={[styles.cardGroup, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
                 <ListRow
-                  icon={Monitor}
+                  icon={Computer}
                   iconColor={theme.blue}
                   title="查看电脑屏幕"
                   subtitle="点击与按键需在桌面端确认"
@@ -107,7 +107,7 @@ export default function TerminalsScreen() {
                 ) : (
                   <>
                     <SectionLabel>正在运行</SectionLabel>
-                    <View style={[styles.cardGroup, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+                    <View style={[styles.cardGroup, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
                       {terminals.map((terminal, idx) => (
                         <ListRow
                           key={terminal.terminalId}
@@ -138,16 +138,6 @@ export default function TerminalsScreen() {
 
 const styles = StyleSheet.create({
   content: { paddingHorizontal: spacing.l, paddingTop: spacing.s, paddingBottom: spacing.xxl, gap: spacing.m },
-  device: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s,
-    minHeight: 46,
-    paddingHorizontal: spacing.m,
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth
-  },
-  deviceName: { ...typeScale.callout, fontWeight: "600", flex: 1 },
   cardGroup: {
     borderRadius: radius.l,
     borderWidth: StyleSheet.hairlineWidth,
@@ -156,5 +146,5 @@ const styles = StyleSheet.create({
   },
   loading: { paddingVertical: spacing.xl },
   note: { flexDirection: "row", alignItems: "flex-start", gap: spacing.s, paddingHorizontal: 4 },
-  noteText: { ...typeScale.footnote, fontFamily: monoFont, fontSize: 12, flex: 1 }
+  noteText: { ...typeScale.footnote, flex: 1 }
 });

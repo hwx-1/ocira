@@ -1,7 +1,8 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { ReasoningEffortSchema, type ReasoningEffort, type BotInfo } from "@myagent/protocol-sdk";
+import { DEFAULT_BOT_AVATAR, nextBotAvatar, readBotAvatarId, ReasoningEffortSchema, type ReasoningEffort, type BotInfo } from "@myagent/protocol-sdk";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
 import { expertRegistry } from "../../experts/loader.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -76,7 +77,7 @@ export class BotRpc {
       const bot: Parameters<typeof daemonDb.createBot>[0] = {
         id: botId,
         name: name.slice(0, 40),
-        avatar: String(params.avatar || template?.avatar || "bot").slice(0, 24),
+        avatar: readBotAvatarId(params.avatar) ?? template?.avatar ?? nextBotAvatar(daemonDb.listBots()),
         expertId,
         persona: personaText,
         preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
@@ -172,7 +173,7 @@ export class BotRpc {
         if (!name) throw new Error("机器人名称不能为空");
         patch.name = name.slice(0, 40);
       }
-      if (params.avatar !== undefined) patch.avatar = String(params.avatar).slice(0, 24);
+      if (params.avatar !== undefined) patch.avatar = readBotAvatarId(params.avatar) ?? DEFAULT_BOT_AVATAR;
       if (params.expertId !== undefined) {
         const expertId = String(params.expertId);
         if (!expertRegistry.listExperts().some((e) => e.id === expertId)) throw new Error(`专家不存在: ${expertId}`);
@@ -237,7 +238,8 @@ export class BotRpc {
       if (method === "bot.syncNow") void this.botSync.syncNow();
       reply(this.botSync.getStatus());
     }),
-    "bot.list": ({ reply }) => {
+    "bot.list": ({ remote, reply }) => {
+      if (remote) return reply(new RemotePolicy().groups.bots());
       // 列表即初始化旧 Bot 文件；单个损坏目录不应阻止整个列表与群聊加载。
       reply(daemonDb.listBots().map((b) => {
         try { ensureBotFiles(b); } catch (err) { console.error(`[Bots] 初始化 ${b.id} 文件失败: ${String(err)}`); }

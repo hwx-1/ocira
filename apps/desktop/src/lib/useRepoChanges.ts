@@ -38,9 +38,21 @@ function sourceKey(source: ChangesSource | null): string {
  */
 export function useRepoChanges(source: ChangesSource | null, active = true, { listOnly = false } = {}) {
   const key = sourceKey(source);
-  const [scope, setScope] = useState<GitDiffScope>(source?.kind === "worktree" ? "base" : "working");
+  // A worktree comparison belongs to exactly one source. Switching tasks must
+  // invalidate both the mode and the selected path before effects run.
+  const [selection, setSelection] = useState<{ key: string; staged: boolean; path: string | null }>({
+    key, staged: false, path: null
+  });
+  if (selection.key !== key) setSelection({ key, staged: false, path: null });
+  const scope: GitDiffScope = source?.kind === "worktree" ? "base" : selection.staged ? "staged" : "working";
+  const selectedPath = selection.path;
+  const setScope = useCallback((next: "working" | "staged") => {
+    setSelection(previous => previous.key === key ? { ...previous, staged: next === "staged", path: null } : previous);
+  }, [key]);
+  const setSelectedPath = useCallback((path: string | null) => {
+    setSelection(previous => previous.key === key ? { ...previous, path } : previous);
+  }, [key]);
   const [state, setState] = useState<RepoChangesState>({ status: null, changes: null, loading: false, error: null });
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [file, setFile] = useState<FileState>(EMPTY_FILE);
   const [revision, setRevision] = useState(0);
   const [fileRetry, setFileRetry] = useState(0);
@@ -56,10 +68,8 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
   useEffect(() => {
     listSeq.current++;
     fileSeq.current++;
-    setSelectedPath(null);
     setFile(EMPTY_FILE);
     setState({ status: null, changes: null, loading: false, error: null });
-    setScope(source?.kind === "worktree" ? "base" : "working");
     lastLoaded.current = 0;
     lastSignature.current = "";
     setRevision((n) => n + 1);
@@ -67,19 +77,18 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
 
   const refresh = useCallback(async (force = true) => {
     const current = sourceRef.current;
-    if (!current?.cwd || !active) return;
+    if (!current?.cwd || !active || sourceKey(current) !== key || (scope === "base" && !current.baseRef)) return;
     const now = Date.now();
     if (!force && now - lastLoaded.current < 1_500) return;
     lastLoaded.current = now;
     const seq = ++listSeq.current;
     setState((prev) => ({ ...prev, loading: !prev.changes, error: null }));
     try {
-      const effectiveScope: GitDiffScope = current.kind === "worktree" ? "base" : scope;
       const [status, changes] = await Promise.all([
         listOnly ? null : daemonRpc.request<GitStatusResult>("git.status", { cwd: current.cwd }),
         daemonRpc.request<GitChangesResult>("git.changes", {
           cwd: current.cwd,
-          scope: effectiveScope,
+          scope,
           baseRef: current.baseRef
         })
       ]);
@@ -93,10 +102,10 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
         setRevision((n) => n + 1);
       }
       if (listOnly) return;
-      setSelectedPath((previous) => {
-        const files = changes.files;
-        if (previous && files.some((item) => item.path === previous)) return previous;
-        return files[0]?.path ?? null;
+      setSelection((previous) => {
+        if (previous.key !== key || changes.files.some(item => item.path === previous.path)) return previous;
+        const path = changes.files[0]?.path ?? null;
+        return path === previous.path ? previous : { ...previous, path };
       });
     } catch (err) {
       if (seq !== listSeq.current || sourceKey(sourceRef.current) !== key) return;
@@ -160,11 +169,10 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
     }
     const seq = ++fileSeq.current;
     setFile((prev) => ({ data: prev.data?.path === selectedPath ? prev.data : null, loading: true, error: null }));
-    const effectiveScope: GitDiffScope = current.kind === "worktree" ? "base" : scope;
     const method = current.kind === "worktree" && current.taskId ? "worktree.fileDiff" : "git.fileDiff";
     const params = current.kind === "worktree" && current.taskId
       ? { taskId: current.taskId, path: selectedPath }
-      : { cwd: current.cwd, path: selectedPath, scope: effectiveScope, baseRef: current.baseRef };
+      : { cwd: current.cwd, path: selectedPath, scope, baseRef: current.baseRef };
     daemonRpc
       .request<GitFileDiffResult>(method, params)
       .then((data) => {

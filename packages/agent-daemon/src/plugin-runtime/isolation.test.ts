@@ -1,0 +1,104 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { buildSeccompFilterInstructions } from "../sandbox/linux-seccomp.js";
+import { expect, test } from "vitest";
+import { bundledNodePath } from "./executor.js";
+import { isolatedEnvironment, resolvePluginEntry, spawnIsolatedPlugin } from "./isolation.js";
+
+test("启动策略不能被环境变量改写", () => {
+  for (const key of ["NODE_OPTIONS", "Path", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "HOME", "BASH_ENV", "HTTPS_PROXY"]) {
+    expect(() => isolatedEnvironment("/isolated", { [key]: "x" })).toThrow(/禁止/);
+  }
+  expect(isolatedEnvironment("/isolated", { VISIBLE: "1" })).toMatchObject({ HOME: "/isolated", VISIBLE: "1" });
+});
+
+test("不用 Node 权限参数，内核仍将插件限制到自身代码并拒绝外部文件、写入、网络和子进程", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "isolation-test-"));
+  const file = path.join(root, "test.mjs");
+  const secret = path.join(root, "other.txt");
+  const target = path.join(root, "write.txt");
+  const server = createServer(socket => socket.end());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    fs.writeFileSync(secret, "outside");
+    fs.writeFileSync(file, `import fs from "node:fs";
+import net from "node:net";
+import { spawnSync } from "node:child_process";
+const [secret,target,port] = process.argv.slice(2);
+const allowed = fn => { try { fn(); return true; } catch { return false; } };
+const network = await new Promise(resolve => {
+  const socket = net.connect(Number(port),"127.0.0.1");
+  socket.on("connect", () => {socket.end();resolve(true)});
+  socket.on("error", () => resolve(false));
+});
+console.log(JSON.stringify({
+  code: allowed(() => fs.readFileSync(new URL(import.meta.url))),
+  read: allowed(() => fs.readFileSync(secret)),
+  stat: allowed(() => fs.statSync(secret)),
+  write: allowed(() => fs.writeFileSync(target,"fail")),
+  child: spawnSync(process.execPath,["-e","process.exit(0)"]).status === 0,
+  network
+}));`);
+    const child = spawnIsolatedPlugin({
+      // Release tests exercise the actual signed interpreter. Keep --permission
+      // off for this probe to test the OS boundary independently of Node.
+      executable: process.env.OCIRA_TEST_SIDECAR ? bundledNodePath(process.env.OCIRA_TEST_SIDECAR) : process.execPath,
+      args: [...(process.env.OCIRA_TEST_SIDECAR && process.platform === "darwin" ? ["--jitless"] : []),
+        file, secret, target, String((server.address() as {port: number}).port)],
+      code: [file]
+    });
+    let out = "", err = "";
+    child.stdout.on("data", chunk => { out += chunk; });
+    child.stderr.on("data", chunk => { err += chunk; });
+    const [status] = await once(child, "close");
+    expect(status, err).toBe(0);
+    expect(JSON.parse(out)).toEqual({ code: true, read: false, stat: false, write: false, child: false, network: false });
+    expect(fs.existsSync(target)).toBe(false);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
+
+test("入口必须位于登记的插件包，禁止通过链接扩大代码读取范围", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "entry-test-"));
+  try {
+    const pkg = path.join(root, "pkg");
+    fs.mkdirSync(pkg);
+    fs.writeFileSync(path.join(root, "other.mjs"), "");
+    fs.symlinkSync(root, path.join(pkg, "link"), process.platform === "win32" ? "junction" : "dir");
+    expect(() => resolvePluginEntry(pkg, "../other.mjs")).toThrow(/超出/);
+    expect(() => resolvePluginEntry(pkg, "link/other.mjs")).toThrow(/目录内/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.each(["arm64", "x64"] as const)("Linux %s 插件策略仅允许创建线程，禁止建立外部连接", arch => {
+  const program = buildSeccompFilterInstructions({ arch, denyNetworkSockets: true, plugin: true });
+  const run = (nr: number, arg = 0) => {
+    let accumulator = 0;
+    for (let pc = 0; pc < program.length; pc++) {
+      const { code, jt, jf, k } = program[pc];
+      switch (code) {
+        case 0x20: accumulator = k === 4 ? program[1].k : k === 0 ? nr : arg; break;
+        case 0x15: pc += accumulator === k ? jt : jf; break;
+        case 0x45: pc += (accumulator & k) !== 0 ? jt : jf; break;
+        case 0x06: return k;
+        default: throw new Error("未知 seccomp 指令");
+      }
+    }
+    throw new Error("seccomp 分支未终止");
+  };
+  const clone = arch === "x64" ? 56 : 220;
+  expect(run(clone, 0x10000)).toBe(0x7fff0000);
+  expect(run(clone)).toBe(0x50001);
+  expect(run(435)).toBe(0x50026);
+  expect(run(arch === "x64" ? 41 : 198, 2)).toBe(0x50001);
+  expect(run(arch === "x64" ? 101 : 117)).toBe(0x50001);
+  if (arch === "x64") for (const nr of [57, 58]) expect(run(nr)).toBe(0x50001);
+});

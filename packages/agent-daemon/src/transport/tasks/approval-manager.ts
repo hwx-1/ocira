@@ -1,3 +1,4 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { randomUUID } from "node:crypto";
 import type { EngineSettings } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
@@ -31,6 +32,8 @@ interface PendingApproval {
   taskId: string;
   planRound?: number;
   localOnly?: boolean;
+  /** Keyboard text and rationale belong to the live desktop review only. */
+  computerPayload?: Record<string, unknown>;
   invalidated?: string;
   timer?: NodeJS.Timeout;
 }
@@ -99,13 +102,15 @@ export class ApprovalManager {
   }, signal?: AbortSignal, localOrigin?: "shell" | "file", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
     if (signal?.aborted) return Promise.resolve({ approved: false });
     const approvalId = params.approvalId ?? `app_${randomUUID().slice(0, 8)}`;
+    const computerPayload = params.desktopOnly && params.actionType.startsWith("computer.") ? params.payload : undefined;
+    const storedPayload = computerPayload ? { frontApp: computerPayload.frontApp, source: "agent" } : params.payload;
     const create = () => daemonDb.createApproval({
       id: approvalId,
       taskId: params.taskId,
       attemptId: this.tasks.state.activeTasks.get(params.taskId)?.attemptId,
       actionType: params.actionType,
       summary: params.summary,
-      payload: params.payload
+      payload: storedPayload
     });
 
     const task = daemonDb.getTask(params.taskId);
@@ -210,7 +215,7 @@ export class ApprovalManager {
     const localShell = interactive && localOrigin === "shell" && params.actionType === "pty.execCommand";
     const resumable = localShell && reviewSettings.sandbox.mode === "full-access" ||
       interactive && localOrigin === "file" && params.actionType === "fs.writeFile";
-    const events: Record<string, unknown>[] = [{ ...params, type: "approval.required", approvalId,
+    const events: Record<string, unknown>[] = [{ ...params, payload: storedPayload, type: "approval.required", approvalId,
       ...(resumable && { canResumeWithFullAccess: true }) }];
     const planRound = params.actionType === "plan.review" ? Number(params.payload.round ?? task?.round ?? 1) : undefined;
     if (planRound !== undefined) {
@@ -218,7 +223,7 @@ export class ApprovalManager {
     }
     const { stored, update } = recordApprovalChange(params.taskId, events, create);
     const decision = new Promise<ApprovalDecision>((resolve) => {
-      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, localOnly: localOnly || params.desktopOnly };
+      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, computerPayload, localOnly: localOnly || params.desktopOnly };
       if (localShell) pending.terminalProfile = reviewSettings.sandbox;
       if (resumable) {
         pending.canResumeLocally = () => {
@@ -243,7 +248,9 @@ export class ApprovalManager {
       }
       this.pendingApprovals.set(approvalId, pending);
     });
-    for (const { event, seq } of stored) this.host.broadcast(event, seq);
+    for (const { event, seq } of stored) {
+      this.host.broadcast(computerPayload ? { ...event, payload: computerPayload } : event, seq);
+    }
     if (update) this.host.emit(update);
     if (!update && engineSettings.get().notifications.onApprovalNeeded && !this.host.hasOnlineClients()) {
       notifyDesktop("MyAgent 等待审批", params.summary);
@@ -413,6 +420,10 @@ export class ApprovalManager {
       // Plans are checked in prepareExecution so a stale plan stops the task before any project hook runs.
       if (approval && approval.status === "pending" && approval.actionType !== "plan.review" && checkForTask(approval.taskId)) {
         await validateCheckTask(approval.taskId);
+        if (remote) {
+          const denial = new RemotePolicy().denial("approval.resolve", params);
+          if (denial) throw new Error(denial);
+        }
       }
       const ok = this.resolveApproval(
         String(params.approvalId),
@@ -424,12 +435,16 @@ export class ApprovalManager {
       if (ok) historySync.poke();
       reply({ resolved: ok });
     },
-    "approval.list": ({ clientOwner, reply }) => {
+    "approval.list": ({ remote, clientOwner, reply }) => {
       // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
-      const approvals = daemonDb.listPendingApprovals();
-      reply(clientOwner() ? approvals.map(item =>
-        this.pendingApprovals.get(item.approvalId)?.canResumeLocally ? { ...item, canResumeWithFullAccess: true } : item)
-        : approvals.filter(item => !this.pendingApprovals.get(item.approvalId)?.localOnly));
+      const policy = remote ? new RemotePolicy() : undefined;
+      const approvals = daemonDb.listPendingApprovals().filter(item => !policy ||
+        policy.taskEvent({ ...item, type: "approval.required" }, item.taskId));
+      reply(clientOwner() ? approvals.map(item => {
+        const pending = this.pendingApprovals.get(item.approvalId);
+        if (pending?.computerPayload) return { ...item, payload: pending.computerPayload };
+        return pending?.canResumeLocally ? { ...item, canResumeWithFullAccess: true } : item;
+      }) : approvals.filter(item => !this.pendingApprovals.get(item.approvalId)?.localOnly));
     }
   };
 }

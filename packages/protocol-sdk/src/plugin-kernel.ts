@@ -120,9 +120,9 @@ export const PluginPermissionRequestSchema = z.object({
   reason: z.string().max(500).optional(),
   /** file.read/write：允许的绝对目录或 ${workspace}、${plugin} 前缀。 */
   paths: z.array(z.string().min(1)).max(100).optional(),
-  /** network：明确主机名/URL 前缀；空数组不代表全网。 */
+  /** network：精确主机和非默认端口；空数组不代表全网。 */
   hosts: z.array(z.string().min(1)).max(100).optional(),
-  /** process.spawn：允许的可执行文件或精确命令前缀。 */
+  /** process.spawn：允许的程序名或可执行文件绝对路径。 */
   commands: z.array(z.string().min(1)).max(100).optional(),
   /** env.read：允许读取的环境变量名；不得使用 "*"。 */
   envKeys: z.array(z.string().min(1)).max(100).optional()
@@ -252,7 +252,10 @@ export const PluginRuntimeStateSchema = z.object({
   pid: z.number().int().positive().optional(),
   startedAt: z.number().int().nonnegative().optional(),
   loadMs: z.number().nonnegative().optional(),
+  /** Number of tools actually committed to the host catalog. */
   toolCount: z.number().int().nonnegative().default(0),
+  toolIds: z.array(z.string()).optional(),
+  declaredToolCount: z.number().int().nonnegative().optional(),
   lastError: z.string().max(2000).optional(),
   lastExitCode: z.number().int().nullable().optional(),
   restartCount: z.number().int().nonnegative().default(0)
@@ -371,6 +374,32 @@ export const PluginIpcErrorCodeSchema = z.enum([
 ]);
 export type PluginIpcErrorCode = z.infer<typeof PluginIpcErrorCodeSchema>;
 
+/** Host calls are bound to the enclosing plugin.tool.call by the IPC envelope.
+ * Selectors for another task, project, model, account or plugin are never inputs. */
+const pluginValueKey = z.string().regex(/^[a-zA-Z0-9_.-]{1,96}$/);
+const pluginReadValue = z.object({ key: pluginValueKey }).strict();
+const pluginWriteValue = pluginReadValue.extend({ value: z.string().max(16384) });
+const delegatedTool = z.object({
+  tool: z.string().min(1).max(160),
+  args: z.record(z.unknown()).default({})
+}).strict();
+
+export const PluginTaskCapabilities = {
+  "task.read": z.object({}).strict(),
+  "task.write": z.object({ note: z.string().trim().min(1).max(2000) }).strict(),
+  "session.read": pluginReadValue,
+  "session.write": pluginWriteValue,
+  "memory.read": pluginReadValue,
+  "memory.write": pluginWriteValue,
+  "model.invoke": z.object({ prompt: z.string().trim().min(1).max(16384) }).strict(),
+  "worktree.write": z.object({ path: z.string().min(1).max(1024), content: z.string().max(256 * 1024) }).strict(),
+  "remote.invoke": delegatedTool,
+  "computer.use": delegatedTool,
+  "notification.send": z.object({ message: z.string().trim().min(1).max(300) }).strict(),
+  "panel.rpc": z.object({ method: z.enum(["plugin.getInfo", "plugin.getSettings", "plugin.ping"]) }).strict()
+} as const;
+export type PluginTaskCapability = keyof typeof PluginTaskCapabilities;
+
 export const PluginIpcRequestSchema = z.object({
   protocol: z.literal(PLUGIN_IPC_PROTOCOL_VERSION),
   id: z.union([z.string(), z.number()]),
@@ -441,7 +470,7 @@ export function stablePluginHash(input: string): string {
 
 export function slugifyPluginPart(raw: string): string {
   const slug = raw.trim().toLowerCase().replace(/[^a-z0-9._@-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
-  return (slug || "plugin").slice(0, 80);
+  return (/^[a-z0-9]/.test(slug) ? slug : "pkg-" + (slug || "plugin")).slice(0, 80);
 }
 
 /**
@@ -490,6 +519,12 @@ export const HIGH_RISK_PLUGIN_PERMISSIONS: ReadonlySet<PluginPermission> = new S
   "computer.use",
   "remote.invoke"
 ]);
+
+/** Permissions that must be approved before launching this backend. */
+export function needsPluginLaunchGrant(permission: PluginPermission, kinds: PluginKind[]): boolean {
+  return HIGH_RISK_PLUGIN_PERMISSIONS.has(permission) || permission === "env.read" ||
+    (permission === "network" && (kinds.includes("mcp-server") || kinds.includes("model-provider")));
+}
 
 export function summarizePluginRisk(permissions: PluginPermissionRequest[]): "low" | "medium" | "high" {
   if (permissions.some((p) => HIGH_RISK_PLUGIN_PERMISSIONS.has(p.permission))) return "high";

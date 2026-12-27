@@ -1,12 +1,14 @@
 import * as Haptics from "expo-haptics";
-import { useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
+import { useLayoutEffect, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
   Animated,
   Easing,
-  Image,
   Modal,
+  Platform,
+  Switch,
+  PanResponder,
   Pressable,
   StyleSheet,
   Text,
@@ -19,16 +21,20 @@ import {
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import {
+  ChevronLeft,
   CircleAlert,
   CircleCheck,
   Info,
   TriangleAlert,
   X
 } from "lucide-react-native";
+import { SpotArt, type Spot } from "./SpotArt";
 import type { Tone } from "../lib/format";
 import { useSheetKeyboardLayout } from "../lib/use-sheet-keyboard";
 import { useTheme } from "../theme/ThemeProvider";
 import { motion, pressScale, radius, spacing, typeScale } from "../theme/tokens";
+
+const ios = Platform.OS === "ios";
 
 export type IconComponent = ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
 
@@ -105,18 +111,39 @@ export function Toggle({ value, onValueChange, disabled = false, accessibilityLa
   accessibilityLabel: string;
 }) {
   const { theme } = useTheme();
+  if (ios) return (
+    <View style={{ minHeight: 44, justifyContent: "center" }}>
+      <Switch disabled={disabled} accessibilityLabel={accessibilityLabel} value={value}
+        trackColor={{ true: theme.accent, false: theme.borderStrong }} ios_backgroundColor={theme.borderStrong}
+        onValueChange={onValueChange} />
+    </View>
+  );
+  return <AnimatedToggle value={value} disabled={disabled} onValueChange={onValueChange} accessibilityLabel={accessibilityLabel} />;
+}
+
+function AnimatedToggle({ value, disabled, onValueChange, accessibilityLabel }: Parameters<typeof Toggle>[0]) {
+  const { theme } = useTheme();
+  const reduced = useReducedMotion();
+  const [position] = useState(() => new Animated.Value(value ? 18 : 0));
+  useEffect(() => {
+    const toValue = value ? 18 : 0;
+    if (reduced) { position.setValue(toValue); return; }
+    const toggle = Animated.spring(position, { toValue, speed: 31, bounciness: 3, useNativeDriver: true });
+    toggle.start();
+    return () => toggle.stop();
+  }, [position, reduced, value]);
   return (
     <Pressable
       accessibilityRole="switch"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ checked: value, disabled }}
       disabled={disabled}
-      onPress={() => onValueChange(!value)}
+      onPress={() => { void Haptics.selectionAsync().catch(() => undefined); onValueChange(!value); }}
       style={{ minWidth: 48, minHeight: 44, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
     >
-      <View style={{ width: 42, height: 24, borderRadius: 12, justifyContent: "center", paddingHorizontal: 3,
-        alignItems: value ? "flex-end" : "flex-start", backgroundColor: value ? theme.accent : theme.borderStrong }}>
-        <View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: value ? theme.accentContrast : theme.bg }} />
+      <View style={{ width: 46, height: 28, borderRadius: 14, justifyContent: "center", paddingHorizontal: 3,
+        backgroundColor: value ? theme.accent : theme.borderStrong }}>
+        <Animated.View style={{ width: 22, height: 22, borderRadius: 11, transform: [{ translateX: position }], backgroundColor: value ? theme.accentContrast : theme.bg }} />
       </View>
     </Pressable>
   );
@@ -301,10 +328,10 @@ export function TypingDots({ color }: { color: string }) {
 
 /* ------------------------------------------------------------------ 布局 */
 
-export function Screen({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
+export function Screen({ children, style, bottomInset = false }: { children: ReactNode; style?: StyleProp<ViewStyle>; bottomInset?: boolean }) {
   const { theme } = useTheme();
   return (
-    <SafeAreaView edges={["top", "left", "right"]} style={[styles.screen, { backgroundColor: theme.bg }, style]}>
+    <SafeAreaView edges={bottomInset ? ["top", "left", "right", "bottom"] : ["top", "left", "right"]} style={[styles.screen, { backgroundColor: theme.bg }, style]}>
       {children}
     </SafeAreaView>
   );
@@ -342,18 +369,18 @@ export function Button({
       case "primary":
         return { bg: theme.accent, fg: theme.accentContrast, border: theme.accent };
       case "secondary":
-        return { bg: theme.bg, fg: theme.text, border: theme.borderStrong };
+        return { bg: theme.accentSoft, fg: theme.accent, border: theme.accentSoft };
       case "danger":
         return { bg: theme.redBg, fg: theme.red, border: theme.redBg };
       case "success":
-        return { bg: theme.green, fg: "#ffffff", border: theme.green };
+        return { bg: theme.green, fg: theme.mode === "dark" ? theme.bg : "#ffffff", border: theme.green };
       default:
         return { bg: "transparent", fg: theme.textSecondary, border: "transparent" };
     }
   })();
 
-  const minHeight = size === "sm" ? 44 : size === "lg" ? 50 : 44;
-  const iconSize = size === "sm" ? 14 : 17;
+  const minHeight = size === "lg" ? 54 : size === "sm" ? 44 : 48;
+  const iconSize = size === "sm" ? 16 : size === "lg" ? 21 : 18;
   const inactive = disabled || loading;
 
   return (
@@ -368,6 +395,7 @@ export function Button({
       style={[
         styles.button,
         {
+          borderRadius: ios || size === "lg" ? radius.pill : 16,
           minHeight,
           paddingVertical: spacing.s,
           paddingHorizontal: size === "sm" ? spacing.m : spacing.l,
@@ -380,7 +408,7 @@ export function Button({
     >
       {loading ? <ActivityIndicator size="small" color={palette.fg} /> : null}
       {!loading && Icon ? <Icon size={iconSize} color={palette.fg} strokeWidth={2} /> : null}
-      <Text style={[styles.buttonLabel, { color: palette.fg, fontSize: size === "sm" ? 13 : 15 }]}>
+      <Text style={[styles.buttonLabel, { color: palette.fg, fontSize: size === "sm" ? 13 : size === "lg" ? 16 : 15 }]}>
         {label}
       </Text>
     </PressableScale>
@@ -435,6 +463,7 @@ export function Field({
   const input = (
     <TextInput
       placeholderTextColor={theme.textSecondary}
+      selectionColor={ios ? theme.accent : undefined}
       underlineColorAndroid="transparent"
       accessibilityLabel={label}
       {...props}
@@ -450,8 +479,8 @@ export function Field({
         styles.fieldInput,
         {
           color: theme.text,
-          backgroundColor: theme.bgSubtle,
-          borderColor: error ? theme.red : focused ? theme.accent : "transparent",
+          backgroundColor: focused ? theme.bg : theme.bgSubtle,
+          borderColor: error ? theme.red : focused ? theme.accent : theme.border,
           borderWidth: 1
         },
         Icon ? styles.fieldInputWithIcon : null,
@@ -467,7 +496,7 @@ export function Field({
         <View style={styles.fieldIconWrap}>
           {input}
           <View style={styles.fieldIcon} pointerEvents="none">
-            <Icon size={17} color={focused ? theme.text : theme.textTertiary} strokeWidth={2} />
+            <Icon size={17} color={focused ? theme.accent : theme.textTertiary} strokeWidth={2} />
           </View>
         </View>
       ) : (
@@ -521,12 +550,14 @@ export function Banner({
 
 export function EmptyState({
   icon: Icon,
+  artwork,
   title,
   subtitle,
   actionLabel,
   onAction
 }: {
   icon: IconComponent;
+  artwork?: ReactNode;
   title: string;
   subtitle?: string;
   actionLabel?: string;
@@ -535,13 +566,14 @@ export function EmptyState({
   const { theme } = useTheme();
   return (
     <Appear style={styles.emptyState}>
-      <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft }]}>
-        <Icon size={26} color={theme.textSecondary} strokeWidth={1.8} />
-      </View>
+      {artwork ?? <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft }]}>
+        <Icon size={31} color={theme.accent} strokeWidth={1.75} />
+        <View style={[styles.emptyDot, { backgroundColor: theme.coral, borderColor: theme.bg }]} />
+      </View>}
       <Text style={[styles.emptyTitle, { color: theme.text }]}>{title}</Text>
-      {subtitle ? <Text style={[styles.emptySubtitle, { color: theme.textTertiary }]}>{subtitle}</Text> : null}
+      {subtitle ? <Text style={[styles.emptySubtitle, { color: theme.textSecondary }]}>{subtitle}</Text> : null}
       {actionLabel && onAction ? (
-        <Button label={actionLabel} onPress={onAction} variant="secondary" size="sm" style={styles.emptyAction} />
+        <Button label={actionLabel} onPress={onAction} style={styles.emptyAction} />
       ) : null}
     </Appear>
   );
@@ -551,8 +583,10 @@ export function EmptyState({
 export function Segmented<T extends string>({
   options,
   value,
-  onChange
+  onChange,
+  disabled = false
 }: {
+  disabled?: boolean;
   options: Array<{ value: T; label: string }>;
   value: T;
   onChange: (next: T) => void;
@@ -586,14 +620,14 @@ export function Segmented<T extends string>({
 
   return (
     <View
-      style={[styles.segmented, { backgroundColor: theme.bgActive }]}
+      style={[styles.segmented, { backgroundColor: theme.bgSubtle }]}
       onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
     >
       {thumbWidth > 0 ? (
         <Animated.View
           style={[
             styles.segmentThumb,
-            { width: thumbWidth, backgroundColor: theme.accent, transform: [{ translateX: thumbX }] }
+            { width: thumbWidth, backgroundColor: ios ? theme.bgElevated : theme.accent, transform: [{ translateX: thumbX }] }
           ]}
         />
       ) : null}
@@ -603,6 +637,7 @@ export function Segmented<T extends string>({
           <Pressable
             key={option.value}
             accessibilityRole="tab"
+            disabled={disabled}
             accessibilityLabel={option.label}
             accessibilityState={{ selected: active }}
             onPress={() => {
@@ -612,7 +647,7 @@ export function Segmented<T extends string>({
             style={styles.segmentItem}
           >
             <Text
-              style={[styles.segmentLabel, { color: active ? theme.accentContrast : theme.textSecondary }]}
+              style={[styles.segmentLabel, { color: active ? (ios ? theme.text : theme.accentContrast) : theme.textSecondary }]}
               numberOfLines={1}
             >
               {option.label}
@@ -627,18 +662,17 @@ export function Segmented<T extends string>({
 const SEGMENT_PAD = 3;
 const SEGMENT_GAP = 3;
 
-/** 底部抽屉：遮罩淡入 + 面板上滑，替代系统 slide 动画 */
+/** Long choices and forms dock above the keyboard. Short confirmations stay centered. */
 export function Sheet({
-  visible,
-  onClose,
-  title,
-  right,
-  dismissible = true,
-  children
+  visible, onClose, onBack, onDismiss, title, right, art, centered = false, dismissible = true, children
 }: {
   visible: boolean;
   onClose: () => void;
+  onBack?: () => void;
+  onDismiss?: () => void;
   title: string;
+  art: Spot;
+  centered?: boolean;
   right?: ReactNode;
   dismissible?: boolean;
   children: ReactNode;
@@ -647,23 +681,56 @@ export function Sheet({
   const insets = useSafeAreaInsets();
   const reduced = useReducedMotion();
   const close = () => { if (visible && dismissible) onClose(); };
-  const progress = useRef(new Animated.Value(0)).current;
+  const back = () => { if (visible && dismissible) (onBack ?? onClose)(); };
+  const [progress] = useState(() => new Animated.Value(0));
   const [mounted, setMounted] = useState(visible);
-  // Modal 里的抽屉不会自动躲开键盘：iOS 需要按键盘高度把面板顶上去
   const keyboard = useSheetKeyboardLayout({ enabled: mounted && visible, insetsBottom: insets.bottom, insetsTop: insets.top });
-  const liftProgress = useRef(new Animated.Value(0)).current;
+  const [lift] = useState(() => new Animated.Value(0));
+  const [drag] = useState(() => new Animated.Value(0));
+  const gesture = useRef({ enabled: false, close, reduced });
+  gesture.current = { enabled: visible && dismissible && !centered, close, reduced };
 
+  // Only the heading accepts a swipe. Lists can scroll without moving the dialog.
+  const [handle] = useState(() => {
+    const reset = () => {
+      if (gesture.current.reduced) drag.setValue(0);
+      else Animated.spring(drag, { toValue: 0, bounciness: 2, speed: 30, useNativeDriver: true }).start();
+    };
+    return PanResponder.create({
+      onMoveShouldSetPanResponder: (_, { dy, dx }) => gesture.current.enabled && dy > 7 && dy > Math.abs(dx),
+      onPanResponderMove: (_, { dy }) => {
+        if (gesture.current.enabled && !gesture.current.reduced) drag.setValue(Math.max(0, dy));
+      },
+      onPanResponderRelease: (_, { dy, vy }) => {
+        if (gesture.current.enabled && (dy > 82 || (dy > 30 && vy > 0.8))) gesture.current.close();
+        else reset();
+      },
+      onPanResponderTerminate: reset
+    });
+  });
   useEffect(() => {
-    const animation = Animated.timing(liftProgress, {
-      toValue: keyboard.lift,
-      duration: reduced ? 0 : keyboard.lift > 0 ? 220 : 180,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true
+    if (visible) drag.setValue(0);
+    return () => drag.stopAnimation();
+  }, [drag, visible, dismissible, centered]);
+  useEffect(() => {
+    if (!visible) return;
+    if (reduced) { lift.setValue(keyboard.lift); return; }
+    const animation = Animated.timing(lift, {
+      toValue: keyboard.lift, duration: keyboard.lift > 0 ? 220 : 150,
+      easing: Easing.out(Easing.cubic), useNativeDriver: true
     });
     animation.start();
     return () => animation.stop();
-  }, [keyboard.lift, liftProgress, reduced]);
+  }, [keyboard.lift, lift, reduced, visible]);
 
+  // A parent can clear its selection immediately. Keep only the last committed
+  // presentation during dismissal so the outgoing surface never flashes blank.
+  const frame = { children, title, art, right, centered, dismissible, onBack, keyboard };
+  const last = useRef<typeof frame | null>(null);
+  useLayoutEffect(() => {
+    if (visible) last.current = frame;
+    else if (!mounted) last.current = null;
+  });
   useEffect(() => {
     if (reduced) {
       progress.setValue(visible ? 1 : 0);
@@ -671,10 +738,11 @@ export function Sheet({
       return;
     }
     if (visible) setMounted(true);
-    const animation = Animated.timing(progress, {
-      toValue: visible ? 1 : 0,
-      duration: visible ? motion.base : motion.fast,
-      easing: visible ? Easing.out(Easing.cubic) : Easing.in(Easing.cubic),
+    const animation = ios && visible ? Animated.spring(progress, {
+      toValue: 1, speed: 26, bounciness: 2, overshootClamping: true, useNativeDriver: true
+    }) : Animated.timing(progress, {
+      toValue: visible ? 1 : 0, duration: visible ? 285 : 175,
+      easing: visible ? Easing.bezier(.18, .88, .22, 1) : Easing.in(Easing.quad),
       useNativeDriver: true
     });
     animation.start(({ finished }) => {
@@ -683,58 +751,65 @@ export function Sheet({
     return () => animation.stop();
   }, [progress, reduced, visible]);
 
-  if (!mounted) return null;
-
-  const slideY = progress.interpolate({ inputRange: [0, 1], outputRange: [24, 0] });
-  const liftY = Animated.multiply(liftProgress, -1);
-
+  // Keep the native Modal component alive until UIKit emits onDismiss.
+  const presented = mounted && (visible || !reduced);
+  if (!presented && !(ios && onDismiss)) return null;
+  const scene = visible ? frame : last.current ?? frame;
+  const modal = scene.centered;
+  const tight = scene.keyboard.maxHeight < 315;
+  const inset = ios && !modal && scene.keyboard.lift === 0 && insets.bottom > 0 ? 0 : 8;
+  const dim = ios && !modal ? Animated.multiply(progress, drag.interpolate({
+    inputRange: [0, 230], outputRange: [1, .25], extrapolate: "clamp"
+  })) : progress;
+  const slide = progress.interpolate({ inputRange: [0, 1], outputRange: [modal ? 12 : ios ? 180 : 104, 0] });
+  const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [modal ? .92 : .985, 1] });
+  // The center of the usable area moves by half the keyboard height.
+  const translateY = Animated.subtract(Animated.add(slide, drag), modal ? Animated.multiply(lift, 0.5) : lift);
   return (
-    <Modal transparent visible animationType="none" onRequestClose={close}>
-      <View style={styles.sheetRoot}>
-        <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay, opacity: progress }]}>
-          <Pressable accessible={false} importantForAccessibility="no" style={StyleSheet.absoluteFill} onPress={close} />
+    <Modal transparent visible={presented} animationType="none" onRequestClose={back} onDismiss={onDismiss}>
+      <View style={[styles.sheetRoot, { justifyContent: modal ? "center" : "flex-end",
+        paddingLeft: insets.left + (modal ? 20 : inset), paddingRight: insets.right + (modal ? 20 : inset) }]}>
+        <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay, opacity: dim }]}>
+          <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={close} />
         </Animated.View>
         <Animated.View
           accessibilityViewIsModal
-          onAccessibilityEscape={close}
+          onAccessibilityEscape={back}
           pointerEvents={visible ? "auto" : "none"}
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: theme.bgElevated,
-              borderTopColor: theme.border,
-              opacity: progress,
-              paddingBottom: keyboard.paddingBottom,
-              maxHeight: keyboard.maxHeight,
-              transform: [{ translateY: Animated.add(slideY, liftY) }]
-            }
-          ]}
+          style={[styles.sheet, {
+            backgroundColor: theme.bgElevated, borderColor: theme.border,
+            maxWidth: modal ? (ios ? 355 : 430) : 600, maxHeight: Math.max(1, scene.keyboard.maxHeight - 8),
+            marginBottom: modal ? 0 : inset,
+            ...(ios && { borderCurve: "continuous", borderRadius: modal ? 31 : 34, borderWidth: 0 }),
+            paddingBottom: modal ? 4 : Math.max(0, scene.keyboard.paddingBottom - 12),
+            opacity: progress, transform: [{ translateY }, { scale }]
+          }]}
         >
-          <View style={styles.grabberWrap} accessible={false}>
-            <View style={[styles.grabber, { backgroundColor: theme.borderStrong }]} />
-          </View>
-          <View style={styles.sheetHeader}>
-            <Text accessibilityRole="header" style={[styles.sheetTitle, { color: theme.text }]}>{title}</Text>
-            <View style={styles.headerRight}>
-              {right}
-              {dismissible ? <IconButton icon={X} label="关闭" onPress={close} variant="bare" /> : null}
+          <View {...handle.panHandlers}>
+            {!modal && !tight ? <View style={styles.grabberWrap} accessible={false}>
+              <View style={[styles.grabber, { backgroundColor: scene.dismissible ? theme.borderStrong : "transparent" }]} />
+            </View> : null}
+            <View style={[styles.sheetHeader, modal && styles.dialogHeader, tight && styles.shortHeader]}>
+              {scene.onBack && !modal ? <IconButton icon={ChevronLeft} label="返回上一步" onPress={back} disabled={!scene.dismissible} /> : null}
+              {!tight && (modal || !scene.onBack) ? <Appear key={scene.art} offset={6}>
+                <SpotArt kind={scene.art} size={modal ? 84 : 53} />
+              </Appear> : null}
+              <Text accessibilityRole="header" style={[styles.sheetTitle, modal ? styles.dialogTitle : styles.flexTitle,
+                { color: theme.text }]}>{scene.title}</Text>
+              <View style={[styles.headerRight, modal && styles.dialogClose]}>
+                {scene.right}
+                {scene.dismissible ? <PressableScale accessibilityLabel="关闭" onPress={close} style={styles.iconButton}>
+                  <View style={[styles.closeDisc, { backgroundColor: theme.bgSubtle }]}>
+                    <X size={17} color={theme.textSecondary} strokeWidth={2.3} />
+                  </View>
+                </PressableScale> : null}
+              </View>
             </View>
           </View>
-          {children}
+          <Appear key={scene.art} offset={7} style={styles.sheetContent}>{scene.children}</Appear>
         </Animated.View>
       </View>
     </Modal>
-  );
-}
-
-/** 应用徽标：与桌面端一致的 ocira 图标，用于登录页与空状态 */
-export function AppMark({ size = 56 }: { size?: number }) {
-  return (
-    <Image
-      source={require("../../assets/icon.png")}
-      accessibilityLabel="ocira"
-      style={{ width: size, height: size, borderRadius: Math.round(size * 0.24) }}
-    />
   );
 }
 
@@ -746,7 +821,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     gap: spacing.s,
-    borderRadius: radius.m,
     borderWidth: StyleSheet.hairlineWidth
   },
   buttonLabel: { fontWeight: "600", letterSpacing: 0.1, flexShrink: 1, textAlign: "center" },
@@ -761,13 +835,13 @@ const styles = StyleSheet.create({
   fieldIconWrap: { position: "relative" },
   fieldIcon: { position: "absolute", left: spacing.m, top: 0, bottom: 0, justifyContent: "center", zIndex: 1 },
   fieldInputWithIcon: { paddingLeft: spacing.m + 26 },
-  fieldLabel: { ...typeScale.caption, fontWeight: "600" },
+  fieldLabel: { ...typeScale.footnote, fontWeight: "600" },
   fieldInput: {
-    minHeight: 46,
+    minHeight: 52,
     borderRadius: radius.m,
     paddingHorizontal: spacing.m,
     paddingVertical: spacing.s,
-    fontSize: 15
+    fontSize: 16
   },
   fieldInputMultiline: { minHeight: 96, textAlignVertical: "top" },
   fieldHint: { ...typeScale.caption, fontWeight: "400" },
@@ -794,19 +868,20 @@ const styles = StyleSheet.create({
   emptyState: {
     alignItems: "center",
     gap: spacing.s,
-    paddingVertical: 56,
+    paddingVertical: 36,
     paddingHorizontal: spacing.xl
   },
+  emptyDot: { position: "absolute", width: 18, height: 18, borderRadius: 9, borderWidth: 3, top: -2, right: 0 },
   emptyIcon: {
-    width: 60,
-    height: 60,
+    width: 72,
+    height: 72,
     borderRadius: radius.xl,
     alignItems: "center",
     justifyContent: "center",
     marginBottom: spacing.s
   },
-  emptyTitle: { ...typeScale.headline },
-  emptySubtitle: { ...typeScale.footnote, textAlign: "center", lineHeight: 19 },
+  emptyTitle: { ...typeScale.title, textAlign: "center" },
+  emptySubtitle: { ...typeScale.callout, textAlign: "center", maxWidth: 300, lineHeight: 22 },
   emptyAction: { marginTop: spacing.m },
   segmented: {
     flexDirection: "row",
@@ -818,43 +893,37 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: SEGMENT_PAD,
     left: SEGMENT_PAD,
-    height: 32,
+    height: ios ? 37 : 44,
+    ...(ios && { shadowOpacity: .12, shadowColor: "#171626", shadowOffset: { width: 0, height: 1 }, shadowRadius: 3 }),
     borderRadius: radius.s
   },
   segmentItem: {
     flex: 1,
-    height: 32,
+    height: ios ? 37 : 44,
     alignItems: "center",
     justifyContent: "center",
     borderRadius: radius.s
   },
   segmentLabel: { fontSize: 13, fontWeight: "600" },
-  sheetRoot: { flex: 1, justifyContent: "flex-end" },
+  sheetRoot: { flex: 1 },
   sheet: {
-    borderTopLeftRadius: radius.xl,
-    borderTopRightRadius: radius.xl,
-    borderTopWidth: StyleSheet.hairlineWidth
+    alignSelf: "center", width: "100%", borderRadius: 28,
+    borderWidth: StyleSheet.hairlineWidth, overflow: "hidden"
   },
-  grabberWrap: {
-    alignItems: "center",
-    paddingTop: spacing.s + 2,
-    paddingBottom: 2
-  },
-  grabber: {
-    width: 36,
-    height: 4,
-    borderRadius: radius.pill
-  },
+  sheetContent: { flexShrink: 1, minHeight: 0 },
+  grabberWrap: { alignItems: "center", paddingTop: 9, paddingBottom: 3 },
+  grabber: { width: 38, height: 4, borderRadius: radius.pill },
   sheetHeader: {
-    flexShrink: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s,
-    paddingHorizontal: spacing.l,
-    paddingTop: spacing.s,
-    paddingBottom: spacing.s
+    flexShrink: 0, flexDirection: "row", alignItems: "center", gap: spacing.s,
+    paddingLeft: spacing.l, paddingRight: spacing.s, paddingVertical: 10
   },
-  sheetTitle: { flex: 1, ...typeScale.headline },
+  shortHeader: { paddingVertical: 2, minHeight: 48 },
+  dialogHeader: { flexDirection: "column", paddingTop: 18, paddingHorizontal: 42, gap: 6, paddingBottom: 14 },
+  dialogTitle: { textAlign: "center" },
+  flexTitle: { flex: 1 },
+  dialogClose: { position: "absolute", top: 7, right: 7 },
+  closeDisc: { width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center" },
+  sheetTitle: { fontSize: 20, lineHeight: 27, fontWeight: "700" },
   typingDots: { flexDirection: "row", alignItems: "center", gap: 5, height: 18 },
   typingDot: { width: 6, height: 6, borderRadius: 3 }
 });

@@ -1,6 +1,6 @@
-import path from "node:path";
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { WebSocket } from "ws";
-import { ChatSendInputSchema, type ChatMessageView } from "@myagent/protocol-sdk";
+import { ChatTurnTarget, ChatSendInputSchema, type ChatMessageView } from "@myagent/protocol-sdk";
 import { NamedAgentRuntime } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -26,11 +26,10 @@ export class ChatRpc {
     [...this.activeChats.values()].some((chat) => chat.sessionId === sessionId));
 
   chatSessionForTurn(sessionId?: string, botId?: string) {
-    if (!sessionId) return undefined;
+    if (sessionId === undefined) return undefined;
     const session = daemonDb.getChatSession(sessionId);
     if (!session) {
-      if (botId) throw new Error("Bot 会话不存在");
-      return undefined;
+      throw new Error(botId ? "Bot 会话不存在" : "会话不存在或已删除，请刷新后重新选择会话");
     }
     if (session.botId !== (botId ?? null)) throw new Error("该会话属于其他对话");
     if (session.groupId && (!botId || !daemonDb.getGroup(session.groupId) || !daemonDb.listGroupMembers(session.groupId).includes(botId))) {
@@ -70,8 +69,19 @@ export class ChatRpc {
       });
       reply(result);
     }),
-    "chat.send": async ({ params, ws, reply }) => {
-      await new TurnTiming().run(() => this.services.chatTurns.acceptChatTurn(ws, reply, ChatSendInputSchema.parse(params)));
+    "chat.editMessage": async ({ params, ws, reply, clientOwner }) => {
+      const target = ChatTurnTarget.parse(params);
+      this.namedAgents.assertOwns(target.sessionId, clientOwner());
+      this.assertChatIdle(target.sessionId);
+      daemonDb.checkChatTarget(target, true);
+      const input = ChatSendInputSchema.parse(params);
+      if (input.retry || input.messages.length !== 1 || input.messages[0].role !== "user") {
+        throw new Error("编辑仅支持替换一条用户消息");
+      }
+      await new TurnTiming().run(() => this.services.chatTurns.acceptChatTurn(ws, reply, input, target));
+    },
+    "chat.send": async ({ params, ws, reply, admission }) => {
+      await new TurnTiming().run(() => this.services.chatTurns.acceptChatTurn(ws, reply, ChatSendInputSchema.parse(params), undefined, admission));
     },
     "chat.cancel": ({ params, ws, reply }) => {
       const chat = this.activeChats.get(String(params.chatId));
@@ -79,11 +89,13 @@ export class ChatRpc {
       if (owned) chat.controller.abort();
       reply({ cancelled: owned });
     },
-    "chat.sessions": ({ params, remote, clientOwner, reply }) => {
+    "chat.sessions": ({ params, remote, pairingId, clientOwner, reply }) => {
       const limit = Number(params.limit || 100);
       const botId = typeof params.botId === "string" && params.botId ? params.botId : null;
       const owner = clientOwner();
-      let sessions = params.archived ? daemonDb.listArchivedChatSessions(limit, botId, owner) : daemonDb.listChatSessions(limit, botId, owner);
+      const list = params.archived ? daemonDb.listArchivedChatSessions : daemonDb.listChatSessions;
+      const policy = remote ? new RemotePolicy(undefined, pairingId) : undefined;
+      let sessions = list(limit, botId, owner, policy ? row => policy.chat(row.id) : undefined);
       if (remote) {
         sessions = sessions.map(({ botName: _botName, projectPath: _projectPath, ...session }) => session);
       }
@@ -113,7 +125,9 @@ export class ChatRpc {
       }
       const owner = clientOwner();
       this.namedAgents.assertOwns(sessionId, owner);
-      const rows = daemonDb.getChatMessages(sessionId, Number(params.limit || 200), owner);
+      const policy = remote ? new RemotePolicy() : undefined;
+      const rows = daemonDb.getChatMessages(sessionId, Number(params.limit || 200), owner)
+        .filter(row => !policy || !row.taskId || policy.taskId(row.taskId));
       const agentRuns = owner && rows.length ? daemonDb.namedAgentMessages(sessionId, owner, rows[0].id) : undefined;
       const waiting = rows.some((row) => row.taskId) ? this.services.tasks.approvals.pendingTaskIds() : undefined;
       const messages: ChatMessageView[] = rows.map(({ taskId, images, attachmentIds, artifactIds, ...message }) => ({
@@ -159,23 +173,14 @@ export class ChatRpc {
     },
     "chat.recallMessage": ({ params, clientOwner, reply }) => {
       const sessionId = String(params.sessionId || "");
-      const messageId = Number(params.messageId);
-      if (!sessionId || !Number.isInteger(messageId) || messageId <= 0) {
-        throw new Error("缺少合法的 sessionId 或 messageId");
-      }
+      if (params.forEdit) throw new Error("请使用新版编辑消息功能，原对话未改动");
       this.namedAgents.assertOwns(sessionId, clientOwner());
-      if (this.namedAgents.busy(sessionId)) throw new Error("请先等待或取消此会话的智能体任务");
+      this.assertChatIdle(sessionId);
+      const target = ChatTurnTarget.parse(params);
       const existing = daemonDb.getChatSession(sessionId);
-      if (params.forEdit === true) {
-        if (!existing) throw new Error("会话不存在");
-        this.chatSessionForTurn(sessionId, existing.botId ?? undefined);
-        const bot = existing.botId ? daemonDb.getBot(existing.botId) : undefined;
-        if (existing.botId && !bot?.enabled) throw new Error("Bot 已暂停或不存在，未改动原对话");
-        if (existing.projectPath && bot?.project_path && path.resolve(bot.project_path) !== existing.projectPath) {
-          throw new Error("Bot 已切换所属项目，请新建会话，原对话未改动");
-        }
-      }
-      const deleted = daemonDb.recallChatMessagesFrom(sessionId, messageId);
+      this.chatSessionForTurn(sessionId, existing?.botId ?? undefined);
+      const { deleted } = daemonDb.changeChatTurn(target);
+      const messageId = target.messageId;
       if (deleted > 0) {
         modelPool.clearContextSummaries();
         historySync.poke();

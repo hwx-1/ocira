@@ -1,13 +1,14 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { markNodeReady, nodeHandshakeBudget, pluginNodeExecutable, pluginNodeFlags } from "./executor.js";
 import fs from "node:fs";
 import path from "node:path";
 import {
   PLUGIN_IPC_PROTOCOL_VERSION,
+  PluginIpcRequestSchema,
   type PluginIpcRequest,
   type PluginIpcResponse,
   type PluginManifest
 } from "@myagent/protocol-sdk/plugin-kernel";
-import { buildPluginEnv } from "./broker.js";
+import { isolatedCodePath, spawnIsolatedPlugin } from "./isolation.js";
 import { LineProtocolParser, type PluginHostAdapter } from "./protocol.js";
 
 interface PendingCall {
@@ -21,12 +22,9 @@ export interface PluginProcessHostOptions {
   manifest: PluginManifest;
   entry: string;
   adapter: PluginHostAdapter;
-  nodeExecutable?: string;
-  /** 例如 tsx 的 --import loader；生产编译插件通常不需要。 */
-  nodeArgs?: string[];
-  cwd?: string;
-  /** 额外 Node 权限参数；测试可关闭以验证纯代理行为。 */
-  nodePermissionArgs?: string[];
+  capabilities?: string[];
+  /** Additional code directory for the embedded DSH adapter. Never a workspace. */
+  packageCode?: string;
   timeoutMs?: number;
   maxRestarts?: number;
   now?: () => number;
@@ -37,7 +35,7 @@ export interface PluginProcessHostOptions {
  * 子进程不会获得 Daemon 服务对象；崩溃由调用方决定是否重启。
  */
 export class PluginProcessHost {
-  private child?: ChildProcess;
+  private child?: ReturnType<typeof spawnIsolatedPlugin>;
   private pending = new Map<string, PendingCall>();
   private parser?: LineProtocolParser;
   private nextId = 1;
@@ -50,21 +48,24 @@ export class PluginProcessHost {
   constructor(private readonly options: PluginProcessHostOptions) {}
 
   public async start(): Promise<void> {
-    if (this.child && this.child.exitCode === null) return;
+    if (this.child && this.child.exitCode === null && this.child.signalCode === null) return;
     this.stopRequested = false;
-    const entry = path.resolve(this.options.entry);
-    if (!fs.existsSync(entry)) throw new Error(`插件入口不存在: ${entry}`);
-    const declaredEnv = this.options.manifest.permissions.find((p) => p.permission === "env.read")?.envKeys ?? [];
-    const permissionArgs = this.options.nodePermissionArgs ?? this.buildNodePermissionArgs();
-    this.child = spawn(this.options.nodeExecutable ?? process.execPath, [...(this.options.nodeArgs ?? []), ...permissionArgs, entry], {
-      cwd: this.options.cwd ?? path.dirname(entry),
-      env: buildPluginEnv(declaredEnv),
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-      detached: false
+    if (!fs.existsSync(this.options.entry)) throw new Error(`插件入口不存在: ${this.options.entry}`);
+    const entry = fs.realpathSync(this.options.entry);
+    const code = [path.dirname(entry)];
+    if (this.options.packageCode) code.push(fs.realpathSync(this.options.packageCode));
+    this.child = spawnIsolatedPlugin({
+      executable: pluginNodeExecutable(), code,
+      args: [...pluginNodeFlags(code), entry]
     });
     this.startedAt = Date.now();
     this.parser = new LineProtocolParser((message) => void this.onMessage(message));
+    const child = this.child;
+    this.parser.onProtocolError = reason => {
+      this.lastError = reason;
+      this.rejectAll(new Error(reason));
+      child.kill("SIGKILL");
+    };
     this.child.stdout?.on("data", (chunk) => this.parser?.push(chunk));
     let stderr = "";
     this.child.stderr?.on("data", (chunk) => {
@@ -72,6 +73,7 @@ export class PluginProcessHost {
     });
     this.child.on("exit", (code, signal) => {
       this.lastExitCode = code;
+      if (!this.stopRequested) this.lastError = `插件进程退出 (${code ?? signal})`;
       this.rejectAll(new Error(`插件进程退出 (${code ?? signal})${stderr ? `: ${stderr.slice(-500)}` : ""}`));
       this.options.adapter.onExit?.(code, signal);
     });
@@ -79,25 +81,53 @@ export class PluginProcessHost {
       this.lastError = error.message;
       this.rejectAll(error);
     });
-    await this.call("plugin.hello", {
-      protocol: PLUGIN_IPC_PROTOCOL_VERSION,
-      pluginId: this.options.pluginId,
-      manifest: this.options.manifest
-    }, this.options.timeoutMs ?? 10_000);
+    this.child.stdin?.on("error", error => this.rejectAll(error));
+    try {
+      const hello = await this.call("plugin.hello", {
+        protocol: PLUGIN_IPC_PROTOCOL_VERSION,
+        pluginId: this.options.pluginId,
+        capabilities: this.options.capabilities ?? [],
+        manifest: this.options.manifest
+      }, this.options.timeoutMs ?? nodeHandshakeBudget(10_000)) as { protocol?: number; ok?: boolean };
+      if (!hello?.ok || hello.protocol !== PLUGIN_IPC_PROTOCOL_VERSION) throw new Error("插件握手失败：协议不兼容");
+      markNodeReady();
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
+      await this.stop();
+      throw error;
+    }
   }
 
-  public call(method: string, params?: unknown, timeoutMs = 30_000): Promise<unknown> {
-    if (!this.child || this.child.exitCode !== null || !this.child.stdin?.writable) {
+  public codePath(file: string): string {
+    if (!this.child) throw new Error("插件进程未启动");
+    return isolatedCodePath(this.child, file);
+  }
+
+  public call(method: string, params?: unknown, timeoutMs = 30_000, correlationId?: string, signal?: AbortSignal): Promise<unknown> {
+    if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null || !this.child.stdin?.writable) {
       return Promise.reject(new Error("插件进程未运行"));
     }
     const id = `host-${this.nextId++}`;
-    const request: PluginIpcRequest = { protocol: PLUGIN_IPC_PROTOCOL_VERSION, id, method, params };
+    const request: PluginIpcRequest = { protocol: PLUGIN_IPC_PROTOCOL_VERSION, id, method, params, correlationId };
+    if (signal?.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
+      const abort = () => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(signal!.reason);
+      };
+      const cleanup = () => signal?.removeEventListener("abort", abort);
       const timer = setTimeout(() => {
+        cleanup();
         this.pending.delete(id);
         reject(new Error(`插件调用超时: ${method}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      signal?.addEventListener("abort", abort, { once: true });
+      this.pending.set(id, {
+        resolve: value => { cleanup(); resolve(value); },
+        reject: error => { cleanup(); reject(error); },
+        timer
+      });
       this.child!.stdin!.write(`${JSON.stringify(request)}\n`);
     });
   }
@@ -105,18 +135,19 @@ export class PluginProcessHost {
   public async stop(): Promise<void> {
     this.stopRequested = true;
     const child = this.child;
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode !== null || child.signalCode !== null || !child.pid) return;
     try {
       await this.call("plugin.shutdown", {}, 1000);
     } catch {
       // 无响应则直接终止。
     }
-    if (child.exitCode === null) child.kill("SIGTERM");
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGTERM");
     await Promise.race([
       new Promise<void>((resolve) => child.once("exit", () => resolve())),
       new Promise<void>((resolve) => setTimeout(resolve, 1500))
     ]);
-    if (child.exitCode === null) child.kill("SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     this.rejectAll(new Error("插件已停止"));
     this.child = undefined;
   }
@@ -128,7 +159,7 @@ export class PluginProcessHost {
       lastExitCode: this.lastExitCode,
       lastError: this.lastError,
       restartCount: this.restartCount,
-      running: Boolean(this.child && this.child.exitCode === null),
+      running: Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null),
       stopRequested: this.stopRequested
     };
   }
@@ -150,7 +181,12 @@ export class PluginProcessHost {
       return;
     }
     if (typeof value.method !== "string" || value.id === undefined) return;
-    const request = value as PluginIpcRequest;
+    const parsed = PluginIpcRequestSchema.safeParse(value);
+    if (!parsed.success) {
+      this.parser?.onProtocolError?.("插件请求格式错误");
+      return;
+    }
+    const request = parsed.data;
     let result: unknown;
     let error: PluginIpcResponse["error"];
     try {
@@ -182,23 +218,5 @@ export class PluginProcessHost {
       pending.reject(error);
     }
     this.pending.clear();
-  }
-
-  private buildNodePermissionArgs(): string[] {
-    const args: string[] = [];
-    const reads = new Set<string>([path.dirname(this.options.entry)]);
-    const writes = new Set<string>();
-    for (const permission of this.options.manifest.permissions) {
-      if (permission.permission === "file.read") for (const p of permission.paths ?? []) reads.add(p);
-      if (permission.permission === "file.write") for (const p of permission.paths ?? []) writes.add(p);
-    }
-    // Node 22 权限模型：allow-fs-read/write 必须与 --permission 同时使用。
-    args.push("--permission");
-    for (const root of reads) args.push("--allow-fs-read=" + root);
-    for (const root of writes) args.push("--allow-fs-write=" + root);
-    if (this.options.manifest.permissions.some((p) => p.permission === "process.spawn")) {
-      args.push("--allow-child-process");
-    }
-    return args;
   }
 }

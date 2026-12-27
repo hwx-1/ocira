@@ -11,10 +11,11 @@ interface ShellWorkspaceProps {
   tasks: TaskSummary[];
   /** 视图是否可见：不可见时不劫持快捷键（组件常驻挂载以保住 PTY 会话） */
   visible?: boolean;
+  onBack?: () => void;
 }
 
 /** 工作区：标签栏 + 分屏树（终端 / 编辑器 / 变更审阅）。所有标签常驻挂载，切标签不重启 pane */
-export function ShellWorkspace({ defaultCwd, connected, tasks, visible = true }: ShellWorkspaceProps) {
+export function ShellWorkspace({ onBack, defaultCwd, connected, tasks, visible = true }: ShellWorkspaceProps) {
   const tabs = useShell((state) => state.tabs);
   const activeTabId = useShell((state) => state.activeTabId);
   const openTab = useShell((state) => state.openTab);
@@ -43,17 +44,19 @@ export function ShellWorkspace({ defaultCwd, connected, tasks, visible = true }:
 
   return (
     <div className="flex h-full w-full min-h-0 flex-col bg-surface">
-      <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
+      <div className="oc-workspace-tabs flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
+        {onBack && <button type="button" className="oc-button oc-button--compact" onClick={onBack}>返回任务</button>}
         {tabs.map((tab) => (
           <div
             key={tab.id}
+            data-current={tab.id === activeTabId}
             onClick={() => setActiveTab(tab.id)}
             className={`group flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs ${
               tab.id === activeTabId ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
             }`}
           >
             {tab.title === "浏览器" ? <Globe size={12} /> : <TerminalIcon size={12} />}
-            <span className="max-w-[160px] truncate">{tab.title}</span>
+            <button type="button" aria-pressed={tab.id === activeTabId} className="max-w-[160px] truncate">{tab.title}</button>
             <button
               type="button"
               className="rounded p-0.5 opacity-0 hover:bg-hover group-hover:opacity-100"

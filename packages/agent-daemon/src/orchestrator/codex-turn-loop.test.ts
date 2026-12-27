@@ -326,7 +326,7 @@ describe("自动路由与依赖调度", () => {
     await engine.executeTask("t", "解释 pnpm 用法", "/tmp/isolated-worktree");
     expect(state.memories).toHaveBeenCalledOnce();
     expect(state.memories).toHaveBeenCalledWith(projectPath, undefined, { projectOnly: false, query: "解释 pnpm 用法" });
-    expect(state.stream.mock.calls[0][0].contextSources).toEqual([{ kind: "memory", text: expect.stringContaining("当前项目采用 pnpm") }]);
+    expect(state.stream.mock.calls[0][0].contextSources).toEqual([{ kind: "memory", block: expect.objectContaining({ scope: "project" }), text: expect.stringContaining("当前项目采用 pnpm"), assertActive: expect.any(Function) }]);
     expect(state.stream.mock.calls[0][0].system).not.toContain("当前项目采用 pnpm");
     expect(JSON.stringify(state.stream.mock.calls[0][0].messages)).not.toContain("当前项目采用 pnpm");
     expect(JSON.stringify(state.upsertDagNode.mock.calls)).not.toContain("当前项目采用 pnpm");
@@ -376,8 +376,8 @@ describe("自动路由与依赖调度", () => {
     expect(state.stream).toHaveBeenCalledOnce();
     const child = state.stream.mock.calls[0][0];
     expect(child.contextSources).toEqual([
-      { kind: "project-policy", text: expect.stringContaining("保留现有 API 设计") },
-      { kind: "memory", text: expect.stringContaining("vitest 只测试 src 目录") },
+      { kind: "project-policy", text: expect.stringContaining("保留现有 API 设计"), assertActive: expect.any(Function) },
+      { kind: "memory", block: expect.objectContaining({ scope: "project" }), text: expect.stringContaining("vitest 只测试 src 目录"), assertActive: expect.any(Function) },
       { kind: "project-policy", origin: "agents", text: "Rules in /tmp/isolated-worktree" }
     ]);
     expect(child.allowWrite).toBe(false);

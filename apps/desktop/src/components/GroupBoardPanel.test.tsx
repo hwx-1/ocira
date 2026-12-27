@@ -25,6 +25,17 @@ function render(tasks: GroupBoardTaskView[], disabled = false) {
 }
 
 describe("群任务板", () => {
+  it("按名称显示总控安排的多项前置交付，不提供重复认领入口", () => {
+    const html = render([
+      task("claimed", { id: "a", title: "前端实现", planSourceId: 8 }),
+      task("completed", { id: "b", title: "接口定义", planSourceId: 8 }),
+      task("waiting_dependency", { id: "c", planSourceId: 8, dependencyIds: ["a", "b"] })
+    ]);
+    expect(html).toContain("前置任务 · 前端实现、接口定义");
+    expect(html).toContain("已派发");
+    expect(html).not.toContain("让 Bot 认领并开工");
+  });
+
   it("空态只保留新建入口，按需打开编辑器", () => {
     const html = render([]);
     expect(html.match(/<button /g)).toHaveLength(1);

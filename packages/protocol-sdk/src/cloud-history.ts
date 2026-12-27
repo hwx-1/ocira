@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 /**
  * 三端云端历史契约（REST + Daemon 同步批次）。
  * 所有资源归属均以 accessToken 的 userId 为准；请求体不接受 userId。
@@ -41,6 +43,7 @@ export interface CloudHistoryMessage {
 }
 
 export interface CloudMessagePage {
+  historyRevision?: number;
   conversationId: string;
   messages: CloudHistoryMessage[];
   hasMore: boolean;
@@ -110,6 +113,7 @@ export interface CloudTaskDetail {
 }
 
 export interface CloudTaskEventPage {
+  historyRevision?: number;
   events: CloudTaskEventView[];
   hasMore: boolean;
   nextBeforeSeq: number | null;
@@ -212,7 +216,24 @@ export interface CloudTaskApprovalSyncInput {
   resolvedAt?: number | null;
 }
 
+const counter = z.number().int().safe().nonnegative();
+const identity = { seq: counter.positive(), localId: z.string().trim().min(1).max(160) };
+/** Stable local ranges, bounded at mutation time. No message content in the journal. */
+export const CloudHistoryChangeSchema = z.discriminatedUnion("kind", [
+  z.object({ ...identity, kind: z.literal("messages"), fromId: counter.positive(),
+    throughId: counter.positive(), resetTitle: z.boolean().optional(), keep: z.array(counter.positive()).max(500).optional() }),
+  z.object({ ...identity, kind: z.literal("rewrite"), fromRound: counter.positive(),
+    fromSeq: counter, throughSeq: counter, preserveOperations: z.boolean(),
+    resolveLegacyBoundary: z.boolean().optional(), approvalIds: z.array(z.string().min(1).max(160)).optional() }),
+  z.object({ ...identity, kind: z.literal("followUp"), followUpId: counter.positive() })
+]);
+export type CloudHistoryChange = z.infer<typeof CloudHistoryChangeSchema>;
+
 export interface CloudSyncBatchRequest {
+  /** Monotonic per user and installation. Changes are sent separately from append batches. */
+  historyRevision?: number;
+  previousRevision?: number;
+  historyChanges?: CloudHistoryChange[];
   installationId: string;
   deviceName?: string;
   platform?: string;
@@ -230,6 +251,7 @@ export interface CloudSyncBatchRequest {
 }
 
 export interface CloudSyncBatchResult {
+  historyRevision?: number;
   accepted: true;
   serverTime: number;
   conversations: number;

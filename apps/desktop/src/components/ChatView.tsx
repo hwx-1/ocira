@@ -13,9 +13,9 @@ import { availableDefault } from "../lib/model-preferences";
 import { ModelIcon, ProviderBrandIcon } from "./ModelIcon";
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, Archive, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
+  AlertCircle, Archive, ArrowLeft, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
   Folder, Paperclip, Loader2, MessageSquare, Network, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
-  Settings2, Sparkles, Square, Trash2, Undo2, X
+  Settings2, Sparkles, Square, Trash2, X
 } from "lucide-react";
 import {
   BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff,
@@ -48,12 +48,12 @@ import { composerControl } from "../lib/composer-control";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { AssistantReply } from "./thread/AssistantReply";
-import { CopyButton, Markdown } from "./thread/Markdown";
+import { Markdown } from "./thread/Markdown";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets, type GeneratedAssetView } from "../lib/generated-assets";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
-import { MessageEditor } from "./thread/MessageEditor";
+import { MessageControls } from "./thread/MessageControls";
 import { ReplyList } from "./thread/ReplyProgressRow";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
@@ -61,15 +61,19 @@ import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS,
   isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentCards, DocumentDraftChip } from "./thread/DocumentCards";
+import { OpenProjectActivity } from "./ProjectActivity";
 import { ThreadMemoryControls } from "./ThreadMemoryControls";
 
 const EMPTY_FILES: ComposerAttachment[] = [];
 
 interface ChatViewProps {
+  sessionRequest?: { id: string };
+  onSessionHandled?: () => void;
   chat: ReturnType<typeof useChat>;
   agentProfiles?: AgentProfiles;
   teamRequest?: { botId: string; sessionId: string | null } | null;
   onTeamRequestHandled?: () => void;
+  onOpenTeam?: (botId: string) => void;
   models: LogicalModel[];
   /** 任务模型池：用来判断哪些逻辑模型还没配通道（待激活） */
   taskModels?: TaskModelOption[] | null;
@@ -101,7 +105,7 @@ interface BotChatProps extends Omit<ChatViewProps, "chat"> {
   autoKickoff?: boolean;
   onKickoffConsumed?: () => void;
   onManage: () => void;
-  onOpenTask: (taskId: string) => void;
+  onOpenTask: (taskId: string, sessionId?: string) => void;
   onUpdateBotModel?: (botId: string, preferredModelId: string | null, reasoningEffort: ReasoningEffort) => Promise<void> | void;
   onRunAutomation?: (automationId: string) => Promise<void> | void;
 }
@@ -139,6 +143,8 @@ export function BotChatView(props: BotChatProps) {
   return (
     <ChatView
       chat={chat}
+      sessionRequest={props.sessionRequest}
+      onSessionHandled={props.onSessionHandled}
       models={props.models}
       taskModels={props.taskModels}
       bots={props.bots}
@@ -154,6 +160,7 @@ export function BotChatView(props: BotChatProps) {
       renderExecution={props.renderExecution}
       executionTasks={props.executionTasks}
       permissions={props.permissions}
+      onOpenTeam={props.onOpenTeam}
       botChat={props}
     />
   );
@@ -166,23 +173,25 @@ const ICON_BTN =
 const ChatMessageItem = React.memo(function ChatMessageItem({
   message,
   streaming,
-  botId,
+  member,
   projectPath,
+  tailId,
+  retryText,
   onEdit,
   onRecall
 }: {
   message: ChatMessageView;
   streaming: boolean;
-  botId?: string;
+  member?: BotInfo;
   /** 当前项目目录：AI 生成素材的落盘清单一律按它解析成可打开 / 可预览的卡片 */
   projectPath?: string;
+  tailId?: number;
+  retryText?: string;
   onEdit?: (message: ChatMessageView, newText: string, images: string[]) => Promise<boolean>;
   onRecall?: (messageId: number) => Promise<boolean>;
 }) {
   const { lang } = useI18n();
-  const [editing, setEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState(message.content);
-  const [busy, setBusy] = useState(false);
+  const botId = member?.id;
   const typing = message.role === "assistant" && message.id === -1 && streaming;
   const parsed = React.useMemo(
     () => (botId && message.role === "assistant" && !typing ? extractBotActionProposals(message.content) : null),
@@ -215,17 +224,6 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
   }
 
   if (message.role === "user") {
-    const commitEdit = async () => {
-      const next = editDraft.trim();
-      if (!next || !onEdit) return;
-      setBusy(true);
-      try {
-        if (await onEdit(message, next, message.images ?? [])) setEditing(false);
-      } finally {
-        setBusy(false);
-      }
-    };
-
     return (
       <div className="group/user flex w-full flex-col items-end gap-1.5">
         {message.images && message.images.length > 0 && (
@@ -236,66 +234,27 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           </div>
         )}
         <DocumentCards files={message.attachments ?? []} alignEnd />
-        {editing ? (
-          <MessageEditor
-            value={editDraft}
-            onChange={setEditDraft}
-            onCancel={() => setEditing(false)}
-            onSave={() => void commitEdit()}
-            busy={busy}
-            saveLabel="保存并重发"
-            hint="保存后将从这条消息重新生成，后续回复会被覆盖"
-          />
-        ) : (
-          <>
-            {shown && (
-              <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
-                {shown}
-              </div>
-            )}
-            <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100">
-              {shown && <CopyButton text={shown} className="h-6 px-1.5" label="复制" />}
-              {onEdit && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setEditDraft(message.content);
-                    setEditing(true);
-                  }}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-                  title="编辑并覆盖后续对话"
-                >
-                  <Pencil size={12} />
-                  <span>编辑</span>
-                </button>
-              )}
-              {onRecall && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void onRecall(message.id)}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-red"
-                  title="撤回此条消息及后续回复"
-                >
-                  <Undo2 size={12} />
-                  <span>撤回</span>
-                </button>
-              )}
-            </div>
-          </>
-        )}
+        <MessageControls text={shown} retryText={retryText} version={JSON.stringify([message.sessionId, message.id, tailId])}
+          editTitle="编辑并覆盖后续对话" recallTitle="撤回此条消息及后续回复"
+          hint="重新回答成功后替换本轮和后续回复。已执行的操作会保留"
+          onEdit={onEdit && (text => onEdit(message, text, message.images ?? []))}
+          onRecall={onRecall && (() => onRecall(message.id))}>
+          {shown && <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+            {shown}
+          </div>}
+        </MessageControls>
       </div>
     );
   }
 
-  return (
+  const reply = (
     <AssistantReply
       body={shown}
       artifacts={typing ? undefined : message.artifacts}
       bodyRef={getReplyTimingRef(message)}
       state={typing ? "streaming" : "final"}
-      copyText={finalText}
+      copyText={shown}
+      shareProject={message.id > 0 ? projectPath : undefined}
       codeCursor
       actions={botId && parsed && parsed.proposals.length > 0
         ? <BotActionCards botId={botId} proposals={parsed.proposals} />
@@ -313,6 +272,14 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
       ) : null}
     </AssistantReply>
   );
+  if (!member) return reply;
+  return <div className="min-w-0">
+    <div className="mb-2 flex items-center gap-2 text-[13px] font-medium">
+      <BotAvatar avatar={member.avatar} size="sm" animated={false} />
+      <span className="truncate">{member.name}</span>
+    </div>
+    {reply}
+  </div>;
 });
 
 function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, artifacts = [] }: {
@@ -364,7 +331,7 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, art
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks, permissions: permissionsFor }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, onTeamRequestHandled, onOpenTeam, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks, permissions: permissionsFor }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -459,6 +426,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
     : chat.activeId ? (chat.activeProjectPath ?? "") : newChatProject;
   const botScopeConflict = chatProjectMismatch(chat.activeProjectPath, bot?.projectPath);
   const working = chat.streaming || chat.dispatching;
+  const protectedThrough = chat.messages.reduce((id, row) => row.task || row.agentRun ? row.id : id, 0);
   // 流式回复期间仍允许普通对话输入并自动进入等待发送队列，不锁死输入框
   const composerDisabled = disabled || chat.dispatching || (taskMode && chat.streaming) || switchingModel || chat.loadingHistory || bot?.enabled === false;
 
@@ -472,12 +440,24 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
   const viewingCloudId = cloud.selectedId;
   const viewingCloud = viewingCloudId ? cloud.allItems.find((item) => item.id === viewingCloudId) : null;
   const showingCloud = Boolean(viewingCloudId);
+  useEffect(() => {
+    if (!sessionRequest || !visible || disabled) return;
+    if (working || chat.queuedMessages.length) {
+      window.alert("当前会话仍在回复或有待发送消息，请完成后再切换。");
+    } else {
+      if (showingCloud) cloud.closeConversation();
+      setTaskMode(false);
+      if (chat.activeId !== sessionRequest.id) chat.selectSession(sessionRequest.id);
+    }
+    onSessionHandled?.();
+  }, [sessionRequest, visible, disabled, working, chat.selectSession, chat.queuedMessages.length, showingCloud, cloud.closeConversation, onSessionHandled]);
   const memoryControl = !showingCloud && visible && chat.activeId
     ? <ThreadMemoryControls target={{ kind: "chat", id: chat.activeId }} disabled={disabled} /> : null;
   const agentMode = Boolean(!bot && !showingCloud && agentProfiles);
+  const botsById = React.useMemo(() => new Map(bots.map(item => [item.id, item])), [bots]);
   const address = agentMode ? parseAgentAddress(draft, bots) : null;
   const targeted = agentMode && Boolean(agentId || address);
-  const targetAgent = agentId ? bots.find(item => item.id === agentId) : address?.bot;
+  const targetAgent = agentId ? botsById.get(agentId) : address?.bot;
   const agentPrompt = (address?.prompt ?? draft).trim();
   const agentRuns = React.useMemo(() => chat.messages.flatMap(row =>
     row.agentRun && row.sessionId === chat.activeId && row.agentRun.sessionId === chat.activeId &&
@@ -631,7 +611,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
     agentMode ? bots.filter(item => agentAvailable(item, assetProjectPath)) : bots, summonTrigger.query) : [];
   const summonCount = summonTrigger?.trigger === "/" ? summonSkills.length : summonBots.length;
   const boundExpert = !bot && boundExpertId ? experts.find((x) => x.id === boundExpertId) : undefined;
-  const turnBot = turnBotId ? bots.find((x) => x.id === turnBotId) : undefined;
+  const turnBot = turnBotId ? botsById.get(turnBotId) : undefined;
   const turnSkills = turnSkillIds
     .map((id) => skills.find((s) => s.id === id))
     .filter((s): s is LocalSkillView => Boolean(s));
@@ -788,6 +768,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
   const isOnlyKickoffFailed = Boolean(bot) && !working && chat.messages.length > 0 &&
     chat.messages.every((m) => m.role === "user" && isBotCreatedKickoff(m.content));
   const showWelcome = !showingCloud && (chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory;
+  const welcomeMember = bot ?? (agentMode ? targetAgent : undefined);
   const welcomeRole = useBotFile(showWelcome ? bot?.id : undefined, "SOUL.md");
   const kickoffError = isOnlyKickoffFailed
     ? chat.error || (isEn ? "No reply yet. Retry the first message." : "首次对话尚未收到回复，可以重试。")
@@ -1003,15 +984,20 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
 
       <div className="flex min-w-0 flex-1 flex-col">
         {botChat && bot && (
-          <header className="flex h-[48px] shrink-0 items-center gap-2 px-3.5">
-            {/* Orca 风格会话胶囊 + 历史会话切换 + 新建聊天 */}
-            <div className="relative flex items-center gap-1">
+          <header className="flex h-[58px] shrink-0 items-center gap-2 border-b border-line px-3.5">
+            {onOpenTeam && <button type="button" className="oc-button oc-button--icon" title={t("nav.experts")}
+              aria-label={t("nav.experts")} onClick={() => onOpenTeam(bot.id)}><ArrowLeft size={16} /></button>}
+            <BotAvatar avatar={bot.avatar} size="md" />
+            <strong className="max-w-[25%] truncate text-sm">{bot.name}</strong>
+            {bot.enabled && <span className="hidden shrink-0 items-center gap-1.5 text-xs text-green min-[1024px]:inline-flex">
+              <span className="size-1.5 rounded-full bg-green" />{t("expertLibrary.enabled")}
+            </span>}
+            <div className="relative flex min-w-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => setSessionsOpen((v) => !v)}
                 className="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-[12px] font-medium text-fg transition-colors hover:bg-hover"
               >
-                <BotAvatar avatar={bot.avatar} size="xs" />
                 <span className="truncate">{activeSessionTitle}</span>
                 {chat.sessions.length > 0 && <ChevronDown size={12} className="shrink-0 text-fg-faint" />}
               </button>
@@ -1087,6 +1073,10 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
             </div>
 
             <div className="flex-1" />
+            {assetProjectPath && <span className="hidden min-w-0 max-w-[22%] items-center gap-1.5 text-xs text-fg-muted min-[940px]:inline-flex">
+              <Folder size={14} className="shrink-0" />
+              <span className="truncate">{botChat.projects.find(item => item.path === assetProjectPath)?.name || baseName(assetProjectPath)}</span>
+            </span>}
             {!bot.enabled && <span className="shrink-0 rounded-full bg-amber-bg px-2 py-0.5 text-[11px] text-amber">{t("botChat.paused")}</span>}
             <button
               type="button"
@@ -1165,19 +1155,22 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
             </div>
           )}
           {showWelcome && (
-            <div className="m-auto flex w-full max-w-[440px] flex-col items-center gap-3 py-6 text-center">
-              {bot ? (
-                <BotAvatar avatar={bot.avatar} size="2xl" state={working ? "working" : "idle"} />
+            <div className={`m-auto flex w-full flex-col items-center gap-3 py-6 text-center ${targeted ? "max-w-[620px]" : "max-w-[440px]"}`}>
+              {welcomeMember ? (
+                <BotAvatar avatar={welcomeMember.avatar} size="2xl" state={working ? "working" : "idle"} />
               ) : (
                 <MessageSquare size={26} className="text-fg-faint" />
               )}
               <div>
                 <h2 className="m-0 text-[21px] font-semibold tracking-tight text-fg">
-                  {bot ? bot.name : "开始对话"}
+                  {bot ? bot.name : welcomeMember
+                    ? (isEn ? `Assign to ${welcomeMember.name}` : `交给${welcomeMember.name}处理`)
+                    : isEn ? "Start a chat" : "开始对话"}
                 </h2>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-fg-muted">
                   {bot
                     ? (botRoleSummary(welcomeRole.view?.content ?? "") || (isEn ? `Powered by ${modelLabel}` : `由 ${modelLabel} 驱动`))
+                    : agentMode && targetAgent ? t("team.limits")
                     : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
                 </p>
               </div>
@@ -1231,10 +1224,12 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
               const isLatestAssistant =
                 index === chat.messages.length - 1 && message.role === "assistant";
               const namedPrompt = agentUserIds.has(message.id);
-              const protectedTurn = namedPrompt || hasActiveAgents;
+              const protectedTurn = namedPrompt || hasActiveAgents || working || chat.loadingHistory ||
+                message.id < 1 || !!chat.queuedMessages.length || message.id <= protectedThrough;
               return message.agentRun && message.sessionId === chat.activeId && message.agentRun.sessionId === chat.activeId
                 && message.id === message.agentRun.messageId ? (
                 <NamedAgentCard key={message.agentRun.id} run={message.agentRun} disabled={disabled || !agentMode}
+                  avatar={botsById.get(message.agentRun.botId)?.avatar}
                   busy={working || chat.loadingHistory} stale={chat.agentSyncError} onCancel={chat.cancelAgent}
                   onQuote={!agentMode || composerDisabled || targeted || turnBotId || turnSkillIds.length || boundExpertId
                     ? undefined : run => {
@@ -1258,7 +1253,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
                   task={message.task}
                   artifacts={message.artifacts}
                   projectPath={assetProjectPath || undefined}
-                  onOpen={botChat?.onOpenTask}
+                  onOpen={botChat ? id => botChat.onOpenTask(id, message.sessionId) : undefined}
                   onInspect={renderExecution ? () => execution.toggle(message.task!.id) : undefined}
                   executionOpen={execution.mode === "board" && executionId === message.task.id}
                 />
@@ -1267,8 +1262,10 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
                   key={`${message.id}_${index}`}
                   message={message}
                   streaming={isLatestAssistant && chat.streaming}
-                  botId={botChat?.bot.id}
-                  projectPath={assetProjectPath || undefined}
+                  member={botChat?.bot}
+                  projectPath={chat.activeProjectPath || undefined}
+                  tailId={chat.messages.at(-1)?.id}
+                  retryText={message.id === chat.failedEdit?.target.messageId ? chat.failedEdit.text : undefined}
                   onEdit={message.role === "user" && !protectedTurn && !working && !botScopeConflict ? editHistoryMessage : undefined}
                   onRecall={message.role === "user" && !protectedTurn ? chat.recallMessage : undefined}
                 />
@@ -1329,6 +1326,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
                   ? t("projectArchive.chatProject", { project: baseName(chat.activeProjectPath) })
                   : t("projectArchive.chatUnbound")}
               </span>
+              {chat.activeProjectPath && <OpenProjectActivity path={chat.activeProjectPath} />}
             </div>
           )}
         {modelChangeError && (
@@ -1340,7 +1338,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
           </div>
         )}
         {agentMode && activeRuns.length > 0 && <div className={`mx-auto mt-1 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
-          <AgentActivity key={chat.activeId} runs={activeRuns} stale={disabled || chat.agentSyncError} />
+          <AgentActivity key={chat.activeId} botsById={botsById} runs={activeRuns} stale={disabled || chat.agentSyncError} />
         </div>}
         {!showingCloud && chat.queuedMessages.length > 0 && (
           <div className={`mx-auto mt-1 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
@@ -1367,7 +1365,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
           </div>
         ) : (
         <div
-          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] rounded-[22px] px-3.5 pt-3 pb-2.5 oc-field ${chatColumnMax(dockOpen)} ${
+          className={`oc-message-box relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] px-3.5 pt-3 pb-2.5 oc-field ${bot || targeted ? "rounded-2xl border-line-strong bg-surface" : "rounded-[22px]"} ${chatColumnMax(dockOpen)} ${
             dragOver ? "ring-1 ring-accent" : ""
           }`}
           onDragOver={(e) => {
@@ -1411,8 +1409,10 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
           </p>}
           {targeted && <div data-agent-target className="mb-2 space-y-1 text-[11.5px] text-fg-muted">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-active px-2.5 py-1 text-fg">
-                <Bot size={13} className="shrink-0 text-accent" />
+              {targetAgent && onOpenTeam && <button type="button" className="oc-button oc-button--icon oc-button--compact"
+                aria-label={t("nav.experts")} title={t("nav.experts")} onClick={() => onOpenTeam(targetAgent.id)}><ArrowLeft size={14} /></button>}
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-blue/10 px-2.5 py-1 text-blue">
+                {targetAgent && <BotAvatar avatar={targetAgent.avatar} size="xs" />}
                 <strong className="max-w-[180px] truncate font-medium">@{targetAgent?.name || address?.token || agentId}</strong>
                 <span>{isEn ? "Independent task" : "独立任务"}</span>
                 <button type="button" aria-label={isEn ? "Clear agent" : "移除智能体"} disabled={chat.dispatching}
@@ -1426,7 +1426,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
                 {isEn ? "Use persona instead" : "切换为仅借用人设"}
               </button>}
             </div>
-            <p>{isEn ? "Only this text and the saved role. No project files, history or tools." : "仅使用本次输入和已保存的职责，不读取项目文件、对话历史或调用工具。"}</p>
+            {(!showWelcome || !targetAgent) && <p>{isEn ? "Only this text and the saved role. No project files, history or tools." : "仅使用本次输入和已保存的职责，不读取项目文件、对话历史或调用工具。"}</p>}
             {agentConflict && <p role="alert" className="text-amber">{agentConflict}</p>}
           </div>}
           {((!bot && (!targeted || !!boundExpertId) && experts.length > 0) || Boolean(turnBot) || turnSkills.length > 0) && (
@@ -1534,7 +1534,9 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
             value={draft}
             aria-label={t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
             placeholder={targeted ? (isEn ? "Describe a text task or paste a snippet…" : "描述任务或粘贴需要处理的文本…")
-              : chat.streaming ? t("botChat.replying") : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
+              : chat.streaming ? t("botChat.replying")
+              : bot && !taskMode ? (isEn ? `Message ${bot.name}…` : `给${bot.name}发送消息…`)
+              : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
             disabled={composerDisabled}
             onChange={(e) => {
               setDraft(e.target.value);

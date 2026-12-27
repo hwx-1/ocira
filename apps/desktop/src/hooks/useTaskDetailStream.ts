@@ -38,7 +38,10 @@ function subscribe(taskId: string): () => void {
     const current = () => buffer === live;
     void readTaskDetail(taskId,
       (sinceSeq, limit) => daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq, limit }),
-      current, live).then(detail => {
+      current, live, () => {
+        if (!detailCache.has(taskId)) detailCache.set(taskId, emptyDetail(false));
+        notifyTask(taskId);
+      }).then(detail => {
         if (!current() || !detail) return;
         detailCache.set(taskId, detail);
         notifyTask(taskId);
@@ -56,6 +59,8 @@ function subscribe(taskId: string): () => void {
   const offEvent = daemonRpc.onEvent(ev => {
     if (ev.taskId !== taskId) return;
     if (ev.type === "task.turn_edited" || ev.type === "task.round_recalled") {
+      detailCache.delete(taskId);
+      notifyTask(taskId);
       reload();
       return;
     }

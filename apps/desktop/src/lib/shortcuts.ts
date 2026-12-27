@@ -25,6 +25,8 @@ export interface ShortcutCommand {
 export const SHORTCUT_COMMANDS: ShortcutCommand[] = [
   { id: "app.settings", titleKey: "shortcuts.app.settings", scope: "global", defaultKeys: "Mod+,", rebindable: true },
   { id: "app.newTask", titleKey: "shortcuts.app.newTask", scope: "global", defaultKeys: "Mod+N", rebindable: true },
+  { id: "app.search", titleKey: "shortcuts.app.search", scope: "global", defaultKeys: "Mod+Shift+F", rebindable: true },
+  { id: "app.sidebar", titleKey: "shortcuts.app.sidebar", scope: "global", defaultKeys: "Mod+Shift+B", rebindable: true },
   { id: "app.togglePet", titleKey: "shortcuts.app.togglePet", scope: "global", defaultKeys: "Mod+Shift+P", rebindable: true },
   { id: "editor.quickOpen", titleKey: "shortcuts.editor.quickOpen", scope: "editor", defaultKeys: "Mod+P", rebindable: true },
   { id: "editor.aiRewrite", titleKey: "shortcuts.editor.aiRewrite", scope: "editor", defaultKeys: "Mod+K", rebindable: true },
@@ -103,9 +105,13 @@ export function subscribeShortcuts(listener: () => void): () => void {
 
 /** 当前生效的绑定（用户覆盖优先） */
 export function bindingOf(id: string): string {
-  const override = load()[id];
-  if (typeof override === "string") return override;
-  return SHORTCUT_COMMANDS.find((c) => c.id === id)?.defaultKeys ?? "";
+  const custom = load();
+  if (typeof custom[id] === "string") return custom[id];
+  const keys = SHORTCUT_COMMANDS.find((c) => c.id === id)?.defaultKeys ?? "";
+  // An older profile may already use one of the new defaults for another command.
+  if ((id === "app.search" || id === "app.sidebar") &&
+      Object.values(custom).some(binding => sameShortcut(binding, keys))) return "";
+  return keys;
 }
 
 export function overrides(): Record<string, string> {

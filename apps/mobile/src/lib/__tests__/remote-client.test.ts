@@ -142,3 +142,20 @@ test("a replacement host cannot reuse an in-flight handshake, and revocation is 
   assert.equal(client.connected, false);
   assert.equal(states.at(-1), "failed");
 });
+
+test("mobile RPC keeps the host code, disposition and business identity on rejected frames", async () => {
+  const client = new RemoteEngineClient();
+  await assert.rejects(client.request("task.start", { requestId: "r" }), {
+    source: "transport", acceptance: "not_sent", requestId: "r"
+  });
+  const wire = client as unknown as {
+    handlePlaintext(text: string): void;
+    pending: Map<string, { resolve(v: unknown): void; reject(e: Error): void; timer: null }>;
+  };
+  for (const code of [-32602, -32001, -32601]) {
+    const response = new Promise((resolve, reject) => wire.pending.set("frame", { resolve, reject, timer: null }));
+    wire.handlePlaintext(JSON.stringify({ id: "frame", error: { code, message: "rejected", requestId: "r" } }));
+    await assert.rejects(response, { code, source: "daemon", acceptance: "rejected", requestId: "r" });
+    assert.equal(wire.pending.size, 0);
+  }
+});

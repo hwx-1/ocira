@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
-import type { GroupMessageView } from "./workspace-types";
+import type { DecisionGateView, GroupMessageView } from "./workspace-types";
 import {
-  groupTaskOutcome, isUnconfirmedGroupSendError, mergeGroupMessages, reconcileGroupMembers, settleGroupTaskStream, updateGroupMember, withoutSettledDiscussion
+  groupTaskOutcome, isUnconfirmedGroupSendError, mergeGroupMessages, reconcileGroupGates, reconcileGroupMembers, settleGroupTaskStream, updateGroupMember, withoutSettledDiscussion
 } from "./group-recovery";
 
 const msg = (id: number, patch: Partial<GroupMessageView> = {}): GroupMessageView => ({
@@ -61,4 +61,32 @@ describe("群聊重连与错误恢复", () => {
     expect(isUnconfirmedGroupSendError("本机引擎连接已断开")).toBe(true);
     expect(isUnconfirmedGroupSendError("没有待认领任务")).toBe(false);
   });
+});
+
+describe("群决策同步", () => {
+  const gate: DecisionGateView = {
+    id: "one", groupId: "g", botId: "a", taskId: null, boardTaskId: null, question: "确认方案",
+    options: [], status: "pending", selectedOption: null, note: null, resolvedBy: null, createdAt: 1, resolvedAt: null
+  };
+  it("历史接口缺少 gates 时返回可安全计数的列表", () => {
+    expect(reconcileGroupGates("g", undefined, undefined)).toEqual([]);
+    expect(reconcileGroupGates("g", [gate], undefined)).toEqual([gate]);
+  });
+  it("同一个决策的过期快照和其他群的事件不会改变已确认结果", () => {
+    const resolved = { ...gate, status: "resolved" as const, resolvedAt: 5 };
+    expect(reconcileGroupGates("g", [resolved], [gate, { ...gate, groupId: "other" }])).toEqual([resolved]);
+    expect(reconcileGroupGates("g", [gate], [resolved])).toEqual([resolved]);
+  });
+});
+
+it("group edits and tombstones win over late snapshots, repeats and other conversations", () => {
+  const initial = msg(1, { sender: "user", content: "old", meta: { revision: 1 } });
+  const edited = msg(1, { sender: "user", content: "new", meta: { revision: 2 } });
+  const gone = msg(1, { sender: "user", content: "", meta: { revision: 3, editState: "recalled" } });
+  const other = msg(5);
+  const first = mergeGroupMessages([initial, other], [edited]);
+  expect(first).toEqual([edited, other]);
+  expect(mergeGroupMessages(first, [initial])).toBe(first);
+  const removed = mergeGroupMessages(first, [gone]);
+  expect(mergeGroupMessages(removed, [initial, edited, other])).toEqual([gone, other]);
 });

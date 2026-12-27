@@ -44,9 +44,14 @@ function editor() {
     collect(view);
     return view;
   }
-  renderToStaticMarkup(<Editor />);
-  return { saveBotFile, updateBot, onEdit, onNotice, setFile, click: (label: string) => buttons.get(label)!() };
+  const html = renderToStaticMarkup(<Editor />);
+  return { html, saveBotFile, updateBot, onEdit, onNotice, setFile, click: (label: string) => buttons.get(label)!() };
 }
+
+it("在职责编辑页展示 MCP 配置入口，并区分职责和服务安装", () => {
+  expect(editor().html).toContain("MCP 工具");
+  expect(editor().html).toContain("仅填写职责不会安装服务");
+});
 
 it("保存文件只写当前文件，保存设置包含标明的两份草稿", async () => {
   const single = editor();
@@ -81,4 +86,13 @@ it("offers account binding only for unbound profiles and shows whether migration
   expect(render({ phase: "synced", issues: [] })).toContain("Bot 已备份至账号");
   setLanguage("en");
   expect(render({ phase: "offline", issues: [] })).toContain("Backup unavailable");
+});
+
+it("offers all six member sections and separate configuration transfer controls", () => {
+  const output = render({ phase: "synced", issues: [] });
+  for (const label of ["成员设置", "执行设置", "职责与记忆", "专属技能", "MCP 工具", "自动化", "运行记录", "导入配置包", "导出"]) {
+    expect(output).toContain(label);
+  }
+  expect(output).toContain("推理强度");
+  expect(output).not.toContain("仅填写职责不会安装服务");
 });

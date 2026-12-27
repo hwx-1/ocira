@@ -1,8 +1,13 @@
+import { admissions } from "../db/offline-inbox.js";
+import { randomUUID } from "node:crypto";
+import { engineSettings } from "../system/settings.js";
+import { RemotePolicy } from "../system/remote-policy.js";
+import { acceptUpgrade, canListen, loopback } from "./connection-policy.js";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
-import { AUTH_RPC_ERRORS, NOT_IMPLEMENTED_RPC_ERROR, RpcRequestSchema } from "@myagent/protocol-sdk";
+import { AUTH_RPC_ERRORS, NOT_IMPLEMENTED_RPC_ERROR, RpcRequestSchema, RpcError, type RpcFailure } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "./named-agent-runtime.js";
 import { AuthRpcError, authService } from "../auth/service.js";
 import { daemonConfig } from "../config.js";
@@ -12,6 +17,7 @@ import { DaemonRuntime } from "./runtime/daemon-runtime.js";
 
 // 先读取请求编号，保证旧版和未知方法也能收到对应回复。业务分发仍受 SDK 的方法列表约束。
 const RpcEnvelopeSchema = RpcRequestSchema.extend({ method: z.string() });
+const RpcHeaderSchema = RpcEnvelopeSchema.omit({ params: true });
 
 /**
  * stdio 模式下的虚拟客户端：只实现 ws-server 用到的那部分 WebSocket 成员
@@ -81,6 +87,9 @@ export class DaemonControlHub {
       // 零端口模式：连接在 attachStdio() 时接入
       listening = Promise.resolve(true);
     } else {
+      if (!canListen(daemonConfig.host, authService.isInitialized())) {
+        throw new Error("非回环监听要求先在本机设置访问密码");
+      }
       // 裸 HTTP 只提供一个无鉴权的 /health（版本/存活探测），其余请求仍要求升级为 WebSocket
       const httpServer = createServer((req, res) => {
         if (req.method === "GET" && req.url?.split("?")[0] === "/health") {
@@ -92,6 +101,10 @@ export class DaemonControlHub {
         res.end("Upgrade Required");
       });
       httpServer.on("upgrade", (req, socket, head) => {
+        if (!acceptUpgrade(req.socket.remoteAddress, req.headers.host, req.headers.origin, authService.isInitialized())) {
+          socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          return;
+        }
         this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req));
       });
       listening = new Promise<boolean>((resolve) => {
@@ -147,7 +160,7 @@ export class DaemonControlHub {
    */
   private isAuthed(ws: WebSocket): boolean {
     if (this.trustedSockets.has(ws)) return true;
-    if (authService.isOpenAccess()) return true;
+    if (authService.isOpenAccess()) return !this.remotePairingIds.has(ws);
     const token = this.authedSockets.get(ws);
     if (!token) return false;
     if (!authService.isTokenValid(token)) {
@@ -162,14 +175,15 @@ export class DaemonControlHub {
    * 与 stdio 虚拟客户端同路：直接向 wss 投递 connection 事件，RPC 分发逻辑完全复用。
    */
   public attachClient(client: WebSocket, opts?: { trusted?: boolean; remoteAddress?: string; pairingId?: string }) {
+    if (opts?.trusted && !opts.pairingId && !admissions.has(client)) throw new Error("远程连接缺少配对身份");
     if (opts?.trusted) this.trustedSockets.add(client);
     if (opts?.pairingId) this.remotePairingIds.set(client, opts.pairingId);
     this.wss.emit("connection", client, { socket: { remoteAddress: opts?.remoteAddress ?? "virtual" } });
   }
 
   /** 对话流事件只发给发起请求的客户端，避免多端互串 */
-  private sendTo(ws: WebSocket, event: Record<string, unknown>) {
-    if (ws.readyState === WebSocket.OPEN) {
+  private sendTo(ws: WebSocket, event: unknown) {
+    if (ws.readyState === WebSocket.OPEN && this.isAuthed(ws)) {
       ws.send(JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event }));
     }
   }
@@ -188,7 +202,18 @@ export class DaemonControlHub {
 
   private bindEvents() {
     this.wss.on("connection", (ws, req) => {
-      this.clients.add(ws);
+      // A network login verifies a password, never a pairing or local ownership.
+      if (req.headers && !loopback(req.socket.remoteAddress)) {
+        this.remotePairingIds.set(ws, "network:" + randomUUID());
+        const initial = JSON.stringify(engineSettings.get().remote);
+        const unsubscribe = engineSettings.onChange(settings => {
+          if (initial !== JSON.stringify(settings.remote)) ws.close(1008, "Permissions changed");
+        });
+        ws.once("close", unsubscribe);
+      }
+      // A mailbox admission authenticates exactly one queued command. It has
+      // no interactive peer, event subscription or online presence.
+      if (!admissions.has(ws)) this.clients.add(ws);
       console.log(`[Daemon] 终端接入: ${req.socket.remoteAddress} (在线: ${this.clients.size})`);
 
       const localClient = ws instanceof StdioClient || (!this.trustedSockets.has(ws) &&
@@ -235,14 +260,34 @@ export class DaemonControlHub {
   private async dispatch(ws: WebSocket, raw: string, localClient: boolean) {
     let id: string | number | null = null;
     const reply: RpcContext["reply"] = result => ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
-    const fail: RpcContext["fail"] = error => ws.send(JSON.stringify({ jsonrpc: "2.0", id, error }));
+    let requestId: string | undefined;
+    const fail = (error: RpcFailure) => {
+      const failure = RpcError.from(error, requestId);
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: {
+        code: failure.code, message: failure.message, data: failure.data, source: failure.source,
+        acceptance: failure.acceptance, retryable: failure.retryable, requestId: failure.requestId
+      } }));
+    };
     try {
-      const parsed = RpcEnvelopeSchema.safeParse(JSON.parse(raw));
-      if (!parsed.success) return fail({ code: -32600, message: "Invalid RPC Request" });
+      let envelope: unknown;
+      try { envelope = JSON.parse(raw); }
+      catch { return fail({ code: -32700, message: "Parse error" }); }
+      const parsed = RpcEnvelopeSchema.safeParse(envelope);
+      if (!parsed.success) {
+        const header = RpcHeaderSchema.safeParse(envelope);
+        if (header.success) {
+          id = header.data.id;
+          return fail({ code: -32602, message: "RPC 参数必须是对象" });
+        }
+        return fail({ code: -32600, message: "Invalid RPC Request" });
+      }
       id = parsed.data.id;
       const { method, params = {} } = parsed.data;
 
-      if (this.handleAuth(ws, method, params, reply)) return;
+      if (typeof params.requestId === "string" && params.requestId.length <= 128) requestId = params.requestId;
+      const remote = this.remotePairingIds.has(ws) || admissions.has(ws);
+      if (!this.trustedSockets.has(ws) && !(remote && method === "auth.setup") &&
+          this.handleAuth(ws, method, params, reply)) return;
       if (method !== "system.ping" && !this.isAuthed(ws)) {
         return fail({ code: AUTH_RPC_ERRORS.UNAUTHORIZED, message: "连接未鉴权，请先登录（auth.login / auth.verify）" });
       }
@@ -251,16 +296,21 @@ export class DaemonControlHub {
       if (!parsedMethod.success) return fail({ code: -32601, message: unknownMethodMessage(method) });
       const handle = this.runtime.routes.get(method);
       if (!handle) return fail({ code: NOT_IMPLEMENTED_RPC_ERROR, message: "当前引擎暂不支持此方法" });
+      if (remote) {
+        const denial = new RemotePolicy(undefined, this.remotePairingIds.get(ws)).denial(method, params);
+        if (denial) return fail({ code: -32001, message: denial });
+      }
       await handle({
         method: parsedMethod.data, params, ws, localClient,
         stdio: ws instanceof StdioClient,
-        remote: this.remotePairingIds.has(ws),
+        remote,
         pairingId: this.remotePairingIds.get(ws),
         clientOwner: () => this.agentOwner(ws),
         reply, fail,
-        notify: event => ws.send(JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event }))
+        notify: event => this.sendTo(ws, event)
       });
     } catch (err) {
+      if (err instanceof RpcError) return fail(err);
       if (err instanceof AuthRpcError) return fail({ code: err.code, message: err.message });
       if (err instanceof Error && err.name === "ZodError") {
         return fail({ code: -32602, message: `参数不合法: ${err.message}` });

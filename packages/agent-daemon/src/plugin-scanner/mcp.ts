@@ -1,7 +1,7 @@
 import path from "node:path";
 import { isRecord, stringArray, stringValue } from "./frontmatter.js";
 import { readJson, readText } from "./readers.js";
-import { buildRecord, toolCapabilities } from "./records.js";
+import { buildRecord, toolCapabilities, fingerprintPlugin } from "./records.js";
 import type { FileLocation } from "./context.js";
 import type { ArtifactContext } from "./context.js";
 import type { McpServerConfig } from "./types.js";
@@ -83,7 +83,7 @@ export function extractMcpServers(value: unknown): ExtractedMcp {
 }
 
 /** Codex 的 mcp_servers 是简单 TOML 表；这里只解析该节的标量/数组，不执行或加载外部 TOML 插件。 */
-export function parseCodexToml(text: string): ExtractedMcp {
+export function parseCodexToml(text: string, rawServers = new Map<string, Record<string, unknown>>()): ExtractedMcp {
   const sections = new Map<string, string[]>();
   let current: string[] | undefined;
   for (const originalLine of text.split(/\r?\n/)) {
@@ -94,8 +94,8 @@ export function parseCodexToml(text: string): ExtractedMcp {
       const name = section[1].trim().replace(/^["']|["']$/g, "");
       const serverName = name.startsWith("mcp_servers.") ? name.slice("mcp_servers.".length) : "";
       // [mcp_servers.foo.env] 等嵌套表属于 foo，不是独立 server。
-      current = serverName && !serverName.includes(".") ? [serverName] : undefined;
-      if (current) sections.set(current[0], []);
+      current = serverName && !serverName.includes(".") ? [] : undefined;
+      if (current) sections.set(serverName, current);
       continue;
     }
     if (current) current.push(line);
@@ -111,6 +111,7 @@ export function parseCodexToml(text: string): ExtractedMcp {
       const [, key, rawValue] = match;
       raw[key] = parseTomlScalar(rawValue.trim());
     }
+    rawServers.set(name, raw);
     const server = sanitizeServer(name, raw);
     if (server.command || server.url) servers.push(server);
     else malformed += 1;
@@ -153,6 +154,17 @@ interface McpScanOptions {
   reportUnsupported?: boolean;
 }
 
+/** Select the original unredacted section only while reading local config.
+ * Persist a digest and key names, never the environment values. */
+export function mcpSection(value: unknown, project?: string): Map<string, Record<string, unknown>> {
+  const scoped = project && isRecord(value) && isRecord(value.projects) ? value.projects[project] : project ? undefined : value;
+  const sections = new Map<string, Record<string, unknown>>();
+  for (const [name, config] of Object.entries(extractServerMap(scoped).map)) {
+    if (isRecord(config)) sections.set(name.trim(), config);
+  }
+  return sections;
+}
+
 export async function scanMcpConfig(
   ctx: ArtifactContext,
   location: FileLocation,
@@ -161,20 +173,16 @@ export async function scanMcpConfig(
 ): Promise<void> {
   const isToml = filePath.toLowerCase().endsWith(".toml");
   let extracted: ExtractedMcp | undefined;
-  let configSize = 0;
-  let rawFingerprint = "";
+  let sections = new Map<string, Record<string, unknown>>();
 
   if (isToml) {
     const read = await readText(ctx, location.root, filePath);
     if (!read) return;
-    extracted = parseCodexToml(read.text);
-    configSize = read.size;
-    rawFingerprint = read.text;
+    extracted = parseCodexToml(read.text, sections);
   } else {
     const json = await readJson(ctx, location.root, filePath);
     if (!json) return;
-    configSize = json.size;
-    rawFingerprint = json.raw;
+    sections = mcpSection(json.value, options.projectSelection);
     let value = json.value;
     if (options.projectSelection) {
       if (!isRecord(value) || !isRecord(value.projects)) return;
@@ -212,7 +220,11 @@ export async function scanMcpConfig(
   }
 
   for (const server of extracted.servers) {
-    const sourceKey = `${filePath}#${server.name}`;
+    const host = !server.command && server.url && URL.canParse(server.url) ? new URL(server.url).host : undefined;
+    const sourceKey = options.projectSelection
+      ? `${filePath}#project=${encodeURIComponent(options.projectSelection)}#${server.name}`
+      : `${filePath}#${server.name}`;
+    const configDigest = fingerprintPlugin(sections.get(server.name));
     const now = ctx.now();
     const found = buildRecord({
       logicalId: server.name,
@@ -233,8 +245,7 @@ export async function scanMcpConfig(
       fingerprintMaterial: {
         type: "mcp-config",
         filePath,
-        size: configSize,
-        raw: rawFingerprint
+        configDigest
       },
       now,
       inferred: true,
@@ -246,12 +257,18 @@ export async function scanMcpConfig(
         ...(server.url ? { url: server.url } : {}),
         environmentKeys: Object.keys(server.env ?? {}),
         headerNames: Object.keys(server.headers ?? {}),
-        configPath: filePath,
+        configPath: filePath, configDigest,
+        ...(options.projectSelection ? { projectSelection: options.projectSelection } : {}),
         started: false
       },
       capabilities: toolCapabilities(server.name),
       manifestExtra: {
         permissions: [
+          ...(host ? [{
+            permission: "network",
+            hosts: [host],
+            reason: "连接远程 MCP 服务 " + host
+          }] : []),
           ...(server.command ? [{
             permission: "process.spawn",
             commands: [server.command],

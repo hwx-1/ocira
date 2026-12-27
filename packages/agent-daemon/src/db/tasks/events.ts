@@ -15,7 +15,7 @@ export function createEventsRepository(
 
   /** Read just the latest lifecycle marker. Renames, queue updates and timing events must not erase a question. */
   function lastInputEvent(taskId: string): Record<string, unknown> | undefined {
-    const row = db.prepare(`SELECT event_json FROM task_events WHERE task_id = ?
+    const row = db.prepare(`SELECT event_json FROM task_events WHERE recalled_at IS NULL AND task_id = ?
       AND json_extract(event_json, '$.type') IN ('task.finished','task.started','task.follow_up','task.round_recalled','task.turn_edited')
       ORDER BY seq DESC LIMIT 1`).get(taskId) as { event_json: string } | undefined;
     return row ? JSON.parse(row.event_json) : undefined;
@@ -27,7 +27,7 @@ export function createEventsRepository(
     const beforeSeq = params.beforeSeq && params.beforeSeq > 0 ? params.beforeSeq : Number.MAX_SAFE_INTEGER;
     const rows = db
       .prepare(
-        "SELECT seq, task_id, event_json, created_at FROM task_events WHERE task_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
+        "SELECT seq, task_id, event_json, created_at FROM task_events WHERE recalled_at IS NULL AND task_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
       )
       .all(params.taskId, beforeSeq, limit + 1) as { seq: number; task_id: string; event_json: string; created_at: number }[];
     const hasMore = rows.length > limit;
@@ -52,10 +52,10 @@ export function createEventsRepository(
     const limit = Math.min(params.limit ?? 500, 2000);
     const rows = params.taskId
       ? db
-          .prepare("SELECT seq, task_id, event_json, created_at FROM task_events WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+          .prepare("SELECT seq, task_id, event_json, created_at FROM task_events WHERE recalled_at IS NULL AND task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
           .all(params.taskId, sinceSeq, limit)
       : db
-          .prepare("SELECT seq, task_id, event_json, created_at FROM task_events WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+          .prepare("SELECT seq, task_id, event_json, created_at FROM task_events WHERE recalled_at IS NULL AND seq > ? ORDER BY seq ASC LIMIT ?")
           .all(sinceSeq, limit);
     return (rows as { seq: number; task_id: string; event_json: string; created_at: number }[]).map((r) => ({
       seq: r.seq,
@@ -80,9 +80,17 @@ export function createEventsRepository(
     return pages.reverse().flat();
   }
 
+  function taskRewrittenSince(taskId: string, seq: number): boolean {
+    // Cursors must actually belong to this task. A future or foreign high
+    // watermark must not suppress conflict detection.
+    if (!db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND seq=? AND recalled_at IS NULL").get(taskId, seq)) return true;
+    return !!db.prepare(`SELECT 1 FROM task_events WHERE task_id = ? AND seq > ? AND recalled_at IS NULL
+      AND json_extract(event_json, '$.type') IN ('task.turn_edited', 'task.round_recalled', 'task.started', 'task.follow_up') LIMIT 1`).get(taskId, seq);
+  }
+
   /** Editing needs the exact boundary even if it precedes the replay window. */
   function followUpBoundary(taskId: string, round: number): number | undefined {
-    const row = db.prepare(`SELECT seq FROM task_events WHERE task_id = ?
+    const row = db.prepare(`SELECT seq FROM task_events WHERE recalled_at IS NULL AND task_id = ?
       AND json_extract(event_json, '$.type') = 'task.follow_up'
       AND json_extract(event_json, '$.round') = ? ORDER BY seq LIMIT 1`).get(taskId, round) as { seq: number } | undefined;
     return row?.seq;
@@ -139,7 +147,7 @@ export function createEventsRepository(
   }
 
   return {
-    appendTaskEvent, lastInputEvent, getTaskEventPage, getTaskEvents, getAllTaskEvents, followUpBoundary,
+    appendTaskEvent, lastInputEvent, getTaskEventPage, getTaskEvents, getAllTaskEvents, followUpBoundary, taskRewrittenSince,
     getTaskEventWindow, pruneTaskEvents, getMaxTaskEventSeq
   };
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Clipboard, Download, RotateCcw, Upload } from "lucide-react";
+import { Check, ChevronRight, Clipboard, Download, Monitor, Moon, Pipette, RotateCcw, Sun, Upload } from "lucide-react";
 import { useI18n } from "../../../lib/i18n";
 import {
   DEFAULT_PREFS,
@@ -16,7 +16,7 @@ import {
   type ThemeMode
 } from "../../../lib/prefs";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader, Segmented, Switch, TextInput } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription, Select, Switch, TextInput } from "../primitives";
 
 const ACCENTS: Array<{ id: AccentPref; color: string }> = [
   { id: "ink", color: "#0d0d0d" },
@@ -50,7 +50,7 @@ function AppearanceInput({ label, value, placeholder, parse, onChange, error }: 
   }
 
   return (
-    <div className="w-44 min-w-0 max-w-full">
+    <div className="w-48 min-w-0 max-w-full">
       <TextInput
         aria-label={label}
         aria-invalid={invalid}
@@ -103,6 +103,41 @@ function ColorSetting({ label, value, fallback, onChange, background }: {
   );
 }
 
+function ThemePreview({ theme }: { theme: "light" | "dark" | "system" }) {
+  const clip = React.useId();
+  function scene(dark: boolean) {
+    const ink = dark ? "#aeb8cb" : "#9daabd";
+    const soft = dark ? "#555e6f" : "#dfe5ee";
+    const accent = dark ? "#659dff" : "#376eea";
+    const selection = dark ? "#284576" : "#dde8ff";
+    return <g>
+      <rect width="232" height="108" fill={theme === "system" ? "#bbc9e0" : dark ? "#414958" : "#dce8ff"} />
+      <rect x="16" y="14" width="200" height="86" rx="6" fill={dark ? "#232830" : "#fff"} stroke={dark ? "#384152" : "#d8e0ec"} />
+      <path d="M22 14H71V100H22Q16 100 16 94V20Q16 14 22 14" fill={dark ? "#191d23" : "#eff3f8"} />
+      {[25, 32, 39].map(x => <circle key={x} cx={x} cy="23" r="2" fill={ink} />)}
+      <rect x="21" y="33" width="45" height="10" rx="3" fill={selection} />
+      {[38, 50, 62, 74].map((y, i) => <g key={y}>
+        <rect x="25" y={y - 2} width="4" height="4" rx="1" fill={i ? ink : accent} />
+        <rect x="33" y={y - 2} width={[27, 30, 30, 23][i]} height="4" rx="2" fill={i ? soft : accent} />
+      </g>)}
+      <rect x="83" y="23" width="39" height="5" rx="2" fill={ink} />
+      <rect x="143" y="35" width="60" height="14" rx="7" fill={selection} />
+      <circle cx="88" cy="59" r="4.5" fill={accent} />
+      <rect x="97" y="56" width="101" height="3.5" rx="2" fill={ink} />
+      <rect x="97" y="64" width="73" height="3.5" rx="2" fill={soft} />
+      <rect x="83" y="76" width="122" height="15" rx="4" stroke={soft} fill={dark ? "#343c49" : "#f3f5f8"} />
+      <circle cx="196" cy="83.5" r="5" fill={accent} />
+    </g>;
+  }
+  return <svg aria-hidden viewBox="0 0 232 108" className="settings-preview">
+    {scene(theme === "dark")}
+    {theme === "system" && <>
+      <clipPath id={clip}><rect x="116" width="116" height="108" /></clipPath>
+      <g clipPath={`url(#${clip})`}>{scene(true)}</g>
+    </>}
+  </svg>;
+}
+
 function SizeSetting({ label, value, custom, onChange }: {
   label: string;
   value: number;
@@ -111,21 +146,41 @@ function SizeSetting({ label, value, custom, onChange }: {
 }) {
   const { t } = useI18n();
   return (
-    <Row label={label}>
-      <input type="range" aria-label={label} min={fontSizeRange[0]} max={fontSizeRange[1]} value={value}
-        className="w-28 accent-accent" onChange={(event) => onChange(event.currentTarget.valueAsNumber)} />
-      <output className="w-10 text-right text-xs tabular-nums text-fg-muted">{value} px</output>
-      {custom && <Button onClick={() => onChange(null)}>{t("common.reset")}</Button>}
-    </Row>
+    <Select label={label} className="w-24" value={String(value)}
+      options={[
+        ...Array.from({ length: fontSizeRange[1] - fontSizeRange[0] + 1 }, (_, i): [string, string] => {
+          const size = fontSizeRange[0] + i;
+          return [String(size), `${size} px`];
+        }),
+        ...(custom ? [["reset", t("common.reset")] as [string, string]] : [])
+      ]}
+      onChange={size => onChange(size === "reset" ? null : Number(size))} />
   );
 }
 
 export function AppearanceSection() {
   const { t } = useI18n();
-  const { prefs, updatePrefs } = useSettings();
+  const { prefs, updatePrefs, tabRequest } = useSettings();
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const [advanced, setAdvanced] = useState(tabRequest?.value === "colors");
+  const backRef = useRef<HTMLButtonElement>(null);
+  const showColors = (open: boolean) => {
+    setAdvanced(open);
+    setEditingMode(null);
+    setMessage(null);
+    window.requestAnimationFrame(() => {
+      backRef.current?.closest("main")?.scrollTo(0, 0);
+      backRef.current?.focus({ preventScroll: true });
+    });
+  };
   const fileRef = useRef<HTMLInputElement>(null);
   const [editingMode, setEditingMode] = useState<ThemeMode | null>(null);
+  useEffect(() => {
+    if (tabRequest) {
+      setEditingMode(null);
+      setAdvanced(tabRequest.value === "colors");
+    }
+  }, [tabRequest]);
   const [systemMode, setSystemMode] = useState(() => resolveTheme("system"));
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -176,104 +231,138 @@ export function AppearanceSection() {
     }
   };
 
-  return (
-    <div>
-      <SectionHeader title={t("appearance.title")} desc={t("appearance.desc")} />
-      <Card>
-        <Row label={t("appearance.theme")}>
-          <Segmented
-            value={prefs.theme}
-            options={[
-              ["system", t("appearance.theme.system")],
-              ["light", t("appearance.theme.light")],
-              ["dark", t("appearance.theme.dark")]
-            ]}
-            onChange={(theme) => { setEditingMode(null); updatePrefs({ theme }); }}
-          />
-        </Row>
-        <Row label={t("appearance.palette")}>
-          <Segmented value={mode}
-            options={[["light", t("appearance.theme.light")], ["dark", t("appearance.theme.dark")]]}
-            onChange={setEditingMode} />
-        </Row>
-        <Row label={t("appearance.accent")}>
-          <div className="flex gap-2">
-            {ACCENTS.map((accent) => (
-              <button type="button" key={accent.id}
-                title={t(`appearance.accent.${accent.id}`)}
-                aria-label={t(`appearance.accent.${accent.id}`)}
-                aria-pressed={!palette.accentColor && palette.accent === accent.id}
-                className={`h-6 w-6 rounded-full border-2 ${!palette.accentColor && palette.accent === accent.id
-                  ? "border-surface ring-2 ring-accent" : "border-transparent"}`}
-                style={{ background: dark && accent.id === "ink" ? "#ececec" : accent.color }}
-                onClick={() => updatePalette({ accent: accent.id, accentColor: "" })}
-              />
-            ))}
-          </div>
-        </Row>
-        <ColorSetting label={t("appearance.customAccent")} value={palette.accentColor} fallback={accent}
-          onChange={(accentColor) => updatePalette({ accentColor })} />
-        <ColorSetting label={t("appearance.background")} value={palette.background} fallback={dark ? "#212121" : "#ffffff"}
-          background onChange={(background) => updatePalette({ background })} />
-        <ColorSetting label={t("appearance.foreground")} value={palette.foreground} fallback={dark ? "#ededed" : "#0d0d0d"}
-          onChange={(foreground) => updatePalette({ foreground })} />
-        <ColorSetting label={t("appearance.sidebarBackground")} value={palette.sidebarBackground} fallback={dark ? "#181818" : "#f9f9f9"}
-          background onChange={(sidebarBackground) => updatePalette({ sidebarBackground })} />
-        <Row label={t("appearance.themeContrast")}>
-          <input type="range" aria-label={t("appearance.themeContrast")} min={0} max={100}
-            className="w-28 accent-accent" value={palette.themeContrast ?? 50}
-            onChange={(event) => updatePalette({ themeContrast: event.currentTarget.valueAsNumber })} />
-          <output className="w-10 text-right text-xs tabular-nums text-fg-muted">{palette.themeContrast ?? 50}</output>
-          {palette.themeContrast != null && <Button onClick={() => updatePalette({ themeContrast: null })}>{t("common.reset")}</Button>}
-        </Row>
-        <Row label={t("appearance.translucentSidebar")}>
-          <Switch label={t("appearance.translucentSidebar")} checked={palette.sidebarTranslucent}
-            onChange={(sidebarTranslucent) => updatePalette({ sidebarTranslucent })} />
-        </Row>
-        <Row label={t("appearance.pointerCursors")}>
-          <Switch label={t("appearance.pointerCursors")} checked={prefs.pointerCursors}
-            onChange={(pointerCursors) => updatePrefs({ pointerCursors })} />
-        </Row>
-      </Card>
-
-      <Card title={t("appearance.typography")}>
-        <Row label={t("appearance.uiFontFamily")}>
-          <AppearanceInput label={t("appearance.uiFontFamily")} value={palette.uiFontFamily}
-            placeholder={t("appearance.systemFont")} parse={parseFontFamily} error={t("appearance.invalidFont")}
-            onChange={(uiFontFamily) => updatePalette({ uiFontFamily })} />
-        </Row>
+  const typography = (
+    <Card key={`fonts-${mode}`} title={t("appearance.typography")}>
+      <Row label={<span className="settings-font-label"><span aria-hidden>Aa</span>{t("appearance.uiFontFamily")}</span>}>
+        <AppearanceInput label={t("appearance.uiFontFamily")} value={palette.uiFontFamily}
+          placeholder={t("appearance.systemFont")} parse={parseFontFamily} error={t("appearance.invalidFont")}
+          onChange={(uiFontFamily) => updatePalette({ uiFontFamily })} />
         <SizeSetting label={t("appearance.uiFontSize")} value={displayUiFontSize(prefs)}
           custom={prefs.uiFontSize !== null || prefs.fontSize !== "m"}
           onChange={(uiFontSize) => updatePrefs({ uiFontSize, fontSize: "m" })} />
-        <Row label={t("appearance.codeFontFamily")}>
-          <AppearanceInput label={t("appearance.codeFontFamily")} value={palette.codeFontFamily}
-            placeholder={t("appearance.systemFont")} parse={parseFontFamily} error={t("appearance.invalidFont")}
-            onChange={(codeFontFamily) => updatePalette({ codeFontFamily })} />
-        </Row>
+      </Row>
+      <Row label={<span className="settings-font-label"><span aria-hidden>&lt;/&gt;</span>{t("appearance.codeFontFamily")}</span>}>
+        <AppearanceInput label={t("appearance.codeFontFamily")} value={palette.codeFontFamily}
+          placeholder={t("appearance.systemFont")} parse={parseFontFamily} error={t("appearance.invalidFont")}
+          onChange={(codeFontFamily) => updatePalette({ codeFontFamily })} />
         <SizeSetting label={t("appearance.codeFontSize")} value={prefs.codeFontSize ?? 13}
           custom={prefs.codeFontSize !== null} onChange={(codeFontSize) => updatePrefs({ codeFontSize })} />
-      </Card>
+      </Row>
+    </Card>
+  );
+  const swatches = (
+    <Row label={t("appearance.accent")} desc={t("appearance.accentDesc")}>
+      <div className="settings-swatches">
+        {ACCENTS.map(({ id, color }) => {
+          const active = !palette.accentColor && palette.accent === id;
+          return <button type="button" key={id} aria-pressed={active}
+            title={t(`appearance.accent.${id}`)} aria-label={t(`appearance.accent.${id}`)}
+            style={{ background: dark && id === "ink" ? "#ececec" : color, color: dark && id === "ink" ? "#111" : "#fff" }}
+            onClick={() => updatePalette({ accent: id, accentColor: "" })}>
+            {active && <Check size={15} strokeWidth={2.5} aria-hidden />}
+          </button>;
+        })}
+        {!advanced && <button type="button" aria-label={t("appearance.customAccent")} title={t("appearance.customAccent")}
+          aria-pressed={Boolean(palette.accentColor)} onClick={() => showColors(true)}>
+          <Pipette size={15} aria-hidden />
+        </button>}
+      </div>
+    </Row>
+  );
+  const customize = <button type="button" className="settings-link" ref={backRef} onClick={() => showColors(!advanced)}>
+    {t(advanced ? "appearance.back" : "appearance.customize")}<ChevronRight size={15} aria-hidden />
+  </button>;
+  const translucent = (
+    <Row label={t("appearance.translucentSidebar")} desc={t("appearance.translucentDesc")}>
+      <Switch label={t("appearance.translucentSidebar")} checked={palette.sidebarTranslucent}
+        onChange={(sidebarTranslucent) => updatePalette({ sidebarTranslucent })} />
+    </Row>
+  );
 
-      <Card title={t("appearance.preview")}>
-        <div className="mt-3 flex flex-wrap items-center gap-4 rounded-lg px-3.5 py-3" style={{
-          background: palette.sidebarBackground || (dark ? "#181818" : "#f9f9f9"),
-          color: palette.foreground || (dark ? "#ededed" : "#0d0d0d"),
-          fontFamily: palette.uiFontFamily || undefined
-        }}>
-          <span className="font-medium">Ocira</span>
-          <code className="rounded-md px-2 py-1 font-code" style={{
-            background: palette.background || (dark ? "#212121" : "#ffffff"),
-            fontFamily: palette.codeFontFamily || undefined
-          }}>git status</code>
-          <span aria-label={t("appearance.accent")} className="ml-auto size-4 rounded-full" style={{ background: accent }} />
+  return (
+    <div>
+      <SectionDescription desc={t("appearance.desc")} />
+      {advanced ? <>
+        <div className="settings-tabs" role="group" aria-label={t("appearance.palette")}>
+          {(["light", "dark"] as const).map(id =>
+            <button key={id} type="button" data-state={mode === id ? "active" : "inactive"}
+              aria-pressed={mode === id} onClick={() => setEditingMode(id)}>{t(`appearance.theme.${id}`)}</button>)}
         </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Button onClick={exportTheme}><Download size={13} /> {t("appearance.export")}</Button>
-          <Button onClick={() => void copyTheme()}><Clipboard size={13} /> {t("appearance.copy")}</Button>
-          <Button onClick={() => fileRef.current?.click()}><Upload size={13} /> {t("appearance.import")}</Button>
-          <Button onClick={() => { updatePrefs(themePreferences(DEFAULT_PREFS)); setMessage(null); setEditingMode(null); }}>
-            <RotateCcw size={13} /> {t("appearance.reset")}
-          </Button>
+        <Card key={mode} title={t("appearance.customize")} right={customize}>
+          {swatches}
+          <ColorSetting label={t("appearance.customAccent")} value={palette.accentColor} fallback={accent}
+            onChange={(accentColor) => updatePalette({ accentColor })} />
+          <ColorSetting label={t("appearance.background")} value={palette.background} fallback={dark ? "#212121" : "#ffffff"}
+            background onChange={(background) => updatePalette({ background })} />
+          <ColorSetting label={t("appearance.foreground")} value={palette.foreground} fallback={dark ? "#ededed" : "#0d0d0d"}
+            onChange={(foreground) => updatePalette({ foreground })} />
+          <ColorSetting label={t("appearance.sidebarBackground")} value={palette.sidebarBackground} fallback={dark ? "#181818" : "#f9f9f9"}
+            background onChange={(sidebarBackground) => updatePalette({ sidebarBackground })} />
+          <Row label={t("appearance.themeContrast")}>
+            <input type="range" aria-label={t("appearance.themeContrast")} min={0} max={100}
+              className="w-28 accent-accent" value={palette.themeContrast ?? 50}
+              onChange={(event) => updatePalette({ themeContrast: event.currentTarget.valueAsNumber })} />
+            <output className="w-10 text-right text-xs tabular-nums text-fg-muted">{palette.themeContrast ?? 50}</output>
+            {palette.themeContrast != null && <Button onClick={() => updatePalette({ themeContrast: null })}>{t("common.reset")}</Button>}
+          </Row>
+          {translucent}
+        </Card>
+        <Card title={t("appearance.interaction")}>
+          <Row label={t("appearance.pointerCursors")}>
+            <Switch label={t("appearance.pointerCursors")} checked={prefs.pointerCursors}
+              onChange={(pointerCursors) => updatePrefs({ pointerCursors })} />
+          </Row>
+          <Row label={t("appearance.reduceMotion")}>
+            <Switch label={t("appearance.reduceMotion")} checked={prefs.reduceMotion}
+              onChange={reduceMotion => updatePrefs({ reduceMotion })} />
+          </Row>
+          <Row label={t("appearance.copy")}>
+            <Button onClick={() => void copyTheme()}><Clipboard size={14} />{t("appearance.copy")}</Button>
+          </Row>
+          {message && <Note tone={message.tone}>{message.text}</Note>}
+        </Card>
+        {typography}
+        <Card title={t("appearance.preview")}>
+          <div className="mt-3 flex flex-wrap items-center gap-4 rounded-lg px-3.5 py-3" style={{
+            background: palette.sidebarBackground || (dark ? "#181818" : "#f9f9f9"),
+            color: palette.foreground || (dark ? "#ededed" : "#0d0d0d"),
+            fontFamily: palette.uiFontFamily || undefined
+          }}>
+            <span className="font-medium">Ocira</span>
+            <code className="rounded-md px-2 py-1 font-code" style={{
+              background: palette.background || (dark ? "#212121" : "#ffffff"),
+              fontFamily: palette.codeFontFamily || undefined
+            }}>git status</code>
+            <span aria-label={t("appearance.accent")} className="ml-auto size-4 rounded-full" style={{ background: accent }} />
+          </div>
+        </Card>
+      </> : <>
+        <Card title={t("appearance.theme")} plain right={customize}>
+          <div className="settings-themes" role="group" aria-label={t("appearance.theme")}>
+            {(["light", "dark", "system"] as const).map(theme => {
+              const Icon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor;
+              const selected = prefs.theme === theme;
+              return <button key={theme} type="button" data-preview={theme} aria-pressed={selected}
+                onClick={() => { setEditingMode(null); updatePrefs({ theme }); }}>
+                <ThemePreview theme={theme} />
+                <span><Icon size={17} aria-hidden />{t(`appearance.theme.${theme}`)}
+                  <i aria-hidden>{selected && <Check size={12} strokeWidth={3} />}</i>
+                </span>
+              </button>;
+            })}
+          </div>
+          <div className="settings-panel">
+            {swatches}
+            {translucent}
+          </div>
+        </Card>
+        {typography}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Button onClick={() => fileRef.current?.click()}><Download size={15} /> {t("appearance.import")}</Button>
+          <Button onClick={exportTheme}><Upload size={15} /> {t("appearance.export")}</Button>
+          <button type="button" className="settings-link ml-auto" onClick={() => {
+            updatePrefs(themePreferences(DEFAULT_PREFS)); setMessage(null); setEditingMode(null);
+          }}><RotateCcw size={15} />{t("appearance.reset")}</button>
           <input ref={fileRef} type="file" accept="application/json,.json" hidden
             onChange={(event) => {
               const file = event.currentTarget.files?.[0];
@@ -282,7 +371,7 @@ export function AppearanceSection() {
             }} />
         </div>
         {message && <Note tone={message.tone}>{message.text}</Note>}
-      </Card>
+      </>}
     </div>
   );
 }

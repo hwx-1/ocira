@@ -2,42 +2,42 @@ import type { CoreTool } from "ai";
 import { scopeDescription } from "../../sandbox/write-scope.js";
 import { sanitizeModelToolNames } from "../../model-pool/tool-names.js";
 import type { EphemeralSubagentRunnerInput } from "../ephemeral-swarm.js";
-import { createOrdinaryToolProfile } from "../tool-profile.js";
+import { createToolSession } from "../tool-session.js";
 import { describeRoots } from "./expert-prompts.js";
 import type { PreparedWorkflow } from "./prepare.js";
 import type { WorkflowServices } from "./services.js";
 
 type DelegatedContext = Pick<PreparedWorkflow, "taskId" | "workspaceRoot" | "extraRoots" | "modelSelection">
-  & Pick<PreparedWorkflow["delegation"], "publicHandoff" | "guidance" | "recallRoot">
-  & { limits: PreparedWorkflow["turn"]["limits"] };
+  & Pick<PreparedWorkflow["delegation"], "publicHandoff" | "guidance" | "recallClaim">
+  & Pick<PreparedWorkflow["turn"], "policy">;
 
-type SubagentServices = Pick<WorkflowServices, "recall" | "directives"> & { groupSource(): CoreTool | undefined };
+type SubagentServices = Pick<WorkflowServices, "directives"> & {
+  groupSource(): CoreTool | undefined;
+  sandboxWritable(): boolean;
+};
 
 export function prepareSubagentContext(services: SubagentServices, context: DelegatedContext, input: EphemeralSubagentRunnerInput) {
-  const { taskId, workspaceRoot, extraRoots, limits, modelSelection, publicHandoff, guidance, recallRoot } = context;
+  const { taskId, workspaceRoot, extraRoots, modelSelection, publicHandoff, guidance, recallClaim } = context;
   const { agent, boardTask, upstreamContext, handoffIndex, tools: rawTools, abortSignal: subSignal } = input;
   // Share only the read-only group source lookup, never the parent worker's
   // board-write tools or private transcript, with a temporary subagent.
   const groupSource = publicHandoff && services.groupSource();
   const scopedTools = groupSource ? { ...rawTools, "group.readSource": groupSource } : rawTools;
   const tools = sanitizeModelToolNames(scopedTools) ?? {};
-  const childToolProfile = createOrdinaryToolProfile({
-    catalog: tools,
-    userRequest: limits.noWrite ? "只读" : limits.noTerminal ? "禁止执行命令。" : "",
-    nodeInstruction: `${boardTask.title}\n${boardTask.instruction}`,
-    compact: true,
-    signal: subSignal
+  const policy = context.policy.forClaim();
+  const { limits } = context.policy;
+  const controls = createToolSession({
+    catalog: tools, policy, signal: subSignal, sandboxWritable: services.sandboxWritable,
+    writeScope: boardTask.writePaths ? "scoped" : agent.role === "lead" ? "disabled" : "workspace",
+    selection: { userRequest: "", nodeInstruction: [boardTask.title, boardTask.instruction].join("\n") }
   });
-  const roleHint = agent.role === "lead"
+  const roleHint = agent.role === "lead" && policy.permits("agent_create")
     ? "你是本次协同的子主控（lead）：如需并发拆解，可用 agent.create(role='worker') 创建下级个性化执行者，用 agent.publishTask 发布任务，用 agent.waitTasks 等待汇报并汇总结果。"
     : "你是本次协同的临时执行者（worker）：请专注完成认领的子任务。";
   // One fresh project-only retrieval per claim, never the parent's Bot,
   // private memories, attachment analysis, private Skill or transcript.
   // Keep these typed: every actual route fits optional evidence separately.
-  const subMemory = recallRoot ? services.recall({
-    taskId, projectPath: recallRoot, query: [boardTask.title, boardTask.instruction].join("\n"),
-    untrusted: false, audience: "project"
-  }) : [];
+  const subMemory = recallClaim([boardTask.title, boardTask.instruction].join("\n"));
   const subSystem = [
     agent.systemPrompt,
     roleHint,
@@ -70,7 +70,7 @@ export function prepareSubagentContext(services: SubagentServices, context: Dele
     ]
   } : undefined;
   return {
-    taskId, workspaceRoot, limits, modelSelection, agent, boardTask, subSignal, childToolProfile,
+    taskId, workspaceRoot, controls, modelSelection, agent, boardTask, subSignal,
     subSystem, subPrompt, subHandoff, contextSources: [...subMemory, ...guidance]
   };
 }

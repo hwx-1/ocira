@@ -3,9 +3,10 @@ import React, { useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { useLocalUsage } from "./account-data";
 import { t, useI18n } from "../../../lib/i18n";
-import { BarList, StatTile, Trend } from "../charts";
+import { Trend, UsageTable } from "../charts";
+import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader, Segmented } from "../primitives";
+import { Button, Card, Note, SectionDescription, Segmented } from "../primitives";
 
 /** 用量分析：按日趋势 + 按模型 / 按入口 / 按工具拆分（7 天 / 30 天） */
 export function UsageSection() {
@@ -19,38 +20,30 @@ export function UsageSection() {
 
   return (
     <div>
-      <SectionHeader title={t("usage.title")} desc={en ? "Model requests recorded by this device. Cloud charges are shown separately under Billing." : "本机记录的模型调用。云端计费请单独查看「用量与计费」。"} />
+      <SectionDescription desc={en ? "Model requests recorded by this device. Cloud charges are shown separately under Billing." : "本机记录的模型调用。云端计费请单独查看「用量与计费」。"} />
 
       <Card
-        title={t("usage.range")}
-        right={
-          <Button onClick={() => void load()} disabled={!connected} busy={loading}>
-            <RefreshCw size={13} />
-            {t("common.refresh")}
+        title={t("usage.trend")}
+        right={<div className="flex flex-wrap items-center gap-2">
+          <Segmented label={t("usage.range")} value={days}
+            options={[["7", t("usage.last7")], ["30", t("usage.last30")]]}
+            onChange={setDays} />
+          <Button onClick={() => void load()} disabled={!connected} busy={loading} ariaLabel={t("common.refresh")}>
+            <RefreshCw size={15} />
           </Button>
-        }
+        </div>}
       >
-        <Row label={t("usage.range")}>
-          <Segmented
-            value={days}
-            options={[
-              ["7", t("usage.last7")],
-              ["30", t("usage.last30")]
-            ]}
-            onChange={setDays}
-          />
-        </Row>
         {stats && totals?.requests ? (
           <>
-            <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-              <StatTile value={String(totals.requests)} label={t("billing.requests")} />
-              <StatTile value={totals.inputTokens.toLocaleString()} label={t("billing.inputTokens")} />
-              <StatTile value={totals.outputTokens.toLocaleString()} label={t("billing.outputTokens")} />
-              <StatTile value={`${Math.round(totals.successRate * 100)}%`} label={t("usage.successRate")} />
+            <div className="settings-trend-head">
+              <strong>{(totals.inputTokens + totals.outputTokens).toLocaleString()}</strong>
+              <span>{t("billing.inputTokens")} {totals.inputTokens.toLocaleString()}</span>
+              <span>{t("billing.outputTokens")} {totals.outputTokens.toLocaleString()}</span>
             </div>
-            <div className="mt-4">
-              <div className="mb-1 text-[11.5px] text-fg-faint">{t("usage.trend")}</div>
-              <Trend daily={stats.daily} />
+            <Trend daily={stats.daily} />
+            <div className="mt-3 flex flex-wrap justify-between gap-2 text-xs text-fg-muted">
+              <span>{t("profile.requests")} {totals.requests.toLocaleString()}</span>
+              <span>{t("usage.successRate")} {Math.round(totals.successRate * 100)}%</span>
             </div>
           </>
         ) : (
@@ -59,20 +52,17 @@ export function UsageSection() {
         {error && <div role="alert"><Note tone="err">{error}</Note></div>}
       </Card>
 
-      <ReplyTimingSummary />
       {Boolean(stats?.totals.requests) && stats && (
-        <>
-          <Card title={t("usage.byModel")}>
-            <BarList rows={stats.byModel} emptyLabel={t("common.empty")} />
-          </Card>
-          <Card title={t("usage.bySource")}>
-            <BarList rows={stats.bySource} emptyLabel={t("common.empty")} />
-          </Card>
-          <Card title={t("usage.tools")}>
-            <BarList rows={stats.tools} emptyLabel={t("common.empty")} />
-          </Card>
-        </>
+        <SettingsTabs label={t("usage.title")}>
+          {(["byModel", "bySource", "tools"] as const).map(key =>
+            <SettingsTab key={key} value={key} label={t(`usage.${key}`)}>
+              <UsageTable rows={stats[key]} label={t(`usage.${key}`)}
+                totalRequests={key === "tools" ? undefined : stats.totals.requests} />
+            </SettingsTab>
+          )}
+        </SettingsTabs>
       )}
+      <ReplyTimingSummary />
     </div>
   );
 }

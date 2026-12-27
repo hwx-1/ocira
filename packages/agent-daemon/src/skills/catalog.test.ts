@@ -159,3 +159,18 @@ describe("Skill 固定上下文预算", () => {
     expect(limited.skipped[0].reason).toContain("预算");
   });
 });
+
+it("omits a pinned body and its index when the plugin changes before the next model step", async () => {
+  const { SkillAccess } = await import("../plugin-runtime/skill-access.js");
+  const { fitContextSources } = await import("../context/sources.js");
+  const current = { ...record, pinnedSkills: ["demo-skill"] };
+  const access = new SkillAccess(() => ({ get: () => current, audit: () => {} }), () => {});
+  const sources = access.skillSources(undefined, [current]);
+  const fit = () => fitContextSources({ sources, system: "", messages: [], tools: [], window: 8192 });
+  expect(fit().system).toContain("SECRET_FULL_BODY_123");
+  current.enabled = false;
+  expect(fit().system).toBe("");
+  current.enabled = true;
+  current.fingerprint = "replaced";
+  expect(fit().counts).toMatchObject({ contextSkillBodies: 0, contextSkillIndexesOmitted: 1 });
+});

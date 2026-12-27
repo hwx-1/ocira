@@ -1,7 +1,7 @@
 import { sanitizeModelToolNames } from "../tool-names.js";
 import { timing } from "../../context/turn-timing.js";
 import { generateText, type CoreTool } from "ai";
-import type { ModelCapability } from "@myagent/protocol-sdk";
+import type { ModelCapability, TaskModelOption } from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
 import { collectLocalCliText } from "../local-cli-runner.js";
 import { withModelRetries } from "../retrying-model.js";
@@ -24,6 +24,8 @@ export async function generateWithFallback(pool: ModelPoolState, params: {
   preferredModelId?: string;
   logicalModelId?: string;
   strict?: boolean;
+  /** A plugin may only use the task's selected API route, never a local CLI or another plugin. */
+  pluginRoute?: { endpointId?: string; actualModelName?: string; source?: TaskModelOption["source"] };
   system: string;
   prompt: string;
   temperature?: number;
@@ -33,12 +35,16 @@ export async function generateWithFallback(pool: ModelPoolState, params: {
   params = { ...params, tools: sanitizeModelToolNames(params.tools) };
   const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
   const candidates = resolveCandidateEndpoints(pool, {
+    ...params.pluginRoute,
     tier: params.tier,
     preferredModelId: params.preferredModelId,
     logicalModelId: params.logicalModelId,
     strict: params.strict,
     requiredCapability: hasTools ? "tool_use" : undefined
-  }).filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
+  }).filter(ep => !params.pluginRoute || (!isProviderRoute(ep) && ep.providerType !== "local-cli" &&
+    (!params.pluginRoute.endpointId || ep.endpointId === params.pluginRoute.endpointId) &&
+    (!(params.preferredModelId ?? params.logicalModelId) || ep.logicalModelId === (params.preferredModelId ?? params.logicalModelId))))
+    .filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
 
   if (candidates.length === 0) {
     throw new Error(
@@ -92,6 +98,7 @@ export async function generateWithFallback(pool: ModelPoolState, params: {
         prompt: params.prompt,
         temperature: params.temperature ?? 0.2,
         tools: params.tools,
+        ...(params.pluginRoute ? { maxTokens: 2048 } : {}),
         maxSteps: params.maxSteps ?? 8
       });
 

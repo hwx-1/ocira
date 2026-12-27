@@ -16,6 +16,7 @@ export class McpToolInvoker {
   async call(qualifiedId: string, args: unknown, context: McpCallContext): Promise<McpToolResult> {
     context.abortSignal?.throwIfAborted();
     const { tool, client, version, isCurrent } = this.servers.resolve(qualifiedId);
+    if (!isCurrent()) throw new Error("MCP 服务授权已失效");
     const readOnly = tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
     const startedAt = Date.now();
     const taskId = context.taskId;
@@ -53,13 +54,15 @@ export class McpToolInvoker {
           throw new Error(`用户拒绝 MCP 工具调用: ${tool.name}`);
         }
         this.grants.remember(grant, scope, version, taskId);
-      } else if (!readOnly) {
+      } else {
         denied = true;
-        throw new Error(`MCP 写入工具 ${tool.name} 需要审批处理器，默认拒绝`);
+        throw new Error(`MCP 工具 ${tool.name} 需要审批处理器，默认拒绝`);
       }
       context.abortSignal?.throwIfAborted();
+      if (!isCurrent()) throw new Error("MCP 服务在调用前已变化");
       const result = await client.callTool(tool.name, args, context.timeoutMs ?? 60_000, context.abortSignal);
       context.abortSignal?.throwIfAborted();
+      if (!isCurrent()) throw new Error("MCP 服务在调用期间已变化，结果已丢弃");
       const normalized = boundToolResult(result);
       this.audit?.({ pluginId: tool.pluginId, action: "tool_called", decision: "allowed", summary: `调用 ${tool.name}` });
       if (taskId) {

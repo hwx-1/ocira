@@ -306,7 +306,7 @@ test("ready restores foreground, keyboard has a single subscription, theme follo
   await invoke("app.theme", { value: "light" });
   assert.deepEqual(events, ["background", "active", true, false]);
   assert.deepEqual(themes.map(x => [x.statusBarColor, x.statusBarContentColor]), [
-    ["#212121", "#ffffff"], ["#ffffff", "#000000"]
+    ["#131421", "#ffffff"], ["#fcfcff", "#000000"]
   ]);
   await invoke("ready");
   assert.equal(subscriptions, 1);

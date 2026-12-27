@@ -2,6 +2,7 @@ import { routeGroupTargets } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../../config.js";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
 import { DiscussionDispatcher, type DiscussionDispatchInput } from "../../system/discussion-dispatch.js";
+import { GroupCoordinator } from "./group-coordinator.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
 /** 群任务板自动认领：自动派发给空闲 Bot 的指令（与用户手动「让 Bot 认领并开工」保持一致） */
@@ -12,7 +13,10 @@ export const MAX_BOARD_AUTO_DISPATCH_BOTS = 4;
 const MAX_BOARD_AUTO_DISPATCH_ATTEMPTS = 2;
 
 export class GroupAutoDispatch {
-  constructor(private readonly services: Pick<DaemonRuntime, "board" | "dispatch" | "events">) {}
+  readonly coordinator: GroupCoordinator;
+  constructor(private readonly services: Pick<DaemonRuntime, "board" | "dispatch" | "events" | "discussion">) {
+    this.coordinator = new GroupCoordinator(services);
+  }
 
   /** 群任务板自动认领：群 -> 合并触发的防抖定时器 */
   private boardAutoDispatchTimers = new Map<string, NodeJS.Timeout>();
@@ -41,6 +45,8 @@ export class GroupAutoDispatch {
 
   /** 任务板自动认领：合并同批次的多次触发，避免一次发布 N 条任务引发 N 轮派发 */
   scheduleBoardAutoDispatch(groupId: string, reason: string, delayMs = 800) {
+    // Managed plans are independent of the optional open-board auto-claim switch.
+    void this.coordinator.pump(groupId);
     if (!daemonConfig.groupBoardAutoDispatch) return;
     const existing = this.boardAutoDispatchTimers.get(groupId);
     if (existing) clearTimeout(existing);
@@ -150,6 +156,7 @@ export class GroupAutoDispatch {
   sweepGroupBoardAutoDispatch() {
     for (const group of daemonDb.listGroups()) {
       for (const task of daemonDb.recoverGroupBoardClaims(group.id)) this.services.board.emitBoardUpdated(task);
+      this.coordinator.recover(group.id);
       const hasOpen = daemonDb.listGroupBoardTasks(group.id).some((task) => task.status === "open");
       if (hasOpen) this.scheduleBoardAutoDispatch(group.id, "startup", 300);
     }

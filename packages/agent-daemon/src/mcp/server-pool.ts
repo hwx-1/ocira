@@ -12,6 +12,16 @@ interface ServerEntry {
 export class McpServerPool {
   private readonly servers = new Map<string, ServerEntry>();
   private readonly modelNameOwners = new Map<string, string>();
+  private readonly byId = new Map<string, McpToolDescriptor>();
+
+  private release(entry: ServerEntry) {
+    for (const tool of entry.tools) {
+      if (this.byId.get(tool.qualifiedId) !== tool) continue;
+      this.byId.delete(tool.qualifiedId);
+      this.modelNameOwners.delete(tool.modelFunctionName);
+    }
+    entry.tools = [];
+  }
 
   constructor(
     private readonly createClient: McpClientFactory,
@@ -25,19 +35,14 @@ export class McpServerPool {
     const existing = this.servers.get(key);
     if (existing?.status === "starting") throw new Error("MCP 服务正在启动");
     if (existing?.status === "running") {
-      if (JSON.stringify(existing.config) === JSON.stringify(config)) return existing.tools;
+      if (JSON.stringify(existing.config) === JSON.stringify(config) && existing.config.current?.() !== false) return [...existing.tools];
       this.stopServer(key);
     }
     this.clearGrants(key);
     const client = this.createClient(config, (code, signal, stderr) => {
       const current = this.servers.get(key);
       if (!current || current.client !== client || current.status === "stopped") return;
-      for (const tool of current.tools) {
-        if (this.modelNameOwners.get(tool.modelFunctionName) === tool.qualifiedId) {
-          this.modelNameOwners.delete(tool.modelFunctionName);
-        }
-      }
-      current.tools = [];
+      this.release(current);
       current.status = "error";
       this.clearGrants(key);
       current.lastError = `MCP Server 退出 (${code ?? signal})${stderr ? `: ${stderr.slice(-400)}` : ""}`;
@@ -45,10 +50,10 @@ export class McpServerPool {
       this.onUnexpectedExit(key, current.lastError);
     });
     const entry: ServerEntry = { config, client, tools: [], status: "starting" };
-    const claimed: Array<{ modelFunctionName: string; qualifiedId: string }> = [];
     this.servers.set(key, entry);
     try {
       await client.start();
+      if (this.servers.get(key) !== entry || entry.status !== "starting") throw new Error("MCP 服务已停止");
       this.audit?.({ pluginId: key, action: "process_started", decision: "allowed", summary: `启动 MCP ${config.name}` });
       const response = await client.listTools();
       if (this.servers.get(key) !== entry || entry.status !== "starting") throw new Error("MCP 服务已停止");
@@ -62,22 +67,19 @@ export class McpServerPool {
         used.add(modelFunctionName);
         const owner = this.modelNameOwners.get(modelFunctionName);
         if (owner && owner !== qualifiedId) throw new Error(`模型函数名已被其他来源占用: ${modelFunctionName}`);
-        this.modelNameOwners.set(modelFunctionName, qualifiedId);
-        claimed.push({ modelFunctionName, qualifiedId });
         descriptors.push({ ...tool, pluginId: key, serverName: config.name, qualifiedId, modelFunctionName });
       }
+      // Publish both indexes together after validating every descriptor.
       entry.tools = descriptors;
+      for (const item of descriptors) {
+        this.modelNameOwners.set(item.modelFunctionName, item.qualifiedId);
+        this.byId.set(item.qualifiedId, item);
+      }
       entry.status = "running";
       entry.lastError = undefined;
-      return entry.tools;
+      return [...entry.tools];
     } catch (error) {
-      // 只释放本次启动成功声明的名字，不能误删其他来源的同名 owner。
-      for (const claim of claimed) {
-        if (this.modelNameOwners.get(claim.modelFunctionName) === claim.qualifiedId) {
-          this.modelNameOwners.delete(claim.modelFunctionName);
-        }
-      }
-      entry.tools = [];
+      this.release(entry);
       if (entry.status !== "stopped") {
         entry.status = "error";
         entry.lastError = error instanceof Error ? error.message : String(error);
@@ -90,10 +92,9 @@ export class McpServerPool {
   public stopServer(pluginId: string): void {
     const entry = this.servers.get(pluginId);
     if (!entry || entry.status === "stopped") return;
-    for (const tool of entry.tools) this.modelNameOwners.delete(tool.modelFunctionName);
-    entry.client.stop();
-    entry.tools = [];
     entry.status = "stopped";
+    this.release(entry);
+    entry.client.stop();
     this.clearGrants(pluginId);
     this.audit?.({ pluginId, action: "process_exited", decision: "recorded", summary: `停止 MCP ${entry.config.name}` });
   }
@@ -111,6 +112,8 @@ export class McpServerPool {
     const entry = this.servers.get(pluginId);
     return entry ? {
       status: entry.status,
+      version: entry.config.pluginVersion,
+      host: entry.config.url ? new URL(entry.config.url).host : undefined,
       lastError: entry.lastError,
       toolCount: entry.tools.length,
       running: entry.client.isRunning(),
@@ -119,12 +122,12 @@ export class McpServerPool {
   }
 
   resolve(qualifiedId: string) {
-    const tool = this.listTools().find((candidate) => candidate.qualifiedId === qualifiedId);
+    const tool = this.byId.get(qualifiedId);
     if (!tool) throw new Error(`MCP 工具未启用或已消失: ${qualifiedId}`);
     const entry = this.servers.get(tool.pluginId)!;
     const version = entry.config.pluginVersion ?? "";
     const isCurrent = () => this.servers.get(tool.pluginId) === entry && entry.status === "running"
-      && (entry.config.pluginVersion ?? "") === version;
+      && (entry.config.pluginVersion ?? "") === version && entry.config.current?.() !== false;
     return { tool, client: entry.client, version, isCurrent };
   }
 

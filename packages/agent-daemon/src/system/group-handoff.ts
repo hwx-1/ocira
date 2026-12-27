@@ -14,7 +14,7 @@ const columns = `m.id,m.group_id AS groupId,m.sender,m.bot_id AS botId,m.kind,m.
   m.task_id AS taskId,m.created_at AS createdAt,m.meta`;
 // Public source rows only. A task result is usable only when author, task and group
 // match. Never fall back to a global message lookup, private chat or task transcript.
-const publicRow = `m.sender IN ('user','bot') AND m.kind IN ('text','result')
+const publicRow = `COALESCE(json_extract(m.meta,'$.editState'),'') NOT IN ('recalled','superseded') AND m.sender IN ('user','bot') AND m.kind IN ('text','result')
   AND COALESCE(json_extract(m.meta, '$.incomplete'),0)=0
   AND (m.task_id IS NULL OR EXISTS (SELECT 1 FROM tasks t WHERE t.id=m.task_id
     AND t.group_id=m.group_id AND t.bot_id=m.bot_id AND t.untrusted_event=0

@@ -84,6 +84,13 @@ describe("PluginScanner 只读发现", () => {
     expect(result.diagnostics.some((d) => d.code === "INSTALL_SCRIPT_NOT_RUN")).toBe(true);
   });
 
+  it("只声明 Streamable HTTP MCP 端点的主机和端口", async () => {
+    write(path.join(project, ".mcp.json"), mcpConfig({ remote: { url: "http://localhost:3845/mcp" } }));
+    const scan = await scanner().scan();
+    expect(scan.plugins.find(p => p.manifestId === "remote")?.manifest.permissions)
+      .toMatchObject([{ permission: "network", hosts: ["localhost:3845"] }]);
+  });
+
   it("损坏 JSON 产生定位诊断且不中断其他来源", async () => {
     skill(home, ".agents/skills/alive", "alive");
     write(path.join(project, ".mcp.json"), "{ this is not valid JSON");
@@ -187,4 +194,23 @@ describe("PluginScanner 只读发现", () => {
     }
     expect(result.diagnostics.filter((d) => d.code === "INVALID_SKILL")).toHaveLength(0);
   }, 30_000);
+});
+
+it("扫描 Provider 仅登记公开 HTTPS 端点，实际主机必须事先声明", async () => {
+  const npm = path.join(temp, "node_modules");
+  const file = path.join(npm, "sample", "package.json");
+  const manifest = {
+    name: "sample", version: "1.0.0", kinds: ["model-provider"], provides: ["models"], entry: "main.mjs",
+    permissions: [{ permission: "network", hosts: ["api.example.test:8443"] }],
+    providerOptions: { baseUrl: "https://api.example.test:8443/v1", apiKey: "never-persist", headers: { "x-token": "hidden" } }
+  };
+  write(file, JSON.stringify(manifest));
+  const scan = () => scanner({ npmGlobalRoots: [npm] }).scan();
+  const result = await scan();
+  expect(result.plugins.find(p => p.name === "sample")?.manifest.metadata.providerOptions)
+    .toEqual({ baseUrl: manifest.providerOptions.baseUrl });
+  expect(JSON.stringify(result)).not.toContain("never-persist");
+  manifest.providerOptions.baseUrl = "https://api.example.test/v1";
+  write(file, JSON.stringify(manifest));
+  expect((await scan()).plugins.some(p => p.name === "sample")).toBe(false);
 });

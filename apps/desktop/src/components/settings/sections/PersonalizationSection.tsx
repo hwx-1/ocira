@@ -3,7 +3,7 @@ import { MemoryManager } from "../../MemoryManager";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { useSettingsDraft } from "../use-settings-draft";
-import { Button, Card, Note, Row, SectionHeader, Segmented, Switch, TextArea } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription, Segmented, Switch, TextArea } from "../primitives";
 
 /** 个性化：全局指令、输出详细度与本机记忆管理。 */
 export function PersonalizationSection() {
@@ -32,9 +32,9 @@ export function PersonalizationSection() {
 
   return (
     <div>
-      <SectionHeader title={t("personalization.title")} desc={t("personalization.desc")} />
+      <SectionDescription desc={t("personalization.desc")} />
 
-      <Card>
+      <Card title={t("personalization.preferences")}>
         <Row label={t("personalization.tone")} desc={t("personalization.toneDesc")}>
           <Segmented
             value={personalization.tone}
@@ -46,26 +46,6 @@ export function PersonalizationSection() {
             ]}
             onChange={(tone) => void updateMemorySetting({ tone })}
           />
-        </Row>
-        <Row label={t("personalization.instructions")} desc={t("personalization.instructionsDesc")} stacked>
-          <TextArea
-            rows={5}
-            value={draft}
-            disabled={disabled}
-            placeholder={t("personalization.instructionsPlaceholder")}
-            onChange={(e) => setDraft(e.target.value)}
-          />
-          <div className="mt-2 flex justify-end gap-2">
-            {dirty && <Button onClick={restore} disabled={memorySettingSaving}>{t("common.cancel")}</Button>}
-            <Button
-              variant="primary"
-              disabled={disabled || !dirty}
-              busy={memorySettingSaving}
-              onClick={() => void updateMemorySetting({ customInstructions: draft })}
-            >
-              {t("common.save")}
-            </Button>
-          </div>
         </Row>
         <Row label={t("personalization.verbosity")}>
           <Segmented
@@ -79,8 +59,36 @@ export function PersonalizationSection() {
             onChange={(outputVerbosity) => void updateMemorySetting({ outputVerbosity })}
           />
         </Row>
+        <Row label={t("personalization.suggestedPrompts")} desc={t("personalization.suggestedPromptsDesc")}>
+          <Switch
+            label={t("personalization.suggestedPrompts")}
+            checked={prefs.showSuggestedPrompts}
+            onChange={(showSuggestedPrompts) => updatePrefs({ showSuggestedPrompts })}
+          />
+        </Row>
       </Card>
 
+      <Card title={t("personalization.instructions")} plain>
+        <TextArea aria-label={t("personalization.instructions")}
+          rows={4}
+          value={draft}
+          disabled={disabled}
+          placeholder={t("personalization.instructionsPlaceholder")}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+          <span className="mr-auto text-xs text-fg-muted">{t("personalization.instructionsDesc")}</span>
+          {dirty && <Button onClick={restore} disabled={memorySettingSaving}>{t("common.cancel")}</Button>}
+          <Button
+            variant="primary"
+            disabled={disabled || !dirty}
+            busy={memorySettingSaving}
+            onClick={() => void updateMemorySetting({ customInstructions: draft })}
+          >
+            {t("common.save")}
+          </Button>
+        </div>
+      </Card>
       <Card title={t("personalization.memories")}>
         <Row label={t("personalization.memoryEnabled")} desc={t("personalization.memoryEnabledDesc")}>
           <Switch
@@ -106,15 +114,6 @@ export function PersonalizationSection() {
           <Note>{t("memory.capturePrivacy")}</Note>
         </details>
         {memoryManager && <div className="pt-2"><MemoryManager {...memoryManager} allowClear /></div>}
-      </Card>
-      <Card>
-        <Row label={t("personalization.suggestedPrompts")} desc={t("personalization.suggestedPromptsDesc")}>
-          <Switch
-            label={t("personalization.suggestedPrompts")}
-            checked={prefs.showSuggestedPrompts}
-            onChange={(showSuggestedPrompts) => updatePrefs({ showSuggestedPrompts })}
-          />
-        </Row>
       </Card>
     </div>
   );

@@ -58,7 +58,8 @@ export function ApprovalSheet({
   };
 
   return (
-    <Sheet
+    <Sheet art={rejecting ? "edit" : "review"}
+      onBack={rejecting ? () => setRejectingId(null) : undefined}
       visible={visible}
       onClose={() => {
         setRejectingId(null);

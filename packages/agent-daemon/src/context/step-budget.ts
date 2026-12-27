@@ -2,7 +2,7 @@ import { compactContext } from "./compaction.js";
 import { contextInputLimit, ContextBudgetError, isContextBudgetError, type ContextMessage } from "./types.js";
 import { measureContextRequest } from "./measurement.js";
 import { budgetGroupHandoff, handoffWindow, type GroupHandoff } from "./handoff-budget.js";
-import { fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "./sources.js";
+import { assertSourcesActive, fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "./sources.js";
 import { timing } from "./turn-timing.js";
 
 /** Operates on the actual wire history of this step. No ambient text/markup is
@@ -43,6 +43,7 @@ export async function prepareContextStep<T extends ContextMessage>(
       // request's historyLength boundary and could hide the current user turn.
       lastInputTokens: groupHandoff?.historyLength === undefined ? request.lastInputTokens : undefined
     });
+    assertSourcesActive(contextSources);
     const fitted = fitContextSources({
       sources: contextSources, system, messages: result.messages, tools: request.toolsDescription, window: contextWindow,
       estimatedTokens: result.estimatedTokens, maxSystemChars, group: !!groupHandoff,

@@ -175,6 +175,10 @@ try {
   await trigger.getByText("完全访问", { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.permissionsFixture.resumes), []);
   // The project task is still paused. Other conversations must neither offer nor request its resume.
+  const botConversations = page.getByTitle("Bot 会话", { exact: true });
+  if (await botConversations.isVisible() && await botConversations.getAttribute("aria-expanded") === "false") {
+    await botConversations.click();
+  }
   for (const view of [/^群聊$/, /^对话$/, /^前端审查官/]) {
     await page.getByRole("button", { name: view }).first().click();
     await trigger.click();

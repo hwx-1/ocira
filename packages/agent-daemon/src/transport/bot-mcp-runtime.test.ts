@@ -70,7 +70,8 @@ describe("private desktop Bot MCP", () => {
       broadcast: () => {},
       runAgentLoop: async input => {
         const connect = input.tools!.bot_mcp_connect;
-        expect(connect.description).not.toMatch(/remote|example.org|off|server.mjs/);
+        expect(connect.description).toContain("remote");
+        expect(connect.description).not.toMatch(/example\.org|"off"|server\.mjs/);
         expect(approve).not.toHaveBeenCalled();
         await connect.execute!({ serverId }, call("connect"));
         const next = input.getStepTools!();
@@ -96,7 +97,7 @@ describe("private desktop Bot MCP", () => {
   it("rejects untrusted, non-local, wrong-owner and unlisted expert access", () => {
     expect(attempt("untrusted", true).session()).toBeUndefined();
     const { session, entry, approve } = attempt("origin");
-    expect(session()?.forNode({}, [], () => true)).toBeUndefined();
+    expect(session()?.forNode({ round: 1, nodeId: "node" }, [], () => true)).toBeUndefined();
     entry.localWorkspace = false;
     expect(session()).toBeUndefined();
     entry.localWorkspace = true;
@@ -104,13 +105,88 @@ describe("private desktop Bot MCP", () => {
     expect(session()).toBeUndefined();
     expect(approve).not.toHaveBeenCalled();
     expect(config.formatBotMcpPrompt(bot)).not.toContain(fixture);
-    expect(config.formatBotMcpPrompt(bot)).toContain("暂不支持 HTTP");
+    expect(config.formatBotMcpPrompt(bot)).toContain("http");
+  });
+
+  it("shares only the active project's registrations and checks read-only roles and revocation", async () => {
+    const { mcpAccess, mcpSources } = await import("./mcp-access.js");
+    const { pluginRuntime } = await import("../plugin-runtime/manager.js");
+    const { sourceToken } = await import("../mcp/registry.js");
+    const { BotMcpSession } = await import("../mcp/bot-session.js");
+    const id = "project-test";
+    const launch = { permission: "process.spawn", commands: [process.execPath] };
+    const record = { id, name: "test", enabled: true, trusted: true, fingerprint: "v1", projectPath: home,
+      source: { kind: "project-mcp", projectPath: home, root: home }, kinds: ["mcp-server"],
+      manifest: { kinds: ["mcp-server"], permissions: [launch], metadata: { command: process.execPath, args: [fixture] } },
+      permissions: [{ ...launch, decision: "allow", scope: "plugin-version", manifestFingerprint: "v1" }]
+    } as unknown as ReturnType<typeof db.pluginRegistry.list>[number];
+    const records = vi.spyOn(db.pluginRegistry, "list").mockReturnValue([record]);
+    const lookup = vi.spyOn(db.pluginRegistry, "get").mockImplementation(key => key === id ? record : undefined);
+    const audit = vi.spyOn(db.pluginRegistry, "audit").mockImplementation(() => undefined);
+    const sources = mcpSources(undefined, home, () => true);
+    const approve = vi.fn(async () => true);
+    const session = new BotMcpSession({ taskId: "shared", botId: "", cwd: home, signal: new AbortController().signal,
+      ...sources, approve, emit: () => {}, record: () => {} });
+    try {
+      // Exercise the same activation and version-bound tool publication as desktop.
+      expect(sources.shared.tools()).toHaveLength(0);
+      expect((await pluginRuntime.sync()).errors).toEqual([]);
+      const items = pluginRuntime.mcp.listTools().filter(tool => tool.pluginId === id);
+      expect(items).toHaveLength(2);
+      expect(mcpSources(undefined, home + "/other", () => true).shared.tools()).toHaveLength(0);
+      expect(mcpSources(undefined, undefined, () => true).shared.tools()).toHaveLength(0);
+      record.fingerprint = "v2";
+      expect(sources.shared.tools()).toHaveLength(0);
+      record.fingerprint = "v1";
+      record.trusted = false;
+      expect(sources.shared.tools()).toHaveLength(0);
+      record.trusted = true;
+      expect(sources.shared.tools()).toHaveLength(2);
+      expect(mcpAccess(["missing"]).allowed).toEqual([]);
+      expect(mcpAccess(["expert-ux-designer"])).toMatchObject({ allowed: undefined, readOnly: false });
+      const role = mcpAccess(["expert-ux-designer", "expert-security-auditor"]);
+      expect(role.readOnly).toBe(true);
+      const tools = session.forNode({}, role.allowed, role.current, { fixed: true, readOnly: role.readOnly })!();
+      const serverId = "plugin_" + sourceToken(id);
+      const result = await tools.bot_mcp_connect.execute!({ serverId }, call("discover"));
+      expect(result.loaded).toEqual([items[0].modelFunctionName]);
+      const invoke = (index: number) => tools.bot_mcp_call.execute!({
+        serverId, name: items[index].modelFunctionName, args: { text: "ok" }
+      }, call("invoke"));
+      expect(await invoke(1)).toHaveProperty("error");
+      expect(approve).not.toHaveBeenCalled();
+      expect(await invoke(0)).toMatchObject({ content: [{ text: "ok" }] });
+      approve.mockImplementationOnce(async () => { record.enabled = false; return true; });
+      expect(await invoke(0)).toMatchObject({ isError: true, error: expect.stringContaining("已变更") });
+      expect(session.forNode({}, undefined, () => true)).toBeUndefined();
+      session.close();
+      expect(pluginRuntime.mcp.status(id)?.running).toBe(true);
+    } finally {
+      session.close();
+      await pluginRuntime.retire(id);
+      lookup.mockRestore();
+      audit.mockRestore();
+      records.mockRestore();
+    }
+  });
+
+  it("does not leak a local process error into chat or permit a role change during approval", async () => {
+    const { session, entry, approve } = attempt("stale");
+    expect(session()).toBeDefined();
+    let live = true;
+    const node = entry.botMcp!.forNode({}, undefined, () => live, { fixed: true })!();
+    approve.mockRejectedValueOnce(new Error("local-process-secret"));
+    const failed = await node.bot_mcp_connect.execute!({ serverId }, call("unavailable"));
+    expect(failed).toMatchObject({ isError: true });
+    expect(JSON.stringify(failed)).not.toContain("local-process-secret");
+    approve.mockImplementationOnce(async () => { live = false; return { approved: true }; });
+    expect(await node.bot_mcp_connect.execute!({ serverId }, call("revoked"))).toMatchObject({ isError: true });
   });
 
   it("rechecks configuration after approval and stops exposing tools after a restrictive steer", async () => {
     const { session, approve } = attempt("revocation");
     let permitted = true;
-    const tools = session()!.forNode({}, undefined, () => permitted)!;
+    const tools = session()!.forNode({ round: 1, nodeId: "node" }, undefined, () => permitted)!;
     const connect = tools().bot_mcp_connect;
     approve.mockResolvedValueOnce({ approved: false });
     await expect(connect.execute!({ serverId }, call("denied"))).rejects.toThrow(/未获准/);

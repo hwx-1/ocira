@@ -1,10 +1,9 @@
 import path from "node:path";
+import { hybridScore } from "../rag/vector.js";
+import { compileQuery, scoreText, normalizeText } from "../rag/lexical.js";
 import {
   MEMORY_SEARCH_BUCKET,
   isGlobalReplyPreference,
-  memorySearchNormalize,
-  memorySearchQuery,
-  memorySearchScore,
   searchableMemory
 } from "./search.js";
 import {
@@ -20,13 +19,13 @@ import { recordLine } from "./format.js";
 // Independent serialized-character budgets. One full/hostile scope cannot
 // crowd out the others, including when quote escapes expand a record.
 const SCOPE_BUDGET: Readonly<Record<Scope, number>> = { global: 780, project: 860, bot: 820 };
-// Per scope: three full-index hit buckets, three recent fallback buckets and a
+// Per scope: three lexical, three semantic, three recent fallback buckets and a
 // small explicit preference bucket. Explicit project rules are handled separately.
-const MAX_SCOPE_CANDIDATES = 6 * MEMORY_SEARCH_BUCKET + 8;
+const MAX_SCOPE_CANDIDATES = 9 * MEMORY_SEARCH_BUCKET + 8;
 const MAX_SCOPE_RECORDS = 8;
 // Matches on the review template alone (e.g. "这个项目" or "当前版本")
 // don't establish that a disputed fact is relevant to the current turn.
-const REVIEW_BOILERPLATE = memorySearchQuery(
+const REVIEW_BOILERPLATE = compileQuery(
   "本项目 项目规则 项目决策 项目经验 历史故障 用户明确选择 用户多次说明选择 用户多次说明曾放弃 " +
   "理由是 的根因是 当时的处理方式是 当时的原因是 仅供排查 当前版本需重新验证 不代表当前仍然不可用"
 ).words;
@@ -43,7 +42,8 @@ export function authorizedScope(row: MemoryContextCandidate, options: MemoryCont
 
 export function rankMemoryContext(rows: readonly MemoryContextCandidate[], options: MemoryContextOptions = {}) {
   const scoped = { ...options, projectPath: options.projectPath ? path.resolve(options.projectPath) : undefined };
-  const query = memorySearchQuery(options.query);
+  const query = compileQuery(options.query);
+  const directed = query.words.size > 0 || query.signals.size > 0;
   let relatedConflict = false;
   const conflictQuery = { ...query, words: new Set([...query.words].filter(word => !REVIEW_BOILERPLATE.has(word))) };
   type Ranked = { row: MemoryContextCandidate; relevance: number; preference: boolean };
@@ -58,11 +58,11 @@ export function rankMemoryContext(rows: readonly MemoryContextCandidate[], optio
     if (row.provenance?.conflict?.state === "unresolved") {
       // DB compares *all* active approvals, including peers outside the hit
       // bucket. Neither freshness nor an ordinary pin resolves a disagreement.
-      if (row.scope === "project" && memorySearchScore(content, conflictQuery)) relatedConflict = true;
+      if (row.scope === "project" && hybridScore(scoreText(content, conflictQuery), row.similarity)) relatedConflict = true;
       continue;
     }
     byScope[row.scope].push({
-      row: { ...row, content }, relevance: memorySearchScore(content, query),
+      row: { ...row, content }, relevance: hybridScore(scoreText(content, query), row.similarity),
       preference: row.scope === "global" && isGlobalReplyPreference(content)
     });
   }
@@ -94,12 +94,12 @@ export function rankMemoryContext(rows: readonly MemoryContextCandidate[], optio
     for (const { row, relevance, preference } of byScope[scope]) {
       if (!row.pinned) reserveNotice();
       if (count >= MAX_SCOPE_RECORDS) break;
-      // Unpinned automatic facts must match current intent. Unpinned manual
-      // preferences are still meaningful without a match, but bound that fallback.
+      // Recency is not evidence for a directed question. Unrelated manual
+      // facts (e.g. another record's number) can be mistaken for the answer.
       if (!row.pinned && row.source === "automatic" && ((!relevance && !preference) || automatic >= 3)) continue;
       if (!row.pinned && row.source === "manual" && !relevance && !preference &&
-          (row.provenance?.sources?.length || row.provenance?.historicalCheck || fallback >= 2)) continue;
-      const normalized = memorySearchNormalize(row.content);
+          (directed || row.provenance?.sources?.length || row.provenance?.historicalCheck || fallback >= 2)) continue;
+      const normalized = normalizeText(row.content);
       if (seen.has(normalized)) continue;
       const size = recordLine(row).length + (count ? 1 : 0);
       if (outputLength + size > SCOPE_BUDGET[scope]) continue;

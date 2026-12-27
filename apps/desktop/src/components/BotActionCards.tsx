@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, Clock3, FileText, Link2, Loader2, Zap } from "lucide-react";
+import { BookOpen, Brain, Check, ChevronDown, ChevronRight, Clock3, FileText, Link2, Loader2, UserRoundPlus, Zap } from "lucide-react";
 import type { BotChatActionProposal } from "@myagent/protocol-sdk";
+import { BotAvatar } from "./BotAvatar";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
 
@@ -25,6 +26,7 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
   const isEn = lang === "en";
   const [status, setStatus] = useState<"idle" | "applying" | "applied">("idle");
   const [error, setError] = useState<string | null>(null);
+  const [createdAvatar, setCreatedAvatar] = useState<string>();
   const [expanded, setExpanded] = useState(false);
   const [connectorCredential, setConnectorCredential] = useState("");
   const [connectorTarget, setConnectorTarget] = useState(
@@ -85,7 +87,9 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
         };
       case "propose_bot":
         return {
-          icon: <Bot size={13} className="text-blue" />,
+          icon: createdAvatar || proposal.avatar
+            ? <BotAvatar avatar={createdAvatar ?? proposal.avatar} size="sm" />
+            : <UserRoundPlus size={14} />,
           title: proposal.title || (isEn ? `Create Bot: ${proposal.name}` : `新建专属 Bot：${proposal.name}`),
           subtitle: proposal.summary || proposal.purpose,
           cta: isEn ? "Create Bot" : "同意并创建 Bot",
@@ -151,7 +155,7 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
           });
           break;
         case "propose_bot": {
-          const created = await daemonRpc.request<{ id?: string }>("bot.create", {
+          const created = await daemonRpc.request<{ id: string; avatar: string }>("bot.create", {
             name: proposal.name,
             avatar: proposal.avatar,
             persona: proposal.persona || proposal.purpose,
@@ -159,7 +163,8 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
             templateId: proposal.templateId ?? undefined,
             preferredModelId: proposal.preferredModelId ?? undefined
           });
-          if (proposal.addToGroupId && created?.id) {
+          setCreatedAvatar(created.avatar);
+          if (proposal.addToGroupId && created.id) {
             await daemonRpc.request("group.addMember", {
               groupId: proposal.addToGroupId,
               botId: created.id

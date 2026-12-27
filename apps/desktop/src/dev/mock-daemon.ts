@@ -7,6 +7,7 @@
 import type { AttachmentInfo, ChatMessageView, NamedAgentRun, ReasoningEffort, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   GroupHandoffEditSchema, type GroupHandoffView,
+  DEFAULT_BOT_AVATAR, nextBotAvatar, readBotAvatarId,
   buildLocalModelIds,
   FsReadBatchParamsSchema,
   TaskInputSchema,
@@ -1173,6 +1174,21 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       }, 1750);
       return { status: "queued" };
     }
+    case "task.recallTurn": {
+      const task = tasks.find(t => t.id === params.taskId);
+      const round = Number(params.round);
+      if (!task || params.expectedRound !== task.round) throw new Error("对话已更新，请刷新");
+      if (task.status === "running" || task.status === "queued") throw new Error("请等待预览任务完成");
+      const index = round === 1 ? 0 : task.events.findIndex(e => e.type === "task.follow_up" && e.round === round);
+      if (index < 0) throw new Error("找不到该轮对话");
+      task.events.splice(index);
+      if (round === 1) {
+        task.prompt = "";
+        task.attachmentIds = [];
+      }
+      broadcast({ type: "task.round_recalled", taskId: task.id, round, throughRound: task.round, timestamp: Date.now() });
+      return { taskId: task.id, round };
+    }
     case "task.events": {
       const taskId = String(params.taskId ?? "");
       const sinceSeq = Number(params.sinceSeq ?? 0);
@@ -1566,6 +1582,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { taskId, status: "accepted", isolation, workspacePath: workspace, extraRoots: task.extraRoots, branch: task.branchName ?? undefined,
         modelChoice, modelName: task.modelName, modelSource: task.modelSource };
     }
+    case "task.editTurn":
     case "task.followUp": {
       const taskId = String(params.taskId ?? "");
       const task = tasks.find((t) => t.id === taskId);
@@ -1575,7 +1592,14 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const prompt = params.inputReply !== undefined
         ? formatTaskInputReply(TaskInputSchema.parse(task.events.at(-1)?.input), params.inputReply)
         : String(params.prompt ?? "");
-      task.round += 1;
+      if (method === "task.editTurn") {
+        const round = Number(params.round);
+        const index = round === 1 ? 0 : task.events.findIndex(e => e.type === "task.follow_up" && e.round === round);
+        if (index < 0 || task.round !== params.expectedRound || task.archivedAt) throw new Error("对话已更新");
+        task.events.splice(index);
+        task.round = round;
+        if (round === 1) task.prompt = prompt;
+      } else task.round += 1;
       task.status = "running";
       const round = task.round;
       const fuAttachments = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
@@ -1586,7 +1610,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       task.modelChoice = modelChoice;
       task.modelName = model?.displayName;
       task.modelSource = model?.source;
-      broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds: fuAttachments });
+      if (round > 1) broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds: fuAttachments });
       if (imageIds.length > 0) {
         setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "续跑附件已分析：新增报错截图中的堆栈指向 src/lib/api.ts:42。", attachmentIds: imageIds }), 400);
       }
@@ -1688,6 +1712,21 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         patch: "@@ -1,6 +1,7 @@\n-import React from 'react';\n+import React, { useMemo } from 'react';\n \n export function Example() {\n-  return <div>old</div>;\n+  const value = useMemo(() => 42, []);\n+  return <div className=\"new\">{value}</div>;\n }\n",
         binary: false, truncated: false, additions: 3, deletions: 2, oldLineCount: 5, newLineCount: 6
       };
+    }
+    case "project.activity": {
+      const path = params.projectPath;
+      const rows = [
+        ...tasks.filter(t => !t.archivedAt && t.workspacePath === path).map(t => ({
+          kind: "task", id: t.id, title: t.prompt.slice(0, 60), updatedAt: t.updatedAt, status: t.status, groupId: null, botId: null
+        })),
+        ...chatSessions.filter(s => !s.archivedAt && s.projectPath === path).map(s => ({
+          kind: "chat", id: s.id, title: s.title, updatedAt: s.updatedAt, botId: s.botId ?? null
+        })),
+        ...groups.filter(g => g.projectPath === path).map(g => ({
+          kind: "group", id: g.id, title: g.name, updatedAt: g.updatedAt, groupId: g.id
+        }))
+      ].filter(item => !params.kind || item.kind === params.kind);
+      return { items: rows.sort((a, b) => b.updatedAt - a.updatedAt) };
     }
     case "project.guidance.get":
     case "project.guidance.update": {
@@ -1843,6 +1882,16 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           rootDir: "~/.agents/skills/frontend-design"
         },
         content: "# Mock Skill\n\nFollow best practices."
+      };
+    case "pluginV2.list":
+      return {
+        conflicts: [],
+        plugins: plugins.map(plugin => ({
+          ...plugin, manifestId: plugin.id, source: { root: plugin.source },
+          manifest: { kinds: ["expert-pack"], permissions: [], metadata: { legacyPluginId: plugin.id } },
+          compatibility: { status: "compatible", missingServices: [] },
+          runtime: "declarative", status: plugin.enabled ? "enabled" : "disabled", diagnostics: []
+        }))
       };
     case "plugin.list":
       return plugins;
@@ -2121,6 +2170,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "chat.deleteSession": {
       return { deleted: deleteMockChatSession(String(params.sessionId ?? "")) };
     }
+    case "chat.editMessage":
     case "chat.send": {
       const chatId = `chat_mock${Math.random().toString(36).slice(2, 8)}`;
       const botId = typeof params.botId === "string" ? params.botId : undefined;
@@ -2142,7 +2192,11 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const documents = mockAttachmentMetadata(params.attachmentIds);
       const savedUser = { id: ++chatMsgSeq, sessionId, role: "user" as const, content: text,
         images: images.length ? images : undefined, attachments: documents.length ? documents : undefined, createdAt: Date.now() };
-      chatMessages.push(savedUser);
+      const editing = method === "chat.editMessage";
+      const validEdit = () => chatMessages.some(m => m.sessionId === sessionId && m.id === params.messageId && m.role === "user") &&
+        chatMessages.filter(m => m.sessionId === sessionId).at(-1)?.id === params.expectedLastId;
+      if (editing && !validEdit()) throw new Error("对话已更新");
+      if (!editing) chatMessages.push(savedUser);
       const performanceFixture = new URLSearchParams(window.location.search).get("perf") === "1";
       const reply = performanceFixture
         ? "这是可回放的长回复。\n\n".repeat(320) + "流式正文已经完整保存。"
@@ -2155,6 +2209,16 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         clearInterval(timer);
         chatStops.delete(chatId);
         const savedAssistant = offset ? { id: ++chatMsgSeq, sessionId, role: "assistant" as const, content: reply.slice(0, offset), createdAt: Date.now() } : null;
+        if (editing) {
+          if (offset < reply.length || !validEdit()) {
+            sendTo(socket, { type: "chat.error", ...ids, message: "未完成编辑，已保留原对话" });
+            return;
+          }
+          for (let i = chatMessages.length - 1; i >= 0; --i) {
+            if (chatMessages[i].sessionId === sessionId && chatMessages[i].id >= Number(params.messageId)) chatMessages.splice(i, 1);
+          }
+          chatMessages.push(savedUser);
+        }
         if (savedAssistant) chatMessages.push(savedAssistant);
         session.updatedAt = Date.now();
         if (performanceFixture && text === "模拟断线回放") {
@@ -2201,7 +2265,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const bot: MockBot = {
         id: `bot_mock${Math.random().toString(36).slice(2, 8)}`,
         name,
-        avatar: String(params.avatar ?? "\u{1F916}"),
+        avatar: readBotAvatarId(params.avatar) ?? nextBotAvatar(bots),
         expertId,
         persona: String(params.persona ?? ""),
         reasoningEffort: params.reasoningEffort as ReasoningEffort | undefined,
@@ -2223,7 +2287,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const bot = bots.find((b) => b.id === String(params.botId ?? ""));
       if (!bot) throw new Error("机器人不存在");
       if (params.name !== undefined) bot.name = String(params.name);
-      if (params.avatar !== undefined) bot.avatar = String(params.avatar);
+      if (params.avatar !== undefined) bot.avatar = readBotAvatarId(params.avatar) ?? DEFAULT_BOT_AVATAR;
       if (params.expertId !== undefined) bot.expertId = String(params.expertId);
       if (params.reasoningEffort !== undefined) bot.reasoningEffort = params.reasoningEffort as ReasoningEffort;
       if (params.persona !== undefined) bot.persona = String(params.persona);
@@ -2474,6 +2538,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "group.members":
       return mockMemberStatuses(String(params.groupId ?? ""));
+    case "group.gate.list":
+      return { groupId: String(params.groupId ?? ""), gates: [] };
     case "group.board.list":
       return boardTasks.filter((t) => t.groupId === String(params.groupId ?? ""));
     case "group.board.create": {
@@ -2537,6 +2603,21 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const [removed] = boardTasks.splice(index, 1);
       return { deleted: true, groupId: removed.groupId, boardTaskId: removed.id };
     }
+    case "group.changeMessage": {
+      const groupId = String(params.groupId);
+      const origin = groupMessages.find(m => m.groupId === groupId && m.id === params.messageId);
+      if (!origin || origin.meta?.editState !== "discussion" || origin.meta.revision !== params.revision) throw new Error("消息已更新");
+      const recall = params.action === "recall";
+      const messages = groupMessages.filter(m => m.groupId === groupId && (m === origin || m.meta?.replyToId === origin.id)).map(m => {
+        const revision = Number(m.meta?.revision ?? 1) + 1;
+        return m === origin && !recall ? { ...m, content: String(params.content), meta: { ...m.meta, revision, editedAt: Date.now() } }
+          : { ...m, content: "", meta: { revision, editState: m === origin ? "recalled" : "superseded" } };
+      });
+      for (const m of messages) groupMessages[groupMessages.findIndex(row => row.id === m.id)] = m;
+      broadcast({ type: "group.messagesChanged", groupId, messages });
+      return { groupId, messages };
+    }
+    case "group.share":
     case "group.send": {
       const groupId = String(params.groupId ?? "");
       const g = groups.find((x) => x.id === groupId);
@@ -2554,7 +2635,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       });
       if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
       const userMsg = postGroupMessage(groupId, "user", null, "text", content, null, {
-        mode: params.mode ? String(params.mode) : "chat"
+        mode, revision: 1, editState: mode === "chat" ? "discussion" : "protected", intent: mode === "chat" ? "discussion" : "direct"
       });
       const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
       if ((params.mode ?? "chat") === "chat") {

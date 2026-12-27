@@ -47,7 +47,7 @@ export type TimelineItem =
     }
   | { kind: "node"; key: string; nodeId: string; round: number }
   | { kind: "follow_up"; key: string; prompt: string; round: number; seq: number }
-  | { kind: "queued"; key: string; prompt: string; seq: number }
+  | { kind: "queued"; key: string; prompt: string; seq: number; followUpId?: number }
   | {
       kind: "approval";
       key: string;
@@ -129,8 +129,10 @@ const HANDLED_TYPES = new Set([
   "task.final_answer",
   "task.finished",
   "task.follow_up",
+  "task.round_recalled",
   "task.follow_up_queued",
-  "task.vision_analyzed"
+  "task.vision_analyzed",
+  "task.follow_ups_changed"
 ]);
 
 export function isSystemNodeId(nodeId: string): boolean {
@@ -321,6 +323,31 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
     if (hasSeq) {
       lastSeq = rawSeq;
       current.lastSeq = rawSeq;
+    }
+    if (event.type === "task.round_recalled") {
+      const first = readRound(event.round) ?? 1;
+      // Keep the sequence watermark. A delayed completion must not restore an answer.
+      let round = 1;
+      current.items = current.items.filter(item => {
+        if (item.kind === "worktree") return true;
+        if ("round" in item && item.round) round = item.round;
+        return round < first && item.kind !== "queued";
+      });
+      for (const [key, node] of Object.entries(current.nodes)) {
+        if (node.round >= first) delete current.nodes[key];
+      }
+      for (const key of Object.keys(current.finalAnswers ?? {})) {
+        if (Number(key) >= first) delete current.finalAnswers![Number(key)];
+      }
+      delete current.finished;
+      current.planPending = false;
+      continue;
+    }
+    if (event.type === "task.follow_ups_changed" &&
+        ["deleted", "shifted", "cleared", "failed"].includes(String(event.reason))) {
+      current.items = current.items.filter(item => item.kind !== "queued" ||
+        (event.followUpId != null && item.followUpId != null && item.followUpId !== event.followUpId));
+      continue;
     }
     const seq = hasSeq ? rawSeq : nextLocalSeq(current.items);
 
@@ -525,6 +552,7 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
       current.items.push({
         kind: "queued",
         key: `queued:${seq}`,
+        ...(typeof event.followUpId === "number" ? { followUpId: event.followUpId } : {}),
         prompt: readString(event.prompt),
         seq
       });

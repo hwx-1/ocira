@@ -14,6 +14,7 @@ export const taskTables = `
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id TEXT NOT NULL,
         event_json TEXT NOT NULL,
+        recalled_at INTEGER,
         created_at INTEGER NOT NULL
       );
 
@@ -94,6 +95,10 @@ export const taskTables = `
 `;
 
 export function migrateTaskExecution(db: Database.Database) {
+  const eventCols = db.prepare("PRAGMA table_info(task_events)").all() as { name: string }[];
+  if (!eventCols.some(c => c.name === "recalled_at")) {
+    db.exec("ALTER TABLE task_events ADD COLUMN recalled_at INTEGER");
+  }
   // 迁移：tasks 补充 worktree 隔离与续跑轮次字段
   const taskCols = db.prepare("PRAGMA table_info(tasks)").all() as { name: string }[];
   if (!taskCols.some((c) => c.name === "isolation")) {

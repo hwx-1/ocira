@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, FlatList, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { Brain, RefreshCw, Trash2 } from "lucide-react-native";
+import { DetailBanner } from "@/components/DetailBanner";
+import { Notes } from "@/components/OciraIcons";
+import { RefreshCw, Trash2 } from "lucide-react-native";
 import { CircleButton, TopBar } from "@/components/ChatChrome";
 import { Banner, Button, EmptyState, PressableScale, Screen, Sheet, Toggle } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
@@ -146,12 +148,14 @@ function AccountMemories({ owner }: { owner: string }) {
             {error ? <Banner text={error} tone="red" onDismiss={enabled === null ? undefined : () => setError(null)} /> : null}
             {enabled !== null ? (
               <>
-                <View style={[styles.prefCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+                <DetailBanner art="memory" title={enabled ? "云端记忆已开启" : "云端记忆已关闭"}
+                  detail="手机与网页共享偏好。桌面端的本地记忆单独保存。" />
+                <View style={[styles.prefCard, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
                   <View style={[styles.switchRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }]}>
                     <View style={styles.flex}>
                       <Text style={[styles.switchLabel, { color: theme.text }]}>使用云端记忆</Text>
                       <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                        网页和手机共用，不同步桌面本地记忆。关闭会停用自动记忆，但保留已有记录。
+                        关闭后会停止自动记忆，已有记录仍会保留。
                       </Text>
                     </View>
                     <Toggle accessibilityLabel="使用云端记忆" value={enabled} disabled={blocked}
@@ -161,7 +165,7 @@ function AccountMemories({ owner }: { owner: string }) {
                     <View style={styles.flex}>
                       <Text style={[styles.switchLabel, { color: theme.text }]}>自动记忆</Text>
                       <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                        只从成功完成的纯文字云端对话中识别“我偏好简短回答”等长期偏好，不扫描历史。
+                        从新完成的纯文字云端对话中提取长期偏好。
                       </Text>
                     </View>
                     <Toggle accessibilityLabel="自动记忆" value={automatic} disabled={blocked || !enabled}
@@ -188,7 +192,8 @@ function AccountMemories({ owner }: { owner: string }) {
           </View>
         }
         renderItem={({ item, index }) => (
-          <View style={[styles.memoryRow, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+          <View style={[styles.memoryRow, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+            <Notes size={19} color={theme.accent} />
             <View style={styles.flex}>
               <Text selectable style={[typeScale.body, { color: theme.text }]}>{item.content}</Text>
               <Text style={[styles.memoryMeta, { color: theme.textTertiary }]}>{formatRelativeTime(item.createdAt)}</Text>
@@ -208,11 +213,11 @@ function AccountMemories({ owner }: { owner: string }) {
           loading ? <ActivityIndicator style={styles.loading} color={theme.textSecondary} /> : enabled === null ? (
             <Button label="重新加载" variant="ghost" onPress={() => void load()} />
           ) : (
-            <EmptyState icon={Brain} title="还没有记忆" subtitle={automatic ? "记下的偏好会出现在这里。" : "开启自动记忆后，新偏好会出现在这里。"} />
+            <EmptyState icon={Notes} title="还没有记忆" subtitle={automatic ? "记下的偏好会出现在这里。" : "开启自动记忆后，新偏好会出现在这里。"} />
           )
         }
       />
-      <Sheet visible={confirming} dismissible={!busy} onClose={dismiss} title={clearAll ? "清空全部记忆？" : "删除这条记忆？"}>
+      <Sheet art="warning" centered visible={confirming} dismissible={!busy} onClose={dismiss} title={clearAll ? "清空全部记忆？" : "删除这条记忆？"}>
         <ScrollView contentContainerStyle={styles.sheet}>
           {target?.kind === "one" ? <Text style={[typeScale.body, { color: theme.text }]}>{target.memory.content}</Text> : null}
           <Text style={[typeScale.callout, { color: theme.textSecondary }]}>
@@ -249,10 +254,10 @@ const styles = StyleSheet.create({
   switchLabel: { ...typeScale.body, fontWeight: "600" },
   hint: { ...typeScale.footnote, marginTop: spacing.xs },
   listHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: spacing.xs },
-  listTitle: { ...typeScale.footnote, fontWeight: "500" },
+  listTitle: { ...typeScale.body, fontWeight: "600" },
   memoryRow: {
     flexDirection: "row",
-    alignItems: "flex-start",
+    alignItems: "center",
     gap: spacing.m,
     paddingLeft: spacing.l,
     paddingRight: spacing.s,

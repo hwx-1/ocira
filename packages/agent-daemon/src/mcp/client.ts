@@ -1,6 +1,22 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { hasBundledNode, markNodeReady, nodeHandshakeBudget, pluginNodeExecutable, pluginNodeFlags } from "../plugin-runtime/executor.js";
+import path from "node:path";
+import { commonBinDirs } from "../model-pool/local-agents/discovery.js";
+import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import { resolvePluginEntry, spawnIsolatedPlugin } from "../plugin-runtime/isolation.js";
 import { LineProtocolParser } from "../tools/line-protocol.js";
 import type { McpClient, McpServerConfig, McpToolDefinition, McpToolResult } from "./types.js";
+
+function resolveExecutable(name: string) {
+  if (path.isAbsolute(name)) return fs.realpathSync(name);
+  if (name.includes("/") || name.includes("\\")) throw new Error("MCP 命令需使用绝对路径或程序名");
+  const dirs = [...(process.env.PATH ?? "").split(path.delimiter), ...commonBinDirs()];
+  for (const dir of dirs.filter(p => path.isAbsolute(p))) {
+    const file = path.join(dir, process.platform === "win32" && !name.endsWith(".exe") ? name + ".exe" : name);
+    if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return fs.realpathSync(file);
+  }
+  throw new Error("未找到 MCP 可执行文件 " + name);
+}
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -24,25 +40,29 @@ export class McpStdioClient implements McpClient {
   public async start(): Promise<void> {
     if (this.child && this.child.exitCode === null) return;
     if (!this.config.command || this.config.command.includes("\0")) throw new Error("MCP command 不能为空");
-    const env: Record<string, string> = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: process.env.HOME ?? "/tmp",
-      TMPDIR: process.env.TMPDIR ?? "/tmp",
-      LANG: process.env.LANG ?? "en_US.UTF-8"
-    };
-    for (const [key, value] of Object.entries(this.config.env ?? {})) {
-      if (key === "*" || key === "NODE_OPTIONS") {
-        throw new Error(`禁止通过 MCP 配置继承 ${key}`);
-      }
-      // 只传入配置中显式写出的值；绝不从 process.env 自动合并 API key/token。
-      env[key] = String(value);
+    const { command, cwd, args = [], env } = this.config;
+    const bundled = hasBundledNode() && /^(node|node\.exe)$/i.test(command);
+    const executable = bundled || this.config.managedNodeRoot ? pluginNodeExecutable() : resolveExecutable(command);
+    const argv = [...args];
+    const code: string[] = [];
+    // cwd is for locating an explicitly supplied entry only. It is never a read grant.
+    const node = /^(node|node\.exe)$/i.test(path.basename(executable)) || bundled;
+    if (this.config.managedNodeRoot) {
+      if (!node || argv.length !== 1) throw new Error("受管 MCP 必须使用 Node 单入口");
+      const root = fs.realpathSync(this.config.managedNodeRoot);
+      argv[0] = resolvePluginEntry(root, argv[0]);
+      code.push(root);
+    } else if (argv.length && !argv[0].startsWith("-") && /\.(?:[cm]?js|py|rb)$/i.test(argv[0])) {
+      const entry = fs.realpathSync(path.resolve(cwd ?? process.cwd(), argv[0]));
+      if (!fs.statSync(entry).isFile()) throw new Error("MCP 入口必须是普通文件");
+      code.push(entry);
+      argv[0] = entry;
     }
-    this.child = spawn(this.config.command, this.config.args ?? [], {
-      cwd: this.config.cwd,
-      env,
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    if (node) {
+      if (argv[0]?.startsWith("-") && !["-e", "--eval"].includes(argv[0])) throw new Error("MCP Node 启动参数未授权");
+      argv.unshift(...pluginNodeFlags(code));
+    }
+    this.child = spawnIsolatedPlugin({ executable, args: argv, code, env });
     this.parser = new LineProtocolParser((message) => this.onMessage(message));
     this.parser.onProtocolError = (message) => {
       this.rejectAll(new Error(`MCP 协议错误: ${message}`));
@@ -65,33 +85,14 @@ export class McpStdioClient implements McpClient {
       protocolVersion: MCP_SUPPORTED_PROTOCOL,
       capabilities: {},
       clientInfo: { name: "myagent", version: "2.0.0" }
-    }, this.config.timeoutMs ?? 15_000);
+    }, this.config.timeoutMs ?? (bundled ? nodeHandshakeBudget(15_000) : 15_000));
+    if (bundled) markNodeReady();
     this.notify("notifications/initialized", {});
   }
 
   public async listTools(): Promise<{ tools: McpToolDefinition[] }> {
-    const tools: McpToolDefinition[] = [];
-    const cursors = new Set<string>();
-    const deadline = Date.now() + (this.config.timeoutMs ?? 15_000);
-    let cursor: string | undefined;
-    for (;;) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error("MCP 工具发现超时");
-      const page = await this.request("tools/list", cursor ? { cursor } : {}, remaining) as {
-        tools: McpToolDefinition[]; nextCursor?: string;
-      };
-      if (!Array.isArray(page?.tools) || page.tools.some(t => !t || typeof t.name !== "string" || !t.name)) {
-        throw new Error("MCP 工具列表格式无效");
-      }
-      if (tools.length + page.tools.length > 4096) throw new Error("MCP 工具数量超出上限");
-      tools.push(...page.tools);
-      cursor = page.nextCursor;
-      if (!cursor) return { tools };
-      if (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 127) {
-        throw new Error("MCP 工具列表分页异常");
-      }
-      cursors.add(cursor);
-    }
+    return listAllTools((cursor, ms) => this.request("tools/list", cursor ? { cursor } : {}, ms),
+      this.config.timeoutMs ?? 15_000);
   }
 
   public callTool(name: string, args: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<McpToolResult> {
@@ -182,3 +183,29 @@ export class McpStdioClient implements McpClient {
 
 /** 仅供测试/诊断：确认协议版本常量不会被误用为插件 IPC 版本。 */
 export const MCP_SUPPORTED_PROTOCOL = "2025-06-18";
+
+export async function listAllTools(request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
+  timeoutMs: number): Promise<{ tools: McpToolDefinition[] }> {
+  const tools: McpToolDefinition[] = [];
+  const cursors = new Set<string>();
+  const deadline = Date.now() + timeoutMs;
+  let cursor: string | undefined;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("MCP 工具发现超时");
+    const page = await request(cursor, remaining) as {
+      tools: McpToolDefinition[]; nextCursor?: string;
+    };
+    if (!Array.isArray(page?.tools) || page.tools.some(t => !t || typeof t.name !== "string" || !t.name)) {
+      throw new Error("MCP 工具列表格式无效");
+    }
+    if (tools.length + page.tools.length > 4096) throw new Error("MCP 工具数量超出上限");
+    tools.push(...page.tools);
+    cursor = page.nextCursor;
+    if (!cursor) return { tools };
+    if (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 127) {
+      throw new Error("MCP 工具列表分页异常");
+    }
+    cursors.add(cursor);
+  }
+}

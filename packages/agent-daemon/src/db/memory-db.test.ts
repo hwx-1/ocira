@@ -231,6 +231,26 @@ describe("durable scoped memory", () => {
     }
   });
 
+  it("recalls an older scoped row by a diagnostic at the end of a long pasted log", () => {
+    const db = open("memory-tail.db");
+    try {
+      const project = { scope: "project" as const, projectPath: projectA };
+      const content = "代理连接 ECONNRESET";
+      db.addMemory({ ...project, id: "old-reset", content });
+      db.db.prepare("UPDATE memories SET updated_at = 1 WHERE id = ?").run("old-reset");
+      for (let i = 0; i < 40; i++) db.addMemory({ ...project, id: `other-${i}`, content: `显示主题 ${i}` });
+      db.addMemory({ ...project, projectPath: path.join(projectA, "nested"), id: "foreign", content, pinned: true });
+      const recall = (query?: string) => db.memoryContextCandidates(projectA, undefined, { projectOnly: true, query });
+      expect(recall().map(row => row.id)).not.toContain("old-reset");
+      const query = Array.from({ length: 900 }, (_, i) => `mod${i}.ts`).join(" ") + " ECONNRESET";
+      const hits = recall(query);
+      expect(hits.map(row => row.id)).not.toContain("foreign");
+      expect(memory.rankMemoryContext(hits, { projectPath: projectA, projectOnly: true, query }).project[0]?.id).toBe("old-reset");
+    } finally {
+      db.db.close();
+    }
+  });
+
   it("upgrades older diagnostic postings, narrows by project before ranking, and invalidates edits", () => {
     const name = "memory-diagnostic.db";
     const old = open(name);

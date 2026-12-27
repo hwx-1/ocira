@@ -6,6 +6,7 @@ import {
   buildSummonedSkillsPrompt,
   requireSummonedSkillsPrompt,
   readLocalSkillByIdOrName,
+  scopedSkillOptions,
   scanLocalSkills
 } from "./local-skills.js";
 
@@ -33,6 +34,17 @@ afterEach(() => {
 });
 
 describe("scanLocalSkills 本机已安装 Skills 发现", () => {
+  it("停用登记后默认目录不再将同一文件作为另一项技能召回", async () => {
+    const file = path.join(homeDir, ".agents", "skills", "demo", "SKILL.md");
+    write(file, "---\nname: demo\ndescription: fixture\n---\n\n# demo");
+    const { PluginScanner } = await import("../plugin-scanner/scanner.js");
+    const scan = await new PluginScanner({ home: homeDir }).scan({ explicitOnly: true, explicitPaths: [file] });
+    const record = scan.plugins.find(item => item.kinds.includes("skill"))!;
+    const options = scopedSkillOptions({ home: homeDir, pluginRecords: [{ ...record, trusted: true, status: "disabled" }] });
+    expect(scanLocalSkills(options)).toEqual([]);
+    expect(() => readLocalSkillByIdOrName({ name: "demo" }, options)).toThrow();
+  });
+
   it("扫描多来源用户目录（Agents / Claude / Codex / Cursor / Trae / Antigravity / MyAgent）并支持符号链接去重", () => {
     const sharedDir = path.join(homeDir, ".agents", "skills", "frontend-design");
     write(

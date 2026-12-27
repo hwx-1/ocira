@@ -37,6 +37,8 @@ export interface PluginScannerOptions {
 }
 
 export interface PluginScanOptions {
+  explicitOnly?: boolean;
+  scanId?: string;
   signal?: AbortSignal;
   /** 提供时覆盖构造函数中的对应列表。 */
   projectPaths?: string[];

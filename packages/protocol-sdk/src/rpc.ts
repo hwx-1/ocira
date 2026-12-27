@@ -1,5 +1,6 @@
 import type { GuardianApprovalReviewStatus } from "./vendor/GuardianApprovalReviewStatus.js";
 import { z } from "zod";
+import type { ComputerActionType } from "./plugin-tool-ids.js";
 import type { TaskInput } from "./task-input.js";
 import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
@@ -221,6 +222,7 @@ export const RpcRequestSchema = z.object({
     "agent.cancel",
     "agent.retry",
     "chat.send",
+    "chat.editMessage",
     "chat.cancel",
     "chat.sessions",
     "chat.history",
@@ -234,6 +236,7 @@ export const RpcRequestSchema = z.object({
     "project.list",
     "project.guidance.get",
     "project.guidance.update",
+    "project.activity",
     "project.conversations.export",
     "project.conversations.preview",
     "project.conversations.import",
@@ -300,6 +303,8 @@ export const RpcRequestSchema = z.object({
     "bot.mcp.list",
     "bot.mcp.save",
     "bot.mcp.delete",
+    "bot.mcp.resolve",
+    "bot.mcp.inspect",
     "bot.chats.list",
     "bot.chats.create",
     "bot.connectors.list",
@@ -341,6 +346,8 @@ export const RpcRequestSchema = z.object({
     "group.addMember",
     "group.removeMember",
     "group.send",
+    "group.changeMessage",
+    "group.share",
     "group.messages",
     "group.handoff.read",
     "group.handoff.edit",
@@ -391,6 +398,7 @@ export const RpcRequestSchema = z.object({
     "system.ping",
     "system.diagnostics",
     "voice.transcribe",
+    "computer.resolve",
     "computer.frontApp",
     "computer.listApps",
     "computer.testScreenshot",
@@ -448,6 +456,7 @@ export type RpcRequest = z.infer<typeof RpcRequestSchema>;
  */
 export const TaskStartParamsSchema = z
   .object({
+    requestId: z.string().min(1).max(128).optional(),
     prompt: z.string().default(""),
     workspace: z.string().optional(),
     extraRoots: z.array(z.string()).optional(),
@@ -616,6 +625,7 @@ export type DaemonEvent = (
       destroyedCount: number;
       reason: string;
     }
+  | { type: "plugin.notification"; taskId: string; pluginId: string; message: string }
   | {
       /** 插件/MCP 动态工具的受控调用轨迹；参数与结果已脱敏、截断并进入任务回放。 */
       type: "plugin.tool";
@@ -755,6 +765,14 @@ export type DaemonEvent = (
       round: number;
     }
   | {
+      /** 已提交的撤回范围，客户端需重新读取可见时间线。 */
+      type: "task.round_recalled";
+      taskId: string;
+      round: number;
+      throughRound: number;
+      timestamp: number;
+    }
+  | {
       /** 执行中追问进入排队（本轮结束后自动续跑） */
       type: "task.follow_up_queued";
       taskId: string;
@@ -766,7 +784,7 @@ export type DaemonEvent = (
       /** 持久化追问队列发生编辑 / 删除 / 置顶（列表以 RPC 重新读取为准） */
       type: "task.follow_ups_changed";
       taskId: string;
-      reason: "created" | "updated" | "deleted" | "prioritized" | "shifted" | "cleared";
+      reason: "created" | "updated" | "deleted" | "prioritized" | "shifted" | "cleared" | "failed";
       followUpId?: number;
     }
   | {
@@ -862,11 +880,7 @@ export type DaemonEvent = (
         | "pty.execCommand"
         | "fs.writeFile"
         | "plan.review"
-        | "computer.screenshot"
-        | "computer.click"
-        | "computer.type"
-        | "computer.keys"
-        | "computer.scroll"
+        | ComputerActionType
         | "computer.session"
         /** 向 worker 的 PTY 注入按键 / bracketed paste（cli 运行时的改写路径） */
         | "terminal.input"
@@ -1074,6 +1088,11 @@ export type DaemonEvent = (
       message: GroupMessageView;
     }
   | {
+      type: "group.messagesChanged";
+      groupId: string;
+      messages: GroupMessageView[];
+    }
+  | {
       /** 群成员实时状态（驱动成员状态 pill，不持久化） */
       type: "group.member_status";
       groupId: string;
@@ -1225,6 +1244,10 @@ export interface TaskSummary {
   claimMode: "auto" | "manual";
   expertId: string | null;
   modelChoice?: TaskModelChoice;
+  /** Inherited Bot route for display. It is not a manual user choice. */
+  pinnedModelId?: string;
+  /** Group executor is closed. Existing return receipts take precedence. */
+  workerReleased?: boolean;
   modelName?: string;
   modelSource?: TaskModelOption["source"];
   /** 归档时间（仅 task.list?archived=true 返回） */
@@ -1583,6 +1606,9 @@ export interface GroupInfo {
   isolation: TaskIsolation;
   /** 群级共享宪章（GROUP_SOUL.md）：对本群全部 Bot 生效的编码规范、分支策略与协作红线 */
   groupSoul?: string;
+  /** Resolved lead. The setting is null for automatic detection, "" for no lead. */
+  coordinatorBotId?: string | null;
+  coordinatorSetting?: string | null;
   memberIds: string[];
   createdAt: number;
   updatedAt: number;
@@ -1659,6 +1685,8 @@ export interface GroupBoardTaskView {
   /** Optional, immutable same-group predecessor and assignment set by the owner. */
   prerequisiteId?: string | null;
   assigneeBotId?: string | null;
+  planSourceId?: number;
+  dependencyIds?: string[];
   /** 仅讨论生成的任务有审批方案。 */
   proposal?: GroupBoardProposal;
   claimedByBotId: string | null;
@@ -1674,6 +1702,12 @@ export interface GroupBoardTaskView {
 
 /** 群消息附加信息（进度 / 结果 / 审批 / 任务板卡片渲染用） */
 export interface GroupMessageMeta {
+  discussionOnly?: boolean;
+  revision?: number;
+  editState?: import("./message-changes.js").GroupEditState;
+  editedAt?: number;
+  sourceMessageId?: number;
+  planState?: "executing" | "reviewing" | "paused" | "completed" | "cancelled";
   status?: string;
   result?: string;
   runId?: string;

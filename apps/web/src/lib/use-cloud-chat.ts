@@ -161,6 +161,7 @@ export function useCloudChat(modelId: string, signedIn = false) {
   const historyAbortRef = useRef<AbortController | null>(null);
   const loadingHistoryRef = useRef(false);
   const loadingOlderRef = useRef(false);
+  const historyRevision = useRef(0);
   const nextHistoryCursorRef = useRef<string | null>(null);
 
   const listSeqRef = useRef(0);
@@ -288,6 +289,7 @@ export function useCloudChat(modelId: string, signedIn = false) {
     try {
       const page = await cloudApi.historyMessages(conversationId, { limit: 100, signal: controller.signal });
       if (!mountedRef.current || epoch !== epochRef.current || activeIdRef.current !== conversationId) return;
+      historyRevision.current = page.historyRevision ?? 0;
       setMessages(page.messages.map(toChatMessage));
       setHasMoreHistory(page.hasMore);
       nextHistoryCursorRef.current = page.nextCursor;
@@ -330,6 +332,10 @@ export function useCloudChat(modelId: string, signedIn = false) {
         return;
       }
       setHistoryError(null);
+      if (historyRevision.current !== (page.historyRevision ?? 0)) {
+        await selectConversation(conversationId);
+        return;
+      }
       const older = page.messages.map(toChatMessage);
       setMessages((prev) => {
         const known = new Set(prev.map((message) => message.id));
@@ -347,7 +353,7 @@ export function useCloudChat(modelId: string, signedIn = false) {
         setLoadingOlder(false);
       }
     }
-  }, []);
+  }, [selectConversation]);
 
   const renameConversation = useCallback(async (conversationId: string, title: string) => {
     const normalized = title.trim();

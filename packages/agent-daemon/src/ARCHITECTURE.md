@@ -2,6 +2,8 @@
 
 从一次任务的执行路径定位代码。现有调用方可以继续使用 `MultiExpertDagOrchestrator`、`runAgentLoop`、`ModelPoolGateway`、`McpManager` 和 `system/bot-store.ts` 的公开接口。
 
+七个模块的调用链、权限复核时机、检索上限和回归方法见 [AI 运行时分析与重构](AI_RUNTIME.md)。
+
 ## Workflow
 
 `orchestrator/dag-engine.ts` 管理一轮执行的开始、结束、取消和资源释放。`orchestrator/workflow/services.ts` 集中绑定数据库、模型、专家、插件和记忆服务。构造编排器时可通过第二个参数替换这些服务。执行期间的广播、审批和用户引导由 `DagEngineHooks` 提供。
@@ -12,24 +14,55 @@
 | 生成和校验计划、等待审批、初始化工作区 | `workflow/planner.ts`、`workflow/plan-routing.ts`、`workflow/prepare.ts` |
 | 判断依赖、写入范围和并发上限 | `workflow/scheduler.ts`、`workflow/dependencies.ts` |
 | 组装节点工具、上下文和执行参数 | `workflow/node-tools.ts`、`workflow/node-context.ts`、`workflow/node-runner.ts` |
-| 处理模型续跑、输出流和工具回执 | `agent/execution.ts`、`agent/stream.ts`、`agent/receipts.ts` |
+| 驱动主节点与认领任务的模型循环 | `agent/runtime.ts`、`agent/continuation.ts` |
+| 解析流、配对回执和发布桌面进度 | `agent/stream.ts`、`stream-continuation.ts`、`agent/receipts.ts`、`agent/node-reporter.ts` |
+| 收紧权限、生成每一步可用工具和检查 CLI 写入 | `tool-policy.ts`、`tool-session.ts`、`tool-profile.ts` |
 | 临时协作、任务认领和实时引导 | `workflow/delegation.ts`、`workflow/subagent-context.ts`、`workflow/subagent.ts` 和 `swarm/` |
-| 插入修复和复验节点、核实最终交付 | `workflow/repair.ts`、`workflow/settlement.ts` |
+| 插入修复和复验节点、核实最终交付 | `workflow/repair.ts`、`workflow/delivery.ts`、`workflow/settlement.ts` |
 
 表中的路径相对于 `orchestrator/`。调度器通过回调执行节点，每次节点结束后重新读取依赖图。新增的复验节点通过 `recoveredBy` 接管原验证节点的下游依赖。
+
+## 群聊总控
+
+- `transport/rpc/group-send.ts` 先按 `requestId` 去重。`system/group-plan.ts` 区分讨论、开工与进度查询。有总控的群收到 `@所有人` 开工指令时，首轮只请求总控，多选成员限定可分工范围。
+- `transport/runtime/group-coordinator.ts` 负责校验完整计划、派发、暂停和验收。`db/groups/plans.ts` 持久化步骤与依赖。执行授权只在当前进程中有效，重启后由本机用户发送“继续”恢复。
+- `system/task-settlement.ts` 记录交付。下游读取上游提交，`sandbox/git-worktree.ts` 只合并互相独立的前置提交。验收按执行尝试和提交号关联 `worktree.committed` 事件，使用 Git 变更统计判断代码交付。CLI 的内部命令不一定进入引擎工具日志。
+- 入口测试见 `transport/group-coordinator.test.ts`、`transport/runtime/group-reply-draft.test.ts` 和 `sandbox/git-worktree-settlement.test.ts`。
+
+## 插件进程与宿主调用
+
+- 桌面构建入口为 `apps/desktop/scripts/build-sidecar.mjs`。同目录的 `plugin-runtime.mjs` 按目标架构下载并验证 Node 发行包，缓存目录可由 `OCIRA_NODE_CACHE` 指定。Tauri 分发守护进程、配套 Node 和许可证。`plugin-runtime/executor.ts` 只从打包引擎旁加载执行器。显式配置的其他 MCP 命令仍需用户自行安装。
+- `plugin-runtime/manager.ts` 负责注册、替换和撤销工具。项目插件在工具筛选和调用时都核对项目。普通子进程只直接读取入口代码目录，项目文件请求经 `broker.ts` 检查声明目录和用户授权目录。Node 权限参数不能提供完整的网络或操作系统隔离。
+- `process-registry.ts` 为每次 `plugin.tool.call` 生成 `correlationId`。使用 `child-entry.ts` 的插件直接调用 `callHost`。自行实现 IPC 的插件需在对应 `capability.*` 请求的**顶层**原样传回该标识。任务、轮次、取消信号和工具范围由宿主保管。工具结束、超时、取消、插件停用或崩溃后，旧标识失效。
+- `packages/protocol-sdk/src/plugin-kernel.ts` 的 `PluginTaskCapabilities` 定义参数。`host-capabilities.ts` 检查活动任务与工作区，`transport/tasks/plugin-approvals.ts` 接入模型、人工审批和事件。插件无需传入任务标识。写入类请求在调用前检查授权，结果返回前再次检查。取消不会回滚已经完成的外部操作。
+
+| 宿主方法 | 范围 |
+| --- | --- |
+| `task.read` 与 `task.write` | 读取当前任务摘要或追加进度事件，禁止修改调度状态 |
+| `session.read` 与 `session.write` | 按插件、项目和任务隔离的临时字符串。每个进程最多缓存 64 项，停用即清除 |
+| `memory.read` 与 `memory.write` | 按插件和项目隔离的 SQLite 键值，每个项目最多 64 项，单条 16 KB。升级指纹变化或卸载时删除 |
+| `worktree.write`、`remote.invoke` 与 `computer.use` | 使用当前步骤已授权的文件写入、MCP 或桌面工具，保留原工具的参数校验和审批 |
+| `model.invoke` | 每次申请人工审批，限定本轮明确选择的 API 模型，单步文本生成，不开放工具和本机 CLI |
+| `panel.rpc` 与 `notification.send` | 仅本插件面板信息、设置和 ping。通知沿用桌面任务通知偏好，分发成功不代表操作系统已显示 |
+
+回归入口为 `plugin-runtime/process-registry.test.ts` 和 `plugin-runtime/manager-process.test.ts`。`scripts/diagnostics/stdio-plugin-zip.mjs` 对编译后的引擎进行无系统 Node 验收，覆盖普通插件、DSH、Provider 和 MCP。
 
 ## MCP 与工具
 
 - `mcp/registry.ts` 为每个管理器组装连接池、授权缓存和调用器。`server-pool.ts` 持有客户端及工具名称归属，`invocation.ts` 处理审批、调用和事件。审批返回后会再次校验服务实例。
 - 新传输实现 `mcp/types.ts` 的 `McpClient`，通过 `McpClientFactory` 注入。全局插件由 `plugin-runtime/mcp-registration.ts` 注册，Bot 专属服务由 `mcp/bot-session.ts` 管理。节点通过 `NodeToolSession.forNode` 获取本次允许调用的工具。
+- `transport/mcp-access.ts` 按当前 Bot、项目、专家权限和已启用的可信插件筛选服务。职责和技能提供选择依据，不能安装服务或授予权限。专属连接和每次调用都在发起操作的桌面端审批，审批后重新校验权限。
+- 任务用 `bot_mcp_connect` 分页加载函数，下一步更新工具集。对话和群讨论由 `transport/runtime/chat-mcp.ts` 提供固定的发现和调用函数，`bot_mcp_call` 只接受当前页的工具名和符合其参数定义的输入。结束时回收专属连接，共享连接由插件运行时管理。
+- 支持本机 stdio 和 Streamable HTTP。HTTP 不跟随重定向，不注入凭据。需要浏览器登录的服务可配置经过确认的 stdio 桥接。用 `transport/mcp-chat-stdio.test.ts` 检查对话、讨论和任务，用 `mcp/http-client.test.ts` 检查 JSON、SSE 和取消。
 - `tools/` 提供动态工具注册、参数转换、行协议解析、追踪类型和元数据脱敏。插件运行时和 MCP 都可直接使用这些模块。
 
-## Memory 与 Context
+## RAG、Memory 与 Context
 
-1. `memory/task-recall.ts` 在检索时检查可信来源和读取授权。`memory/selection.ts` 限定查询范围并复核返回行，将置顶的显式项目规则与普通证据分开。子 Agent 按认领任务重新检索，只接收项目范围的记忆。
-2. `memory/storage/` 管理记忆表迁移、索引、候选查询和写入。`db/sqlite.ts` 提供同一数据库连接及迁移事务。`memory/summary/` 按来源授权、证据提取、摘要合成和人工复核拆分。
-3. `system/memory-context.ts` 对接运行时设置和数据库。`system/bot/` 分别处理 Bot 文件、主题记忆、技能、提示词和角色加载。文件记忆以历史资料形式加入上下文。
-4. `context/` 根据模型窗口计算预算，裁剪可选来源，压缩历史并保留工具回执。新增来源在 `sources.ts` 中明确必选或可选规则。`model-pool/gateway/` 在选定路由后应用预算，分别交给 SDK、本机 CLI 或第三方 Provider 执行。
+1. `rag/turn.ts` 统一任务、认领、私聊和群聊的资料范围，按轮次管理调用方允许读取的记忆、Bot 文件与技能目录。`memory/selection.ts` 限定查询范围并复核返回行，将置顶的显式项目规则与普通证据分开。子 Agent 按认领任务重新检索，只接收项目范围的记忆。
+2. `rag/model.ts` 在本机加载固定版本的多语言模型。`rag/vector.ts` 定义向量空间、余弦相似度和混合评分。`rag/hybrid.ts` 为 Bot 主题和已授权技能共享本轮查询向量。
+3. `memory/storage/indexer.ts` 在记忆写入事务内维护关键词索引和向量。`memory/storage/vectors.ts` 管理各范围的索引版本、增量补建与近邻排序。`memory/storage/vector-tree.ts` 按批维护持久化分区树，使用 `rag/partitions.ts` 的球面聚类拆分节点。查询先用 `rag/vector-block.ts` 的量化块和离群向量索引筛选，再以原始向量精排。`memory/storage/candidates.ts` 合并候选，`memory/ranking.ts` 执行最终排序。`db/sqlite.ts` 提供同一数据库连接及迁移事务。`memory/summary/` 按来源授权、证据提取、摘要合成和人工复核拆分。
+4. `system/memory-context.ts` 对接运行时设置和数据库。`system/bot/` 分别处理 Bot 文件、主题记忆、技能、提示词和角色加载。文件记忆以历史资料形式加入上下文。
+5. `context/` 根据模型窗口计算预算，裁剪可选来源，压缩历史并保留工具回执。新增来源在 `sources.ts` 中明确必选或可选规则。`model-pool/gateway/` 在选定路由后应用预算，分别交给 SDK、本机 CLI 或第三方 Provider 执行。
 
 ## SQLite 与数据访问
 

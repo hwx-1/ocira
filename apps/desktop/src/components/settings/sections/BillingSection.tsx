@@ -5,8 +5,8 @@ import { cloudRedeem, cloudRequiresEngine } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatCount } from "../../../lib/workspace-types";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader, TextInput } from "../primitives";
-import { StatTile } from "../charts";
+import { Button, Card, Note, SectionDescription, TextInput } from "../primitives";
+import { BalanceBar, StatTile } from "../charts";
 import { errorText, nextGrantAt, useCloudOverview } from "./account-data";
 
 function Redeem({ base, session, refresh }: { base: string; session: CloudSession; refresh: () => Promise<void> }) {
@@ -46,6 +46,7 @@ function Redeem({ base, session, refresh }: { base: string; session: CloudSessio
   };
   return (
     <Card title={en ? "Redeem a code" : "兑换码"}>
+      <p className="m-0 mb-3 text-[13px] text-fg-muted">{en ? "Redeem a code to activate a plan or add credits." : "使用兑换码开通套餐或充值算力点。"}</p>
       <div className="flex flex-wrap gap-2">
         <TextInput className="min-w-0 flex-1 basis-52" value={code} disabled={pending} maxLength={256}
           autoComplete="off" spellCheck={false} aria-label={t("billing.redeemPlaceholder")}
@@ -65,14 +66,14 @@ function Redeem({ base, session, refresh }: { base: string; session: CloudSessio
 export function BillingSection() {
   const { lang } = useI18n();
   const en = lang === "en";
-  const { connected, prefs, session } = useSettings();
+  const { connected, prefs, session, onNavigate } = useSettings();
   const base = prefs.cloudRelayUrl;
   const { data: cloud, loading, error, refresh } = useCloudOverview(base, session, connected);
   const ready = Boolean(session && (connected || !cloudRequiresEngine));
   const nextGrant = cloud ? nextGrantAt(cloud) : null;
   return (
     <div>
-      <SectionHeader title={t("billing.title")} desc={en ? "Cloud plan, credit balance and the last 30 days of cloud usage." : "云账号套餐、算力点余额和最近 30 天的云端用量。"} />
+      <SectionDescription desc={en ? "Cloud plan, credit balance and the last 30 days of cloud usage." : "云账号套餐、算力点余额和最近 30 天的云端用量。"} />
       <Card title={t("billing.plan")} right={
         <Button onClick={() => void refresh()} disabled={!ready} busy={loading}>
           <RefreshCw size={13} />{t("common.refresh")}
@@ -85,24 +86,28 @@ export function BillingSection() {
         {error && <div role="alert"><Note tone="err">{error}</Note></div>}
         {cloud && (
           <>
-            <div className="grid grid-cols-2 gap-x-5">
-              <StatTile value={formatCount(cloud.balance)} label={t("billing.balance")} />
-              <StatTile value={cloud.plan.name} label={t("billing.plan")} />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-lg font-semibold">{cloud.plan.name}</strong>
+              {cloud.planExpiresAt !== null && <span className="text-[13px] text-fg-muted">
+                {t("billing.expires")} {new Date(cloud.planExpiresAt).toLocaleDateString()}
+              </span>}
             </div>
-            <Row label={en ? "Credits per cycle" : "每周期发放"} desc={en ? `Every ${cloud.plan.periodDays} days` : `每 ${cloud.plan.periodDays} 天`}>
-              <span className="tabular-nums text-sm">{formatCount(cloud.plan.periodCredits)}</span>
-            </Row>
-            {cloud.planExpiresAt !== null && <Row label={t("billing.expires")}>
-              <span className="text-xs">{new Date(cloud.planExpiresAt).toLocaleDateString()}</span>
-            </Row>}
-            {nextGrant !== null && <Row label={t("billing.nextGrant")}>
-              <span className="text-xs">{new Date(nextGrant).toLocaleDateString()}</span>
-            </Row>}
+            <div className="my-4 flex flex-wrap items-baseline gap-3">
+              <strong className="text-[32px] font-semibold">{formatCount(cloud.balance)}</strong>
+              <span className="text-[13px] text-fg-muted">{t("billing.balance")}</span>
+            </div>
+            <BalanceBar balance={cloud.balance} allowance={cloud.plan.periodCredits} />
+            <div className="mt-4 flex flex-wrap justify-between gap-2 text-[13px]">
+              <span>{en ? `Credits every ${cloud.plan.periodDays} days` : `每 ${cloud.plan.periodDays} 天发放`} {formatCount(cloud.plan.periodCredits)}</span>
+              {nextGrant !== null && <span className="text-fg-muted">{t("billing.nextGrant")} {new Date(nextGrant).toLocaleDateString()}</span>}
+            </div>
           </>
         )}
       </Card>
-      {cloud && <Card title={en ? "Cloud usage · Last 30 days" : "云端用量 · 最近 30 天"}>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      {cloud && <Card title={en ? "Cloud usage · Last 30 days" : "云端用量 · 最近 30 天"} right={
+        <button type="button" className="settings-link" onClick={() => onNavigate("usage")}>{t("usage.title")}</button>
+      }>
+        <div className="settings-stats">
           <StatTile value={formatCount(cloud.usage30d.requests)} label={t("billing.requests")} />
           <StatTile value={formatCount(cloud.usage30d.inputTokens)} label={t("billing.inputTokens")} />
           <StatTile value={formatCount(cloud.usage30d.outputTokens)} label={t("billing.outputTokens")} />

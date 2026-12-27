@@ -76,12 +76,19 @@ it("restores the original task, group submission and transcript if the replaceme
   db.appendTaskEvent("t", { type: "task.started" });
   tasks.updateTaskStatus("t", "completed");
 
+  const revisions = () => db.db.prepare("SELECT seq FROM history_changes WHERE local_id='t'").all();
+  // A live group task is immutable. Retain the historical board reference in
+  // the standalone fixture below so the original rollback check still covers it.
+  expect(() => taskEdits.editTaskTurn("t", 1, 0, { prompt: "new", attachmentIds: [] })).toThrow(/协作任务/);
+  expect(revisions()).toHaveLength(0);
+  db.db.prepare("UPDATE tasks SET group_id=NULL, bot_id=NULL WHERE id='t'").run();
   db.db.exec("CREATE TEMP TRIGGER reject_event BEFORE INSERT ON task_events BEGIN SELECT RAISE(ABORT, 'event rejected'); END");
   try {
     expect(() => taskEdits.editTaskTurn("t", 1, 0, { prompt: "new", attachmentIds: [] })).toThrow("event rejected");
   } finally {
     db.db.exec("DROP TRIGGER reject_event");
   }
+  expect(revisions()).toHaveLength(0);
   expect(tasks.getTask("t")).toMatchObject({ prompt: "first", status: "completed" });
   expect(rounds.getTaskRound("t", 1)).toEqual(execution);
   expect(board.getGroupBoardTask("item")).toMatchObject({ output: "draft", status: "submitted" });
@@ -89,6 +96,7 @@ it("restores the original task, group submission and transcript if the replaceme
   expect(db.lastInputEvent("t")?.type).toBe("task.started");
 
   db.editTaskTurn("t", 1, 0, { prompt: "new", attachmentIds: [] });
+  expect(revisions()).toHaveLength(1);
   expect(tasks.getTask("t")?.prompt).toBe("new");
   expect(board.getGroupBoardTask("item")).toMatchObject({ output: null, status: "claimed" });
   expect(db.lastInputEvent("t")?.type).toBe("task.turn_edited");

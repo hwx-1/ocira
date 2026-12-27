@@ -1,3 +1,6 @@
+import { usePluginConfirmation } from "./settings/sections/PluginConfirmation";
+import { NpmInstallForm } from "./settings/sections/NpmInstallForm";
+import { decidePluginPermission, permissionText, installedRecord, legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation } from "./settings/sections/plugin-actions";
 import React from "react";
 import { useDialogFocus } from "../lib/dialog-focus";
 import {
@@ -183,11 +186,12 @@ export function PluginsHarnessModal({
   onInstallLegacy,
   onUninstallLegacy
 }: PluginsHarnessModalProps) {
+  const { ask, confirmation } = usePluginConfirmation();
   const [v2Plugins, setV2Plugins] = React.useState<PluginRecordView[]>([]);
   const [localSkills, setLocalSkills] = React.useState<LocalSkillView[]>([]);
   const [builtinPlugins, setBuiltinPlugins] = React.useState<HarnessPluginStatus[]>([]);
   const [loading, setLoading] = React.useState(false);
-  const [scanning, setScanning] = React.useState(false);
+  const [scanning, setScanning] = React.useState<string | null>(null);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -203,33 +207,44 @@ export function PluginsHarnessModal({
     setLoading(true);
     try {
       const [listRes, skillsRes, diagRes] = await Promise.all([
-        daemonRpc.request<{ plugins: PluginRecordView[] }>("pluginV2.list", {}).catch(() => ({ plugins: [] })),
+        daemonRpc.request<{ plugins: PluginRecordView[] }>("pluginV2.list", {}),
         daemonRpc.request<LocalSkillView[]>("skills.list", {}).catch(() => [] as LocalSkillView[]),
         daemonRpc.request<DiagnosticsKernelSummary>("pluginV2.diagnostics.export", { auditLimit: 1 }).catch(
           (): DiagnosticsKernelSummary => ({})
         )
       ]);
-      setV2Plugins(listRes.plugins ?? []);
+      setV2Plugins(listRes.plugins.filter(record => !legacyPluginId(record)));
       setLocalSkills(Array.isArray(skillsRes) ? skillsRes : []);
       setBuiltinPlugins(diagRes.kernel?.harness?.plugins ?? []);
       await onRefresh();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
     } finally {
       setLoading(false);
     }
   }, [onRefresh]);
 
   const scanLocalAll = async () => {
-    setScanning(true);
+    if (scanning) {
+      try { await daemonRpc.request("pluginV2.cancelScan", { scanId: scanning }); }
+      catch (error) { setError(String(error)); }
+      return;
+    }
+    const scanId = crypto.randomUUID();
+    setScanning(scanId);
     setError(null);
     setNotice(null);
     try {
-      await daemonRpc.request("pluginV2.scan", {}).catch(() => undefined);
+      const scan = await daemonRpc.request<{ canceled?: boolean; diagnostics?: { message: string; severity: string }[] }>("pluginV2.scan", { scanId });
+      if (scan.canceled) { setNotice("扫描已取消"); return; }
+      const errors = scan.diagnostics?.filter(item => item.severity === "error");
       await loadAll();
-      setNotice("已完成本机 Skills 与插件目录扫描");
+      if (errors?.length) setError(`扫描有 ${errors.length} 项失败。${errors[0].message}`);
+      else setNotice("已完成本机 Skills 与插件目录扫描");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setScanning(false);
+      setScanning(null);
     }
   };
 
@@ -242,14 +257,12 @@ export function PluginsHarnessModal({
     setError(null);
     setNotice(null);
     try {
-      await daemonRpc.request("pluginV2.setEnabled", {
-        pluginId: record.id,
-        enabled: !record.enabled
-      });
-      await loadAll();
+      await setPluginEnabledWithConfirmation(record, !record.enabled, ask,
+        (method, params) => daemonRpc.request(method, params));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      await loadAll();
       setBusyId(null);
     }
   };
@@ -259,7 +272,8 @@ export function PluginsHarnessModal({
     setError(null);
     setNotice(null);
     try {
-      await daemonRpc.request("pluginV2.uninstall", { pluginId: record.id });
+      if (!await removePluginWithConfirmation(record, ask,
+        (method, params) => daemonRpc.request(method, params))) return;
       setNotice(`已卸载插件 ${record.name}`);
       await loadAll();
     } catch (err) {
@@ -274,11 +288,13 @@ export function PluginsHarnessModal({
 
   return (
     <>
+      {confirmation}
       <div className={showAddDialog ? "hidden" : "oc-dialog-backdrop fixed inset-0 z-[100] flex items-center justify-center"} onClick={onClose}>
         <div
           ref={dialogRef}
           role="dialog"
           aria-modal="true"
+          data-page-navigation={!showAddDialog} data-plugins-library
           aria-label="插件"
           className="oc-dialog-surface relative flex max-h-[min(700px,calc(100vh-48px))] w-[660px] max-w-[calc(100vw-32px)] flex-col overflow-hidden"
           onClick={(e) => e.stopPropagation()}
@@ -290,7 +306,7 @@ export function PluginsHarnessModal({
                 <Package size={16} className="text-fg-muted" />
                 <span>插件</span>
                 <span className="rounded-full bg-active px-2 py-0.5 text-[11px] font-medium text-fg-muted">
-                  {localSkills.length} Skills · {totalExternalCount} 插件 · {builtinPlugins.length || 12} 内置
+                  {localSkills.length} Skills · {totalExternalCount} 插件 · {builtinPlugins.length} 内置
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-fg-muted">安装、启用和配置插件（支持包名、GitHub 仓库链接或本地路径）</p>
@@ -298,12 +314,12 @@ export function PluginsHarnessModal({
             <button
               type="button"
               className="oc-button oc-button--subtle h-8 px-2.5 text-xs"
-              disabled={loading || scanning}
+              disabled={loading}
               title="扫描本机已安装的 Skills 与插件目录"
               onClick={() => void scanLocalAll()}
             >
               {scanning ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-              <span>扫描本机</span>
+              <span>{scanning ? "取消扫描" : "扫描本机"}</span>
             </button>
             <button
               type="button"
@@ -363,7 +379,7 @@ export function PluginsHarnessModal({
                   </button>
                 )}
               </div>
-              <div className="space-y-1">
+              <div className="oc-skill-grid">
                 {visibleBuiltins.map((item) => {
                   const meta = BUILTIN_META[item.name] ?? {
                     title: item.name,
@@ -414,7 +430,7 @@ export function PluginsHarnessModal({
                   未在本机检测到已安装 Skill（自动扫描 ~/.agents/skills、~/.claude/skills、~/.codex/skills、~/.cursor/skills、~/.trae/skills、~/.gemini/antigravity/skills、~/.myagent/skills 等目录）
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div className="oc-skill-grid grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {localSkills.map((skill) => (
                     <div
                       key={skill.id}
@@ -482,6 +498,10 @@ export function PluginsHarnessModal({
                             <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
                               v{record.version}
                             </span>
+                            <span className="text-[11px] text-fg-muted">
+                              {record.runtimeState?.status ?? record.status}
+                              {record.runtimeState && ` · ${record.runtimeState.toolCount} 个工具`}
+                            </span>
                             {record.kinds.slice(0, 2).map((kind) => (
                               <span key={kind} className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
                                 {kind}
@@ -491,6 +511,26 @@ export function PluginsHarnessModal({
                           <p className="truncate text-xs text-fg-muted">
                             {record.manifest.description || record.source.packageName || record.source.root || record.id}
                           </p>
+                          {record.runtimeState?.lastError && <p role="alert" className="break-words text-xs text-red">{record.runtimeState.lastError}</p>}
+                          {record.manifest.permissions.map(permission => {
+                            const grant = record.permissions.find(g => g.permission === permission.permission &&
+                              g.manifestFingerprint === record.fingerprint);
+                            const allowed = grant?.decision === "allow";
+                            return <div key={permission.permission} className="break-all text-xs text-fg-muted">
+                              {permissionText(permission)} · {allowed ? "已授权" : grant?.decision === "deny" ? "已拒绝" : "未授权"}
+                              <button type="button" disabled={!!busyId || !record.trusted} className="ml-2 text-accent"
+                                onClick={async () => {
+                                  setBusyId(record.id);
+                                  setError(null);
+                                  try {
+                                    await decidePluginPermission(record, permission, allowed ? "deny" : "allow",
+                                      ask, (method, params) => daemonRpc.request(method, params));
+                                  } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+                                  finally { await loadAll(); setBusyId(null); }
+                                }}>{allowed ? "撤销权限" : "授予权限"}</button>
+                            </div>;
+                          })}
+                          {record.compatibility.reason && <p className="text-xs text-fg-muted">{record.compatibility.reason}</p>}
                         </div>
                         <button
                           type="button"
@@ -597,7 +637,7 @@ function AddPluginDialog({
   onInstalled: (label: string) => Promise<void>;
 }) {
   const [input, setInput] = React.useState("");
-  const [registry, setRegistry] = React.useState<string>(REGISTRY_OPTIONS[0].value);
+  const [registry, setRegistry] = React.useState<string>(REGISTRY_OPTIONS[1].value);
   const [showExamples, setShowExamples] = React.useState(false);
   const [resolving, setResolving] = React.useState(false);
   const [candidates, setCandidates] = React.useState<PluginInstallCandidate[]>([]);
@@ -608,8 +648,12 @@ function AddPluginDialog({
   const dialogRef = useDialogFocus({ onClose: close, initialFocus: "input" });
   const [error, setError] = React.useState<string | null>(null);
 
+  const generation = React.useRef(0);
+  const [resolvedKey, setResolvedKey] = React.useState("");
+  const queryKey = JSON.stringify([input.trim(), registry]);
   const runResolve = React.useCallback(async (query: string, reg: string) => {
     const trimmed = query.trim();
+    const token = ++generation.current;
     if (!trimmed) {
       setCandidates([]);
       setSelectedId(null);
@@ -625,22 +669,30 @@ function AddPluginDialog({
         registry: reg,
         limit: 8
       });
+      if (generation.current !== token) return;
+      setResolvedKey(JSON.stringify([trimmed, reg]));
       setCandidates(res.candidates ?? []);
       setSelectedId(res.candidates?.[0]?.id ?? null);
       setHint(res.hint ?? (res.candidates?.length === 0 ? "未找到匹配的插件，请尝试输入完整包名、GitHub URL 或本地路径。" : null));
     } catch (err) {
+      if (generation.current !== token) return;
       setCandidates([]);
       setSelectedId(null);
       setHint(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setResolving(false);
+      if (generation.current === token) setResolving(false);
     }
   }, []);
 
   // 输入防抖自动识别
   React.useEffect(() => {
     const trimmed = input.trim();
+    generation.current++;
+    setResolvedKey("");
+    setCandidates([]);
+    setSelectedId(null);
+    setResolving(Boolean(trimmed));
     if (!trimmed) {
       setCandidates([]);
       setSelectedId(null);
@@ -650,28 +702,19 @@ function AddPluginDialog({
     const timer = window.setTimeout(() => {
       void runResolve(trimmed, registry);
     }, 320);
-    return () => window.clearTimeout(timer);
+    return () => { generation.current++; window.clearTimeout(timer); };
   }, [input, registry, runResolve]);
 
   const installCandidate = async (candidate: PluginInstallCandidate) => {
-    if (installingId) return;
+    if (installingId || resolving || resolvedKey !== queryKey) return;
+    let result: unknown;
     setInstallingId(candidate.id);
     setError(null);
     try {
       if (candidate.sourceType === "legacy-expert" && candidate.sourcePath) {
         await onInstallLegacy(candidate.sourcePath);
-      } else if (candidate.sourceType === "npm") {
-        await daemonRpc.request("pluginV2.install", {
-          sourceType: "npm",
-          packageName: candidate.packageName ?? candidate.name,
-          version: candidate.version,
-          registry: candidate.registry ?? registry,
-          ...(candidate.integrity ? { expectedIntegrity: candidate.integrity } : {}),
-          confirmSource: true,
-          confirmPermissions: true
-        });
       } else if (candidate.sourceType === "github" && candidate.github) {
-        await daemonRpc.request("pluginV2.install", {
+        result = await daemonRpc.request("pluginV2.install", {
           sourceType: "github",
           owner: candidate.github.owner,
           repo: candidate.github.repo,
@@ -681,7 +724,7 @@ function AddPluginDialog({
           confirmPermissions: true
         });
       } else if ((candidate.sourceType === "folder" || candidate.sourceType === "zip") && candidate.sourcePath) {
-        await daemonRpc.request("pluginV2.install", {
+        result = await daemonRpc.request("pluginV2.install", {
           sourceType: candidate.sourceType,
           sourcePath: candidate.sourcePath,
           confirmSource: true,
@@ -690,7 +733,8 @@ function AddPluginDialog({
       } else {
         throw new Error("不支持的安装候选类型");
       }
-      await onInstalled(`${candidate.name}@${candidate.version}`);
+      const actual = candidate.sourceType === "legacy-expert" ? candidate : installedRecord(result);
+      await onInstalled(`${actual.name}@${actual.version}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -698,7 +742,7 @@ function AddPluginDialog({
     }
   };
 
-  const selectedCandidate = candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null;
+  const selectedCandidate = queryKey !== resolvedKey ? null : candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null;
 
   return (
     <div
@@ -739,10 +783,10 @@ function AddPluginDialog({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 if (selectedCandidate && !resolving) {
                   void installCandidate(selectedCandidate);
-                } else {
+                } else if (!resolving) {
                   void runResolve(input, registry);
                 }
               }
@@ -873,16 +917,30 @@ function AddPluginDialog({
             <AlertTriangle size={14} className="mt-0.5 shrink-0" />
             <div>
               <p className="m-0 font-medium">
-                请确认插件来源可信。插件在本机以你的权限运行，来源不明的插件可能损坏应用，或读取和泄露你的数据。
+                请核对来源、版本和运行入口。插件启用时需要确认所声明的权限。
               </p>
               <p className="m-0 mt-1 opacity-85">
-                安装过程默认不执行 postinstall 脚本；安装后可在插件列表中随时启用、停用或卸载。
+                npm 安装不运行安装脚本。可在插件列表中撤权、停用或卸载。
               </p>
             </div>
           </div>
         </div>
 
-        {/* 底部主按钮（对齐图二全宽「安装」按钮） */}
+        {selectedCandidate?.sourceType === "npm" ?
+          <NpmInstallForm key={queryKey + selectedCandidate.id}
+            preset={{ name: selectedCandidate.packageName ?? selectedCandidate.name,
+              version: selectedCandidate.version, registry: selectedCandidate.registry ?? registry }}
+            busy={Boolean(installingId) || resolving}
+            request={(method, params) => daemonRpc.request(method, params)}
+            installed={(_, label) => onInstalled(label)}
+            run={async action => {
+              if (installingId || resolving || resolvedKey !== queryKey) return;
+              setInstallingId(selectedCandidate.id);
+              setError(null);
+              try { await action(); }
+              catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+              finally { setInstallingId(null); }
+            }} /> :
         <button
           type="button"
           disabled={!selectedCandidate || Boolean(installingId) || resolving}
@@ -899,7 +957,7 @@ function AddPluginDialog({
           ) : (
             "安装"
           )}
-        </button>
+        </button>}
       </div>
     </div>
   );

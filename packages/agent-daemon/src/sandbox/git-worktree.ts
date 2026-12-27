@@ -172,7 +172,30 @@ function hasStaleWorktreeMetadata(commonDir: string): boolean {
   return false;
 }
 
-export function createWorktree(workspacePath: string, taskId: string, pin?: PinnedCommit): WorktreeInfo {
+/** Build a private join commit from verified receipts. No checkout, ref or user index is changed. */
+export function combineGroupCommits(root: string, commits: string[]): string {
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" };
+  try {
+    for (const sha of commits) {
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ||
+        git(root, ["rev-parse", "--verify", sha + "^{commit}"], GIT_TIMEOUT_MS, env) !== sha) throw new Error();
+    }
+    if (commits.length === 1) return commits[0];
+    // A later step may already contain the other prerequisites. Keep its
+    // verified commit as the exact baseline instead of manufacturing a merge.
+    const independent = new Set(git(root, ["merge-base", "--independent", ...commits], GIT_TIMEOUT_MS, env).split("\n"));
+    const tips = [...new Set(commits)].filter(sha => independent.has(sha));
+    return tips.reduce((base, tip) => {
+      const tree = git(root, ["merge-tree", "--write-tree", base, tip], GIT_TIMEOUT_MS, env);
+      return git(root, ["-c", "user.name=Ocira", "-c", "user.email=ocira@local",
+        "commit-tree", tree, "-p", base, "-p", tip, "-m", "Ocira group prerequisites"], GIT_TIMEOUT_MS, env);
+    });
+  } catch {
+    throw new Error("前置交付无法合并，可能缺少提交或存在冲突。请检查各任务分支，主工作区未改动。");
+  }
+}
+
+export function createWorktree(workspacePath: string, taskId: string, pin?: PinnedCommit, dependencies?: string[]): WorktreeInfo {
   if (!fs.existsSync(workspacePath)) {
     throw new Error(`项目目录不存在: ${workspacePath}`);
   }
@@ -201,7 +224,7 @@ export function createWorktree(workspacePath: string, taskId: string, pin?: Pinn
   if (inside !== "true" || !repoRoot || !common || metadata.length > 4 || (head && !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head))) {
     throw new Error("无法确定 Git 仓库根目录或基线，请核对项目路径。");
   }
-  const baseRef = pin ? verifyProjectCommit(repoRoot, pin) : head;
+  const baseRef = pin ? verifyProjectCommit(repoRoot, pin) : dependencies?.length ? combineGroupCommits(repoRoot, dependencies) : head;
   if (!baseRef) {
     throw new Error("Git 仓库还没有任何提交，无法创建工作树。请先完成一次初始提交。");
   }

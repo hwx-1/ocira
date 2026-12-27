@@ -120,7 +120,10 @@ export class PluginScanner {
           scannedPathSet.add(target.target.path);
         } catch (error) {
           if (error instanceof ScanAbortedError) throw error;
-          if (isMissingError(error) && !target.required) continue;
+          if (isMissingError(error) && !target.required) {
+            if (target.operation === "mcp") scannedPathSet.add(target.target.path);
+            continue;
+          }
           diagnostics.report({
             code: isMissingError(error) ? "PATH_NOT_FOUND" : "SCAN_ROOT_UNREADABLE",
             severity: target.required ? "error" : "warning",
@@ -220,7 +223,7 @@ export class PluginScanner {
       .map((found) => found.record)
       .sort((a, b) => a.id.localeCompare(b.id) || (a.source.manifestPath ?? "").localeCompare(b.source.manifestPath ?? ""));
     const result: PluginScanResult = {
-      scanId: `scan-${startedAt.toString(36)}-${(++scanSequence).toString(36)}`,
+      scanId: options.scanId ?? `scan-${startedAt.toString(36)}-${(++scanSequence).toString(36)}`,
       startedAt,
       finishedAt: Math.max(startedAt, finishedAt),
       durationMs: Math.max(0, finishedAt - startedAt),
@@ -338,6 +341,7 @@ export class PluginScanner {
       (targets[targets.length - 1] as FileTarget).projectMcpSelection = projectPath;
     }
 
+    if (options.explicitOnly) targets.length = 0;
     for (const explicitPath of explicitPaths) {
       const lower = explicitPath.toLowerCase();
       if (lower.endsWith(".md")) {

@@ -14,7 +14,7 @@ import {
   subscribeShortcuts,
   type ShortcutScope
 } from "../../../lib/shortcuts";
-import { Button, Card, KeyRecorder, Note, Row, SectionHeader, Segmented, TextInput } from "../primitives";
+import { Button, Card, KeyRecorder, Note, Row, SectionDescription, Segmented, TextInput } from "../primitives";
 
 const SCOPES: ShortcutScope[] = ["global", "editor", "workspace"];
 
@@ -58,22 +58,10 @@ export function ShortcutsSection() {
 
   return (
     <div>
-      <SectionHeader title={t("shortcuts.title")} desc={t("shortcuts.desc")} />
+      <SectionDescription desc={t("shortcuts.desc")} />
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <Segmented
-          value={searchBy}
-          options={[["name", t("shortcuts.searchByName")], ["keys", t("shortcuts.searchByKeys")]]}
-          onChange={(mode) => {
-            setSearchBy(mode);
-            setQuery("");
-            setRecording(null);
-            setSearchRecording(false);
-            setConflict(null);
-            setInvalid(false);
-          }}
-        />
-        <div className="relative min-w-0 flex-1">
+        <div className="relative min-w-0 flex-1 basis-48">
           {searchBy === "name" ? (
             <>
               <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />
@@ -97,6 +85,18 @@ export function ShortcutsSection() {
             </div>
           )}
         </div>
+        <Segmented
+          value={searchBy}
+          options={[["name", t("shortcuts.searchByName")], ["keys", t("shortcuts.searchByKeys")]]}
+          onChange={(mode) => {
+            setSearchBy(mode);
+            setQuery("");
+            setRecording(null);
+            setSearchRecording(false);
+            setConflict(null);
+            setInvalid(false);
+          }}
+        />
         {resetArmed ? (
           <div className="flex gap-2" onKeyDown={(event) => {
             if (event.key === "Escape") {
@@ -139,13 +139,15 @@ export function ShortcutsSection() {
                   {recording === cmd.id ? (
                     <KeyRecorder onCapture={(next) => capture(cmd.id, next)} onCancel={() => { setRecording(null); setInvalid(false); }} />
                   ) : (
-                    <div className="flex items-center gap-2">
-                      <kbd className="rounded-md bg-subtle px-2 py-1 font-code text-[11.5px] text-fg">
-                        {formatKeys(keys)}
-                      </kbd>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {cmd.rebindable ? (
+                        <button type="button" className="settings-key" title={t("common.edit")} aria-label={`${t("common.edit")} · ${t(cmd.titleKey)} · ${formatKeys(keys)}`}
+                          onClick={() => { setRecording(cmd.id); setSearchRecording(false); setConflict(null); setInvalid(false); }}>
+                          <kbd>{formatKeys(keys)}</kbd>
+                        </button>
+                      ) : <kbd className="settings-key">{formatKeys(keys)}</kbd>}
                       {cmd.rebindable && (
                         <>
-                          <Button onClick={() => { setRecording(cmd.id); setSearchRecording(false); setConflict(null); setInvalid(false); }}>{t("common.edit")}</Button>
                           <Button disabled={sameShortcut(keys, cmd.defaultKeys)} onClick={() => {
                             const clashes = findConflicts(cmd.id, cmd.defaultKeys);
                             if (clashes.length) setConflict({ id: clashes[0].id, keys: cmd.defaultKeys });

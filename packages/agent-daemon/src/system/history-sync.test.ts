@@ -95,6 +95,7 @@ function installFetch(
     if (failureStatus) return new Response("{}", { status: failureStatus });
     const result: CloudSyncBatchResult = {
       accepted: true,
+      historyRevision: syncBody.historyRevision,
       serverTime: Date.now(),
       conversations: syncBody.conversations?.length ?? 0,
       messages: syncBody.conversations?.reduce((n, item) => n + item.messages.length, 0) ?? 0,
@@ -570,4 +571,85 @@ test("isolated agent pairs stay local across cloud sync, archive export and late
   assert.deepEqual(daemonDb.getChatMessages(sessionId).map((m) => m.content), wire);
   assert.equal(daemonDb.getChatMessages(sessionId, 200, "desktop").length, 4);
   assert.equal(daemonDb.getChatMessages(sessionId, 200, "different").length, 2);
+});
+
+test("unconfirmed history cuts survive a restart, stay account-scoped and precede the replacement", async () => {
+  const { manager, cloud, stateFile } = makeManager();
+  const id = "cs_recall_retry";
+  daemonDb.createChatSession(id, "retained title");
+  addMessages(id, 3);
+  const { requests } = installFetch();
+  await manager.syncNowAndWait();
+  const [, first, last] = daemonDb.getChatMessages(id, -1);
+  daemonDb.recallChatMessagesFrom(id, first.id);
+  const lost = installFetch(body => body.historyChanges ? 503 : undefined);
+  assert.ok((await manager.syncNowAndWait()).lastError);
+  const changes = lost.requests[0].body.historyChanges!;
+  assert.equal(changes[0].kind, "messages");
+  assert.deepEqual(changes[0], { seq: changes[0].seq, localId: id, kind: "messages",
+    fromId: first.id, throughId: last.id, resetTitle: false });
+  const { manager: resumed } = makeManager(cloud, path.dirname(stateFile));
+  cloud.setUser("user-b");
+  const retry = installFetch();
+  await resumed.syncNowAndWait();
+  assert.equal(retry.requests.length, 0);
+  cloud.setUser("user-a");
+  addMessages(id, 1);
+  assert.equal((await resumed.syncNowAndWait()).lastError, null);
+  assert.deepEqual(retry.requests[0].body.historyChanges, changes);
+  assert.equal(retry.requests[1].body.historyRevision, changes[0].seq);
+  assert.equal(retry.requests[1].body.conversations?.[0].messages.length, 1);
+  assert.equal(requests.length, 1);
+});
+
+test("a legacy relay cannot silently acknowledge a recall", async () => {
+  const { manager } = makeManager();
+  const id = "cs_legacy_ack";
+  daemonDb.createChatSession(id, "message-0");
+  addMessages(id, 1);
+  installFetch();
+  await manager.syncNowAndWait();
+  daemonDb.recallChatMessagesFrom(id, daemonDb.getChatMessages(id, -1)[0].id);
+  vi.stubGlobal("fetch", async () => Response.json({ accepted: true }));
+  const status = await manager.syncNowAndWait();
+  assert.match(status.lastError ?? "", /未确认历史修订/);
+  assert.equal(status.pendingConversations, 1);
+  const { requests } = installFetch();
+  assert.equal((await manager.syncNowAndWait()).lastError, null);
+  assert.equal(requests[0].body.historyChanges?.[0].kind, "messages");
+  assert.equal(requests[1].body.conversations?.[0].title, "新对话");
+});
+
+test("legacy reconciliation bounds keep lists, repairs deleted rows and runs only once", async () => {
+  const { manager, cloud, stateFile } = makeManager();
+  const id = "cs_pre_revision";
+  daemonDb.createChatSession(id, "legacy");
+  addMessages(id, 503);
+  const taskId = "task_pre_revision";
+  daemonDb.createTask({ id: taskId, prompt: "first", workspacePath: home,
+    execution: { prompt: "first", attachmentIds: [] } });
+  const queued = daemonDb.enqueueFollowUp(taskId, { prompt: "old", attachmentIds: [] });
+  installFetch();
+  assert.equal((await manager.syncNowAndWait()).lastError, null);
+  const serialized = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  delete serialized.accounts["user-a"].historyRevision;
+  fs.writeFileSync(stateFile, JSON.stringify(serialized));
+  // Recreate a pre-upgrade snapshot after a local recall, with no journal.
+  const ids = daemonDb.getChatMessages(id, -1).map(m => m.id);
+  daemonDb.recallChatMessagesFrom(id, ids[501]);
+  daemonDb.deleteQueuedFollowUp(taskId, queued.id);
+  daemonDb.db.prepare("DELETE FROM history_changes WHERE local_id IN (?,?)").run(id, taskId);
+  const { requests } = installFetch();
+  const restored = () => makeManager(cloud, path.dirname(stateFile)).manager;
+  assert.equal((await restored().syncNowAndWait()).lastError, null);
+  const changes = requests.flatMap(r => r.body.historyChanges ?? []);
+  const cuts = changes.filter(c => c.kind === "messages");
+  assert.deepEqual(cuts.map(c => c.keep?.length), [500, 1]);
+  assert.deepEqual(cuts.flatMap(c => c.keep!), ids.slice(0, 501));
+  assert.equal(cuts[1].fromId, cuts[0].throughId + 1);
+  assert.ok(cuts[1].throughId >= ids[502]);
+  assert.ok(changes.some(c => c.kind === "followUp" && c.followUpId === queued.id));
+  requests.length = 0;
+  assert.equal((await restored().syncNowAndWait()).lastError, null);
+  assert.equal(requests.length, 0);
 });

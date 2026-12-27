@@ -241,7 +241,7 @@ export class Bridge {
         break;
       case 'app.theme': {
         const dark = p.value === 'dark';
-        const bg = dark ? '#212121' : '#ffffff';
+        const bg = dark ? '#131421' : '#fcfcff';
         const fg = dark ? '#ffffff' : '#000000';
         const target = this.context.windowStage.getMainWindowSync();
         await target.setWindowSystemBarProperties({

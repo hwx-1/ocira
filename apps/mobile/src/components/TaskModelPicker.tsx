@@ -39,7 +39,7 @@ export function TaskModelPicker({
       </PressableScale>
       {open ? (
         <Appear offset={4}>
-          <ScrollView style={styles.list} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+          <ScrollView style={[styles.list, { backgroundColor: theme.bgSubtle }]} nestedScrollEnabled keyboardShouldPersistTaps="handled">
             {[null, ...models].map((model) => {
               const id = model?.id ?? null;
               const label = model?.displayName || model?.id || "跟随桌面端默认";
@@ -56,7 +56,7 @@ export function TaskModelPicker({
                   disabled={unavailable || disabled}
                   onPress={() => choose(id)}
                   scaleTo={pressScale.subtle}
-                  style={(pressed) => [styles.row, pressed && { backgroundColor: theme.bgHover }, unavailable && styles.disabled]}
+                  style={(pressed) => [styles.row, styles.option, active && { backgroundColor: theme.accentSoft }, pressed && { backgroundColor: theme.bgHover }, unavailable && styles.disabled]}
                 >
                   <Icon size={17} color={theme.textSecondary} strokeWidth={1.8} />
                   <View style={styles.flex}>
@@ -76,8 +76,9 @@ export function TaskModelPicker({
 
 const styles = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center", gap: spacing.m, minHeight: 48, paddingVertical: spacing.s },
-  list: { maxHeight: 228, marginLeft: spacing.m },
-  name: { ...typeScale.body, flex: 1 },
+  list: { maxHeight: 228, borderRadius: 16, padding: 4 },
+  option: { paddingHorizontal: 8, borderRadius: 12 },
+  name: { ...typeScale.callout, fontWeight: "500", flex: 1 },
   modelName: { ...typeScale.callout },
   flex: { flex: 1 },
   disabled: { opacity: 0.65 },

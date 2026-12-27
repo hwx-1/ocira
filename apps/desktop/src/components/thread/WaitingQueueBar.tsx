@@ -1,9 +1,11 @@
+import { CopyButton } from "./Markdown";
 import React, { useState } from "react";
 import { Check, Clock, Pencil, Trash2, X, Zap } from "lucide-react";
 
 export interface WaitingQueueItem {
   id: string;
   text: string;
+  error?: string;
   imageCount?: number;
   attachmentCount?: number;
 }
@@ -36,6 +38,7 @@ export function WaitingQueueBar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [acting, setActing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (items.length === 0) return null;
 
@@ -47,20 +50,26 @@ export function WaitingQueueBar({
   const commitEdit = async (id: string) => {
     const trimmed = draft.trim();
     if (!trimmed) return;
+    setError(null);
     setActing(true);
     try {
       await onUpdate(id, trimmed);
       setEditingId(null);
       setDraft("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setActing(false);
     }
   };
 
   const runAction = async (fn: () => void | Promise<void>) => {
+    setError(null);
     setActing(true);
     try {
       await fn();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setActing(false);
     }
@@ -89,6 +98,7 @@ export function WaitingQueueBar({
         </button>
       </div>
 
+      {error && <div role="alert" className="px-3.5 py-1 text-xs text-red">{error}</div>}
       {/* 排队消息列表 */}
       <div className="flex flex-col gap-0.5 pb-1.5">
         {items.map((item, idx) => {
@@ -139,7 +149,8 @@ export function WaitingQueueBar({
                 <>
                   <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-fg">
                     {item.text}
-                    {!!item.attachmentCount && <span className="text-[10px] text-fg-faint">含 {item.attachmentCount} 个文档</span>}
+                    {item.error && <div role="alert" className="mt-1 text-xs text-red">{item.error}</div>}
+                    {!!item.attachmentCount && <span className="text-[10px] text-fg-faint">含 {item.attachmentCount} 个附件</span>}
                     {item.imageCount ? (
                       <span className="ml-1.5 rounded bg-subtle px-1.5 py-px text-[10.5px] text-fg-muted">
                         含 {item.imageCount} 张图片
@@ -147,6 +158,7 @@ export function WaitingQueueBar({
                     ) : null}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
+                    {item.text.trim() && <CopyButton text={item.text} label="复制" className="px-1" />}
                     <button
                       type="button"
                       disabled={disabled}

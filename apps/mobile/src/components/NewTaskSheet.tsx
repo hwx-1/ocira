@@ -8,9 +8,9 @@ import { useRemote } from "../state/remote";
 import { useTheme } from "../theme/ThemeProvider";
 import { spacing, typeScale } from "../theme/tokens";
 import { AttachmentPicker } from "./AttachmentPicker";
-import { FilterChips, ListRow } from "./ChatChrome";
+import { ListRow } from "./ChatChrome";
 import { TaskModelPicker } from "./TaskModelPicker";
-import { Appear, Banner, Button, Field, PressableScale, Sheet, Toggle } from "./ui";
+import { Appear, Banner, Button, Field, PressableScale, Segmented, Sheet, Toggle } from "./ui";
 
 const LAST_TASK_MODEL_PREF = "last-task-model-id";
 
@@ -115,7 +115,7 @@ export function NewTaskSheet({
   };
 
   return (
-    <Sheet visible={visible} onClose={onClose} dismissible={!busy} title="新建任务">
+    <Sheet art="edit" visible={visible} onClose={onClose} dismissible={!busy} title="新建任务">
       <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
         {!active ? (
           <View style={styles.notReady}>
@@ -146,7 +146,7 @@ export function NewTaskSheet({
                   accessibilityState={{ expanded: choosingWorkspace }}
                   onPress={() => { Keyboard.dismiss(); setChoosingWorkspace(!choosingWorkspace); }}
                   disabled={busy}
-                  style={styles.row}
+                  style={[styles.row, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }]}
                 >
                   <Folder size={18} color={theme.textSecondary} />
                   <View style={styles.flex}>
@@ -168,15 +168,18 @@ export function NewTaskSheet({
               </>
             )}
             <TaskModelPicker models={taskModels} value={taskModelId} onChange={chooseModel} disabled={busy} />
-            <FilterChips
+            <Text style={[styles.path, { color: theme.textSecondary }]}>执行位置</Text>
+            <Segmented
               options={[{ value: "worktree", label: "隔离工作树" }, { value: "local", label: "项目目录" }]}
               value={isolation}
               disabled={busy}
               onChange={setIsolation}
             />
-            <Text style={[styles.hint, { color: theme.textSecondary }]}>
+            <Appear key={isolation} offset={4}>
+            <Text style={[styles.hint, { color: isolation === "local" ? theme.amber : theme.textSecondary }]}>
               {isolation === "local" ? "直接修改所选目录。请先保存当前工作。" : "在独立分支执行，完成后可查看差异再应用。非 Git 文件夹请选择「项目目录」。"}
             </Text>
+            </Appear>
             {taskControl ? (
               <View style={styles.row}>
                 <Text style={[styles.name, styles.flex, { color: theme.text }]}>先审批计划，再执行</Text>

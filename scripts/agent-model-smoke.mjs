@@ -31,9 +31,11 @@ const plan = {
 fs.writeFileSync(path.join(home, "fixture.txt"), "private smoke fixture");
 
 const calls = [];
+let vectorTrace;
 const turnRequests = [];
 const interruptedSteps = new Set();
 const failureRequests = { cancel: 0, auth: 0, unavailable: 0 };
+const queuedCheck = "只读核对 memory.ts，报告结果。";
 const interviewGoal = "请优化项目的记忆功能，改为自动总结";
 const recommendation = "推荐方案 A 将 memory.ts 的 auto 设置为 true";
 const interviewAnswer = "Q1 " + recommendation + "。\n" + "核对设置与约束。".repeat(130) + "请确认。";
@@ -75,6 +77,7 @@ const upstream = createServer(async (req, res) => {
   let raw = "";
   for await (const chunk of req) raw += chunk;
   const body = JSON.parse(raw);
+  if (vectorTrace) vectorTrace.push({ stream: !!body.stream, recalled: raw.includes("数据库备份") });
   const toolResult = raw.includes("private smoke fixture");
   const json = (value) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(value));
   const writeEvent = (value) => res.write(`data: ${JSON.stringify(value)}\n\n`);
@@ -152,7 +155,25 @@ const upstream = createServer(async (req, res) => {
     return json({ id: "summary", model: body.model, usage, choices: [{ index: 0, finish_reason: "stop",
       message: { role: "assistant", content: "SMOKE_SUMMARY 已读取首个文件" } }] });
   }
-  if (raw.includes(interviewGoal)) {
+  if (raw.includes("SMOKE_CHECK_RULE") && body.stream) {
+    assert.ok(!raw.includes("SMOKE_EDIT_RULE") && !raw.includes("SMOKE_INTERVIEW_RULE"));
+    assert.ok(names.includes("fs_readFile"));
+    assert.ok(!names.some(name => ["fs_writeFile", "fs_editFile", "fs_writeAsset", "pty_execCommand"].includes(name)));
+    const result = body.messages.find(m => m.role === "tool");
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const reply = (delta, finish_reason) => writeEvent({ id: "check", model: body.model,
+      choices: [{ index: 0, delta, finish_reason }] });
+    if (!result) {
+      reply({ tool_calls: [{ index: 0, id: "read_check", type: "function",
+        function: { name: "fs_readFile", arguments: JSON.stringify({ filePath: "memory.ts" }) } }] }, null);
+      reply({}, "tool_calls");
+    } else {
+      assert.match(result.content, /auto = true/);
+      reply({ content: "队列复核完成，开关已启用。" }, "stop");
+    }
+    return res.end("data: [DONE]\n\n");
+  }
+  if (raw.includes(interviewGoal) && !raw.includes("SMOKE_CHECK_RULE")) {
     // Reproduce the real project-task sequence through the daemon, its SQLite queue,
     // the SDK and the real approval-gated filesystem tools. Only the model is mocked.
     const question = raw.includes("SMOKE_INTERVIEW_RULE");
@@ -197,7 +218,9 @@ const upstream = createServer(async (req, res) => {
   }
   if (!body.stream) {
     res.writeHead(200, { "Content-Type": "application/json" });
-    const content = raw.includes("ready set to true") ? JSON.stringify({ ready: true }) : JSON.stringify(plan);
+    const content = raw.includes("ready set to true") ? JSON.stringify({ ready: true })
+      : raw.includes("SMOKE_CHECK_RULE") ? JSON.stringify({ ...plan, nodes: [{ ...plan.nodes[0], instruction: queuedCheck }] })
+      : JSON.stringify(plan);
     const name = names[0];
     const message = name
       ? { role: "assistant", content: null, tool_calls: [{ id: "call_json", type: "function", function: { name, arguments: content } }] }
@@ -342,8 +365,30 @@ const completed = (taskId) => until(async () => {
   return task?.status === "completed" && task;
 }, "任务完成超时");
 
-async function exerciseInterview(modelId, queueAnswer) {
-  const workspace = path.join(home, queueAnswer ? "queued-project" : "project");
+async function exerciseVectorRecall(modelId) {
+  // No overlapping terms, and too old for either recent fallback bucket.
+  const add = content => rpc("memory.add", { scope: "project", projectPath: home, content });
+  const target = await add("数据库备份");
+  const ids = [];
+  for (let i = 0; i < 36; i++) ids.push((await add("水果采购单编号 " + i)).id);
+  const run = async () => {
+    vectorTrace = [];
+    await completed((await start("Database backup", modelChoice(modelId))).taskId);
+    const trace = vectorTrace;
+    vectorTrace = undefined;
+    return trace;
+  };
+  const first = await run();
+  assert.ok(first.some(call => call.stream && call.recalled), "执行请求缺少跨语言向量召回的项目记忆");
+  await rpc("memory.delete", { id: target.id });
+  const second = await run();
+  assert.ok(second.some(call => call.stream) && second.every(call => !call.recalled), "已删除的记忆仍被召回");
+  for (const id of ids) await rpc("memory.delete", { id });
+  console.log("向量检索通过，跨语言旧记忆进入执行请求，删除后不再召回");
+}
+
+async function exerciseInterview(modelId, withQueue) {
+  const workspace = path.join(home, withQueue ? "queued-project" : "project");
   const file = path.join(workspace, "memory.ts");
   const skillDir = path.join(workspace, ".agents", "skills", "smoke-interview");
   fs.mkdirSync(skillDir, { recursive: true });
@@ -352,11 +397,14 @@ async function exerciseInterview(modelId, queueAnswer) {
   const extraSkill = path.join(workspace, ".agents", "skills", "smoke-edit");
   fs.mkdirSync(extraSkill, { recursive: true });
   fs.writeFileSync(path.join(extraSkill, "SKILL.md"), "---\nname: smoke-edit\ndescription: Edit test\n---\nSMOKE_EDIT_RULE");
+  const checkSkill = path.join(workspace, ".agents", "skills", "smoke-check");
+  fs.mkdirSync(checkSkill, { recursive: true });
+  fs.writeFileSync(path.join(checkSkill, "SKILL.md"), "---\nname: smoke-check\ndescription: Read test\n---\nSMOKE_CHECK_RULE");
   fs.writeFileSync(file, "export const auto = false;");
   const startIndex = turnRequests.length;
   const { taskId } = await rpc("task.start", {
     prompt: interviewGoal, workspace, skillIds: ["smoke-interview"], modelChoice: modelChoice(modelId),
-    requirePlanApproval: queueAnswer
+    requirePlanApproval: withQueue
   });
   const approval = (type) => until(async () =>
     (await rpc("approval.list")).find((item) => item.taskId === taskId && item.actionType === type),
@@ -365,29 +413,37 @@ async function exerciseInterview(modelId, queueAnswer) {
     const { resolved } = await rpc("approval.resolve", { approvalId: item.approvalId, approved: true });
     assert.equal(resolved, true);
   };
-  const confirmation = queueAnswer ? "根据你的推荐来修改" : "全部按推荐";
-  if (queueAnswer) {
+  const confirmation = withQueue ? "根据你的推荐来修改" : "全部按推荐";
+  if (withQueue) {
     const initialReview = await approval("plan.review");
-    const queued = await rpc("task.followUp", { taskId, prompt: confirmation, skillIds: ["smoke-edit"] });
+    const queued = await rpc("task.followUp", { taskId, prompt: queuedCheck, skillIds: ["smoke-check"] });
     assert.equal(queued.queued, true);
     const queue = await rpc("task.followUp.list", { taskId });
-    assert.equal(queue.items[0].prompt, confirmation);
-    assert.ok(!JSON.stringify(queue).includes("SMOKE_EDIT_RULE"));
+    assert.equal(queue.items[0].prompt, queuedCheck);
+    assert.ok(!JSON.stringify(queue).includes("SMOKE_CHECK_RULE"));
     await allow(initialReview);
+  }
+  // A queued instruction cannot answer a question that has not been asked yet.
+  const waiting = await until(async () => (await rpc("task.events", { taskId })).events
+    .map(item => item.event).find(event => event.type === "task.finished"), "访谈未等待回答");
+  assert.equal(waiting.status, "waiting_input", waiting.error);
+  assert.equal(waiting.input.round, 1);
+  assert.equal(waiting.input.sections[0].questions[0].question, interviewAnswer);
+  if (withQueue) assert.equal((await rpc("task.followUp.list", { taskId })).items[0].prompt, queuedCheck);
+  await rpc("task.followUp", { taskId, prompt: confirmation, skillIds: withQueue ? ["smoke-edit"] : [] });
+  if (withQueue) {
     const review = await approval("plan.review");
     assert.match(review.payload.plan.nodes[0].title, /修改并验证/);
     await allow(review);
-  } else {
-    await until(async () => (await rpc("task.list")).find((t) => t.id === taskId)?.status === "waiting_input", "访谈未等待回答");
-    await rpc("task.followUp", { taskId, prompt: confirmation });
   }
 
   const write = await approval("fs.writeFile");
   assert.equal(write.payload.filePath, "memory.ts");
   assert.equal(fs.readFileSync(file, "utf8"), "export const auto = false;");
   await allow(write);
+  if (withQueue) await allow(await approval("plan.review"));
   const finalTask = await completed(taskId);
-  assert.equal(finalTask.round, 2);
+  assert.equal(finalTask.round, withQueue ? 3 : 2);
   assert.equal(fs.readFileSync(file, "utf8"), "export const auto = true;");
   const [interview, ...attempts] = turnRequests.slice(startIndex);
   const execution = attempts.filter((step) => !step.interrupt);
@@ -403,7 +459,7 @@ async function exerciseInterview(modelId, queueAnswer) {
     const assistants = step.messages.filter((m) => m.role === "assistant");
     assert.ok(!JSON.stringify(assistants).includes("DISCARD_PARTIAL_RESPONSE"), "中断的答复不能进入工具回传");
     assert.equal(users.length, 2, "多轮对话应保持真实 user/assistant 角色分离，且每次工具返回后不能伪造用户消息");
-    assert.equal(JSON.stringify(users).includes("SMOKE_EDIT_RULE"), queueAnswer);
+    assert.equal(JSON.stringify(users).includes("SMOKE_EDIT_RULE"), withQueue);
     assert.ok(JSON.stringify(assistants).includes(recommendation), "上一轮助手的推荐内容应作为 assistant 角色保留");
     assert.ok(JSON.stringify(users.at(-1)).includes(confirmation), "本轮用户确认指令应位于最新 user 消息");
   }
@@ -415,8 +471,9 @@ async function exerciseInterview(modelId, queueAnswer) {
   assert.match(results[3].content, /auto = true/);
   const events = (await rpc("task.events", { taskId })).events.map((r) => r.event);
   const retries = events.filter((e) => e.chunkKind === "status" && e.outputChunk?.includes("自动重试"));
-  assert.equal(retries.length, queueAnswer ? 4 : 0, JSON.stringify(retries));
-  if (queueAnswer) {
+  assert.equal(retries.length, withQueue ? 4 : 0, JSON.stringify(retries));
+  if (withQueue) {
+    assert.equal(events.filter(e => e.toolCallId === "read_check" && e.toolStatus === "completed").length, 1);
     assert.ok(retries.every((e) => e.modelRetry?.attempt === 1 && e.modelRetry?.delayMs > 0));
     assert.ok(events.some((e) => e.textCorrection?.text === "" && e.textCorrection?.removeChars > 0));
     assert.match(retries[0].outputChunk, /HTTP 503.*1\.0 秒/);
@@ -428,7 +485,7 @@ async function exerciseInterview(modelId, queueAnswer) {
   }
   assert.deepEqual(events.filter((e) => e.type === "task.finished").map((e) => e.status), ["waiting_input", "completed"]);
   assert.ok(!events.some((e) => e.outputChunk?.includes("本段达到模型限制")));
-  assert.deepEqual(events.filter((e) => e.type === "task.follow_up").map((e) => e.prompt), [confirmation]);
+  assert.deepEqual(events.filter((e) => e.type === "task.follow_up").map((e) => e.prompt), withQueue ? [confirmation, queuedCheck] : [confirmation]);
   assert.equal(events.filter((e) => e.toolStatus === "failed").length, 1);
 }
 
@@ -559,7 +616,8 @@ try {
   const editTask = await start("旧指令 SMOKE_EDIT", modelChoice(own.id));
   await completed(editTask.taskId);
   await rpc("task.editTurn", {
-    taskId: editTask.taskId, round: 1, prompt: "覆盖后的新指令 SMOKE_EDIT", attachmentIds: []
+    taskId: editTask.taskId, round: 1, expectedRound: 1,
+    lastSeq: (await rpc("task.events", { taskId: editTask.taskId, tail: 1 })).events.at(-1).seq, prompt: "覆盖后的新指令 SMOKE_EDIT", attachmentIds: []
   });
   const edited = await until(async () => {
     const task = (await rpc("task.list")).find((entry) => entry.id === editTask.taskId);
@@ -575,6 +633,7 @@ try {
   assert.equal(edited.events.filter((event) => event.type === "dag.plan_created").length, 1);
   assert.equal(edited.events.filter((event) => event.type === "task.finished").length, 1);
   console.log("消息覆盖通过：编辑首轮后旧事件清空，同一轮按新内容重跑");
+  await exerciseVectorRecall(own.id);
 
   await rpc("settings.update", { patch: { approval: { policy: "always" }, followUp: { mode: "queue" } } });
   await exerciseInterview(own.id, false);
@@ -582,7 +641,7 @@ try {
   console.log("网络恢复通过：503 退避、工具调用流中断、写入后断连、文本流提前结束，审批写入仅一次");
   for (const fault of ["cancel", "auth", "unavailable"]) await exerciseNetworkFailure(own.id, fault);
   console.log("故障收敛通过：429 等待时可取消，401 立即停止，持续断连重试 4 次后结束");
-  console.log("交互任务通过：直接与排队确认、审批、真实读写和回读验证");
+  console.log("交互任务通过，访谈等待回答、审批、真实读写和排队复核均正常");
   console.log("任务模型冒烟通过：14 款目录、三种协议的规划和工具回传、视觉校验、重启恢复、续跑继承与 Auto 路由");
 } finally {
   await stopDaemon();

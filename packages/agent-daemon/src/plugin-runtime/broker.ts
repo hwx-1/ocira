@@ -1,8 +1,9 @@
+import type { HostCapabilities, Invocation } from "./host-capabilities.js";
 import { SENSITIVE_KEYS, redactPluginText, redactPluginMetadata } from "../tools/metadata.js";
 import fs from "node:fs";
 import path from "node:path";
+import { resolvePluginFile } from "./file-policy.js";
 import {
-  isLexicalPathWithinRoot,
   type PluginManifest,
   type PluginPermission,
   type PluginPermissionGrant,
@@ -18,10 +19,17 @@ export interface CapabilityContext {
   pluginId: string;
   manifest: PluginManifest;
   grants: PluginPermissionGrant[];
+  fingerprint?: string;
+  pluginRoot?: string;
+  current?: () => boolean;
   projectRoots?: string[];
+  host?: HostCapabilities;
+  invocation?: Invocation;
 }
 
 export interface ApprovalRequest {
+  taskId?: string;
+  signal?: AbortSignal;
   pluginId: string;
   permission: PluginPermission;
   summary: string;
@@ -60,30 +68,18 @@ const METHOD_PERMISSIONS: Record<string, PluginPermission> = {
   "panel.rpc": "ui.panel"
 };
 
+const localMethods = new Set(["fs.readFile", "fs.stat", "fs.readdir", "fs.writeFile", "env.read"]);
+
+export function availableCapabilities(manifest: PluginManifest, host?: HostCapabilities): string[] {
+  return ["audit.write", ...Object.keys(METHOD_PERMISSIONS).filter(method =>
+    (localMethods.has(method) || host?.supports(method)) &&
+    manifest.permissions.some(p => p.permission === METHOD_PERMISSIONS[method]))];
+}
+
 export { redactPluginText, redactPluginMetadata };
 
-function expandsRoot(value: string, ctx: CapabilityContext): string {
-  if (value === "${plugin}" || value.startsWith("${plugin}/")) {
-    return path.join("${plugin}", value.slice("${plugin}".length));
-  }
-  if (value === "${workspace}" || value.startsWith("${workspace}/")) {
-    const root = ctx.projectRoots?.[0];
-    if (!root) throw new Error("清单使用 ${workspace}，但当前插件没有项目根");
-    return path.join(root, value.slice("${workspace}".length));
-  }
-  return value;
-}
-
-function realpathOrSelf(file: string): string {
-  try {
-    return fs.realpathSync(file);
-  } catch {
-    return path.resolve(file);
-  }
-}
-
 export class CapabilityBroker {
-  private sessionGrants = new Map<string, Set<PluginPermission>>();
+  private sessionGrants = new Map<string, Set<string>>();
 
   constructor(
     private readonly approve?: ApprovalHandler,
@@ -91,28 +87,76 @@ export class CapabilityBroker {
   ) {}
 
   public async request(ctx: CapabilityContext, req: CapabilityRequest): Promise<unknown> {
-    const permission = METHOD_PERMISSIONS[req.method];
+    if (req.method === "audit.write") {
+      this.audit?.({
+          pluginId: ctx.pluginId,
+          decision: "recorded",
+          summary: redactPluginText(String(req.params?.summary ?? "插件写入审计")).slice(0, 2000),
+          metadata: redactPluginMetadata(req.params?.metadata) as Record<string, unknown>
+        });
+      return { recorded: true };
+    }
+    const permission = Object.hasOwn(METHOD_PERMISSIONS, req.method) && METHOD_PERMISSIONS[req.method];
     if (!permission) {
       this.recordDenied(ctx, req.method, undefined, "未知或未声明的能力方法");
       throw new Error(`UNAUTHORIZED: 未开放的能力方法 ${req.method}`);
     }
-    const declaration = ctx.manifest.permissions.find((p) => p.permission === permission);
-    if (!declaration) {
+    const requested = ctx.manifest.permissions.find((p) => p.permission === permission);
+    if (!requested) {
       this.recordDenied(ctx, req.method, permission, "清单未声明该权限");
       throw new Error(`UNAUTHORIZED: 插件未声明 ${permission}`);
     }
+    const delegated = ctx.host?.supports(req.method);
+    if (!localMethods.has(req.method) && !delegated) {
+      this.recordDenied(ctx, req.method, permission, "能力处理器尚未接入");
+      throw new Error(`UNAVAILABLE: 能力处理器尚未接入 ${req.method}`);
+    }
+    const grant = ctx.grants.find(g => g.permission === permission);
+    // A stored grant can only narrow the manifest, even if imported from an older client.
+    const limits = grant?.decision === "allow" ? grant : undefined;
+    const declaration = {
+      ...requested,
+      paths: limits?.paths ?? requested.paths,
+      envKeys: requested.envKeys?.filter(key => !limits?.envKeys || limits.envKeys.includes(key))
+    };
+    let action: (() => Promise<unknown>) | undefined;
+    try {
+      if (delegated) action = ctx.host!.prepare(ctx, req);
+    } catch (error) {
+      this.recordDenied(ctx, req.method, permission, "无效的任务上下文或参数");
+      throw error;
+    }
     const allowed = await this.authorize(ctx, declaration, req);
+    if (ctx.current && !ctx.current()) throw new Error("插件或授权已发生变化");
     if (!allowed) throw new Error(`UNAUTHORIZED: 用户拒绝或权限策略禁止 ${permission}`);
 
+    if (action) {
+      try {
+        const result = await action();
+        this.audit?.({ pluginId: ctx.pluginId, permission, decision: "allowed", summary: req.method });
+        return result;
+      } catch (error) {
+        this.recordDenied(ctx, req.method, permission, "任务能力调用未完成");
+        throw error;
+      }
+    }
+
     switch (req.method) {
+      case "fs.stat":
+      case "fs.readdir": {
+        const file = resolvePluginFile(ctx, declaration, String(req.params?.path ?? ""), false);
+        if (req.method === "fs.readdir") return { entries: fs.readdirSync(file).slice(0, 2000) };
+        const stat = fs.statSync(file);
+        return { size: stat.size, directory: stat.isDirectory(), mtimeMs: stat.mtimeMs };
+      }
       case "fs.readFile": {
-        const file = this.resolveFile(ctx, declaration, String(req.params?.path ?? ""), false);
+        const file = resolvePluginFile(ctx, declaration, String(req.params?.path ?? ""), false);
         const stat = fs.statSync(file);
         if (!stat.isFile() || stat.size > 512 * 1024) throw new Error("文件不存在、不是普通文件或超过 512KB");
         return { path: file, content: fs.readFileSync(file, "utf8") };
       }
       case "fs.writeFile": {
-        const file = this.resolveFile(ctx, declaration, String(req.params?.path ?? ""), true);
+        const file = resolvePluginFile(ctx, declaration, String(req.params?.path ?? ""), true);
         const content = String(req.params?.content ?? "");
         if (Buffer.byteLength(content, "utf8") > 512 * 1024) throw new Error("单次写入超过 512KB");
         fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -124,7 +168,7 @@ export class CapabilityBroker {
         const requested = Array.isArray(req.params?.keys) ? req.params.keys.map(String) : keys;
         const result: Record<string, string> = {};
         for (const key of requested) {
-          if (!keys.includes(key) || key === "*") {
+          if (!keys.includes(key) || !safeHostKey(key)) {
             this.recordDenied(ctx, req.method, permission, `环境变量不在白名单: ${key}`);
             throw new Error(`UNAUTHORIZED: 不允许读取环境变量 ${key}`);
           }
@@ -132,41 +176,25 @@ export class CapabilityBroker {
         }
         return result;
       }
-      case "audit.write":
-        this.audit?.({
-          pluginId: ctx.pluginId,
-          decision: "recorded",
-          summary: redactPluginText(String(req.params?.summary ?? "插件写入审计")).slice(0, 2000),
-          metadata: redactPluginMetadata(req.params?.metadata) as Record<string, unknown>
-        });
-        return { recorded: true };
-      case "model.invoke":
-      case "session.read":
-      case "session.write":
-      case "memory.read":
-      case "memory.write":
-      case "task.read":
-      case "task.write":
-      case "worktree.write":
-      case "remote.invoke":
-      case "notification.send":
-      case "computer.use":
-        // 这些能力必须由 Daemon 在 Task 7/9/12 注入具体处理器；
-        // 通过授权不代表自动获得实现，避免返回空对象造成“假成功”。
-        throw new Error(`UNAVAILABLE: 能力处理器尚未接入 ${req.method}`);
       default:
         throw new Error(`UNAUTHORIZED: 未知能力 ${req.method}`);
     }
   }
 
+  clear(pluginId: string) {
+    this.sessionGrants.delete(pluginId);
+  }
+
   private async authorize(ctx: CapabilityContext, declaration: PluginPermissionRequest, req: CapabilityRequest): Promise<boolean> {
     const grant = ctx.grants.find((g) => g.permission === declaration.permission);
-    if (grant?.decision === "deny") {
+    if (grant?.decision === "deny" || (grant?.manifestFingerprint && grant.manifestFingerprint !== ctx.fingerprint)) {
       this.recordDenied(ctx, req.method, declaration.permission, "用户已拒绝");
       return false;
     }
-    if (grant?.decision === "allow") {
-      if (grant.scope === "session" && this.sessionGrants.get(ctx.pluginId)?.has(declaration.permission)) return true;
+    const sessionKey = JSON.stringify([ctx.fingerprint, ctx.invocation?.taskId, declaration.permission, grant]);
+    // A grant for model access is not consent to spend on arbitrary prompts.
+    if (grant?.decision === "allow" && req.method !== "model.invoke") {
+      if (grant.scope === "session" && ctx.invocation?.taskId && this.sessionGrants.get(ctx.pluginId)?.has(sessionKey)) return true;
       if ((grant.scope === "plugin-version" || grant.scope === "permanent") && this.scopeMatches(grant, ctx)) return true;
       // once 不命中持久授权：每次调用仍需 approval handler 现场批准。
     }
@@ -175,6 +203,8 @@ export class CapabilityBroker {
       return false;
     }
     const approved = await this.approve({
+      taskId: ctx.invocation?.taskId,
+      signal: ctx.invocation?.abortSignal,
       pluginId: ctx.pluginId,
       permission: declaration.permission,
       summary: `${req.method}: ${String(req.params?.path ?? req.params?.command ?? "")}`.slice(0, 1000),
@@ -186,45 +216,20 @@ export class CapabilityBroker {
       decision: approved ? "approved" : "rejected",
       summary: `${approved ? "批准" : "拒绝"} ${req.method}`
     });
-    if (!approved) return false;
-    if (grant?.scope === "session") {
-      const set = this.sessionGrants.get(ctx.pluginId) ?? new Set<PluginPermission>();
-      set.add(declaration.permission);
+    if (!approved || (ctx.current && !ctx.current())) return false;
+    if (grant?.scope === "session" && ctx.invocation?.taskId) {
+      const set = this.sessionGrants.get(ctx.pluginId) ?? new Set<string>();
+      if (set.size >= 256) set.clear();
+      set.add(sessionKey);
       this.sessionGrants.set(ctx.pluginId, set);
     }
     return true;
   }
 
   private scopeMatches(grant: PluginPermissionGrant, ctx: CapabilityContext): boolean {
-    const fingerprint = (ctx.manifest as PluginManifest & { fingerprint?: string }).fingerprint;
-    if (grant.scope === "plugin-version") return grant.manifestFingerprint === fingerprint;
+    const fingerprint = ctx.fingerprint;
+    if (grant.scope === "plugin-version") return Boolean(fingerprint) && grant.manifestFingerprint === fingerprint;
     return true;
-  }
-
-  private resolveFile(ctx: CapabilityContext, declaration: PluginPermissionRequest, requested: string, writing: boolean): string {
-    if (!requested || requested.includes("\0")) throw new Error("非法文件路径");
-    const roots = (declaration.paths ?? []).map((root) => path.resolve(expandsRoot(root, ctx)));
-    if (roots.length === 0) throw new Error("文件权限没有授权目录");
-    const candidate = path.resolve(path.isAbsolute(requested) ? requested : path.join(roots[0], requested));
-    if (!roots.some((root) => isLexicalPathWithinRoot(root, candidate))) {
-      throw new Error("PATH_ESCAPE: 路径不在声明的授权根内");
-    }
-    const real = realpathOrSelf(candidate);
-    // 对已存在文件检查 realpath；写入新文件时检查最近的已存在父目录，防 symlink 逃逸。
-    let existingAncestor = real;
-    while (!fs.existsSync(existingAncestor)) {
-      const parent = path.dirname(existingAncestor);
-      if (parent === existingAncestor) break;
-      existingAncestor = parent;
-    }
-    const ancestorReal = realpathOrSelf(existingAncestor);
-    const inside = roots.some((root) => {
-      const realRoot = realpathOrSelf(root);
-      return isLexicalPathWithinRoot(realRoot, ancestorReal) && isLexicalPathWithinRoot(realRoot, real);
-    });
-    if (!inside) throw new Error("PATH_ESCAPE: realpath 超出授权根（可能为符号链接）");
-    if (!writing && !fs.existsSync(real)) throw new Error("文件不存在");
-    return real;
   }
 
   private recordDenied(ctx: CapabilityContext, method: string, permission: PluginPermission | undefined, reason: string) {
@@ -237,23 +242,12 @@ export class CapabilityBroker {
   }
 }
 
-/** 构造插件子进程环境：只继承白名单，任何密钥都必须逐项声明。 */
-export function buildPluginEnv(declaredKeys: string[] = [], base: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const env: Record<string, string> = {
-    PATH: base.PATH ?? "/usr/bin:/bin",
-    HOME: base.HOME ?? osHome(),
-    TMPDIR: base.TMPDIR ?? "/tmp",
-    LANG: base.LANG ?? "en_US.UTF-8",
-    NODE_ENV: "production"
-  };
-  for (const key of declaredKeys) {
-    if (key === "*" || SENSITIVE_KEYS.test(key)) continue;
-    if (base[key] !== undefined) env[key] = base[key]!;
-  }
-  return env;
+function safeHostKey(key: string) {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !SENSITIVE_KEYS.test(key) &&
+    !/(?:^|_)(?:TOKEN|PASSWD|CREDENTIALS?|AUTH|COOKIE|PROXY|KEY)(?:_|$)/i.test(key);
 }
 
-function osHome(): string {
-  // 延迟 require 会破坏 Bun 打包静态分析；这里仅在 HOME 缺失时使用 os。
-  return process.env.USERPROFILE ?? "/tmp";
+/** Filter explicitly exported values only. The isolation launcher supplies its own base environment. */
+export function buildPluginEnv(declaredKeys: string[] = [], base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return Object.fromEntries(declaredKeys.filter(key => safeHostKey(key) && base[key] !== undefined).map(key => [key, base[key]!]));
 }

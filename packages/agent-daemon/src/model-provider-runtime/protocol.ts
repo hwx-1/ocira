@@ -115,7 +115,7 @@ export interface ProviderUsageRecord extends ProviderUsage {
 export interface ProviderEndpointConfig {
   /** 仅允许 HTTPS（本地测试可显式允许 HTTP loopback），主机必须命中 allowedHosts。 */
   baseUrl?: string;
-  /** Provider 自己的端点凭据，由 Daemon 在 configure 时单独发给该进程。 */
+  /** 端点凭据只用于宿主请求，不经由插件进程。 */
   apiKey?: string;
   headers?: Record<string, string>;
   /** 该 Provider 明确获准的主机名；空数组时使用注册层允许列表。 */

@@ -12,10 +12,7 @@ export function memorySources(selection: ReturnType<typeof selectMemory>) {
     const includeNotice = scope === "project" && optional.projectConflict;
     if (optional[scope].length || includeNotice) {
       const block = memoryBlock(optional, scope);
-      // A single record is already indivisible. Keep the legacy source shape
-      // unless the route actually has a smaller subset to choose from.
-      const splittable = block.records.length + Number(Boolean(block.notice)) > 1;
-      sources.push({ kind: "memory", text: renderMemoryBlocks([block]), ...(splittable && { block }) });
+      sources.push({ kind: "memory", text: renderMemoryBlocks([block]), block });
     }
   }
   return sources;

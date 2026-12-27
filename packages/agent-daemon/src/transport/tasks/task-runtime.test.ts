@@ -99,3 +99,24 @@ it("keeps desktop-only approval and delegation checks on the authenticated conne
   runtime.approvals.invalidateTask(taskId, "worker-interrupt");
   await expect(decision).resolves.toMatchObject({ approved: false });
 });
+
+it("keeps computer input in the pending desktop review, outside replay and cloud approval records", async () => {
+  const { runtime, call, broadcast } = fixture();
+  const taskId = "desktop-input";
+  db.createTask({ id: taskId, prompt: "review", workspacePath: home, status: "running" });
+  const payload = { text: "sensitive text", frontApp: "example", reason: "sensitive reason", source: "agent" };
+  const decision = runtime.approvals.requestApproval({
+    taskId, approvalId: "typing", actionType: "computer.type", riskLevel: "high",
+    desktopOnly: true, requireHuman: true, summary: "type", payload
+  });
+  expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ payload }), expect.any(Number));
+  expect(JSON.stringify(db.getTaskEvents({ taskId }))).not.toContain("sensitive");
+  expect(JSON.stringify(db.getApproval("typing"))).not.toContain("sensitive");
+  expect(await call("approval.list")).toEqual([]);
+  const reply = vi.fn();
+  await runtime.routes.get("approval.list")!({ method: "approval.list", params: {}, stdio: true, remote: false,
+    connection: {}, clientOwner: () => "desktop", reply, reviewBotResult: vi.fn() });
+  expect(reply).toHaveBeenCalledWith([expect.objectContaining({ payload })]);
+  runtime.approvals.invalidateTask(taskId, "stopped");
+  await expect(decision).resolves.toMatchObject({ approved: false });
+});

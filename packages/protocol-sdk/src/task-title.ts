@@ -136,5 +136,5 @@ export function simplifyTaskTitle(rawPrompt: string, maxUnits = 22): string {
 export function displayTaskTitle(task: { title?: string | null; prompt: string }): string {
   const explicit = task.title?.trim();
   if (explicit) return explicit;
-  return simplifyTaskTitle(task.prompt) || task.prompt.trim();
+  return simplifyTaskTitle(task.prompt) || task.prompt.trim() || "未命名对话";
 }

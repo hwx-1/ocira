@@ -1,10 +1,12 @@
 import { mobileDeviceName } from "@/lib/device-name";
+import { Appear } from "@/components/ui";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState, type ElementRef } from "react";
 import { ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Haptics from "expo-haptics";
-import { ArrowUp, Lock, RefreshCw, SquareTerminal } from "lucide-react-native";
+import { Send } from "@/components/OciraIcons";
+import { Lock, RefreshCw, SquareTerminal } from "lucide-react-native";
 import { CircleButton, TopBar } from "@/components/ChatChrome";
 import { Banner, Button, PressableScale, Screen } from "@/components/ui";
 import { basename, stripAnsi } from "@/lib/format";
@@ -183,6 +185,7 @@ export default function TerminalMirrorScreen() {
   return (
     <Screen>
       <TopBar
+        subtitle={info ? `${info.shell}   ·   ${info.cols} × ${info.rows}` : undefined}
         title={info ? basename(info.cwd.replace(/\\/g, "/")) : "终端镜像"}
         onBack={() => router.canGoBack() ? router.back() : router.replace("/(tabs)/terminals")}
         right={
@@ -196,11 +199,11 @@ export default function TerminalMirrorScreen() {
       />
       <KeyboardAvoidingView style={styles.body} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-        <View style={[styles.leaseBar, { backgroundColor: theme.bgSubtle, borderBottomColor: theme.border }]}>
-          {busy ? <ActivityIndicator color={theme.textSecondary} /> :
-            canWrite ? <SquareTerminal size={16} color={theme.green} /> : <Lock size={15} color={theme.textSecondary} />}
-          <Text accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.status, { color: theme.textSecondary }]}>
-            {status}{ready && info ? ` · ${info.shell}` : ""}
+        <View style={[styles.leaseBar, { backgroundColor: theme.terminalHeader, borderBottomColor: theme.terminal }]}>
+          {busy ? <ActivityIndicator color={theme.terminalText} /> :
+            canWrite ? <SquareTerminal size={18} color="#68E0BD" /> : <Lock size={17} color={theme.terminalText} />}
+          <Text accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.status, { color: theme.terminalText }]}>
+            {status}
           </Text>
           {ready ? (
             <Button
@@ -231,7 +234,7 @@ export default function TerminalMirrorScreen() {
           </ScrollView>
         </ScrollView>
         {canWrite ? (
-          <View style={[styles.controls, { backgroundColor: theme.bgElevated, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, spacing.s) }]}>
+          <Appear offset={18} style={[styles.controls, { backgroundColor: theme.bgElevated, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, spacing.s) }]}>
             <View style={styles.quickRow}>
               {QUICK_KEYS.map((key) => (
                 <PressableScale
@@ -281,10 +284,10 @@ export default function TerminalMirrorScreen() {
                 style={styles.sendButton}
               >
                 {sending ? <ActivityIndicator color={theme.textSecondary} /> :
-                  <ArrowUp size={21} color={input ? theme.text : theme.textTertiary} strokeWidth={2.1} />}
+                  <Send size={21} color={input ? theme.accent : theme.textTertiary} strokeWidth={2.1} />}
               </PressableScale>
             </View>
-          </View>
+          </Appear>
         ) : null}
       </KeyboardAvoidingView>
     </Screen>
@@ -293,29 +296,29 @@ export default function TerminalMirrorScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  body: { flex: 1 },
+  body: { flex: 1, margin: spacing.s, marginBottom: 0, borderRadius: radius.l, overflow: "hidden" },
   leaseBar: {
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.s,
-    minHeight: 48,
-    paddingHorizontal: spacing.l,
+    minHeight: 56,
+    paddingHorizontal: spacing.m,
     paddingVertical: spacing.xs,
     borderBottomWidth: StyleSheet.hairlineWidth
   },
   status: { ...typeScale.footnote, flex: 1 },
   terminal: { flex: 1 },
   outputContent: { padding: spacing.l, paddingBottom: spacing.xxl },
-  output: { fontFamily: monoFont, fontSize: 12.5, lineHeight: 19 },
+  output: { fontFamily: monoFont, fontSize: 13.5, lineHeight: 21 },
   controls: {
-    paddingHorizontal: spacing.m,
+    paddingHorizontal: spacing.s,
     paddingTop: spacing.s,
     gap: spacing.s,
     borderTopWidth: StyleSheet.hairlineWidth
   },
   quickRow: { flexDirection: "row", gap: 6 },
   keycap: {
-    minHeight: 38,
+    minHeight: 44,
     alignItems: "center",
     justifyContent: "center",
     borderRadius: radius.xs + 2,

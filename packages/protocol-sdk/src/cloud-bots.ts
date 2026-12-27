@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BOT_AVATAR_ID_LIMIT } from "./bot-avatars.js";
 import { ReasoningEffortSchema } from "./model-pool.js";
 
 // A portable identity is deliberately narrower than a manual BotPackageBundle.
@@ -21,7 +22,7 @@ const skill = z.object({
 export const CloudBotProfileSchema = z.object({
   format: z.literal(1),
   name: z.string().min(1).max(40).refine((name) => !!name.trim()),
-  avatar: z.string().max(24),
+  avatar: z.string().max(BOT_AVATAR_ID_LIMIT),
   persona: z.string().max(2000),
   templateId: z.string().max(128).nullable(),
   accentColor: z.string().max(24).nullable(),

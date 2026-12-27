@@ -55,9 +55,9 @@ function launch(home: string, mode = "auto") {
       await read();
     }
   }
-  async function chat(input: object) {
+  async function chat(input: object, method = "chat.send") {
     const from = events.length;
-    const { sessionId, chatId } = await rpc("chat.send", input);
+    const { sessionId, chatId } = await rpc(method, input);
     for (;;) {
       const done = events.slice(from).find(e => "chatId" in e && e.chatId === chatId &&
         (e.type === "chat.done" || e.type === "chat.error")) as { type: string; message?: string; timing?: {
@@ -75,8 +75,8 @@ function launch(home: string, mode = "auto") {
 }
 
 // Script only the model. The daemon runs the actual permission store, DAG, tools and SQLite audit.
-function permissionModel(model: string, respond: (last: Wire["messages"][number]) =>
-  Promise<{ name: string; arguments: string } | undefined>) {
+function permissionModel(model: string, respond: (last: Wire["messages"][number], wire: Wire) =>
+  Promise<{ name: string; arguments: string } | undefined>, reply = () => "已核对配置。") {
   let step = 0;
   const relay = createServer(async (req, res) => {
     if (req.url !== "/v1/chat/completions") return void res.end('{"data":[]}');
@@ -84,9 +84,9 @@ function permissionModel(model: string, respond: (last: Wire["messages"][number]
     for await (const chunk of req) parts.push(Buffer.from(chunk));
     const wire = JSON.parse(Buffer.concat(parts).toString()) as Wire;
     const last = wire.messages.at(-1)!;
-    const call = await respond(last);
+    const call = await respond(last, wire);
     const delta = call ? { tool_calls: [{ id: "step-" + ++step + call.name, index: 0, type: "function", function: call }] }
-      : { content: "已核对配置。" };
+      : { content: reply() };
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const [content, reason] of [[{ role: "assistant" }, null], [delta, null], [{}, call ? "tool_calls" : "stop"]]) {
       res.write("data: " + JSON.stringify({ id: "s", model, created: 1, object: "chat.completion.chunk",
@@ -99,8 +99,9 @@ function permissionModel(model: string, respond: (last: Wire["messages"][number]
     await once(relay, "listening");
     const baseUrl = "http://127.0.0.1:" + (relay.address() as { port: number }).port + "/v1";
     await app.rpc("models.createLogicalModel", { id: model, displayName: model, capabilities: ["tool_use", "coding"] });
-    await app.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
+    const snapshot = await app.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
       baseUrl, actualModelName: model, apiKey: "fixture" });
+    return snapshot.taskModels.find((m: { logicalModelId: string }) => m.logicalModelId === model).id as string;
   };
   return { relay, connect };
 }
@@ -233,7 +234,8 @@ test("桌面完全访问可在首轮、回答问题、排队追问、编辑重�
     // The reply drains the queued turn before publishing one terminal receipt.
     expect((await finish()).status).toBe("completed");
     expect(replies).toHaveLength(3);
-    await app.rpc("task.editTurn", { taskId, round: 3, prompt: "只读核对设置。" });
+    await app.rpc("task.editTurn", { taskId, round: 3, expectedRound: 3,
+      lastSeq: (await app.rpc("task.events", { taskId, tail: 1 })).events.at(-1).seq, prompt: "只读核对设置。" });
     expect((await finish()).status).toBe("completed");
     await app.rpc("task.followUp", { taskId, prompt: "最后检查配置。" });
     expect((await finish()).status).toBe("completed");
@@ -490,8 +492,8 @@ test("桌面 stdio：真实附件上传，32K 转 8K，冷/热缓存、重启及
     expect(history.messages[1].content).toBe(log);
     const original = history.messages[2];
     expect(original.images).toEqual(images.slice(0, 2).map(img => "data:image/gif;base64," + img));
-    await app.rpc("chat.recallMessage", { sessionId, messageId: original.id, forEdit: true });
-    await app.chat({ ...large, sessionId, messages: [user(original.content)], attachmentIds: [attachments[0].id, attachments[2].id] });
+    await app.chat({ ...large, sessionId, messageId: original.id, expectedLastId: history.messages.at(-1).id,
+      messages: [user(original.content)], attachmentIds: [attachments[0].id, attachments[2].id] }, "chat.editMessage");
     await ageImages();
     await check("换模型继续", 2, false);
     await check("追加核对", 2, true);
@@ -518,3 +520,232 @@ test("桌面 stdio：真实附件上传，32K 转 8K，冷/热缓存、重启及
     fs.rmSync(home, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("project turns survive restart without recalled context, empty chat and deleted sessions fail explicitly", async () => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ocira-recall-")));
+  const workspace = path.join(home, "project");
+  fs.mkdirSync(workspace);
+  const model = "recall-fixture";
+  let answer = "FIRST_REPLY";
+  const requests: string[] = [];
+  const { relay, connect } = permissionModel(model, async (_, wire) => {
+    requests.push(JSON.stringify(wire.messages));
+    return undefined;
+  }, () => answer);
+  let app = launch(home, "single");
+  try {
+    const modelId = await connect(app);
+    const { taskId } = await app.rpc("task.start", { workspace, isolation: "local", prompt: "请回复 FIRST_INPUT",
+      modelChoice: { mode: "manual", modelId } });
+    expect((await app.wait(taskId, "task.finished")).status).toBe("completed");
+    const follow = async (prompt: string) => {
+      const from = app.cursor();
+      await app.rpc("task.followUp", { taskId, prompt });
+      expect((await app.wait(taskId, "task.finished", undefined, from)).status).toBe("completed");
+    };
+    answer = "SECRET_REPLY";
+    await follow("继续回答 SECRET_INPUT");
+    expect(requests.at(-1)).toContain("FIRST_INPUT");
+    await expect(app.rpc("task.recallTurn", { taskId, round: 2, expectedRound: 1 })).rejects.toThrow("已更新");
+    await app.rpc("task.recallTurn", { taskId, round: 2, expectedRound: 2,
+      lastSeq: (await app.rpc("task.events", { taskId, tail: 1 })).events.at(-1).seq });
+    await app.stop();
+    app = launch(home, "single");
+    for (const args of [{}, { tail: 200 }]) {
+      const history = JSON.stringify(await app.rpc("task.events", { taskId, ...args }));
+      expect(history).toContain("FIRST_REPLY");
+      expect(history).not.toContain("SECRET_");
+    }
+    answer = "THIRD_REPLY";
+    await follow("请回复 THIRD_INPUT");
+    expect(requests.at(-1)).toContain("FIRST_INPUT");
+    expect(requests.at(-1)).not.toContain("SECRET_");
+    await app.rpc("task.recallTurn", { taskId, round: 1, expectedRound: 3,
+      lastSeq: (await app.rpc("task.events", { taskId, tail: 1 })).events.at(-1).seq });
+    expect((await app.rpc("task.get", { taskId })).prompt).toBe("");
+    answer = "NEW_REPLY";
+    await follow("请回答 NEW_INPUT");
+    expect(requests.at(-1)).not.toMatch(/FIRST_|SECRET_|THIRD_/);
+    expect(requests.at(-1)).toContain("NEW_INPUT");
+    const checkTitle = async (expected: string) => {
+      const task = await app.rpc("task.get", { taskId });
+      const list = await app.rpc("task.list", {});
+      const activity = await app.rpc("project.activity", { projectPath: workspace, kind: "task" });
+      expect(task.prompt).toBe("");
+      expect(task.title).toContain(expected);
+      expect(list.find((t: { id: string }) => t.id === taskId).title).toBe(task.title);
+      expect(activity.items).toEqual([expect.objectContaining({ id: taskId, title: task.title })]);
+      expect(activity.items[0]).not.toHaveProperty("firstPrompt");
+    };
+    await checkTitle("NEW_INPUT");
+    const cursor = app.cursor();
+    await app.rpc("task.editTurn", { taskId, round: 4, expectedRound: 4, prompt: "请回答 EDITED_INPUT",
+      lastSeq: (await app.rpc("task.events", { taskId, tail: 1 })).events.at(-1).seq });
+    await app.wait(taskId, "task.finished", undefined, cursor);
+    await checkTitle("EDITED_INPUT");
+    await app.rpc("task.recallTurn", { taskId, round: 4, expectedRound: 4,
+      lastSeq: (await app.rpc("task.events", { taskId, tail: 1 })).events.at(-1).seq });
+    expect((await app.rpc("task.get", { taskId })).title).toBeNull();
+
+    const input = { preferredModelId: model, strict: true, projectPath: workspace,
+      messages: [{ role: "user", content: "chat fixture" }] };
+    const { sessionId } = await app.chat(input);
+    await app.rpc("chat.deleteSession", { sessionId });
+    const before = requests.length;
+    await expect(app.chat({ ...input, sessionId })).rejects.toThrow("会话不存在");
+    expect(requests).toHaveLength(before);
+    answer = "   ";
+    await expect(app.chat(input)).rejects.toThrow("没有返回回复内容");
+  } finally {
+    await app.stop();
+    relay.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("stale, repeated and archived edits cannot overwrite a project turn", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-turn-guard-"));
+  const app = launch(home, "single");
+  const { relay, connect } = permissionModel("guard-task", async () => undefined);
+  try {
+    const modelId = await connect(app);
+    const { taskId } = await app.rpc("task.start", { workspace: home, isolation: "local", prompt: "原始问题",
+      modelChoice: { mode: "manual", modelId } });
+    await app.wait(taskId, "task.finished");
+    const seq = async () => (await app.rpc("task.events", { taskId, tail: 1 })).events.at(-1).seq;
+    const old = { taskId, round: 1, expectedRound: 1, lastSeq: await seq(), prompt: "新版问题" };
+    const from = app.cursor();
+    await app.rpc("task.followUp", { taskId, prompt: "必须保留的追问" });
+    await app.wait(taskId, "task.finished", undefined, from);
+    await expect(app.rpc("task.editTurn", old)).rejects.toThrow(/更新/);
+    expect(JSON.stringify(await app.rpc("task.events", { taskId }))).toContain("必须保留的追问");
+    await expect(app.rpc("task.editTurn", { ...old, expectedRound: 2, lastSeq: Number.MAX_SAFE_INTEGER })).rejects.toThrow(/更新/);
+    const before = app.cursor();
+    await app.rpc("task.editTurn", { ...old, expectedRound: 2, lastSeq: await seq() });
+    await app.wait(taskId, "task.finished", undefined, before);
+    expect(await app.rpc("task.get", { taskId })).toMatchObject({ title: "新版问题", prompt: "新版问题" });
+    await expect(app.rpc("task.editTurn", old)).rejects.toThrow(/更新/);
+    const current = { ...old, lastSeq: await seq() };
+    await app.rpc("task.archive", { taskId });
+    await expect(app.rpc("task.editTurn", current)).rejects.toThrow(/归档/);
+  } finally { await app.stop(); relay.close(); fs.rmSync(home, { recursive: true, force: true }); }
+}, 30_000);
+
+test("chat replacement validates before truncation, binds the exact suffix and blocks orphan replies", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-chat-guard-"));
+  const app = launch(home, "single");
+  const model = "guard-chat";
+  let unblock!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  let answer = "回答";
+  let sent: Wire["messages"] = [];
+  const { relay, connect } = permissionModel(model, async (last, wire) => {
+    sent = wire.messages;
+    if (last.content === "hold") await gate;
+    return undefined;
+  }, () => answer);
+  try {
+    await connect(app);
+    const input = (content: string) => ({ preferredModelId: model, strict: true, messages: [{ role: "user", content }] });
+    const { sessionId } = await app.chat(input("original"));
+    const history = async () => (await app.rpc("chat.history", { sessionId })).messages;
+    const rows = await history();
+    const target = { sessionId, messageId: rows[0].id, expectedLastId: rows[1].id };
+    await expect(app.rpc("chat.recallMessage", { ...target, forEdit: true })).rejects.toThrow();
+    await expect(app.rpc("chat.editMessage", { ...target, ...input("rejected"), attachmentIds: ["missing"] })).rejects.toThrow(/附件/);
+    await expect(app.rpc("chat.recallMessage", { ...target, messageId: rows[1].id })).rejects.toThrow();
+    expect(await history()).toEqual(rows);
+    answer = "";
+    await expect(app.chat({ ...target, ...input("empty") }, "chat.editMessage")).rejects.toThrow();
+    expect(await history()).toEqual(rows);
+    answer = "新回答";
+    await app.chat({ ...target, ...input("edited") }, "chat.editMessage");
+    expect(sent.filter(row => row.role === "user").map(row => row.content)).toEqual(["edited"]);
+    expect((await history())[0].content).toBe("edited");
+    await expect(app.rpc("chat.recallMessage", { ...target, expectedLastId: (await history()).at(-1).id })).rejects.toThrow();
+    const current = await history();
+    await app.rpc("chat.send", { sessionId, ...input("hold") });
+    const live = (await history()).at(-1).id;
+    await expect(app.rpc("chat.recallMessage", { sessionId, messageId: live, expectedLastId: live })).rejects.toThrow(/回复/);
+    unblock();
+    for (let i = 0; i < 100 && (await history()).at(-1).id === live; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    await expect(app.rpc("chat.recallMessage", {sessionId, messageId: current[0].id, expectedLastId: current[1].id})).rejects.toThrow(/更新/);
+    await app.rpc("chat.recallMessage", { sessionId, messageId: live, expectedLastId: (await history()).at(-1).id });
+    expect(await history()).toEqual(current);
+  } finally { unblock(); await app.stop(); relay.close(); fs.rmSync(home, { recursive: true, force: true }); }
+}, 30_000);
+
+test("group edits invalidate only their own replies, retain receipts, and refuse quoted sources", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-group-changes-"));
+  const app = launch(home, "single");
+  const model = "group-changes";
+  const { relay, connect } = permissionModel(model, async () => undefined);
+  try {
+    await connect(app);
+    const { id: botId } = await app.rpc("bot.create", { name: "Editor", preferredModelId: model });
+    const { id: groupId } = await app.rpc("group.create", { name: "A", memberIds: [botId], projectPath: home });
+    const rows = async () => (await app.rpc("group.messages", { groupId })).messages;
+    const send = async (content: string, requestId: string, replyToId?: number) => {
+      const { messageId } = await app.rpc("group.send", { groupId, requestId, content, mode: "chat", replyToId });
+      for (let i = 0; i < 150; i++) {
+        const response = (await rows()).find((m: any) => m.meta?.replyToId === messageId && m.sender === "bot");
+        if (response) return { messageId, responseId: response.id };
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      throw new Error(JSON.stringify(await rows()));
+    };
+    const first = await send("讨论 OG_TEXT", "send_one");
+    const other = await send("讨论 OTHER_TEXT", "send_two");
+    const target = { groupId, messageId: first.messageId, revision: 1 };
+    const edit = { ...target, action: "edit", content: "开始执行 NEW_TEXT" };
+    await app.rpc("group.changeMessage", edit);
+    await expect(app.rpc("group.changeMessage", edit)).rejects.toThrow("更新");
+    expect(await app.rpc("group.send", { groupId, content: "讨论 OG_TEXT", mode: "chat", requestId: "send_one" }))
+      .toMatchObject({ duplicated: true, messageId: first.messageId });
+    expect((await rows()).find((m: any) => m.id === first.responseId)).toMatchObject({ content: "", meta: { editState: "superseded" } });
+    await app.rpc("group.changeMessage", { ...target, action: "recall", revision: 2 });
+    const messages = await rows();
+    expect(JSON.stringify(messages)).not.toMatch(/OG_TEXT|NEW_TEXT/);
+    expect(messages.find((m: any) => m.id === other.messageId).content).toContain("OTHER_TEXT");
+    await send("接着讨论", "send_three", other.responseId);
+    await expect(app.rpc("group.changeMessage", { groupId, messageId: other.messageId, action: "recall", revision: 1 }))
+      .rejects.toThrow("引用");
+    await expect(app.rpc("group.changeMessage", { ...target, messageId: other.responseId, action: "recall" })).rejects.toThrow();
+    await expect(app.rpc("group.send", { groupId, replyToId: first.messageId, content: "stale" })).rejects.toThrow("引用");
+    await expect(app.rpc("group.share", { groupId, projectPath: home, memberIds: [], requestId: "changed", content: "test" })).rejects.toThrow("成员");
+    await app.rpc("group.share", { groupId, projectPath: home, memberIds: [botId], requestId: "share_1", content: "立即开工" });
+    await expect(app.rpc("group.share", { groupId, projectPath: home + "-other", content: "test" })).rejects.toThrow("项目");
+    expect(await app.rpc("task.list", { includeGroupTasks: true })).toEqual([]);
+  } finally { await app.stop(); relay.close(); fs.rmSync(home, { recursive: true, force: true }); }
+}, 30_000);
+
+test("project activity pages through live task, group and private chat IDs without crossing scopes", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-project-activity-"));
+  const app = launch(home, "single");
+  const model = "activity";
+  const { relay, connect } = permissionModel(model, async () => undefined);
+  try {
+    const modelId = await connect(app);
+    const path = (await app.rpc("project.add", { path: home })).path;
+    const { id: botId } = await app.rpc("bot.create", { name: "Activity", preferredModelId: model, projectPath: path });
+    const { id: groupId } = await app.rpc("group.create", { name: "Local", memberIds: [botId], projectPath: path });
+    await app.rpc("group.botChat.open", { groupId, botId });
+    const input = { preferredModelId: model, messages: [{ role: "user", content: "hello" }] };
+    const { sessionId } = await app.chat({ ...input, botId, projectPath: path });
+    await app.chat(input);
+    const { taskId } = await app.rpc("task.start", { workspace: path, isolation: "local", prompt: "project",
+      modelChoice: { mode: "manual", modelId } });
+    await app.wait(taskId, "task.finished");
+    const read = (before?: unknown) => app.rpc("project.activity", { projectPath: path, limit: 1, before });
+    const one = await read();
+    const two = await read(one.next);
+    const three = await read(two.next);
+    expect(three.next).toBeUndefined();
+    const items = [...one.items, ...two.items, ...three.items];
+    expect(items.map(item => item.id).sort()).toEqual([taskId, sessionId, groupId].sort());
+    expect(items.find(item => item.kind === "chat")).toMatchObject({ botId, id: sessionId });
+    await app.rpc("task.archive", { taskId });
+    expect((await app.rpc("project.activity", { projectPath: path, kind: "task" })).items).toEqual([]);
+    await expect(app.rpc("project.activity", { projectPath: home + "-other" })).rejects.toThrow("未登记");
+  } finally { await app.stop(); relay.close(); fs.rmSync(home, { recursive: true, force: true }); }
+}, 30_000);

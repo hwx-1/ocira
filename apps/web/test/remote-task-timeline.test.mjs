@@ -36,3 +36,16 @@ test("restart expires the plan and its approval together, preserving decisions a
   assert.equal(done.finished, "interrupted");
   assert.equal(done.items.at(-1).status, "interrupted");
 });
+
+test("a recall keeps earlier answers and prevents a late result from resurfacing", () => {
+  const replay = applyTaskEvents(createEmptyTimeline(), [
+    { type: "task.finished", round: 1, finalAnswer: "keep", seq: 1 },
+    { type: "task.follow_up", round: 2, prompt: "redacted", seq: 2 },
+    { type: "task.finished", round: 2, finalAnswer: "redacted", seq: 3 },
+    { type: "task.round_recalled", round: 2, throughRound: 2, seq: 4 },
+    { type: "task.finished", round: 2, finalAnswer: "redacted", seq: 3 }
+  ]);
+  assert.equal(replay.finalAnswers[1].text, "keep");
+  assert.equal(replay.lastSeq, 4);
+  assert.ok(!JSON.stringify(replay).includes("redacted"));
+});

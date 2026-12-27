@@ -1,11 +1,6 @@
 import type { GroupMemberState, WorkerState } from "./workspace-types";
 
-/**
- * Bot 角色头像的「可见状态」——只服务于动效表达，不代表运行时状态机的枚举。
- *
- * 动图的价值不是「会动」，而是「状态可见」：列表里十个头像一起乱动只会变成噪音，
- * 所以头像动效必须跟状态绑定，并且由视图侧透传（组件内部不猜状态）。
- */
+/** 工作状态只影响头像边框，角色原画始终保持静止。 */
 export type BotVisualState = "idle" | "working" | "waiting" | "done" | "error";
 
 export const BOT_VISUAL_STATE_LABEL: Record<BotVisualState, { zh: string; en: string }> = {
@@ -49,7 +44,7 @@ export function botVisualStateFromRuntime(state?: string | null): BotVisualState
  */
 export const BOT_AVATAR_MOTION_MIN_PX = 32;
 
-/** 同屏允许同时播放动效的头像数量上限，超出的由视图侧传 animated={false} 降级为静态首帧 */
+/** 同屏允许同时播放动效的头像数量上限，超出的由视图侧传 animated={false} 保留静态边框 */
 export const BOT_AVATAR_MOTION_BUDGET = 4;
 
 /**
@@ -62,19 +57,13 @@ export function shouldAnimateBotAvatar(options: {
   sizePx: number;
   animated?: boolean;
 }): boolean {
-  if (options.animated === false) return false;
+  if (!options.state || options.state === "idle" || options.animated === false) return false;
   // 尺寸未知或非法时按最小尺寸处理：宁可不动
   if (!Number.isFinite(options.sizePx) || options.sizePx < BOT_AVATAR_MOTION_MIN_PX) return false;
-  // waiting / done / error 都是需要被看见的状态；idle 与 working 同样按尺寸门槛处理
   return true;
 }
 
-/**
- * 按角色 id 生成确定性的动画相位偏移（毫秒，负值表示从中途开始播）。
- *
- * 同屏多个头像如果同相位，眨眼会整齐划一，看起来像整块 UI 在抽搐；
- * 用稳定 hash 错相位既能打散节奏，又保证同一角色每次渲染的相位一致（不会闪）。
- */
+/** 同一角色保持稳定的相位，避免列表中的状态边框同步闪烁。 */
 export function botAvatarMotionDelayMs(seed?: string | null): number {
   const key = (seed ?? "").trim();
   if (!key) return 0;
@@ -82,5 +71,5 @@ export function botAvatarMotionDelayMs(seed?: string | null): number {
   for (let i = 0; i < key.length; i += 1) {
     hash = (hash * 31 + key.charCodeAt(i)) % 100_003;
   }
-  return -(hash % 5200);
+  return -(hash % 1400);
 }

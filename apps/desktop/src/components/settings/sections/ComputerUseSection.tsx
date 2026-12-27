@@ -6,7 +6,7 @@ import { openExternal } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { StringList } from "../StringList";
-import { Button, Card, Note, Row, SectionHeader, Segmented, Select, Switch, TextInput } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription, Segmented, Select, Switch, TextInput } from "../primitives";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
 
@@ -144,7 +144,7 @@ export function ComputerUseSection() {
   if (!IS_MAC) {
     return (
       <div>
-        <SectionHeader title={t("computerUse.title")} desc={t("computerUse.desc")} />
+        <SectionDescription desc={t("computerUse.desc")} />
         <Card title={t("computerUse.unsupported")}>
           <Note>{t("computerUse.unsupportedDesc")}</Note>
         </Card>
@@ -154,9 +154,15 @@ export function ComputerUseSection() {
 
   return (
     <div>
-      <SectionHeader title={t("computerUse.title")} desc={t("computerUse.desc")} />
+      <SectionDescription desc={t("computerUse.desc")} />
 
-      <Card title={t("computerUse.enable")}>
+      <Note tone="warn">
+        <span className="inline-flex items-center gap-1">
+          <ShieldAlert size={12} />
+          {t("computerUse.forcedApproval")}
+        </span>
+      </Note>
+      <Card title={t("computerUse.scopeTitle")}>
         <Row label={t("computerUse.enable")} desc={t("computerUse.enableDesc")}>
           <Switch
             label={t("computerUse.enable")}
@@ -234,12 +240,6 @@ export function ComputerUseSection() {
             onChange={(v) => void update({ screenshotMaxEdge: Number(v) })}
           />
         </Row>
-        <Note tone="warn">
-          <span className="inline-flex items-center gap-1">
-            <ShieldAlert size={12} />
-            {t("computerUse.forcedApproval")}
-          </span>
-        </Note>
       </Card>
 
       {sessionInfo?.active && (

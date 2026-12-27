@@ -23,6 +23,7 @@ export interface MailboxInput {
 }
 
 export interface InstructionInput {
+  admission?: import("../../db/command-receipts.js").Admission;
   desktopOwner?: string;
   prompt: string;
   followUpTaskId?: string;

@@ -1,3 +1,4 @@
+import { prepareGroupModels } from "./group-model.js";
 import { randomUUID } from "node:crypto";
 import type { CoreMessage } from "ai";
 import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, stripGroupDispatchBlocks } from "@myagent/protocol-sdk";
@@ -6,14 +7,19 @@ import { modelPool } from "../../model-pool/gateway.js";
 import { timing, TurnTiming } from "../../context/turn-timing.js";
 import type { GroupDiscussionReply } from "../../system/group-auto-dispatch.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../../system/generated-assets.js";
-import { GroupReplyDraft, publicDiscussionError, watchGroupReply } from "./group-reply-draft.js";
+import { GroupReplyDraft, publicDiscussionError, boundedReply, watchGroupReply } from "./group-reply-draft.js";
 import { continueTextStream } from "../../model-pool/text-continuation.js";
 import { engineSettings } from "../../system/settings.js";
 import { snapshotGroupTurn, buildGroupReply } from "../context/group-context.js";
+import type { ChatMcpTurn } from "./chat-mcp.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
+function signalSuperseded(options: { groupId: string; replyToId: number }) {
+  return daemonDb.hasNewerGroupInstruction(options.groupId, options.replyToId);
+}
+
 export class GroupDiscussion {
-  constructor(private readonly services: Pick<DaemonRuntime, "autoDispatch" | "events" | "terminal">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp">) {}
 
   private readonly active = new Map<string, { groupId: string; replay: (notify: (event: unknown) => void) => void }>();
 
@@ -35,6 +41,12 @@ export class GroupDiscussion {
     replyQuote?: string;
     replyToId: number;
     skillsPrompt?: string;
+    direction?: string;
+    discussionOnly?: boolean;
+    executionOwner?: string;
+    desktopOwner?: string;
+    signal?: AbortSignal;
+    deadlineMs?: number;
   }) {
     this.services.terminal.keepAwake.acquire();
     try {
@@ -98,21 +110,33 @@ export class GroupDiscussion {
             };
             return { body, progress };
           };
-          const idle = watchGroupReply();
+          let mcp: ChatMcpTurn | undefined;
+          const idle = watchGroupReply(options.deadlineMs);
+          const signal = options.signal ? AbortSignal.any([options.signal, idle.signal]) : idle.signal;
           try {
+            signal.throwIfAborted();
+            if (options.desktopOwner) await prepareGroupModels([freshBot], signal);
             const { system, contextSources, messages, saveAssets, groupHandoff } = buildGroupReply(options, freshBot, snapshot);
+            const selected = modelPool.selectBotModel(freshBot.preferred_model_id, freshBot.reasoning_effort);
+            await this.services.plugins.pluginRuntimeReady;
+            if (!options.discussionOnly) mcp = this.services.chatMcp.open({
+              id: streamId, owner: options.desktopOwner, groupId: options.groupId, signal,
+              projectPath: options.projectPath, botId: freshBot.id, system, request: options.userContent,
+              supportsTools: modelPool.supportsChatTools(selected), progress: () => idle.progress(false)
+            });
+            const instructions = [system, mcp?.rule].filter(Boolean).join("\n\n");
             trace.mark("preparedMs");
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
-              abortSignal: idle.signal,
+              abortSignal: signal,
               onBufferedReplay: () => idle.progress(false),
               contextOwner: ["group", options.groupId, freshBot.id],
               groupHandoff,
               expertId: freshBot.expert_id ?? DEFAULT_GENERAL_EXPERT_ID,
               tier: freshBot.preferred_model_id ? undefined : "fast",
-              ...modelPool.selectBotModel(freshBot.preferred_model_id, freshBot.reasoning_effort),
+              ...selected,
               ...(routedEndpointId ? { endpointId: routedEndpointId, logicalModelId: routedModelId, preferredModelId: routedModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
-              system, contextSources,
+              system: instructions, contextSources, tools: mcp?.tools, maxSteps: mcp?.tools ? 12 : undefined,
               messages: continuationMessages,
               onRetry: ({ attempt, delayMs }) => {
                 thinkingStartedAt = null;
@@ -134,8 +158,8 @@ export class GroupDiscussion {
               thinkingStartedAt = performance.now();
               stage("thinking", { active: true });
             };
-            for await (const part of continueTextStream(messages, startStream, idle.signal)) {
-              idle.signal.throwIfAborted();
+            for await (const part of boundedReply(continueTextStream(messages, startStream, signal), signal)) {
+              signal.throwIfAborted();
               if (part.type === "text-delta" && typeof part.textDelta === "string") {
                 if (part.textDelta.trim()) {
                   idle.progress(true);
@@ -153,15 +177,16 @@ export class GroupDiscussion {
             }
 
             // continueTextStream can return normally on cancellation.
-            idle.signal.throwIfAborted();
+            signal.throwIfAborted();
             const { body: finalText, progress } = finishDraft();
             if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
             const ingested = ingestGeneratedAssets({
-              text: finalText, projectPath: options.projectPath, sandbox: saveAssets ? engineSettings.get().sandbox : undefined
+              text: finalText, projectPath: options.projectPath, sandbox: saveAssets && !options.discussionOnly ? engineSettings.get().sandbox : undefined
             });
             const rawContent = ingested.assets.length > 0 ? ingested.text : finalText;
-            const planOptions = extractGroupPlanOptions(rawContent);
-            const content = stripGroupDispatchBlocks(rawContent);
+            const planOptions = options.discussionOnly ? undefined : extractGroupPlanOptions(rawContent);
+            const content = options.direction && /^```(?:group-)?dispatch\s*\n[\s\S]*```$/i.test(rawContent.trim())
+              ? "已提交分工，等待系统校验。" : stripGroupDispatchBlocks(rawContent);
             if (ingested.assets.length > 0) {
               draft.append(`\n\n${formatGeneratedAssetsNotice(ingested.assets)}`);
               draft.finish();
@@ -193,7 +218,8 @@ export class GroupDiscussion {
             settledReplies.push({ messageId: msg.id, botId: freshBot.id, botName: freshBot.name, content: rawContent });
           } catch (err) {
             const { body: replyText, progress } = finishDraft();
-            const cause = idle.signal.aborted ? idle.signal.reason : err;
+            if (!daemonDb.getGroup(options.groupId)) return;
+            const cause = signal.aborted ? signal.reason : err;
             const errMsg = publicDiscussionError(cause instanceof Error ? cause.message : String(cause));
             if (replyText) {
               const partial = daemonDb.appendGroupMessage({
@@ -217,25 +243,28 @@ export class GroupDiscussion {
             this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
             this.services.events.publishTiming("group", trace, "error");
           } finally {
+            mcp?.close?.();
             this.active.delete(streamId);
             idle.dispose();
           }
         }))
       );
       // 讨论回合全部结算后再判定一次自动派活：失败或中断的回复不会进入 settledReplies（不产生半成品派发）。
-      if (settledReplies.length > 0) {
+      if (!options.discussionOnly && !options.direction && settledReplies.length > 0 && !signalSuperseded(options)) {
         try {
           await this.services.autoDispatch.maybeAutoDispatchFromDiscussion({
             groupId: options.groupId,
             projectPath: options.projectPath,
             sourceMessageId: options.replyToId,
             userContent: options.userContent,
+            desktopOwner: options.executionOwner,
             replies: settledReplies
           });
         } catch (err) {
           console.error(`[Daemon] 群聊结论自动派活失败: ${String(err)}`);
         }
       }
+      return settledReplies;
     } finally {
       this.services.terminal.keepAwake.release();
     }

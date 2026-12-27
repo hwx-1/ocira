@@ -15,7 +15,7 @@ test("旧账号动画回调不会关闭新账号欢迎动画", () => {
   assert.equal(dismissWelcome(b, "a"), b);
 });
 test("准确三行排版与收笔后留白", () => {
-  assert.deepEqual(WELCOME_LETTERING.map((line) => line.word), ["welcome", "to", "orica"]);
+  assert.deepEqual(WELCOME_LETTERING.map((line) => line.word), ["welcome", "to", "ocira"]);
   assert.equal(WELCOME_COPY, WELCOME_LETTERING.map((line) => line.word).join(" "));
   for (const row of WELCOME_STEPS) assert.ok(row.start + row.draw + row.marks < WELCOME_HOLD_UNTIL);
   assert.ok(WELCOME_END > WELCOME_HOLD_UNTIL);

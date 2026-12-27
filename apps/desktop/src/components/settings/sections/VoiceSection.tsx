@@ -11,9 +11,10 @@ import {
   type CheckState
 } from "../../../lib/selfcheck";
 import { formatKeys } from "../../../lib/shortcuts";
+import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
 import { useSettingsDraft } from "../use-settings-draft";
-import { Button, Card, KeyRecorder, Note, Row, SectionHeader, Segmented, Select, TextInput } from "../primitives";
+import { Button, Card, KeyRecorder, Note, Row, SectionDescription, Segmented, Select, TextInput } from "../primitives";
 
 function timeOf(ts: number): string {
   const d = new Date(ts);
@@ -87,149 +88,155 @@ export function VoiceSection() {
 
   return (
     <div>
-      <SectionHeader title={t("voice.title")} desc={t("voice.desc")} />
+      <SectionDescription desc={t("voice.desc")} />
 
-      <Card
-        title={t("voice.selfcheck")}
-        right={
-          <Button onClick={() => void runSelfCheck()} disabled={testing} busy={testing}>
-            <RefreshCw size={13} />
-            {t("voice.selfcheckRun")}
-          </Button>
-        }
-      >
-        <Row label={t("voice.selfcheckMic")} desc={mic?.detail}>
-          <span className={`text-xs ${mic?.ok ? "text-green" : "text-red"}`}>{mic ? (mic.ok ? "OK" : "✕") : "…"}</span>
-          <Button onClick={() => void testMicrophone().then(setMic)}>{t("voice.selfcheckMicTest")}</Button>
-        </Row>
-        <Row label={t("voice.selfcheckHotkey")} desc={hotkey.detail}>
-          <span className={`text-xs ${hotkey.ok ? "text-green" : "text-red"}`}>{hotkey.ok ? "OK" : "✕"}</span>
-        </Row>
-        <Row label={t("voice.selfcheckChannel")} desc={engineCheck?.voice.detail}>
-          <span className={`text-xs ${engineCheck?.voice.ok ? "text-green" : "text-red"}`}>
-            {engineCheck ? (engineCheck.voice.ok ? "OK" : "✕") : "…"}
-          </span>
-        </Row>
-      </Card>
-
-      <Card title={t("voice.hotkey")}>
-        <Row label={t("voice.hotkey")} desc={t("voice.hotkeyDesc")}>
-          {recording ? (
-            <KeyRecorder
-              onCapture={(keys) => {
-                setRecording(false);
-                updatePrefs({ voiceHotkey: keys });
-              }}
-              onCancel={() => setRecording(false)}
-            />
-          ) : (
-            <>
-              <span className="font-code text-xs text-fg">{formatKeys(prefs.voiceHotkey)}</span>
-              <Button onClick={() => setRecording(true)}>{t("voice.rebind")}</Button>
-            </>
-          )}
-        </Row>
-        <Row label={t("voice.mode")} desc={t("voice.modeDesc")}>
-          <Segmented
-            value={prefs.voiceMode}
-            options={[
-              ["hold", t("voice.mode.hold")],
-              ["toggle", t("voice.mode.toggle")]
-            ]}
-            onChange={(voiceMode) => updatePrefs({ voiceMode })}
-          />
-        </Row>
-        <Note>{t("voice.globalNote")}</Note>
-      </Card>
-
-      {diagnosticError && <p role="alert" className="m-0 text-xs text-red">{diagnosticError}</p>}
-      <Card
-        title={t("voice.channel")}
-        right={
-          <Button onClick={() => void loadEndpoints()} disabled={!connected} busy={loadingEndpoints}>
-            <RefreshCw size={13} />
-            {t("common.refresh")}
-          </Button>
-        }
-      >
-        <Row label={t("voice.whisperPath")} desc={t("voice.whisperPathDesc")}>
-          <div className="flex flex-wrap items-center gap-2">
-            <TextInput aria-label={t("voice.whisperPath")} className="w-[220px] max-w-full" value={whisper.draft}
-              disabled={disabled} placeholder="/opt/homebrew/bin/whisper" onChange={e => whisper.setDraft(e.target.value)} />
-            <Button disabled={disabled || !whisper.dirty} onClick={() => void updateVoice({ whisperPath: whisper.draft.trim() })}>{t("common.save")}</Button>
-          </div>
-        </Row>
-        <Row label={t("voice.endpoint")} desc={t("voice.endpointDesc")}>
-          <Select
-            className="w-[260px]"
-            value={voice.endpointId}
-            disabled={disabled || loadingEndpoints || Boolean(voice.whisperPath.trim())}
-            options={[["", t("voice.endpointAuto")],
-              ...(voice.endpointId && !endpoints.some(ep => ep.endpointId === voice.endpointId)
-                ? [[voice.endpointId, lang === "zh" ? `${voice.endpointId}（当前未列出）` : `${voice.endpointId} (not listed)`] as [string,string]] : []),
-              ...endpoints.map(ep => [ep.endpointId, ep.logicalModelId] as [string, string])]}
-            onChange={endpointId => void updateVoice({ endpointId })}
-          />
-        </Row>
-        <Row label={t("voice.language")} desc={t("voice.languageDesc")}>
-          <div className="flex flex-wrap items-center gap-2">
-            <TextInput aria-label={t("voice.language")} className="w-[120px]" value={language.draft}
-              disabled={disabled} placeholder="zh" onChange={e => language.setDraft(e.target.value)} />
-            <Button disabled={disabled || !language.dirty} onClick={() => void updateVoice({ language: language.draft.trim() })}>{t("common.save")}</Button>
-          </div>
-        </Row>
-        {channelError && <p role="alert" className="m-0 text-xs text-red">{channelError}</p>}
-      </Card>
-
-      <Card title={t("voice.dictionary")}>
-        <Row label={t("voice.dictionary")} desc={t("voice.dictionaryDesc")} stacked>
-          <div className="flex flex-col gap-1.5">
-            {prefs.voiceDictionary.length === 0 && <div className="text-xs text-fg-faint">{t("voice.dictionaryEmpty")}</div>}
-            {prefs.voiceDictionary.map((entry) => (
-              <div key={entry} className="flex items-center gap-2 py-2 text-xs">
-                <span className="min-w-0 flex-1 truncate font-code text-[11.5px] text-fg">{entry}</span>
-                <button
-                  type="button"
-                  className="shrink-0 rounded p-1 text-fg-muted hover:bg-hover hover:text-red"
-                  title={t("common.delete")}
-                  onClick={() => updatePrefs({ voiceDictionary: prefs.voiceDictionary.filter((item) => item !== entry) })}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            ))}
-            <div className="flex items-center gap-2">
-              <TextInput
-                value={draft}
-                placeholder={t("voice.dictionaryPlaceholder")}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addWord();
-                  }
-                }}
+      <SettingsTabs label={t("voice.title")}>
+        <SettingsTab value="record" label={t("voice.recording")}>
+          <Card title={t("voice.hotkey")}>
+            <Row label={t("voice.hotkey")} desc={t("voice.hotkeyDesc")}>
+              {recording ? (
+                <KeyRecorder
+                  onCapture={(keys) => {
+                    setRecording(false);
+                    updatePrefs({ voiceHotkey: keys });
+                  }}
+                  onCancel={() => setRecording(false)}
+                />
+              ) : (
+                <>
+                  <span className="font-code text-xs text-fg">{formatKeys(prefs.voiceHotkey)}</span>
+                  <Button onClick={() => setRecording(true)}>{t("voice.rebind")}</Button>
+                </>
+              )}
+            </Row>
+            <Row label={t("voice.mode")} desc={t("voice.modeDesc")}>
+              <Segmented
+                value={prefs.voiceMode}
+                options={[
+                  ["hold", t("voice.mode.hold")],
+                  ["toggle", t("voice.mode.toggle")]
+                ]}
+                onChange={(voiceMode) => updatePrefs({ voiceMode })}
               />
-              <Button onClick={addWord} disabled={!draft.trim()}>
-                <Plus size={13} />
-                {t("common.add")}
-              </Button>
-            </div>
-          </div>
-        </Row>
-      </Card>
+            </Row>
+            <Note>{t("voice.globalNote")}</Note>
+          </Card>
 
-      <Card title={t("voice.recent")}>
-        {prefs.voiceRecent.length === 0 && <div className="text-xs text-fg-faint">{t("voice.recentEmpty")}</div>}
-        {prefs.voiceRecent.map((item) => (
-          <Row key={`${item.at}`} label={item.text} desc={timeOf(item.at)} />
-        ))}
-        {prefs.voiceRecent.length > 0 && (
-          <div className="mt-2 flex justify-end">
-            <Button onClick={() => updatePrefs({ voiceRecent: [] })}>{t("voice.clearRecent")}</Button>
-          </div>
-        )}
-      </Card>
+          {diagnosticError && <p role="alert" className="m-0 text-xs text-red">{diagnosticError}</p>}
+          <Card
+            title={t("voice.channel")}
+            right={
+              <Button onClick={() => void loadEndpoints()} disabled={!connected} busy={loadingEndpoints}>
+                <RefreshCw size={13} />
+                {t("common.refresh")}
+              </Button>
+            }
+          >
+            <Row label={t("voice.whisperPath")} desc={t("voice.whisperPathDesc")}>
+              <div className="flex flex-wrap items-center gap-2">
+                <TextInput aria-label={t("voice.whisperPath")} className="w-[220px] max-w-full" value={whisper.draft}
+                  disabled={disabled} placeholder="/opt/homebrew/bin/whisper" onChange={e => whisper.setDraft(e.target.value)} />
+                <Button disabled={disabled || !whisper.dirty} onClick={() => void updateVoice({ whisperPath: whisper.draft.trim() })}>{t("common.save")}</Button>
+              </div>
+            </Row>
+            <Row label={t("voice.endpoint")} desc={t("voice.endpointDesc")}>
+              <Select
+                className="w-[260px]"
+                value={voice.endpointId}
+                disabled={disabled || loadingEndpoints || Boolean(voice.whisperPath.trim())}
+                options={[["", t("voice.endpointAuto")],
+                  ...(voice.endpointId && !endpoints.some(ep => ep.endpointId === voice.endpointId)
+                    ? [[voice.endpointId, lang === "zh" ? `${voice.endpointId}（当前未列出）` : `${voice.endpointId} (not listed)`] as [string,string]] : []),
+                  ...endpoints.map(ep => [ep.endpointId, ep.logicalModelId] as [string, string])]}
+                onChange={endpointId => void updateVoice({ endpointId })}
+              />
+            </Row>
+            <Row label={t("voice.language")} desc={t("voice.languageDesc")}>
+              <div className="flex flex-wrap items-center gap-2">
+                <TextInput aria-label={t("voice.language")} className="w-[120px]" value={language.draft}
+                  disabled={disabled} placeholder="zh" onChange={e => language.setDraft(e.target.value)} />
+                <Button disabled={disabled || !language.dirty} onClick={() => void updateVoice({ language: language.draft.trim() })}>{t("common.save")}</Button>
+              </div>
+            </Row>
+            {channelError && <p role="alert" className="m-0 text-xs text-red">{channelError}</p>}
+          </Card>
+
+          <Card
+            title={t("voice.selfcheck")}
+            right={
+              <Button onClick={() => void runSelfCheck()} disabled={testing} busy={testing}>
+                <RefreshCw size={13} />
+                {t("voice.selfcheckRun")}
+              </Button>
+            }
+          >
+            <Row label={t("voice.selfcheckMic")} desc={mic?.detail}>
+              <span className={`text-xs ${mic?.ok ? "text-green" : "text-red"}`}>{mic ? (mic.ok ? "OK" : "✕") : "…"}</span>
+              <Button onClick={() => void testMicrophone().then(setMic)}>{t("voice.selfcheckMicTest")}</Button>
+            </Row>
+            <Row label={t("voice.selfcheckHotkey")} desc={hotkey.detail}>
+              <span className={`text-xs ${hotkey.ok ? "text-green" : "text-red"}`}>{hotkey.ok ? "OK" : "✕"}</span>
+            </Row>
+            <Row label={t("voice.selfcheckChannel")} desc={engineCheck?.voice.detail}>
+              <span className={`text-xs ${engineCheck?.voice.ok ? "text-green" : "text-red"}`}>
+                {engineCheck ? (engineCheck.voice.ok ? "OK" : "✕") : "…"}
+              </span>
+            </Row>
+          </Card>
+        </SettingsTab>
+        <SettingsTab value="dictionary" label={t("voice.dictionary")}>
+          <Card title={t("voice.dictionary")}>
+            <Row label={t("voice.dictionary")} desc={t("voice.dictionaryDesc")} stacked>
+              <div className="flex flex-col gap-1.5">
+                {prefs.voiceDictionary.length === 0 && <div className="text-xs text-fg-faint">{t("voice.dictionaryEmpty")}</div>}
+                {prefs.voiceDictionary.map((entry) => (
+                  <div key={entry} className="flex items-center gap-2 py-2 text-xs">
+                    <span className="min-w-0 flex-1 truncate font-code text-[11.5px] text-fg">{entry}</span>
+                    <button
+                      type="button"
+                      className="shrink-0 rounded p-1 text-fg-muted hover:bg-hover hover:text-red"
+                      title={t("common.delete")}
+                      onClick={() => updatePrefs({ voiceDictionary: prefs.voiceDictionary.filter((item) => item !== entry) })}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+                <div className="flex items-center gap-2">
+                  <TextInput
+                    value={draft}
+                    placeholder={t("voice.dictionaryPlaceholder")}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addWord();
+                      }
+                    }}
+                  />
+                  <Button onClick={addWord} disabled={!draft.trim()}>
+                    <Plus size={13} />
+                    {t("common.add")}
+                  </Button>
+                </div>
+              </div>
+            </Row>
+          </Card>
+        </SettingsTab>
+        <SettingsTab value="recent" label={t("voice.recent")}>
+          <Card title={t("voice.recent")}>
+            {prefs.voiceRecent.length === 0 && <div className="text-xs text-fg-faint">{t("voice.recentEmpty")}</div>}
+            {prefs.voiceRecent.map((item) => (
+              <Row key={`${item.at}`} label={item.text} desc={timeOf(item.at)} />
+            ))}
+            {prefs.voiceRecent.length > 0 && (
+              <div className="mt-2 flex justify-end">
+                <Button onClick={() => updatePrefs({ voiceRecent: [] })}>{t("voice.clearRecent")}</Button>
+              </div>
+            )}
+          </Card>
+        </SettingsTab>
+      </SettingsTabs>
     </div>
   );
 }

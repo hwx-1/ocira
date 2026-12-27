@@ -39,12 +39,14 @@ const GROUP_PRESETS = [
 export function GroupCreateDialog({
   bots,
   initialBotId,
+  initialProjectPath,
   projects,
   onClose,
   onCreate
 }: {
   bots: BotInfo[];
   initialBotId?: string;
+  initialProjectPath?: string;
   projects: ProjectInfo[];
   onClose: () => void;
   onCreate: (input: { name: string; projectPath: string; memberIds: string[] }) => Promise<void>;
@@ -54,7 +56,7 @@ export function GroupCreateDialog({
   const projectId = useId();
   const panelRef = useDialogFocus({ onClose, initialFocus: "[name=groupName]" });
   const [name, setName] = useState("");
-  const [projectPath, setProjectPath] = useState(projects[0]?.path ?? "");
+  const [projectPath, setProjectPath] = useState(initialProjectPath ?? projects[0]?.path ?? "");
   const [memberIds, setMemberIds] = useState<string[]>(() => {
     const enabled = bots.filter((b) => b.enabled);
     if (initialBotId) enabled.sort((a, b) => Number(b.id === initialBotId) - Number(a.id === initialBotId));

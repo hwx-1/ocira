@@ -3,8 +3,9 @@ import { ArchiveRestore, RefreshCw } from "lucide-react";
 import type { ChatSessionInfo, TaskSummary } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
+import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
-import { Button, Card, DangerConfirm, Note, Row, SectionHeader, TextInput } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionDescription, TextInput } from "../primitives";
 
 const PAGE_SIZE = 100;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -84,49 +85,52 @@ export function ArchivedSection() {
 
   return (
     <div>
-      <SectionHeader title={t("archived.title")} desc={t("archived.desc")} />
-      <TextInput type="search" className="mb-4" aria-label={t("archived.search")} placeholder={t("archived.search")}
-        value={query} onChange={(event) => setQuery(event.currentTarget.value)} />
-
-      <Card
-        title={t("archived.tasks")}
-        right={
+      <SectionDescription desc={t("archived.desc")} />
+      <SettingsTabs toolbar={
+        <div className="mb-4 flex items-center gap-2">
+          <TextInput type="search" aria-label={t("archived.search")} placeholder={t("archived.search")}
+            value={query} onChange={(event) => setQuery(event.currentTarget.value)} />
           <Button onClick={() => { setMessage(null); void load(); }} disabled={!connected || pending !== null} busy={loading}>
             <RefreshCw size={13} />
             {t("common.refresh")}
           </Button>
-        }
-      >
-        {matchingTasks.length === 0 && <div className="text-xs text-fg-faint">{empty}</div>}
-        {matchingTasks.map((task) => (
-          <Row key={task.id} label={task.title || task.prompt}
-            desc={[t(`botChat.status.${task.status}`), timeOf(task.archivedAt), task.workspacePath].filter(Boolean).join(" · ")}>
-            <Button disabled={!connected || pending !== null} busy={pending === `task:${task.id}`}
-              onClick={() => void run(`task:${task.id}`, "task.unarchive", { taskId: task.id }, "updated")}>
-              <ArchiveRestore size={13} />
-              {t("archived.restore")}
-            </Button>
-          </Row>
-        ))}
-      </Card>
-
-      <Card title={t("archived.chats")}>
-        {matchingSessions.length === 0 && <div className="text-xs text-fg-faint">{empty}</div>}
-        {matchingSessions.map((session) => (
-          <Row key={session.id} label={session.title}
-            desc={[timeOf(session.archivedAt ?? session.updatedAt), session.botName, session.projectPath, t("archived.messageCount", { count: session.messageCount })].filter(Boolean).join(" · ")}>
-            <Button disabled={!connected || pending !== null} busy={pending === `chat:${session.id}`}
-              onClick={() => void run(`chat:${session.id}`, "chat.restoreSession", { sessionId: session.id }, "updated")}>
-              <ArchiveRestore size={13} />
-              {t("archived.restore")}
-            </Button>
-            <DangerConfirm label={t("common.delete")} confirmLabel={t("archived.confirmDelete")}
-              disabled={!connected || pending !== null}
-              onConfirm={() => void run(`delete:${session.id}`, "chat.deleteSession", { sessionId: session.id }, "deleted")} />
-          </Row>
-        ))}
-        {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
-      </Card>
+        </div>
+      } label={t("archived.title")}>
+        <SettingsTab value="chats" label={t("archived.chats")}>
+          <Card>
+            {matchingSessions.length === 0 && <div className="text-xs text-fg-faint">{empty}</div>}
+            {matchingSessions.map((session) => (
+              <Row key={session.id} label={session.title}
+                desc={[timeOf(session.archivedAt ?? session.updatedAt), session.botName, session.projectPath, t("archived.messageCount", { count: session.messageCount })].filter(Boolean).join(" · ")}>
+                <Button disabled={!connected || pending !== null} busy={pending === `chat:${session.id}`}
+                  onClick={() => void run(`chat:${session.id}`, "chat.restoreSession", { sessionId: session.id }, "updated")}>
+                  <ArchiveRestore size={13} />
+                  {t("archived.restore")}
+                </Button>
+                <DangerConfirm label={t("common.delete")} confirmLabel={t("archived.confirmDelete")}
+                  disabled={!connected || pending !== null}
+                  onConfirm={() => void run(`delete:${session.id}`, "chat.deleteSession", { sessionId: session.id }, "deleted")} />
+              </Row>
+            ))}
+          </Card>
+        </SettingsTab>
+        <SettingsTab value="tasks" label={t("archived.tasks")}>
+          <Card>
+            {matchingTasks.length === 0 && <div className="text-xs text-fg-faint">{empty}</div>}
+            {matchingTasks.map((task) => (
+              <Row key={task.id} label={task.title || task.prompt}
+                desc={[t(`botChat.status.${task.status}`), timeOf(task.archivedAt), task.workspacePath].filter(Boolean).join(" · ")}>
+                <Button disabled={!connected || pending !== null} busy={pending === `task:${task.id}`}
+                  onClick={() => void run(`task:${task.id}`, "task.unarchive", { taskId: task.id }, "updated")}>
+                  <ArchiveRestore size={13} />
+                  {t("archived.restore")}
+                </Button>
+              </Row>
+            ))}
+          </Card>
+        </SettingsTab>
+      </SettingsTabs>
+      {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
       {hasMore && (
         <Button onClick={() => setLimit((n) => n + PAGE_SIZE)} disabled={!connected} busy={loading}>{t("archived.loadMore")}</Button>
       )}

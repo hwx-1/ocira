@@ -113,6 +113,7 @@ describe("CapabilityBroker 审批与脱敏", () => {
 
     approve.mockClear();
     const session = ctx(fileWrite, [{ permission: "file.write", decision: "allow", scope: "session" }]);
+    session.invocation = { taskId: "test", abortSignal: new AbortController().signal };
     await broker.request(session, { method: "fs.writeFile", params: { path: path.join(allowed, "a.txt"), content: "3" } });
     await broker.request(session, { method: "fs.writeFile", params: { path: path.join(allowed, "a.txt"), content: "4" } });
     expect(approve).toHaveBeenCalledTimes(1);
@@ -131,4 +132,33 @@ describe("CapabilityBroker 审批与脱敏", () => {
     const model = ctx([{ permission: "model.invoke" }], [{ permission: "model.invoke", decision: "allow", scope: "permanent" }]);
     await expect(broker.request(model, { method: "model.invoke" })).rejects.toThrow(/尚未接入/);
   });
+});
+
+it("变量授权根不能经由父目录或链接扩大，宿主策略目录和硬链接不可写", async () => {
+  const broker = new CapabilityBroker();
+  fs.symlinkSync(outside, path.join(allowed, "links"), process.platform === "win32" ? "junction" : "dir");
+  fs.linkSync(path.join(outside, "secret.txt"), path.join(allowed, "alias"));
+  for (const [root, file] of [
+    ["${workspace}/../outside", "secret.txt"], ["${workspace}/links", "secret.txt"],
+    ["${workspace}", ".git/config"], ["${workspace}", "alias"], ["${workspace}", ".ocira/settings"]
+  ]) {
+    const context = ctx([{ permission: "file.write", paths: [root] }],
+      [{ permission: "file.write", decision: "allow", scope: "permanent" }]);
+    context.projectRoots = [allowed];
+    await expect(broker.request(context, { method: "fs.writeFile", params: { path: file, content: "no" } }))
+      .rejects.toThrow("PATH_ESCAPE");
+  }
+  expect(fs.readFileSync(path.join(outside, "secret.txt"), "utf8")).toBe("outside-secret");
+});
+
+it("明确授权也不能从宿主读取密钥，无任务时不复用会话授权", async () => {
+  const approve = vi.fn(async () => true);
+  const broker = new CapabilityBroker(approve);
+  const context = ctx([{ permission: "env.read", envKeys: ["OPENAI_API_KEY", "LANG"] }],
+    [{ permission: "env.read", decision: "allow", scope: "session" }]);
+  await expect(broker.request(context, { method: "env.read", params: { keys: ["OPENAI_API_KEY"] } }))
+    .rejects.toThrow("UNAUTHORIZED");
+  approve.mockClear();
+  for (let i = 0; i < 2; i++) await broker.request(context, { method: "env.read", params: { keys: ["LANG"] } });
+  expect(approve).toHaveBeenCalledTimes(2);
 });

@@ -19,6 +19,22 @@ afterAll(() => {
 });
 
 describe("按轮编辑与图片分析持久化", () => {
+  it("撤回已停止的追问后，状态来自仍可见的末轮，跳过之前已撤回的轮次", () => {
+    const id = "restore-status";
+    db.createTask({ id, prompt: "first", workspacePath: tempRoot });
+    db.appendTaskEvent(id, { type: "task.finished", status: "completed", round: 1 });
+    db.updateTaskStatus(id, "completed");
+    for (const round of [2, 3]) {
+      const turn = { prompt: "cancel", attachmentIds: [] };
+      db.queueTaskFollowUp(id, round - 1, turn);
+      const seq = db.appendTaskEvent(id, { type: "task.follow_up", round, prompt: turn.prompt });
+      db.appendTaskEvent(id, { type: "task.finished", status: "cancelled", round });
+      db.updateTaskStatus(id, "cancelled");
+      db.recallTaskTurn(id, round, round, seq, turn);
+      expect(db.getTask(id)).toMatchObject({ round, status: "completed" });
+    }
+  });
+
   it("keeps recent decisions in capped history without losing edit boundaries", () => {
     const id = "long";
     db.createTask({ id, prompt: "first", workspacePath: tempRoot });
@@ -80,6 +96,50 @@ describe("按轮编辑与图片分析持久化", () => {
     expect(db.listArchivedTasks()).toContainEqual(expect.objectContaining({ id: taskId, lastConversationAt: createdAt + 100 }));
   });
 
+  it("撤回范围同时覆盖排队原文、后续轮次、附件和检查点，失败回滚且保留执行凭据", () => {
+    const id = "recall-range";
+    const execution = { prompt: "keep", attachmentIds: [] };
+    db.createTask({ id, prompt: "keep", workspacePath: tempRoot, execution });
+    db.updateTaskStatus(id, "completed");
+    db.appendTaskEvent(id, { type: "task.finished", round: 1, finalAnswer: "keep" });
+    db.appendTaskEvent(id, { type: "task.follow_up_queued", followUpId: 77, prompt: "secret-queued" });
+    for (const round of [2, 3]) {
+      const prompt = "secret-" + round;
+      db.queueTaskFollowUp(id, round - 1, { prompt, attachmentIds: ["secret-file"] });
+      db.appendTaskEvent(id, { type: "task.follow_up", round, prompt, followUpId: round === 2 ? 77 : undefined });
+      db.appendTaskTranscript({ taskId: id, round, role: "user", content: prompt });
+      db.saveTaskVision({ taskId: id, round, summary: "secret-image", attachmentIds: ["secret-file"] });
+      db.appendTaskEvent(id, { type: "task.finished", round, finalAnswer: "secret-answer" });
+      db.updateTaskStatus(id, "completed");
+    }
+    db.db.prepare(`INSERT INTO task_attempts(id,task_id,round,status,operation_id,updated_at)
+      VALUES ('audit',?,3,'completed','git-proof',1)`).run(id);
+    db.db.prepare(`INSERT INTO task_checkpoints(task_id,round,attempt_id,scope,updated_at)
+      VALUES (?,3,'audit','local',1)`).run(id);
+    const boundary = db.followUpBoundary(id, 2)!;
+    const last = db.getTaskRound(id, 3)!;
+    db.db.exec(`CREATE TEMP TRIGGER recall_failure BEFORE INSERT ON task_events
+      WHEN json_extract(NEW.event_json,'$.type')='task.round_recalled' BEGIN SELECT RAISE(ABORT,'no disk'); END`);
+    try {
+      expect(() => db.recallTaskTurn(id, 2, 3, boundary, last)).toThrow("no disk");
+      expect(db.listTaskTranscript(id)).toHaveLength(2);
+      expect(db.followUpBoundary(id, 2)).toBe(boundary);
+    } finally {
+      db.db.exec("DROP TRIGGER recall_failure");
+    }
+    const { seq } = db.recallTaskTurn(id, 2, 3, boundary, last);
+    expect(db.taskRewrittenSince(id, boundary)).toBe(true);
+    expect(db.taskRewrittenSince(id, seq)).toBe(false);
+    expect(db.getAllTaskEvents(id).map(r => r.event.type)).toEqual(["task.finished", "task.round_recalled"]);
+    expect(db.listTaskVision(id)).toEqual([]);
+    expect(db.listTaskTranscript(id)).toEqual([]);
+    expect(db.followUpBoundary(id, 2)).toBeUndefined();
+    expect(JSON.stringify(db.listTaskRoundsForSync(id))).not.toContain("secret");
+    expect(db.db.prepare("SELECT * FROM task_checkpoints WHERE task_id=?").get(id)).toBeUndefined();
+    expect(db.db.prepare("SELECT operation_id FROM task_attempts WHERE task_id=?").get(id)).toEqual({ operation_id: "git-proof" });
+    expect(db.db.prepare("SELECT count(*) n FROM task_events WHERE task_id=? AND recalled_at IS NOT NULL").get(id)).toEqual({ n: 5 });
+  });
+
   it("覆盖指定轮次时删除该轮及之后的事件、对话记录与图片分析", () => {
     const taskId = "task_rewind";
     db.createTask({
@@ -112,6 +172,26 @@ describe("按轮编辑与图片分析持久化", () => {
     expect(db.getAllTaskEvents(taskId).map((row) => row.event.type)).toEqual(["task.started", "task.finished"]);
     expect(db.listTaskTranscript(taskId).map((entry) => `${entry.round}:${entry.role}`)).toEqual(["1:user", "1:assistant"]);
     expect(db.listTaskVision(taskId)).toEqual([{ round: 1, summary: "图一：登录页", attachmentIds: ["att_1"] }]);
+  });
+
+  it("编辑已消费的排队追问会清除提前出现的排队原文，同时保留工作树凭据和手动标题", () => {
+    const id = "edit-queued";
+    const execution = { prompt: "first", attachmentIds: [] };
+    db.createTask({ id, prompt: "first", title: "custom", workspacePath: tempRoot, execution });
+    db.updateTaskStatus(id, "completed");
+    db.appendTaskEvent(id, { type: "task.follow_up_queued", followUpId: 85, prompt: "obsolete" });
+    db.appendTaskEvent(id, { type: "task.finished", status: "completed" });
+    db.queueTaskFollowUp(id, 1, { ...execution, prompt: "obsolete" });
+    const boundary = db.appendTaskEvent(id, { type: "task.follow_up", round: 2, prompt: "obsolete", followUpId: 85 });
+    db.appendTaskEvent(id, { type: "worktree.committed", branch: "keep" });
+    db.updateTaskStatus(id, "completed");
+    db.editTaskTurn(id, 2, boundary, { ...execution, prompt: "replacement" });
+    const rows = db.getAllTaskEvents(id);
+    expect(JSON.stringify(rows)).not.toContain("obsolete");
+    expect(rows.map(row => row.event.type)).toEqual(["task.finished", "worktree.committed", "task.follow_up", "task.turn_edited"]);
+    db.updateTaskStatus(id, "completed");
+    db.editTaskTurn(id, 1, 0, { ...execution, prompt: "new title", attachmentIds: ["file"] });
+    expect(db.getTask(id)).toMatchObject({ title: "custom", prompt: "new title", attachmentIdsJson: '["file"]' });
   });
 
   it("编辑第 1 轮时清空全部事件并同步更新任务原文", () => {

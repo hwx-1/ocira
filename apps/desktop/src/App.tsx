@@ -78,7 +78,7 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden">
+    <div className="flex h-screen flex-col overflow-clip">
       <UpdateBanner />
       <div className="relative min-h-0 flex-1">
         {!workspaceVisible && <div className="absolute inset-0">{screen}</div>}

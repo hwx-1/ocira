@@ -13,7 +13,7 @@ export type SandboxMode = "read-only" | "workspace-write" | "full-access";
 const homeDir = process.env.MYAGENT_HOME || path.join(os.homedir(), ".myagent");
 
 function preferLegacyLocal(localPath: string, homePath: string): string {
-  return fs.existsSync(localPath) ? path.resolve(localPath) : homePath;
+  return !process.env.VITEST && fs.existsSync(localPath) ? path.resolve(localPath) : homePath;
 }
 
 const VALID_SANDBOX_MODES: SandboxMode[] = ["read-only", "workspace-write", "full-access"];
@@ -21,11 +21,12 @@ const rawSandboxMode = (process.env.SANDBOX_MODE || "workspace-write") as Sandbo
 
 export const daemonConfig = {
   mode: (process.env.APP_MODE as AppMode) || "personal",
-  host: process.env.DAEMON_HOST || "0.0.0.0",
+  host: process.env.DAEMON_HOST || "127.0.0.1",
   port: Number(process.env.DAEMON_PORT || 9527),
   homeDir,
   logsDir: path.join(homeDir, "logs"),
-  dbPath: process.env.DAEMON_DB_PATH || preferLegacyLocal("./agent-daemon.db", path.join(homeDir, "agent-daemon.db")),
+  dbPath: process.env.DAEMON_DB_PATH || (process.env.VITEST && !process.env.MYAGENT_HOME
+    ? ":memory:" : preferLegacyLocal("./agent-daemon.db", path.join(homeDir, "agent-daemon.db"))),
   expertsDir: process.env.EXPERTS_DIR || preferLegacyLocal("./experts", path.join(homeDir, "experts")),
 
   /** OS 级沙箱档位（macOS Seatbelt 生效；其他平台自动回退到策略层审批防护） */

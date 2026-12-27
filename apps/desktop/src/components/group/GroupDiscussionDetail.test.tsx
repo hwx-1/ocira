@@ -23,6 +23,7 @@ it("opens the public discussion in place, with its question, summary and timings
     expect(html).toContain(text);
   }
   expect(html).not.toMatch(/private-fixture|旧工作树失败|任务线程/);
+  expect(html.match(/aria-label="复制"/g)).toHaveLength(2);
 });
 
 it("shows an observed reasoning phase without inventing an outline or displaying private provider data", () => {

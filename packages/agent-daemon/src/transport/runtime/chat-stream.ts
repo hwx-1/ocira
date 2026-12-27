@@ -1,6 +1,6 @@
 import type { WebSocket } from "ws";
 import type { CoreMessage } from "ai";
-import type { AttachmentInfo, ChatMessageView } from "@myagent/protocol-sdk";
+import type { AttachmentInfo, ChatMessageView, ChatTurnTarget } from "@myagent/protocol-sdk";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { timing } from "../../context/turn-timing.js";
@@ -12,10 +12,11 @@ import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
 import { chatPolicy, chatDocumentRule, type ChatStreamContext } from "../context/chat-context.js";
 import { buildChatMessages } from "../context/chat-history.js";
+import type { ChatMcpTurn } from "./chat-mcp.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
 export class ChatStream {
-  constructor(private readonly services: Pick<DaemonRuntime, "chat" | "connections" | "events" | "memory" | "terminal">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "chat" | "chatMcp" | "chatComputer" | "connections" | "events" | "memory" | "terminal">) {}
 
   /**
    * 多轮对话流：会话历史由 daemon 持久化并按 sessionId 续接，
@@ -27,7 +28,9 @@ export class ChatStream {
     sessionId: string,
     options: ChatStreamContext & {
       bot?: BotRow;
+      mcpOwner?: string;
       committedUserId?: number;
+      replacement?: { target: ChatTurnTarget; owner?: string; user: {role: "user"; content: string; images: string[]; attachmentIds: string[]} };
       memoryCapture?: Omit<Parameters<typeof captureChatMemories>[0], "sessionId" | "assistantMessageId">;
       summaryTurn?: { userId: number; owner: string };
       expertId?: string;
@@ -44,10 +47,23 @@ export class ChatStream {
     // Only the initiating desktop receives this ephemeral numeric sample.
     const trace = timing();
     const sample = () => this.services.connections.isStdio(ws) && !this.services.connections.remotePairingIds.has(ws) ? trace?.snapshot() : undefined;
+    let mcp: ChatMcpTurn | undefined;
     let messageId: number | undefined;
     let committedUser: ChatMessageView | undefined;
     let committedAssistant: ChatMessageView | null = null;
-    const persistReply = (content: string) => {
+    const edit = options.replacement;
+    const persistReply = (content: string, complete = false) => {
+      if (edit) {
+        if (!complete || controller.signal.aborted || messageId) return;
+        if (this.services.connections.agentOwner(ws) !== edit.owner) throw new Error("账号已切换，原对话未改动");
+        const result = daemonDb.changeChatTurn(edit.target, {
+          user: edit.user, assistant: { role: "assistant", content, artifactIds: persistedArtifactIds() }
+        });
+        messageId = result.ids[1];
+        modelPool.clearContextSummaries();
+        this.services.events.emit({ type: "memory.updated" });
+        return;
+      }
       const createdAt = Date.now();
       messageId = daemonDb.appendChatMessage({ sessionId, role: "assistant", content, artifactIds: persistedArtifactIds(), createdAt });
       if (committedUser && content.length <= 65_536) {
@@ -73,6 +89,11 @@ export class ChatStream {
     try {
       // 原始历史保留在 DB；模型窗口不足时由上下文管理器摘要，而不是静默丢弃 40 条以前的消息。
       const history = daemonDb.getChatMessages(sessionId, -1);
+      if (edit) {
+        const index = history.findIndex(row => row.id === edit.target.messageId && row.role === "user");
+        if (index < 0) throw new Error("原消息不存在，请刷新后重试");
+        history.splice(index, history.length - index, { ...history[index], ...edit.user });
+      }
       const savedUser = history.at(-1);
       if (savedUser?.role === "user" && savedUser.id === options.committedUserId) {
         const { id, role, content, createdAt } = savedUser;
@@ -80,6 +101,19 @@ export class ChatStream {
       }
       const { messages, hasImages } = await buildChatMessages(history, this.services.connections.remotePairingIds.has(ws));
 
+      await this.services.plugins.pluginRuntimeReady;
+      mcp = this.services.chatMcp.open({
+        id: chatId, sessionId, signal: controller.signal, owner: options.mcpOwner,
+        botId: options.activeBotId, expertId: options.expertId, projectPath: options.projectPath,
+        request: savedUser?.content ?? "", system: currentSystem, supportsTools: modelPool.supportsChatTools(options.modelSelection)
+      });
+      const computer = this.services.chatComputer.open({
+        ws, chatId, sessionId, signal: controller.signal, owner: options.mcpOwner,
+        botId: options.activeBotId, expertId: options.expertId, request: savedUser?.content ?? "",
+        modelSelection: options.modelSelection, supportsTools: modelPool.supportsChatTools(options.modelSelection)
+      });
+      const tools = { ...computer?.tools, ...mcp.tools, ...(offerDocumentTool && documents ? { create_document: documents.tool } : {}) };
+      const system = [currentSystem, documentRule, mcp.rule, computer?.rule].filter(Boolean).join("\n\n");
       trace?.mark("preparedMs");
       const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
         traceId: chatId,
@@ -89,9 +123,8 @@ export class ChatStream {
         ...(routed ? { endpointId: routed.endpointId, logicalModelId: routed.logicalModelId, preferredModelId: routed.logicalModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
         temperature: options.temperature,
         contextSources: options.contextSources,
-        system: documentRule ? `${currentSystem}\n\n${documentRule}` : currentSystem,
-        tools: offerDocumentTool && documents ? { create_document: documents.tool } : undefined,
-        maxSteps: offerDocumentTool ? 5 : undefined,
+        system, tools: Object.keys(tools).length ? tools : undefined,
+        maxSteps: computer?.tools ? 24 : mcp?.tools ? 12 : offerDocumentTool ? 5 : undefined,
         messages: continuationMessages,
         abortSignal: controller.signal,
         onCompactingChange: (active) => this.services.connections.sendTo(ws, { type: "chat.compaction", ...ids, active }),
@@ -101,13 +134,14 @@ export class ChatStream {
         },
         ephemeral: false,
         ociraSessionId: sessionId,
-        contextOwner: ["chat", sessionId, options.activeBotId ?? "", this.services.connections.remotePairingIds.has(ws) ? "remote" : "desktop"],
+        contextOwner: ["chat", edit ? chatId : sessionId, options.activeBotId ?? "", this.services.connections.remotePairingIds.has(ws) ? "remote" : "desktop"],
         getCliSessionId: (cliKind) => {
+          if (edit) return undefined;
           const cached = daemonDb.getChatCliSession(sessionId, cliKey(cliKind));
           return cached?.startsWith(cliContext) ? cached.slice(cliContext.length) || undefined : undefined;
         },
         onCliSessionId: (cliKind, cliSessionId) =>
-          daemonDb.setChatCliSession(sessionId, cliKey(cliKind), cliContext + cliSessionId),
+          edit ? undefined : daemonDb.setChatCliSession(sessionId, cliKey(cliKind), cliContext + cliSessionId),
         onRoute: (info) => {
           if (routed && routed.endpointId !== info.endpointId) {
             reasoningActive = false;
@@ -140,13 +174,14 @@ export class ChatStream {
         }
       }
 
+      if (edit && !controller.signal.aborted && !replyComplete) throw new Error("回复未完成，保留原对话");
       const notice = await documents?.finish(assistantText, replyComplete);
       if (notice && !controller.signal.aborted) {
         const delta = assistantText.trim() ? "\n\n" + notice : notice;
         assistantText += delta;
         this.services.connections.sendTo(ws, { type: "chat.delta", ...ids, delta });
       }
-      if (options.bot && !controller.signal.aborted && !assistantText.trim()) {
+      if (!controller.signal.aborted && !assistantText.trim() && !artifacts.length) {
         throw new Error("模型没有返回回复内容，请重试或切换模型。");
       }
       // 只有本轮开始时已开启，且回复结束时仍允许写入，才保存素材。
@@ -161,8 +196,8 @@ export class ChatStream {
           if (delta) this.services.connections.sendTo(ws, { type: "chat.delta", ...ids, delta });
         }
       }
-      if (assistantText.trim() && daemonDb.getChatSession(sessionId)) {
-        persistReply(assistantText);
+      if ((assistantText.trim() || artifacts.length) && daemonDb.getChatSession(sessionId)) {
+        persistReply(assistantText, true);
       }
       const hit = routed as { endpointId: string; logicalModelId: string } | null;
       this.services.connections.sendTo(ws, {
@@ -213,6 +248,7 @@ export class ChatStream {
     } finally {
       // 成功、停止后部分消息落库均已发生；错误无新消息时只是一次轻量扫描提示。
       historySync.poke();
+      mcp?.close?.();
       this.services.chat.activeChats.delete(chatId);
       this.services.terminal.keepAwake.release();
       if (options.bot) this.services.events.emit({ type: "chat.session.updated", botId: options.bot.id, sessionId, requestId: options.requestId });

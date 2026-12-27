@@ -1,19 +1,17 @@
-import { createRequire } from "node:module";
+import fs from "node:fs";
+import { prepareAdapter } from "../plugin-runtime/adapter.js";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { PluginProcessHost } from "../plugin-runtime/host.js";
 import { normalizeInject } from "../plugin-kernel/service.js";
 import { analyzeDshCompatibility, type DshPackageMetadata } from "./compat.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const childEntry = path.join(here, "child-entry.ts");
-
-function resolveTsxImport(): string {
-  try {
-    return pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
-  } catch {
-    throw new Error("当前打包环境未内置 tsx，暂不支持启动 TypeScript 版 DSH 插件子进程");
-  }
+// The desktop build embeds the compiled Node adapter, not a TypeScript loader.
+function childRuntime() {
+  const source = (globalThis as { __ociraDshAdapter?: string }).__ociraDshAdapter;
+  const js = path.join(here, "child-entry.js");
+  return prepareAdapter(fs.existsSync(js) ? js : path.join(here, "child-entry.ts"), source);
 }
 
 export interface DshSkillEntry {
@@ -51,7 +49,7 @@ export class DshRuntime {
     this.options = options;
   }
 
-  public async start(pluginId: string, manifest: DshStartManifest): Promise<DshRuntimeEntry> {
+  public async start(pluginId: string, manifest: DshStartManifest, onExit?: (error: string) => void): Promise<DshRuntimeEntry> {
     const compatibility = analyzeDshCompatibility(manifest);
     if (compatibility.status === "incompatible") {
       throw new Error(`DSH_INCOMPATIBLE: ${compatibility.reason}; missing=${compatibility.missingServices.join(",")}`);
@@ -62,6 +60,7 @@ export class DshRuntime {
     }
     await this.stop(pluginId);
     const normalizedInject = normalizeInject(manifest.inject);
+    const child = childRuntime();
     const host = new PluginProcessHost({
       pluginId,
       manifest: {
@@ -82,25 +81,26 @@ export class DshRuntime {
         inferred: false,
         metadata: {}
       },
-      entry: childEntry,
-      nodeArgs: ["--import", resolveTsxImport()],
-      // tsx/esbuild 需要派生自身进程，无法在 Node permission 模型下同时禁止 child-process。
-      // 因此开发模式只保证独立进程与能力代理，不宣称 OS 文件隔离；生产必须改用编译后 JS
-      // 并传入仅含 Daemon SDK + 插件目录的 --allow-fs-read，且不开放 child-process。
-      nodePermissionArgs: [],
+      entry: child.entry,
+      packageCode: path.dirname(manifest.entry),
+      capabilities: allowModelProxy ? ["dsh.models.list"] : [],
       adapter: {
+        onExit: (code, signal) => {
+          const current = this.entries.get(pluginId);
+          if (current?.host === host && !host.snapshot().stopRequested) onExit?.(`DSH 进程退出 (${code ?? signal})`);
+        },
         onCapability: async (request) => {
-          if (request.method === "capability.dsh.models.list" && allowModelProxy && this.options.modelListProvider) {
+          if (request.method === "dsh.models.list" && allowModelProxy && this.options.modelListProvider) {
             return this.options.modelListProvider();
           }
           throw new Error(`UNAUTHORIZED: DSH 子集未开放 Daemon 能力 ${request.method}`);
         }
       }
     });
-    await host.start();
     try {
+      await host.start();
       await host.call("dsh.apply", {
-        entry: manifest.entry,
+        entry: host.codePath(manifest.entry),
         config: manifest.config,
         allowModelProxy
       }, 15_000);
@@ -114,7 +114,7 @@ export class DshRuntime {
     } catch (error) {
       await host.stop();
       throw error;
-    }
+    } finally { child.cleanup(); }
   }
 
   public get(pluginId: string): DshRuntimeEntry | undefined {

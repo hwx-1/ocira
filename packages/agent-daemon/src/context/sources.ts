@@ -1,13 +1,13 @@
-import { fitMemoryBlock, type MemoryBlock } from "./memory-block.js";
+import { fitMemoryBlocks, type MemoryBlock } from "./memory-block.js";
 import { ContextBudgetError, contextInputLimit, type ContextMessage } from "./types.js";
 import { estimateContextTokens, measureContextRequest } from "./measurement.js";
 
 /** Created by the host only. Never infer source, priority or permission from message markup. */
 export type ContextSource =
   | { readonly kind: "project-policy"; readonly text: string; readonly origin?: "agents"; readonly assertActive?: () => void }
-  | { readonly kind: "memory"; readonly text: string; readonly block?: MemoryBlock }
+  | { readonly kind: "memory"; readonly text: string; readonly block?: MemoryBlock; readonly assertActive?: () => void }
   | { readonly kind: "bot-skill"; readonly text: string }
-  | { readonly kind: "skill"; readonly index: string; readonly pinned: boolean; readonly full?: string };
+  | { readonly kind: "skill"; readonly index: string; readonly pinned: boolean; readonly full?: string; readonly isActive?: () => boolean };
 
 export interface SourceCounts {
   contextPolicyBlocks: number;
@@ -30,11 +30,21 @@ export function sourceCounts(sources: readonly ContextSource[] = []): SourceCoun
 
 const append = (system: string, text: string) => system ? system + "\n\n" + text : text;
 
+/** One consent check per source group. A summary can await a model while permissions change. */
+export function assertSourcesActive(sources: readonly ContextSource[] = []) {
+  const checked = new Set<() => void>();
+  for (const source of sources) {
+    if (!("assertActive" in source) || !source.assertActive || checked.has(source.assertActive)) continue;
+    checked.add(source.assertActive);
+    source.assertActive();
+  }
+}
+
 /** Rules are not evidence. The same immutable policy travels through planner,
  * execution, tool continuations, retries and every physical fallback. */
 export function requiredSystem(system: string, sources: readonly ContextSource[] = []) {
+  assertSourcesActive(sources);
   for (const source of sources) if (source.kind === "project-policy") {
-    source.assertActive?.();
     system = append(system, source.text);
   }
   return system;
@@ -81,12 +91,12 @@ export function fitContextSources(params: {
   let remaining = Math.min(Math.floor(window / 4), limit - initial - 32);
   let bytes = params.maxPromptBytes === undefined ? Infinity : params.maxPromptBytes - Buffer.byteLength(system)
     - messages.reduce((sum, m) => sum + Buffer.byteLength(JSON.stringify(m)) + 12, 0);
-  const add = (block: string, preview = false) => {
+  const add = (block: string, preview = false, isActive?: () => boolean) => {
     if (!block || remaining <= 0 || system.length + block.length + 2 > (params.maxSystemChars ?? Infinity)) return false;
     const charge = estimateContextTokens(block) + 3;
     if (charge > remaining) return false;
     const wire = bytes === Infinity ? 0 : Buffer.byteLength(block) + 2;
-    if (wire > bytes) return false;
+    if (wire > bytes || (isActive && !isActive())) return false;
     if (preview) return true;
     system = append(system, block);
     bytes -= wire;
@@ -94,25 +104,39 @@ export function fitContextSources(params: {
     return true;
   };
   let skillHeader = params.allowIndex === false ? offlineGuide : indexGuide;
-  for (const source of sources) {
-    if (remaining <= 0) break;
+  for (let i = 0; i < sources.length && remaining > 0; i++) {
+    const source = sources[i];
     switch (source.kind) {
       case "project-policy": break;
-      case "memory":
-        if (add(source.text) || (source.block && add(fitMemoryBlock(source.block, text => add(text, true))))) {
-          counts.contextMemoryBlocks++;
-          counts.contextMemoryOmitted--;
+      case "memory": {
+        if (!source.block) {
+          if (add(source.text)) { counts.contextMemoryBlocks++; counts.contextMemoryOmitted--; }
+          break;
+        }
+        // Merge only adjacent typed scopes. Never parse a prompt or merge duplicate JSON keys.
+        const blocks = [source.block];
+        while (i + 1 < sources.length) {
+          const next = sources[i + 1];
+          if (next.kind !== "memory" || !next.block || blocks.some(b => b.scope === next.block?.scope)) break;
+          blocks.push(next.block);
+          i++;
+        }
+        const fitted = fitMemoryBlocks(blocks, text => add(text, true));
+        if (add(fitted.text)) {
+          counts.contextMemoryBlocks += fitted.included;
+          counts.contextMemoryOmitted -= fitted.included;
         }
         break;
+      }
       case "bot-skill":
         if (add(source.text)) { counts.contextSkillBodies++; counts.contextSkillDeferred--; }
         break;
       case "skill": {
         const prefix = skillHeader ? skillHeader + "\n" : "";
-        if (source.pinned && source.full && add(prefix + source.full)) {
+        if (source.pinned && source.full && add(prefix + source.full, false, source.isActive)) {
           counts.contextSkillBodies++;
           counts.contextSkillDeferred--;
-        } else if (params.allowIndex === false || !add(prefix + source.index)) break;
+        } else if (params.allowIndex === false || !add(prefix + source.index, false, source.isActive)) break;
         skillHeader = "";
         counts.contextSkillIndexesOmitted--;
         break;

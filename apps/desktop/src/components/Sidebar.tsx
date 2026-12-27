@@ -1,8 +1,11 @@
+import "../styles/compact-sidebar.css";
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { bindingOf, formatKeys, subscribeShortcuts } from "../lib/shortcuts";
+import { OciraMark } from "./OciraMark";
 import { BotAvatar } from "./BotAvatar";
 import { BOT_AVATAR_MOTION_BUDGET } from "../lib/bot-avatar-state";
 import {
-  Archive,
+  Archive, CheckCheck, Search, ChevronsUpDown, PanelsTopLeft, Settings2,
   Bot,
   Brain,
   ChevronDown,
@@ -20,6 +23,8 @@ import {
   LogOut,
   MessageSquare,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Settings,
@@ -47,6 +52,7 @@ interface SidebarProps {
   onSelect: (taskId: string) => void;
   /** 归档任务（设置页「已归档会话」可恢复） */
   onArchiveTask?: (taskId: string) => void;
+  onProjectActivity?: (path: string) => void;
   onNewThread: (workspacePath?: string) => void;
   onOpenExperts: () => void;
   onOpenModels: () => void;
@@ -64,6 +70,12 @@ interface SidebarProps {
   onAddProject: (path: string, name?: string) => Promise<unknown>;
   onRemoveProject: (path: string) => Promise<unknown>;
   onOpenProjectArchive?: (path: string) => void;
+  compact: boolean;
+  onToggleCompact: () => void;
+  onSearch: () => void;
+  onWorkspace: () => void;
+  activePage: string;
+  pendingGroups: number;
   chatActive: boolean;
   groupsActive: boolean;
   settingsActive: boolean;
@@ -81,6 +93,7 @@ function NavButton({
   label,
   active,
   title,
+  shortcut,
   badge,
   onClick
 }: {
@@ -88,13 +101,14 @@ function NavButton({
   label: string;
   active?: boolean;
   title?: string;
+  shortcut?: string;
   badge?: number;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
-      title={title}
+      title={title ?? label}
       aria-current={active ? "page" : undefined}
       onClick={onClick}
       className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] ${
@@ -103,8 +117,9 @@ function NavButton({
     >
       <span className="shrink-0 text-fg-muted" aria-hidden="true">{icon}</span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
+      {shortcut && <kbd className="text-[11px] text-fg-faint">{shortcut}</kbd>}
       {badge ? (
-        <span className="shrink-0 rounded-full bg-amber-bg px-1.5 text-[11px] font-medium text-amber" title={`${badge} 处 Agent 改动待审阅`}>
+        <span className="oc-count" title={`${badge} 项群聊决策待处理`}>
           {badge}
         </span>
       ) : null}
@@ -123,10 +138,16 @@ export function Sidebar(props: SidebarProps) {
   // 订阅语言切换（导航文案走 i18n）
   const { lang } = useI18n();
   const isEn = lang === "en";
+  const groupRail = props.compact;
+  const shortcuts = React.useSyncExternalStore(subscribeShortcuts, () =>
+    ["app.newTask", "app.search", "app.sidebar"].map(bindingOf).join("|"), () => "||");
+  const [newTaskKey, searchKey, sidebarKey] = shortcuts.split("|").map(key => key && formatKeys(key));
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectSaving, setProjectSaving] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [showBots, setShowBots] = useState(Boolean(activeBotId));
+  useEffect(() => { if (activeBotId) setShowBots(true); }, [activeBotId]);
   const [botMenuOpen, setBotMenuOpen] = useState(false);
   const [botSubmenuOpen, setBotSubmenuOpen] = useState(true);
   const accountWrapRef = useRef<HTMLDivElement | null>(null);
@@ -215,28 +236,50 @@ export function Sidebar(props: SidebarProps) {
         </span>
       );
     }
-    return null;
+    return t.status === "completed" ? <CheckCheck size={13} className="text-fg-faint" /> : null;
   };
 
   return (
     <aside
-      className="flex h-full w-[var(--sidebar-w)] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none"
+      className={`oc-sidebar flex h-full shrink-0 flex-col bg-sidebar px-3 pb-3 select-none ${groupRail
+        ? "gc-app-rail w-[62px]" : "w-[var(--sidebar-w)]"}`}
       // macOS 悬浮标题栏：红绿灯浮在侧栏左上角，顶部留出安全高度；空白处按住可拖动窗口
       data-titlebar-inset="sidebar"
       data-tauri-drag-region
     >
-      <nav className="mb-2.5 flex flex-col gap-px">
-        <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
+      <div className="oc-sidebar-tools" data-tauri-drag-region>
+        <button type="button" className="oc-button oc-button--icon" aria-label={t("shortcuts.app.search")}
+          title={t("shortcuts.app.search") + " " + searchKey} onClick={props.onSearch}><Search size={16} /></button>
+        <button type="button" className="oc-button oc-button--icon" aria-expanded={!groupRail}
+          aria-label={t("shortcuts.app.sidebar")} title={t("shortcuts.app.sidebar") + " " + sidebarKey} onClick={props.onToggleCompact}>
+          {groupRail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+        </button>
+      </div>
+      {!groupRail && <button type="button" className="oc-brand" title={t("nav.profile")} onClick={() => onOpenSettings("account")}>
+        <OciraMark /><ChevronsUpDown size={15} className="ml-auto text-fg-muted" />
+      </button>}
+      <nav className="oc-destinations">
+        <NavButton icon={<SquarePen size={16} />} label={t("nav.newTask")} shortcut={groupRail ? undefined : newTaskKey}
+          active={props.activePage === "tasks" && !selectedId} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
-        <NavButton icon={<Users size={15} />} label={t("nav.groups")} active={groupsActive} onClick={onOpenGroups} />
-        <NavButton icon={<UsersRound size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
-        <NavButton icon={<Cpu size={15} />} label={t("nav.models")} onClick={onOpenModels} />
-        <NavButton icon={<Package size={15} />} label={t("nav.plugins")} onClick={onOpenPlugins} />
-        <NavButton icon={<Brain size={15} />} label={t("nav.memory")} onClick={onOpenMemory} />
+        <NavButton icon={<Users size={15} />} label={t("nav.groups")} badge={groupRail ? 0 : props.pendingGroups} active={groupsActive} onClick={onOpenGroups} />
+        <NavButton icon={<UsersRound size={15} />} label={t("nav.experts")} active={props.activePage === "experts" || props.activePage === "bots"} onClick={onOpenExperts} />
+        <NavButton icon={<PanelsTopLeft size={16} />} label={t("nav.workspace")} active={props.activePage === "workspace"} onClick={props.onWorkspace} />
+        <NavButton icon={<Cpu size={15} />} label={t("nav.models")} active={props.activePage === "models"} onClick={onOpenModels} />
+        <NavButton icon={<Package size={15} />} label={t("nav.plugins")} active={props.activePage === "plugins"} onClick={onOpenPlugins} />
+        <NavButton icon={<Brain size={15} />} label={t("nav.memory")} active={props.activePage === "memory"} onClick={onOpenMemory} />
       </nav>
 
+      {groupRail ? <div className="mt-auto">
+        <NavButton icon={<Bot size={16} />} label={isEn ? "Manage Bots" : "管理全部 Bots"} onClick={onOpenBots} />
+        <NavButton icon={<Settings size={16} />} label={t("nav.settings")} onClick={() => onOpenSettings("general")} />
+        <NavButton icon={<span className="relative flex size-7 items-center justify-center rounded-full bg-active text-xs font-semibold">
+          {(nickname || accountName || "M").slice(0, 1).toUpperCase()}
+          <span className={`absolute right-0 bottom-0 size-2 rounded-full border border-surface ${connState === "open" ? "bg-green" : "bg-red"}`} />
+        </span>} label={t("nav.profile") + " · " + (connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline"))} onClick={() => onOpenSettings("account")} />
+      </div> : <>
       {/* Orca 风格 Bots 分组 + 右侧「+」快捷创建菜单 */}
-      <div className="mb-2.5">
+      <div className="oc-bot-list">
         <div className="relative mb-1 flex items-center justify-between px-2 text-xs text-fg-faint" ref={botMenuRef}>
           <button
             type="button"
@@ -246,6 +289,12 @@ export function Sidebar(props: SidebarProps) {
           >
             Bots
           </button>
+          {bots.length > 0 && <button type="button" className="ml-1 mr-auto flex items-center gap-1 rounded px-1 py-1 hover:bg-hover"
+            aria-expanded={showBots} title={isEn ? "Bot conversations" : "Bot 会话"}
+            aria-label={isEn ? "Bot conversations" : "Bot 会话"}
+            onClick={() => setShowBots(value => !value)}>
+            {bots.length}{showBots ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </button>}
           <button
             type="button"
             className="flex h-[24px] w-[24px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
@@ -335,7 +384,7 @@ export function Sidebar(props: SidebarProps) {
         </div>
 
         {bots.length > 0 ? (
-          <div className="max-h-48 space-y-0.5 overflow-y-auto">
+          <div hidden={!showBots} className="oc-bot-shortcuts space-y-0.5 overflow-y-auto">
             {bots.map((bot, botIdx) => {
               const active = bot.id === activeBotId;
               return (
@@ -386,7 +435,7 @@ export function Sidebar(props: SidebarProps) {
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="oc-projects min-h-0 flex-1 overflow-y-auto">
         {groups.length === 0 && (
           <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
             还没有项目。点击上方 + 选择本机项目目录，或直接发文字派发第一个任务。
@@ -417,6 +466,13 @@ export function Sidebar(props: SidebarProps) {
                     </span>
                   )}
                 </button>
+                {props.onProjectActivity && projectNames.has(path) && (
+                  <button type="button" className="oc-project-activity order-last flex h-6 shrink-0 items-center gap-1 rounded-md px-1 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+                    title="查看项目私聊、群聊和任务" aria-label={`项目会话 (${projectNames.get(path) || baseName(path)})`}
+                    onClick={() => props.onProjectActivity?.(path)}>
+                    <MessageSquare size={12} />会话
+                  </button>
+                )}
                 <button
                   type="button"
                   className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
@@ -468,11 +524,12 @@ export function Sidebar(props: SidebarProps) {
                       } ${
                         task.id === selectedId ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
                       }`}
+                      aria-current={task.id === selectedId ? "page" : undefined}
                       onClick={() => onSelect(task.id)}
                       title={
                         task.isolation === "worktree" && task.branchName
-                          ? `${task.prompt}\n分支: ${task.branchName}`
-                          : task.prompt
+                          ? `${task.prompt || displayTaskTitle(task)}\n分支: ${task.branchName}`
+                          : task.prompt || displayTaskTitle(task)
                       }
                     >
                       <span className="flex w-3 shrink-0 items-center justify-center">{renderStatus(task)}</span>
@@ -501,7 +558,8 @@ export function Sidebar(props: SidebarProps) {
         })}
       </div>
 
-      <div className="mt-2 shrink-0 pt-2">
+      <div className="oc-sidebar-footer">
+        <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-fg-muted">
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${connState === "open" ? "bg-green" : "bg-red"}`} />
           <span className="min-w-0 truncate">{connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline")}</span>
@@ -509,14 +567,15 @@ export function Sidebar(props: SidebarProps) {
         {/* 检查更新：外置按钮（不再藏在账户菜单里），点击直接检查并推出更新卡片 */}
         <button
           type="button"
-          className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg-muted hover:bg-hover hover:text-fg"
+          className="oc-button oc-button--icon"
           title={t("nav.checkUpdateHint")}
           onClick={() => window.dispatchEvent(new CustomEvent("myagent:check-update"))}
         >
           <RefreshCw size={13} className="shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{t("nav.checkUpdate")}</span>
+          <span className="sr-only">{t("nav.checkUpdate")}</span>
         </button>
-        <div className="relative" ref={accountWrapRef}>
+        </div>
+        <div className="oc-profile relative" ref={accountWrapRef}>
           {accountMenuOpen && (
             <div
               role="menu"
@@ -571,18 +630,22 @@ export function Sidebar(props: SidebarProps) {
             onDoubleClick={() => onOpenSettings("account")}
             onClick={() => setAccountMenuOpen((v) => !v)}
           >
-            <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-active text-[11px] font-semibold text-fg-muted">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-[13px] bg-active text-[11px] font-semibold text-fg-muted">
               {(nickname || accountName || "M").slice(0, 1).toUpperCase()}
             </span>
             <span className="min-w-0 flex-1 truncate text-[13px]" title={nickname || accountName}>
               {nickname || accountName || "云端账户"}
+              <span className="block truncate text-[11px] text-fg-muted" title={accountChip}>{accountChip}</span>
             </span>
-            <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10.5px] whitespace-nowrap text-fg-muted">{accountChip}</span>
+
             <ChevronUp size={13} className={`shrink-0 text-fg-muted ${accountMenuOpen ? "" : "rotate-180"}`} />
           </button>
+          <button type="button" className="oc-button oc-button--icon" title={t("nav.settings")} aria-label={t("nav.settings")}
+            onClick={() => { setAccountMenuOpen(false); onOpenSettings("general"); }}><Settings2 size={16} /></button>
         </div>
       </div>
 
+      </>}
       <ProjectPickerDialog
         open={projectDialogOpen}
         mode="register"

@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { ModelCapabilitySchema } from "./model-pool.js";
-import { BUILTIN_SYSTEM_TOOL_NAMES, SystemToolNameSchema, type BuiltinSystemToolName, type SystemToolName } from "./plugin-tool-ids.js";
+import { COMPUTER_TOOL_NAMES, BUILTIN_SYSTEM_TOOL_NAMES, SystemToolNameSchema, type BuiltinSystemToolName, type SystemToolName } from "./plugin-tool-ids.js";
 
 export {
+  COMPUTER_TOOL_NAMES,
+  type ComputerActionType,
   BUILTIN_SYSTEM_TOOL_NAMES,
   BuiltinSystemToolNameSchema,
   DynamicToolIdSchema,
@@ -41,7 +43,7 @@ export const EXPERT_CAPABILITY_META: Record<ExpertCapability, { label: string; d
   terminal: { label: "终端与任务", description: "执行命令、运行测试、管理后台任务" },
   git: { label: "Git 差异", description: "查看状态与代码差异，不执行提交或推送" },
   delegate: { label: "协作派发", description: "派发子任务、查询进度、使用 worker 邮箱" },
-  computer: { label: "电脑操控", description: "截屏与键鼠操作；仍须遵守原有审批和权限限制" },
+  computer: { label: "电脑操控", description: "查看授权应用、切换窗口、截屏和操作键鼠，每步需人工审批" },
   browser: { label: "浏览器", description: "在内置浏览器打开网页或抓取网页正文；遵守浏览器域名策略" },
   all: { label: "全部工具", description: "放行全部系统工具，仅建议用于可信的自定义专家" }
 };
@@ -64,7 +66,7 @@ const DELEGATE_TOOLS: BuiltinSystemToolName[] = [
   "agent.waitTasks",
   "agent.destroy"
 ];
-const COMPUTER_TOOLS: BuiltinSystemToolName[] = ["computer.screenshot", "computer.click", "computer.type", "computer.keys", "computer.scroll"];
+const COMPUTER_TOOLS: BuiltinSystemToolName[] = [...COMPUTER_TOOL_NAMES];
 const BROWSER_TOOLS: BuiltinSystemToolName[] = ["browser.open", "browser.fetch"];
 
 export const EXPERT_CAPABILITY_TOOLS: Record<ExpertCapability, BuiltinSystemToolName[]> = {

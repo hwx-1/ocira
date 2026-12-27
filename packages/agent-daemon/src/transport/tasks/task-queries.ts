@@ -1,36 +1,81 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
+import { commitTaskTurn, requireTaskTurn } from "./task-turn-target.js";
 import fs from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { modelPool } from "../../model-pool/gateway.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
+import { visibleTaskTitle } from "../../db/tasks/records.js";
 import { removeWorktreeDir, repoRootOf } from "../../sandbox/git-worktree.js";
 import { readCheckpoint } from "../../system/task-checkpoint.js";
 import { attachmentInfo } from "../../system/attachments.js";
 import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
-import { buildTaskListSync } from "../../system/remote-sync.js";
+import { buildTaskListSync, SnapshotStore } from "../../system/remote-sync.js";
 import { checkForTask } from "../../system/github-check.js";
 import { currentReturnAttempt } from "../../system/bot-review.js";
 import type { TaskRpcContext, TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 
+/** Desktop navigation and single-task reads must describe the same effective
+ * Bot pin. Never turn an inherited pin into a user-selected manual route. */
+function taskSummary(row: TaskRow) {
+  const execution = daemonDb.getTaskRound(row.id, row.round);
+  const pin = execution?.modelSelection;
+  const worker = row.groupId && row.workerId ? daemonDb.getWorker(row.workerId) : undefined;
+  const { attachmentIdsJson, extraRootsJson, ...rest } = row;
+  return {
+    ...rest,
+    ...(worker?.released_at && { workerReleased: true }),
+    title: row.prompt ? row.title : visibleTaskTitle(daemonDb.db, row.id, row.title),
+    requirePlanApproval: Boolean(row.requirePlanApproval),
+    attachmentIds: attachmentIdsJson ? (JSON.parse(attachmentIdsJson) as string[]) : [],
+    extraRoots: extraRootsJson ? (JSON.parse(extraRootsJson) as string[]) : [],
+    modelChoice: execution?.modelChoice,
+    pinnedModelId: pin?.strict && execution?.modelChoice?.mode !== "manual"
+      ? pin.endpointId ?? pin.preferredModelId ?? pin.logicalModelId : undefined,
+    modelName: pin?.displayName,
+    modelSource: pin?.source
+  };
+}
+
 export class TaskQueries {
+  private remoteSnapshots = new WeakMap<object, { key: string; store: SnapshotStore }>();
+
+  private snapshots(connection: object, policy: RemotePolicy) {
+    const key = JSON.stringify(policy.scope);
+    const previous = this.remoteSnapshots.get(connection);
+    if (previous?.key === key) return previous.store;
+    const store = new SnapshotStore();
+    this.remoteSnapshots.set(connection, { key, store });
+    return store;
+  }
+
   constructor(
     private readonly host: Pick<TaskHost,
       | "broadcast" | "emit" | "scheduleRowsChanged"
       | "taskSnapshots"
     >,
-    private readonly tasks: Pick<TaskRuntime, "state">
+    private readonly tasks: Pick<TaskRuntime, "state" | "dag" | "lifecycle">
   ) {}
 
-  /**
-   * 撤回某一轮对话：写入可回放的撤回事件，客户端据此隐藏该轮（含）之后的全部内容。
-   * 不物理删除事件，保证断线重连 / 重新打开会话后撤回状态仍然生效（不会「复活」）。
-   */
-  public recallTaskRound(taskId: string, rawRound: unknown): { taskId: string; round: number } {
-    const task = daemonDb.getTask(taskId);
-    if (!task) throw new Error(`任务不存在: ${taskId}`);
-    const round = Number(rawRound);
-    if (!Number.isInteger(round) || round < 1 || round > 999) throw new Error("撤回的对话轮次非法");
-    this.host.broadcast({ type: "task.round_recalled", taskId, round, timestamp: Date.now() });
+  private async recallTaskRound(params: TaskRpcContext["params"]) {
+    const { task, taskId, round, boundary } = requireTaskTurn(params);
+    const active = this.tasks.state.activeTasks.get(taskId);
+    if (active) {
+      if (params.stopRunning !== true || params.expectedRound !== task.round ||
+          params.attemptId !== active.attemptId) throw new Error("请先停止当前轮次");
+      this.tasks.lifecycle.abortTaskRound(taskId, "task-recalled");
+      for (let i = 0; i < 100 && this.tasks.state.activeTasks.get(taskId) === active; i++) await delay(50);
+    }
+    if (this.tasks.state.isBusy(taskId)) throw new Error("任务尚未停止，请稍后重试");
+    const { event, seq } = commitTaskTurn(params, boundary, current =>
+      daemonDb.recallTaskTurn(taskId, round, current.task.round, boundary, current.last));
+    this.tasks.dag.clearCollaborators(taskId);
+    modelPool.clearContextSummaries();
+    historySync.poke();
+    this.host.broadcast(event, seq);
+    this.host.scheduleRowsChanged(taskId);
     return { taskId, round };
   }
 
@@ -58,53 +103,35 @@ export class TaskQueries {
         return;
       }
       const desktopReview = params.includeBotReview === true && !remote;
-      const execution = daemonDb.getTaskRound(row.id, row.round);
-      const { attachmentIdsJson, extraRootsJson, ...rest } = row;
       reply({
-        ...rest,
-        ...(desktopReview && { returnAttemptId: currentReturnAttempt(row) }),
-        requirePlanApproval: Boolean(row.requirePlanApproval),
-        attachmentIds: attachmentIdsJson ? (JSON.parse(attachmentIdsJson) as string[]) : [],
-        extraRoots: extraRootsJson ? (JSON.parse(extraRootsJson) as string[]) : [],
-        modelChoice: execution?.modelChoice,
-        modelName: execution?.modelSelection?.displayName,
-        modelSource: execution?.modelSelection?.source
+        ...taskSummary(row),
+        ...(desktopReview && { returnAttemptId: currentReturnAttempt(row) })
       });
     },
-    "task.list": ({ params, remote, mobileReviewRows, reply }) => {
+    "task.list": ({ params, remote, connection, mobileReviewRows, reply }) => {
       const includeReviews = params.includeBotReview === true && !params.archived;
       const desktopReview = includeReviews && !remote;
       const limit = Number(params.limit || 50);
+      // 先按会话范围过滤，再按最近活动时间截取列表。
       const includeGroupTasks = params.includeGroupTasks === true;
-      const rawRows = (params.archived ? daemonDb.listArchivedTasks(limit) : daemonDb.listTasks(limit)) as (TaskRow & {
-        attachmentIdsJson?: string | null;
-      })[];
-      // 群聊派活任务归属群聊内「任务会话框」展示，默认不混入项目主会话列表
-      const rows = includeGroupTasks ? rawRows : rawRows.filter((r) => !r.groupId);
+      const policy = remote ? new RemotePolicy() : undefined;
+      const list = params.archived ? daemonDb.listArchivedTasks : daemonDb.listTasks;
+      const rows = list(limit, includeGroupTasks,
+        policy ? row => !policy.taskDenial(row) : undefined);
       const reviews = includeReviews ? mobileReviewRows?.(rows,
-        rawRows.length >= limit ? params.reviewLimit : undefined) : undefined;
-      const tasks = rows.map((r) => {
-        const execution = daemonDb.getTaskRound(r.id, r.round);
-        const { attachmentIdsJson, extraRootsJson, ...rest } = r;
-        return {
-          ...rest,
-          ...(reviews && { botReview: reviews.get(r.id) }),
-          ...(desktopReview && { returnAttemptId: currentReturnAttempt(r) }),
-          requirePlanApproval: Boolean(r.requirePlanApproval),
-          attachmentIds: attachmentIdsJson ? (JSON.parse(attachmentIdsJson) as string[]) : [],
-          extraRoots: extraRootsJson ? (JSON.parse(extraRootsJson) as string[]) : [],
-          modelChoice: execution?.modelChoice,
-          modelName: execution?.modelSelection?.displayName,
-          modelSource: execution?.modelSelection?.source
-        };
-      });
+        rows.length >= limit ? params.reviewLimit : undefined) : undefined;
+      const tasks = rows.map(r => ({
+        ...taskSummary(r),
+        ...(reviews && { botReview: reviews.get(r.id) }),
+        ...(desktopReview && { returnAttemptId: currentReturnAttempt(r) })
+      }));
       if (params.acceptRowDelta === true) {
         // 远控「快照 + 行增量」：不带该标志的旧客户端（桌面端 / CLI / 旧移动端）仍拿数组
         const result = buildTaskListSync({
           scope: params.archived ? "archived" : "active",
           rows: tasks,
           afterSnapshotId: typeof params.afterSnapshotId === "string" ? params.afterSnapshotId : undefined,
-          store: this.host.taskSnapshots,
+          store: policy ? this.snapshots(connection, policy) : this.host.taskSnapshots,
           now: Date.now()
         });
         reply(result);
@@ -126,8 +153,8 @@ export class TaskQueries {
       this.host.broadcast({ type: "task.renamed", taskId, title });
       reply({ taskId, title });
     },
-    "task.recallTurn": ({ params, reply }) => {
-      const result = this.recallTaskRound(String(params.taskId || ""), params.round);
+    "task.recallTurn": async ({ params, reply }) => {
+      const result = await this.recallTaskRound(params);
       this.host.emit({ type: "memory.updated" });
       reply(result);
     },
@@ -145,6 +172,9 @@ export class TaskQueries {
       reply({ taskId, requirePlanApproval: required });
     },
     "task.events": ({ params, remote, reply }) => {
+      const policy = remote ? new RemotePolicy() : undefined;
+      const visible = ({ event, taskId }: { event: Record<string, unknown>; taskId: string }) =>
+        !policy || policy.taskEvent(event, taskId);
       // 移动端首屏 / 向前翻页：显式 tail 时返回最近一页；旧客户端仍走 sinceSeq 升序补拉
       if (params.tail !== undefined || params.beforeSeq !== undefined) {
         const taskId = String(params.taskId || "");
@@ -155,7 +185,7 @@ export class TaskQueries {
           limit: Number(params.limit || 200)
         });
         const result = remote
-          ? { ...page, events: page.events.filter(({ event }) => event.type !== "task.artifact_created") }
+          ? { ...page, events: page.events.filter(visible) }
           : page;
         reply({ ...result, checkpoint: readCheckpoint(taskId) });
         return;
@@ -168,8 +198,12 @@ export class TaskQueries {
       });
       reply({
         ...page,
+        // A global replay can end with an entirely recalled tail. Only advance
+        // over it after exhausting the durable page in this same synchronous read.
+        nextSinceSeq: remote && !params.taskId && !page.hasMore
+          ? Math.max(page.nextSinceSeq, daemonDb.getMaxTaskEventSeq()) : page.nextSinceSeq,
         checkpoint: params.taskId ? readCheckpoint(String(params.taskId)) : undefined,
-        events: remote ? page.events.filter(({ event }) => event.type !== "task.artifact_created") : page.events
+        events: remote ? page.events.filter(visible) : page.events
       });
     }
   };

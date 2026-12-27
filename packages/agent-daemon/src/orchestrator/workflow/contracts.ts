@@ -56,7 +56,7 @@ export interface DagEngineHooks {
   onNodeProgress?: (taskId: string, signal: AbortSignal | undefined, nodes: Iterable<RuntimeDagNode>) => void;
   broadcast: (event: Record<string, unknown>) => void;
   getCollaboratorOwner?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;
-  getBotMcpSession?: (taskId: string, signal: AbortSignal) => NodeToolSession | undefined;
+  getBotMcpSession?: (taskId: string, signal: AbortSignal, expertId: string) => NodeToolSession | undefined;
   getDelegationAttempt?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;
   delegationMaySteer?: (taskId: string, signal: AbortSignal | undefined) => boolean;
   registerDelegation?: (taskId: string, signal: AbortSignal | undefined, swarm: EphemeralAgentSwarm) => (() => void) | undefined;

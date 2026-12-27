@@ -98,6 +98,13 @@ type VerifiedCommit = ReturnType<typeof inspectWorktreeCommit>;
 
 function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: VerifiedCommit) {
   const { id: taskId, round } = task;
+  // A text-only exit cannot satisfy a requested code delivery. Recheck here so
+  // that normal completion and recovery apply the same gate before releasing dependants.
+  if (task.groupId && intent.status === "completed" && boardFor(task)?.planKind === "edit" &&
+      (!committed?.hasChanges || committed.commitSha === task.baseRef)) {
+    intent = { ...intent, status: "failed", evidence: undefined, continueNext: false,
+      error: "本步骤要求修改文件，但未取得相对于任务基线的新提交。已停止后续派发。" };
+  }
   const { status, error, input, evidence } = intent;
   return db.db.transaction(() => {
     const claim = db.db.prepare(`UPDATE task_attempts SET status = ?, updated_at = ?

@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { initializeMemory } from "../../memory/storage/schema.js";
 import { PluginRegistryStore } from "../../plugin-registry/store.js";
+import { communicationTables, historyTables } from "./communication.js";
 import { executionTables } from "./execution.js";
 import { usageTables, toolCallTables, migrateUsage } from "./usage.js";
 import { modelTables, migrateModels } from "./models.js";
@@ -28,7 +29,7 @@ import { initializeProjectConversations } from "./project-conversations.js";
 /** Called inside one transaction. Legacy tables need their new columns before related indexes and backfills. */
 export function initializeSchema(db: Database.Database, homeDir: string) {
   db.exec([
-    executionTables, usageTables, modelTables, taskTables,
+    communicationTables, executionTables, usageTables, modelTables, taskTables,
     authTables, jobTables, projectTables, attachmentTables,
     pluginTables, chatTables, botTables, groupTables,
     boardTables, followUpTables, toolCallTables, workerTables,
@@ -60,6 +61,7 @@ export function initializeSchema(db: Database.Database, homeDir: string) {
   migrateWebhooks(db);
   backfillBotProfiles(db, homeDir, botCols);
   migrateMailbox(db);
+  db.exec(historyTables);
 
   // The plugin registry creates its tables on this same connection.
   return new PluginRegistryStore(db);

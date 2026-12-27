@@ -1,3 +1,5 @@
+import { bundlePluginRuntime } from "./plugin-runtime.mjs";
+import os from "node:os";
 import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -64,10 +66,24 @@ function compileOne(triple) {
   const ext = triple.includes("windows") ? ".exe" : "";
   const outputFile = path.join(binDir, `agent-daemon-${triple}${ext}`);
   console.log(`📦 正在为目标平台 [${triple}] 编译单文件 Sidecar: ${outputFile}`);
-  execSync(
-    `bun build ${entry} ${pdfWorkerEntry} --compile --target=${bunTarget} --outfile "${outputFile}"`,
-    { stdio: "inherit" }
-  );
+  bundlePluginRuntime(triple, binDir);
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-engine-build-"));
+  try {
+    const adapter = path.join(staging, "dsh.mjs");
+    execFileSync("bun", ["build", "../../packages/agent-daemon/src/dsh/child-entry.ts",
+      "--target=node", "--format=esm", "--outfile", adapter], { stdio: "inherit" });
+    // Keep this JS payload inside the signed binary on every target, including Windows.
+    const ragModel = path.resolve("../../packages/agent-daemon/models/blink.bin");
+    fs.writeFileSync(path.join(staging, "adapter.ts"),
+      'import model from ' + JSON.stringify(ragModel) + ' with { type: "file" };\n' +
+      "globalThis.__ociraRagModel = model; globalThis.__ociraPluginNode = true; globalThis.__ociraDshAdapter = " +
+      JSON.stringify(fs.readFileSync(adapter, "utf8")) + ";");
+    const boot = path.join(staging, "boot.ts");
+    fs.writeFileSync(boot, 'import "./adapter.ts"; import ' + JSON.stringify(path.resolve(entry)) + ';');
+    execFileSync("bun", ["build", boot, pdfWorkerEntry, "--compile", "--target=" + bunTarget, "--outfile", outputFile], { stdio: "inherit" });
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
   // Cross-built binaries cannot always run on the build host. Check the Mach-O slice before packaging.
   if (process.platform === "darwin" && triple.endsWith("-apple-darwin")) {
     const arch = triple.startsWith("aarch64-") ? "arm64" : "x86_64";
@@ -89,6 +105,9 @@ if (targetTriple === "universal-apple-darwin") {
   const x64 = compileOne("x86_64-apple-darwin");
   const universal = path.join(binDir, "agent-daemon-universal-apple-darwin");
   execSync(`lipo -create -output "${universal}" "${arm64}" "${x64}"`, { stdio: "inherit" });
+  const runtime = path.join(binDir, "ocira-plugin-node-");
+  execFileSync("lipo", ["-create", runtime + "aarch64-apple-darwin", runtime + "x86_64-apple-darwin",
+    "-output", runtime + targetTriple], { stdio: "inherit" });
   console.log(`✅ 已合并通用二进制: ${universal}`);
 } else {
   compileOne(targetTriple);

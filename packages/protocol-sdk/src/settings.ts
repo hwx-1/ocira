@@ -207,7 +207,11 @@ export const EngineSettingsSchema = z.object({
     allowApprovals: z.boolean().default(true),
     /** 只允许确认或退回一份 Bot 结果。下发任务、审批和应用改动仍各自受控。 */
     allowBotReview: z.boolean().default(false),
-    /** 开放给远端的工作区（留空 = 全部已注册项目） */
+    /** 群聊必须单独授权，已有配对升级时不自动扩权。 */
+    allowGroupRead: z.boolean().default(false),
+    allowGroupDispatch: z.boolean().default(false),
+    allowGroupDecisions: z.boolean().default(false),
+    /** 项目数据的读写范围。留空不按目录过滤。 */
     allowedProjects: z.array(z.string()).default([]),
     /** 允许远端镜像交互终端并（凭输入租约）写入 */
     allowTerminal: z.boolean().default(true),

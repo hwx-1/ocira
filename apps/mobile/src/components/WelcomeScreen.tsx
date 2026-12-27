@@ -43,7 +43,7 @@ export function WelcomeScreen({ time, reduced, onReady }: {
     >
       {WELCOME_LETTERING.map((line, index) => {
         const step = WELCOME_STEPS[index];
-        const id = `orica-welcome-${index}`;
+        const id = `ocira-welcome-${index}`;
         const brush = {
           fill: "none",
           stroke: `url(#${id})`,

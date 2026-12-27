@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { availableDefault, projectModelKey, readModelChoices, taskPickerChoice, withChoice } from "./model-preferences";
+import { availableDefault, projectModelKey, readModelChoices, taskPickerChoice, taskPickerDisplay, withChoice } from "./model-preferences";
 import { taskRouteRequest } from "./task-models";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -41,6 +41,11 @@ it("resolves inherited logical and physical IDs and skips missing, offline and p
     { id: "pending:setup", available: true }
   ] as import("@myagent/protocol-sdk").TaskModelOption[];
   expect(availableDefault("task", "route", directory)).toBe("route");
+  expect(taskPickerDisplay("", false, "model", directory)).toBe("route");
+  expect(taskPickerDisplay("", false, "route", directory)).toBe("route");
+  expect(taskPickerDisplay("", true, "model", directory)).toBe("");
+  expect(taskPickerDisplay("custom", true, "model", directory)).toBe("custom");
+  expect(taskPickerDisplay("", false, "missing", directory)).toBe("missing");
   expect(availableDefault("chat", "model", directory)).toBe("model");
   expect(availableDefault("task", "model", directory)).toBe("");
   expect(availableDefault("chat", "disabled", directory)).toBe("");

@@ -1,17 +1,18 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronRight, Copy, Download, FileText, Loader2, Pencil, Plus, Power, RefreshCw, RotateCcw, Search, Shapes, Trash2, Upload, UsersRound, X } from "lucide-react";
+import { ArrowLeft, Check, CircleCheck, Ellipsis, ShieldCheck, SlidersHorizontal, UserPlus, ChevronRight, Copy, Download, FileText, Loader2, Pencil, Plus, Power, RefreshCw, RotateCcw, Search, Shapes, Trash2, Upload, UsersRound, X } from "lucide-react";
 import { EXPERT_DOMAINS, type BotInfo, type ExpertConfig, type ExpertExportFile, type ExpertImportResult } from "@myagent/protocol-sdk";
 import { useI18n } from "../lib/i18n";
 import { readBotExpert } from "../lib/bot-identity";
 import { useDialogFocus } from "../lib/dialog-focus";
 import {
   DEFAULT_EXPERT_FILTERS, expertDraft, expertSaveInput, filterExpertLibrary, selectExpertByOffset,
-  type ExpertDraft, type ExpertFilters
+  type ExpertDraft, type ExpertFilters, type ExpertSaveIssue
 } from "../lib/expert-editor";
 import { readExpertPackage, saveExpertPackage } from "../lib/expert-package";
 import { groupExpertsByDomain } from "../lib/expert-groups";
 import { Button, Select } from "./settings/primitives";
-import { TeamNavigation } from "./TeamNavigation";
+import { BotAvatar } from "./BotAvatar";
+import { TeamDialog, TeamNavigation, TeamPopover } from "./TeamNavigation";
 import { ExpertEditor } from "./ExpertEditor";
 
 export interface ExpertsPanelProps {
@@ -29,12 +30,12 @@ export interface ExpertsPanelProps {
 }
 
 type Editor = { original?: ExpertConfig; initial: ExpertDraft; draft: ExpertDraft };
-type Confirm = { op: "discard" | "close" } | { op: "delete" | "reset"; expert: ExpertConfig };
+type Confirm = { op: "discard" | "close" } | { op: "delete" | "reset" | "disable"; expert: ExpertConfig };
 type Action = "refresh" | "save" | "toggle" | "duplicate" | "reset" | "delete" | "export" | "pick" | "import";
 
-const ICON = "oc-button oc-button--icon oc-button--compact";
+const ICON = "oc-button oc-button--icon";
 const LABEL = "m-0 text-[12px] font-semibold text-fg";
-const META = "m-0 text-[11.5px] leading-relaxed text-fg-muted";
+const META = "m-0 text-[13px] leading-relaxed text-fg-muted";
 
 export function ExpertsPanel({
   initialExpertId, onShowMembers, onPrefill, members, experts, connected = true, onClose, onRefresh, onSave, onDelete, onSetEnabled, onDuplicate, onResetBuiltin, onExport, onImport
@@ -52,8 +53,10 @@ export function ExpertsPanel({
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [importFiles, setImportFiles] = useState<ExpertExportFile[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [issue, setIssue] = useState<ExpertSaveIssue | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [promptOpen, setPromptOpen] = useState(false);
+  const [editSection, setEditSection] = useState<"basic" | "permissions">("basic");
+  const [scope, setScope] = useState<"current" | "all" | null>(null);
   const busyRef = useRef(false);
   const mounted = useRef(true);
   const search = useRef<HTMLInputElement>(null);
@@ -63,7 +66,7 @@ export function ExpertsPanel({
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const labelledBy = useId();
   const detailId = useId();
-  const modalIsLocked = pending !== null || confirm !== null || importFiles !== null;
+  const modalIsLocked = pending !== null || scope !== null || confirm !== null || importFiles !== null;
   const inconsistentDraft = editor ? JSON.stringify(editor.initial) !== JSON.stringify(editor.draft) : false;
   const disabled = !connected || modalIsLocked;
   const visible = useMemo(() => filterExpertLibrary(experts, filters), [experts, filters]);
@@ -72,11 +75,12 @@ export function ExpertsPanel({
   const selectedId = requested && orderedIds.includes(requested) ? requested : orderedIds[0] ?? null;
   const selected = visible.find(expert => expert.id === selectedId);
   const linkedMembers = members?.filter(bot => readBotExpert(bot).expertId === selectedId) ?? [];
-  const enabledCount = experts.filter(expert => expert.enabled).length;
+  const filtered = filters.source !== "all" || filters.state !== "all" || filters.domain !== "all";
   const editorTitle = editor?.original ? t("expertLibrary.editTitle", { name: editor.original.name }) : t("expertLibrary.create");
 
   const handleClose = () => {
     if (busyRef.current) return;
+    if (scope) { setScope(null); return; }
     if (confirm) { setConfirm(null); return; }
     if (importFiles) { setImportFiles(null); return; }
     if (inconsistentDraft) setConfirm({ op: "close" });
@@ -85,11 +89,11 @@ export function ExpertsPanel({
   const dialogRef = useDialogFocus({ onClose: handleClose, initialFocus: initialExpertId ? "[data-expert-heading]" : "input[type=search]" });
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
-    if (editor) rightPane.current?.querySelector<HTMLElement>("[data-expert-editor-name]")?.focus({ preventScroll: true });
+    if (editor && editSection === "basic") rightPane.current?.querySelector<HTMLElement>("[data-expert-editor-name]")?.focus({ preventScroll: true });
     if (rightPane.current) rightPane.current.scrollTop = 0;
-  }, [editor?.original?.id, Boolean(editor), selectedId]);
+  }, [editor?.original?.id, Boolean(editor), selectedId, editSection]);
   useEffect(() => { if (confirm) confirmCancel.current?.focus(); }, [confirm]);
-  useEffect(() => { setPromptOpen(false); }, [selectedId]);
+
 
   function pick(id: string) {
     setRequested(id);
@@ -100,6 +104,8 @@ export function ExpertsPanel({
   function clearFilters() { setFilters(DEFAULT_EXPERT_FILTERS); }
   function beginEdit(expert?: ExpertConfig) {
     const initial = expertDraft(expert);
+    setIssue(null);
+    setEditSection("basic");
     setEditor({ original: expert, initial, draft: initial });
     setMobileDetail(true);
     setError(null);
@@ -138,7 +144,13 @@ export function ExpertsPanel({
   const save = () => {
     if (!editor) return;
     const result = expertSaveInput(editor.draft, editor.original, new Set(experts.map(expert => expert.id)));
-    if ("issue" in result) { setError(t(`expertLibrary.invalid.${result.issue}`)); return; }
+    if ("issue" in result) {
+      setIssue(result.issue);
+      setEditSection(result.issue === "temperature" ? "permissions" : "basic");
+      setError(t(`expertLibrary.invalid.${result.issue}`));
+      requestAnimationFrame(() => rightPane.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
+      return;
+    }
     return run("save", async () => {
       const saved = await onSave(result.input);
       if (!mounted.current) return;
@@ -178,6 +190,11 @@ export function ExpertsPanel({
     });
   };
 
+  const toggle = (expert: ExpertConfig) => run("toggle", async () => {
+    await onSetEnabled(expert.id, !expert.enabled);
+    if (mounted.current) setNotice(t(expert.enabled ? "expertLibrary.turnedOff" : "expertLibrary.turnedOn", { name: expert.name }));
+  });
+
   const confirmAction = () => {
     if (!confirm || busyRef.current) return;
     const item = confirm;
@@ -185,6 +202,7 @@ export function ExpertsPanel({
     if (item.op === "close") { onClose(); return; }
     if (item.op === "discard") { endEdit(); return; }
     if (!("expert" in item)) return;
+    if (item.op === "disable") { void toggle(item.expert); return; }
     void run(item.op, async () => {
       if (item.op === "reset") {
         const saved = await onResetBuiltin(item.expert.id);
@@ -210,29 +228,38 @@ export function ExpertsPanel({
   return <div className="oc-dialog-backdrop fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-5" role="presentation"
     onMouseDown={event => { if (event.target === event.currentTarget) handleClose(); }}>
     <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={labelledBy} data-experts-panel
-      className="oc-dialog-surface flex h-[min(680px,calc(100dvh-2rem))] w-[960px] max-w-full flex-col overflow-hidden">
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-3 sm:px-5">
-        <div className="flex min-w-[128px] flex-1 items-center gap-2.5">
-          <HeaderIcon size={20} className="shrink-0 text-fg-muted" aria-hidden />
-          <div className="min-w-0">
-            <h2 id={labelledBy} className="m-0 truncate text-[17px] font-semibold tracking-[-0.02em] text-fg">{t(onShowMembers ? "nav.experts" : "expertLibrary.title")}</h2>
-            <p className={META}>{t("expertLibrary.count", { enabled: enabledCount, total: experts.length })}</p>
+      className={`oc-dialog-surface team-window ${editor ? "team-settings" : ""}`}>
+      <header className="team-bar">
+        {editor ? <>
+          <button type="button" className={ICON} aria-label={t("expertLibrary.backToDetails")} disabled={Boolean(pending)} onClick={backFromEditor}><ArrowLeft size={18} /></button>
+          <h2 id={labelledBy} className="min-w-0 truncate">{editorTitle}</h2>
+        </> : <>
+          <div className="team-title">
+            <HeaderIcon size={21} aria-hidden /><h2 id={labelledBy}>{t(onShowMembers ? "nav.experts" : "expertLibrary.title")}</h2>
           </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-1">
-          <button type="button" aria-label={t("common.refresh")} title={t("common.refresh")} className={ICON}
-            disabled={disabled || Boolean(editor)} onClick={() => void run("refresh", async () => { await onRefresh(); })}>
-            {pending === "refresh" ? <Loader2 size={14} className="motion-safe:animate-spin" /> : <RefreshCw size={14} />}
-          </button>
-          <button type="button" aria-label={t("expertLibrary.import")} title={t("expertLibrary.import")} className={ICON}
-            disabled={disabled || Boolean(editor)} onClick={() => file.current?.click()}><Upload size={15} /></button>
-          <button type="button" aria-label={t("expertLibrary.exportAll")} title={t("expertLibrary.exportAll")} className={ICON}
-            disabled={disabled || Boolean(editor) || !experts.length} onClick={() => void exportFiles()}><Download size={15} /></button>
-          <Button variant="primary" disabled={disabled || Boolean(editor)} onClick={() => beginEdit()}>
-            <Plus size={14} aria-hidden /> {t("expertLibrary.create")}
-          </Button>
+          {onShowMembers && <TeamNavigation templates members={members?.length ?? 0} roles={experts.length}
+            disabled={modalIsLocked} onSwitch={() => onShowMembers()} />}
+        </>}
+        <div className="team-actions">
+          {!editor && <>
+            <button type="button" aria-label={t("common.refresh")} title={t("common.refresh")} className={ICON}
+              disabled={disabled} onClick={() => void run("refresh", async () => { await onRefresh(); })}>
+              {pending === "refresh" ? <Loader2 size={15} className="motion-safe:animate-spin" /> : <RefreshCw size={15} />}
+            </button>
+            <TeamPopover label={t("team.transfer")} trigger={<Ellipsis size={17} />}>
+              <button type="button" aria-label={t("expertLibrary.import")} disabled={disabled} onClick={() => file.current?.click()}>
+                <Upload size={15} />{t("expertLibrary.import")}
+              </button>
+              <button type="button" disabled={disabled || !experts.length} onClick={() => setScope("all")}>
+                <Download size={15} />{t("expertLibrary.exportAll")}
+              </button>
+            </TeamPopover>
+            <Button variant="primary" disabled={disabled} onClick={() => beginEdit()}>
+              <Plus size={14} aria-hidden />{t("expertLibrary.create")}
+            </Button>
+          </>}
           <button type="button" aria-label={t("common.close")} title={t("common.close")} className={ICON}
-            disabled={pending !== null} onClick={handleClose}><X size={16} /></button>
+            disabled={pending !== null} onClick={handleClose}><X size={17} /></button>
         </div>
         <input ref={file} hidden type="file" multiple accept=".md,.json,text/markdown,application/json" aria-label={t("expertLibrary.import")}
           onChange={event => {
@@ -242,17 +269,20 @@ export function ExpertsPanel({
           }} />
       </header>
 
-      {onShowMembers && <TeamNavigation templates disabled={modalIsLocked || Boolean(editor)} onSwitch={() => onShowMembers()} />}
-      {!connected && <p className="m-0 px-4 pb-1 text-xs text-amber sm:px-5" role="status">{t("expertLibrary.offline")}</p>}
-      {notice && <p className="m-0 px-4 pb-1 text-xs text-green sm:px-5" role="status">{notice}</p>}
-      {error && <p className="m-0 max-h-24 overflow-auto whitespace-pre-wrap break-words px-4 pb-1 text-xs text-red sm:px-5" role="alert">{error}</p>}
+      {!connected && <p className="m-0 px-4 py-2 text-xs text-amber sm:px-5" role="status">{t("expertLibrary.offline")}</p>}
+      {notice && <p className="m-0 px-4 py-2 text-xs text-green sm:px-5" role="status">{notice}</p>}
+      {error && !importFiles && <p className="m-0 max-h-24 overflow-auto whitespace-pre-wrap break-words px-4 py-2 text-xs text-red sm:px-5" role="alert">{error}</p>}
 
       <div className="relative flex min-h-0 min-w-0 flex-1">
-      <section aria-label={t("expertLibrary.results")}
-        className={`min-h-0 w-full shrink-0 flex-col bg-subtle/50 min-[670px]:flex min-[670px]:w-[264px] ${mobileDetail ? "hidden" : "flex"}`}
-        inert={modalIsLocked || Boolean(editor)}>
-        <div className="grid shrink-0 gap-1.5 px-3.5 pt-2 pb-2">
-          <label className="oc-field flex items-center gap-2 px-2.5 py-1.5 text-xs">
+      {editor ? <nav className="team-rail flex gap-1 px-3 py-5 max-[669px]:hidden" aria-label={editorTitle}>
+        {(["basic", "permissions"] as const).map(key => <button type="button" key={key} className="team-row"
+          aria-current={key === editSection ? "page" : undefined} onClick={() => setEditSection(key)}>
+          {key === "basic" ? <FileText size={16} /> : <SlidersHorizontal size={16} />}{t(`team.${key}`)}
+        </button>)}
+      </nav> : <section aria-label={t("expertLibrary.results")}
+        className={`team-rail ${mobileDetail ? "hidden" : "flex"}`} inert={modalIsLocked}>
+        <div className="team-search">
+          <label className="oc-field">
             <Search size={13} className="shrink-0 text-fg-muted" aria-hidden />
             <input ref={search} type="search" aria-label={t("expertLibrary.search")} placeholder={t("expertLibrary.searchPlaceholder")}
               className="oc-field-inner w-full min-w-0 text-xs" value={filters.query} onChange={event => setFilter("query", event.target.value)}
@@ -262,7 +292,11 @@ export function ExpertsPanel({
                 rowRefs.current.get(selectedId)?.focus();
               }} />
           </label>
-          <div className="grid grid-cols-3 gap-1.5">
+          <TeamPopover label={t("team.filter")} trigger={<SlidersHorizontal size={16} />}
+            className={`${ICON} ${filtered ? "bg-active" : ""}`}>
+          <div className="grid w-[196px] gap-2 p-2">
+            <strong>{t("team.filter")}</strong>
+            <span className="text-xs text-fg-muted">{t("expertLibrary.count", { enabled: visible.filter(item => item.enabled).length, total: visible.length })}</span>
             <Select label={t("expertLibrary.domain")} value={filters.domain}
               onChange={value => setFilter("domain", value as ExpertFilters["domain"])}
               className="w-full min-w-0 px-1" options={[["all", t("expertLibrary.allDomains")],
@@ -275,17 +309,22 @@ export function ExpertsPanel({
               onChange={value => setFilter("state", value as ExpertFilters["state"])}
               className="w-full min-w-0 px-1" options={[["all", t("expertLibrary.allStates")],
                 ["enabled", t("expertLibrary.enabled")], ["disabled", t("expertLibrary.disabled")]]} />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button type="button" className="team-link" data-keep-open onClick={clearFilters}>{t("expertLibrary.clearFilters")}</button>
+              <button type="button" className="oc-button oc-button--primary">{t("team.apply")} ({visible.length})</button>
+            </div>
           </div>
+          </TeamPopover>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
-          {groups.length ? groups.map(group => <section key={group.domain} aria-label={t(`expertLibrary.domain.${group.domain}`)} className="pt-2">
-            <h3 className="m-0 flex items-center justify-between px-2 pb-1 text-[11px] font-semibold text-fg-muted">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+          {groups.length ? groups.map(group => <section key={group.domain} aria-label={t(`expertLibrary.domain.${group.domain}`)} className="mb-2">
+            <h3 className="team-group">
               {t(`expertLibrary.domain.${group.domain}`)}<span className="font-normal tabular-nums">{group.experts.length}</span>
             </h3>
             {group.experts.map(expert => <button key={expert.id} ref={node => { if (node) rowRefs.current.set(expert.id, node); else rowRefs.current.delete(expert.id); }}
               type="button" data-expert-select={expert.id} aria-controls={detailId}
               aria-current={selectedId === expert.id ? "true" : undefined}
-              className={`flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left ${selectedId === expert.id ? "bg-active" : "hover:bg-hover"}`}
+              className="team-row mb-0.5" title={`${expert.name} · ${sourceLabel(expert)}`}
               onClick={() => pick(expert.id)}
               onKeyDown={event => {
                 const id = selectExpertByOffset(orderedIds, expert.id, event.key);
@@ -294,14 +333,10 @@ export function ExpertsPanel({
                 setRequested(id);
                 rowRefs.current.get(id)?.focus();
               }}>
-              <span className={`size-1.5 shrink-0 rounded-full ${expert.enabled ? "bg-green" : "bg-fg-faint"}`} aria-label={t(expert.enabled ? "expertLibrary.enabled" : "expertLibrary.disabled")} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12.5px] font-medium text-fg">{expert.name}</span>
-                <span className="block truncate text-[10.5px] text-fg-muted">
-                  {sourceLabel(expert)}{!expert.enabled ? ` · ${t("expertLibrary.disabled")}` : ""}
-                </span>
-              </span>
-              <ChevronRight size={13} className="shrink-0 text-fg-faint" aria-hidden />
+              <span className="min-w-0 flex-1 truncate">{expert.name}</span>
+              {!expert.enabled ? <small className="text-fg-muted">{t("expertLibrary.disabled")}</small> :
+                expert.source !== "builtin" && <small className="text-fg-muted">{sourceLabel(expert)}</small>}
+              {expert.id === selectedId && <Check size={14} aria-hidden />}
             </button>)}
           </section>) : <div className="px-2 py-5 text-xs text-fg-muted">
             {t(experts.length ? "expertLibrary.noMatches" : "expertLibrary.empty")}
@@ -310,169 +345,209 @@ export function ExpertsPanel({
             </button>}
           </div>}
         </div>
-      </section>
+      </section>}
 
       <section id={detailId} aria-label={t("expertLibrary.details")} className={`min-h-0 min-w-0 flex-1 flex-col min-[670px]:flex ${mobileDetail ? "flex" : "hidden"}`}
         inert={modalIsLocked}>
-        <div className="shrink-0 px-3 pt-1 min-[670px]:hidden">
-          <button type="button" className="oc-button oc-button--compact" onClick={() => editor ? backFromEditor() : setMobileDetail(false)}>
-            <ArrowLeft size={13} aria-hidden />{t(editor ? "expertLibrary.backToDetails" : "expertLibrary.backToList")}
+        {editor ? <nav className="team-tabs shrink-0 px-4 min-[670px]:hidden!">
+          {(["basic","permissions"] as const).map(key => <button key={key} type="button" aria-current={editSection === key ? "page" : undefined}
+            onClick={() => setEditSection(key)}>{t(`team.${key}`)}</button>)}
+        </nav> : <div className="shrink-0 px-3 pt-2 min-[670px]:hidden">
+          <button type="button" className="oc-button oc-button--compact" onClick={() => setMobileDetail(false)}>
+            <ArrowLeft size={13} aria-hidden />{t("expertLibrary.backToList")}
           </button>
-        </div>
-        <article ref={rightPane} className="min-h-0 flex-1 overflow-y-auto px-4 pt-2 pb-5 sm:px-6">
-          {editor ? <>
-            <h3 className="m-0 mb-3 text-base font-semibold text-fg">{editorTitle}</h3>
-            <ExpertEditor draft={editor.draft} isNew={!editor.original} disabled={!connected || pending !== null}
-              onChange={draft => setEditor(previous => previous ? { ...previous, draft } : previous)} />
-          </> : selected ? <>
-            <ExpertDetail expert={selected} promptOpen={promptOpen} setPromptOpen={setPromptOpen}
-              sourceLabel={sourceLabel(selected)} />
-            {onShowMembers && <section className="mt-4 space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className={LABEL}>{t("team.linked")}</h4>
-                {onPrefill && <Button disabled={disabled || !selected.enabled}
-                  onClick={() => onPrefill(selected.name, selected.description)}>
-                  <Plus size={13} aria-hidden />{t("team.prefill")}
-                </Button>}
-              </div>
-              {linkedMembers.length ? <div className="flex flex-wrap gap-1.5">{linkedMembers.map(bot =>
-                <button type="button" key={bot.id} onClick={() => onShowMembers(bot.id)}
-                  className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg bg-subtle px-2 py-1 text-xs text-fg hover:bg-hover">
-                  <span className="truncate">{bot.name}</span><ChevronRight size={12} aria-hidden />
-                </button>)}</div> : <p className={META}>{t("team.noLinks")}</p>}
-            </section>}
-          </> : (
-            <div className="flex min-h-48 flex-col items-center justify-center gap-2 text-center text-xs text-fg-muted">
-              <Shapes size={22} aria-hidden />{t("expertLibrary.selectExpert")}
-            </div>
-          )}
+        </div>}
+        <article ref={rightPane} className="min-h-0 flex-1 overflow-y-auto">
+          {editor ? <div className="team-content pb-6!">
+            <h3 className="m-0 mb-5 text-xl font-semibold">{t(`team.${editSection}`)}</h3>
+            <ExpertEditor draft={editor.draft} issue={issue} section={editSection} isNew={!editor.original} disabled={!connected || pending !== null}
+              onChange={draft => { setIssue(null); setError(null); setEditor(previous => previous ? { ...previous, draft } : previous); }} />
+          </div> : selected ? <ExpertDetail key={selected.id} expert={selected} sourceLabel={sourceLabel(selected)}
+            members={linkedMembers} onShowMembers={onShowMembers} onPrefill={onPrefill} disabled={disabled}
+            actions={<div className="team-actions">
+              <button type="button" data-expert-detail-edit className="oc-button"
+                disabled={disabled} onClick={() => canEdit ? beginEdit(selected) : void duplicate(selected, true)}>
+                {pending === "duplicate" ? <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden />
+                  : canEdit ? <Pencil size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
+                {t(canEdit ? "expertLibrary.edit" : "expertLibrary.copyToEdit")}
+              </button>
+              <TeamPopover label={t("team.options")} className={`${ICON} oc-button--subtle`} trigger={<Ellipsis size={17} />}>
+                {canEdit && <button type="button" disabled={disabled} onClick={() => void duplicate(selected, false)}>
+                  <Copy size={15} />{t("expertLibrary.duplicate")}</button>}
+                <button type="button" disabled={disabled} onClick={() => setScope("current")}>
+                  <Download size={15} />{t("expertLibrary.exportOne")}</button>
+                <button type="button" disabled={disabled || (!selected.enabled && selected.disabledBy.includes("plugin"))}
+                  onClick={() => selected.enabled ? setConfirm({ op: "disable", expert: selected }) : void toggle(selected)}>
+                  <Power size={15} />{t(selected.enabled ? "expertLibrary.disableAction" : "expertLibrary.enableAction")}</button>
+                {selected.source === "builtin" && selected.modified && <button type="button" disabled={disabled}
+                  onClick={() => setConfirm({ op: "reset", expert: selected })}><RotateCcw size={15} />{t("expertLibrary.reset")}</button>}
+                {selected.source === "custom" && canEdit && <button type="button" className="text-red" disabled={disabled}
+                  onClick={() => setConfirm({ op: "delete", expert: selected })}><Trash2 size={15} />{t("expertLibrary.delete")}</button>}
+              </TeamPopover>
+            </div>} /> :
+            <div className="flex h-full flex-col items-center justify-center gap-3 text-fg-muted">
+              <Shapes size={26} aria-hidden />{t(experts.length ? "expertLibrary.noMatches" : "expertLibrary.empty")}
+              {experts.length > 0 && <Button onClick={clearFilters}>{t("expertLibrary.clearFilters")}</Button>}
+            </div>}
         </article>
-        {editor ? <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 bg-subtle/40 px-4 py-2 sm:px-6">
+        {editor && <footer className="team-footer mx-6 shrink-0">
           <span className="text-xs text-fg-muted">{inconsistentDraft ? t("expertLibrary.unsaved") : ""}</span>
           <div className="ml-auto flex items-center gap-2">
             <Button disabled={pending !== null} onClick={backFromEditor}>{t("common.cancel")}</Button>
             <Button variant="primary" disabled={disabled || !inconsistentDraft} busy={pending === "save"}
               onClick={() => void save()}><Check size={14} aria-hidden />{t("expertLibrary.save")}</Button>
           </div>
-        </footer> : selected && <footer className="flex shrink-0 flex-wrap items-center gap-1.5 bg-subtle/40 px-4 py-2 sm:px-6">
-          <button type="button" className={ICON} aria-label={t("expertLibrary.exportOne")} title={t("expertLibrary.exportOne")}
-            disabled={disabled} onClick={() => void exportFiles([selected.id])}><Download size={14} /></button>
-          {canEdit && <button type="button" className={ICON} aria-label={t("expertLibrary.duplicate")} title={t("expertLibrary.duplicate")}
-            disabled={disabled} onClick={() => void duplicate(selected, false)}><Copy size={14} /></button>}
-          {selected.source === "builtin" && selected.modified && <button type="button" aria-label={t("expertLibrary.reset")} title={t("expertLibrary.reset")}
-            className={ICON} disabled={disabled} onClick={() => setConfirm({ op: "reset", expert: selected })}><RotateCcw size={14} /></button>}
-          {selected.source === "custom" && canEdit && <button type="button" aria-label={t("expertLibrary.delete")} title={t("expertLibrary.delete")}
-            className={ICON} disabled={disabled} onClick={() => setConfirm({ op: "delete", expert: selected })}><Trash2 size={14} /></button>}
-          <div className="flex-1" />
-          <Button disabled={disabled || (!selected.enabled && selected.disabledBy.includes("plugin"))} busy={pending === "toggle"}
-            onClick={() => void run("toggle", async () => {
-              await onSetEnabled(selected.id, !selected.enabled);
-              if (mounted.current) setNotice(t(selected.enabled ? "expertLibrary.turnedOff" : "expertLibrary.turnedOn", { name: selected.name }));
-            })}><Power size={13} aria-hidden />{t(selected.enabled ? "expertLibrary.disableAction" : "expertLibrary.enableAction")}</Button>
-          <button type="button" data-expert-detail-edit
-            className="oc-button oc-button--primary"
-            disabled={disabled} onClick={() => canEdit ? beginEdit(selected) : void duplicate(selected, true)}>
-            {pending === "duplicate" ? <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden />
-              : canEdit ? <Pencil size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-            {t(canEdit ? "expertLibrary.edit" : "expertLibrary.copyToEdit")}
-          </button>
         </footer>}
       </section>
-
-      {(confirm || importFiles) && <div className="absolute inset-0 z-10 flex items-end justify-center bg-surface/85 p-3 sm:p-5">
-        <div className="oc-dialog-surface grid max-h-full w-full max-w-[470px] gap-3 overflow-auto p-4"
-          role={confirm ? "alertdialog" : "region"} aria-label={t(confirm ? "expertLibrary.confirm" : "expertLibrary.reviewImport")}>
-          {confirm ? <>
-            <h3 className="m-0 font-semibold text-fg">{t(`expertLibrary.confirm.${confirm.op}`)}</h3>
-            <p className={META}>{t(`expertLibrary.confirmHelp.${confirm.op}`, { name: "expert" in confirm ? confirm.expert.name : "" })}</p>
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button buttonRef={confirmCancel} onClick={() => setConfirm(null)}>{t("common.cancel")}</Button>
-              <Button variant="danger" disabled={!connected && "expert" in confirm} onClick={confirmAction}>{t(`expertLibrary.confirm.${confirm.op}`)}</Button>
-            </div>
-          </> : importFiles && <>
-            <h3 className="m-0 font-semibold text-fg">{t("expertLibrary.reviewImport")}</h3>
-            <p className={META}>{t("expertLibrary.importWarning", { count: importFiles.length })}</p>
-            <ul className="m-0 max-h-40 grid list-none gap-1 overflow-auto p-0 text-xs text-fg">
-              {importFiles.map((item, i) => <li key={i} className="flex min-w-0 items-center gap-1.5">
-                <FileText size={12} className="shrink-0" aria-hidden /><span className="truncate" title={item.fileName}>{item.fileName}</span>
-              </li>)}
-            </ul>
-            <div className="flex justify-end gap-2">
-              <Button disabled={pending !== null} onClick={() => setImportFiles(null)}>{t("common.cancel")}</Button>
-              <Button variant="primary" disabled={!connected || pending !== null} busy={pending === "import"}
-                onClick={() => void finishImport()}>{t("expertLibrary.confirmImport")}</Button>
-            </div>
-          </>}
-        </div>
-      </div>}
       </div>
     </div>
+    {confirm && <TeamDialog title={t(`expertLibrary.confirm.${confirm.op}`)} onClose={handleClose} actions={<>
+      <Button buttonRef={confirmCancel} onClick={() => setConfirm(null)}>{t("common.cancel")}</Button>
+      <Button variant="danger" disabled={!connected && "expert" in confirm} onClick={confirmAction}>{t(`expertLibrary.confirm.${confirm.op}`)}</Button>
+    </>}>
+      <p className={META}>{t(`expertLibrary.confirmHelp.${confirm.op}`, { name: "expert" in confirm ? confirm.expert.name : "" })}</p>
+    </TeamDialog>}
+    {importFiles && <TeamDialog title={t("expertLibrary.reviewImport")} onClose={handleClose} actions={<>
+      <Button disabled={pending !== null} onClick={handleClose}>{t("common.cancel")}</Button>
+      <Button variant="primary" disabled={!connected || pending !== null} busy={pending === "import"}
+        onClick={() => void finishImport()}>{t("expertLibrary.confirmImport")}</Button>
+    </>}>
+      <p className={META}>{t("expertLibrary.importWarning", { count: importFiles.length })}</p>
+      {error && <p role="alert" className="whitespace-pre-wrap break-words text-red">{error}</p>}
+      <ul className="mt-3 grid max-h-56 list-none gap-2 overflow-auto p-0">
+        {importFiles.map((item, i) => <li key={i} className="flex min-w-0 items-center gap-2">
+          <FileText size={15} className="shrink-0" aria-hidden /><span className="truncate" title={item.fileName}>{item.fileName}</span>
+        </li>)}
+      </ul>
+    </TeamDialog>}
+    {scope && <TeamDialog title={t("team.files")} onClose={handleClose} actions={<>
+      <Button onClick={handleClose}>{t("common.cancel")}</Button>
+      <Button variant="primary" disabled={!connected || (scope === "current" && !selected)} onClick={() => {
+        setScope(null);
+        void exportFiles(scope === "current" && selected ? [selected.id] : undefined);
+      }}><Download size={14} />{t(scope === "current" ? "expertLibrary.exportOne" : "expertLibrary.exportAll")}</Button>
+    </>}>
+      {(["current", "all"] as const).map(key => <label key={key} className="flex items-center gap-3 py-3">
+        <input type="radio" name="team-export" disabled={key === "current" && !selected} checked={scope === key} onChange={() => setScope(key)} />
+        {t(key === "current" ? "team.current" : "team.allRoles")}
+        <span className="min-w-0 truncate text-fg-muted">{key === "current" ? selected?.name : experts.length}</span>
+      </label>)}
+    </TeamDialog>}
   </div>;
 }
 
-function ExpertDetail({ expert, promptOpen, setPromptOpen, sourceLabel }: {
-  expert: ExpertConfig; promptOpen: boolean; setPromptOpen: (open: boolean) => void; sourceLabel: string;
+type DetailTab = "overview" | "prompt" | "tools" | "linked";
+
+function ExpertDetail({ expert, sourceLabel, members, actions, disabled, onShowMembers, onPrefill }: {
+  expert: ExpertConfig; sourceLabel: string; members: BotInfo[]; actions: React.ReactNode;
+  disabled: boolean; onShowMembers?: (id?: string) => void; onPrefill?: (name: string, description: string) => void;
 }) {
   const { t } = useI18n();
-  const promptId = useId();
+  const [tab, setTab] = useState<DetailTab>("overview");
+  const [expanded, setExpanded] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"copied" | "copyError" | null>(null);
   const pluginOff = expert.disabledBy.includes("plugin");
   const availability = expert.enabled ? "enabled" : pluginOff ? "pluginDisabled" : "disabled";
+  const Icon = expert.id.includes("security") ? ShieldCheck : Shapes;
+  const tools = t("expertLibrary.actualTools", { count: expert.allowedTools.length });
+  const tabs: [DetailTab, string, number?][] = [
+    ["overview", t("team.overview")], ["prompt", t("expertLibrary.prompt")], ["tools", t("team.tools"), expert.allowedTools.length]
+  ];
+  if (onShowMembers) tabs.push(["linked", t("team.linked"), members.length]);
 
-  return <div data-expert-detail={expert.id} className="grid min-w-0 gap-4">
-    <header className="grid min-w-0 gap-1.5">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-fg-muted">
-        <span>{sourceLabel}</span><span aria-hidden>·</span><span>{t(`expertLibrary.domain.${expert.domain}`)}</span>
-        <span aria-hidden>·</span><span className={expert.enabled ? "text-green" : "text-fg-muted"}>{t(`expertLibrary.${availability}`)}</span>
-        {expert.modified && <span className="text-amber">{t("expertLibrary.modified")}</span>}
+  return <div data-expert-detail={expert.id} className="team-content">
+    <header className="team-heading">
+      <div className="flex min-w-0 flex-1 items-center gap-3.5">
+        <div className="flex size-[54px] shrink-0 items-center justify-center rounded-2xl team-role-icon">
+          <Icon size={26} aria-hidden />
+        </div>
+        <div className="min-w-0">
+          <div className="mb-1 flex flex-wrap items-center gap-x-2 text-xs text-fg-muted">
+            <span>{sourceLabel}</span><span aria-hidden>/</span><span>{t(`expertLibrary.domain.${expert.domain}`)}</span>
+            <span className={`team-status ${expert.enabled ? "text-green" : "text-fg-muted"}`}>{t(`expertLibrary.${availability}`)}</span>
+            {expert.modified && <span className="text-amber">{t("expertLibrary.modified")}</span>}
+          </div>
+          <h3 data-expert-heading tabIndex={-1}>{expert.name}</h3>
+        </div>
       </div>
-      <h3 data-expert-heading tabIndex={-1} className="m-0 break-words text-[23px] font-semibold leading-tight tracking-[-0.03em] text-fg">{expert.name}</h3>
-      <p className="m-0 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg-muted">
-        {expert.description || t("expertLibrary.noDescription")}
-      </p>
+      {actions}
     </header>
-    <dl className="m-0 grid gap-2.5">
-      <MetaPair name={t("expertLibrary.id")}><code className="break-all text-[11.5px]">{expert.id}</code></MetaPair>
+    <p className="mt-4 mb-2 whitespace-pre-wrap text-sm leading-6 text-fg-muted">{expert.description || t("expertLibrary.noDescription")}</p>
+    {!expert.enabled && <p className={META}>{t(pluginOff ? "expertLibrary.pluginOffHelp" : "expertLibrary.disabledHelp")}</p>}
+    {(expert.readOnly || expert.source === "plugin") && <p className={META}>{t("expertLibrary.readOnly")}</p>}
+    <nav className="team-tabs mb-6 shrink-0 border-b border-line-strong" aria-label={t("expertLibrary.details")}>
+      {tabs.map(([id, label, count]) => <button key={id} type="button" aria-current={tab === id ? "page" : undefined}
+        onClick={() => setTab(id)}>{label}{count !== undefined && <small>{count}</small>}</button>)}
+    </nav>
+    {tab === "overview" && <>
+    <dl className="team-fields mb-5!">
+      <MetaPair name={t("expertLibrary.id")}><code className="break-all text-xs">{expert.id}</code></MetaPair>
       <MetaPair name={t("expertLibrary.invocation")}>
         {t(expert.invocationMode === "auto" ? "expertLibrary.auto" : "expertLibrary.manual")}
-        <p className={META}>{t(expert.invocationMode === "auto" ? "expertLibrary.autoHelp" : "expertLibrary.manualHelp")}</p>
+        <span className="ml-2 text-xs text-fg-muted">{t(expert.invocationMode === "auto" ? "expertLibrary.autoHelp" : "expertLibrary.manualHelp")}</span>
       </MetaPair>
       <MetaPair name={t("expertLibrary.capabilities")}>
         {expert.capabilities.length ? expert.capabilities.map(cap => t(`expertLibrary.capability.${cap}`)).join(" · ") : t("expertLibrary.noTools")}
-        <details className="mt-1">
-          <summary className="cursor-pointer text-[11px] text-fg-muted">{t("expertLibrary.actualTools", { count: expert.allowedTools.length })}</summary>
-          {expert.allowedTools.length > 0 && <p className="m-0 mt-1 break-words font-code text-[11px] text-fg-muted">{expert.allowedTools.join(" · ")}</p>}
-        </details>
+        <button type="button" className="team-link ml-2" onClick={() => setTab("tools")}>{tools}<ChevronRight size={13} /></button>
       </MetaPair>
       <MetaPair name={t("expertLibrary.model")}>
         {t(`expertLibrary.tier.${expert.modelPreference.tier}`)}{expert.modelPreference.preferredModelId ? ` · ${expert.modelPreference.preferredModelId}` : ""}
       </MetaPair>
       {expert.skills.length > 0 && <MetaPair name={t("expertLibrary.skills")}>
-        <span className="flex flex-wrap gap-1.5">{expert.skills.map(skill =>
-          <span key={skill} className="rounded-md bg-subtle px-1.5 py-0.5 text-[11px]">{skill}</span>)}</span>
+        <span className="flex flex-wrap gap-1.5">
+          {expert.skills.slice(0, expanded ? undefined : 6).map(skill =>
+            <span key={skill} className="rounded-md bg-subtle px-2 py-1 text-xs text-fg-muted">{skill}</span>)}
+          {!expanded && expert.skills.length > 6 && <button type="button" aria-label={t("team.showAll")} className="rounded-md bg-subtle px-2 text-xs"
+            onClick={() => setExpanded(true)}>+{expert.skills.length - 6}</button>}
+        </span>
       </MetaPair>}
     </dl>
-    {expert.verification.length > 0 && <div>
-      <h4 className={LABEL}>{t("expertLibrary.verification")}</h4>
-      <ol className="m-0 mt-1 grid list-decimal gap-0.5 pl-4 text-xs leading-relaxed text-fg-muted">
-        {expert.verification.map((step, index) => <li key={index} className="break-words">{step}</li>)}
+    {expert.verification.length > 0 && <section className="team-block">
+      <h4>{t("expertLibrary.verification")}</h4>
+      <ol className="m-0 mt-2 grid list-none gap-2 p-0 leading-relaxed text-fg-muted">
+        {expert.verification.map((step, index) => <li key={index} className="flex items-start gap-2.5">
+          <CircleCheck size={15} className="mt-0.5 shrink-0 text-green" aria-hidden />{step}</li>)}
       </ol>
-    </div>}
-    {!expert.enabled && <p className={META}>{t(pluginOff ? "expertLibrary.pluginOffHelp" : "expertLibrary.disabledHelp")}</p>}
-    {(expert.readOnly || expert.source === "plugin") && <p className={META}>{t("expertLibrary.readOnly")}</p>}
-    <section>
-      <button type="button" aria-expanded={promptOpen} aria-controls={promptId} onClick={() => setPromptOpen(!promptOpen)}
-        className="flex items-center gap-1.5 rounded py-1 text-left text-xs font-semibold text-fg hover:text-blue">
-        {promptOpen ? <ChevronRight size={13} className="rotate-90" aria-hidden /> : <ChevronRight size={13} aria-hidden />}
-        {t("expertLibrary.viewPrompt")}
+    </section>}
+    </>}
+    {tab === "prompt" && <section className="mb-5">
+      <div className="flex items-center justify-between gap-2">
+        <h4 className={LABEL}>{t("expertLibrary.prompt")}</h4>
+        <button type="button" className="team-link" onClick={async () => {
+          try { await navigator.clipboard.writeText(expert.systemPrompt); setCopyStatus("copied"); }
+          catch { setCopyStatus("copyError"); }
+        }}><Copy size={14} /><span role="status">{t(copyStatus ? `team.${copyStatus}` : "team.copyPrompt")}</span></button>
+      </div>
+      <pre className="select-text whitespace-pre-wrap rounded-xl bg-subtle p-4 font-sans text-[13px] leading-6">{expert.systemPrompt}</pre>
+    </section>}
+    {tab === "tools" && <section className="mb-6">
+      <h4 className="m-0 text-sm">{tools}</h4>
+      <p className={META}>{t("expertLibrary.permissions")}</p>
+      {expert.capabilities.includes("all") && <p className="text-amber">{t("expertLibrary.allToolsCaution")}</p>}
+      {expert.allowedTools.map(tool => <div key={tool} className="flex items-center gap-3 border-b border-line-strong py-3">
+        <CircleCheck size={15} className="shrink-0 text-green" /><code>{tool}</code>
+      </div>)}
+      {!expert.allowedTools.length && <p>{t("expertLibrary.noTools")}</p>}
+    </section>}
+    {tab === "linked" && onShowMembers && <section className="mb-6">
+      {members.map(bot => <button type="button" className="team-row" key={bot.id} onClick={() => onShowMembers(bot.id)}>
+        <BotAvatar avatar={bot.avatar} size="lg" animated={false} />
+        <span className="min-w-0 flex-1"><strong>{bot.name}</strong><span className="block truncate text-xs text-fg-muted">{bot.persona}</span></span>
+        {t(bot.enabled ? "expertLibrary.enabled" : "expertLibrary.disabled")}<ChevronRight size={15} />
+      </button>)}
+      {!members.length && <p className={META}>{t("team.noLinks")}</p>}
+    </section>}
+    {onShowMembers && <footer className="team-footer">
+      <button type="button" className="team-link" onClick={() => setTab("linked")}>
+        {members.length > 0 && <BotAvatar avatar={members[0].avatar} size="sm" animated={false} />}
+        {members.length === 1 ? members[0].name : members.length} · {t("team.linked")}<ChevronRight size={13} />
       </button>
-      {promptOpen && <pre id={promptId} className="m-0 mt-1 whitespace-pre-wrap break-words rounded-md bg-subtle/65 p-2.5 font-sans text-xs leading-relaxed text-fg">{expert.systemPrompt}</pre>}
-    </section>
+      {onPrefill && <Button disabled={disabled || !expert.enabled} title={t("team.copyHint")}
+        onClick={() => onPrefill(expert.name, expert.description)}><UserPlus size={15} />{t("team.prefill")}</Button>}
+    </footer>}
   </div>;
 }
 
 function MetaPair({ name, children }: { name: string; children: React.ReactNode }) {
-  return <div className="grid grid-cols-[minmax(80px,max-content)_minmax(0,1fr)] items-start gap-x-3 text-xs">
-    <dt className="text-fg-muted">{name}</dt>
-    <dd className="m-0 min-w-0 break-words text-fg">{children}</dd>
-  </div>;
+  return <div><dt>{name}</dt><dd>{children}</dd></div>;
 }

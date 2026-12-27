@@ -4,11 +4,11 @@ const rl = readline.createInterface({ input: process.stdin });
 function send(message) {
   process.stdout.write(`${JSON.stringify({ protocol: 1, ...message })}\n`);
 }
-function callHost(method, params) {
+function callHost(method, params, prefix = "capability", correlationId) {
   const id = `child-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    send({ id, method: `capability.${method}`, params });
+    send({ id, method: `${prefix}.${method}`, params, correlationId });
   });
 }
 const pending = new Map();
@@ -45,6 +45,10 @@ rl.on("line", async (line) => {
           }
         }]
       };
+    } else if (message.method === "plugin.tool.call" && message.params.name === "host") {
+      const { method, input, token } = message.params.args;
+      result = method === "token" ? message.correlationId :
+        await callHost(method, input, "capability", token ?? message.correlationId);
     } else if (message.method === "plugin.tool.call") {
       const params = message.params ?? {};
       if (params.name !== "echo") throw new Error(`unknown tool ${params.name}`);
@@ -52,6 +56,8 @@ rl.on("line", async (line) => {
         content: [{ type: "text", text: String(params.args?.text ?? "") }],
         taskId: params.taskId
       };
+    } else if (message.method === "test.register") {
+      result = await callHost("tools", message.params, "register");
     } else if (message.method === "test.read") {
       result = await callHost("fs.readFile", message.params);
     } else {

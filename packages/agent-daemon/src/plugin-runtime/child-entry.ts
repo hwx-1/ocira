@@ -13,7 +13,6 @@ export function createPluginMain(
   handler: PluginChildHandler,
   hooks: { onShutdown?: () => void | Promise<void> } = {}
 ): void {
-  let buffer = "";
   const pending = new Map<string | number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   const parser = new LineProtocolParser((message) => void onMessage(message));
 
@@ -21,11 +20,11 @@ export function createPluginMain(
     process.stdout.write(encodeIpcMessage(message));
   }
 
-  function callHost(method: string, params?: unknown): Promise<unknown> {
+  function callHost(method: string, params?: unknown, correlationId?: string): Promise<unknown> {
     const id = `child-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      send({ protocol: PLUGIN_IPC_PROTOCOL_VERSION, id, method: `capability.${method}`, params });
+      send({ protocol: PLUGIN_IPC_PROTOCOL_VERSION, id, method: `capability.${method}`, params, correlationId });
     });
   }
 
@@ -58,7 +57,7 @@ export function createPluginMain(
           method: message.method,
           params: message.params,
           request: message,
-          callHost,
+          callHost: (method, params) => callHost(method, params, message.correlationId),
           signal: new AbortController().signal
         });
       }
@@ -81,7 +80,4 @@ export function createPluginMain(
     process.stderr.write(`[plugin-child] rejection: ${String(reason)}\n`);
     process.exit(1);
   });
-
-  // 保留 buffer 引用以兼容旧 Node stream 行为；实际分帧由 parser 管理。
-  void buffer;
 }

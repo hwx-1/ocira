@@ -1,9 +1,10 @@
+import { GitBranch } from "lucide-react";
 import React, { useState } from "react";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { useSettingsDraft } from "../use-settings-draft";
-import { Button, Card, Note, Row, SectionHeader, Segmented, Switch, TextInput } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription, Segmented, Switch, TextInput } from "../primitives";
 
 /** Git：分支命名模板 / 合并策略 / PR 自动合并（force push 始终禁用） */
 export function GitSection() {
@@ -30,7 +31,7 @@ export function GitSection() {
 
   return (
     <div>
-      <SectionHeader title={t("git.title")} desc={t("git.desc")} />
+      <SectionDescription desc={t("git.desc")} />
 
       <Card title={t("git.branch")}>
         <Row label={t("git.branchTemplate")} desc={t("git.branchTemplateDesc")}>
@@ -44,6 +45,11 @@ export function GitSection() {
         </Row>
         {template.dirty && !validTemplate && <Note tone="err">{lang === "zh" ? "请输入有效的 Git 分支名模板，如 myagent/{taskId}。" : "Enter a valid Git branch template, such as myagent/{taskId}."}</Note>}
       </Card>
+
+      {validTemplate && <div className="settings-example">
+        <GitBranch size={20} className="shrink-0" aria-hidden />
+        <div>{t("git.example")}<code className="mt-1 block font-code text-xs text-fg-muted">{next.replaceAll("{taskId}", "task-1042")}</code></div>
+      </div>}
 
       <Card title={t("git.merge")}>
         <Row label={t("git.mergeStrategy")} desc={t("git.mergeStrategyDesc")}>
@@ -71,8 +77,8 @@ export function GitSection() {
           <Button variant="primary" disabled={blocked} onClick={() => void save({ prAutoMerge: true })}>{lang === "zh" ? "确认开启" : "Enable"}</Button>
         </Row>}
         {error && <p role="alert" className="m-0 text-xs text-red">{error}</p>}
-        <Note>{t("git.forcePushNote")}</Note>
       </Card>
+      <div className="settings-example">{t("git.forcePushNote")}</div>
     </div>
   );
 }

@@ -1,7 +1,9 @@
+import { useSheetExit } from "@/navigation/useSheetExit";
+import { taskSearch } from "@/lib/mobile-search";
 import * as Haptics from "expo-haptics";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Platform, RefreshControl, TextInput, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Check,
   ChevronDown,
@@ -9,19 +11,22 @@ import {
   Folder,
   Laptop,
   ListChecks,
-  Menu,
   PlugZap,
   Plus,
   QrCode,
   RefreshCw,
-  ShieldCheck
+  Search,
+  ShieldCheck,
+  X
 } from "lucide-react-native";
 import { ApprovalSheet } from "@/components/ApprovalSheet";
-import { CircleButton, ListRow, SectionLabel } from "@/components/ChatChrome";
+import { ConnectionArt } from "@/components/OciraArt";
+import { ArchiveBox, Scan } from "@/components/OciraIcons";
+import { CircleButton, FilterChips, ListRow, PageHeader, SectionLabel } from "@/components/ChatChrome";
 import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { ProjectTaskGroups } from "@/components/ProjectTaskGroups";
 import { TaskRow } from "@/components/TaskRow";
-import { Appear, Banner, Button, EmptyState, Pill, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
+import { Appear, Banner, Button, EmptyState, Pill, PressableScale, Screen, Segmented, Sheet, StatusDot } from "@/components/ui";
 import { currentBotReview } from "@/lib/bot-review";
 import { isTaskActive } from "@/lib/format";
 import { useHistoryPages } from "@/lib/history-pages";
@@ -31,7 +36,7 @@ import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
-import { monoFont, pressScale, radius, shadow, spacing, typeScale } from "@/theme/tokens";
+import { pressScale, radius, shadow, spacing, typeScale } from "@/theme/tokens";
 
 const cloudTaskKey = (task: CloudTaskSummary) => JSON.stringify([task.deviceId, task.id]);
 
@@ -42,6 +47,8 @@ const FILTER_OPTIONS: Array<{ value: TaskFilter; label: string }> = [
   { value: "done", label: "已结束" },
   { value: "archived", label: "已归档" }
 ];
+
+const ios = Platform.OS === "ios";
 
 type TaskScope = "live" | "cloud";
 
@@ -77,7 +84,12 @@ function TasksView() {
     clearError
   } = useRemote();
 
-  const [scope, setScope] = useState<TaskScope>("live");
+  // Until the user chooses a source, show available history on unpaired phones.
+  const [chosenScope, setScope] = useState<TaskScope | null>(null);
+  const scope = chosenScope ?? (active || pairings.length || pairingWarning || approvalId ? "live" : "cloud");
+  const [query, setQuery] = useState("");
+  const keyword = query.trim();
+  const matches = useMemo(() => taskSearch(keyword), [keyword]);
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [expandedProjects, setExpandedProjects] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const toggleProject = useCallback((key: string, next: boolean) => {
@@ -105,6 +117,7 @@ function TasksView() {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
   const [deviceSheetOpen, setDeviceSheetOpen] = useState(false);
+  const deviceExit = useSheetExit(() => setDeviceSheetOpen(false));
 
   useEffect(() => {
     if (!approvalId || !approvals.some((approval) => approval.approvalId === approvalId)) return;
@@ -130,6 +143,7 @@ function TasksView() {
 
   const activePairingId = active?.pairingId;
   useEffect(() => {
+    setQuery("");
     setSelectedProject(null);
     setProjectPickerOpen(false);
     setFilter((current) => (current === "review" ? "all" : current));
@@ -167,12 +181,13 @@ function TasksView() {
     const base = filter === "archived" ? archivedTasks : tasks;
     return base.filter(
       (task) =>
+        (!keyword || matches(task, projects.find(project => project.path === task.workspacePath)?.name)) &&
         matchesTaskFilter(task.status, filter, currentBotReview(task)?.state) &&
         (projectPathFilter === null || taskProjectPath(task.workspacePath) === projectPathFilter)
     );
-  }, [archivedTasks, filter, projectPathFilter, tasks]);
+  }, [archivedTasks, filter, projectPathFilter, tasks, keyword, matches, projects]);
 
-  // Spotlight active tasks on top when browsing "all" live tasks so running agents stand out immediately.
+  // A running task appears only once, above the grouped history.
   const spotlightTasks = useMemo(
     () => (scope === "live" && filter === "all" ? visibleTasks.filter((t) => isTaskActive(t.status)) : []),
     [filter, scope, visibleTasks]
@@ -193,7 +208,9 @@ function TasksView() {
       ),
     [activePairingId, directoryTasks, projects]
   );
-  const cloudGroups = useMemo(() => groupProjectTasks(cloud.rows, "cloud", ""), [cloud.rows]);
+  const cloudGroups = useMemo(() => groupProjectTasks(
+    keyword ? cloud.rows.filter(task => matches(task)) : cloud.rows, "cloud", ""
+  ), [cloud.rows, keyword, matches]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -228,72 +245,43 @@ function TasksView() {
 
   return (
     <Screen>
-      {/* Editorial Command Header: Left-aligned Title + Inline Device Pill + Single Primary "+" */}
-      <View style={[styles.header, { backgroundColor: theme.bgGlass }]}>
-        <View style={styles.headerLeft}>
-          <CircleButton icon={Menu} label="打开历史与菜单" onPress={openDrawer} />
-          <Text accessibilityRole="header" style={[styles.headerTitle, { color: theme.text }]}>
-            任务
-          </Text>
-          <PressableScale
-            accessibilityLabel={`桌面设备：${devicePillLabel}${peerOnline ? `，端到端加密 v${protocol}` : ""}`}
-            onPress={() => setDeviceSheetOpen(true)}
-            scaleTo={pressScale.subtle}
-            style={[styles.devicePill, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
-          >
-            <StatusDot color={deviceDotColor} pulse={peerOnline} size={6} />
-            <Text style={[styles.devicePillText, { color: theme.textSecondary }]} numberOfLines={1}>
-              {devicePillLabel}
-            </Text>
-            <ChevronDown size={12} color={theme.textTertiary} strokeWidth={2.2} />
+      <PageHeader title="任务" onMenu={openDrawer}
+        right={peerOnline ? (
+          <PressableScale accessibilityLabel="发起新任务" onPress={() => setNewTaskOpen(true)}
+            scaleTo={pressScale.strong} haptic={Haptics.ImpactFeedbackStyle.Light}
+            style={[styles.newBtn, { backgroundColor: theme.accent }]}>
+            <Plus size={23} color={theme.accentContrast} strokeWidth={2.2} />
           </PressableScale>
-        </View>
+        ) : <CircleButton icon={Scan} label="配对新的电脑" onPress={() => router.push("/pair")} />}>
         <PressableScale
-          accessibilityLabel={peerOnline ? "发起新任务" : "桌面离线，无法发起新任务"}
-          disabled={!peerOnline}
-          onPress={() => setNewTaskOpen(true)}
-          scaleTo={pressScale.strong}
-          haptic={Haptics.ImpactFeedbackStyle.Light}
-          style={[
-            styles.newBtn,
-            { backgroundColor: theme.accent, opacity: peerOnline ? 1 : 0.3 }
-          ]}
-        >
-          <Plus size={18} color={theme.accentContrast} strokeWidth={2.3} />
+          accessibilityLabel={`桌面设备：${devicePillLabel}${peerOnline ? `，端到端加密 v${protocol}` : ""}`}
+          onPress={() => setDeviceSheetOpen(true)}
+          containerStyle={{ maxWidth: "100%" }}
+          style={[styles.devicePill, { backgroundColor: theme.bgSubtle }]}>
+          <StatusDot color={deviceDotColor} pulse={peerOnline} size={7} />
+          <Text style={[styles.devicePillText, { color: theme.textSecondary }]} numberOfLines={1}>
+            {devicePillLabel}
+          </Text>
+          <ChevronDown size={14} color={theme.textSecondary} />
         </PressableScale>
-      </View>
-
-      {/* Scope Switcher (Live / Cloud) + Minimal Underline Filter Rail */}
+      </PageHeader>
       <View style={[styles.controlBand, { borderBottomColor: theme.border }]}>
+        {ios && (scope === "cloud" || active) && <View style={[styles.search, { backgroundColor: theme.bgSubtle }]}>
+          <Search size={18} color={theme.textTertiary} />
+          <TextInput accessibilityLabel="搜索任务" value={query} onChangeText={setQuery}
+            placeholder={scope === "cloud" ? "搜索已加载的任务、项目或设备" : "搜索任务、项目或分支"}
+            autoCapitalize="none" autoCorrect={false} returnKeyType="search" selectionColor={theme.accent}
+            placeholderTextColor={theme.textTertiary} style={[styles.searchText, { color: theme.text }]} />
+          {!!query && <CircleButton flat icon={X} onPress={() => setQuery("")} label="清空搜索" />}
+        </View>}
         <View style={styles.scopeRow}>
-          <View style={[styles.scopeTrack, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-            {(["live", "cloud"] as const).map((item) => {
-              const on = scope === item;
-              return (
-                <PressableScale
-                  key={item}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: on }}
-                  onPress={() => {
-                    void Haptics.selectionAsync().catch(() => undefined);
-                    setScope(item);
-                  }}
-                  scaleTo={pressScale.subtle}
-                  style={[
-                    styles.scopeItem,
-                    on && { backgroundColor: theme.bgElevated, borderColor: theme.border }
-                  ]}
-                >
-                  <Text style={[styles.scopeLabel, { color: on ? theme.text : theme.textSecondary, fontWeight: on ? "600" : "500" }]}>
-                    {item === "live" ? "本机实时" : "云端只读"}
-                  </Text>
-                </PressableScale>
-              );
-            })}
+          <View style={styles.scopeTrack}>
+            <Segmented<TaskScope> options={[{ value: "live", label: "本机实时" }, { value: "cloud", label: "云端历史" }]}
+              value={scope} onChange={next => { setQuery(""); setScope(next); }} />
           </View>
-
           {scope === "live" && active && projects.length > 0 ? (
             <PressableScale
+              containerStyle={styles.filterWrap}
               accessibilityLabel={selectedProjectObj ? `已筛选项目：${selectedProjectObj.name}` : "筛选项目"}
               onPress={() => setProjectPickerOpen(true)}
               scaleTo={pressScale.subtle}
@@ -316,71 +304,33 @@ function TasksView() {
             </PressableScale>
           ) : scope === "cloud" ? (
             <PressableScale
-              accessibilityLabel={cloudArchived ? "当前查看已归档云端任务，点击切换" : "当前查看未归档云端任务，点击切换"}
+              accessibilityRole="switch" accessibilityState={{ checked: cloudArchived }}
+              accessibilityLabel="已归档"
               onPress={() => {
                 void Haptics.selectionAsync().catch(() => undefined);
                 setCloudArchived((prev) => !prev);
               }}
-              scaleTo={pressScale.subtle}
-              style={[styles.projectFilterPill, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
-            >
-              <Text style={[styles.projectFilterText, { color: theme.textSecondary }]}>
-                {cloudArchived ? "已归档" : "未归档"}
-              </Text>
-              <ChevronDown size={12} color={theme.textTertiary} strokeWidth={2.1} />
+              style={[styles.projectFilterPill, { backgroundColor: cloudArchived ? theme.accentSoft : theme.bg }]}>
+              <ArchiveBox size={16} color={cloudArchived ? theme.accent : theme.textSecondary} />
+              <Text style={[styles.projectFilterText, { color: cloudArchived ? theme.accent : theme.textSecondary }]}>已归档</Text>
+              {cloudArchived && <Check size={14} color={theme.accent} />}
             </PressableScale>
           ) : null}
         </View>
 
         {scope === "live" && active ? (
           <View style={styles.railRow}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.railScroll}>
-              {filters.map((option) => {
-                const on = filter === option.value;
-                const count = filterCounts[option.value];
-                return (
-                  <PressableScale
-                    key={option.value}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected: on }}
-                    onPress={() => {
-                      void Haptics.selectionAsync().catch(() => undefined);
-                      setFilter(option.value);
-                    }}
-                    scaleTo={pressScale.subtle}
-                    style={styles.railTab}
-                  >
-                    <Text
-                      style={[
-                        styles.railLabel,
-                        { color: on ? theme.text : theme.textSecondary, fontWeight: on ? "600" : "400" }
-                      ]}
-                    >
-                      {option.label}
-                    </Text>
-                    {count > 0 ? (
-                      <Text
-                        style={[
-                          styles.railCount,
-                          { color: option.value === "review" ? theme.amber : theme.textTertiary }
-                        ]}
-                      >
-                        {count}
-                      </Text>
-                    ) : null}
-                    {on ? <View style={[styles.railIndicator, { backgroundColor: theme.text }]} /> : null}
-                  </PressableScale>
-                );
-              })}
-            </ScrollView>
+            <FilterChips<TaskFilter> groupLabel="任务状态" horizontal
+              options={filters.map(item => ({ ...item, count: filterCounts[item.value] || undefined }))}
+              value={filter} onChange={setFilter} />
             {resyncHint ? <Pill label="已重同步" tone="blue" /> : null}
           </View>
         ) : scope === "cloud" ? (
           <View style={styles.cloudBar}>
             <Text style={[styles.cloudBarText, { color: theme.textTertiary }]} numberOfLines={1}>
               {peerOnline && active
-                ? "跨设备历史快照 · 追问或审批请切回本机实时"
-                : "跨设备历史快照 · 连接桌面端后可实时操控"}
+                ? "切回本机实时可追问和审批"
+                : "仅查看电脑同步的记录"}
             </Text>
             <PressableScale
               accessibilityLabel="刷新云端任务"
@@ -398,6 +348,8 @@ function TasksView() {
       </View>
 
       <ScrollView
+        keyboardDismissMode={ios ? "interactive" : undefined}
+        automaticallyAdjustKeyboardInsets={ios}
         contentContainerStyle={[
           styles.content,
           pendingApprovals.length > 0 && styles.contentWithFloatingDock
@@ -426,8 +378,9 @@ function TasksView() {
             <Appear style={styles.unpaired}>
               <EmptyState
                 icon={PlugZap}
+                artwork={<ConnectionArt />}
                 title="连接桌面端"
-                subtitle="在桌面端「设置 → 连接 → 远程操作」生成配对码，扫码或粘贴链接即可远程操控。"
+                subtitle="连接电脑后，可以随时查看进度、跟进任务和处理审批。"
                 actionLabel="扫码或粘贴配对链接"
                 onAction={() => router.push("/pair")}
               />
@@ -455,7 +408,7 @@ function TasksView() {
             <Appear style={styles.feedStack}>
               {!peerOnline ? (
                 <Banner
-                  text="桌面端离线：实时追问、审批、停止和文件控制已禁用。可切换顶部「云端只读」查看历史。"
+                  text="桌面端离线：实时追问、审批、停止和文件控制已禁用。可切换顶部「云端历史」查看历史。"
                   tone="amber"
                 />
               ) : null}
@@ -463,9 +416,9 @@ function TasksView() {
               {spotlightTasks.length > 0 ? (
                 <View style={styles.spotlightSection}>
                   <View style={styles.spotlightHeader}>
-                    <Text style={[styles.spotlightHeading, { color: theme.textTertiary }]}>活跃中</Text>
+                    <Text style={[styles.spotlightHeading, { color: theme.textTertiary }]}>正在执行</Text>
                     <Text style={[styles.spotlightSub, { color: theme.textTertiary }]}>
-                      {spotlightTasks.length} 个运行线程
+                      {spotlightTasks.length} 项任务
                     </Text>
                   </View>
                   <View style={styles.spotlightList}>
@@ -482,12 +435,12 @@ function TasksView() {
                 </View>
               ) : null}
 
-              {!visibleTasks.length && (filter !== "all" || selectedProjectObj) ? (
+              {!visibleTasks.length && (keyword || filter !== "all" || selectedProjectObj) ? (
                 <EmptyState
                   icon={ListChecks}
-                  title={filter === "review" ? "当前没有待验收的结果" : "没有符合筛选条件的会话"}
+                  title={keyword ? "没有找到匹配的任务" : filter === "review" ? "当前没有待验收的结果" : "没有符合筛选条件的会话"}
                   actionLabel="清除筛选"
-                  onAction={() => { setFilter("all"); setSelectedProject(null); }}
+                  onAction={() => { setQuery(""); setFilter("all"); setSelectedProject(null); }}
                 />
               ) : !visibleTasks.length ? (
                 <EmptyState
@@ -526,7 +479,7 @@ function TasksView() {
                 />
               </View>
             ) : null}
-            {cloud.rows.length ? (
+            {cloudGroups.length ? (
               <ProjectTaskGroups
                 key={String(cloudArchived)}
                 groups={cloudGroups}
@@ -535,11 +488,17 @@ function TasksView() {
                 readOnly
                 onTask={openCloudTask}
               />
+            ) : keyword && !cloud.error && !cloud.busy ? (
+              <EmptyState icon={Search} title="已加载的任务中没有匹配项"
+                actionLabel="清空搜索" onAction={() => setQuery("")} />
             ) : !cloud.error ? (
               <EmptyState
                 icon={ListChecks}
                 title={cloud.busy ? "正在读取云端任务…" : cloudArchived ? "暂无已归档的云端任务" : "暂无云端任务"}
-                subtitle={cloud.busy ? undefined : "桌面端开启历史同步后，任务记录会出现在这里。"}
+                artwork={!active && !cloud.busy && !cloudArchived ? <ConnectionArt /> : undefined}
+                subtitle={cloud.busy ? undefined : cloudArchived ? "归档的任务会出现在这里。" : "在电脑上开启历史同步，或连接电脑查看实时进度。"}
+                actionLabel={!active && !cloud.busy && !cloudArchived ? "连接电脑" : undefined}
+                onAction={() => router.push("/pair")}
               />
             ) : null}
             {cloud.next !== null && !cloud.error ? (
@@ -583,7 +542,7 @@ function TasksView() {
         </View>
       ) : null}
 
-      <Sheet visible={projectPickerOpen} onClose={() => setProjectPickerOpen(false)} title="筛选项目">
+      <Sheet art="folder" visible={projectPickerOpen} onClose={() => setProjectPickerOpen(false)} title="筛选项目">
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetBody}>
           <ListRow
             icon={Folder}
@@ -607,7 +566,7 @@ function TasksView() {
         </ScrollView>
       </Sheet>
 
-      <Sheet visible={deviceSheetOpen} onClose={() => setDeviceSheetOpen(false)} title="桌面设备">
+      <Sheet art="device" visible={deviceSheetOpen} onDismiss={deviceExit.onDismiss} onClose={() => setDeviceSheetOpen(false)} title="桌面设备">
         <ScrollView contentContainerStyle={styles.sheetBody}>
           {active ? (
             <ListRow
@@ -626,10 +585,7 @@ function TasksView() {
             title="配对新的桌面端"
             subtitle="扫码或粘贴配对链接"
             chevron
-            onPress={() => {
-              setDeviceSheetOpen(false);
-              router.push("/pair");
-            }}
+            onPress={() => deviceExit.leave(() => router.push("/pair"))}
           />
 
           {pairings.length > 0 ? (
@@ -688,136 +644,30 @@ function TasksView() {
 }
 
 const styles = StyleSheet.create({
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingLeft: spacing.s,
-    paddingRight: spacing.l,
-    minHeight: 52,
-    gap: spacing.s
-  },
-  headerLeft: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s
-  },
-  headerTitle: {
-    ...typeScale.title,
-    letterSpacing: -0.5
-  },
+  search: { flexDirection: "row", alignItems: "center", paddingLeft: 12, gap: 8, borderRadius: 15, marginBottom: 5 },
+  searchText: { flex: 1, minHeight: 44, fontSize: 15, paddingRight: 7 },
   devicePill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: 30,
-    paddingLeft: 9,
-    paddingRight: 10,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexShrink: 1,
-    maxWidth: "56%"
+    flexDirection: "row", alignItems: "center", gap: 6, minHeight: 40,
+    paddingHorizontal: 11, borderRadius: radius.pill
   },
-  devicePillText: {
-    ...typeScale.caption,
-    fontWeight: "500",
-    flexShrink: 1
-  },
-  newBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: radius.pill,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  controlBand: {
-    paddingHorizontal: spacing.l,
-    paddingTop: spacing.xs,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: spacing.s
-  },
-  scopeRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: spacing.s
-  },
-  scopeTrack: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 3,
-    borderRadius: radius.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 2
-  },
-  scopeItem: {
-    minHeight: 28,
-    paddingHorizontal: 10,
-    borderRadius: radius.s - 2,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  scopeLabel: {
-    fontSize: 12,
-    lineHeight: 16
-  },
+  devicePillText: { ...typeScale.footnote, flexShrink: 1 },
+  newBtn: { width: 44, height: 44, borderRadius: radius.pill, alignItems: "center", justifyContent: "center" },
+  controlBand: { paddingHorizontal: spacing.l, paddingVertical: spacing.s, borderBottomWidth: ios ? 0 : StyleSheet.hairlineWidth, gap: spacing.xs },
+  scopeRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.s },
+  scopeTrack: { flex: 1, maxWidth: 300 },
+  filterWrap: { maxWidth: "35%" },
   projectFilterPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    minHeight: 30,
-    maxWidth: "46%",
-    paddingHorizontal: 10,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth
+    flexDirection: "row", alignItems: "center", gap: 4, minHeight: 44,
+    paddingHorizontal: 9, borderRadius: radius.m
   },
-  projectFilterText: {
-    fontSize: 12,
-    fontWeight: "500",
-    flexShrink: 1
-  },
-  railRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s
-  },
-  railScroll: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.l
-  },
-  railTab: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    minHeight: 36,
-    paddingBottom: spacing.s
-  },
-  railLabel: {
-    ...typeScale.footnote
-  },
-  railCount: {
-    fontFamily: monoFont,
-    fontSize: 11,
-    fontWeight: "600",
-    fontVariant: ["tabular-nums"]
-  },
-  railIndicator: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: 2,
-    borderRadius: radius.pill
-  },
+  projectFilterText: { ...typeScale.footnote, fontWeight: "500", flexShrink: 1 },
+  railRow: { flexDirection: "row", alignItems: "center", gap: spacing.s },
   cloudBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: spacing.s,
-    paddingBottom: spacing.s
+    paddingHorizontal: 3
   },
   cloudBarText: {
     ...typeScale.caption,
@@ -825,7 +675,7 @@ const styles = StyleSheet.create({
     flex: 1
   },
   cloudRefreshBtn: {
-    minHeight: 30,
+    minHeight: 40,
     justifyContent: "center",
     paddingHorizontal: spacing.xs
   },
@@ -835,7 +685,7 @@ const styles = StyleSheet.create({
   },
   content: {
     paddingHorizontal: spacing.l,
-    paddingTop: spacing.m,
+    paddingTop: ios ? 0 : spacing.m,
     paddingBottom: spacing.xxl
   },
   contentWithFloatingDock: {

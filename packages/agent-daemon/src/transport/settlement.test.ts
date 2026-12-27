@@ -243,7 +243,13 @@ it.each([false, true])("reconciles the exact Git result without replaying git co
     expect(receipt.operationId).toMatch(/^[a-f0-9]{64}$/);
     expect(receipt.operationId).not.toEqual(receipt.attemptId);
     expect(git("show", "-s", "--format=%B", "HEAD")).toContain("Ocira-Operation: " + receipt.operationId);
-    db.rewindTask(id, 1, 0, { prompt: "edit", attachmentIds: [] });
+    const rewind = () => db.rewindTask(id, 1, 0, { prompt: "edit", attachmentIds: [] });
+    expect(rewind).toThrow(/协作任务/);
+    expect(replay()).toHaveLength(1);
+    // Exercise the independent task rewrite with the same committed Git receipt.
+    db.db.prepare("UPDATE tasks SET worker_id=NULL WHERE id=?").run(id);
+    rewind();
+    expect(db.db.prepare("SELECT kind FROM history_changes WHERE local_id=?").all(id)).toEqual([{ kind: "rewrite" }]);
     const saved = db.db.prepare("SELECT receipt_json FROM task_attempts WHERE id = ?").get(receipt.attemptId) as {receipt_json: string};
     expect(JSON.parse(saved.receipt_json)).toMatchObject({operationId: receipt.operationId, commitSha: head});
     expect(db.getTaskEvents({taskId: id}).filter(r => r.event.type === "task.finished")).toEqual([]);

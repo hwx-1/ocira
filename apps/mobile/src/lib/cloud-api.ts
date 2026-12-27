@@ -534,6 +534,7 @@ export class CloudApi {
       })}`
     );
     return {
+      historyRevision: result.historyRevision,
       conversationId: result.conversationId,
       messages: result.messages ?? [],
       hasMore: result.hasMore === true,
@@ -622,6 +623,7 @@ export class CloudApi {
       { signal: options.signal }
     );
     return {
+      historyRevision: result.historyRevision,
       events: result.events ?? [],
       hasMore: result.hasMore === true,
       nextBeforeSeq: result.nextBeforeSeq ?? null,

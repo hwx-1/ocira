@@ -275,9 +275,11 @@ export const ChatMessageSchema = z.object({
 
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 
+export const MAX_TASK_ATTACHMENTS = 4;
+
 export const ChatSendInputSchema = z.object({
   messages: z.array(ChatMessageSchema).min(1),
-  attachmentIds: z.array(z.string().min(1).max(128)).max(4).optional(),
+  attachmentIds: z.array(z.string().min(1).max(128)).max(MAX_TASK_ATTACHMENTS).optional(),
   preferredModelId: z.string().optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
   strict: z.boolean().default(false),

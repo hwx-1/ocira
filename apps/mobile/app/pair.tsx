@@ -4,7 +4,9 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Animated, AppState, Easing, Linking, ScrollView, StyleSheet, Text, View } from "react-native";
-import { Camera, ClipboardPaste, Link, Lock, QrCode, Settings } from "lucide-react-native";
+import { ConnectionArt } from "@/components/OciraArt";
+import { Scan } from "@/components/OciraIcons";
+import { ClipboardPaste, Link, Lock, Settings } from "lucide-react-native";
 import { TopBar } from "@/components/ChatChrome";
 import { Appear, Banner, Button, Field, Screen, Sheet, useReducedMotion } from "@/components/ui";
 import { matchesPairingGateway } from "@/lib/pairing-gateway";
@@ -170,10 +172,10 @@ export default function PairScreen() {
   };
 
   return (
-    <Screen>
+    <Screen bottomInset>
       <TopBar title="配对桌面端" onBack={() => { if (!claiming.current) exit(); }} />
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        <Appear style={styles.intro}>
+        <Appear key={scanning ? "scan" : "intro"} style={styles.intro}>
           {scanning ? (
             <View style={styles.cameraBox}>
               <CameraView
@@ -193,16 +195,21 @@ export default function PairScreen() {
               <ScanFrame />
             </View>
           ) : (
-            <View style={[styles.qrBadge, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              <QrCode size={46} strokeWidth={1.45} color={theme.text} />
-            </View>
+            <ConnectionArt width={222} />
           )}
           <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>
             {scanning ? "将二维码放入框内" : "连接你的电脑"}
           </Text>
-          <Text style={[styles.description, { color: theme.textSecondary }]}>
-            在桌面端打开「设置 → 连接 → 远程操作」，生成配对码。两端需要登录同一个账号。
-          </Text>
+          {!scanning ? <View style={[styles.steps, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+            {["在电脑上登录同一个 Ocira 账号", "打开「设置 → 连接 → 远程操作」", "生成配对码，用手机扫码"].map((step, index) => (
+              <Appear key={step} delay={65 + 45 * index} offset={6} style={styles.step}>
+                <View style={[styles.number, { backgroundColor: index === 2 ? theme.accent : theme.accentSoft }]}>
+                  <Text style={[typeScale.footnote, { fontWeight: "700", color: index === 2 ? theme.accentContrast : theme.accent }]}>{index + 1}</Text>
+                </View>
+                <Text style={[typeScale.callout, { color: theme.text, flex: 1 }]}>{step}</Text>
+              </Appear>
+            ))}
+          </View> : null}
         </Appear>
         <View style={styles.actions}>
           {!manual && error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
@@ -212,10 +219,10 @@ export default function PairScreen() {
             <Button label="打开相机权限设置" icon={Settings} variant="secondary" disabled={busy}
               onPress={() => void Linking.openSettings().catch(() => setError("请前往系统设置，允许 Ocira 使用相机。"))} />
           ) : (
-            <Button label={busy ? "正在配对…" : "扫码配对"} size="lg" icon={Camera}
+            <Button label={busy ? "正在配对…" : "扫码配对"} size="lg" icon={Scan}
               loading={requesting || busy} onPress={() => void startScan()} />
           )}
-          <Button label="使用配对链接" icon={Link} variant="ghost" disabled={busy || requesting}
+          <Button label="使用配对链接" icon={Link} variant="secondary" size="lg" disabled={busy || requesting}
             onPress={() => { stopScan(); setError(null); setManual(true); }} />
           <View style={styles.noteRow}>
             <Lock size={14} color={theme.textSecondary} strokeWidth={1.8} />
@@ -223,7 +230,7 @@ export default function PairScreen() {
           </View>
         </View>
       </ScrollView>
-      <Sheet
+      <Sheet art="device"
         visible={manual}
         dismissible={!busy}
         title="使用配对链接"
@@ -253,20 +260,14 @@ export default function PairScreen() {
 const styles = StyleSheet.create({
   content: {
     flexGrow: 1, alignSelf: "center", width: "100%", maxWidth: 510,
-    paddingHorizontal: spacing.xl, paddingTop: spacing.l, paddingBottom: spacing.xxl, gap: spacing.xl
+    paddingHorizontal: 20, paddingTop: spacing.s, paddingBottom: spacing.s, gap: 20
   },
-  intro: { flexGrow: 1, alignItems: "center", justifyContent: "center", gap: spacing.l, paddingVertical: spacing.xl },
-  title: { ...typeScale.title, textAlign: "center" },
-  description: { ...typeScale.body, textAlign: "center", maxWidth: 320 },
-  actions: { gap: spacing.s, paddingBottom: spacing.l },
-  qrBadge: {
-    width: 92,
-    height: 92,
-    borderRadius: radius.xl,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: "center",
-    justifyContent: "center"
-  },
+  intro: { flexGrow: 1, alignItems: "center", justifyContent: "center", gap: spacing.l, paddingVertical: spacing.m },
+  title: { ...typeScale.largeTitle, textAlign: "center" },
+  steps: { width: "100%", gap: 15, marginTop: 6, borderWidth: 1, padding: spacing.l, borderRadius: radius.l },
+  step: { flexDirection: "row", alignItems: "center", gap: spacing.m },
+  number: { width: 26, height: 26, borderRadius: 13, alignItems: "center", justifyContent: "center" },
+  actions: { gap: spacing.m, paddingBottom: spacing.l },
   cameraBox: {
     width: "100%", maxWidth: 340, aspectRatio: 1, borderRadius: radius.xl, overflow: "hidden",
     alignItems: "center", justifyContent: "center", backgroundColor: "#0b0d10"

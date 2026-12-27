@@ -79,7 +79,7 @@ export function PlanReviewCard({
             <Button label="驳回" variant="secondary" disabled={busy} onPress={() => setRejecting(true)} style={styles.flex} />
             <Button label="允许并执行" icon={ListChecks} disabled={busy} onPress={() => onResolve(true)} style={styles.flex} />
           </View>
-          <Sheet visible={rejecting} title="驳回计划" onClose={() => setRejecting(false)} dismissible={!busy}>
+          <Sheet art="edit" visible={rejecting} title="驳回计划" onClose={() => setRejecting(false)} dismissible={!busy}>
             <ScrollView contentContainerStyle={styles.rejectBody} keyboardShouldPersistTaps="handled">
               <Text style={[styles.detail, { color: theme.textSecondary }]}>{plan.goalSummary}</Text>
               <Field accessibilityLabel="调整意见，必填" value={reason} onChangeText={setReason}

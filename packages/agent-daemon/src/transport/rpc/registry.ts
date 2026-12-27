@@ -1,3 +1,4 @@
+import { withContract } from "./commands.js";
 import type { RpcHandler, RpcRoutes } from "./context.js";
 
 const retiredMigrations = new Set(["history.scan", "history.import", "migration.scan", "migration.import"]);
@@ -14,7 +15,7 @@ export function registerRoutes(domains: readonly RpcRoutes[]): ReadonlyMap<strin
   for (const routes of domains) {
     for (const [method, handler] of Object.entries(routes)) {
       if (handlers.has(method)) throw new Error("Duplicate daemon RPC " + method);
-      handlers.set(method, handler);
+      handlers.set(method, withContract(method, handler));
     }
   }
   return handlers;

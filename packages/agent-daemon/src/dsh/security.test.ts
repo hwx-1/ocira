@@ -30,10 +30,6 @@ describe("DSH 生产式 Node 权限边界", () => {
       pluginId: "security",
       manifest,
       entry: path.join(here, "fixtures/security-child.mjs"),
-      nodePermissionArgs: [
-        "--permission",
-        `--allow-fs-read=${here}`
-      ],
       adapter: {
         onCapability: async () => { throw new Error("UNAUTHORIZED"); }
       }

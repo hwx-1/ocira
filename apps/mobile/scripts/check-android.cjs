@@ -50,7 +50,15 @@ async function check() {
   )), "Speech recognition package visibility");
   const styles = await XML.readXMLAsync({ path: resolve(main, "res/values/styles.xml") });
   const launch = AndroidConfig.Styles.getStylesGroupAsObject(styles, { name: "Theme.App.SplashScreen" });
-  assert.equal(launch?.["android:windowSplashScreenAnimatedIcon"], "@mipmap/ic_launcher_foreground");
+  assert.equal(launch?.windowSplashScreenAnimatedIcon, "@drawable/splashscreen_logo");
+  assert.equal(launch?.windowSplashScreenBackground, "@color/splashscreen_background");
+  for (const density of ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]) {
+    assert.ok(existsSync(resolve(main, "res/drawable-" + density + "/splashscreen_logo.png")));
+  }
+  for (const [folder, expected] of [["values", "#FCFCFF"], ["values-night", "#131421"]]) {
+    const colors = await XML.readXMLAsync({ path: resolve(main, "res", folder, "colors.xml") });
+    assert.equal(colors.resources.color.find(({ $ }) => $.name === "splashscreen_background")?._, expected);
+  }
   const strings = await XML.readXMLAsync({ path: resolve(main, "res/values/strings.xml") });
   assert.equal(strings.resources.string.find(({ $ }) => $.name === "expo_system_ui_user_interface_style")?._, "automatic");
   assert.equal(Manifest.getMainApplicationMetaDataValue(xml,

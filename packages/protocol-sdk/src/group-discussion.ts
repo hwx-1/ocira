@@ -47,7 +47,7 @@ export interface GroupSendInput {
   mode?: "chat" | "task" | "board";
   replyToId?: number;
   skillIds?: string[];
-  /** 一次性多选的目标成员：显式给出时优先于正文里的 @ 解析，仅派发给已启用成员。 */
+  /** 一次性多选的目标成员。设有总控时，@所有人 开工仍由总控先分析，多选限制候选执行人。 */
   targetBotIds?: string[];
   /** 同一次发送重试必须沿用此值。 */
   requestId?: string;
@@ -81,7 +81,7 @@ const explicitDeferral = /(?:暂不|先不|先别|不再|不要|别|无需|不�
 const blockingQuestion = /(?:要不要|是否(?:需要|现在|直接|立刻|先)?(?:动手|开工|执行|改|实现|派发|派活|继续)|行吗|可以吗|同意吗|确认一下|你觉得呢|你怎么看|请确认|需要先讨论吗)[？?]?|(?:^|\n)[^\n]*[？?]\s*$/i;
 
 /** 用户在对话中明确发出“开工/按方案落地”指令。 */
-const userExecutionGoAhead = /(?:^|[\s，,。!！])(?:开始(?:做|改|干|执行|实现|开发|动手|落实|重构|修复|开工)|直接(?:开工|执行|实现|开发|修改|改吧|派活|动手|落地)|按(?:这个|上面|刚才|讨论的|此)?(?:方案|结论|计划)?(?:开始|直接)?(?:做|改|执行|实现|开工|落地)|就这么(?:定|做|改|办)|可以开工了|开工吧?|执行吧|落实吧|落地吧|去改吧|开始派活|自动派活|帮我(?:直接)?(?:改|修复|实现|重构|开发|优化|补齐))(?:$|[\s，,。!！～~吧了呀啊])/i;
+const userExecutionGoAhead = /(?:^|[\s，,。!！])(?:开始(?:干活|你的工作|做|改|干|执行|实现|开发|动手|落实|重构|修复|开工)|直接(?:开工|执行|实现|开发|修改|改吧|派活|动手|落地)|按(?:这个|上面|刚才|讨论的|此)?(?:方案|结论|计划)?(?:开始|直接)?(?:做|改|执行|实现|开工|落地)|就这么(?:定|做|改|办)|可以开工了|开工吧?|执行吧|落实吧|落地吧|去改吧|开始派活|自动派活|帮我(?:直接)?(?:改|修复|实现|重构|开发|优化|补齐))(?:$|[\s，,。!！～~吧了呀啊])/i;
 
 /** 匹配 Bot 回复中显式输出的结构化派活代码块：```dispatch ... ``` */
 const DISPATCH_BLOCK_RE = /```(?:dispatch|group-dispatch)\s*\n([\s\S]*?)```/gi;
@@ -108,17 +108,57 @@ export interface GroupPlanOptionsProposal {
 
 /** 只把查询进度的短句当作查询，避免把“实现进度查询功能”误判为查询。 */
 export function isGroupProgressQuery(content: string): boolean {
-  const text = content.replace(/@[^\s，,。]+/g, "").trim().replace(/[？?！!。]+$/, "");
+  const text = content.replace(/[@＠][^\s，,。:：]+[，,。:：]*/g, "").trim().replace(/[？?！!。]+$/, "");
   return /^(?:(?:请|帮我|麻烦|看下|看看|查一下|查看|查询|汇报|同步|说下|告诉我|现在|目前|当前|一下|这个|那个|刚才的|群里|所有|各个|你们|的|任务板|任务|项目|工作|执行|开发|整体|最新|\s)*)(?:进度|进展|状态|完成情况|执行情况|做到哪|到哪一步|怎么样了|完成了吗|做好了吗|做完了吗|还有哪些任务)(?:如何|怎么样|怎样|到哪|到哪一步|多少|是什么|呢|了|吗|啊|呀|一下|最新情况|\s)*$/u.test(text)
     || /^(?:.{1,64}(?:进度如何|进展如何|进度怎么样了?|处理得怎么样了|做到哪一步了|做完了吗|完成了吗|有进展吗)|(?:status|progress)(?: update)?)$/i.test(text);
 }
 
-/** 判定用户本轮发言是否是明确拍板/要求开工执行的信号（排除疑问句与暂缓语气）。 */
+// Explicit holds always win, even if the same message describes the eventual change.
+// Distinguish the analysis phase of an authorized task from an analysis-only request.
+const waitForApproval = /(?:等|等到|等待|待|须经|需经|先让|需要|请|由)(?:我|用户|群主|我方|本人|我们|人工|你)?(?:的|先|来|再次|最终|明确)?(?:确认|同意|批准|拍板|授权|审批)|(?:等待?|待)(?:我|群主|用户)(?:的指令|说开始|通知)|(?:确认|同意|批准|拍板|授权)(?:(?:了|之后|后)?再|之后|后)(?:开始|动手|开工|执行|修改|改|写|开发|实现|派)|\b(?:wait for (?:my )?(?:approval|confirmation)|after my approval)\b/i;
+const holdWork = /(?:不需要|不允许|不能|不得|暂缓|不要|禁止|先别|先不|暂不|不用|无需|别|不)(?:你们|你|大家)?(?:现在|自动|直接|实际|马上|立即|再|进行|开始)*(?:动手|写代码|干活|开工|执行|运行|派活|派发|开发|实现|改代码|修改|动代码|动文件)|(?:只|仅)(?:是|需|需要)?(?:做|进行|来|给|提供|输出)?(?:分析|讨论|探讨|评审|聊聊|建议|方案|计划)|只读(?:分析|排查|检查)|\b(?:discuss only|do not start|don't start|analysis only)\b/i;
+const analysisFirst = /(?:先|大家|一起|都)(?:做|进行|来)?(?:分析|讨论|探讨|评审|聊聊)|集思广益|头脑风暴|讨论一下|先(?:给我|给出|给|出|提供)(?:一份|个)?(?:方案|计划)/;
+const stagedWork = /(?:然后|之后|随后|再|接着)(?:直接|自动|开始)?(?:派活|派发|开工|执行|实现|开发|改造|修复|落地)/;
+const startWork = /(?:^|[\s，,。!！：:])(?:现在|请|帮我|你|大家|一起|立即)*(?:开始(?:实现|开发|修复|优化|执行|改造|干活|工作|动手|编写|做|改|按(?:照)?.{0,24}(?:干活|执行|开发|实施|实现))|直接(?:实现|开发|修复|执行|开工)|进行开发|按.{0,20}(?:落地|执行|实现|开发))|(?:根据|按照?).{1,32}(?:分工|任务|方案|计划)(?:来|开始|进行|继续)?(?:开发|执行|落实|实现|干活)/;
+const asksForAdvice = /(?:要不要|能不能|可不可以|是否(?:需要|现在|可以)?|如何|怎么)(?:开始|开工|执行|开发|实现|改造|修复|优化|派活|派发)|(?:有哪些|怎么样|是否可行|可以吗|能做吗|可行吗|要多久|行不行|有什么建议|该怎么做|如何做|怎么做|如何实现|怎么实现|了吗|吗|呢)[。！!]*$|[?？]$/u;
+
+export function isGroupDiscussionOnly(content: string): boolean {
+  // A file-scope constraint is not a veto on the requested change. Keep the
+  // original text for execution, and preserve any other hold in the same message.
+  const text = content.trim().replace(
+    /(?:不要|不得|禁止|别|不能|不允许)(?:修改|改动?|动)(?:任何)?(?:无关|不相关|其他|其它)的?(?:文件|代码|模块|功能|目录)/g, " "
+  );
+  if (explicitDeferral.test(text) || holdWork.test(text) || waitForApproval.test(text) || asksForAdvice.test(text)) return true;
+  return analysisFirst.test(text) && !stagedWork.test(text) && !startWork.test(text) && !userExecutionGoAhead.test(text);
+}
+
+/** A keyword inside a question, code example or quoted plan is not authorization. */
 export function isUserExecutionGoAhead(content: string): boolean {
-  const trimmed = content.trim();
-  if (!trimmed || isGroupProgressQuery(trimmed)) return false;
-  if (explicitDeferral.test(trimmed) || /[？?]\s*$/.test(trimmed)) return false;
-  return userExecutionGoAhead.test(trimmed);
+  const text = withoutGroupAddress(content);
+  if (!text || isGroupProgressQuery(text) || isGroupDiscussionOnly(text)) return false;
+  return userExecutionGoAhead.test(text) || startWork.test(text) || (analysisFirst.test(text) && stagedWork.test(text));
+}
+
+// Keep the original user message intact, including the exact text used for request replay.
+const groupAddress = /(^|[^a-zA-Z0-9_.+@-])[@＠][ \t]*(?:all|所有人|全体成员|全体)(?=[^\p{L}\p{N}_]|开始|开工|请|先讨论|讨论|先分析|查看进度|继续|$)/iu;
+export function mentionsAll(content: string): boolean {
+  return groupAddress.test(content);
+}
+
+export function withoutGroupAddress(content: string): string {
+  return content.replace(groupAddress, "$1 ").trim();
+}
+
+export function resolveGroupCoordinator<T extends { id: string; name: string }>(
+  members: readonly T[], setting?: string | null
+): T | undefined {
+  if (setting != null) return members.find(b => b.id === setting);
+  const leads = members.filter(b => /^(?:总控(?:\s*(?:agent|机器人))?|coordinator)$/i.test(b.name.trim()));
+  return leads.length === 1 ? leads[0] : undefined;
+}
+
+export function isGroupResume(content: string): boolean {
+  return /^(?:请|现在)?(?:继续|继续执行|继续开工|恢复执行|重试|重试失败任务|接着做)[！!。吧]*$/.test(content.replace(/^(?:[@＠][^\s，,。:：]+[\s，,。:：]+)+/, "").trim());
 }
 
 export function allowsGroupConclusion(content: string): boolean {
@@ -534,6 +574,17 @@ export function groupPlanInstruction(plan: GroupBoardPlan): string {
   ].join("\n");
 }
 
+export function groupMentions(members: readonly { name: string }[], content: string) {
+  const names = [...new Set(members.map((bot) => bot.name).filter(Boolean))]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return names.length
+    ? new Set([...content.matchAll(new RegExp(
+      `(?:^|[^a-zA-Z0-9_.+@-])[@＠][ \t]*(${names.join("|")})(?![\\p{L}\\p{N}_])`, "gu"
+    ))].map((match) => match[1]))
+    : new Set<string>();
+}
+
 /**
  * A single unaddressed message should not start one independent job per member.
  * Explicit mentions preserve collaboration; task-board workers claim distinct items.
@@ -553,16 +604,8 @@ export function routeGroupTargets<T extends { id: string; name: string; enabled:
     claimingIds?: ReadonlySet<string>;
   } = {}
 ): T[] {
-  const mentionAll = /(?:^|[^a-zA-Z0-9_.+@-])@(?:all|全体成员|全体)(?![\p{L}\p{N}_])/iu.test(content);
-  const names = [...new Set(members.map((bot) => bot.name).filter(Boolean))]
-    .sort((a, b) => b.length - a.length)
-    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const mentions = names.length
-    ? new Set([...content.matchAll(new RegExp(
-      `(?:^|[^a-zA-Z0-9_.+@-])@(${names.join("|")})(?![\\p{L}\\p{N}_])`, "gu"
-    ))].map((match) => match[1]))
-    : new Set<string>();
-
+  const mentionAll = mentionsAll(content);
+  const mentions = groupMentions(members, content);
   const enabled = members.filter((bot) => bot.enabled);
   const explicit = options.targetIds?.length ? new Set(options.targetIds) : null;
   const targets = explicit

@@ -164,3 +164,24 @@ describe("PluginRegistryStore 冲突偏好与持久化", () => {
     expect(() => store.setEnabled(item.id, true)).toThrow(/不兼容/);
   });
 });
+
+it("启用只授予必要权限，明确拒绝不可被批量批准覆盖，单项授权绑定版本", () => {
+  const store = new PluginRegistryStore(db, () => now);
+  const center = new PluginCenterService(store);
+  const item = record("grants");
+  item.manifest.permissions = [
+    { permission: "process.spawn", commands: ["node"] },
+    { permission: "file.read", paths: ["/example"] }
+  ];
+  store.upsertScanned([item]);
+  expect(center.approveDeclaredPermissions(item.id, true).permissions.map(p => p.permission)).toEqual(["process.spawn"]);
+  center.decidePermission(item.id, item.fingerprint, "process.spawn", "deny");
+  expect(center.approveDeclaredPermissions(item.id).permissions.find(g => g.permission === "process.spawn")?.decision).toBe("deny");
+  expect(() => center.decidePermission(item.id, "old", "process.spawn", "allow")).toThrow(/更新/);
+  expect(() => center.decidePermission(item.id, item.fingerprint, "env.read", "allow")).toThrow(/无效/);
+  expect(() => center.setPermissions(item.id, [{permission: "process.spawn", commands: ["node extra"], decision: "allow"}]))
+    .toThrow(/命令超出/);
+  const result = center.decidePermission(item.id, item.fingerprint, "process.spawn", "allow");
+  expect(result.permissions).toHaveLength(2);
+  expect(result.permissions.find(g => g.permission === "process.spawn")).toMatchObject({ decision: "allow", commands: ["node"] });
+});

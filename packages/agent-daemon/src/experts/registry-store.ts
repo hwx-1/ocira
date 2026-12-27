@@ -291,6 +291,29 @@ export class ExpertRegistry {
     return this.experts.get(id)?.filePath;
   }
 
+  /** Capability-based roles use the separately approved MCP catalog. An
+   * explicit tool list, a plugin role or a missing role can only narrow it. */
+  mcpPolicy(ids: readonly string[]) {
+    let readOnly = false;
+    let allowed: string[] | undefined;
+    for (const id of new Set(ids)) {
+      const record = this.experts.get(id);
+      const expert = this.getExpert(id);
+      if (!record || !expert) return { allowed: [], readOnly: true };
+      const declared = matter(record.raw).data.allowedTools;
+      if (!Array.isArray(declared) && expert.source !== "plugin") {
+        if (expert.capabilities.some(cap => cap === "all" || cap === "code" || cap === "terminal")) continue;
+        if (expert.capabilities.includes("read")) {
+          readOnly = true;
+          continue;
+        }
+      }
+      const exact = this.getExactAllowedTools(expert).filter(name => name.startsWith("mcp:"));
+      allowed = allowed === undefined ? exact : allowed.filter(name => exact.some(item => item === name));
+    }
+    return { allowed, readOnly };
+  }
+
   /** 按能力包或旧版精确白名单裁剪系统工具。 */
   public filterToolsForExpert(
     expert: Pick<ExpertConfig, "id" | "allowedTools">,

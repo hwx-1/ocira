@@ -4,7 +4,7 @@ import type { RetryNotice } from "../lib/reply-progress";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { getBotFile } from "./useBotFile";
 import {
-  discussionReceiptKey, groupTaskOutcome, reconcileGroupMembers, settleGroupTaskStream,
+  discussionReceiptKey, groupTaskOutcome, reconcileGroupGates, reconcileGroupMembers, settleGroupTaskStream,
   terminalDiscussionKey, updateGroupMember, type GroupTaskOutcome
 } from "../lib/group-recovery";
 import {
@@ -275,7 +275,9 @@ export function useCollab(enabled: boolean) {
         if (loadedRef.current.has(groupId)) setBoardTasks((prev) => ({ ...prev, [groupId]: board }));
       }),
       daemonRpc.request<{ groupId: string; gates: DecisionGateView[] }>("group.gate.list", { groupId }).then((res) => {
-        if (loadedRef.current.has(groupId)) setGates((prev) => ({ ...prev, [groupId]: res.gates }));
+        if (loadedRef.current.has(groupId)) setGates((prev) => ({
+          ...prev, [groupId]: reconcileGroupGates(groupId, prev[groupId], res?.gates)
+        }));
       }).catch(() => undefined)
     ]);
   }, [refreshGroupMessages]);
@@ -681,6 +683,15 @@ export function useCollab(enabled: boolean) {
         }));
         return;
       }
+      if (type === "group.messagesChanged") {
+        const groupId = String(ev.groupId ?? "");
+        if (groupId && Array.isArray(ev.messages)) {
+          acceptGroupMessages(groupId, (ev.messages as GroupMessageView[]).filter(m => m.groupId === groupId));
+          void refreshStatuses(groupId).catch(() => undefined);
+          void refreshGroups().catch(() => undefined);
+        }
+        return;
+      }
       if (type === "group.message") {
         const groupId = String(ev.groupId ?? "");
         const msg = ev.message as GroupMessageView | undefined;
@@ -733,13 +744,10 @@ export function useCollab(enabled: boolean) {
       if (type === "group.gate.updated") {
         const groupId = String(ev.groupId ?? "");
         const gate = ev.gate as DecisionGateView;
-        setGates((prev) => {
-          const list = prev[groupId] ?? [];
-          const next = list.some((g) => g.id === gate.id)
-            ? list.map((g) => (g.id === gate.id ? gate : g))
-            : [gate, ...list];
-          return { ...prev, [groupId]: next };
-        });
+        if (!groupId || !gate?.id || gate.groupId !== groupId) return;
+        setGates((prev) => ({
+          ...prev, [groupId]: reconcileGroupGates(groupId, prev[groupId], [gate])
+        }));
         return;
       }
       if (type === "worker.created" || type === "worker.released") {
@@ -1000,8 +1008,8 @@ export function useCollab(enabled: boolean) {
   );
 
   const saveGroupSoul = useCallback(
-    async (groupId: string, content: string) => {
-      await daemonRpc.request<{ groupId: string; content: string }>("group.soul.save", { groupId, content });
+    async (groupId: string, content: string, coordinatorBotId?: string | null) => {
+      await daemonRpc.request<{ groupId: string; content: string }>("group.soul.save", { groupId, content, coordinatorBotId });
       await refreshGroups();
     },
     [refreshGroups]
@@ -1024,13 +1032,9 @@ export function useCollab(enabled: boolean) {
           note: input.note
         }
       );
-      setGates((prev) => {
-        const list = prev[input.groupId] ?? [];
-        const next = list.some((g) => g.id === result.gate.id)
-          ? list.map((g) => (g.id === result.gate.id ? result.gate : g))
-          : [result.gate, ...list];
-        return { ...prev, [input.groupId]: next };
-      });
+      setGates((prev) => ({
+        ...prev, [input.groupId]: reconcileGroupGates(input.groupId, prev[input.groupId], [result.gate])
+      }));
       void refreshWorkers().catch(() => undefined);
       return result;
     },

@@ -27,6 +27,16 @@ export function taskPickerChoice(choices: Choices, project: string, taskId: stri
   };
 }
 
+/** Display an inherited Bot route without sending it as an explicit override
+ * on the next turn. Explicit Auto (empty string) takes precedence too. */
+export function taskPickerDisplay(id: string, changed: boolean, pin?: string, models?: readonly TaskModelOption[] | null) {
+  if (changed || id || !pin) return id;
+  const exact = models?.find(model => model.id === pin);
+  if (exact) return exact.id;
+  const matching = models?.filter(model => model.logicalModelId === pin);
+  return matching?.find(m => m.available)?.id ?? matching?.[0]?.id ?? pin;
+}
+
 export function readModelChoices(key: string): Choices {
   try {
     const entries: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");

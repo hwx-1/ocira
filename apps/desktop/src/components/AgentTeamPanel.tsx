@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowUpRight, ChevronRight, CirclePause, Loader2, MessageSquare, Pencil, Plus,
+  ArrowLeft, Ellipsis, LayoutGrid, Upload, BrainCircuit, Clock3, Cpu, Folder, MessagesSquare, Shapes, ShieldCheck, ChevronRight, CirclePause, Loader2, MessageSquare, Pencil, Plus,
   RefreshCw, Search, Settings2, UsersRound, X
 } from "lucide-react";
 import type { BotInfo, GroupInfo, LogicalModel, ProjectInfo, TaskModelOption } from "@myagent/protocol-sdk";
@@ -8,15 +8,18 @@ import { readBotExpert } from "../lib/bot-identity";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { selectExpertByOffset } from "../lib/expert-editor";
 import { useI18n } from "../lib/i18n";
-import { agentAvailable } from "../lib/named-agent";
+import { agentAvailable, agentProfilePrefill } from "../lib/named-agent";
 import { baseName } from "../lib/workspace-types";
+import { botEffortLabel } from "./BotModelSelector";
 import { BotAvatar } from "./BotAvatar";
 import { ExpertsPanel, type ExpertsPanelProps } from "./ExpertsPanel";
 import { AgentProfileDialog, type AgentProfiles } from "./NamedAgents";
-import { TeamNavigation } from "./TeamNavigation";
+import { TeamNavigation, TeamPopover } from "./TeamNavigation";
 import { Button } from "./settings/primitives";
 
 type Props = ExpertsPanelProps & {
+  initialMemberId?: string | null;
+  onCreateFrom?: (mode: "templates" | "import") => void;
   bots: BotInfo[];
   projects: ProjectInfo[];
   groups: GroupInfo[];
@@ -31,15 +34,10 @@ type Props = ExpertsPanelProps & {
   onManage: (id: string) => void;
 };
 
-const ICON = "oc-button oc-button--icon oc-button--compact";
+const ICON = "oc-button oc-button--icon";
 const NOTE = "m-0 text-xs leading-relaxed text-fg-muted";
-const SECTION = "m-0 mb-2 text-[13px] font-semibold text-fg";
-
-function MemberField({ label, children }: { label: string; children: React.ReactNode }) {
-  return <div className="grid min-w-0 grid-cols-[minmax(84px,28%)_1fr] gap-x-3 text-[12.5px] leading-relaxed">
-    <dt className="text-fg-muted">{label}</dt>
-    <dd className="m-0 min-w-0 break-words text-fg [overflow-wrap:anywhere]">{children}</dd>
-  </div>;
+function MemberField({ label, icon: Icon, children }: { label: string; icon: typeof Cpu; children: React.ReactNode }) {
+  return <div><dt>{label}</dt><dd><Icon size={14} aria-hidden />{children}</dd></div>;
 }
 
 function MemberDetail({ member, experts, models, taskModels, projects, groups, chatProject, chatBusy,
@@ -61,53 +59,48 @@ function MemberDetail({ member, experts, models, taskModels, projects, groups, c
     : !agentAvailable(member, chatProject) ? "team.projectHint"
     : requiresApi ? "team.modelHint" : chatBusy ? "team.busy" : null;
   const updated = new Date(member.updatedAt);
-  return <article data-team-detail={member.id} className="grid min-w-0 gap-5 [overflow-wrap:anywhere]">
-    <header className="flex min-w-0 flex-wrap items-center gap-3">
-      <BotAvatar avatar={member.avatar} size="xl" />
-      <div className="min-w-0 flex-1">
-        <h3 className="m-0 text-[21px] font-semibold leading-tight tracking-[-0.02em] text-fg">{member.name}</h3>
-        <p className="mt-1 mb-0 text-[11.5px] text-fg-muted">
-          {t(member.enabled ? "expertLibrary.enabled" : "expertLibrary.disabled")} · <code>@{member.id}</code>
-        </p>
-      </div>
-      <Button disabled={disabled} onClick={onEdit}><Pencil size={13} aria-hidden />{t("team.edit")}</Button>
-    </header>
-    <section>
-      <h4 className={SECTION}>{t("team.role")}</h4>
-      <p className="m-0 whitespace-pre-wrap text-[13px] leading-relaxed text-fg">{member.persona || t("team.noRole")}</p>
-    </section>
-    <dl className="m-0 grid min-w-0 gap-2">
-      <MemberField label={t("team.model")}>{model || t("team.auto")}</MemberField>
-      <MemberField label={t("team.effort")}>{member.reasoningEffort && member.reasoningEffort !== "default"
-        ? member.reasoningEffort : t("team.default")}</MemberField>
-      <MemberField label={t("team.project")}>{project
-        ? projects.find(item => item.path === project)?.name || baseName(project) : t("team.unbound")}</MemberField>
-      {Number.isFinite(updated.getTime()) && <MemberField label={t("team.updated")}>
-        <time dateTime={updated.toISOString()}>{updated.toLocaleString(lang === "en" ? "en-US" : "zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time>
-      </MemberField>}
-    </dl>
-    <section>
-      <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-1.5">
-        <h4 className="m-0 text-[13px] font-semibold text-fg">{t("team.independent")}</h4>
-        <Button variant="primary" disabled={disabled || Boolean(reason)} onClick={() => onUseAgent(member.id)}>
-          {t("team.use")}<ArrowUpRight size={14} aria-hidden />
-        </Button>
-      </div>
-      <p className={NOTE}>{t("team.limits")}</p>
-      {reason && <p className="mt-1 mb-0 text-xs text-amber">{t(reason)}</p>}
-    </section>
-    <section>
-      <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-1.5">
-        <h4 className="m-0 text-[13px] font-semibold text-fg">{t("team.bot")}</h4>
-        <div className="flex flex-wrap gap-1.5">
-          <Button disabled={disabled} onClick={() => onManage(member.id)}><Settings2 size={14} aria-hidden />{t("team.manage")}</Button>
-          <Button disabled={disabled || !member.enabled} onClick={() => onChat(member.id)}>
-            <MessageSquare size={14} aria-hidden />{t("team.chat")}
-          </Button>
+  return <article data-team-detail={member.id} className="team-content">
+    <header className="team-heading">
+      <div className="flex min-w-0 flex-1 items-center gap-4">
+        <BotAvatar avatar={member.avatar} size="2xl" />
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-x-3">
+            <h3>{member.name}</h3>
+            <span className={`team-status ${member.enabled ? "text-green" : "text-fg-muted"}`}>
+              {t(member.enabled ? "expertLibrary.enabled" : "expertLibrary.disabled")}
+            </span>
+          </div>
+          <code className="mt-1 block text-fg-muted">@{member.id}</code>
         </div>
       </div>
-      <dl className="m-0 grid min-w-0 gap-2">
-        <MemberField label={t("team.template")}>
+      <div className="team-actions">
+        <Button disabled={disabled} onClick={onEdit}><Pencil size={14} aria-hidden />{t("team.edit")}</Button>
+        <button type="button" className="oc-button oc-button--icon oc-button--subtle" disabled={disabled}
+          title={t("team.manage")} aria-label={t("team.manage")} onClick={() => onManage(member.id)}><Settings2 size={16} /></button>
+      </div>
+    </header>
+    <p className="my-5 whitespace-pre-wrap text-sm leading-6 text-fg-muted">{member.persona || t("team.noRole")}</p>
+    <section className="team-block">
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <h4>{t("team.execution")}</h4>
+        <button type="button" className="team-link disabled:opacity-50" disabled={disabled}
+          onClick={() => onManage(member.id)}>{t("team.manage")}<ChevronRight size={13} aria-hidden /></button>
+      </div>
+      <dl className="team-fields min-[940px]:grid-cols-2">
+        <MemberField icon={Cpu} label={t("team.model")}>{model || t("team.auto")}</MemberField>
+        <MemberField icon={Folder} label={t("team.project")}>{project
+          ? projects.find(item => item.path === project)?.name || baseName(project) : t("team.unbound")}</MemberField>
+        <MemberField icon={BrainCircuit} label={t("team.effort")}>{member.reasoningEffort && member.reasoningEffort !== "default"
+          ? <span title={member.reasoningEffort}>{botEffortLabel(member.reasoningEffort, lang === "en")}</span> : t("team.default")}</MemberField>
+        {Number.isFinite(updated.getTime()) && <MemberField icon={Clock3} label={t("team.updated")}>
+          <time dateTime={updated.toISOString()}>{updated.toLocaleString(lang === "en" ? "en-US" : "zh-CN", { dateStyle: "medium", timeStyle: "short" })}</time>
+        </MemberField>}
+      </dl>
+    </section>
+    <section className="team-block">
+      <h4>{t("team.relations")}</h4>
+      <dl className="team-fields mt-4!">
+        <MemberField icon={Shapes} label={t("team.template")}>
           {template ? <button type="button" onClick={() => onTemplate(template.id)}
             className="inline text-left font-medium text-accent hover:underline">
             {template.name}<ChevronRight aria-hidden className="inline" size={13} />
@@ -115,22 +108,35 @@ function MemberDetail({ member, experts, models, taskModels, projects, groups, c
           {template && !template.enabled && <span> · {t("expertLibrary.disabled")}</span>}
           {binding.legacyExpertId && <span> · {t("team.legacy")}</span>}
         </MemberField>
-        <MemberField label={t("team.groups")}>{memberships.length ? memberships.map(group => group.name).join(" · ") : t("team.none")}</MemberField>
-        <MemberField label={t("team.approval")}>{t(member.approvalMode === "manual" ? "team.manual" : "team.policy")}</MemberField>
+        <MemberField icon={MessagesSquare} label={t("team.groups")}>{memberships.length ? memberships.map(group => group.name).join(" · ") : t("team.none")}</MemberField>
+        <MemberField icon={ShieldCheck} label={t("team.approval")}>{t(member.approvalMode === "manual" ? "team.manual" : "team.policy")}</MemberField>
       </dl>
     </section>
+    <footer className="team-footer py-5!">
+      <div className="min-w-[200px] flex-1">
+        <h4>{t("team.independent")}</h4>
+        <p className={NOTE}>{t("team.limits")}</p>
+        {reason && <p className="mt-1 mb-0 text-xs text-amber">{t(reason)}</p>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={disabled || !member.enabled} onClick={() => onChat(member.id)}>
+          <MessageSquare size={14} aria-hidden />{t("team.chat")}
+        </Button>
+        <Button variant="primary" disabled={disabled || Boolean(reason)} onClick={() => onUseAgent(member.id)}>{t("team.use")}</Button>
+      </div>
+    </footer>
   </article>;
 }
 
 /** Saved Bot identities and reusable role templates deliberately retain separate IDs and lifecycles. */
 export function AgentTeamPanel(props: Props) {
   const { bots, profiles, models, taskModels, connected = true, onClose, onSync } = props;
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [templates, setTemplates] = useState<{ id?: string } | null>(null);
   const [editor, setEditor] = useState<{ edit?: BotInfo; prefill?: Pick<BotInfo, "name" | "persona"> } | null>(null);
   const [query, setQuery] = useState("");
-  const [requested, setRequested] = useState<string | null>(null);
-  const [mobileDetail, setMobileDetail] = useState(false);
+  const [requested, setRequested] = useState<string | null>(props.initialMemberId ?? null);
+  const [mobileDetail, setMobileDetail] = useState(Boolean(props.initialMemberId));
   const [sync, setSync] = useState<"loading" | "ready" | "failed">(connected && !bots.length ? "loading" : "ready");
   const rows = useRef(new Map<string, HTMLButtonElement>());
   const search = useRef<HTMLInputElement>(null);
@@ -184,14 +190,12 @@ export function AgentTeamPanel(props: Props) {
   }, [member?.id, showingDetail, templates]);
   const pick = (id: string) => { setRequested(id); setMobileDetail(true); };
   const profileDialog = editor && <AgentProfileDialog profiles={profiles} bots={bots} models={models} taskModels={taskModels}
-    editing={editor.edit} prefill={editor.prefill} disabled={locked} onCancel={() => setEditor(null)}
+    editing={editor.edit} prefill={editor.prefill} experts={props.experts} disabled={locked} onCancel={() => setEditor(null)}
     onSaved={bot => { setEditor(null); setQuery(""); setTemplates(null); pick(bot.id); }} />;
   if (templates) return <>
     <ExpertsPanel {...props} initialExpertId={templates.id} members={bots}
       onPrefill={locked ? undefined : (name, description) => {
-        // Copy public text only. Do not bind a role, inherit its prompt or grant tool access.
-        const shortName = name.slice(0, 40).replace(/[\uD800-\uDBFF]$/, "");
-        setEditor({ prefill: { name: shortName, persona: description.slice(0, 2000) } });
+        setEditor({ prefill: agentProfilePrefill(name, description) });
       }}
       onShowMembers={id => {
         if (id) { setQuery(""); pick(id); }
@@ -204,22 +208,19 @@ export function AgentTeamPanel(props: Props) {
     <div role="presentation" className="oc-dialog-backdrop fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-5"
       onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-labelledby={headingId} data-agent-team ref={dialog} inert={Boolean(editor)}
-        className="oc-dialog-surface flex h-[min(680px,calc(100dvh-2rem))] w-[960px] max-w-full flex-col overflow-hidden">
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-3 sm:px-5">
-          <div className="flex min-w-[128px] flex-1 items-center gap-2.5">
-            <UsersRound size={20} className="shrink-0 text-fg-muted" aria-hidden />
-            <div>
-              <h2 id={headingId} className="m-0 text-[17px] font-semibold tracking-[-0.02em] text-fg">{t("nav.experts")}</h2>
-              <p className="m-0 text-[11.5px] leading-relaxed text-fg-muted" role="status">
-                {connected && sync === "loading" ? t("common.loading") : t("team.count", { enabled: bots.filter(bot => bot.enabled).length, total: bots.length })}
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-1">
+        data-page-navigation={!editor} data-overview={!showingDetail} className="oc-dialog-surface team-window">
+        <header className="team-bar">
+          <div className="team-title"><UsersRound size={21} aria-hidden /><h2 id={headingId}>{t("nav.experts")}</h2></div>
+          <TeamNavigation members={bots.length} roles={props.experts.length} onSwitch={() => setTemplates({})} />
+          <div className="team-actions">
             <button type="button" className={ICON} aria-label={t("common.refresh")} title={t("common.refresh")}
               disabled={!connected || sync === "loading"} onClick={() => void refresh()}>
               {connected && sync === "loading" ? <Loader2 size={14} className="motion-safe:animate-spin" /> : <RefreshCw size={14} />}
             </button>
+            {props.onCreateFrom && <TeamPopover label={t("team.createOptions")} trigger={<Ellipsis size={16} />}>
+              <button type="button" disabled={locked} onClick={() => props.onCreateFrom?.("templates")}><LayoutGrid size={15} />{t("team.scenarios")}</button>
+              <button type="button" disabled={locked} onClick={() => props.onCreateFrom?.("import")}><Upload size={15} />{t("team.import")}</button>
+            </TeamPopover>}
             <Button variant="primary" disabled={locked} onClick={() => setEditor({})}>
               <Plus size={14} aria-hidden />{t("team.create")}
             </Button>
@@ -228,7 +229,7 @@ export function AgentTeamPanel(props: Props) {
             </button>
           </div>
         </header>
-        <TeamNavigation onSwitch={() => setTemplates({})} />
+        {connected && sync === "loading" && <span role="status" className="sr-only">{t("common.loading")}</span>}
         {!connected && <p role="status" className="m-0 px-5 pb-2 text-xs text-amber">{t("team.offline")}</p>}
         {connected && sync === "failed" && <div role="alert" className="flex items-center gap-2 px-5 pb-2 text-xs text-amber">
           {t("team.failed")}<button type="button" className="font-medium underline" onClick={() => void refresh()}>{t("team.retry")}</button>
@@ -238,11 +239,15 @@ export function AgentTeamPanel(props: Props) {
           {connected && sync === "ready" && <>
             <h3 className="m-0 text-base font-semibold text-fg">{t("team.empty")}</h3>
             <p className={NOTE}>{t("team.emptyHint")}</p>
+            <div className="mt-3 flex gap-2">
+              <Button onClick={() => setTemplates({})}>{t("expertLibrary.title")}</Button>
+              <Button variant="primary" onClick={() => setEditor({})}><Plus size={14} />{t("team.create")}</Button>
+            </div>
           </>}
         </div> : <div className="flex min-h-0 min-w-0 flex-1">
           <section aria-label={t("team.members")}
-            className={`min-h-0 w-full shrink-0 flex-col bg-subtle/50 min-[670px]:flex min-[670px]:w-[264px] ${showingDetail ? "hidden" : "flex"}`}>
-            <label className="oc-field mx-3.5 my-2.5 flex shrink-0 items-center gap-2 px-2.5 py-1.5 text-xs">
+            className={`team-rail ${showingDetail ? "hidden" : "flex"}`}>
+            <div className="team-search"><label className="oc-field">
               <Search size={13} aria-hidden className="shrink-0 text-fg-muted" />
               <input ref={search} type="search" aria-label={t("team.search")} placeholder={t("team.placeholder")}
                 value={query} onChange={e => { setQuery(e.target.value); setMobileDetail(false); }}
@@ -255,12 +260,16 @@ export function AgentTeamPanel(props: Props) {
                     if (e.key === "Enter") pick(member.id);
                   }
                 }} />
-            </label>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
+            </label></div>
+            <div className="oc-roster min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+              <div className="team-group">
+                <span>{t("team.all")}</span>
+                <span>{t("expertLibrary.count", { enabled: visible.filter(bot => bot.enabled).length, total: visible.length })}</span>
+              </div>
               {visible.map(bot => <button key={bot.id} type="button" data-team-select={bot.id}
                 ref={node => { if (node) rows.current.set(bot.id, node); else rows.current.delete(bot.id); }}
                 aria-controls={detailId} aria-current={member?.id === bot.id ? "true" : undefined}
-                className={`mb-0.5 flex w-full min-w-0 items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left ${member?.id === bot.id ? "bg-active" : "hover:bg-hover"}`}
+                className="team-row"
                 onClick={() => pick(bot.id)}
                 onKeyDown={event => {
                   const id = selectExpertByOffset(visible.map(item => item.id), bot.id, event.key);
@@ -269,13 +278,24 @@ export function AgentTeamPanel(props: Props) {
                   setRequested(id);
                   rows.current.get(id)?.focus();
                 }}>
-                <BotAvatar avatar={bot.avatar} size="md" animated={false} />
+                <BotAvatar avatar={bot.avatar} size={showingDetail ? "md" : "2xl"} animated={false} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] font-medium text-fg">{bot.name}</span>
-                  <span className="block truncate text-[11px] text-fg-muted">{bot.persona || bot.id}</span>
+                  <span className="block truncate text-sm font-medium text-fg">{bot.name}</span>
+                  <span className="block truncate mt-0.5 text-xs font-normal text-fg-muted">{bot.persona || bot.id}</span>
                 </span>
+                {!showingDetail && <span className="oc-member-meta">
+                  <span className="flex min-w-0 items-center gap-2 truncate">
+                    <Cpu size={14} />{models.find(m => m.id === bot.preferredModelId)?.displayName || bot.preferredModelId || "Auto"}
+                  </span>
+                  <span className="flex min-w-0 items-center gap-2 truncate">
+                    <Folder size={14} />{bot.projectPath ? baseName(bot.projectPath) : (lang === "en" ? "All projects" : "跨项目")}
+                  </span>
+                  <span><i data-enabled={bot.enabled} />
+                    {bot.enabled ? (lang === "en" ? "Enabled" : "已启用") : t("expertLibrary.disabled")}
+                    <span className="ml-auto">{t("team.details")}</span><ChevronRight size={14} />
+                  </span>
+                </span>}
                 {!bot.enabled && <CirclePause size={14} aria-label={t("expertLibrary.disabled")} className="shrink-0 text-fg-muted" />}
-                <ChevronRight size={13} className="shrink-0 text-fg-faint" aria-hidden />
               </button>)}
               {!visible.length && <div className="grid justify-items-start gap-2 p-3 text-xs text-fg-muted" role="status">
                 {t("team.noMatches")}<button type="button" className="font-medium text-fg hover:underline"
@@ -284,11 +304,12 @@ export function AgentTeamPanel(props: Props) {
             </div>
           </section>
           <section id={detailId} ref={detail} tabIndex={-1} aria-label={t("team.details")}
-            className={`min-h-0 min-w-0 flex-1 overflow-y-auto px-4 pt-3 pb-6 outline-none min-[670px]:block min-[670px]:px-7 ${showingDetail ? "block" : "hidden"}`}>
-            <button type="button" data-member-back className="oc-button oc-button--compact mb-3 min-[670px]:hidden"
+            className={`min-h-0 min-w-0 flex-1 overflow-y-auto outline-none min-[670px]:block ${showingDetail ? "block" : "hidden"}`}>
+            <button type="button" data-member-back className="oc-button oc-button--compact mt-3 ml-4 min-[670px]:hidden"
               onClick={() => { setMobileDetail(false); requestAnimationFrame(() => member && rows.current.get(member.id)?.focus()); }}>
               <ArrowLeft size={13} aria-hidden />{t("expertLibrary.backToList")}
             </button>
+            {!member && <div className="flex h-full items-center justify-center gap-2 text-fg-muted"><Search size={18} />{t("team.noMatches")}</div>}
             {member && <MemberDetail key={member.id} {...props} member={member} disabled={locked}
               onEdit={() => setEditor({ edit: member })} onTemplate={id => setTemplates({ id })} />}
           </section>

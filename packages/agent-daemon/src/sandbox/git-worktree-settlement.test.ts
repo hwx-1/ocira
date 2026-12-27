@@ -255,3 +255,28 @@ it("excludes unignored node_modules directories without failing staging", () => 
   const committedFiles = git(info.worktreePath, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split("\n");
   expect(committedFiles).toEqual(["sub/file.txt"]);
 }, 30_000);
+
+it("starts a dependent worker with both verified branches, stopping cleanly on conflict", () => {
+  const before = head(repo);
+  const make = (name: string, file: string, content: string) => {
+    const { worktreePath } = task(name);
+    fs.writeFileSync(path.join(worktreePath, file), content);
+    git(worktreePath, "add", file);
+    git(worktreePath, "commit", "-qm", name);
+    return head(worktreePath);
+  };
+  const a = make("lead-a", "a.txt", "A");
+  const b = make("lead-b", "b.txt", "B");
+  const c = make("lead-c", "a.txt", "conflict");
+  const both = createWorktree(repo, "lead-join", undefined, [a, b]);
+  expect(head(both.worktreePath)).toBe(both.baseRef);
+  expect(git(both.worktreePath, "show", "HEAD:a.txt")).toBe("A");
+  expect(git(both.worktreePath, "show", "HEAD:b.txt")).toBe("B");
+  const next = createWorktree(repo, "lead-ancestor", undefined, [a, both.baseRef, b, a]);
+  expect(next.baseRef).toBe(both.baseRef);
+  expect(head(next.worktreePath)).toBe(both.baseRef);
+  expect(() => createWorktree(repo, "lead-conflict", undefined, [a, c])).toThrow("无法合并");
+  expect(() => createWorktree(repo, "lead-untrusted", undefined, ["HEAD"])).toThrow("无法合并");
+  expect(head(repo)).toBe(before);
+  expect(fs.existsSync(path.join(repo, "a.txt"))).toBe(false);
+}, 30_000);

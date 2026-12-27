@@ -4,7 +4,7 @@ import { normalizePlannerIds, validateDagDependencies } from "../dependency-hand
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
 import { retryStatus } from "../agent/progress.js";
-import { taskToolRestrictions } from "../tool-profile.js";
+import { ToolPolicy } from "../tool-policy.js";
 import type { RuntimeDagNode, WorkflowInput, WorkflowHost } from "./contracts.js";
 import { throwIfAborted } from "./failure-policy.js";
 import { normalizePlanRoutes } from "./plan-routing.js";
@@ -22,7 +22,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
       title: "规划任务", status: "running", chunkKind: "status", outputChunk: "正在安排执行步骤…\n"
     });
   };
-  const { intent, memoryTask, memoryRound, memoryQuery, scopedMemory, guidance: initialGuidance,
+  const { intent, taskRecord, roundRecord, retrieval, guidance: initialGuidance,
     publicHandoff, groupBotPrompt, groupHandoff } = loadWorkflowContext(host, input);
   let guidance = initialGuidance;
   // A durable Run already owns the graph and the exact host-validated boundary.
@@ -36,7 +36,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
       type: "dag.node_update", taskId, nodeId: nid("planner"), expertId: "system-orchestrator",
       title: "主控调度器", status: "running", chunkKind: "status", outputChunk: retryStatus(event),
       modelRetry: event, timestamp: Date.now()
-    }), onStructuredPlan, round, [...scopedMemory, ...guidance], groupHandoff, groupBotPrompt);
+    }), onStructuredPlan, round, retrieval.assemble(guidance), groupHandoff, groupBotPrompt);
   const parsedPlan = DagExecutionPlanSchema.parse(rawPlan);
   const normalizedPlan = structured ? normalizePlannerIds(parsedPlan) : parsedPlan;
   validateDagDependencies(normalizedPlan);
@@ -128,13 +128,13 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   // Do not forward an uncommitted rule from the original checkout into it.
   for (const source of guidance) if (source.kind === "project-policy") source.assertActive?.();
   if (workspaceRoot !== input.workspaceRoot) guidance = host.hooks.getProjectGuidance?.(taskId, round, workspaceRoot) ?? [];
-  const memoryContext = [...scopedMemory, ...guidance];
   const evidenceRoots = [workspaceRoot, ...extraRoots];
   const evidenceBefore = !contract && (intent === "edit" || intent === "resume_edit")
     ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
   const allSystemTools = host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
   const maxConcurrent = Math.max(4, host.services.settings.get().execution.maxNodesPerTask * 2);
-  const turn = { userPrompt, intent, limits: taskToolRestrictions(memoryQuery ?? userPrompt) };
+  const policy = ToolPolicy.forRequest(retrieval.query, roundRecord?.groupStepKind === "analysis");
+  const turn = { userPrompt, intent, policy };
   for (const node of nodeMap.values()) {
     if (node.writePaths) node.writePaths = preflightWriteScope(workspaceRoot, node.writePaths);
   }
@@ -144,19 +144,19 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const delegationAttemptId = host.hooks.getDelegationAttempt?.(taskId, abortSignal);
   const owner = host.hooks.getCollaboratorOwner?.(taskId, abortSignal);
   const eligible = owner && !contract && !groupBotPrompt && !groupHandoff && !forcedExpertId
-    && !userPrompt.includes("【用户通过 / 显式召唤的 Skill") && memoryTask && memoryTask.round === round
-    && !memoryTask.archivedAt && !memoryTask.untrustedEvent
-    && !memoryTask.parentTaskId && !memoryTask.workerId && !memoryTask.groupId && !memoryTask.botId && !memoryRound?.disableDocumentOutput;
+    && !userPrompt.includes("【用户通过 / 显式召唤的 Skill") && taskRecord && taskRecord.round === round
+    && !taskRecord.archivedAt && !taskRecord.untrustedEvent
+    && !taskRecord.parentTaskId && !taskRecord.workerId && !taskRecord.groupId && !taskRecord.botId && !roundRecord?.disableDocumentOutput;
   const collaborators = eligible ? host.collaborators.begin(taskId, JSON.stringify([
-    owner, memoryTask.createdAt, workspaceRoot, extraRoots, forcedExpertId, modelSelection, turn.limits
+    owner, taskRecord.createdAt, workspaceRoot, extraRoots, forcedExpertId, modelSelection, turn.policy.limits
   ]), round, () => !abortSignal?.aborted && host.hooks.getCollaboratorOwner?.(taskId, abortSignal) === owner) : undefined;
   return {
     taskId, round, abortSignal, workspaceRoot, extraRoots, userPrompt, forcedExpertId, modelSelection,
-    nodeMap, allSystemTools, turn, executionContextPrefix, memoryContext, groupHandoff, groupBotPrompt,
+    nodeMap, allSystemTools, turn, executionContextPrefix, retrieval, roundRecord, guidance, groupHandoff, groupBotPrompt,
     hasWriters, hasDeclarations, evidenceRoots, evidenceBefore, nid, delegationAttemptId,
     delegation: {
       collaborators, maxConcurrent, publicHandoff, guidance,
-      recallRoot: memoryTask?.untrustedEvent ? undefined : memoryTask?.workspacePath
+      recallClaim: retrieval.claim
     }
   };
 }

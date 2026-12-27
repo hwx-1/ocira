@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { type EngineSettings, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
 import { distributedQueueWorker } from "../../system/distributed-queue.js";
 import { resolveTaskWorkspace } from "../../system/task-workspace.js";
@@ -174,7 +175,7 @@ export class TaskQueue {
   }
 
   readonly routes: TaskRoutes = {
-    "task.enqueue": ({ params, remote, reply }) => {
+    "task.enqueue": ({ params, connection, remote, reply }) => {
       // 入队不立即执行：auto 模式由派发泵在空闲槽位自动认领；manual 模式仅等 worker 显式认领
       const taskId = `task_${randomUUID().slice(0, 8)}`;
       const prompt = String(params.prompt || "").trim();
@@ -183,9 +184,12 @@ export class TaskQueue {
       const priority = Math.max(0, Math.min(10, Number(params.priority ?? 0) || 0));
       const claimMode = params.claimMode === "manual" ? "manual" : "auto";
       const expertId = params.expertId ? String(params.expertId) : undefined;
-      daemonDb.createTask({
-        id: taskId, prompt, title: simplifyTaskTitle(prompt) || undefined, workspacePath: workspace, isolation, extraRoots, status: "queued", priority, claimMode, expertId,
-        ...(remote ? { execution: { prompt, rawPrompt: prompt, attachmentIds: [], expertId, disableDocumentOutput: true } } : {})
+      daemonDb.transaction(() => {
+        daemonDb.createTask({
+          id: taskId, prompt, title: simplifyTaskTitle(prompt) || undefined, workspacePath: workspace, isolation, extraRoots, status: "queued", priority, claimMode, expertId,
+          ...(remote ? { execution: { prompt, rawPrompt: prompt, attachmentIds: [], expertId, disableDocumentOutput: true } } : {})
+        });
+        admissions.get(connection)?.accept({ taskId, status: "queued", priority, claimMode });
       });
       this.host.broadcast({ type: "task.enqueued", taskId, prompt, priority, claimMode });
       this.pumpQueue();

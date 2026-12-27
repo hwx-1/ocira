@@ -4,6 +4,7 @@ import {
   Globe, ListTodo, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, Search, Terminal, X
 } from "lucide-react";
 import { DOCK_DEFAULT_WIDTH, DOCK_MIN_WIDTH, dockLayout, TAB_STRIP_MIN_WIDTH, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
+import { useI18n } from "../lib/i18n";
 import { useShell, type DockTab } from "../store/shell";
 
 interface RightDockProps {
@@ -41,7 +42,42 @@ function Badge({ count }: { count?: number }) {
   return <span className="min-w-4 shrink-0 rounded-full bg-amber-bg px-1 text-center text-[10px] leading-4 font-medium text-amber">{count > 99 ? "99+" : count}</span>;
 }
 
-/** One doorway to the dock. Once open, the dock header owns closing it. */
+const quickTools = ["files", "changes", "terminal", "browser", "git", "worktrees"] as const;
+const english = { files: "Files", changes: "Changes", terminal: "Terminal", browser: "Browser", git: "Git", worktrees: "Worktrees" };
+
+export function DesktopToolbar({ project, title, task, files, changes }: {
+  project?: string; title: string; task: boolean; files: number; changes: number;
+}) {
+  const dockOpen = useShell(s => s.dockOpen);
+  const dockTab = useShell(s => s.dockTab);
+  const toggleDock = useShell(s => s.toggleDock);
+  const en = useI18n().lang === "en";
+  const details = task ? (en ? "Task details" : "任务详情") : (en ? "Tools" : "工作面板");
+  return <header className="oc-toolbar" data-tauri-drag-region data-tools-primary>
+    <div className="oc-crumb" data-tauri-drag-region>
+      {project && <><FolderOpen size={16} /><span title={project}>{project}</span><span aria-hidden>›</span></>}
+      <strong title={title}>{title}</strong>
+    </div>
+    {quickTools.map(tab => {
+      const { icon: Icon, label } = FEATURE_BY_ID[tab];
+      const name = en ? english[tab] : label;
+      const count = tab === "files" ? files : tab === "changes" ? changes : 0;
+      return <button type="button" key={tab} title={name} aria-label={name} aria-controls="right-tools-dock"
+        aria-pressed={dockOpen && dockTab === tab} className="oc-button oc-button--icon relative"
+        onClick={() => toggleDock(tab)}>
+        <Icon size={16} />
+        {count > 0 && <span className="oc-count absolute -top-1 -right-1">{count}</span>}
+      </button>;
+    })}
+    <button type="button" className="oc-button oc-button--icon ml-3" title={details} aria-label={details}
+      aria-expanded={dockOpen} aria-controls="right-tools-dock" aria-pressed={dockOpen && (!task || dockTab === "summary")}
+      onClick={() => toggleDock(task ? "summary" : undefined)}>
+      {dockOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+    </button>
+  </header>;
+}
+
+/** Compact opener for standalone views. */
 export function DockToolsButton() {
   const open = useShell((s) => s.dockOpen);
   const setOpen = useShell((s) => s.setDockOpen);

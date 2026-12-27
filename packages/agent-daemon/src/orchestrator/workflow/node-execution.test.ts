@@ -1,0 +1,102 @@
+import os from "node:os";
+import { tool } from "ai";
+import { z } from "zod";
+import { DEFAULT_GENERAL_EXPERT_ID, TaskInputSchema } from "@myagent/protocol-sdk";
+import { expect, it, vi } from "vitest";
+import { MultiExpertDagOrchestrator, type DagEngineHooks } from "../dag-engine.js";
+import { engineSettings } from "../../system/settings.js";
+import type { WorkflowServices } from "./services.js";
+
+function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
+  clarify?: boolean; verify?: boolean; resolveTools?: WorkflowServices["resolveTools"];
+} = {}) {
+  const events: Record<string, unknown>[] = [];
+  const onTurnCompleted = vi.fn();
+  const command = tool({ parameters: z.object({}), execute: async () => "ok" });
+  const tools = { "pty.execCommand": command };
+  const settings = engineSettings.get();
+  const upsertDagNode = vi.fn();
+  const orchestrator = new MultiExpertDagOrchestrator({
+    getAllSystemTools: () => tools as ReturnType<DagEngineHooks["getAllSystemTools"]>,
+    getTurnIntent: () => options.clarify ? "clarify" : "default",
+    broadcast: event => events.push(event), runAgentLoop, onTurnCompleted
+  }, {
+    tasks: { getTask: () => undefined, getTaskRound: () => undefined, getBot: () => undefined, upsertDagNode },
+    settings: { get: () => ({ ...settings, sandbox: { ...settings.sandbox, mode: "read-only" } }) },
+    resolveTools: options.resolveTools ?? (() => ({
+      tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools)
+    })),
+    skills: { skillSources: () => [] }
+  });
+  vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "test", nodes: [{
+    id: "verify", title: "检查", expertId: DEFAULT_GENERAL_EXPERT_ID, instruction: "检查结果", dependsOn: [],
+    isVerificationStep: !!options.verify
+  }] });
+  return { events, onTurnCompleted, upsertDagNode, run: () => orchestrator.executeTask("test", "核对结果", os.homedir()) };
+}
+
+const answer = (text: string) => ({ fullOutput: text, finalText: text, continuedBody: "", finishReason: "stop" });
+
+it("keeps the sandbox ceiling on supplemental verification and combines observed receipts", async () => {
+  const writes: boolean[] = [];
+  const engine = harness(async input => {
+    writes.push(input.allowWrite);
+    input.node.toolEventsObservable = true;
+    if (writes.length === 1) {
+      input.node.toolLedger?.push({ toolName: "pty_execCommand", target: "pnpm test", status: "ok", evidence: "validation-command" });
+      return answer("测试命令执行成功。");
+    }
+    return answer("测试命令执行成功。\n[VERIFY_PASSED]");
+  }, { verify: true });
+  await engine.run();
+  expect(engine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
+  expect(writes).toEqual([false, false]);
+  expect(engine.onTurnCompleted).toHaveBeenCalledOnce();
+});
+
+it("settles setup failures as failed nodes with one final answer", async () => {
+  const execute = vi.fn();
+  const engine = harness(execute, { resolveTools: () => { throw new Error("catalog unavailable"); } });
+  await expect(engine.run()).rejects.toThrow(/catalog unavailable/);
+  expect(execute).not.toHaveBeenCalled();
+  expect(engine.upsertDagNode).toHaveBeenLastCalledWith(expect.objectContaining({ status: "failed" }));
+  expect(engine.events.filter(e => e.type === "task.final_answer").map(e => e.status)).toEqual(["failed"]);
+});
+
+it("turns an explicit text interview into one round-bound free response", async () => {
+  const text = "当前配置未启用。是否启用自动总结？";
+  const engine = harness(async () => answer(text), { clarify: true });
+  await expect(engine.run()).resolves.toBe("waiting_input");
+  const input = TaskInputSchema.parse(engine.onTurnCompleted.mock.calls[0][0].input);
+  expect(input.round).toBe(1);
+  expect(input.sections).toEqual([{ nodeId: "verify", questions: [{ question: text }] }]);
+  const ordinary = harness(async () => answer(text));
+  await ordinary.run();
+  expect(ordinary.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed", input: undefined }));
+});
+
+it("does not publish a waiting state when an interview offers no question", async () => {
+  const engine = harness(async () => answer("当前配置未启用。"), { clarify: true });
+  await expect(engine.run()).rejects.toThrow(/可回答的问题/);
+  expect(engine.events.some(e => e.status === "waiting_input")).toBe(false);
+});
+
+it("preserves a user question raised during supplemental verification", async () => {
+  let attempts = 0;
+  const engine = harness(async input => {
+    input.node.toolEventsObservable = true;
+    if (++attempts === 1) {
+      input.node.toolLedger?.push({ toolName: "pty_execCommand", target: "pnpm test", status: "ok", evidence: "validation-command" });
+      return answer("测试命令执行成功。");
+    }
+    const question = "是否继续核对第二个项目？";
+    const ctx = { toolCallId: "verify-question", messages: [] };
+    if (!input.tools.user_ask) await input.tools.tools_select.execute!({ name: "user.ask" }, ctx);
+    await input.getStepTools!().user_ask.execute!({ questions: [{ question }] }, ctx);
+    return answer(question);
+  }, { verify: true });
+  await expect(engine.run()).resolves.toBe("waiting_input");
+  expect(attempts).toBe(2);
+  expect(TaskInputSchema.parse(engine.onTurnCompleted.mock.calls[0][0].input).sections[0].questions[0].question)
+    .toBe("是否继续核对第二个项目？");
+});

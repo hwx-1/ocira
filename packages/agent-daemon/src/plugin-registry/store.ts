@@ -1,3 +1,4 @@
+import { assertDeploymentContent, assertLaunchPermissions } from "./activation.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -101,6 +102,18 @@ const SCHEMA = `
     PRIMARY KEY(project_path, source_key)
   );
 
+  CREATE TABLE IF NOT EXISTS plugin_runtime_values (
+    plugin_id TEXT NOT NULL REFERENCES plugin_v2_records(id) ON DELETE CASCADE,
+    project_path TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY(plugin_id, project_path, key)
+  );
+  CREATE TRIGGER IF NOT EXISTS plugin_runtime_values_removed AFTER DELETE ON plugin_v2_records
+  BEGIN DELETE FROM plugin_runtime_values WHERE plugin_id = OLD.id; END;
+  CREATE TRIGGER IF NOT EXISTS plugin_runtime_values_changed AFTER UPDATE OF fingerprint ON plugin_v2_records
+  WHEN NEW.fingerprint <> OLD.fingerprint
+  BEGIN DELETE FROM plugin_runtime_values WHERE plugin_id = OLD.id; END;
   CREATE TABLE IF NOT EXISTS plugin_audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at INTEGER NOT NULL,
@@ -131,7 +144,18 @@ function normalizeProjectPath(value: string): string {
 
 function canonicalPath(value: string): string {
   let resolved = path.resolve(value);
-  try { resolved = fs.realpathSync(resolved); } catch { /* 不存在时保留词法路径用于 ENOENT 判断 */ }
+  // A removed config under /var or another symlinked parent must still
+  // match the physical path persisted by the original scan.
+  let base = resolved;
+  while (true) {
+    try {
+      resolved = path.join(fs.realpathSync(base), path.relative(base, resolved));
+      break;
+    } catch {
+      if (base === path.dirname(base)) break;
+      base = path.dirname(base);
+    }
+  }
   const normalized = resolved.replaceAll("\\", "/").replace(/\/+$/, "");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
@@ -315,17 +339,7 @@ export class PluginRegistryStore {
       || (current.manifest.kinds.includes("dsh-plugin") && current.compatibility.status === "partial"))) {
       throw new Error(`插件不兼容: ${current.compatibility.reason ?? current.compatibility.missingServices.join(", ")}`);
     }
-    if (enabled) {
-      const unapproved = current.manifest.permissions.filter((declaration) => {
-        if (!["process.spawn", "file.write", "computer.use", "remote.invoke", "worktree.write", "env.read"].includes(declaration.permission)) return false;
-        const grant = current.permissions.find((candidate) => candidate.permission === declaration.permission);
-        return grant?.decision !== "allow"
-          || Boolean(grant.manifestFingerprint && grant.manifestFingerprint !== current.fingerprint);
-      });
-      if (unapproved.length > 0) {
-        throw new Error(`启用前需确认高风险权限: ${unapproved.map((p) => p.permission).join(", ")}`);
-      }
-    }
+    if (enabled) assertLaunchPermissions(current);
     this.db.prepare("UPDATE plugin_v2_records SET enabled = ?, status = ?, updated_at = ? WHERE id = ?")
       .run(enabled ? 1 : 0, enabled ? "enabled" : "disabled", this.now(), id);
     this.audit({
@@ -364,6 +378,15 @@ export class PluginRegistryStore {
   setPermissions(id: string, permissions: PluginPermissionGrant[]): PluginRecordView {
     const current = this.get(id);
     if (!current) throw new Error(`插件未登记: ${id}`);
+    // Never block a revocation when a package has been deleted or modified.
+    const extendsAccess = permissions.some(grant => {
+      if (grant.decision !== "allow") return false;
+      const old = current.permissions.find(p => p.permission === grant.permission &&
+        p.decision === "allow" && p.manifestFingerprint === current.fingerprint);
+      return !old || old.scope !== grant.scope || (["commands", "hosts", "paths", "envKeys"] as const)
+        .some(field => grant[field]?.some(value => !old[field]?.includes(value)));
+    });
+    if (extendsAccess) assertDeploymentContent(current);
     this.db.prepare("UPDATE plugin_v2_records SET permissions_json = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify(permissions), this.now(), id);
     this.audit({
@@ -374,6 +397,21 @@ export class PluginRegistryStore {
       summary: `更新 ${permissions.length} 项权限授权`
     });
     return this.get(id)!;
+  }
+
+  readValue(id: string, project: string, key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM plugin_runtime_values WHERE plugin_id = ? AND project_path = ? AND key = ?")
+      .get(id, project, key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  writeValue(id: string, project: string, key: string, value: string): void {
+    if (Buffer.byteLength(value) > 16384) throw new Error("单条插件存储超过 16KB");
+    const count = this.db.prepare("SELECT COUNT(*) AS n FROM plugin_runtime_values WHERE plugin_id = ? AND project_path = ?")
+      .get(id, project) as { n: number };
+    if (count.n >= 64 && this.readValue(id, project, key) === null) throw new Error("项目插件存储已满");
+    this.db.prepare(`INSERT INTO plugin_runtime_values(plugin_id, project_path, key, value) VALUES (?, ?, ?, ?)
+      ON CONFLICT(plugin_id, project_path, key) DO UPDATE SET value = excluded.value`).run(id, project, key, value);
   }
 
   remove(id: string): void {

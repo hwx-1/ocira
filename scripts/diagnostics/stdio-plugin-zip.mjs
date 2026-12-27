@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 // Run the packaged daemon in a disposable home, with both supported local ZIP formats.
 const binary = process.argv[2] && path.resolve(process.argv[2]);
@@ -19,14 +20,16 @@ function launch() {
   const processEnv = process.env;
   const child = spawn(binary, [], { cwd: temp, windowsHide: true, env: {
     EXPERTS_DIR: experts, TEMP: temp, TMP: temp, TMPDIR: temp, LOCALAPPDATA: home, APPDATA: home,
-    PATH: processEnv.PATH, HOME: home, USERPROFILE: home, MYAGENT_HOME: home, MYAGENT_TRANSPORT: "stdio",
+    PATH: temp, HOME: home, USERPROFILE: home, MYAGENT_HOME: home, MYAGENT_TRANSPORT: "stdio",
     BOT_WEBHOOK_ENABLED: "0", TASK_QUEUE_AUTO: "0", ...(processEnv.SystemRoot ? { SystemRoot: processEnv.SystemRoot } : {}),
   } });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let stderr = "", seq = 0, operation = "";
   child.stderr.on("data", (data) => { stderr = (stderr + data).slice(-1000); });
-  const closed = new Promise(resolve => child.once("close", resolve));
-  const watchdog = setTimeout(() => child.kill("SIGKILL"), 40_000);
+  const closed = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
+  // A cold cross-architecture launch includes translation of the engine and its Node binary.
+  const translated = process.platform === "darwin" && process.arch === "arm64" && binary.endsWith("-x86_64-apple-darwin");
+  const watchdog = setTimeout(() => child.kill("SIGKILL"), translated ? 180_000 : 40_000);
   return {
     async rpc(method, params = {}) {
       operation = method;
@@ -43,7 +46,10 @@ function launch() {
     },
     async close() {
       child.stdin.end();
-      try { assert.equal(await closed, 0, stderr); } finally { clearTimeout(watchdog); }
+      try {
+        const { code, signal } = await closed;
+        assert.equal(code, 0, `Exit at ${operation} (${signal ?? code}): ${stderr}`);
+      } finally { clearTimeout(watchdog); }
     },
   };
 }
@@ -72,6 +78,52 @@ try {
   await writeFile(source, "truncated");
   await assert.rejects(engine.rpc("pluginV2.install", request), error => error.rpc === true);
   assert.equal(await readFile(path.join(installed.directory, "说明.md"), "utf8"), "测试文件");
+
+  // PATH contains no node, npm or tsx. Only installed companion binaries
+  // may satisfy these starts, even on a CI runner with a global Node.
+  for (const [name, kind, fixture, tool] of [
+    ["standard", "tool", "plugin-runtime/fixtures/general-plugin.mjs", "echo"],
+    ["dsh", "dsh-plugin", "dsh/fixtures/supported.mjs", "dsh_echo"],
+    ["provider", "model-provider", "model-provider-runtime/fixtures/provider.mjs", null]
+  ]) {
+    const pkg = new AdmZip();
+    pkg.addFile("plugin.json", Buffer.from(JSON.stringify({
+      schemaVersion: 1, id: name, name, version: "1.0.0", kinds: [kind], provides: [tool ? "tools" : "models"],
+      entry: "main.mjs", ...(name === "dsh" ? { inject: ["tools", "config", "events", "effect"] } : {})
+    })));
+    pkg.addFile("main.mjs", await readFile(new URL("../../packages/agent-daemon/src/" + fixture, import.meta.url)));
+    pkg.writeZip(source);
+    const { scanned: [record] } = await engine.rpc("pluginV2.install", request);
+    const pluginId = record.id;
+    const { runtimeState } = await engine.rpc("pluginV2.setEnabled", { pluginId, enabled: true, fingerprint: record.fingerprint });
+    assert.equal(runtimeState.status, "running", runtimeState.lastError);
+    if (tool) {
+      assert.equal(runtimeState.toolCount, 1);
+      assert.equal(runtimeState.toolIds[0].split(":").at(-1), tool);
+    } else {
+      const { models } = await engine.rpc("pluginV2.provider.register", { pluginId });
+      assert.equal(models.length, 1);
+      assert.equal(models[0].actualModelName, "mock-provider-model");
+    }
+    assert.equal((await engine.rpc("pluginV2.uninstall", { pluginId, deleteFiles: true })).filesDeleted, true);
+  }
+  const projectPath = path.join(temp, "project");
+  await mkdir(projectPath);
+  const server = fileURLToPath(new URL("../../packages/agent-daemon/src/mcp/fixtures/server.mjs", import.meta.url));
+  await writeFile(path.join(projectPath, ".mcp.json"), JSON.stringify({
+    mcpServers: { companion: { command: "node", args: [server] } }
+  }));
+  const { plugins } = await engine.rpc("pluginV2.scan", { projectPaths: [projectPath] });
+  const mcp = plugins.find(p => p.name === "companion" && p.projectPath === projectPath);
+  assert.ok(mcp, "MCP server missing from project scan");
+  await engine.rpc("pluginV2.trustProject", { projectPath, pluginIds: [mcp.id], confirmed: true, trusted: true });
+  const { runtimeState } = await engine.rpc("pluginV2.setEnabled", {
+    pluginId: mcp.id, fingerprint: mcp.fingerprint, enabled: true, approvePermissions: true
+  });
+  assert.equal(runtimeState.status, "running", runtimeState.lastError);
+  assert.equal(runtimeState.toolCount, 2);
+  await engine.rpc("pluginV2.setEnabled", { pluginId: mcp.id, enabled: false });
+  console.log("PASS packaged plugin + DSH + provider + MCP with no system Node on PATH");
 
   const legacy = new AdmZip();
   const expert = "---\nid: zipwriter\nname: 文档\n---\n检查用例。";

@@ -1,3 +1,4 @@
+import { generationBody, upstreamRequest } from "./upstream.js";
 import type {
   ProviderEndpointConfig,
   ProviderModel,
@@ -43,7 +44,7 @@ export class OpenAICompatibleProvider {
     const config = (raw ?? {}) as ProviderEndpointConfig;
     if (config.baseUrl !== undefined) {
       const url = new URL(config.baseUrl);
-      const local = ["127.0.0.1", "localhost", "::1"].includes(url.hostname);
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
       if (url.protocol !== "https:" && !(config.allowInsecureLocalhost && local && url.protocol === "http:")) {
         throw Object.assign(new Error("Provider baseUrl 仅允许 HTTPS（显式本地 HTTP 除外）"), { code: "INVALID_PARAMS" });
       }
@@ -91,37 +92,9 @@ export class OpenAICompatibleProvider {
     maxOutputTokens?: number;
   }, emit: (event: ProviderStreamEvent) => void, signal: AbortSignal): Promise<{ usage?: ProviderUsage }> {
     if (!this.config.baseUrl) throw Object.assign(new Error("尚未配置 Provider baseUrl"), { code: "INVALID_PARAMS" });
-    const messages = [
-      ...(params.system ? [{ role: "system", content: params.system }] : []),
-      ...params.messages.map((message) => ({
-        role: message.role,
-        content: message.content,
-        ...(message.toolCallId ? { tool_call_id: message.toolCallId } : {}),
-        ...(message.toolCalls ? {
-          tool_calls: message.toolCalls.map((call) => ({
-            id: call.id,
-            type: "function",
-            function: { name: call.name, arguments: call.arguments }
-          }))
-        } : {})
-      }))
-    ];
     const response = await this.fetch(`${this.baseUrl()}/chat/completions`, {
       method: "POST",
-      body: JSON.stringify({
-        model: params.model,
-        messages,
-        stream: true,
-        stream_options: { include_usage: true },
-        ...(params.tools?.length ? {
-          tools: params.tools.map((tool) => ({
-            type: "function",
-            function: { name: tool.name, description: tool.description, parameters: tool.parameters }
-          }))
-        } : {}),
-        ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
-        ...(params.maxOutputTokens !== undefined ? { max_tokens: params.maxOutputTokens } : {})
-      })
+      body: generationBody(params)
     }, signal);
     if (!response.ok) throw await this.upstreamError(response);
     if (!response.body) throw Object.assign(new Error("上游未返回响应流"), { code: "UNAVAILABLE" });
@@ -206,11 +179,13 @@ export class OpenAICompatibleProvider {
   }
 
   private async fetch(url: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+    const mediated = upstreamRequest.getStore();
+    if (mediated) return mediated();
     const headers = new Headers(this.config.headers);
     headers.set("content-type", "application/json");
     if (this.config.apiKey) headers.set("authorization", `Bearer ${this.config.apiKey}`);
     try {
-      return await fetch(url, { ...init, headers, signal });
+      return await fetch(url, { ...init, redirect: "error", headers, signal });
     } catch (error) {
       if (signal?.aborted) throw Object.assign(new Error("generation cancelled"), { code: "CANCELLED" });
       throw Object.assign(new Error(`Provider 网络请求失败: ${error instanceof Error ? error.message : String(error)}`), {

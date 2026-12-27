@@ -170,7 +170,7 @@ export function GroupChangesPanel({
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-surface">
+    <div className="gc-review flex min-h-0 flex-1 flex-col bg-surface">
       {/* 顶部汇总与筛选工具栏 */}
       <div className="flex flex-wrap items-center gap-2 border-b border-line/60 bg-subtle/35 px-4 py-2.5 text-xs">
         <div className="flex items-center gap-2">
@@ -315,7 +315,7 @@ export function GroupChangesPanel({
           )}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="gc-review-split flex min-h-0 flex-1 overflow-hidden">
           {/* 左栏：集中变更文件列表 */}
           <aside className="flex w-[310px] shrink-0 flex-col border-r border-line/60 bg-sidebar/40 max-[980px]:w-[240px]">
             <div className="flex items-center justify-between border-b border-line/50 px-3 py-2 text-[11px] font-medium text-fg-faint">

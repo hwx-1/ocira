@@ -4,7 +4,7 @@ import type { McpToolDescriptor } from "./types.js";
 
 /** Global plugins and task-local Bot servers share the exact same call path. */
 export function mcpDynamicTool(
-  manager: McpManager,
+  manager: Pick<McpManager, "callTool">,
   tool: McpToolDescriptor,
   beforeCall?: (taskId: string, name: string) => void
 ): DynamicToolDefinition {

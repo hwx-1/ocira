@@ -29,6 +29,18 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   });
 
   assert.equal(check("task.list"), null);
+  for (const method of ["task.events", "task.followUp.list", "worktree.diff", "remote.subscribe", "job.list", "usage.stats"]) {
+    assert.equal(check(method, { taskId: "allowed_task" }), null);
+    assert.match(check(method, { taskId: "other_task" }) ?? "", /不在远程开放范围/);
+  }
+  for (const method of ["git.status", "git.changes", "git.fileDiff", "git.diff", "worktree.list"]) {
+    assert.match(check(method, { cwd: other }) ?? "", /不在远程开放范围/);
+  }
+  daemonDb.db.prepare("UPDATE tasks SET extra_roots=? WHERE id='allowed_task'").run("broken");
+  assert.match(check("task.events", { taskId: "allowed_task" }) ?? "", /附加目录/);
+  daemonDb.db.prepare("UPDATE tasks SET extra_roots=? WHERE id='allowed_task'").run(JSON.stringify([other]));
+  assert.match(check("approval.resolve", { approvalId: "approval_allowed" }) ?? "", /不在远程开放范围/);
+  daemonDb.db.prepare("UPDATE tasks SET extra_roots=NULL WHERE id='allowed_task'").run();
   assert.equal(check("task.rename", { taskId: "allowed_task" }), null);
   assert.match(check("task.rename", { taskId: "other_task" }) ?? "", /不在远程开放范围/);
   assert.match(check("task.followUp.delete", { taskId: "other_task", followUpId: 1 }) ?? "", /不在远程开放范围/);
@@ -71,7 +83,7 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.match(check("settings.update", { patch: {} }) ?? "", /未开放/);
   assert.match(check("fs.readBatch", { paths: [path.join(project, "x")] }) ?? "", /未开放/);
   assert.match(check("fs.write", { path: path.join(project, "x") }) ?? "", /未开放/);
-  assert.equal(check("computer.remoteClick", { x: 1, y: 1 }), null);
+  assert.match(check("computer.remoteClick", { x: 1, y: 1 }) ?? "", /整机/);
   assert.match(check("terminal.list") ?? "", /终端/);
 
   engineSettings.update({ remote: { allowDispatch: false, allowApprovals: false } });
@@ -81,6 +93,7 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.match(check("approval.resolve", {}) ?? "", /审批/);
   assert.match(check("computer.remoteScreenshot", {}) ?? "", /审批/);
 
-  // 停止类操作始终保留，避免手机无法终止跑偏任务。
-  assert.equal(check("task.cancel", { taskId: "other_task" }), null);
+  // 范围内停止类操作始终保留，避免手机无法终止跑偏任务。
+  assert.equal(check("task.cancel", { taskId: "allowed_task" }), null);
+  assert.match(check("task.cancel", { taskId: "other_task" }) ?? "", /不在远程开放范围/);
 });

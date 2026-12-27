@@ -12,6 +12,8 @@
       "bundleIdentifier": "com.ocira.ios",
       "appleTeamId": "Z23KA69CD6",
       "infoPlist": {
+        "CFBundleDisplayName": "Ocira",
+        "CFBundleAllowMixedLocalizations": true,
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
         }
@@ -19,7 +21,7 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#FFF3DF",
+        "backgroundColor": "#E5E5FF",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -45,6 +47,15 @@
       "expo-router",
       "expo-secure-store",
       [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 156,
+          "backgroundColor": "#FCFCFF",
+          "dark": { "backgroundColor": "#131421" }
+        }
+      ],
+      [
         "expo-camera",
         {
           "cameraPermission": "扫描桌面端「远程操作」配对二维码"
@@ -63,7 +74,7 @@
           "enableRemoteNotifications": false,
           "defaultChannel": "ocira-tasks",
           "icon": "./assets/android-icon-monochrome.png",
-          "color": "#334155"
+          "color": "#4D48D9"
         }
       ],
       [

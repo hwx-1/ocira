@@ -7,9 +7,9 @@ export function migrateReferences(db: Database.Database) {
     ["bot_webhook_deliveries", ["content_hash"]],
     ["approvals", ["attempt_id", "file_result"]],
     ["task_checkpoints", ["continuity"]],
-    ["group_messages", ["request_id", "send_result"]],
+    ["group_messages", ["request_id", "send_result", "author_id"]],
     ["worker_instructions", ["return_attempt_id", "desktop_owner"]],
-    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id"]]
+    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind"]]
   ] as const) {
     const existing = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     for (const column of columns) {

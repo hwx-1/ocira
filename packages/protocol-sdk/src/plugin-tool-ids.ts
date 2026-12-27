@@ -1,5 +1,12 @@
 import { z } from "zod";
 
+export const COMPUTER_TOOL_NAMES = [
+  "computer.apps", "computer.activate", "computer.screenshot", "computer.cursor",
+  "computer.move", "computer.click", "computer.drag", "computer.type", "computer.keys",
+  "computer.scroll", "computer.wait"
+] as const;
+export type ComputerActionType = typeof COMPUTER_TOOL_NAMES[number];
+
 export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "fs.readFile",
   "fs.readFiles",
@@ -29,11 +36,7 @@ export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "agent.boardStatus",
   "agent.waitTasks",
   "agent.destroy",
-  "computer.screenshot",
-  "computer.click",
-  "computer.type",
-  "computer.keys",
-  "computer.scroll",
+  ...COMPUTER_TOOL_NAMES,
   "browser.open",
   "browser.fetch"
 ] as const;

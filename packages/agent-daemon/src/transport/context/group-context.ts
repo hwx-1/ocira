@@ -1,6 +1,7 @@
 import type { CoreMessage } from "ai";
 import { groupHandoffSnapshot, groupReferenceDetails, recentGroupDialogue } from "../../system/group-handoff.js";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
+import { createTurnRetrieval } from "../../rag/turn.js";
 import { buildScopedMemorySources } from "../../system/memory-context.js";
 import { loadGroupBotRole } from "../../system/bot-store.js";
 import { formatGroupSoulPrompt } from "../../system/group-soul.js";
@@ -16,6 +17,7 @@ interface GroupTurn {
   userContent: string;
   replyQuote?: string;
   skillsPrompt?: string;
+  direction?: string;
 }
 
 /** All responders see the same conversation, including on retries. */
@@ -52,16 +54,22 @@ export function buildGroupReply(
     .map((member) => member.name);
   const rosterHint = rosterNames.length > 0 ? `当前群内可并行派活的启用成员：${rosterNames.join("、")}。` : "";
   const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。${rosterHint}请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
-  const saveAssets = Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
-  const role = loadGroupBotRole(freshBot);
+  const saveAssets = !options.direction && Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
+  const retrieval = createTurnRetrieval({
+    audience: "project", projectPath: options.projectPath, query: options.userContent
+  }, {
+    canReadMemory: () => engineSettings.get().personalization.memoryEnabled,
+    memory: buildScopedMemorySources
+  });
+  const role = loadGroupBotRole(freshBot, retrieval.compiled());
   const groupSoulBlock = formatGroupSoulPrompt(daemonDb.getGroup(options.groupId)?.group_soul);
-  const contextSources = buildScopedMemorySources(options.projectPath, freshBot.id, options.userContent, { projectOnly: true });
+  const contextSources = retrieval.assemble();
   const system = [
     role.system,
     groupSoulBlock,
-    roleDirective,
+    options.direction ? undefined : roleDirective,
     options.skillsPrompt,
-    GROUP_CHAT_SYSTEM_PROMPT,
+    options.direction ?? GROUP_CHAT_SYSTEM_PROMPT,
     saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE,
     buildDirectives()
   ]

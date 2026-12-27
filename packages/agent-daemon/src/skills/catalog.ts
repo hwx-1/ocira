@@ -1,6 +1,8 @@
+import type { RetrievalQuery } from "../rag/hybrid.js";
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
+import { orderSkills } from "./relevance.js";
 import type { ContextSource } from "../context/sources.js";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 
@@ -126,9 +128,10 @@ export function skillInScope(record: PluginRecordView, projectPath?: string): bo
 /** New model-facing catalog. Keep name and plugin id together (names need
  * not be unique); a pinned body is all-or-nothing and never implied by a pin.
  * Limit in-memory body inventory even before resolving the physical route. */
-export function buildSkillSources(skills: readonly SkillDefinition[]): ContextSource[] {
+export function buildSkillSources(skills: readonly SkillDefinition[], query?: string | RetrievalQuery,
+  isActive?: (skill: SkillDefinition) => boolean): ContextSource[] {
   let remaining = DEFAULT_CONTEXT_BUDGET_CHARS;
-  return skills.map(skill => {
+  return orderSkills(skills, query, skill => skill.description).map(skill => {
     const label = JSON.stringify({ pluginId: skill.pluginId, name: skill.name });
     const index = "- " + label + (skill.pinned ? "（已固定，本步未载入全文）" : "")
       + ": " + JSON.stringify(skill.description.slice(0, 240));
@@ -142,7 +145,8 @@ export function buildSkillSources(skills: readonly SkillDefinition[]): ContextSo
         }
       } catch { /* Preserve the index; never send an OS error or host path. */ }
     }
-    return { kind: "skill", index, pinned: skill.pinned, full };
+    return { kind: "skill", index, pinned: skill.pinned, full,
+      ...(isActive && { isActive: () => isActive(skill) }) };
   });
 }
 

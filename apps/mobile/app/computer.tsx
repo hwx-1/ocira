@@ -1,12 +1,12 @@
 import * as Haptics from "expo-haptics";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ActivityIndicator, AppState, Image, Pressable, ScrollView, StyleSheet, Text, View,
   useWindowDimensions
 } from "react-native";
 import {
-  ArrowDown, ArrowUp, Camera, Keyboard, Monitor, Pause, Play, Power,
+  ArrowDown, ArrowUp, Camera, Keyboard, Pause, Play, Power,
   RefreshCw, ShieldCheck, ZoomIn
 } from "lucide-react-native";
 import { ApprovalCard } from "@/components/ApprovalCard";
@@ -20,6 +20,8 @@ import type {
 } from "@/lib/types";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
+import { SpotArt } from "@/components/SpotArt";
+import { ConnectionArt } from "@/components/OciraArt";
 import { radius, spacing, typeScale } from "@/theme/tokens";
 
 const QUICK_KEYS = [
@@ -145,7 +147,8 @@ export default function ComputerScreenPage() {
   // Stop transmitting offscreen and invalidate delayed responses on device changes.
   // The FPS control is intentionally not an effect dependency: a change must not
   // stop a just-started stream or resume one the user explicitly paused.
-  useEffect(() => {
+  // Reset the capture epoch before controls on the newly focused screen accept taps.
+  useLayoutEffect(() => {
     const epoch = ++generation.current;
     clearScreen();
     setBusy(null);
@@ -307,8 +310,9 @@ export default function ComputerScreenPage() {
     ? Math.min(height * 0.68, Math.max(150, frameWidth * shot.height / shot.width)) : 240;
 
   return (
-    <Screen>
+    <Screen bottomInset>
       <TopBar
+        subtitle={shot && active ? active.hostName : undefined}
         title={shot?.frontApp || "电脑屏幕"}
         onBack={() => router.canGoBack() ? router.back() : router.replace("/")}
         right={ready && shot ? <CircleButton icon={RefreshCw} label="刷新截图" onPress={screenshot} disabled={Boolean(busy)} /> : undefined}
@@ -318,7 +322,7 @@ export default function ComputerScreenPage() {
         {streamWarning ? <Banner text={`实时画面暂不可用：${streamWarning}`} tone="amber" /> : null}
         {offline ? (
           <Appear style={styles.empty}>
-            <Monitor size={38} color={theme.textSecondary} strokeWidth={1.5} />
+            <ConnectionArt width={180} />
             <Text style={[typeScale.headline, { color: theme.text }]}>{offline}</Text>
             <Text style={[styles.centeredHint, { color: theme.textSecondary }]}>
               {!active ? "先在已配对设备中选择一台电脑。" : !peerOnline ? "请检查桌面端是否已启动并联网。" : "请先更新桌面端。"}
@@ -328,15 +332,15 @@ export default function ComputerScreenPage() {
         ) : null}
 
         {ready && session.active ? (
-          <View style={[styles.hudCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+          <View style={[styles.hudCard, { backgroundColor: theme.accentSoft, borderColor: theme.border }]}>
             <View style={styles.status}>
               <StatusDot color={session.streaming && !streamWarning ? theme.green : theme.amber} pulse={Boolean(session.streaming && !streamWarning)} />
               <Text style={[styles.statusText, { color: theme.text }]}>
                 {session.mode === "control" ? "查看并操控" : "仅查看"} · {session.streaming ? "实时" : "已暂停"}
               </Text>
               {remainingText ? (
-                <View style={[styles.timerPill, { backgroundColor: theme.bgActive }]}>
-                  <Text style={[styles.timerText, { color: theme.text }]}>{remainingText}</Text>
+                <View style={[styles.timerPill, { backgroundColor: theme.accentSoft }]}>
+                  <Text style={[styles.timerText, { color: theme.accent }]}>{remainingText}</Text>
                 </View>
               ) : null}
               <Button icon={Power} label="结束" size="sm" variant="danger" onPress={stopSession} disabled={Boolean(busy)} />
@@ -352,7 +356,7 @@ export default function ComputerScreenPage() {
 
         {ready && !shot && !session.active ? (
           <Appear style={styles.empty}>
-            <Monitor size={42} color={theme.text} strokeWidth={1.5} />
+            <SpotArt kind="device" size={184} />
             <Text style={[typeScale.title, { color: theme.text }]} accessibilityRole="header">{active?.hostName}</Text>
             <Text style={[styles.centeredHint, { color: theme.textSecondary }]}>
               {liveSupported ? "申请实时画面，或只查看当前截图。需要在桌面端确认。" : "当前版本支持单次截图，后续操作需要逐次确认。"}
@@ -454,13 +458,16 @@ export default function ComputerScreenPage() {
         ))}
       </ScrollView>
 
-      <Sheet visible={panel === "authorization"} title="实时桌面授权" onClose={() => setPanel(null)}>
+      <Sheet art="privacy" visible={panel === "authorization"} title="实时桌面授权" onClose={() => setPanel(null)}>
         <ScrollView contentContainerStyle={styles.sheetBody}>
-          <Text style={[typeScale.body, { color: theme.textSecondary }]}>
+          <View style={[styles.scope, { backgroundColor: selectedMode === "view" ? theme.accentSoft : theme.amberBg }]}>
+            <Text style={[typeScale.headline, { color: theme.text }]}>{active?.hostName}</Text>
+            <Text style={[typeScale.callout, { color: theme.textSecondary }]}>
             {selectedMode === "view"
               ? "仅可查看屏幕，不会向电脑发送点击或按键。"
               : "桌面端同意后，在授权期内可直接操作允许的应用，不再逐次确认。可随时结束授权。"}
           </Text>
+          </View>
           <SectionLabel>权限范围</SectionLabel>
           <FilterChips<RemoteComputerSessionMode> options={[
             { value: "view", label: "仅查看" }, { value: "control", label: "查看并操控" }
@@ -473,7 +480,7 @@ export default function ComputerScreenPage() {
         </ScrollView>
       </Sheet>
 
-      <Sheet visible={panel === "keyboard" && Boolean(canControl)} title="输入到电脑" onClose={() => setPanel(null)}>
+      <Sheet art="terminal" visible={panel === "keyboard" && Boolean(canControl)} title="输入到电脑" onClose={() => setPanel(null)}>
         <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
           <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>
             {session.active ? "将直接发送到电脑上当前聚焦的位置。" : "每次操作都需要桌面端确认。"}
@@ -497,15 +504,16 @@ export default function ComputerScreenPage() {
 }
 
 const styles = StyleSheet.create({
-  body: { width: "100%", alignSelf: "center", maxWidth: 880, paddingHorizontal: spacing.l, paddingBottom: spacing.xxl + spacing.xl, gap: spacing.l },
-  controls: { gap: spacing.s },
+  body: { flexGrow: 1, width: "100%", alignSelf: "center", maxWidth: 880, paddingHorizontal: spacing.l, paddingBottom: spacing.xxl + spacing.xl, gap: spacing.l },
+  scope: { borderRadius: radius.m, padding: spacing.m, gap: 6 },
+  controls: { gap: spacing.m },
   hudCard: {
     borderRadius: radius.m,
     borderWidth: StyleSheet.hairlineWidth,
     padding: spacing.m,
     gap: spacing.s
   },
-  status: { flexDirection: "row", alignItems: "center", gap: spacing.s },
+  status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.s },
   statusText: { ...typeScale.footnote, fontWeight: "600", flex: 1 },
   timerPill: {
     paddingHorizontal: 8,
@@ -514,7 +522,7 @@ const styles = StyleSheet.create({
   },
   timerText: { fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] },
   row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: spacing.s },
-  empty: { alignItems: "center", justifyContent: "center", gap: spacing.l, paddingVertical: spacing.xxl + spacing.l },
+  empty: { flexGrow: 1, alignItems: "center", justifyContent: "center", gap: spacing.l, paddingVertical: spacing.xxl + spacing.l },
   centeredHint: { ...typeScale.body, textAlign: "center", maxWidth: 340 },
   frame: { overflow: "hidden", borderRadius: radius.m, borderWidth: 1 },
   ripple: { position: "absolute", width: 28, height: 28, borderRadius: 14, borderWidth: 2, opacity: 0.75 },

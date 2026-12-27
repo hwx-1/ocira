@@ -50,7 +50,7 @@ const result = await build({
   target: "chrome105",
   jsx: "automatic",
   tsconfigRaw: { compilerOptions: { jsx: "react-jsx" } },
-  loader: { ".png": "dataurl" },
+  loader: { ".png": "dataurl", ".jpg": "dataurl" },
   minify: true,
   logOverride: { "import-is-undefined": "error" },
   legalComments: "eof",

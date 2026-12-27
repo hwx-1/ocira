@@ -9,7 +9,8 @@ import type {
   CloudTaskEventPage,
   CloudTaskSummary
 } from "@myagent/protocol-sdk";
-import type { RelayDb } from "../db/index.js";
+import { applyRevision } from "./revisions.js";
+import type { RelayDb, RelayQuery } from "../db/index.js";
 import { CloudApiError } from "../auth/service.js";
 
 /**
@@ -139,11 +140,11 @@ function parseStringArray(value: unknown): string[] {
 export class HistoryService {
   constructor(private readonly db: RelayDb) {}
 
-  public async registerDevice(userId: string, input: CloudSyncBatchRequest): Promise<void> {
+  public async registerDevice(userId: string, input: CloudSyncBatchRequest, db: RelayQuery = this.db): Promise<void> {
     const installationId = text(input.installationId, 128);
     if (!installationId) throw new CloudApiError(-32602, 400, "installationId 不能为空");
     const now = Date.now();
-    await this.db.query(
+    await db.query(
       `INSERT INTO cloud_devices (user_id, installation_id, device_name, platform, app_version, last_seen_at, created_at)
        VALUES ($1,$2,$3,$4,$5,$6,$6)
        ON CONFLICT (user_id, installation_id) DO UPDATE SET
@@ -164,8 +165,14 @@ export class HistoryService {
 
   public async syncBatch(userId: string, raw: CloudSyncBatchRequest): Promise<CloudSyncBatchResult> {
     if (!raw || typeof raw !== "object") throw new CloudApiError(-32602, 400, "同步批次为空");
-    await this.registerDevice(userId, raw);
+    return this.db.transaction(db => this.writeBatch(db, userId, raw));
+  }
+
+  private async writeBatch(db: RelayQuery, userId: string, raw: CloudSyncBatchRequest): Promise<CloudSyncBatchResult> {
+    await this.registerDevice(userId, raw, db);
     const deviceId = text(raw.installationId, 128);
+    const historyRevision = await applyRevision(db, userId, deviceId, raw,
+      localId => deterministicConversationId(userId, deviceId, localId));
     const conversations = Array.isArray(raw.conversations) ? raw.conversations : [];
     const tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
     if (conversations.length > MAX_CONVERSATIONS || tasks.length > MAX_TASKS) {
@@ -180,21 +187,21 @@ export class HistoryService {
       const localId = text(item.localId, 160);
       const deletedAt = integer(item.deletedAt, Date.now());
       if (!localId) continue;
-      await this.addTombstone(userId, deviceId, "conversation", localId, deletedAt);
+      await this.addTombstone(userId, deviceId, "conversation", localId, deletedAt, db);
       const conversationId = deterministicConversationId(userId, deviceId, localId);
-      await this.db.query("DELETE FROM chat_conversations WHERE id = $1 AND user_id = $2", [conversationId, userId]);
+      await db.query("DELETE FROM chat_conversations WHERE id = $1 AND user_id = $2", [conversationId, userId]);
       tombstones++;
     }
 
     for (const conversation of conversations) {
       const localId = text(conversation.localId, 160);
       if (!localId) throw new CloudApiError(-32602, 400, "会话缺少 localId");
-      if (await this.isTombstoned(userId, deviceId, "conversation", localId)) continue;
+      if (await this.isTombstoned(db, userId, deviceId, "conversation", localId)) continue;
       const conversationId = deterministicConversationId(userId, deviceId, localId);
       const createdAt = integer(conversation.createdAt, Date.now());
       const updatedAt = integer(conversation.updatedAt, createdAt);
       const archivedAt = conversation.archivedAt == null ? null : integer(conversation.archivedAt, updatedAt);
-      await this.db.query(
+      await db.query(
         `INSERT INTO chat_conversations
            (id, user_id, title, created_at, updated_at, device_id, local_id, source, archived_at, last_message_at, updated_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,'desktop',$8,$5,'desktop')
@@ -221,7 +228,7 @@ export class HistoryService {
         const attachmentIds = (message.attachments ?? []).map((a) => text(a.attachmentId, 128)).filter(Boolean);
         if (attachmentIds.length > 20) throw new CloudApiError(-32602, 413, "单条消息附件过多");
         if (attachmentIds.length > 0) {
-          const owned = await this.db.query<{ id: string }>(
+          const owned = await db.query<{ id: string }>(
             "SELECT id FROM cloud_attachments WHERE user_id = $1 AND id = ANY($2::text[]) AND status = 'ready'",
             [userId, attachmentIds]
           );
@@ -229,7 +236,7 @@ export class HistoryService {
             throw new CloudApiError(-32602, 400, "消息包含未上传或不属于当前用户的附件");
           }
         }
-        await this.db.query(
+        await db.query(
           `INSERT INTO chat_messages
              (id, conversation_id, user_id, role, content, model_id, created_at, device_id, message_key, attachment_ids)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -251,7 +258,7 @@ export class HistoryService {
           ]
         );
         if (attachmentIds.length > 0) {
-          await this.db.query(
+          await db.query(
             `UPDATE cloud_attachments SET conversation_id = $3, message_key = $4, updated_at = $5
              WHERE user_id = $1 AND id = ANY($2::text[])`,
             [userId, attachmentIds, conversationId, messageKey, Date.now()]
@@ -264,21 +271,21 @@ export class HistoryService {
     for (const item of raw.taskDeletes ?? []) {
       const taskId = text(item.localId, 160);
       if (!taskId) continue;
-      await this.addTombstone(userId, deviceId, "task", taskId, integer(item.deletedAt, Date.now()));
-      await this.db.query("DELETE FROM cloud_tasks WHERE user_id = $1 AND device_id = $2 AND task_id = $3", [
-        userId,
-        deviceId,
-        taskId
-      ]);
+      await this.addTombstone(userId, deviceId, "task", taskId, integer(item.deletedAt, Date.now()), db);
+      // The historical child tables predate the task FK. Never leave readable
+      // orphan events, even when a stale batch only contains child rows.
+      for (const table of ["cloud_task_events", "cloud_task_rounds", "cloud_task_followups", "cloud_task_approvals", "cloud_tasks"]) {
+        await db.query(`DELETE FROM ${table} WHERE user_id=$1 AND device_id=$2 AND task_id=$3`, [userId, deviceId, taskId]);
+      }
       tombstones++;
     }
 
     for (const task of tasks) {
       const taskId = text(task.taskId, 160);
       if (!taskId) throw new CloudApiError(-32602, 400, "任务缺少 taskId");
-      if (await this.isTombstoned(userId, deviceId, "task", taskId)) continue;
+      if (await this.isTombstoned(db, userId, deviceId, "task", taskId)) continue;
       const now = Date.now();
-      await this.db.query(
+      await db.query(
         `INSERT INTO cloud_tasks (
            user_id, device_id, task_id, prompt, title, workspace_path, workspace_name, status, isolation,
            worktree_path, branch_name, base_ref, worktree_state, round, priority, claimed_by, parent_task_id,
@@ -335,9 +342,10 @@ export class HistoryService {
 
     for (const group of raw.taskRounds ?? []) {
       const taskId = text(group.taskId, 160);
+      if (!taskId || await this.isTombstoned(db, userId, deviceId, "task", taskId)) continue;
       for (const round of group.rounds ?? []) {
         const roundNumber = integer(round.round, 1, 1, 1_000_000);
-        await this.db.query(
+        await db.query(
           `INSERT INTO cloud_task_rounds (user_id, device_id, task_id, round, execution, created_at)
            VALUES ($1,$2,$3,$4,$5,$6)
            ON CONFLICT (user_id, device_id, task_id, round) DO UPDATE SET execution = EXCLUDED.execution`,
@@ -348,10 +356,11 @@ export class HistoryService {
 
     for (const group of raw.taskFollowUps ?? []) {
       const taskId = text(group.taskId, 160);
+      if (!taskId || await this.isTombstoned(db, userId, deviceId, "task", taskId)) continue;
       for (const item of group.items ?? []) {
         const localId = text(item.localId, 160);
         if (!localId) continue;
-        await this.db.query(
+        await db.query(
           `INSERT INTO cloud_task_followups
              (user_id, device_id, task_id, local_id, prompt, expert_id, attachment_ids, model_choice, created_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -373,10 +382,11 @@ export class HistoryService {
 
     for (const group of raw.taskApprovals ?? []) {
       const taskId = text(group.taskId, 160);
+      if (!taskId || await this.isTombstoned(db, userId, deviceId, "task", taskId)) continue;
       for (const item of group.items ?? []) {
         const approvalId = text(item.id, 160);
         if (!approvalId) continue;
-        await this.db.query(
+        await db.query(
           `INSERT INTO cloud_task_approvals
              (user_id, device_id, task_id, approval_id, action_type, summary, payload, status, resolved_by, created_at, resolved_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
@@ -402,12 +412,12 @@ export class HistoryService {
 
     for (const group of raw.taskEvents ?? []) {
       const taskId = text(group.taskId, 160);
-      if (!taskId) continue;
+      if (!taskId || await this.isTombstoned(db, userId, deviceId, "task", taskId)) continue;
       if ((group.events ?? []).length > MAX_EVENTS) throw new CloudApiError(-32602, 413, "任务事件批次过大");
       for (const item of group.events ?? []) {
         const seq = integer(item.seq, 0, 1);
         if (!seq) continue;
-        await this.db.query(
+        await db.query(
           `INSERT INTO cloud_task_events (user_id, device_id, task_id, seq, event_json, local_created_at, synced_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7)
            ON CONFLICT (user_id, device_id, task_id, seq) DO NOTHING`,
@@ -426,7 +436,7 @@ export class HistoryService {
     }
 
     return {
-      accepted: true,
+      accepted: true, historyRevision,
       serverTime: Date.now(),
       conversations: conversations.length,
       messages,
@@ -436,8 +446,8 @@ export class HistoryService {
     };
   }
 
-  private async addTombstone(userId: string, deviceId: string, entityType: string, localId: string, deletedAt: number) {
-    await this.db.query(
+  private async addTombstone(userId: string, deviceId: string, entityType: string, localId: string, deletedAt: number, db: RelayQuery = this.db) {
+    await db.query(
       `INSERT INTO cloud_sync_tombstones (user_id, device_id, entity_type, local_id, deleted_at)
        VALUES ($1,$2,$3,$4,$5)
        ON CONFLICT (user_id, device_id, entity_type, local_id) DO UPDATE SET deleted_at = GREATEST(cloud_sync_tombstones.deleted_at, EXCLUDED.deleted_at)`,
@@ -445,8 +455,8 @@ export class HistoryService {
     );
   }
 
-  private async isTombstoned(userId: string, deviceId: string, entityType: string, localId: string): Promise<boolean> {
-    const rows = await this.db.query<{ local_id: string }>(
+  private async isTombstoned(db: RelayQuery, userId: string, deviceId: string, entityType: string, localId: string): Promise<boolean> {
+    const rows = await db.query<{ local_id: string }>(
       `SELECT local_id FROM cloud_sync_tombstones
        WHERE user_id = $1 AND device_id = $2 AND entity_type = $3 AND local_id = $4`,
       [userId, deviceId, entityType, localId]
@@ -550,7 +560,14 @@ export class HistoryService {
   }
 
   public async getTask(userId: string, deviceId: string, taskId: string): Promise<CloudTaskDetail> {
-    const rows = await this.db.query<TaskRow>(
+    return this.db.transaction(async db => {
+      await db.query("SELECT history_revision FROM cloud_devices WHERE user_id=$1 AND installation_id=$2 FOR SHARE", [userId, deviceId]);
+      return this.readTask(db, userId, deviceId, taskId);
+    });
+  }
+
+  private async readTask(db: RelayQuery, userId: string, deviceId: string, taskId: string): Promise<CloudTaskDetail> {
+    const rows = await db.query<TaskRow>(
       `SELECT t.*, d.device_name FROM cloud_tasks t
        LEFT JOIN cloud_devices d ON d.user_id = t.user_id AND d.installation_id = t.device_id
        WHERE t.user_id = $1 AND t.device_id = $2 AND t.task_id = $3 AND t.deleted_at IS NULL`,
@@ -559,17 +576,17 @@ export class HistoryService {
     const row = rows[0];
     if (!row) throw new CloudApiError(-32602, 404, "云端任务不存在");
     const [rounds, followUps, approvals] = await Promise.all([
-      this.db.query<{ round: number; execution: string; created_at: string | number }>(
+      db.query<{ round: number; execution: string; created_at: string | number }>(
         `SELECT round, execution, created_at FROM cloud_task_rounds
          WHERE user_id=$1 AND device_id=$2 AND task_id=$3 ORDER BY round ASC`,
         [userId, deviceId, taskId]
       ),
-      this.db.query<{ local_id: string; prompt: string; expert_id: string | null; attachment_ids: string; model_choice: string | null; created_at: string | number }>(
+      db.query<{ local_id: string; prompt: string; expert_id: string | null; attachment_ids: string; model_choice: string | null; created_at: string | number }>(
         `SELECT * FROM cloud_task_followups WHERE user_id=$1 AND device_id=$2 AND task_id=$3 ORDER BY created_at ASC, local_id ASC`,
         [userId, deviceId, taskId]
       ),
-      this.db.query<{ approval_id: string; action_type: string; summary: string; payload: string; status: string; resolved_by: string | null; created_at: string | number; resolved_at: string | null }>(
-        `SELECT * FROM cloud_task_approvals WHERE user_id=$1 AND device_id=$2 AND task_id=$3 ORDER BY created_at ASC`,
+      db.query<{ approval_id: string; action_type: string; summary: string; payload: string; status: string; resolved_by: string | null; created_at: string | number; resolved_at: string | null }>(
+        `SELECT * FROM cloud_task_approvals WHERE user_id=$1 AND device_id=$2 AND task_id=$3 AND hidden_at IS NULL ORDER BY created_at ASC`,
         [userId, deviceId, taskId]
       )
     ]);
@@ -622,6 +639,9 @@ export class HistoryService {
     taskId: string,
     options: { beforeSeq?: number; sinceSeq?: number; limit?: number } = {}
   ): Promise<CloudTaskEventPage> {
+    const [device] = await this.db.query<{ history_revision: string }>(
+      "SELECT history_revision FROM cloud_devices WHERE user_id=$1 AND installation_id=$2", [userId, deviceId]);
+    const historyRevision = Number(device?.history_revision ?? 0);
     const limit = Math.min(Math.max(options.limit ?? 200, 1), 500);
     if (options.sinceSeq && options.sinceSeq > 0) {
       const rows = await this.db.query<{ seq: string | number; event_json: string; local_created_at: string | number }>(
@@ -630,6 +650,7 @@ export class HistoryService {
         [userId, deviceId, taskId, options.sinceSeq, limit]
       );
       return {
+        historyRevision,
         events: rows.map((r) => ({ seq: num(r.seq), taskId, event: JSON.parse(r.event_json), createdAt: num(r.local_created_at) })),
         hasMore: rows.length === limit,
         nextBeforeSeq: null,
@@ -648,6 +669,7 @@ export class HistoryService {
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(1) : rows;
     return {
+      historyRevision,
       events: page.map((r) => ({ seq: num(r.seq), taskId, event: JSON.parse(r.event_json), createdAt: num(r.local_created_at) })),
       hasMore,
       nextBeforeSeq: hasMore && page[0] ? num(page[0].seq) : null,
@@ -700,7 +722,7 @@ export class HistoryService {
     userId: string,
     conversationId: string,
     options: { before?: string | null; limit?: number } = {}
-  ): Promise<{ messages: CloudHistoryMessage[]; hasMore: boolean; nextCursor: string | null }> {
+  ): Promise<{ historyRevision: number; messages: CloudHistoryMessage[]; hasMore: boolean; nextCursor: string | null }> {
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
     let beforeCreatedAt: number | null = null;
     let beforeId = "";
@@ -713,6 +735,9 @@ export class HistoryService {
         throw new CloudApiError(-32602, 400, "分页游标无效");
       }
     }
+    const [device] = await this.db.query<{ history_revision: string }>(
+      `SELECT d.history_revision FROM chat_conversations c JOIN cloud_devices d
+        ON d.user_id=c.user_id AND d.installation_id=c.device_id WHERE c.user_id=$1 AND c.id=$2`, [userId, conversationId]);
     const rows = await this.db.query<MessageRow>(
       `SELECT id, role, content, model_id, created_at, message_key, attachment_ids FROM chat_messages
        WHERE conversation_id = $1 AND user_id = $2
@@ -727,6 +752,7 @@ export class HistoryService {
       ? Buffer.from(JSON.stringify({ t: num(oldest.created_at), id: oldest.id })).toString("base64url")
       : null;
     return {
+      historyRevision: Number(device?.history_revision ?? 0),
       messages: page.map((row) => ({
         id: row.id,
         role: row.role === "assistant" || row.role === "system" ? row.role : "user",

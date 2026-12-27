@@ -321,24 +321,29 @@ async function writeClipboardText(text: string): Promise<boolean> {
   } catch {
     // 某些桌面 webview 场景下 clipboard API 受限，降级到 execCommand
   }
+  const previous = document.activeElement;
+  const el = document.createElement("textarea");
   try {
-    const el = document.createElement("textarea");
     el.value = text;
     el.style.position = "fixed";
     el.style.opacity = "0";
     document.body.appendChild(el);
-    el.focus();
+    el.focus({ preventScroll: true });
     el.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    el.remove();
+    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
   }
 }
 
 export function CopyButton({ text, className = "", label }: { text: string; className?: string; label?: string }) {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => () => window.clearTimeout(timer.current), []);
   return (
     <button
       type="button"
@@ -348,14 +353,16 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
       onClick={(e) => {
         e.stopPropagation();
         void writeClipboardText(text).then((ok) => {
-          if (!ok) return;
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1400);
+          window.clearTimeout(timer.current);
+          setCopied(ok);
+          setFailed(!ok);
+          timer.current = window.setTimeout(() => { setCopied(false); setFailed(false); }, ok ? 1400 : 4500);
         });
       }}
     >
       {copied ? <Check size={13} className="text-green" /> : <Copy size={13} />}
-      {label && <span className="text-[11.5px]">{copied ? "已复制" : label}</span>}
+      {failed ? <span role="alert" className="text-xs text-red">复制失败，请选中文字手动复制</span>
+        : label && <span aria-live="polite" className="text-[11.5px]">{copied ? "已复制" : label}</span>}
     </button>
   );
 }

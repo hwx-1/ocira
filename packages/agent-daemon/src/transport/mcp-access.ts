@@ -1,0 +1,42 @@
+import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
+import { daemonDb } from "../db/sqlite.js";
+import { expertRegistry } from "../experts/loader.js";
+import { pluginRuntime } from "../plugin-runtime/manager.js";
+import { engineSettings } from "../system/settings.js";
+import { listRunnableBotMcpServers } from "../system/bot-mcp.js";
+import type { McpApprovalHandler } from "../mcp/types.js";
+
+export function mcpBlocker() {
+  const { sandbox, approval } = engineSettings.get();
+  if (sandbox.mode === "read-only") return "read-only";
+  if (approval.policy === "never") return "never";
+  const network = sandbox.networkMode ?? (sandbox.allowNetwork ? "full" : "off");
+  if (network !== "full" && sandbox.mode !== "full-access") return "offline";
+}
+
+export function mcpAccess(ids: (string | null | undefined)[]) {
+  const roles = ids.filter((id): id is string => !!id && id !== DEFAULT_GENERAL_EXPERT_ID);
+  const policy = expertRegistry.mcpPolicy(roles);
+  const snapshot = JSON.stringify(policy);
+  return { ...policy, current: () => JSON.stringify(expertRegistry.mcpPolicy(roles)) === snapshot };
+}
+
+/** Only live trusted registrations in the stable project are discoverable.
+ * Re-read the record even after discovery, including on approval completion. */
+export function mcpSources(botId: string | undefined, projectPath: string | undefined, live: () => boolean) {
+  const servers = () => {
+    if (!botId || !live()) return [];
+    const bot = daemonDb.getBot(botId);
+    return bot?.enabled ? listRunnableBotMcpServers(bot) : [];
+  };
+  const tools = () => live() ? pluginRuntime.registeredMcpTools(projectPath) : [];
+  return { servers, shared: { manager: pluginRuntime.mcp, tools } };
+}
+
+export function mcpReview(request: Parameters<McpApprovalHandler>[0]) {
+  const command = request.startProcess ? JSON.stringify(request.startProcess) : request.endpoint;
+  const summary = request.startProcess ? "启动本机 MCP 进程 " + request.serverName
+    : request.endpoint ? "连接 HTTP MCP 服务 " + request.serverName
+    : "调用 MCP 工具 " + request.serverName + "/" + request.toolName;
+  return { command, summary };
+}

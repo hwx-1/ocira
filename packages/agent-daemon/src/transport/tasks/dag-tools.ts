@@ -15,7 +15,9 @@ import { createGroupBoardTools } from "../../system/group-board.js";
 import { createGroupCollabTools } from "../../system/group-collab-tools.js";
 import { runHooks } from "../../system/hooks.js";
 import { fullAccessAutoApproval } from "../../sandbox/policy.js";
-import { createComputerUseTools } from "../../sandbox/computer-use.js";
+import { namedAgentOwner } from "../named-agent-runtime.js";
+import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
+import { computerEnabled, createComputerUseTools } from "../../sandbox/computer-use.js";
 import { createBrowserTools } from "../../sandbox/browser.js";
 import { engineSettings } from "../../system/settings.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -95,14 +97,22 @@ export class DagTools {
           // Bind the receipt to this invocation, never to model text or a later attempt.
           return { ...decision, onApplied: () => recordFileWrite(taskId, entry.attemptId, approvalId) };
         }, abortSignal, canRequestExternalOutput);
+        const round = task && daemonDb.getTaskRound(taskId, task.round);
+        const localComputer = () => computerEnabled() && !options?.delegated && !!entry?.localWorkspace &&
+          entry.controller.signal === abortSignal && entry.delegationOwner === namedAgentOwner() &&
+          this.tasks.state.activeTasks.get(taskId) === entry && !task?.workerId && !task?.parentTaskId &&
+          !task?.untrustedEvent && !round?.disableDocumentOutput && !taskToolRestrictions(round?.rawPrompt ?? "").noTerminal;
         const tools = {
           ...fsTools,
           "pty.execCommand": this.host.ptyRunner.createExecTool(primary, taskId, this.host.jobManager, abortSignal, extra, !options?.delegated),
           ...(!options?.delegated && this.host.jobManager.createTools(primary, taskId)),
           // 电脑操控（设置页「电脑操控」）：开关关闭 / 未授权应用 / 未审批都会在工具内部拒绝；动作实时广播供桌面小窗可视化展示
-          ...createComputerUseTools(taskId, (req) => this.tasks.approvals.requestApproval(req, abortSignal), abortSignal, primary, (ev) =>
-            this.host.broadcast(ev as unknown as Record<string, unknown>)
-          ),
+          ...(localComputer() && createComputerUseTools(taskId, req => this.tasks.approvals.requestApproval(req, abortSignal),
+            abortSignal, round?.modelSelection, ev => {
+              // Only the live desktop receives image data. Replay stores the action status.
+              if (ev.screenshotDataUrl) this.host.emit({ ...ev });
+              else this.host.broadcast({ ...ev });
+            }, localComputer)),
           // 浏览器工具（设置页「浏览器」）：遵守启用开关与域名黑白名单
           ...createBrowserTools({
             taskId,
@@ -242,6 +252,8 @@ export class DagTools {
             execute: async ({ messageId, offset }) => groupSourceDetail(taskId, messageId, offset)
           })
         };
+        // A plan worker reports to its lead. It cannot bypass dependency gates via peer mail.
+        if (daemonDb.findGroupBoardTaskByTaskId(taskId)?.planSourceId) return { ...localTools, ...handoffTools };
         const collabTools = createGroupCollabTools({
           taskId,
           groupId,

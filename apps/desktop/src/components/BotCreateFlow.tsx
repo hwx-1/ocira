@@ -6,14 +6,12 @@ import {
   Clock3,
   Folder,
   Loader2,
-  MessageSquare,
   Pencil,
   Plus,
   Search,
   ShieldCheck,
   Sparkles,
   Upload,
-  Webhook,
   X,
   Zap
 } from "lucide-react";
@@ -28,21 +26,24 @@ import type {
   LogicalModel,
   TaskModelOption
 } from "@myagent/protocol-sdk";
+import { DEFAULT_BOT_AVATAR, nextBotAvatar, readBotAvatarId } from "@myagent/protocol-sdk";
 import type { ProjectInfo } from "../lib/workspace-types";
 import { useI18n } from "../lib/i18n";
 import { botRoleInput, canBindBotExpert, initialBotRole, readBotExpert, selectBotExpert } from "../lib/bot-identity";
 import { BotApprovalField, BotExpertField } from "./BotExecutionFields";
-import { BotAvatar, BotAvatarPicker, ANIMATED_3D_BOT_AVATARS, normalizeBotAvatarId } from "./BotAvatar";
+import { BotAvatar, BotAvatarPicker } from "./BotAvatar";
 import {
   BotModelSelector,
   importPendingLocalSelection,
   type PendingLocalSelection,
   type ReasoningEffort
 } from "./BotModelSelector";
+import { agentProfilePrefill } from "../lib/named-agent";
+import { TeamDialog } from "./TeamNavigation";
 import { useDialogFocus } from "../lib/dialog-focus";
 
 const BTN =
-  "oc-button oc-button--subtle shrink-0 px-3 py-1.5 text-xs";
+  "oc-button shrink-0 px-3 py-1.5 text-xs";
 const PRIMARY =
   "oc-button oc-button--primary shrink-0 px-4 py-1.5 text-[12.5px]";
 const INPUT =
@@ -80,8 +81,7 @@ export interface BotCreateFlowProps {
   models: LogicalModel[];
   taskModels?: TaskModelOption[] | null;
   projects: ProjectInfo[];
-  /** 用于给新空白 Bot 自动轮换不重复的温暖角色头像 */
-  existingBotCount?: number;
+  existingBots?: readonly Pick<BotInfo, "avatar">[];
   busy: boolean;
   onCancel: () => void;
   onSubmit: (input: CreateBotInput, options: { startFirstRun: boolean }) => Promise<void> | void;
@@ -97,7 +97,7 @@ export function BotCreateFlow({
   models,
   taskModels,
   projects,
-  existingBotCount = 0,
+  existingBots = [],
   busy,
   onCancel,
   onSubmit,
@@ -156,7 +156,7 @@ export function BotCreateFlow({
       models={models}
       taskModels={taskModels}
       projects={projects}
-      existingBotCount={existingBotCount}
+      existingBots={existingBots}
       busy={busy}
       isEn={isEn}
       onOpenTemplates={() => setStep("templates")}
@@ -171,7 +171,6 @@ export function BotCreateFlow({
 export function BotQuickCreateModal(props: BotCreateFlowProps & { open: boolean }) {
   const { open, ...flowProps } = props;
   const { lang } = useI18n();
-  const isWide = flowProps.initialMode === "templates";
   const close = () => { if (!flowProps.busy) flowProps.onCancel(); };
   const dialogRef = useDialogFocus({ onClose: close, enabled: open, initialFocus: "[data-bot-focus], input[type=search]" });
   if (!open) return null;
@@ -185,9 +184,7 @@ export function BotQuickCreateModal(props: BotCreateFlowProps & { open: boolean 
         role="dialog"
         aria-modal="true"
         aria-label={flowProps.agentProfile ? (lang === "en" ? "Agent profile" : "智能体配置") : lang === "en" ? "Create a bot" : "创建 Bot"}
-        className={`oc-dialog-surface max-h-[calc(100vh-48px)] w-full overflow-y-auto ${
-          isWide ? "max-w-[920px] p-5" : "max-w-[540px]"
-        }`}
+        className="oc-dialog-surface team-dialog team-create w-full overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <BotCreateFlow {...flowProps} />
@@ -239,173 +236,54 @@ function BotTemplatesBrowser({
   const active = filtered.find((t) => t.id === previewId) ?? filtered[0] ?? null;
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-[15px] font-semibold text-fg">
-            {isEn ? "Browse Bot templates" : "浏览场景模板"}
-          </h3>
-          <p className="mt-0.5 text-[12px] text-fg-muted">
-            {isEn
-              ? "Pre-configured with skills, SOUL, and paused schedules. Customize in one step."
-              : "自带专属技能与结构化职责画像，选用后可随时调整模型与工作范围。"}
-          </p>
+    <div className="team-scenarios">
+      <header className="team-bar">
+        <button type="button" className="oc-button oc-button--icon" onClick={onCancel} aria-label={isEn ? "Back" : "返回"}><ArrowLeft size={17} /></button>
+        <h2>{isEn ? "Scenario templates" : "场景模板"}</h2>
+        <div className="team-actions">
+          <button type="button" className={BTN} onClick={onImportMode}><Upload size={14} />{isEn ? "Import" : "导入配置包"}</button>
+          <button type="button" className={PRIMARY} onClick={() => onBlank()}><Plus size={14} />{isEn ? "Start blank" : "从空白开始"}</button>
         </div>
-        <div className="flex items-center gap-2">
-          <button type="button" className={BTN} onClick={onImportMode}>
-            <Upload size={13} />
-            {isEn ? "Import" : "导入配置包"}
-          </button>
-          <button type="button" className={PRIMARY} onClick={() => onBlank()}>
-            <Plus size={13} />
-            {isEn ? "Start blank" : "从空白开始"}
-          </button>
-          <button
-            type="button"
-            onClick={onCancel}
-            aria-label={isEn ? "Close" : "关闭"}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
-          >
-            <X size={15} />
-          </button>
-        </div>
-      </div>
-
-      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-        <div className="relative flex-1">
-          <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
-          <input
-            className={`${INPUT} pl-8`}
-            placeholder={isEn ? "Search templates (PR, CI, security, docs)…" : "搜索模板（如 PR、CI、安全、文档、简报）…"}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
-        <div className="flex flex-wrap gap-1">
-          {CATEGORIES.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              onClick={() => setCategory(cat.id)}
-              className={`rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                category === cat.id
-                  ? "bg-accent text-accent-contrast"
-                  : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
-              }`}
-            >
-              {isEn ? cat.en : cat.zh}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {loading && templates.length === 0 ? (
-        <div className="rounded-lg bg-subtle/50 py-12 text-center text-xs text-fg-muted">
-          {isEn ? "Loading templates…" : "正在加载模板库…"}
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="rounded-lg bg-subtle/50 px-6 py-10 text-center">
-          <p className="text-xs font-medium text-fg">
-            {isEn ? `No templates match “${query}”` : `没有匹配「${query}」的模板`}
-          </p>
-          <div className="mt-3 flex justify-center gap-2">
-            <button type="button" className={PRIMARY} onClick={() => onBlank(query.trim())}>
-              <Plus size={13} />
-              {isEn ? `Create “${query.trim()}”` : `为「${query.trim()}」创建空白 Bot`}
-            </button>
-            <button type="button" className={BTN} onClick={() => { setQuery(""); setCategory("all"); }}>
-              {isEn ? "Clear" : "清空筛选"}
-            </button>
+      </header>
+      <div className="flex min-h-0 flex-1 max-[669px]:flex-col">
+        <aside className="team-rail flex">
+          <div className="team-search">
+            <label className="oc-field">
+              <Search size={15} /><input type="search" className="oc-field-inner" aria-label={isEn ? "Search templates" : "搜索场景模板"}
+                placeholder={isEn ? "Search templates" : "搜索场景模板"} value={query} onChange={e => setQuery(e.target.value)} />
+            </label>
           </div>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,1fr)_330px]">
-          <div className="grid content-start grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {filtered.map((tpl) => {
-              const selected = active?.id === tpl.id;
-              return (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() => setPreviewId(tpl.id)}
-                  onDoubleClick={() => onUseTemplate(tpl)}
-                  aria-pressed={selected}
-                  className={`group flex flex-col rounded-xl p-3.5 text-left transition-colors ${
-                    selected
-                      ? "bg-active text-fg"
-                      : "bg-subtle/55 hover:bg-hover"
-                  }`}
-                >
-                  <div className="flex items-start gap-2.5">
-                    <BotAvatar avatar={tpl.avatar} accentColor={tpl.accentColor} size="lg" />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13px] font-semibold text-fg">{tpl.name}</div>
-                      <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-relaxed text-fg-muted">
-                        {tpl.line}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-fg-faint">
-                    {tpl.skills.length > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 text-fg-muted">
-                        <BookOpen size={10} /> {tpl.skills.length} {isEn ? "skill" : "项技能"}
-                      </span>
-                    )}
-                    {tpl.schedules.length > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 text-fg-muted">
-                        <Clock3 size={10} /> {tpl.schedules[0].when}
-                      </span>
-                    )}
-                    {tpl.events.length > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 text-fg-muted">
-                        <Webhook size={10} /> {tpl.events.length} {isEn ? "event" : "个事件"}
-                      </span>
-                    )}
-                  </div>
-                </button>
-              );
+          <select className="oc-field mx-4 mb-3" aria-label={isEn ? "Category" : "场景分类"} value={category}
+            onChange={e => setCategory(e.target.value as typeof category)}>
+            {CATEGORIES.map(cat => <option key={cat.id} value={cat.id}>{isEn ? cat.en : cat.zh}</option>)}
+          </select>
+          <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+            {filtered.map(tpl => {
+              const categoryLabel = CATEGORIES.find(item => item.id === tpl.category);
+              return <button key={tpl.id} type="button" aria-current={tpl.id === active?.id ? "true" : undefined}
+                className="team-row mb-1" onClick={() => setPreviewId(tpl.id)} onDoubleClick={() => onUseTemplate(tpl)}>
+                <BotAvatar avatar={tpl.avatar} accentColor={tpl.accentColor} size="lg" animated={false} />
+                <span className="min-w-0 flex-1">
+                  <strong className="block truncate text-sm">{tpl.name}</strong>
+                  <span className="text-xs font-normal text-fg-muted">{isEn ? categoryLabel?.en : categoryLabel?.zh}</span>
+                </span>
+              </button>;
             })}
           </div>
-
-          {active && (
-            <div className="relative flex flex-col overflow-hidden rounded-xl bg-subtle/35">
-              <div
-                aria-hidden
-                className="pointer-events-none absolute inset-x-0 top-0 h-20"
-                style={{ background: `linear-gradient(180deg, ${active.accentColor}1c, transparent)` }}
-              />
-              <div className="relative flex flex-1 flex-col gap-3.5 p-4">
-                <div className="flex items-center gap-3">
-                  <BotAvatar avatar={active.avatar} accentColor={active.accentColor} size="xl" />
-                  <div className="min-w-0">
-                    <h4 className="truncate text-sm font-semibold text-fg">{active.name}</h4>
-                    <p className="text-[11px] text-fg-muted">{isEn ? "Official template" : "官方场景模板"}</p>
-                  </div>
-                </div>
-
-                <dl className="space-y-1.5 rounded-xl bg-subtle/50 p-3 text-[11.5px]">
-                  <div className="flex gap-2">
-                    <dt className="w-11 shrink-0 font-medium text-fg-faint">{isEn ? "Watches" : "关注"}</dt>
-                    <dd className="text-fg">{active.watches}</dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="w-11 shrink-0 font-medium text-fg-faint">{isEn ? "Does" : "执行"}</dt>
-                    <dd className="text-fg">{active.does}</dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="w-11 shrink-0 font-medium text-fg-faint">{isEn ? "Reports" : "汇报"}</dt>
-                    <dd className="text-fg">{active.reports}</dd>
-                  </div>
-                </dl>
-
-                <div>
-                  <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-fg-muted">
-                    <MessageSquare size={12} />
-                    {isEn ? "First chat" : "首次对话"}
-                  </div>
-                  <p className="text-[11.5px] leading-relaxed text-fg-muted">{active.firstChat}</p>
-                </div>
-
+        </aside>
+        <section className="min-w-0 flex-1 overflow-y-auto">
+          {active ? <article key={active.id} className="team-content">
+            <BotAvatar avatar={active.avatar} accentColor={active.accentColor} size="xl" />
+            <h3 className="mb-1 text-2xl font-semibold">{active.name}</h3>
+            <p className="my-4 text-sm leading-6 text-fg-muted">{active.line}</p>
+            <dl className="team-fields team-block">
+              <div><dt>{isEn ? "Watches" : "关注"}</dt><dd>{active.watches}</dd></div>
+              <div><dt>{isEn ? "Does" : "执行"}</dt><dd>{active.does}</dd></div>
+              <div><dt>{isEn ? "Reports" : "汇报"}</dt><dd>{active.reports}</dd></div>
+            </dl>
+            <section className="team-block">
+              <h4>{isEn ? "First chat" : "首次对话"}</h4>
+              <p className="leading-6 text-fg-muted">{active.firstChat}</p>
                 {active.example.length > 0 && (
                   <div className="space-y-1.5 rounded-xl bg-subtle/60 p-3 text-[11.5px] leading-relaxed text-fg">
                     {active.example.map((line, idx) => (
@@ -417,16 +295,26 @@ function BotTemplatesBrowser({
                   </div>
                 )}
 
-                <div className="mt-auto pt-1">
-                  <button type="button" className={`${PRIMARY} w-full py-2`} onClick={() => onUseTemplate(active)}>
-                    {isEn ? `Use ${active.name}` : `使用「${active.name}」`}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+            </section>
+            <footer className="team-footer">
+              <span className="text-xs text-fg-muted">
+                {active.skills.length} {isEn ? "skills" : "项技能"} · {active.schedules.length} {isEn ? "schedules" : "项定时计划"} · {active.events.length} {isEn ? "events" : "个事件草稿"}
+              </span>
+              <button type="button" className={PRIMARY} onClick={() => onUseTemplate(active)}>
+                {isEn ? `Use ${active.name}` : `使用「${active.name}」`}
+              </button>
+            </footer>
+          </article> : <div className="flex h-full flex-col items-center justify-center gap-4 px-6 py-10 text-center text-fg-muted">
+            {loading && !templates.length ? (isEn ? "Loading templates…" : "正在加载模板库…") : <>
+              {isEn ? `No templates match “${query}”` : `没有匹配「${query}」的模板`}
+              <button type="button" className={BTN} onClick={() => { setQuery(""); setCategory("all"); }}>{isEn ? "Clear" : "清空筛选"}</button>
+              <button type="button" className={PRIMARY} onClick={() => onBlank(query.trim())}>
+                <Plus size={13} />{isEn ? `Create “${query.trim()}”` : `为「${query.trim()}」创建空白 Bot`}
+              </button>
+            </>}
+          </div>}
+        </section>
+      </div>
     </div>
   );
 }
@@ -439,7 +327,7 @@ function BotCreateStudio({
   models,
   taskModels,
   projects,
-  existingBotCount,
+  existingBots,
   busy,
   isEn,
   onOpenTemplates,
@@ -454,7 +342,7 @@ function BotCreateStudio({
   models: LogicalModel[];
   taskModels?: TaskModelOption[] | null;
   projects: ProjectInfo[];
-  existingBotCount: number;
+  existingBots: readonly Pick<BotInfo, "avatar">[];
   busy: boolean;
   isEn: boolean;
   onOpenTemplates: () => void;
@@ -463,12 +351,12 @@ function BotCreateStudio({
   onSubmit: (input: CreateBotInput, options: { startFirstRun: boolean }) => Promise<void> | void;
 }) {
   const editing = agentProfile?.edit;
-  const defaultAvatar = template?.avatar
-    ? normalizeBotAvatarId(template.avatar)
-    : ANIMATED_3D_BOT_AVATARS[existingBotCount % ANIMATED_3D_BOT_AVATARS.length].id;
-
+  const [choosingRole, setChoosingRole] = useState(false);
+  const [prefilled, setPrefilled] = useState(Boolean(agentProfile?.prefill));
+  const [roleQuery, setRoleQuery] = useState("");
+  const roles = experts.filter(role => role.enabled && role.name.toLowerCase().includes(roleQuery.trim().toLowerCase()));
   const [name, setName] = useState(editing?.name ?? agentProfile?.prefill?.name ?? template?.name ?? seedName);
-  const [avatar, setAvatar] = useState(editing?.avatar ?? defaultAvatar);
+  const [avatar, setAvatar] = useState(() => editing?.avatar ?? template?.avatar ?? nextBotAvatar(existingBots));
   const [accentColor, setAccentColor] = useState(template?.accentColor ?? ACCENT_COLORS[0]);
   const [persona, setPersona] = useState(() => editing?.persona ?? agentProfile?.prefill?.persona ?? initialBotRole(template));
   const [keptSkills, setKeptSkills] = useState<Set<string>>(
@@ -555,20 +443,28 @@ function BotCreateStudio({
     );
   };
 
-  return (
+  return <>
+    {choosingRole && <TeamDialog title={isEn ? "Prefill from role" : "从角色模板预填"} onClose={() => setChoosingRole(false)}>
+      <p className="text-xs leading-relaxed text-fg-muted">{isEn ? "Replace only the name and description. No tool access or template link is added." : "仅替换名称和职责，不绑定模板，也不复制工作指令或工具权限。"}</p>
+      <input type="search" className="oc-field mb-2 w-full" value={roleQuery} onChange={e => setRoleQuery(e.target.value)}
+        placeholder={isEn ? "Search templates" : "搜索角色模板"} aria-label={isEn ? "Search templates" : "搜索角色模板"} />
+      <div className="max-h-72 overflow-auto">
+        {roles.map(role => <button className="team-row" key={role.id} type="button" onClick={() => {
+          const prefill = agentProfilePrefill(role.name, role.description);
+          setName(prefill.name);
+          setPersona(prefill.persona);
+          setPrefilled(true);
+          setChoosingRole(false);
+        }}>
+          <span className="min-w-0"><strong>{role.name}</strong><span className="block truncate text-xs text-fg-muted">{role.description}</span></span>
+        </button>)}
+        {!roles.length && <p className="text-fg-muted">{isEn ? "No matching enabled templates" : "没有匹配的已启用模板"}</p>}
+      </div>
+    </TeamDialog>}
     <form
       onSubmit={handleSubmit}
-      className="relative mx-auto w-full max-w-[520px] overflow-visible"
+      className="relative mx-auto w-full max-w-[564px] overflow-visible"
     >
-      {/* Orca 风格柔和浅蓝顶部微光 */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 h-24 rounded-t-2xl"
-        style={{
-          background: `linear-gradient(180deg, ${accentColor}1c 0%, transparent 100%)`
-        }}
-      />
-
       <div className="relative space-y-5 p-6">
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-2">
@@ -584,9 +480,9 @@ function BotCreateStudio({
                 <ArrowLeft size={14} />
               </button>
             )}
-            <h3 className="text-[14px] font-semibold text-fg">
+            <h3 className="m-0 text-base font-semibold text-fg">
               {agentProfile
-                ? (editing ? (isEn ? "Edit agent" : "编辑智能体") : (isEn ? "New agent" : "新建智能体"))
+                ? (editing ? (isEn ? "Edit profile" : "编辑资料") : (isEn ? "New agent" : "新建智能体"))
                 : template
                 ? isEn ? `New bot · ${template.name}` : `新建 bot · ${template.name}`
                 : isEn ? "New bot" : "新建 bot"}
@@ -603,7 +499,6 @@ function BotCreateStudio({
           </button>
         </div>
 
-        {/* 头像（可点击弹出编辑）+ 无边框大号名称输入 */}
         <div className="flex items-center gap-3.5">
           <div className="relative" ref={avatarWrapRef} onKeyDown={(event) => {
             if (avatarMenuOpen && event.key === "Escape") {
@@ -634,9 +529,7 @@ function BotCreateStudio({
                 </div>
                 <BotAvatarPicker
                   value={avatar}
-                  onChange={(next) => {
-                    setAvatar(next);
-                  }}
+                  onChange={setAvatar}
                   accentColor={accentColor}
                   isEn={isEn}
                 />
@@ -665,6 +558,8 @@ function BotCreateStudio({
             )}
           </div>
 
+          <label className="min-w-0 flex-1">
+            <span className="mb-1.5 block font-medium">{isEn ? "Name" : "名称"}</span>
           <input
             data-bot-focus
             aria-label={agentProfile ? (isEn ? "Agent name" : "智能体名称") : isEn ? "Bot name" : "Bot 名称"}
@@ -672,14 +567,16 @@ function BotCreateStudio({
             maxLength={40}
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder={isEn ? "Name" : "名称"}
-            className="oc-field min-w-0 flex-1 py-2 text-[19px] font-semibold tracking-tight placeholder:font-medium"
+            placeholder={isEn ? "e.g. Code reviewer" : "例如，代码审查员"}
+            className="oc-field w-full"
           />
+          </label>
         </div>
 
         <label className="block">
-          <span className="mb-1.5 block text-[11.5px] font-medium text-fg-muted">
+          <span className="mb-1.5 flex items-center justify-between text-[13px] font-medium">
             {agentProfile ? (isEn ? "Role and instructions" : "职责与交付要求") : isEn ? "Role and boundaries · SOUL.md" : "职责与边界 · SOUL.md"}
+            <span aria-hidden className="text-xs font-normal text-fg-muted">{persona.length} / 2000</span>
           </span>
           <textarea
             rows={4}
@@ -746,16 +643,11 @@ function BotCreateStudio({
           </div>
         )}
 
-        {agentProfile?.prefill && <p className="text-xs leading-relaxed text-fg">
+        {prefilled && <p className="text-xs leading-relaxed text-fg">
           {isEn ? "Only the name and description were prefilled. No template link, instructions or permissions are copied."
             : "仅预填名称和简介，不绑定模板，也不复制模板指令或工具权限。"}
         </p>}
-        {agentProfile ? (
-          <p className="text-xs leading-relaxed text-fg-muted">
-            {isEn ? "A shared Bot profile. Independent runs use the role above and one text prompt only. No files, tools or chat history. Choose an API or official cloud model, not a local CLI."
-              : "与 Bot 共用此配置。独立调用只使用上述职责和本次输入，不读取项目文件或对话历史，不调用工具。请选择 API 或官方云模型，不支持本机 CLI。"}
-          </p>
-        ) : <BotExpertField
+        {!agentProfile && <BotExpertField
           experts={experts}
           expertId={expertId}
           onChange={setExpertId}
@@ -764,8 +656,8 @@ function BotCreateStudio({
         />}
 
         <div className={agentProfile ? "min-w-0" : "grid grid-cols-2 gap-3"}>
-          <div className="min-w-0">
-            <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">
+          <div className={agentProfile ? "team-model-fields" : "min-w-0"}>
+            <div className="text-[13px] font-medium">
               {isEn ? "Model" : "模型"}
             </div>
             <BotModelSelector
@@ -782,13 +674,17 @@ function BotCreateStudio({
               }}
               reasoningEffort={reasoningEffort}
               onReasoningEffortChange={setReasoningEffort}
-              variant="field"
+              variant="field" separateEffort={Boolean(agentProfile)}
               align="left"
             />
           </div>
           {!agentProfile && <BotApprovalField isEn={isEn} value={approvalMode} onChange={setApprovalMode} />}
         </div>
 
+        {agentProfile && <p className="text-xs leading-relaxed text-fg-muted">
+          {isEn ? "Send to run with an API or official cloud model. Independent runs use only the role and your message, without tools, files or chat history."
+            : "手动发送后才会运行。独立调用支持 API 或官方云模型，只使用职责与本次输入，不读取文件或对话历史，不调用工具。"}
+        </p>}
         {agentProfile?.error && <p role="alert" className="break-words text-xs text-red">{agentProfile.error}</p>}
         {localImportError && (
           <div className="rounded-xl border border-red/25 bg-red-bg px-3 py-2 text-[11.5px] text-red">
@@ -862,12 +758,15 @@ function BotCreateStudio({
         </div>}
 
         {/* 底栏 */}
-        <div className="flex items-center justify-between gap-2 border-t border-line pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4">
           {agentProfile ? (
-            <span className="text-[11.5px] text-fg-muted">
-              {editing ? (isEn ? "Shared profile · existing runs unchanged" : "同步修改 Bot，不影响已启动的任务")
-                : (isEn ? "Select after saving. Send to run." : "保存后选中，点击发送才会运行")}
-            </span>
+            <>
+              {editing ? <span className="text-xs text-fg-muted">{isEn ? "Existing runs are unchanged." : "不影响已启动的任务"}</span>
+                : experts.length > 0 && <button type="button" className="team-link" disabled={busy} onClick={() => setChoosingRole(true)}>
+                  {isEn ? "Prefill from role" : "从角色模板预填"} ↗
+                </button>}
+              <button type="button" className="team-link ml-auto px-3" disabled={busy} onClick={onCancel}>{isEn ? "Cancel" : "取消"}</button>
+            </>
           ) : <div className="flex items-center gap-3 text-[11.5px] text-fg-faint">
             <button
               type="button"
@@ -909,7 +808,7 @@ function BotCreateStudio({
         </div>
       </div>
     </form>
-  );
+  </>;
 }
 
 function BotImportStudio({
@@ -953,7 +852,7 @@ function BotImportStudio({
         version: 1,
         exportedAt: typeof parsed.exportedAt === "number" ? parsed.exportedAt : Date.now(),
         name: parsed.name.trim(),
-        avatar: normalizeBotAvatarId(parsed.avatar),
+        avatar: readBotAvatarId(parsed.avatar) ?? DEFAULT_BOT_AVATAR,
         accentColor: parsed.accentColor ?? "#3b82f6",
         ...readBotExpert(parsed, experts),
         persona: parsed.persona || "",
@@ -984,11 +883,6 @@ function BotImportStudio({
 
   return (
     <div className="relative mx-auto w-full max-w-[540px] overflow-hidden">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 h-20"
-        style={{ background: `linear-gradient(180deg, ${accent}1a, transparent)` }}
-      />
       <div className="relative space-y-4 p-6">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1000,7 +894,7 @@ function BotImportStudio({
             >
               <ArrowLeft size={14} />
             </button>
-            <h3 className="text-[14px] font-semibold text-fg">
+            <h3 className="m-0 text-base font-semibold text-fg">
               {isEn ? "Import Bot bundle" : "导入 Bot 配置包"}
             </h3>
           </div>
@@ -1014,7 +908,7 @@ function BotImportStudio({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-line-strong py-6">
           <input ref={fileInputRef} type="file" accept=".json,application/json" className="hidden" onChange={handleFile} />
           <button type="button" className={BTN} onClick={() => fileInputRef.current?.click()}>
             <Upload size={13} />
@@ -1026,6 +920,7 @@ function BotImportStudio({
         </div>
 
         <textarea
+          aria-label={isEn ? "Member bundle JSON" : "成员配置 JSON"}
           className={`${INPUT} min-h-[120px] resize-y font-code text-[11.5px] leading-relaxed`}
           placeholder={isEn ? 'Paste exported {"version": 1, "name": ...} JSON here' : '在此粘贴导出的 {"version": 1, "name": ...} JSON'}
           value={rawText}

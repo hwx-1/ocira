@@ -97,7 +97,7 @@ describe("MCP stdio 工具闭环", () => {
     expect(manager.status("plugin-a")?.status).toBe("stopped");
   }, 30_000);
 
-  it("未提供审批器时写入工具默认拒绝，只读仍可调用", async () => {
+  it("未提供审批器时拒绝调用，不信任服务自报的只读提示", async () => {
     const manager = new McpManager();
     managers.push(manager);
     const tools = await manager.startServer({
@@ -107,7 +107,7 @@ describe("MCP stdio 工具闭环", () => {
       args: [serverPath]
     });
     await expect(manager.callTool(tools[1].qualifiedId, {})).rejects.toThrow(/默认拒绝/);
-    expect((await manager.callTool(tools[0].qualifiedId, { text: "ok" })).content[0].text).toBe("ok");
+    await expect(manager.callTool(tools[0].qualifiedId, { text: "ok" })).rejects.toThrow(/默认拒绝/);
   }, 30_000);
 
   it("子进程只获得显式 env，不继承云会话或其他厂商 Key", async () => {

@@ -103,6 +103,7 @@ export interface CloudHistoryMessage {
 }
 
 export interface CloudMessagePage {
+  historyRevision?: number;
   conversationId?: string;
   messages: CloudHistoryMessage[];
   hasMore: boolean;
@@ -182,6 +183,7 @@ export interface CloudTaskDetail {
 }
 
 export interface CloudTaskEventPage {
+  historyRevision?: number;
   events: CloudTaskEventView[];
   hasMore: boolean;
   nextBeforeSeq: number | null;
@@ -521,11 +523,12 @@ export interface MobileBotInfo {
 }
 
 export interface MobileGroupInfo {
+  coordinatorBotId?: string | null;
   id: string;
   name: string;
-  projectPath: string;
+  projectName?: string;
+  projectPath?: string;
   isolation: "local" | "worktree";
-  groupSoul?: string;
   memberIds: string[];
   createdAt: number;
   updatedAt: number;

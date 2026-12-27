@@ -215,7 +215,7 @@ test("desktop named runs: isolated model call, durable identity, lifecycle, scop
       expect(reader.prepare("SELECT content FROM chat_messages WHERE named_agent_owner IS NULL AND session_id = ? ORDER BY id").all(sessionId))
         .toEqual([{ content: "ordinary" }, { content: "answer:ordinary" }]);
       expect(reader.prepare("SELECT COUNT(*) AS n FROM tasks").get()).toEqual({ n: 0 });
-      await app.rpc("chat.recallMessage", { sessionId, messageId: orphan.messageId });
+      await app.rpc("chat.recallMessage", { sessionId, messageId: orphan.messageId, expectedLastId: restored.at(-1).id });
       expect(reader.prepare("SELECT id FROM named_agent_runs WHERE id = ?").get(orphan.id)).toBeUndefined();
       expect(reader.prepare("SELECT id FROM chat_messages WHERE id = ?").get(orphan.userMessageId)).toBeUndefined();
       await app.rpc("chat.deleteSession", { sessionId: second.sessionId });
@@ -455,7 +455,8 @@ test("desktop thread read policy changes actual outgoing model requests and surv
     expect(await app.rpc("memory.delete", { id: second.id })).toEqual({ deleted: true });
     await send(query, undefined, incidentProject);
     expect(wire.at(-1)).toContain("按需加载工具");
-    await app.rpc("chat.recallMessage", { sessionId: incidentThread, messageId: incident.evidence.sources[0].turn });
+    await app.rpc("chat.recallMessage", { sessionId: incidentThread, messageId: Number(incident.evidence.sources[0].turn),
+      expectedLastId: (await app.rpc("chat.history", { sessionId: incidentThread })).messages.at(-1).id });
     const recalled = (await app.rpc("memory.list", incidentScope)).find((x: { id: string }) => x.id === saved.id);
     expect(recalled.provenance.sources).toEqual([]);
     expect(recalled.content).toBe(saved.content);

@@ -1,10 +1,11 @@
+import { isolatedCodePath } from "../plugin-runtime/isolation.js";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { prepareAdapter } from "../plugin-runtime/adapter.js";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildProviderChildEnv,
   ProviderChild,
@@ -15,8 +16,8 @@ import { redactProviderText } from "./protocol.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const openaiEntry = path.join(here, "fixtures/openai-provider.ts");
 const envEntry = path.join(here, "fixtures/env-provider.mjs");
-const tsxImport = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
-const nodeArgs = ["--import", tsxImport];
+const compiled = prepareAdapter(openaiEntry);
+afterAll(compiled.cleanup);
 const children: ProviderChild[] = [];
 let server: http.Server;
 let baseUrl = "";
@@ -89,10 +90,8 @@ afterEach(async () => {
 function openAIClient(apiKey = "provider-local-secret"): ProviderChild {
   const child = new ProviderChild({
     providerId: "local-openai",
-    entry: openaiEntry,
-    nodeArgs,
-    // 测试用 tsx 位于 Daemon node_modules；放宽读取以加载依赖，生产入口可只允许包目录。
-    enableNodePermissions: false,
+    entry: compiled.entry,
+    upstream: { hosts: [new URL(baseUrl).host] },
     providerConfig: {
       baseUrl,
       apiKey,
@@ -200,7 +199,7 @@ describe("ProviderChild OpenAI-compatible 独立进程", () => {
       });
       children.push(child);
       await child.start();
-      const result = await (child as any).request("test.security", { cloudSessionPath, sample }, 5_000) as any;
+      const result = await (child as any).request("test.security", { cloudSessionPath, sample: isolatedCodePath((child as any).child, sample) }, 5_000) as any;
       expect(result.presentSensitiveKeys).toEqual([]);
       expect(result.visible).toBe("visible");
       expect(result.modelInvoke).toContain("UNAUTHORIZED");

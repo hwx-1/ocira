@@ -1,5 +1,6 @@
 import {
   PluginPermissionGrantSchema,
+  needsPluginLaunchGrant,
   type PluginAuditEntry,
   type PluginConflict,
   type PluginPermissionGrant,
@@ -26,10 +27,10 @@ export function assertGrantWithinDeclaration(grant: PluginPermissionRequest, dec
   if (!everyDeclared(grant.paths, declaration.paths, (candidate, root) => isLexicalPathWithinRoot(root, candidate))) {
     throw new Error(`${grant.permission} 授权路径超出清单声明`);
   }
-  if (!everyDeclared(grant.hosts, declaration.hosts, (candidate, allowed) => candidate === allowed || candidate.endsWith(`.${allowed}`))) {
+  if (!everyDeclared(grant.hosts, declaration.hosts, (candidate, allowed) => candidate === allowed)) {
     throw new Error(`${grant.permission} 授权主机超出清单声明`);
   }
-  if (!everyDeclared(grant.commands, declaration.commands, (candidate, allowed) => candidate === allowed || candidate.startsWith(`${allowed} `))) {
+  if (!everyDeclared(grant.commands, declaration.commands, (candidate, allowed) => candidate === allowed)) {
     throw new Error(`${grant.permission} 授权命令超出清单声明`);
   }
   if (!everyDeclared(grant.envKeys, declaration.envKeys, (candidate, allowed) => candidate === allowed && candidate !== "*")) {
@@ -47,11 +48,17 @@ export class PluginCenterService {
 
   /** 扫描结果只合并登记与用户偏好，不在这里启动任何运行时。 */
   public ingestScan(scan: PluginScanResult): PluginCenterSnapshot & { diagnostics: PluginScanResult["diagnostics"]; scanId: string } {
+    if (scan.canceled) return { ...this.list(), diagnostics: scan.diagnostics, scanId: scan.scanId };
     const previous = this.store.list();
-    this.store.upsertScanned(scan.plugins);
-    const removed = scan.canceled ? 0 : this.store.removeMissingFromScan(
+    // A discovery scan is not an upgrade. Its manifest-only fingerprint
+    // cannot replace the full package digest or the install receipt.
+    const deployments = new Map(previous.filter(r => r.manifest.metadata.deploymentId)
+      .map(r => [r.source.root, r]));
+    const discovered = scan.plugins.filter(r => !deployments.has(r.source.root));
+    this.store.upsertScanned(discovered);
+    const removed = this.store.removeMissingFromScan(
       scan.plugins,
-      previous,
+      previous.filter(r => !r.manifest.metadata.deploymentId),
       scan.scannedPaths,
       scan.diagnostics
     );
@@ -82,20 +89,33 @@ export class PluginCenterService {
     return this.store.setSkillPinned(pluginId, skillName, pinned);
   }
 
-  /** 一次性提交清单声明的全部高风险授权；UI 必须先展示真实命令/路径。 */
-  public approveDeclaredPermissions(pluginId: string): PluginRecordView {
+  /** Preserve prior refusals and narrower grants. Enabling only grants missing launch requirements. */
+  public approveDeclaredPermissions(pluginId: string, launchOnly = false): PluginRecordView {
     const current = this.get(pluginId);
-    const grants = current.manifest.permissions.map((declaration) => ({
-      ...declaration,
-      decision: "allow" as const,
-      scope: "plugin-version" as const
-    }));
+    const grants = current.permissions.filter(g => g.manifestFingerprint === current.fingerprint);
+    for (const request of current.manifest.permissions) {
+      if (launchOnly && !needsPluginLaunchGrant(request.permission, current.kinds)) continue;
+      if (!grants.some(g => g.permission === request.permission)) {
+        grants.push({ ...request, decision: "allow", scope: "plugin-version" });
+      }
+    }
     return this.setPermissions(pluginId, grants);
+  }
+
+  /** Change one grant against the current registry snapshot, never a stale copy of sibling grants. */
+  public decidePermission(pluginId: string, fingerprint: unknown, permission: unknown, decision: unknown): PluginRecordView {
+    const current = this.get(pluginId);
+    if (!fingerprint || fingerprint !== current.fingerprint) throw new Error("插件已更新，请重新核对权限");
+    const request = current.manifest.permissions.find(p => p.permission === permission);
+    if (!request || (decision !== "allow" && decision !== "deny")) throw new Error("无效的插件权限决定");
+    const rest = current.permissions.filter(g => g.permission !== permission && g.manifestFingerprint === fingerprint);
+    return this.setPermissions(pluginId, [...rest, { ...request, decision, scope: "plugin-version" }]);
   }
 
   public setPermissions(pluginId: string, rawGrants: unknown): PluginRecordView {
     const current = this.get(pluginId);
     const grants = PluginPermissionGrantSchema.array().parse(rawGrants);
+    if (new Set(grants.map(g => g.permission)).size !== grants.length) throw new Error("不能重复提交同一权限");
     const declarations = new Map(current.manifest.permissions.map((p) => [p.permission, p]));
     for (const grant of grants) {
       const declaration = declarations.get(grant.permission);

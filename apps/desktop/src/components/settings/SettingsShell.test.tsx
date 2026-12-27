@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_ENGINE_SETTINGS } from "@myagent/protocol-sdk";
 import { SettingsShell, type SettingsShellProps } from "./SettingsShell";
+import { SECTIONS } from "./registry";
 import { Row, Select, Switch, TextInput } from "./primitives";
 
 const no = vi.fn();
@@ -20,11 +21,13 @@ function render(changes: Partial<SettingsShellProps>) {
 describe("settings shell", () => {
   it("contains one account route and keeps all existing setting destinations searchable", () => {
     const html = render({ initialSection: "import" });
-    expect(html.match(/data-settings-route="account"/g)).toHaveLength(1);
+    const routes = Array.from(html.matchAll(/data-settings-route="([^"]+)"/g), match => match[1]);
+    expect(routes).toHaveLength(22);
+    expect(new Set(routes)).toEqual(new Set(SECTIONS.map(section => section.id)));
+    expect(html.match(/class="settings-group-toggle"/g)).toHaveLength(4);
+    expect(html.match(/class="settings-group-toggle" aria-expanded="true"/g)).toHaveLength(2);
+    expect(html).toContain('data-settings-route="import" aria-current="page"');
     expect(html).toContain('data-settings-section="import"');
-    expect(html).toContain('data-settings-route="appearance"');
-    expect(html).toContain('data-settings-route="archivedChats"');
-    expect(html).toContain('data-settings-route="plugins"');
     expect(html).toContain('aria-keyshortcuts="Meta+F Control+F"');
     expect(html).toContain('aria-modal="true"');
   });

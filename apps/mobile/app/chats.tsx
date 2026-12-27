@@ -5,6 +5,7 @@ import {
   FlatList,
   Keyboard,
   PanResponder,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -14,10 +15,11 @@ import {
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
-  Archive, ArchiveRestore, MessageSquare, MoreHorizontal, Pencil, Search, SquarePen, Trash2, X
+  Archive, ArchiveRestore, MessageSquare, MoreHorizontal, Pencil, Search, Trash2, X
 } from "lucide-react-native";
-import { CircleButton, FilterChips, ListRow, TopBar } from "@/components/ChatChrome";
-import { Banner, Button, EmptyState, Field, PressableScale, Screen, Sheet, useReducedMotion } from "@/components/ui";
+import { Compose, Talk } from "@/components/OciraIcons";
+import { CircleButton, ListRow, TopBar } from "@/components/ChatChrome";
+import { Banner, Button, EmptyState, Field, PressableScale, Screen, Segmented, Sheet, useReducedMotion } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
 import type { CloudConversationSummary } from "@/lib/types";
 import { useChat } from "@/state/chat";
@@ -178,7 +180,7 @@ export default function ChatsScreen() {
         onExpand={(show) => setExpandedId(show ? item.id : null)}
         onDelete={() => select(item, "delete")}
       >
-        <View style={[styles.row, { backgroundColor: theme.bg }]}>
+        <View style={[styles.row, { backgroundColor: Platform.OS === "ios" ? theme.bgElevated : theme.bg, borderBottomColor: theme.border }]}>
           <PressableScale
             accessibilityLabel={`${title}，${item.deviceName || "云端"}，${formatRelativeTime(item.updatedAt)}`}
             onPress={() => expandedId ? setExpandedId(null) : openConversation(item.id)}
@@ -187,6 +189,9 @@ export default function ChatsScreen() {
             containerStyle={styles.flex}
             style={styles.summary}
           >
+            <View style={[styles.chatIcon, { backgroundColor: archived ? theme.amberBg : theme.accentSoft }]}>
+              {archived ? <Archive size={21} color={theme.amber} /> : <Talk size={22} color={theme.accent} />}
+            </View>
             <View style={styles.flex}>
               <Text style={[styles.title, { color: theme.text }]} numberOfLines={1}>{title}</Text>
               <Text style={[styles.preview, { color: theme.textSecondary }]} numberOfLines={1}>
@@ -215,8 +220,9 @@ export default function ChatsScreen() {
     <Screen>
       <TopBar
         title="对话历史"
+        subtitle={keyword ? `已加载记录中匹配 ${filtered.length} 条` : `${archived ? "已归档" : "最近对话"} · ${items.length}${pageHasMore ? "+" : ""} 条`}
         onBack={() => router.canGoBack() ? router.back() : router.replace("/(tabs)")}
-        right={<CircleButton icon={SquarePen} label="新建对话" onPress={() => openConversation(null)} />}
+        right={<CircleButton icon={Compose} label="新建对话" onPress={() => openConversation(null)} />}
       />
       <View style={styles.controls}>
         <View style={styles.search}>
@@ -243,7 +249,7 @@ export default function ChatsScreen() {
             </PressableScale>
           ) : null}
         </View>
-        <FilterChips
+        <Segmented
           options={[{ value: "active" as const, label: "未归档" }, { value: "archived" as const, label: "已归档" }]}
           value={archived ? "archived" : "active"}
           onChange={(value) => { setExpandedId(null); setArchived(value === "archived"); }}
@@ -257,7 +263,7 @@ export default function ChatsScreen() {
         keyExtractor={(item) => item.id}
         renderItem={renderItem}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
         automaticallyAdjustKeyboardInsets
         onScrollBeginDrag={() => setExpandedId(null)}
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.l }]}
@@ -282,7 +288,8 @@ export default function ChatsScreen() {
           )
         }
       />
-      <Sheet
+      <Sheet art={selection?.action === "delete" ? "warning" : selection?.action === "rename" ? "edit" : "chat"} centered={selection?.action === "delete"}
+        onBack={selection?.action === "rename" ? () => select(selection.item, "manage") : undefined}
         visible={sheetOpen}
         dismissible={!busy}
         onClose={dismiss}
@@ -347,17 +354,18 @@ export default function ChatsScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
-  controls: { paddingHorizontal: spacing.l, gap: spacing.s },
+  controls: { paddingHorizontal: spacing.l, paddingVertical: spacing.s, gap: spacing.m },
   search: { justifyContent: "center" },
   withClear: { paddingRight: 44 },
   clear: { position: "absolute", right: 0 },
   content: { paddingHorizontal: spacing.l, paddingTop: spacing.xs, flexGrow: 1 },
-  swipeWrap: { overflow: "hidden" },
+  swipeWrap: { ...(Platform.OS === "ios" && { marginBottom: 7, borderCurve: "continuous" }), overflow: "hidden", borderRadius: 14 },
   deleteAction: { position: "absolute", right: 0, top: 0, bottom: 0, width: DELETE_WIDTH },
   deleteLabel: { flex: 1, alignItems: "center", justifyContent: "center", gap: 4 },
   deleteText: { color: "#ffffff", fontSize: 11, fontWeight: "600" },
-  row: { flexDirection: "row", alignItems: "center" },
-  summary: { flexDirection: "row", alignItems: "center", gap: spacing.s, paddingVertical: 14 },
+  row: { flexDirection: "row", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth },
+  chatIcon: { width: 38, height: 38, borderRadius: 14, alignItems: "center", justifyContent: "center" },
+  summary: { flexDirection: "row", alignItems: "center", gap: spacing.m, paddingVertical: 16 },
   title: { ...typeScale.body, fontWeight: "600" },
   preview: { ...typeScale.footnote, marginTop: 2 },
   meta: { ...typeScale.caption, fontWeight: "400", maxWidth: "36%" },

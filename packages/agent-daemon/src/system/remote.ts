@@ -1,3 +1,4 @@
+import { RemotePolicy } from "./remote-policy.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,7 +9,6 @@ import {
   REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   remoteE2eeRejectCode,
-  type OfflineCommandView,
   type RemoteCreatePairingResult,
   type RemotePairing,
   type RemotePairingView,
@@ -16,6 +16,9 @@ import {
   type RemoteStatus,
   type RemoteE2eeRejectReason
 } from "@myagent/protocol-sdk";
+import type { Admission } from "../db/command-receipts.js";
+import { admissions } from "../db/offline-inbox.js";
+import { consumeMailbox, emptyDrain } from "./offline-mailbox.js";
 import { hostCapabilities } from "./remote-capabilities.js";
 import { daemonConfig } from "../config.js";
 import { daemonDb, type TaskRow } from "../db/sqlite.js";
@@ -25,7 +28,6 @@ import {
   HostSession,
   frameEnvelope,
   loadOrCreateHostKey,
-  openOfflineCommand,
   parseFrameEnvelope,
   readHostKeyFingerprint
 } from "./remote-e2ee.js";
@@ -38,95 +40,12 @@ import { pushManager } from "./push.js";
  * - 端到端密钥材料只出现在配对链接的 # 片段里，中继拿不到：
  *   v1 = 静态对称密钥（#k=，旧客户端）；v2 = 宿主长期 X25519 公钥（#pk=），每次连接再做握手派生会话密钥；
  * - 远端帧解密后喂进与本地客户端完全相同的 RPC 分发（DaemonControlHub.attachClient），
- *   事件与审批原样加密回推；
+ *   权限过滤后的事件与审批加密回推；
  * - 远端能做什么由设置页「同步范围」决定：白名单方法 + 是否允许下发任务 / 处理审批 / 限定工作区。
  */
 
 const STORE_FILE = path.join(daemonConfig.homeDir, "remote.json");
 const HANDSHAKE_TIMEOUT_MS = 10_000;
-
-/** 远端可读的方法（只读，不改变本机状态） */
-const READ_ONLY_METHODS = new Set([
-  "system.ping",
-  "system.diagnostics",
-  "task.list",
-  "task.events",
-  "task.followUp.list",
-  "approval.list",
-  "job.list",
-  "job.output",
-  "project.list",
-  "experts.list",
-  "models.snapshot",
-  "chat.sessions",
-  "chat.history",
-  "history.syncStatus",
-  "usage.stats",
-  "account.overview",
-  "worktree.diff",
-  "worktree.fileDiff",
-  "worktree.list",
-  "git.status",
-  "git.changes",
-  "git.fileDiff",
-  "git.diff",
-  "remote.status",
-  "remote.subscribe",
-  "remote.ack",
-  "remote.unsubscribe",
-  "computer.sessionStatus"
-]);
-
-/** 需要「允许下发任务」开关放行的方法（会改变任务、工作树或上传附件） */
-const DISPATCH_METHODS = new Set([
-  "task.start",
-  "task.followUp",
-  "task.enqueue",
-  "chat.send",
-  "attachment.upload",
-  "task.rename",
-  "task.setPlanApproval",
-  "task.archive",
-  "task.unarchive",
-  "task.followUp.update",
-  "task.followUp.delete",
-  "task.followUp.prioritize",
-  "worktree.apply",
-  "worktree.discard",
-  "voice.transcribe"
-]);
-
-/** 需要「允许处理审批」开关放行的方法（电脑动作本身还会逐次强制人工确认） */
-const APPROVAL_METHODS = new Set([
-  "approval.resolve",
-  "computer.remoteScreenshot",
-  "computer.remoteClick",
-  "computer.remoteType",
-  "computer.remoteKeys",
-  "computer.remoteScroll",
-  "computer.sessionStart",
-  "computer.streamStart",
-  "computer.streamStop"
-]);
-
-/** 停止类操作始终放行（让远端能把跑偏的任务或实时桌面会话立刻停下来） */
-const ALWAYS_ALLOWED_METHODS = new Set(["task.cancel", "chat.cancel", "computer.sessionStop"]);
-
-/** 终端镜像：受「允许远程终端」开关约束（输入还需持有租约） */
-const TERMINAL_METHODS = new Set([
-  "terminal.list",
-  "terminal.attach",
-  "terminal.detach",
-  "terminal.claimInput",
-  "terminal.releaseInput",
-  "terminal.input"
-]);
-
-/** 只影响该配对自身状态的方法（推送凭证注册），不涉及本机业务数据 */
-const CLIENT_STATE_METHODS = new Set(["notifications.registerPush", "notifications.unregisterPush"]);
-
-/** 插件安装/授权/信任/重启只允许本机或已验证桌面连接；远端仅可读取脱敏状态。 */
-const PLUGIN_READ_METHODS = new Set(["pluginV2.list", "pluginV2.get", "pluginV2.diagnostics"]);
 
 interface StoredPairing {
   /** 1 = 静态对称密钥（#k=）；2 = 握手式端到端加密（#pk= 宿主长期公钥）。缺省按 1 处理 */
@@ -196,7 +115,7 @@ class RemoteVirtualClient {
   constructor(private emit: (data: string) => void) {}
 
   public send(data: string) {
-    this.emit(data);
+    if (this.readyState === WebSocket.OPEN) this.emit(data);
   }
 
   public on(event: "message" | "close", handler: (arg?: unknown) => void) {
@@ -245,15 +164,21 @@ class RemoteManager {
   private connected = false;
   private lastError: string | null = null;
   private starting = false;
+  private generation = 0;
   private offlineDrainTimer: NodeJS.Timeout | null = null;
   private drainingOffline = false;
   private distributedWakeListeners = new Set<() => void>();
 
   constructor() {
     this.store = this.readStore();
+    let permissions = JSON.stringify(engineSettings.get().remote);
     engineSettings.onChange((settings) => {
+      const next = JSON.stringify(settings.remote);
+      if (permissions === next) return;
+      permissions = next;
+      // Drop the old stream and negotiate fresh permissions even when enabled stays true.
+      this.stop();
       if (settings.remote.enabled) void this.start();
-      else this.stop();
     });
   }
 
@@ -401,13 +326,14 @@ class RemoteManager {
   private async dispatchLocalRemoteRpc(
     method: string,
     params: Record<string, unknown>,
+    admission: Admission,
     pairingId?: string | null
-  ): Promise<{ ok: true; result: Record<string, unknown> } | { ok: false; error: string }> {
+  ): Promise<{ ok: true; result: Record<string, unknown> } | { ok: false; error: string; uncertain?: boolean }> {
     if (!this.hub) return { ok: false, error: "本地引擎尚未就绪" };
     return new Promise((resolve) => {
       const reqId = `off_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       let settled = false;
-      const done = (out: { ok: true; result: Record<string, unknown> } | { ok: false; error: string }) => {
+      const done = (out: { ok: true; result: Record<string, unknown> } | { ok: false; error: string; uncertain?: boolean }) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -424,8 +350,9 @@ class RemoteManager {
           // ignore non-response event frames
         }
       });
-      const timer = setTimeout(() => done({ ok: false, error: "离线指令本地派发超时" }), 20_000);
+      const timer = setTimeout(() => done({ ok: false, uncertain: true, error: "离线指令本地派发超时" }), 20_000);
       timer.unref();
+      admissions.set(client, admission);
       this.hub!.attachClient(client as unknown as WebSocket, {
         trusted: true,
         remoteAddress: "remote",
@@ -435,102 +362,27 @@ class RemoteManager {
     });
   }
 
-  /**
-   * 拉取并消费桌面离线期间积压在云端邮箱中的远控指令（支持 E2EE 零知识密文信封与权限边界复核）。
-   */
-  public async drainOfflineCommands(fetchImpl: typeof fetch = fetch): Promise<{ processed: number; completed: number; rejected: number; failed: number }> {
-    if (this.drainingOffline || !this.hub) return { processed: 0, completed: 0, rejected: 0, failed: 0 };
-    if (!engineSettings.get().remote.enabled) return { processed: 0, completed: 0, rejected: 0, failed: 0 };
-    const creds = await this.getHostCredentials();
-    if (!creds) return { processed: 0, completed: 0, rejected: 0, failed: 0 };
-
+  public async drainOfflineCommands(fetchImpl: typeof fetch = fetch) {
+    if (this.drainingOffline || !this.hub || !engineSettings.get().remote.enabled) return emptyDrain();
     this.drainingOffline = true;
-    const stats = { processed: 0, completed: 0, rejected: 0, failed: 0 };
     try {
-      const pullRes = await fetchImpl(`${creds.cloudUrl.replace(/\/$/, "")}/v1/remote/host/offline-commands/pull`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-host-token": creds.hostToken },
-        body: JSON.stringify({ limit: 20 }),
-        signal: AbortSignal.timeout(12_000)
-      });
-      if (!pullRes.ok) return stats;
-      const pulled = (await pullRes.json()) as { commands?: OfflineCommandView[] };
-      const commands = pulled.commands ?? [];
-      if (commands.length === 0) return stats;
-
-      const hostKey = loadOrCreateHostKey(daemonConfig.homeDir);
-
-      for (const cmd of commands) {
-        stats.processed += 1;
-        let method: string = cmd.actionType;
-        let params: Record<string, unknown> = {};
-
-        if (cmd.sealedEnvelope) {
-          const decrypted = openOfflineCommand(hostKey, cmd.sealedEnvelope, cmd.pairingId ?? undefined);
-          if (!decrypted) {
-            stats.rejected += 1;
-            await this.ackOfflineCommand(creds, cmd.id, { status: "rejected", errorMessage: "离线 E2EE 密文解密或配对绑定校验失败" }, fetchImpl);
-            continue;
-          }
-          try {
-            const parsed = JSON.parse(decrypted) as { method?: string; params?: Record<string, unknown> };
-            if (typeof parsed.method === "string" && parsed.method) method = parsed.method;
-            if (parsed.params && typeof parsed.params === "object" && !Array.isArray(parsed.params)) {
-              params = parsed.params;
-            }
-          } catch {
-            stats.rejected += 1;
-            await this.ackOfflineCommand(creds, cmd.id, { status: "rejected", errorMessage: "离线 E2EE 解密后载荷不是合法 JSON" }, fetchImpl);
-            continue;
-          }
-        } else if (cmd.payload && typeof cmd.payload === "object") {
-          params = cmd.payload;
-        }
-
-        // 离线指令不得绕过桌面设置页的同步范围权限边界（allowDispatch / allowApprovals / allowedProjects / allowBotReview）
-        const denial = this.checkScope(method, params);
-        if (denial) {
-          stats.rejected += 1;
-          await this.ackOfflineCommand(creds, cmd.id, { status: "rejected", errorMessage: denial }, fetchImpl);
-          continue;
-        }
-
-        const execRes = await this.dispatchLocalRemoteRpc(method, params, cmd.pairingId);
-        if (execRes.ok) {
-          stats.completed += 1;
-          await this.ackOfflineCommand(creds, cmd.id, { status: "completed", result: execRes.result }, fetchImpl);
-        } else {
-          stats.failed += 1;
-          await this.ackOfflineCommand(creds, cmd.id, { status: "failed", errorMessage: execRes.error }, fetchImpl);
-        }
-      }
-      return stats;
+      const creds = await this.getHostCredentials();
+      if (!creds) return emptyDrain();
+      const account = this.store.account ?? "";
+      const current = () => {
+        const cloud = cloudSession.status();
+        return cloud.linked && (cloud.email || cloud.phone) === account && account === this.store.account &&
+          engineSettings.get().remote.enabled && this.store.hostId === creds.hostId && this.store.hostToken === creds.hostToken;
+      };
+      return await consumeMailbox({ ...creds, account }, current,
+        (method, params) => this.checkScope(method, params),
+        (method, params, admission, pairingId) => this.dispatchLocalRemoteRpc(method, params, admission, pairingId),
+        fetchImpl);
     } catch (err) {
-      console.error(`[Remote] 拉取离线远控指令失败: ${String(err)}`);
-      return stats;
+      console.error("[Remote] 离线邮箱待重试", err instanceof Error ? err.message : "请求失败");
+      return emptyDrain();
     } finally {
       this.drainingOffline = false;
-    }
-  }
-
-  private async ackOfflineCommand(
-    creds: { cloudUrl: string; hostToken: string },
-    commandId: string,
-    body: { status: "completed" | "failed" | "rejected"; result?: Record<string, unknown>; errorMessage?: string },
-    fetchImpl: typeof fetch
-  ): Promise<void> {
-    try {
-      await fetchImpl(
-        `${creds.cloudUrl.replace(/\/$/, "")}/v1/remote/host/offline-commands/${encodeURIComponent(commandId)}/ack`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-host-token": creds.hostToken },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(10_000)
-        }
-      );
-    } catch {
-      // ACK 失败时中继会在超时后重投；本地操作幂等或在下次重试处理
     }
   }
 
@@ -539,6 +391,7 @@ class RemoteManager {
   public async start(): Promise<void> {
     if (this.starting) return;
     if (!this.hub) return;
+    const generation = this.generation;
     this.starting = true;
     try {
       this.lastError = null;
@@ -548,6 +401,7 @@ class RemoteManager {
       }
       this.syncLatch();
       await this.ensureHostRegistered();
+      if (generation !== this.generation || !engineSettings.get().remote.enabled) return;
       for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
         if (!pairing.revoked) this.connectPairing(pairingId, pairing);
       }
@@ -558,6 +412,7 @@ class RemoteManager {
       console.error(`[Remote] 启动失败: ${this.lastError}`);
     } finally {
       this.starting = false;
+      if (generation !== this.generation && engineSettings.get().remote.enabled) void this.start();
     }
   }
 
@@ -569,6 +424,7 @@ class RemoteManager {
   }
 
   public stop(): void {
+    this.generation++;
     this.stopOfflineDrainLoop();
     for (const link of this.links.values()) this.closeLink(link);
     this.links.clear();
@@ -806,19 +662,6 @@ class RemoteManager {
       console.error(`[Remote] 配对 ${pairingId} 的帧解密失败（密钥不匹配或被篡改）: ${String(err)}`);
       return;
     }
-    let request: { id?: string | number; method?: string; params?: Record<string, unknown> };
-    try {
-      request = JSON.parse(plaintext) as typeof request;
-    } catch {
-      return;
-    }
-    const denial = this.checkScope(request.method ?? "", request.params ?? {});
-    if (denial) {
-      link.client.send(
-        JSON.stringify({ jsonrpc: "2.0", id: request.id ?? null, error: { code: -32001, message: denial } })
-      );
-      return;
-    }
     link.client.deliver(plaintext);
   }
 
@@ -878,19 +721,6 @@ class RemoteManager {
       return;
     }
 
-    let request: { id?: string | number; method?: string; params?: Record<string, unknown> };
-    try {
-      request = JSON.parse(text) as typeof request;
-    } catch {
-      return;
-    }
-    const denial = this.checkScope(request.method ?? "", request.params ?? {});
-    if (denial) {
-      link.client?.send(
-        JSON.stringify({ jsonrpc: "2.0", id: request.id ?? null, error: { code: -32001, message: denial } })
-      );
-      return;
-    }
     link.client?.deliver(text);
   }
 
@@ -916,96 +746,8 @@ class RemoteManager {
   }
 
   /** 同步范围校验：返回拒绝原因，放行则返回 null */
-  private checkScope(method: string, params: Record<string, unknown>): string | null {
-    const scope = engineSettings.get().remote;
-    if (ALWAYS_ALLOWED_METHODS.has(method) || READ_ONLY_METHODS.has(method) || PLUGIN_READ_METHODS.has(method)) return null;
-    if (method === "task.reviewBotResult") {
-      if (!scope.enabled || !scope.allowBotReview) return "桌面端未开放手机验收";
-      const task = typeof params.taskId === "string" && daemonDb.getTask(params.taskId);
-      return task ? this.reviewScopeDenial(task, scope.allowedProjects) : "任务不存在或不在验收范围";
-    }
-    if (CLIENT_STATE_METHODS.has(method)) return null;
-    if (method.startsWith("pluginV2.")) return "插件安装、信任、授权和运行控制仅允许在本机桌面端操作";
-    if (TERMINAL_METHODS.has(method)) {
-      return scope.allowTerminal ? null : "桌面端未开放远程终端镜像";
-    }
-    if (APPROVAL_METHODS.has(method)) {
-      if (!scope.allowApprovals) return "桌面端未开放远程审批：审批只能在桌面端处理";
-      if (scope.allowedProjects.length > 0 && method === "approval.resolve") {
-        const approvalId = String(params.approvalId ?? "");
-        const approval = approvalId ? daemonDb.getApproval(approvalId) : undefined;
-        if (!approval) return "审批不存在或已失效";
-        // remote_xxx 是无工作区归属的远程电脑动作；配置项目白名单后默认不开放，避免无法判定归属。
-        if (approval.taskId.startsWith("remote_")) return "已配置项目范围时，远程电脑操控仅允许在本机桌面端审批";
-        const denial = this.checkWorkspaceAllowed(daemonDb.getTask(approval.taskId)?.workspacePath, scope.allowedProjects);
-        if (denial) return denial;
-      }
-      return null;
-    }
-    if (DISPATCH_METHODS.has(method)) {
-      if (!scope.allowDispatch) return "桌面端未开放远程下发任务";
-      // Remote dispatch does not imply permission to read local Skill files.
-      if (Array.isArray(params.skillIds) && params.skillIds.length) return "本机 Skill 只能从桌面端显式调用";
-      if (scope.allowedProjects.length > 0) {
-        if (method === "task.start" || method === "task.enqueue") {
-          // 项目外任务由引擎单独分配目录，不能借助 cwd 或用户主目录通过项目范围检查。
-          const denial = this.checkWorkspaceAllowed(String(params.workspace ?? "").trim(), scope.allowedProjects);
-          if (denial) return denial;
-          const extraRoots = Array.isArray(params.extraRoots) ? params.extraRoots : [];
-          for (const root of extraRoots) {
-            const extraDenial = this.checkWorkspaceAllowed(String(root ?? ""), scope.allowedProjects);
-            if (extraDenial) return extraDenial;
-          }
-          return null;
-        }
-        if (method === "chat.send") {
-          // 开启自动保存后，远程对话可能把 AI 生成的素材写进 projectPath 对应项目的 myagent-assets/：
-          // 带项目目录时必须落在开放范围内；不带目录的纯文本对话不写盘，放行。
-          const chatProject = String(params.projectPath ?? "").trim();
-          if (!chatProject) return null;
-          return this.checkWorkspaceAllowed(chatProject, scope.allowedProjects);
-        }
-        if (params.taskId) {
-          const task = daemonDb.getTask(String(params.taskId));
-          // 任务已删除 / ID 错误时不放宽范围；具体存在性由 RPC 统一报错。
-          if (!task) return "任务不存在、已失效或不在远程开放范围";
-          const denial = this.checkWorkspaceAllowed(task.workspacePath, scope.allowedProjects);
-          if (denial) return denial;
-          const extraRoots = task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [];
-          for (const root of extraRoots) {
-            const extraDenial = this.checkWorkspaceAllowed(root, scope.allowedProjects);
-            if (extraDenial) return extraDenial;
-          }
-          return null;
-        }
-        // 附件尚未归属具体任务；其余无法确定项目的任务写方法默认拒绝。
-        if (method === "attachment.upload") return null;
-        return "无法确定任务所属工作区，已按远程项目范围拒绝";
-      }
-      return null;
-    }
-    return `远程操作未开放该能力: ${method}`;
-  }
-
-  private checkWorkspaceAllowed(workspace: string | undefined, allowedProjects: string[]): string | null {
-    if (!workspace) return "无法确定任务所属工作区，已按远程项目范围拒绝";
-    let resolved: string;
-    try {
-      // 必须解析真实路径：白名单目录中的 symlink 可以指向范围外，纯 path.resolve 无法识别。
-      resolved = fs.realpathSync.native(path.resolve(workspace));
-    } catch {
-      return "工作区不存在或无法解析真实路径，已按远程项目范围拒绝";
-    }
-    const allowed = allowedProjects.some((project) => {
-      let root: string;
-      try {
-        root = fs.realpathSync.native(path.resolve(project));
-      } catch {
-        return false;
-      }
-      return resolved === root || resolved.startsWith(root + path.sep);
-    });
-    return allowed ? null : `工作区不在远程开放范围内: ${resolved}`;
+  private checkScope(method: string, params: Record<string, unknown>) {
+    return new RemotePolicy().denial(method, params);
   }
 
   // ---------- 对外 RPC ----------
@@ -1097,22 +839,10 @@ class RemoteManager {
     }
   }
 
-  private reviewScopeDenial(task: TaskRow, allowed: string[]) {
-    if (!allowed.length) return null;
-    const denial = this.checkWorkspaceAllowed(task.workspacePath, allowed);
-    if (denial) return denial;
-    try {
-      const roots: unknown = task.extraRootsJson ? JSON.parse(task.extraRootsJson) : [];
-      if (Array.isArray(roots) && roots.every(root =>
-        typeof root === "string" && root.trim() && !this.checkWorkspaceAllowed(root, allowed))) return null;
-    } catch { /* Invalid metadata cannot establish a project boundary. */ }
-    return "附加目录不在远程开放范围";
-  }
-
   public taskReviewAccess(pairingId: string, client: WebSocket, task: TaskRow) {
     if (!this.isCurrentClient(pairingId, client, true)) return;
     const scope = engineSettings.get().remote;
-    if (this.reviewScopeDenial(task, scope.allowedProjects)) return;
+    if (new RemotePolicy(scope).taskDenial(task)) return;
     return { canReview: scope.allowBotReview === true, canFollowUp: scope.allowDispatch === true };
   }
 
@@ -1137,7 +867,7 @@ class RemoteManager {
     const cloud = cloudSession.status();
     const account = cloud.email || cloud.phone || "";
     return scope.enabled && cloud.linked && !!account && account === this.store.account &&
-      !this.reviewScopeDenial(task, scope.allowedProjects);
+      !new RemotePolicy(scope).taskDenial(task);
   }
 
   /** Snapshot only already registered, offline destinations. Never register a
@@ -1187,17 +917,7 @@ class RemoteManager {
       const account = cloud.email || cloud.phone || "";
       if (!scope.enabled || !cloud.linked || !account || account !== this.store.account) return;
       if (type !== "task.finished" && !scope.allowApprovals) return;
-      if (scope.allowedProjects.length) {
-        try {
-          const task = daemonDb.getTask(message.data.taskId);
-          if (!task || this.checkWorkspaceAllowed(task.workspacePath, scope.allowedProjects)) return;
-          const roots: unknown = task.extraRootsJson ? JSON.parse(task.extraRootsJson) : [];
-          if (!Array.isArray(roots) || roots.some(root =>
-            typeof root !== "string" || this.checkWorkspaceAllowed(root, scope.allowedProjects))) return;
-        } catch {
-          return;
-        }
-      }
+      if (!new RemotePolicy(scope).taskEvent(event, message.data.taskId)) return;
       await pushManager.send(pairingId, message);
     }
   }

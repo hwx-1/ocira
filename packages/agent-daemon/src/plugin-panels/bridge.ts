@@ -8,6 +8,7 @@ import {
 export interface PanelSession {
   pluginId: string;
   nonce: string;
+  fingerprint: string;
   /** iframe contentWindow 对应的 MessageEvent.source；单元测试可用对象占位。 */
   source: unknown;
   origin: string;
@@ -37,6 +38,7 @@ export class PluginPanelBridge {
     }
     const session: PanelSession = {
       pluginId,
+      fingerprint: plugin.fingerprint,
       nonce: randomBytes(24).toString("base64url"),
       source,
       origin,
@@ -57,7 +59,7 @@ export class PluginPanelBridge {
     if (!parsed.success) return undefined;
     const message = parsed.data;
     const session = this.sessions.get(message.pluginId);
-    if (!session || session.source !== event.source || session.origin !== event.origin || session.nonce !== message.nonce) {
+    if (!session || this.host.getPlugin(message.pluginId)?.fingerprint !== session.fingerprint || session.source !== event.source || session.origin !== event.origin || session.nonce !== message.nonce) {
       this.host.auditPanelRpc?.(message.pluginId, "authentication", false);
       return undefined;
     }
@@ -99,9 +101,9 @@ export class PluginPanelBridge {
     }
   }
 
-  private async invoke(pluginId: string, method: string, params: unknown): Promise<unknown> {
+  public async invoke(pluginId: string, method: string, params?: unknown): Promise<unknown> {
     const plugin = this.host.getPlugin(pluginId);
-    if (!plugin?.enabled) throw new Error("插件已停用");
+    if (!plugin?.enabled || !plugin.manifest.panel) throw new Error("插件已停用或没有面板");
     switch (method) {
       case "plugin.getInfo":
         return {

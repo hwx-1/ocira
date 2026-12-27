@@ -6,6 +6,7 @@ export interface GroupRow {
   project_path: string;
   isolation: "local" | "worktree";
   group_soul?: string;
+  coordinator_id?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -35,6 +36,11 @@ export function createGroupsRepository(db: Database.Database) {
     return db.prepare("UPDATE groups SET group_soul = ?, updated_at = ? WHERE id = ?").run(groupSoul, Date.now(), id).changes > 0;
   }
 
+  function setGroupCoordinator(groupId: string, botId: string | null) {
+    if (botId && !listGroupMembers(groupId).includes(botId)) throw new Error("总控必须是本群成员");
+    db.prepare("UPDATE groups SET coordinator_id=?, updated_at=? WHERE id=?").run(botId, Date.now(), groupId);
+  }
+
   function deleteGroup(id: string): boolean {
     return db.transaction(() => {
       db.prepare("DELETE FROM chat_messages WHERE session_id IN (SELECT id FROM chat_sessions WHERE group_id = ?)").run(id);
@@ -42,6 +48,7 @@ export function createGroupsRepository(db: Database.Database) {
       db.prepare("DELETE FROM decision_gates WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_handoffs WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
+      db.prepare("DELETE FROM group_plans WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_board_tasks WHERE group_id = ?").run(id);
       return db.prepare("DELETE FROM groups WHERE id = ?").run(id).changes > 0;
@@ -68,6 +75,6 @@ export function createGroupsRepository(db: Database.Database) {
 
   return {
     createGroup, getGroup, listGroups, renameGroup, updateGroupSoul, deleteGroup, addGroupMember,
-    removeGroupMember, listGroupMembers
+    removeGroupMember, listGroupMembers, setGroupCoordinator
   };
 }

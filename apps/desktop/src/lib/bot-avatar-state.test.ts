@@ -43,7 +43,9 @@ describe("shouldAnimateBotAvatar", () => {
   });
 
   it("达到门槛的尺寸按状态播放", () => {
-    for (const state of ["idle", "working", "waiting", "done", "error"] as const) {
+    expect(shouldAnimateBotAvatar({ state: "idle", sizePx: 64 })).toBe(false);
+    expect(shouldAnimateBotAvatar({ sizePx: 64 })).toBe(false);
+    for (const state of ["working", "waiting", "done", "error"] as const) {
       expect(shouldAnimateBotAvatar({ state, sizePx: 32 })).toBe(true);
       expect(shouldAnimateBotAvatar({ state, sizePx: 64 })).toBe(true);
     }
@@ -70,17 +72,17 @@ describe("botAvatarMotionDelayMs", () => {
     expect(botAvatarMotionDelayMs("rabbit")).toBe(first);
   });
 
-  it("不同角色相位被打散，避免整排头像齐步眨眼", () => {
+  it("不同角色相位被打散，避免整排边框同步闪烁", () => {
     const seeds = ["cat", "bear", "frog", "duck", "octo", "fox", "rabbit", "sloth"];
     const delays = new Set(seeds.map((seed) => botAvatarMotionDelayMs(seed)));
     expect(delays.size).toBeGreaterThan(1);
   });
 
-  it("延迟落在单个眨眼周期内且为负值（从中途开始播）", () => {
+  it("延迟落在工作状态的脉冲周期内且为负值（从中途开始播）", () => {
     for (const seed of ["cat", "sloth", "bot", "🦊"]) {
       const delay = botAvatarMotionDelayMs(seed);
       expect(delay).toBeLessThanOrEqual(0);
-      expect(delay).toBeGreaterThan(-5200);
+      expect(delay).toBeGreaterThan(-1400);
     }
   });
 

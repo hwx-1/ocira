@@ -3,6 +3,8 @@ import { Pressable, View, Text } from "react-native-web";
 import type { TextStyle, ViewStyle } from "react-native";
 import TabLayout from "../../../mobile/app/(tabs)/_layout";
 import Chat from "../../../mobile/app/(tabs)/index";
+import Groups from "../../../mobile/app/(tabs)/groups";
+import GroupRoom from "../../../mobile/app/group/[id]";
 import Tasks from "../../../mobile/app/(tabs)/tasks";
 import Settings from "../../../mobile/app/(tabs)/settings";
 import Terminals from "../../../mobile/app/(tabs)/terminals";
@@ -20,7 +22,7 @@ import { Keyboard, useKeyboardVisible } from "./native";
 
 // Files stay owned by apps/mobile. Paths and ids are kept in memory; neither
 // a task id nor any pairing state belongs in a rawfile URL.
-const tabs = { index: Chat, tasks: Tasks, settings: Settings, terminals: Terminals };
+const tabs = { index: Chat, tasks: Tasks, groups: Groups, settings: Settings, terminals: Terminals };
 const pages = {
   "/login": Login,
   "/chats": History,
@@ -28,6 +30,7 @@ const pages = {
   "/memories": Memories,
   "/pair": Pair,
   "/task/[id]": Task,
+  "/group/[id]": GroupRoom,
   "/terminal/[id]": Terminal,
   "/cloud-task/[deviceId]/[taskId]": CloudTask
 };
@@ -145,6 +148,9 @@ export function Stack({ screenOptions }: { screenOptions: { contentStyle: ViewSt
     pendingLink = undefined;
     router.push(target);
   }, [routes, session, login]);
+  const depth = React.useRef(routes.length);
+  const returning = depth.current > routes.length;
+  React.useLayoutEffect(() => { depth.current = routes.length; }, [routes.length]);
   // Never mount protected screens before the shared login redirect.
   if (session ? login : !login) return null;
   return <View style={[{ flex: 1 }, screenOptions.contentStyle]}>
@@ -152,7 +158,8 @@ export function Stack({ screenOptions }: { screenOptions: { contentStyle: ViewSt
       const Page = route.tab ? TabLayout : pages[route.path as keyof typeof pages];
       const focused = i === routes.length - 1;
       return <Current.Provider key={route.key} value={{ route, focused }}>
-        <div hidden={!focused} className="route" data-route={route.path}><Page /></div>
+        <div hidden={!focused} className="route" data-route={route.path}
+          data-depth={i > 0 ? "detail" : "root"} data-motion={focused && returning ? "return" : undefined}><Page /></div>
       </Current.Provider>;
     })}
   </View>;

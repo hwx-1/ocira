@@ -1,3 +1,4 @@
+import { useGroupModelName } from "./GroupModelNames";
 import { useEffect, useRef, useState } from "react";
 import { AtSign, ChevronUp, CircleX, Loader2, Maximize2, MessageSquare, Reply, Zap } from "lucide-react";
 import { relativeTime, type BotInfo } from "../../lib/workspace-types";
@@ -8,15 +9,16 @@ import {
   type GroupDiscussionThread
 } from "../../lib/group-discussion";
 import { resolvePaneColumns } from "../../lib/group-batch";
-import { parseGeneratedAssets } from "../../lib/generated-assets";
+import { groupAnswer } from "../../lib/group-presentation";
 import { useElementWidth } from "../../hooks/useElementWidth";
-import { Markdown } from "../thread/Markdown";
+import { CopyButton, Markdown } from "../thread/Markdown";
 import { GeneratedAssetCards, GeneratedAssetChip } from "../thread/GeneratedAssetCards";
 import { GroupReplyProcess } from "./GroupReplyProcess";
 import { hideDispatchBlocks } from "../../lib/group-dispatch";
 import { useGroupReply, type GroupStreamStore } from "../../lib/group-stream-store";
 import { useGroupScroll } from "../../hooks/useGroupScroll";
 import { BotAvatar } from "../BotAvatar";
+import { GroupReplyTile } from "./GroupReplyTile";
 
 export interface GroupDiscussionSplitProps {
   groupId: string;
@@ -65,7 +67,7 @@ export function GroupDiscussionSplit({ thread, groupId, store, onInspect, bots, 
   const total = thread.participants.length;
   // 这一轮讨论里落盘的素材总数：收起态也能一眼看到「有素材」
   const assetCount = thread.participants.reduce(
-    (sum, participant) => sum + (participant.streamId ? 0 : parseGeneratedAssets(participant.content).assets.length),
+    (sum, participant) => sum + (participant.streamId ? 0 : groupAnswer(participant.content).assets.length),
     0
   );
   const streamingCount = thread.participants.filter((p) => p.status === "streaming").length;
@@ -216,18 +218,16 @@ function DiscussionTile({
 }) {
   const name = bot?.name ?? participant.botName;
   const live = useGroupReply(store, groupId, participant.streamId);
-  const assetCount = live ? 0 : parseGeneratedAssets(participant.content).assets.length;
+  const answer = live || participant.status === "streaming" ? undefined : groupAnswer(participant.content);
+  const assetCount = answer?.assets.length ?? 0;
   return (
-    <button
-      type="button"
-      onClick={onExpand}
+    <GroupReplyTile
+      body={answer?.body ?? ""}
+      onExpand={onExpand}
       title={`展开查看「${name}」的完整回复`}
-      aria-label={`展开查看 ${name} 的讨论回复`}
-      className={`group/tile flex min-w-0 flex-col gap-1 rounded-xl px-2.5 py-2 text-left ring-1 transition-colors ${
-        participant.status === "failed"
-          ? "bg-red-bg/30 ring-red/15 hover:bg-red-bg/45"
-          : "bg-surface/70 ring-line/50 hover:bg-surface hover:ring-line-strong"
-      }`}
+      label={`展开查看 ${name} 的讨论回复`}
+      tone={participant.status === "failed" ? "bg-red-bg/30 ring-red/15 hover:bg-red-bg/45"
+        : "bg-surface/70 ring-line/50 hover:bg-surface hover:ring-line-strong"}
     >
       <span className="flex min-w-0 items-center gap-1.5">
         <BotAvatar avatar={bot?.avatar} size="sm" />
@@ -246,7 +246,7 @@ function DiscussionTile({
           <span className="shrink-0 text-[10px] text-fg-faint">展开可预览 / 打开</span>
         </span>
       )}
-    </button>
+    </GroupReplyTile>
   );
 }
 
@@ -276,12 +276,13 @@ function DiscussionPane({
   const streaming = participant.status === "streaming";
   const live = useGroupReply(store, groupId, participant.streamId);
   const shown = live ? hideDispatchBlocks(live.content) : participant.content;
+  const modelName = useGroupModelName();
   const modelId = live?.modelId ?? participant.modelId;
   const { ref, bodyRef } = useGroupScroll(streaming);
   // 回复收尾后把「已生成素材」清单从正文里摘出来，渲染成可打开 / 可预览的卡片（生成中不替换，避免抖动）
   const { body: paneText, assets: paneAssets } = streaming
-    ? { body: shown, assets: [] as ReturnType<typeof parseGeneratedAssets>["assets"] }
-    : parseGeneratedAssets(shown);
+    ? { body: shown, assets: [] }
+    : groupAnswer(shown);
 
   return (
     <article
@@ -302,7 +303,7 @@ function DiscussionPane({
       {modelId && (
         <div className="min-w-0 px-2.5 pb-1">
           <span className="inline-block max-w-full truncate rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
-            {modelId}
+            {modelName(modelId)}
           </span>
         </div>
       )}
@@ -355,6 +356,7 @@ function DiscussionPane({
       </div>
 
       <footer className="mt-auto flex min-w-0 flex-wrap items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
+        {paneText.trim() && <CopyButton text={paneText} label={streaming ? "复制当前内容" : "复制"} className="px-1 py-0.5" />}
         <button type="button" onClick={onInspect} title="查看本轮群聊讨论"
           className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10.5px] text-fg-muted hover:bg-hover">
           <MessageSquare size={10} />过程

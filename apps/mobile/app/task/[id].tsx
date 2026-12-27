@@ -1,3 +1,4 @@
+import { useSheetExit } from "@/navigation/useSheetExit";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
@@ -24,7 +25,7 @@ import {
 } from "lucide-react-native";
 import { AttachmentPicker } from "@/components/AttachmentPicker";
 import { BotReviewCard } from "@/components/BotReviewCard";
-import { CircleButton, PillComposer, SectionLabel, TopBar } from "@/components/ChatChrome";
+import { CircleButton, ListRow, PillComposer, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { DiffView } from "@/components/DiffView";
 import { FloatingApprovalDock } from "@/components/FloatingApprovalDock";
 import { FollowUpQueue } from "@/components/FollowUpQueue";
@@ -66,9 +67,7 @@ import type {
   DaemonEvent,
   GitStatusResult,
   JobOutputResult,
-  PendingApproval,
   QueuedFollowUp,
-  TaskEventRecord,
   TaskEventsResult,
   WorktreeDiffResult
 } from "@/lib/types";
@@ -150,6 +149,7 @@ export default function TaskDetailScreen() {
   const [confirmation, setConfirmation] = useState<"stop" | "apply" | "discard" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [manageOpen, setManageOpen] = useState(false);
+  const menuExit = useSheetExit(() => setManageOpen(false));
   const [changesOpen, setChangesOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -310,6 +310,22 @@ export default function TaskDetailScreen() {
         const seq = typeof event.seq === "number" ? event.seq : null;
         const duplicate = seq !== null && eventRecordsRef.current.has(seq);
         if (duplicate) return;
+        if (event.type === "task.round_recalled" || event.type === "task.turn_edited") {
+          historyGenerationRef.current++;
+          eventRecordsRef.current.clear();
+          if (seq !== null) eventRecordsRef.current.set(seq, event);
+          setTimeline(createEmptyTimeline());
+          setHasMore(false);
+          setNextBeforeSeq(null);
+          setLoadingOlder(false);
+          setQueue([]);
+          setJobs([]);
+          setJobOutputs({});
+          void loadRecent();
+          void loadJobs();
+          void loadQueue();
+          return;
+        }
         if (seq !== null) eventRecordsRef.current.set(seq, event);
         if (opts?.replay) {
           scheduleReplayRebuild(taskId);
@@ -319,7 +335,7 @@ export default function TaskDetailScreen() {
           if (event.type === "task.follow_ups_changed") void loadQueue();
         }
       }),
-    [loadJobs, loadQueue, scheduleReplayRebuild, subscribeEvents, taskId]
+    [loadJobs, loadQueue, loadRecent, scheduleReplayRebuild, subscribeEvents, taskId]
   );
 
   useEffect(() => () => {
@@ -452,9 +468,14 @@ export default function TaskDetailScreen() {
     setRenaming(true);
   };
 
+  const pendingTaskApprovals = useMemo(
+    () => (activeTask ? taskApprovals.filter((item) => !item.status || item.status === "pending") : []),
+    [activeTask, taskApprovals]
+  );
+
   if (!task) {
     return (
-      <Screen>
+      <Screen bottomInset>
         <TopBar title="任务详情" onBack={goBack} />
         <EmptyState
           icon={ListChecks}
@@ -470,15 +491,11 @@ export default function TaskDetailScreen() {
   const displayedTitle = task.title?.trim() || task.prompt;
   const metaTone = attention ? "amber" : taskStatusTone(task.status);
   const metaDotColor = metaTone === "neutral" ? theme.textTertiary : toneColors(theme, metaTone).fg;
-  const pendingTaskApprovals = useMemo(
-    () => (activeTask ? taskApprovals.filter((item) => !item.status || item.status === "pending") : []),
-    [activeTask, taskApprovals]
-  );
-
   return (
-    <Screen>
+    <Screen bottomInset>
       <TopBar
         title={displayedTitle}
+        subtitle={`第 ${task.round} 轮 · ${formatRelativeTime(task.updatedAt)}`}
         onBack={goBack}
         bordered
         right={
@@ -490,6 +507,7 @@ export default function TaskDetailScreen() {
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.content}
+          keyboardDismissMode={Platform.OS === "ios" ? "interactive" : undefined}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
           scrollEventThrottle={64}
@@ -506,15 +524,11 @@ export default function TaskDetailScreen() {
           {!peerOnline ? <Banner text="桌面端当前离线，显示已同步内容；上线后会自动刷新。" tone="amber" /> : null}
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
-          <View style={[styles.metaHeader, { borderBottomColor: theme.border }]}>
+          <View style={[styles.metaHeader, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
             <View style={styles.metaBar}>
               <StatusDot color={metaDotColor} pulse={activeTask} size={8} />
-              <Text style={[styles.metaStatus, { color: theme.text }]} numberOfLines={1}>
-                {attention ?? taskStatusLabel(task.status)}
-              </Text>
-              <Text style={[styles.metaDot, { color: theme.textTertiary }]}>·</Text>
-              <Text style={[styles.metaLine, { color: theme.textSecondary }]} numberOfLines={1}>
-                {basename(task.workspacePath)}
+              <Text style={[styles.metaStatus, { color: metaDotColor }]} numberOfLines={1}>
+                {attention ?? taskStatusLabel(task.status)} · {basename(task.workspacePath)}
               </Text>
               {task.branchName ? (
                 <View style={[styles.branchChip, { backgroundColor: theme.bgSubtle }]}>
@@ -526,14 +540,7 @@ export default function TaskDetailScreen() {
               ) : null}
             </View>
 
-            <View style={styles.toolsRow}>
-              <View style={styles.flex}>
-                <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
-              </View>
-              <Text style={[styles.roundMeta, { color: theme.textTertiary }]}>
-                第 {task.round} 轮 · {formatRelativeTime(task.updatedAt)}
-              </Text>
-            </View>
+            <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
           </View>
 
           {hasMore ? (
@@ -687,26 +694,27 @@ export default function TaskDetailScreen() {
         />
       </KeyboardAvoidingView>
 
-      <Sheet visible={attachOpen} onClose={() => setAttachOpen(false)} title="添加附件与选项">
-        <View style={styles.sheetContent}>
+      <Sheet art="files" visible={attachOpen} onClose={() => setAttachOpen(false)} title="添加附件与选项">
+        <ScrollView contentContainerStyle={styles.sheetContent}>
           <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
           <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
-        </View>
+        </ScrollView>
       </Sheet>
 
-      <Sheet visible={manageOpen} onClose={() => { setManageOpen(false); setRenaming(false); }} title="任务管理">
+      <Sheet art={renaming ? "edit" : "folder"} dismissible={!busy} visible={manageOpen} onDismiss={menuExit.onDismiss} onClose={() => { setManageOpen(false); setRenaming(false); }} title={renaming ? "重命名任务" : "任务管理"} onBack={renaming ? () => setRenaming(false) : undefined}>
         <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-          <Button
-            label="刷新执行记录"
+          <Text style={[typeScale.callout, { color: theme.textSecondary }]} numberOfLines={2}>{displayedTitle}</Text>
+          {!renaming && <ListRow
+            title="刷新执行记录"
             icon={RefreshCw}
-            variant="secondary"
+            chevron
             disabled={!peerOnline || loadingHistory}
             onPress={() => {
               setManageOpen(false);
               void loadRecent().then(loadJobs);
             }}
-          />
+          />}
           {taskControl ? (
             renaming ? (
               <View style={styles.renameSection}>
@@ -731,11 +739,11 @@ export default function TaskDetailScreen() {
                 </View>
               </View>
             ) : (
-              <Button label="重命名任务" icon={Pencil} variant="secondary" onPress={openRename} />
+              <ListRow title="重命名任务" icon={Pencil} chevron onPress={openRename} />
             )
           ) : null}
 
-          {taskControl ? (
+          {taskControl && !renaming ? (
             <View style={styles.settingRow}>
               <View style={styles.flex}>
                 <Text style={[styles.settingTitle, { color: theme.text }]}>后续轮次先批准计划</Text>
@@ -761,23 +769,23 @@ export default function TaskDetailScreen() {
             </View>
           ) : null}
 
-          {canUseComputer ? (
-            <Button label="打开电脑屏幕" icon={Monitor} variant="secondary" onPress={() => { setManageOpen(false); router.push("/computer"); }} />
+          {canUseComputer && !renaming ? (
+            <ListRow title="打开电脑屏幕" icon={Monitor} chevron onPress={() => menuExit.leave(() => router.push("/computer"))} />
           ) : null}
-          <Button label="终端镜像" icon={Terminal} variant="secondary" onPress={() => { setManageOpen(false); router.push("/terminals"); }} />
+          {!renaming && <ListRow title="终端镜像" icon={Terminal} chevron onPress={() => menuExit.leave(() => router.push("/terminals"))} />}
 
-          {!activeTask ? (
-            <Button
-              label={task.archivedAt ? "恢复任务" : "归档任务"}
+          {!activeTask && !renaming ? (
+            <ListRow
+              title={task.archivedAt ? "恢复任务" : "归档任务"}
               icon={task.archivedAt ? ArchiveRestore : Archive}
-              variant="secondary"
+              chevron
               disabled={busy || !peerOnline}
               onPress={async () => {
                 setBusy(true);
                 try {
                   await archiveTask(task.id, !task.archivedAt);
-                  setManageOpen(false);
-                  if (!task.archivedAt) goBack();
+                  if (!task.archivedAt) menuExit.leave(goBack);
+                  else setManageOpen(false);
                 } catch (err) {
                   setError(err instanceof Error ? err.message : String(err));
                 } finally {
@@ -791,17 +799,18 @@ export default function TaskDetailScreen() {
         </ScrollView>
       </Sheet>
 
-      <Sheet
+      <Sheet art={confirmation === "discard" ? "warning" : confirmation === "apply" ? "review" : "files"} centered={confirmation === "discard" || confirmation === "apply"} dismissible={!busy}
+        onBack={confirmation === "apply" || confirmation === "discard" ? () => setConfirmation(null) : undefined}
         visible={changesOpen}
         onClose={() => { setChangesOpen(false); setConfirmation(null); }}
         title={confirmation === "apply" || confirmation === "discard" ? confirmationTitle : "文件变更"}
       >
         {confirmation === "apply" || confirmation === "discard" ? (
-          <View style={styles.sheetContent}>
+          <ScrollView contentContainerStyle={styles.sheetContent}>
             <Text style={{ ...typeScale.body, color: theme.textSecondary }}>{confirmationDetail}</Text>
             <Button label={confirmation === "apply" ? "应用变更" : "丢弃工作树"} variant={confirmation === "apply" ? "primary" : "danger"} disabled={busy || !peerOnline} onPress={() => void performConfirmedAction()} />
-            <Button label="取消" variant="ghost" onPress={() => setConfirmation(null)} />
-          </View>
+            <Button label="取消" variant="ghost" disabled={busy} onPress={() => setConfirmation(null)} />
+          </ScrollView>
         ) : (
           <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
             {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
@@ -841,8 +850,8 @@ export default function TaskDetailScreen() {
         )}
       </Sheet>
 
-      <Sheet visible={confirmation === "stop"} onClose={() => setConfirmation(null)} title={confirmationTitle}>
-        <View style={styles.sheetContent}>
+      <Sheet art="warning" centered dismissible={!busy} visible={confirmation === "stop"} onClose={() => setConfirmation(null)} title={confirmationTitle}>
+        <ScrollView contentContainerStyle={styles.sheetContent}>
           <Text style={{ ...typeScale.body, color: theme.textSecondary }}>{confirmationDetail}</Text>
           <Button
             label="停止任务"
@@ -850,11 +859,11 @@ export default function TaskDetailScreen() {
             disabled={busy || !peerOnline}
             onPress={() => void performConfirmedAction()}
           />
-          <Button label="取消" variant="ghost" onPress={() => setConfirmation(null)} />
-        </View>
+          <Button label="取消" variant="ghost" disabled={busy} onPress={() => setConfirmation(null)} />
+        </ScrollView>
       </Sheet>
 
-      <Sheet visible={Boolean(rejectingApproval)} onClose={() => setRejectingApproval(null)} title="拒绝并反馈">
+      <Sheet art="edit" dismissible={!busy} visible={Boolean(rejectingApproval)} onClose={() => setRejectingApproval(null)} title="拒绝并反馈">
         <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
           <Text style={[styles.settingHint, { color: theme.textSecondary }]}>意见会随审批结果写入任务，并在下次续跑时交给模型。</Text>
@@ -881,15 +890,9 @@ export default function TaskDetailScreen() {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   content: { paddingHorizontal: spacing.l, paddingTop: spacing.xs, paddingBottom: spacing.xl, gap: spacing.m },
-  metaHeader: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingBottom: spacing.xs,
-    gap: 2
-  },
+  metaHeader: { borderRadius: radius.l, paddingHorizontal: spacing.m, paddingTop: spacing.m, borderWidth: 1, gap: 2 },
   metaBar: { flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "nowrap" },
-  metaStatus: { ...typeScale.footnote, fontWeight: "600" },
-  metaDot: { ...typeScale.footnote },
-  metaLine: { ...typeScale.footnote, flexShrink: 1 },
+  metaStatus: { ...typeScale.callout, fontWeight: "600", flexShrink: 1 },
   branchChip: {
     flexDirection: "row",
     alignItems: "center",
@@ -897,11 +900,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: radius.xs,
-    maxWidth: "42%"
+    maxWidth: "64%"
   },
   branchText: { fontFamily: monoFont, fontSize: 11, fontWeight: "500" },
-  toolsRow: { flexDirection: "row", alignItems: "center", gap: spacing.s },
-  roundMeta: { ...typeScale.caption, fontWeight: "400", fontVariant: ["tabular-nums"] },
   changesCard: {
     flexDirection: "row",
     alignItems: "center",

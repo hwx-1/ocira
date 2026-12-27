@@ -3,6 +3,7 @@ import { ChevronRight, Eye, EyeOff, Search } from "lucide-react";
 import { useI18n } from "../../lib/i18n";
 import { ModelIcon, ProviderBrandIcon } from "../ModelIcon";
 import {
+  formatContextWindow,
   selectModelByOffset,
   type ModelCatalogFilters,
   type ModelCatalogGroup,
@@ -49,6 +50,7 @@ export function CatalogItemIcon({ item, size = 16 }: { item: ModelCatalogItem; s
 }
 
 export interface ModelListPaneProps {
+  probes?: Record<string, { result?: { ok: boolean; latencyMs: number } }>;
   groups: ModelCatalogGroup[];
   orderedKeys: string[];
   selectedKey: string | null;
@@ -65,7 +67,7 @@ export interface ModelListPaneProps {
 }
 
 export function ModelListPane({
-  groups,
+  probes, groups,
   orderedKeys,
   selectedKey,
   filters,
@@ -79,7 +81,7 @@ export function ModelListPane({
   onSelect,
   onClearFilters
 }: ModelListPaneProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const hasFilters =
     filters.query.trim().length > 0 ||
     filters.status !== "all" ||
@@ -95,6 +97,7 @@ export function ModelListPane({
 
   return (
     <section
+      data-model-list
       aria-label={t("models.detail.listAria")}
       className={`min-h-0 w-full shrink-0 flex-col border-r border-line/60 bg-subtle/40 min-[670px]:flex min-[670px]:w-[300px] ${
         visible ? "flex" : "hidden"
@@ -134,7 +137,7 @@ export function ModelListPane({
                 aria-pressed={active}
                 onClick={() => onFiltersChange({ ...filters, status: id })}
                 className={`rounded-full px-2 py-0.5 text-[11px] transition-colors ${
-                  active ? "bg-fg font-medium text-bg" : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
+                  active ? "bg-accent font-medium text-accent-contrast" : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
               >
                 {label}
@@ -170,6 +173,10 @@ export function ModelListPane({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        <div className="oc-catalog-head">
+          {(lang === "en" ? ["Model", "Channel", "Context", "Status", "Latency"] : ["模型", "服务渠道", "上下文", "状态", "响应时间"])
+            .map(label => <span key={label}>{label}</span>)}
+        </div>
         {groups.map((entry) => {
           const groupTitle = entry.label ?? t(`models.group.${entry.group}`);
           return (
@@ -185,6 +192,8 @@ export function ModelListPane({
               {entry.items.map((item) => {
                 const selected = item.key === selectedKey;
                 const sub = itemSubtitle(item, t);
+                const result = item.endpointId ? probes?.[item.endpointId]?.result : undefined;
+                const health = item.status === "circuit_open" ? sub : t(`models.status.${item.status}`);
                 return (
                   <button
                     key={item.key}
@@ -208,8 +217,9 @@ export function ModelListPane({
                       selected ? "bg-active text-fg" : "hover:bg-hover text-fg"
                     } ${item.hidden || item.status === "disabled" ? "opacity-65" : ""}`}
                   >
-                    <CatalogItemIcon item={item} size={17} />
-                    <span className="min-w-0 flex-1">
+                    <span className="flex min-w-0 flex-1 items-center gap-3">
+                      <CatalogItemIcon item={item} size={17} />
+                      <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5">
                         <span className="truncate text-[12.5px] font-medium text-fg">{item.name}</span>
                         {item.capabilities.includes("vision") && (
@@ -218,10 +228,15 @@ export function ModelListPane({
                       </span>
                       <span className="mt-0.5 block truncate text-[11px] text-fg-muted">{sub}</span>
                     </span>
+                    </span>
                     <span
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(item.status)}`}
+                      className={`oc-health-dot h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(item.status)}`}
                       aria-hidden
                     />
+                    <span className="oc-cell truncate" title={groupTitle}>{groupTitle}</span>
+                    <span className="oc-cell">{item.windowEstimated ? "≈ " : ""}{formatContextWindow(item.contextWindow)}</span>
+                    <span className="oc-cell truncate" data-health={item.status} title={health}>{health}</span>
+                    <span className="oc-cell tabular-nums">{result?.ok ? result.latencyMs + " ms" : "—"}</span>
                     <ChevronRight size={12} className="shrink-0 text-fg-faint" aria-hidden />
                   </button>
                 );

@@ -4,6 +4,7 @@
  * 保存在每个 Bot 独立目录的 `mcp.json`（`~/.myagent/bots/<safeId>/mcp.json`），
  * 与全局 MCP 配置解耦，支持按 Bot 独立启用/停用与增删，且严格禁止在配置中明文保存密钥。
  */
+import { mcpEndpoint } from "../mcp/http-client.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -83,6 +84,7 @@ function validateServerInput(input: SaveBotMcpServerInput): {
     if (parsed.username || parsed.password) {
       throw new Error("请勿在 MCP URL 中嵌入账号或密码");
     }
+    mcpEndpoint(rawUrl);
     assertNoSecretInMemory(`${rawUrl}\n${description}`);
     return { name, transport, command: null, args: [], url: rawUrl, enabled, description };
   }
@@ -151,7 +153,7 @@ export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: st
 /** The file can be edited outside the UI. Validate again at the process boundary. */
 export function listRunnableBotMcpServers(bot: Pick<BotRow, "id" | "directory">): BotMcpServerConfig[] {
   return listBotMcpServers(bot).slice(0, MAX_MCP_SERVERS_PER_BOT).flatMap(item => {
-    if (item.enabled !== true || item.transport !== "stdio" || !/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.id)) return [];
+    if (item.enabled !== true || !["stdio", "http"].includes(item.transport) || !/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.id)) return [];
     try {
       const config = validateServerInput({ ...item, botId: bot.id });
       if (config.args.some(arg => arg.includes("\0"))) return [];
@@ -167,7 +169,7 @@ export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): strin
   if (!enabled.length) return "";
   const lines = enabled.map(item => JSON.stringify({
     name: String(item.name).slice(0, 64),
-    status: item.transport === "stdio" ? "本机任务按需审批连接" : "仅保存配置，暂不支持 HTTP 连接"
+    transport: item.transport
   }));
-  return ["【Bot 专属 MCP 配置】仅供参考。以当前工具列表为准，只有提供 bot_mcp_connect 时才能请求连接。", ...lines].join("\n");
+  return ["【Bot 专属 MCP 配置】仅表示已配置。以本轮实际工具和调用结果为准。", ...lines].join("\n");
 }

@@ -760,7 +760,7 @@ export function FilesView({
     <>
       {docked && (
         <div
-          className="h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
+          className="oc-tree-divider h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
           onPointerDown={onDividerDown}
           onPointerMove={onDividerMove}
           onPointerUp={onDividerUp}
@@ -813,7 +813,7 @@ export function FilesView({
   ) : null;
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1" style={hidden ? { display: "none" } : undefined}>
+    <div data-files-docked={docked} className="flex h-full min-h-0 min-w-0 flex-1" style={hidden ? { display: "none" } : undefined}>
       {!docked && sidebarNode}
 
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">

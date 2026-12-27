@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Linking, ScrollView, StyleSheet, Text, View } from "react-native";
+import { SpotArt } from "./SpotArt";
 import { ExternalLink } from "lucide-react-native";
 import {
   REVIEW_CAPABILITY, reviewEvidence, reviewPullUrl, reviewRequest, validateReviewReply, type ReviewDecision
@@ -68,13 +69,13 @@ export function BotReviewCard({ receipt, busy }: { receipt: TaskBotReview; busy:
   const title = `${current.botName} · 第 ${current.round} 轮`;
   const railColor = current.state === "accepted" ? theme.green : current.state === "pending" ? theme.amber : current.state === "returned" ? theme.red : theme.textTertiary;
   return (
-    <View style={[styles.card, { borderColor: current.state === "pending" ? theme.amberBorder : theme.border, backgroundColor: theme.bgSubtle }]}>
-      <View style={[styles.rail, { backgroundColor: railColor }]} />
-      <View style={styles.row}>
+    <View style={[styles.card, { borderColor: current.state === "pending" ? theme.amberBorder : theme.border, backgroundColor: theme.bgElevated }]}>
+      <View style={[styles.row, styles.receiptHead, { borderBottomColor: theme.border }]}>
+        <SpotArt kind={current.state === "returned" ? "edit" : "review"} size={42} />
         <Text style={[styles.title, { color: theme.text }]} numberOfLines={2}>{title}</Text>
         <Pill label={labels[current.state]} tone={current.state === "accepted" ? "green" : current.state === "pending" ? "amber" : "neutral"} />
       </View>
-      <Text style={[typeScale.callout, { color: theme.text }]}>{evidence}</Text>
+      <Text style={[typeScale.callout, { color: railColor, fontWeight: "600" }]}>{evidence}</Text>
       {current.commitSha ? (
         <Text selectable style={[styles.sha, { color: theme.textSecondary }]}>提交 {current.commitSha.slice(0, 12)}</Text>
       ) : null}
@@ -95,12 +96,12 @@ export function BotReviewCard({ receipt, busy }: { receipt: TaskBotReview; busy:
             onPress={() => setDecision("accepted")} /></View>
         </View>
       ) : null}
-      <Sheet title={accepted ? "接受这份结果？" : "退回这份结果？"} visible={decision !== null && actionable && !busy}
+      <Sheet art={accepted ? "review" : "edit"} centered title={accepted ? "接受这份结果？" : "退回这份结果？"} visible={decision !== null && actionable && !busy}
         onClose={() => setDecision(null)} dismissible={!saving}>
         <ScrollView contentContainerStyle={styles.sheet}>
           <Text style={[typeScale.headline, { color: theme.text }]}>{title}</Text>
           <Text style={[typeScale.body, { color: theme.text }]}>{evidence}</Text>
-          {current.commitSha ? <Text selectable style={[styles.sha, typeScale.caption, { color: theme.textSecondary }]}>{current.commitSha}</Text> : null}
+          {current.commitSha ? <Text selectable style={[styles.sha, styles.version, { color: theme.textSecondary }]}>{current.commitSha}</Text> : null}
           <Text style={[typeScale.body, { color: theme.textSecondary }]}>{accepted
             ? "只确认这一轮结果，不会应用改动、推送代码或合并 PR。"
             : "只记录退回。发送新的补充要求后，Bot 才会继续处理。"}</Text>
@@ -122,18 +123,13 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden"
   },
-  rail: {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: 3
-  },
+  receiptHead: { paddingBottom: 9, borderBottomWidth: StyleSheet.hairlineWidth },
+  version: { fontSize: 10, lineHeight: 16 },
   row: { flexDirection: "row", gap: spacing.s, alignItems: "center", flexWrap: "wrap" },
   title: { ...typeScale.body, fontWeight: "600", flex: 1, minWidth: 0 },
   sha: { ...typeScale.footnote, fontFamily: monoFont },
   link: { flexDirection: "row", gap: spacing.s, alignItems: "center", minHeight: 44 },
-  linkText: { ...typeScale.callout, flexShrink: 1, textDecorationLine: "underline" },
+  linkText: { ...typeScale.callout, fontWeight: "600", flexShrink: 1 },
   action: { flexBasis: 112, flexGrow: 1 },
   sheet: { paddingHorizontal: spacing.l, paddingBottom: spacing.l, gap: spacing.m }
 });

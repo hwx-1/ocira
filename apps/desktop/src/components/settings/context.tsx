@@ -24,7 +24,8 @@ export interface SettingsContextValue {
   onLogout: () => void;
   onOpenWeb: () => void;
   /** 个人主页的快捷入口：在设置分区之间跳转 */
-  onNavigate: (section: string) => void;
+  onNavigate: (section: string, tab?: string) => void;
+  tabRequest?: { value: string };
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);

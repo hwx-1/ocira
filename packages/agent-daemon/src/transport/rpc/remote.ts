@@ -1,3 +1,4 @@
+import { hostCapabilities } from "../../system/remote-capabilities.js";
 import { REMOTE_ERRORS } from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
 import { remoteManager } from "../../system/remote.js";
@@ -7,7 +8,8 @@ import type { RpcRoutes } from "./context.js";
 
 export class RemoteRpc {
   readonly routes: RpcRoutes = {
-    "remote.status": async ({ reply }) => {
+    "remote.status": async ({ remote, reply }) => {
+      if (remote) return reply({ enabled: true, capabilities: hostCapabilities() });
       // 设置页「连接 → 远程操作」：开关 / 中继连接态 / 已配对设备
       reply(await remoteManager.status());
     },
@@ -45,15 +47,15 @@ export class RemoteRpc {
       reply(result);
     },
     "remote.ack": ({ params, pairingId, reply, fail }) => {
-      const result = pairingId ? remoteStream.ack(String(params.streamToken || ""), Number(params.seq ?? 0), pairingId) : null;
+      const result = pairingId ? remoteStream.ack(String(params.streamToken || ""), Number(params.seq ?? 0), pairingId, daemonDb.getMaxTaskEventSeq()) : null;
       if (!result) {
         fail({ code: REMOTE_ERRORS.STREAM_TOKEN_INVALID, message: "streamToken 无效或已过期" });
         return;
       }
       reply(result);
     },
-    "remote.unsubscribe": ({ params, reply }) => {
-      reply({ unsubscribed: remoteStream.unsubscribe(String(params.streamToken || "")) });
+    "remote.unsubscribe": ({ params, pairingId, reply }) => {
+      reply({ unsubscribed: !!pairingId && remoteStream.unsubscribe(String(params.streamToken || ""), pairingId) });
     },
     "notifications.registerPush": ({ params, ws, pairingId, reply, fail }) => {
       if (!pairingId) {

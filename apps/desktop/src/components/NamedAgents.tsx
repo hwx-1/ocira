@@ -83,8 +83,9 @@ export function AgentPicker({ profiles, bots, models, taskModels, selectedId, pr
 }
 
 /** Profile edits must not change a member’s project, role binding, permissions or automations. */
-export function AgentProfileDialog({ profiles, bots, models, taskModels, disabled, editing, prefill, onCancel, onSaved }:
+export function AgentProfileDialog({ profiles, bots, models, taskModels, disabled, editing, prefill, experts = [], onCancel, onSaved }:
   Pick<PickerProps, "profiles" | "bots" | "models" | "taskModels" | "disabled"> & {
+    experts?: React.ComponentProps<typeof BotQuickCreateModal>["experts"];
     editing?: BotInfo; prefill?: Pick<BotInfo, "name" | "persona">; onCancel: () => void; onSaved: (bot: BotInfo) => void;
   }) {
   const { t } = useI18n();
@@ -103,7 +104,8 @@ export function AgentProfileDialog({ profiles, bots, models, taskModels, disable
       setError(undefined);
       // Preserve existing project, expert, approvals, automation and SOUL settings.
       const bot = editing ? await profiles.update(editing.id, {
-        name: input.name, persona: input.persona, avatar: input.avatar,
+        name: input.name, persona: input.persona,
+        ...(input.avatar !== editing.avatar ? { avatar: input.avatar } : {}),
         preferredModelId: input.preferredModelId ?? null, reasoningEffort: input.reasoningEffort
       }) : await profiles.create(input);
       onSaved(bot);
@@ -115,8 +117,8 @@ export function AgentProfileDialog({ profiles, bots, models, taskModels, disable
     }
   };
   return createPortal(<BotQuickCreateModal open agentProfile={{ edit: editing, prefill, error }} busy={saving} onCancel={onCancel}
-    templates={[]} loadingTemplates={false} experts={[]} models={models} taskModels={taskModels} projects={[]}
-    existingBotCount={bots.length} onSubmit={save} onImport={() => { throw new Error("Unsupported agent import"); }} />, document.body);
+    templates={[]} loadingTemplates={false} experts={experts} models={models} taskModels={taskModels} projects={[]}
+    existingBots={bots} onSubmit={save} onImport={() => { throw new Error("Unsupported agent import"); }} />, document.body);
 }
 
 const labels = {
@@ -124,8 +126,9 @@ const labels = {
   failed: ["失败", "Failed"], cancelled: ["已取消", "Cancelled"], interrupted: ["已中断", "Interrupted"]
 };
 
-export function NamedAgentCard({ run, disabled, busy, stale, onCancel, onRetry, onQuote }: {
+export function NamedAgentCard({ run, avatar, disabled, busy, stale, onCancel, onRetry, onQuote }: {
   run: NamedAgentRun;
+  avatar?: string;
   disabled: boolean;
   busy: boolean;
   stale: boolean;
@@ -150,7 +153,7 @@ export function NamedAgentCard({ run, disabled, busy, stale, onCancel, onRetry, 
     className="min-w-0 scroll-mt-4 space-y-2 py-2 text-[12px] text-fg-muted">
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       <span className="inline-flex min-w-0 items-center gap-1.5">
-        <Bot size={14} className="shrink-0 text-accent" />
+        <BotAvatar avatar={avatar} size="sm" />
         <strong className="max-w-[200px] truncate font-medium text-fg" title={run.botName}>{run.botName}</strong>
         {run.retryOf && <span title={run.retryOf}>{en ? "Retry" : "重试"}</span>}
       </span>
@@ -181,7 +184,11 @@ export function NamedAgentCard({ run, disabled, busy, stale, onCancel, onRetry, 
 }
 
 /** No invented graph steps: only the parent conversation and its actual live children. */
-export function AgentActivity({ runs, stale }: { runs: NamedAgentRun[]; stale: boolean }) {
+export function AgentActivity({ runs, stale, botsById }: {
+  runs: NamedAgentRun[];
+  stale: boolean;
+  botsById?: ReadonlyMap<string, Pick<BotInfo, "avatar">>;
+}) {
   const en = useI18n().lang === "en";
   const [folded, setFolded] = useState(false);
   const active = runs.filter(activeAgent);
@@ -198,6 +205,7 @@ export function AgentActivity({ runs, stale }: { runs: NamedAgentRun[]; stale: b
         onClick={() => document.getElementById(`agent-run-${run.id}`)?.scrollIntoView({ block: "center", behavior: "instant" })}
         className="flex w-full min-w-0 items-center gap-2 rounded-lg py-1 text-left hover:text-fg">
         <span className="shrink-0">{en ? "Chat" : "当前对话"}</span><ArrowRight size={12} className="shrink-0 text-accent" />
+        <BotAvatar avatar={botsById?.get(run.botId)?.avatar} size="xs" />
         <span className="max-w-[32%] truncate font-medium text-fg">{run.botName}</span>
         <span className="min-w-0 flex-1 truncate">{run.prompt}</span>
         <span className="shrink-0">{stale ? (en ? "Status unavailable" : "待同步") : labels[run.status][en ? 1 : 0]}</span>

@@ -66,3 +66,8 @@ export function clearDraft(scope: string): void {
   const clearedReturn = memoryDrafts.delete(returnKey(scope));
   if (memoryDrafts.delete(scope) || clearedReturn) persist();
 }
+
+/** A new thread has no task ID. Never hydrate the old, ambiguous "task:new" draft. */
+export function taskDraftKey(owner: string | undefined, workspace: string, taskId: string | null) {
+  return taskId ? `task:${taskId}` : `task:new:${JSON.stringify([owner ?? null, workspace.trim()])}`;
+}

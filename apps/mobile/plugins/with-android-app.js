@@ -1,4 +1,4 @@
-const { AndroidConfig, withAndroidManifest, withAndroidStyles, withAndroidColors, withAndroidColorsNight } = require("expo/config-plugins");
+const { withAndroidManifest } = require("expo/config-plugins");
 
 // CAMERA and RECORD_AUDIO imply hardware requirements on Google Play. The rest
 // of Ocira still works on tablets with no rear camera or microphone.
@@ -22,30 +22,7 @@ function withHardware(config) {
   return config;
 }
 
-// Use the app icon instead of the template's placeholder while JS hydrates.
-// The full-screen welcome transition still runs only after authentication.
+// expo-splash-screen owns the launch theme and night resources on both platforms.
 module.exports = function withAndroidApp(config) {
-  config = withAndroidManifest(config, withHardware);
-  for (const [withColors, value] of [[withAndroidColors, "#FFFFFF"], [withAndroidColorsNight, "#212121"]]) {
-    config = withColors(config, (config) => {
-      config.modResults = AndroidConfig.Colors.assignColorValue(config.modResults, {
-        name: "ocira_launch_background", value
-      });
-      return config;
-    });
-  }
-  return withAndroidStyles(config, (config) => {
-    const parent = { name: "Theme.App.SplashScreen" };
-    const items = {
-      "android:windowBackground": "@color/ocira_launch_background",
-      "android:windowSplashScreenBackground": "@color/ocira_launch_background",
-      "android:windowSplashScreenAnimatedIcon": "@mipmap/ic_launcher_foreground"
-    };
-    for (const [name, value] of Object.entries(items)) {
-      config.modResults = AndroidConfig.Styles.assignStylesValue(config.modResults, {
-        add: true, name, value, parent
-      });
-    }
-    return config;
-  });
+  return withAndroidManifest(config, withHardware);
 };

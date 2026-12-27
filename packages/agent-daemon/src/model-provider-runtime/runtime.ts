@@ -1,4 +1,8 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { bindUpstream, type UpstreamPolicy } from "./upstream.js";
+import type { ProviderEndpointConfig } from "./protocol.js";
+import { spawnIsolatedPlugin } from "../plugin-runtime/isolation.js";
+import { markNodeReady, nodeHandshakeBudget, pluginNodeExecutable, pluginNodeFlags } from "../plugin-runtime/executor.js";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -33,15 +37,11 @@ export interface ProviderChildConfig {
   entry: string;
   /** 仅允许非敏感键；API Key 应通过 invoke 配置句柄或显式 secret 传入。 */
   env?: Record<string, string>;
-  nodeExecutable?: string;
-  nodeArgs?: string[];
-  cwd?: string;
-  /** 默认开启 Node fs/child-process 权限约束；测试可显式关闭。 */
-  enableNodePermissions?: boolean;
   /** 额外允许读取的目录；入口所在目录始终可读。 */
   readRoots?: string[];
   /** 握手后仅发送给该 Provider 的端点配置；不要把 Daemon 全局设置放入其中。 */
   providerConfig?: unknown;
+  upstream?: UpstreamPolicy;
   /** 错误脱敏需要遮蔽的该 Provider 自身凭据。 */
   secrets?: string[];
   requestTimeoutMs?: number;
@@ -51,6 +51,8 @@ export interface ProviderChildConfig {
 }
 
 interface PendingRequest {
+  input: unknown;
+  stream?: AbortController;
   resolve: (value: unknown) => void;
   reject: (error: ProviderRuntimeError) => void;
   timer?: NodeJS.Timeout;
@@ -114,6 +116,7 @@ export class ProviderChild {
   private pending = new Map<string, PendingRequest>();
   private buffer = "";
   private stderr = "";
+  private upstream?: ReturnType<typeof bindUpstream>["send"];
   private secrets: string[] = [];
   private startedAt?: number;
   private lastExitCode?: number | null;
@@ -159,21 +162,13 @@ export class ProviderChild {
     if (!fs.existsSync(entry)) throw new ProviderRuntimeError("INVALID_PARAMS", "Provider 入口不存在", this.config.providerId);
     this.stopping = false;
     this.lastError = undefined;
-    const args = [...(this.config.nodeArgs ?? [])];
-    if (this.config.enableNodePermissions !== false) {
-      const roots = new Set([path.dirname(entry), ...(this.config.readRoots ?? [])]);
-      args.push("--permission");
-      for (const root of roots) args.push("--allow-fs-read=" + root);
-      // 默认不开放子进程派生、worker/addons 与写盘；需要这些能力的 Provider 尚未完成授权模型。
-    }
-    args.push(entry);
-    const child = spawn(this.config.nodeExecutable ?? process.execPath, args, {
-      cwd: this.config.cwd ?? path.dirname(entry),
-      env: buildProviderChildEnv(this.config.env),
-      shell: false,
-      detached: false,
-      stdio: ["pipe", "pipe", "pipe"]
-    }) as ChildProcessWithoutNullStreams;
+    const code = [...new Set([path.dirname(entry), ...(this.config.readRoots ?? [])].map(p => fs.realpathSync(p)))];
+    const env = buildProviderChildEnv(this.config.env, {});
+    const child = spawnIsolatedPlugin({
+      executable: pluginNodeExecutable(), code,
+      env: Object.fromEntries(Object.keys(this.config.env ?? {}).map(k => [k, env[k]])),
+      args: [...pluginNodeFlags(code), fs.realpathSync(entry)]
+    });
     this.child = child;
     this.startedAt = this.config.now?.() ?? Date.now();
     this.exitPromise = new Promise<void>((resolve) => child.once("exit", (code, signal) => {
@@ -198,11 +193,12 @@ export class ProviderChild {
       const hello = await this.request("provider.hello", {
         protocol: MODEL_PROVIDER_PROTOCOL_VERSION,
         providerId: this.config.providerId
-      }, this.config.probeTimeoutMs ?? 10_000);
+      }, this.config.probeTimeoutMs ?? nodeHandshakeBudget(10_000));
       const value = hello as { protocol?: number; ok?: boolean };
       if (!value || value.protocol !== MODEL_PROVIDER_PROTOCOL_VERSION || value.ok !== true) {
         throw new ProviderRuntimeError("PROTOCOL_MISMATCH", "Provider 握手协议不兼容", this.config.providerId);
       }
+      markNodeReady();
       this._healthy = true;
       if (this.config.providerConfig !== undefined) await this.configure(this.config.providerConfig);
     } catch (error) {
@@ -212,7 +208,9 @@ export class ProviderChild {
   }
 
   public async configure(config: unknown): Promise<void> {
-    await this.request("provider.configure", config ?? {}, this.config.requestTimeoutMs ?? 10_000);
+    const endpoint = bindUpstream((config ?? {}) as ProviderEndpointConfig, this.config.upstream);
+    await this.request("provider.configure", endpoint.publicConfig, this.config.requestTimeoutMs ?? 10_000);
+    this.upstream = endpoint.send;
   }
 
   public async listModels(): Promise<ProviderModel[]> {
@@ -282,6 +280,7 @@ export class ProviderChild {
 
   public async stop(): Promise<void> {
     this.stopping = true;
+    for (const request of this.pending.values()) request.stream?.abort();
     const child = this.child;
     if (!child || child.exitCode !== null) {
       this._healthy = false;
@@ -316,13 +315,15 @@ export class ProviderChild {
     const id = `host-${randomUUID()}`;
     return new Promise((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
+        this.pending.get(id)?.stream?.abort();
         this.pending.delete(id);
         if (requestId) void this.cancel(requestId);
         reject(new ProviderRuntimeError("TIMEOUT", `Provider 调用超时: ${method}`, this.config.providerId));
       }, timeoutMs) : undefined;
       const pending: PendingRequest = {
-        resolve: (value) => { if (timer) clearTimeout(timer); resolve(value); },
-        reject: (error) => { if (timer) clearTimeout(timer); reject(error); },
+        input: params,
+        resolve: (value) => { pending.stream?.abort(); if (timer) clearTimeout(timer); resolve(value); },
+        reject: (error) => { pending.stream?.abort(); if (timer) clearTimeout(timer); reject(error); },
         timer,
         onEvent,
         method,
@@ -404,6 +405,14 @@ export class ProviderChild {
       } else pending.resolve(message.result);
       return;
     }
+    if (message.method === "provider.upstream" && typeof message.id === "string" && message.id.startsWith("stream-")) {
+      const parentId = (message.params as { parentId?: unknown })?.parentId;
+      const parent = typeof parentId === "string" ? this.pending.get(parentId) : undefined;
+      if (!this.stopping && this.upstream && parent && !parent.stream) {
+        void this.forwardStream(message.id, parent, this.upstream);
+        return;
+      }
+    }
     // Provider → Daemon 的主动请求默认拒绝；当前协议不开放文件、会话或模型代理能力。
     if (message.method !== undefined && message.id !== undefined) {
       this.write({
@@ -411,6 +420,33 @@ export class ProviderChild {
         id: message.id,
         error: { code: "UNAUTHORIZED", message: "UNAUTHORIZED: Provider 不能调用 Daemon 能力" }
       });
+    }
+  }
+
+  private async forwardStream(id: string, parent: PendingRequest, send: NonNullable<typeof this.upstream>) {
+    const controller = parent.stream = new AbortController();
+    const child = this.child;
+    const write = (frame: Record<string, unknown>) => {
+      if (child === this.child && child?.stdin.writable) this.write({ protocol: MODEL_PROVIDER_PROTOCOL_VERSION, id, ...frame });
+    };
+    try {
+      const response = await send(parent.method, parent.input, controller.signal);
+      write({ event: { status: response.status, retryAfter: response.headers.get("retry-after") } });
+      let total = 0;
+      const reader = response.body?.getReader();
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > 16 * 1024 * 1024 || this.config.upstream?.current?.() === false) throw new Error();
+        for (let i = 0; i < value.length; i += 49152) {
+          write({ event: { data: Buffer.from(value.subarray(i, i + 49152)).toString("base64") } });
+        }
+      }
+      write({ result: true });
+    } catch {
+      controller.abort();
+      write({ error: { code: "UNAVAILABLE", message: "受控 Provider 请求取消或失败" } });
     }
   }
 

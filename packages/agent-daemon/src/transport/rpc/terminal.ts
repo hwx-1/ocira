@@ -1,3 +1,4 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import type { WebSocket } from "ws";
 import { daemonDb } from "../../db/sqlite.js";
 import { PtySandboxRunner } from "../../sandbox/pty-runner.js";
@@ -44,9 +45,11 @@ export class TerminalRpc {
   }
 
   readonly routes: RpcRoutes = {
-    "job.list": ({ params, reply }) => {
-      const jobs = daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, Number(params.limit || 50));
-      reply(jobs);
+    "job.list": ({ params, remote, reply }) => {
+      const limit = Number(params.limit || 50);
+      const policy = remote ? new RemotePolicy() : undefined;
+      reply(daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, limit,
+        policy ? job => policy.job(job) : undefined));
     },
     "job.output": ({ params, reply }) => {
       const res = this.jobManager.output(String(params.jobId || ""), Number(params.offset || 0), Math.min(Number(params.maxBytes || 16000), 64000));

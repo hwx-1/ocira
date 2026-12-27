@@ -280,6 +280,8 @@ export function ModelsModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={headingId}
+        data-page-navigation={!form && !busyKey}
+        data-overview={!showingRightMobile && !form}
         data-models-modal
         className="oc-dialog-surface flex h-[min(680px,calc(100dvh-2rem))] w-[960px] max-w-full flex-col overflow-hidden"
       >
@@ -428,6 +430,7 @@ export function ModelsModal({
             ) : (
               <div className="flex min-h-0 min-w-0 flex-1">
                 <ModelListPane
+                  probes={probes}
                   groups={groups}
                   orderedKeys={orderedKeys}
                   selectedKey={selectedKey}
@@ -461,7 +464,7 @@ export function ModelsModal({
                 >
                   <button
                     type="button"
-                    className="oc-button oc-button--compact mb-3 min-[670px]:hidden"
+                    className="oc-button oc-model-back oc-button--compact mb-3 min-[670px]:hidden"
                     onClick={() => {
                       setMobileDetail(false);
                       setForm(null);

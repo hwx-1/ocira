@@ -1,5 +1,13 @@
+import { usePluginConfirmation } from "./PluginConfirmation";
+import { NpmInstallForm } from "./NpmInstallForm";
+import {
+  type PluginRpcRequest, decidePluginPermission, permissionText, highRiskPermissions, installLocalPlugin, installedRecord,
+  legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation
+} from "./plugin-actions";
+export * from "./plugin-actions";
+
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, RefreshCw, Search, ShieldCheck, Puzzle, FolderOpen, PackageOpen, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, RefreshCw, Search, ShieldCheck, Puzzle, FolderOpen, PackageOpen, Trash2 } from "lucide-react";
 import type { PluginConflict, PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { useI18n } from "../../../lib/i18n";
@@ -16,112 +24,7 @@ interface PluginListResult {
 
 type Filter = "all" | "attention" | "skill" | "mcp" | "provider" | "runtime";
 
-export type PluginRpcRequest = (method: string, params?: Record<string, unknown>) => Promise<unknown>;
-
 const requestRpc: PluginRpcRequest = (method, params) => daemonRpc.request(method, params);
-
-export interface LocalPluginInstallInput {
-  sourceType: "folder" | "zip";
-  sourcePath: string;
-  confirmed: boolean;
-}
-
-/** 本地安装的唯一参数入口：确认缺失时在 RPC 前失败，避免 UI 误发安装请求。 */
-export async function installLocalPlugin(
-  input: LocalPluginInstallInput,
-  request: PluginRpcRequest
-): Promise<{ scanned?: PluginRecordView[] }> {
-  const sourcePath = input.sourcePath.trim();
-  if (!sourcePath) throw new Error(t("plugins.install.pathRequired"));
-  if (!input.confirmed) throw new Error(t("plugins.install.confirmRequired"));
-  return (await request("pluginV2.install", {
-    sourceType: input.sourceType,
-    sourcePath,
-    confirmSource: true,
-    confirmPermissions: true
-  })) as { scanned?: PluginRecordView[] };
-}
-
-export interface NpmPluginInstallInput {
-  packageName: string;
-  version: string;
-  expectedIntegrity: string;
-  confirmed: boolean;
-}
-
-export async function installNpmPlugin(input: NpmPluginInstallInput, request: PluginRpcRequest): Promise<unknown> {
-  const packageName = input.packageName.trim();
-  const version = input.version.trim();
-  const expectedIntegrity = input.expectedIntegrity.trim();
-  if (!packageName || !version || !expectedIntegrity) throw new Error(t("plugins.install.npmRequirements"));
-  if (!input.confirmed) throw new Error(t("plugins.install.confirmRequired"));
-  return await request("pluginV2.install", {
-    sourceType: "npm",
-    packageName,
-    version,
-    expectedIntegrity,
-    confirmSource: true,
-    confirmPermissions: true
-  });
-}
-
-const HIGH_RISK_PERMISSIONS = [
-  "process.spawn",
-  "file.write",
-  "computer.use",
-  "remote.invoke",
-  "worktree.write",
-  "env.read"
-];
-
-export function highRiskPermissions(plugin: Pick<PluginRecordView, "manifest">) {
-  return plugin.manifest.permissions.filter((p) => HIGH_RISK_PERMISSIONS.includes(p.permission));
-}
-
-/** 返回 null 表示无需额外确认；否则文案必须包含清单中的真实命令、目录或环境变量。 */
-export function buildEnableConfirmation(plugin: Pick<PluginRecordView, "manifest">): string | null {
-  const risky = highRiskPermissions(plugin);
-  if (risky.length === 0) return null;
-  return `${t("plugins.enable.confirm")}\n\n${plugin.manifest.permissions.map((p) =>
-    `${p.permission}: ${[p.commands?.join(" "), p.paths?.join(", "), p.hosts?.join(", "), p.envKeys?.join(", ")].filter(Boolean).join(" | ")}`
-  ).join("\n")}`;
-}
-
-export async function setPluginEnabledWithConfirmation(
-  plugin: Pick<PluginRecordView, "id" | "manifest">,
-  enabled: boolean,
-  confirmRisk: (message: string) => boolean,
-  request: PluginRpcRequest
-): Promise<boolean> {
-  const confirmation = enabled ? buildEnableConfirmation(plugin) : null;
-  if (confirmation !== null && !confirmRisk(confirmation)) return false;
-  await request("pluginV2.setEnabled", {
-    pluginId: plugin.id,
-    enabled,
-    ...(confirmation !== null ? { approvePermissions: true } : {})
-  });
-  return true;
-}
-
-export function legacyPluginId(plugin: Pick<PluginRecordView, "manifest">): string | undefined {
-  const id = plugin.manifest.metadata?.legacyPluginId;
-  return typeof id === "string" && id.length > 0 ? id : undefined;
-}
-
-export async function removePluginWithConfirmation(
-  plugin: Pick<PluginRecordView, "id" | "name" | "manifest">,
-  confirmRemoval: (message: string) => boolean,
-  request: PluginRpcRequest
-): Promise<boolean> {
-  if (!confirmRemoval(t("plugins.uninstall.confirm", { name: plugin.name }))) return false;
-  const legacy = legacyPluginId(plugin);
-  if (legacy) {
-    await request("plugin.uninstall", { pluginId: legacy });
-  } else {
-    await request("pluginV2.uninstall", { pluginId: plugin.id, deleteFiles: false });
-  }
-  return true;
-}
 
 export function PluginStatusBadge({ plugin }: { plugin: Pick<PluginRecordView, "status" | "runtimeState"> }) {
   return (
@@ -162,9 +65,9 @@ export function PluginConflictNote({ conflicts }: { conflicts: PluginConflict[] 
 }
 
 /** 不兼容/未信任项不能通过普通开关强行启用；运行时错误才显示重启。 */
-export function canRestartPlugin(plugin: Pick<PluginRecordView, "enabled" | "runtime" | "compatibility">): boolean {
+export function canRestartPlugin(plugin: Pick<PluginRecordView, "enabled" | "runtime" | "compatibility"> & Partial<Pick<PluginRecordView, "kinds">>): boolean {
   return plugin.enabled
-    && plugin.runtime !== "declarative"
+    && (plugin.runtime !== "declarative" || !!plugin.kinds?.includes("mcp-server"))
     && plugin.compatibility.status !== "incompatible"
     && plugin.compatibility.status !== "partial";
 }
@@ -196,23 +99,23 @@ const KIND_LABEL: Record<string, string> = {
 
 /** 统一插件中心：扫描、来源信任、冲突优先级、Skill 固定和权限诊断。 */
 export function PluginCenter() {
+  const { ask, confirmation } = usePluginConfirmation();
   useI18n();
   const { connected } = useSettings();
   const [data, setData] = useState<PluginListResult>({ plugins: [], conflicts: [] });
+  const [installOpen, setInstallOpen] = useState(false);
+  const installPanelId = React.useId();
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
+  const [scanId, setScanId] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const active = useRef(false);
   const generation = useRef(0);
   const [sourcePath, setSourcePath] = useState("");
-  const [npmName, setNpmName] = useState("");
-  const [npmVersion, setNpmVersion] = useState("");
-  const [npmIntegrity, setNpmIntegrity] = useState("");
   const [confirmLocal, setConfirmLocal] = useState(false);
-  const [confirmNpm, setConfirmNpm] = useState(false);
   const busy = loading || acting;
 
 
@@ -223,6 +126,9 @@ export function PluginCenter() {
     try {
       const result = await daemonRpc.request<PluginListResult>("pluginV2.list", {});
       if (generation.current !== request) return;
+      if (!Array.isArray(result?.plugins) || !Array.isArray(result.conflicts)) {
+        throw new Error(t("plugins.invalidList"));
+      }
       setData(result);
       setSelectedId((current) => current && result.plugins.some((p) => p.id === current) ? current : result.plugins[0]?.id ?? null);
     } catch (error) {
@@ -249,7 +155,8 @@ export function PluginCenter() {
 
   const visible = useMemo(() => data.plugins.filter((plugin) => {
     if (query && !`${plugin.name} ${plugin.manifestId} ${plugin.description} ${plugin.source.root ?? ""}`.toLowerCase().includes(query.toLowerCase())) return false;
-    if (filter === "attention") return !plugin.enabled && (Boolean(plugin.projectPath) || plugin.compatibility.status === "incompatible" || plugin.diagnostics.length > 0);
+    if (filter === "attention") return plugin.runtimeState?.status === "error" || !!plugin.runtimeState?.lastError ||
+      !plugin.trusted || ["incompatible", "partial"].includes(plugin.compatibility.status) || plugin.diagnostics.some(d => d.severity !== "info");
     if (filter === "skill") return plugin.manifest.kinds.includes("skill");
     if (filter === "mcp") return plugin.manifest.kinds.includes("mcp-server");
     if (filter === "provider") return plugin.manifest.kinds.includes("model-provider");
@@ -277,6 +184,7 @@ export function PluginCenter() {
       if (success) setMessage({ tone: "ok", text: success });
       await load();
     } catch (error) {
+      await load().catch(() => undefined);
       setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) });
     } finally { active.current = false; setActing(false); }
   };
@@ -284,20 +192,27 @@ export function PluginCenter() {
   const toggle = (plugin: PluginRecordView, enabled: boolean) => run(async () => {
     const legacy = legacyPluginId(plugin);
     if (legacy) await requestRpc("plugin.toggle", { pluginId: legacy, enabled });
-    else return setPluginEnabledWithConfirmation(plugin, enabled, (message) => window.confirm(message), requestRpc);
+    else return setPluginEnabledWithConfirmation(plugin, enabled, ask, requestRpc);
   });
 
   const scan = () => run(async () => {
-    await daemonRpc.request("pluginV2.scan", {});
+    const id = crypto.randomUUID();
+    setScanId(id);
+    try {
+      const scan = await daemonRpc.request<{ canceled?: boolean; diagnostics?: { severity: string; message: string }[] }>("pluginV2.scan", { scanId: id });
+      const failure = scan.diagnostics?.find(d => d.severity === "error");
+      if (scan.canceled) setMessage({ tone: "ok", text: t("plugins.scan.canceled") });
+      else if (failure) throw new Error(failure.message);
+    } finally { setScanId(null); }
   });
 
   const confirmTrust = (plugin: PluginRecordView) => run(async () => {
-    if (!plugin.projectPath || !window.confirm(t("plugins.trust.confirm", { name: plugin.name, path: plugin.projectPath }))) return false;
+    if (!plugin.projectPath || await ask(t("plugins.trust.confirm", { name: plugin.name, path: plugin.projectPath })) !== true) return false;
     await daemonRpc.request("pluginV2.trustProject", {
       projectPath: plugin.projectPath,
       trusted: true,
       confirmed: true,
-      pluginIds: [plugin.id]
+      pluginIds: [plugin.id], fingerprint: plugin.fingerprint
     });
   });
 
@@ -314,39 +229,34 @@ export function PluginCenter() {
     const result = await installLocalPlugin({ sourceType, sourcePath, confirmed: confirmLocal }, requestRpc);
     setSourcePath("");
     setConfirmLocal(false);
-    if (result.scanned?.[0]) setSelectedId(result.scanned[0].id);
-  }, t("plugins.install.installed"));
-
-  const installNpm = () => run(async () => {
-    await installNpmPlugin({
-      packageName: npmName,
-      version: npmVersion,
-      expectedIntegrity: npmIntegrity,
-      confirmed: confirmNpm
-    }, requestRpc);
-    setNpmName(""); setNpmVersion(""); setNpmIntegrity(""); setConfirmNpm(false);
+    setSelectedId(installedRecord(result).id);
   }, t("plugins.install.installed"));
 
   const updatePath = (value: string) => { setSourcePath(value); setConfirmLocal(false); };
   const localKind = /\.zip$/iu.test(sourcePath.trim()) ? "zip" : "folder";
 
   return (
-    <Card
+    <>{confirmation}
+    <Card plain
       title={t("plugins.center.title")}
       right={
-        <div className="flex items-center gap-1.5">
-          <Button onClick={() => void scan()} disabled={!connected || busy} busy={acting}>
-            <Search size={13} />{t("plugins.scan")}
-          </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {scanId ? <Button disabled={!connected} onClick={() => void daemonRpc.request("pluginV2.cancelScan", { scanId })
+            .catch(error => setMessage({ tone: "err", text: String(error) }))}>{t("plugins.scan.cancel")}</Button>
+            : <Button onClick={() => void scan()} disabled={!connected || busy}>
+                <Search size={13} />{t("plugins.scan")}
+              </Button>}
           <Button onClick={() => { setMessage(null); void load(); }} disabled={!connected || busy} title={t("common.refresh")}>
             <RefreshCw size={13} />
           </Button>
+          <Button variant="primary" expanded={installOpen} controls={installPanelId}
+            onClick={() => setInstallOpen(open => !open)}><Plus size={15} />{t("plugins.install.open")}</Button>
         </div>
       }
     >
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="min-w-48 flex-1"><TextInput value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("plugins.searchPlaceholder")} /></div>
-        <Select value={filter} onChange={(value) => setFilter(value as Filter)} options={[
+        <div className="min-w-0 flex-1 basis-48"><TextInput aria-label={t("plugins.searchPlaceholder")} value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("plugins.searchPlaceholder")} /></div>
+        <Select label={t("plugins.center.title")} value={filter} onChange={(value) => setFilter(value as Filter)} options={[
           ["all", t("plugins.filter.all")],
           ["attention", t("plugins.filter.attention")],
           ["skill", "Skill"],
@@ -358,11 +268,11 @@ export function PluginCenter() {
 
       <PluginConflictNote conflicts={data.conflicts} />
 
-      <details className="mb-4 rounded-lg bg-subtle/60 p-3 text-xs">
-        <summary className="cursor-pointer font-medium text-fg">{t("plugins.install.title")}</summary>
+      <div id={installPanelId} hidden={!installOpen} className="settings-panel mb-4 text-xs">
+        <strong>{t("plugins.install.title")}</strong>
         <div className="mt-2 grid gap-2">
           <div className="flex flex-wrap gap-2">
-            <div className="min-w-56 flex-1"><TextInput value={sourcePath} disabled={acting} onChange={(e) => updatePath(e.target.value)} placeholder={t("plugins.install.localPath")} /></div>
+            <div className="min-w-0 flex-1 basis-56"><TextInput value={sourcePath} disabled={acting} onChange={(e) => updatePath(e.target.value)} placeholder={t("plugins.install.localPath")} /></div>
             <Button disabled={acting} onClick={() => void pickedFolder()}><FolderOpen size={13} />{t("plugins.install.pickFolder")}</Button>
             <Button disabled={acting} onClick={() => void pickedZip()}><PackageOpen size={13} />{t("plugins.install.pickZip")}</Button>
           </div>
@@ -371,24 +281,24 @@ export function PluginCenter() {
             <Button disabled={!connected || busy || !confirmLocal || !sourcePath.trim()}
               onClick={() => void installLocal(localKind)}>{t(`plugins.install.${localKind}`)}</Button>
           </div>
-          <div className="grid gap-2 pt-3 md:grid-cols-3">
-            <TextInput value={npmName} disabled={acting} onChange={(e) => { setNpmName(e.target.value); setConfirmNpm(false); }} placeholder={t("plugins.install.npmName")} />
-            <TextInput value={npmVersion} disabled={acting} onChange={(e) => { setNpmVersion(e.target.value); setConfirmNpm(false); }} placeholder="1.0.0" />
-            <TextInput value={npmIntegrity} disabled={acting} onChange={(e) => { setNpmIntegrity(e.target.value); setConfirmNpm(false); }} placeholder="sha512-..." />
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-[11px] text-fg-muted"><input type="checkbox" checked={confirmNpm}
-              disabled={acting} onChange={(e) => setConfirmNpm(e.target.checked)} />{t("plugins.install.confirmSource")}</label>
-            <Button disabled={!connected || busy || !confirmNpm || !npmName.trim() || !npmVersion.trim() || !npmIntegrity.trim()}
-              onClick={() => void installNpm()}>{t("plugins.install.npm")}</Button>
-          </div>
-          <Note>{t("plugins.install.npmNote")}</Note>
+          <NpmInstallForm busy={!connected || busy} run={run} request={requestRpc} installed={id => {
+            setSelectedId(id);
+            setFilter("all");
+            setQuery("");
+            setInstallOpen(false);
+          }} />
         </div>
-      </details>
+      </div>
 
-      <div className="grid gap-5 lg:grid-cols-[minmax(240px,1fr)_minmax(260px,1.15fr)]">
-        <div className="max-h-[430px] overflow-auto">
-          {visible.length === 0 && <div className="py-4 text-xs text-fg-faint">{t(!connected ? "plugins.center.offline" : busy ? "plugins.center.loading" : "plugins.center.empty")}</div>}
+      {!selected ? (
+        <div role="status" className="settings-panel text-center text-[13px] text-fg-muted">
+          <div className="mx-auto grid max-w-sm justify-items-center gap-3 py-10">
+            <Puzzle size={30} strokeWidth={1.5} aria-hidden />
+            {t(!connected ? "plugins.center.offline" : busy ? "plugins.center.loading" : "plugins.center.empty")}
+          </div>
+        </div>
+      ) : <div className="settings-plugin-layout">
+        <div className="settings-plugin-list settings-panel">
           {visible.map((plugin) => (
             <div key={plugin.id} className={`flex w-full items-center gap-2 rounded-lg p-2 hover:bg-hover ${selected?.id === plugin.id ? "bg-active" : ""}`}>
               <button type="button" aria-pressed={selected?.id === plugin.id} onClick={() => setSelectedId(plugin.id)}
@@ -397,7 +307,7 @@ export function PluginCenter() {
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5 text-xs font-medium text-fg">
                     <span className="truncate">{plugin.name}</span>
-                    <span className="shrink-0 rounded bg-subtle px-1 py-0.5 text-[9px] text-fg-muted">{plugin.manifest.kinds.map((k) => KIND_LABEL[k] ?? k).join("/")}</span>
+                    <span className="max-w-[48%] truncate rounded bg-subtle px-1 py-0.5 text-[9px] text-fg-muted">{plugin.manifest.kinds.map((k) => KIND_LABEL[k] ?? k).join("/")}</span>
                   </span>
                   <span className="mt-0.5 block truncate text-[10.5px] text-fg-faint">{plugin.source.root ?? plugin.source.packageName ?? plugin.id}</span>
                   {plugin.projectPath && !plugin.trusted && <span className="mt-1 flex items-center gap-1 text-[10px] text-amber"><AlertTriangle size={10} />{t("plugins.untrusted")}</span>}
@@ -414,83 +324,91 @@ export function PluginCenter() {
           ))}
         </div>
 
-        <div className="py-1">
-          {!selected ? <div className="text-xs text-fg-faint">{t("plugins.selectHint")}</div> : (
-            <>
-              <div className="mb-2 flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-sm font-semibold text-fg">{selected.name} <span className="text-[10px] font-normal text-fg-faint">v{selected.version}</span></div>
-                  <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">{selected.description || t("plugins.noDescription")}</div>
-                </div>
-                <PluginStatusBadge plugin={selected} />
-              </div>
-              <PluginRuntimeError plugin={selected} />
+        <div className="settings-panel">
+          <div className="mb-2 flex items-start justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-fg">{selected.name} <span className="text-[10px] font-normal text-fg-faint">v{selected.version}</span></div>
+              <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">{selected.description || t("plugins.noDescription")}</div>
+            </div>
+            <PluginStatusBadge plugin={selected} />
+          </div>
+          <PluginRuntimeError plugin={selected} />
+          {selected.runtimeState?.toolIds?.map(id => <code className="block select-text break-all text-xs" key={id}>{id}</code>)}
 
-              <Row label={t("plugins.source")} desc={selected.source.root ?? selected.source.url ?? selected.source.packageName} />
-              {selected.projectPath && (
-                <Row label={t("plugins.projectTrust")} desc={selected.projectPath}>
-                  {selected.trusted ? <ShieldCheck size={15} className="text-green" /> : (
-                    <Button disabled={!connected || busy} onClick={() => void confirmTrust(selected)}>{t("plugins.trustAndReview")}</Button>
-                  )}
-                </Row>
+          <Row label={t("plugins.source")} desc={selected.source.root ?? selected.source.url ?? selected.source.packageName} />
+          {selected.projectPath && (
+            <Row label={t("plugins.projectTrust")} desc={selected.projectPath}>
+              {selected.trusted ? <ShieldCheck size={15} className="text-green" /> : (
+                <Button disabled={!connected || busy} onClick={() => void confirmTrust(selected)}>{t("plugins.trustAndReview")}</Button>
               )}
-              {!legacyPluginId(selected) && <Row label={t("plugins.priority")} desc={t("plugins.priorityDesc")}>
-                <TextInput
-                  type="number"
-                  className="w-24"
-                  defaultValue={selected.priority}
-                  disabled={!connected || busy}
-                  aria-label={t("plugins.priority")}
-                  key={`${selected.id}:${selected.priority}`}
-                  onBlur={(event) => {
-                    const field = event.currentTarget;
-                    const next = Number(field.value);
-                    if (!field.value.trim() || !Number.isSafeInteger(next)) { field.value = String(selected.priority); return; }
-                    if (next !== selected.priority) {
-                      field.value = String(selected.priority);
-                      void setPriority(selected, next);
-                    }
-                  }}
-                />
-              </Row>}
-              {selected.manifest.kinds.includes("skill") && (
-                <Row label={t("plugins.pinSkill")} desc={t("plugins.pinSkillDesc")}>
-                  <Switch
-                    checked={selected.pinnedSkills.includes(String(selected.manifest.metadata.skillName ?? selected.name))}
-                    disabled={!connected || busy || !selected.enabled}
-                    label={t("plugins.pinSkill")}
-                    onChange={(pinned) => void togglePinned(selected, pinned)}
-                  />
-                </Row>
-              )}
-              {selected.enabled && selected.manifest.panel && (
-                <div className="mt-3"><PluginPanelFrame plugin={selected} /></div>
-              )}
-              <Row
-                label={t("plugins.permissions")}
-                desc={selected.manifest.permissions.length
-                  ? selected.manifest.permissions.map((p) => `${p.permission}${p.commands?.length ? `: ${p.commands.join(" ")}` : ""}${p.paths?.length ? `: ${p.paths.join(",")}` : ""}${p.hosts?.length ? `: ${p.hosts.join(",")}` : ""}`).join("\n")
-                  : t("plugins.noPermissions")}
-              />
-              {!selected.enabled && highRiskPermissions(selected).length > 0 && (
-                <div className="mt-2"><Button disabled={!connected || busy || (!selected.trusted && Boolean(selected.projectPath)) || selected.compatibility.status === "incompatible"} onClick={() => void toggle(selected, true)}>{t("plugins.enable.reviewAndApprove")}</Button></div>
-              )}
-              <PluginDiagnosticNotes plugin={selected} />
-              <div className="mt-2 flex flex-wrap gap-2">
-                {canRestartPlugin(selected) && <Button disabled={!connected || busy} onClick={() => void run(() => daemonRpc.request("pluginV2.restart", { pluginId: selected.id }))}>{t("plugins.restart")}</Button>}
-                <Button disabled={!connected || busy} onClick={() => void run(
-                  () => exportPluginDiagnostics(selected.id, requestRpc),
-                  t("plugins.diagnostics.exported")
-                )}>{t("plugins.diagnostics.export")}</Button>
-                <Button variant="danger" disabled={!connected || busy} onClick={() =>
-                  void run(() => removePluginWithConfirmation(selected, (text) => window.confirm(text), requestRpc), t("plugins.uninstalled"))
-                }><Trash2 size={13} />{t("plugins.uninstall")}</Button>
-              </div>
-            </>
+            </Row>
           )}
+          {!legacyPluginId(selected) && <Row label={t("plugins.priority")} desc={t("plugins.priorityDesc")}>
+            <TextInput
+              type="number"
+              className="w-24"
+              defaultValue={selected.priority}
+              disabled={!connected || busy}
+              aria-label={t("plugins.priority")}
+              key={`${selected.id}:${selected.priority}`}
+              onBlur={(event) => {
+                const field = event.currentTarget;
+                const next = Number(field.value);
+                if (!field.value.trim() || !Number.isSafeInteger(next)) { field.value = String(selected.priority); return; }
+                if (next !== selected.priority) {
+                  field.value = String(selected.priority);
+                  void setPriority(selected, next);
+                }
+              }}
+            />
+          </Row>}
+          {selected.manifest.kinds.includes("skill") && (
+            <Row label={t("plugins.pinSkill")} desc={t("plugins.pinSkillDesc")}>
+              <Switch
+                checked={selected.pinnedSkills.includes(String(selected.manifest.metadata.skillName ?? selected.name))}
+                disabled={!connected || busy || !selected.enabled}
+                label={t("plugins.pinSkill")}
+                onChange={(pinned) => void togglePinned(selected, pinned)}
+              />
+            </Row>
+          )}
+          {selected.enabled && selected.manifest.panel && (
+            <div className="mt-3"><PluginPanelFrame plugin={selected} /></div>
+          )}
+          {["node-child", "mcp-stdio"].includes(selected.runtime) && (
+            <Row label={t("plugins.isolation")} desc={t("plugins.isolation.desc")} />
+          )}
+          <Row label={t("plugins.permissions")} desc={selected.manifest.permissions.length
+            ? t("plugins.permission.help") : t("plugins.noPermissions")} />
+          {selected.manifest.permissions.map(permission => {
+            const grant = selected.permissions.find(g => g.permission === permission.permission &&
+              g.manifestFingerprint === selected.fingerprint);
+            const allowed = grant?.decision === "allow";
+            const status = allowed ? "allowed" : grant?.decision === "deny" ? "denied" : "pending";
+            return <Row key={permission.permission} label={permissionText(permission)}
+              desc={t("plugins.permission." + status) + (allowed ? " · " + grant.scope : "")}>
+              <Button disabled={!connected || busy || !selected.trusted} onClick={() => void run(() =>
+                decidePluginPermission(selected, permission, allowed ? "deny" : "allow", ask, requestRpc)
+              )}>{t(allowed ? "plugins.permission.revoke" : "plugins.permission.grant")}</Button>
+            </Row>;
+          })}
+          {!selected.enabled && highRiskPermissions(selected).length > 0 && (
+            <div className="mt-2"><Button disabled={!connected || busy || (!selected.trusted && Boolean(selected.projectPath)) || selected.compatibility.status === "incompatible"} onClick={() => void toggle(selected, true)}>{t("plugins.enable.reviewAndApprove")}</Button></div>
+          )}
+          <PluginDiagnosticNotes plugin={selected} />
+          <div className="mt-2 flex flex-wrap gap-2">
+            {canRestartPlugin(selected) && <Button disabled={!connected || busy} onClick={() => void run(() => daemonRpc.request("pluginV2.restart", { pluginId: selected.id }))}>{t("plugins.restart")}</Button>}
+            <Button disabled={!connected || busy} onClick={() => void run(
+              () => exportPluginDiagnostics(selected.id, requestRpc),
+              t("plugins.diagnostics.exported")
+            )}>{t("plugins.diagnostics.export")}</Button>
+            <Button variant="danger" disabled={!connected || busy} onClick={() =>
+              void run(() => removePluginWithConfirmation(selected, ask, requestRpc), t("plugins.uninstalled"))
+            }><Trash2 size={13} />{t("plugins.uninstall")}</Button>
+          </div>
         </div>
-      </div>
+      </div>}
       {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
-    </Card>
+    </Card></>
   );
 }

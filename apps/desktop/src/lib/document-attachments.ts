@@ -1,6 +1,6 @@
-import type { AttachmentInfo } from "@myagent/protocol-sdk";
+import { MAX_TASK_ATTACHMENTS, type AttachmentInfo } from "@myagent/protocol-sdk";
 
-export const MAX_COMPOSER_ATTACHMENTS = 4;
+export const MAX_COMPOSER_ATTACHMENTS = MAX_TASK_ATTACHMENTS;
 export const MAX_DOCUMENT_BYTES = 6 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 

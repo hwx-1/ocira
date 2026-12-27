@@ -1,3 +1,4 @@
+import { commandParams, remoteRequestTimeout, RpcError } from "@myagent/protocol-sdk";
 /**
  * 远控客户端（手机 / 另一台电脑）：经云中继与桌面宿主端到端加密通信。
  *
@@ -534,7 +535,7 @@ export class RemoteEngineClient {
       const entry = this.pending.get(String(msg.id))!;
       this.pending.delete(String(msg.id));
       clearTimeout(entry.timer);
-      if (msg.error) entry.reject(new Error(msg.error.message ?? "引擎调用失败"));
+      if (msg.error) entry.reject(RpcError.from(msg.error));
       else entry.resolve(msg.result);
       return;
     }
@@ -544,33 +545,44 @@ export class RemoteEngineClient {
   }
 
   public async request<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    params = commandParams(method, params, () => crypto.randomUUID());
+    const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.connected) {
-      return Promise.reject(new Error("尚未连接到桌面端"));
+      return Promise.reject(RpcError.transport("尚未连接到桌面端", requestId, false));
     }
     const id = crypto.randomUUID();
     const plaintext = JSON.stringify({ jsonrpc: "2.0", id, method, params });
     let payload: string;
-    if (this.protocol === 2) {
-      const session = this.session;
-      const frame = session ? await session.seal(new TextEncoder().encode(plaintext), "text") : null;
-      if (!frame) return Promise.reject(new Error("握手尚未完成"));
-      const { frameEnvelope } = await import("./remote-e2ee");
-      payload = frameEnvelope(frame);
-    } else {
-      const key = this.key;
-      if (!key) return Promise.reject(new Error("配对密钥缺失"));
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
-      payload = JSON.stringify({ v: 1, iv: toBase64Url(iv), ct: toBase64Url(new Uint8Array(ct)) });
+    try {
+      if (this.protocol === 2) {
+        const session = this.session;
+        const frame = session ? await session.seal(new TextEncoder().encode(plaintext), "text") : null;
+        if (!frame) return Promise.reject(RpcError.transport("握手尚未完成", requestId, false));
+        const { frameEnvelope } = await import("./remote-e2ee");
+        payload = frameEnvelope(frame);
+      } else {
+        const key = this.key;
+        if (!key) return Promise.reject(RpcError.transport("配对密钥缺失", requestId, false));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
+        payload = JSON.stringify({ v: 1, iv: toBase64Url(iv), ct: toBase64Url(new Uint8Array(ct)) });
+      }
+    } catch (error) {
+      throw RpcError.transport(String(error), requestId, false);
     }
+    if (ws !== this.ws || !this.connected) throw RpcError.transport("连接已切换", requestId, false);
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method} 超时`));
-      }, 60_000);
+        reject(RpcError.transport(`${method} 超时`, requestId));
+      }, remoteRequestTimeout(method, 60_000));
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
-      ws.send(payload);
+      try { ws.send(payload); } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(RpcError.transport(String(error), requestId, false));
+      }
     });
   }
 }

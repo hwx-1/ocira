@@ -8,6 +8,15 @@ export const chatTables = `
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS remote_chat_origins (
+        session_id TEXT PRIMARY KEY,
+        pairing_id TEXT NOT NULL,
+        project_path TEXT
+      );
+      CREATE TRIGGER IF NOT EXISTS drop_remote_chat_origin AFTER DELETE ON chat_sessions BEGIN
+        DELETE FROM remote_chat_origins WHERE session_id = OLD.id;
+      END;
+
       CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL,

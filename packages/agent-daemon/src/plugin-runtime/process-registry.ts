@@ -1,7 +1,12 @@
+import { resolvePluginEntry } from "./isolation.js";
+import { randomUUID } from "node:crypto";
+import type { PluginExecution } from "../tools/dynamic-registry.js";
+import type { HostCapabilities, Invocation } from "./host-capabilities.js";
+import type { ApprovalHandler } from "./broker.js";
 import path from "node:path";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { PluginProcessHost } from "./host.js";
-import { CapabilityBroker, type CapabilityRequest } from "./broker.js";
+import { CapabilityBroker, availableCapabilities } from "./broker.js";
 
 export interface RegisteredToolDescriptor {
   name: string;
@@ -13,7 +18,9 @@ interface ProcessEntry {
   host: PluginProcessHost;
   record: PluginRecordView;
   tools: RegisteredToolDescriptor[];
+  calls: Map<string, Invocation & { controller: AbortController }>;
   stopping?: boolean;
+  initialized?: boolean;
 }
 
 /**
@@ -24,7 +31,10 @@ export class PluginProcessRegistry {
   private entries = new Map<string, ProcessEntry>();
   private readonly broker: CapabilityBroker;
 
-  constructor() {
+  constructor(
+    private readonly invalidated?: (id: string, reason: string) => void,
+    private readonly publish?: (record: PluginRecordView, tools: RegisteredToolDescriptor[]) => void
+  ) {
     this.broker = new CapabilityBroker(
       async (request) => {
         if (!this.approvalHandler) return false;
@@ -50,40 +60,54 @@ export class PluginProcessRegistry {
   }) => void;
 
   /** 由 ws-server 注入真实人工审批；未注入时默认拒绝。 */
-  public approvalHandler?: (request: {
-    pluginId: string;
-    permission: string;
-    summary: string;
-    params?: Record<string, unknown>;
-  }) => Promise<boolean>;
+  public approvalHandler?: ApprovalHandler;
+  public capabilities?: HostCapabilities;
 
-  public async start(record: PluginRecordView, options: { nodeArgs?: string[]; nodePermissionArgs?: string[] } = {}): Promise<{ host: PluginProcessHost; tools: RegisteredToolDescriptor[] }> {
+  private invalidate(entry: ProcessEntry) {
+    for (const call of entry.calls.values()) call.controller.abort();
+    entry.calls.clear();
+    this.broker.clear(entry.record.id);
+    this.capabilities?.clear(entry.record.id);
+  }
+
+  public async start(record: PluginRecordView): Promise<{ host: PluginProcessHost; tools: RegisteredToolDescriptor[] }> {
     await this.stop(record.id);
-    const directory = record.source.root ?? path.dirname(record.source.manifestPath ?? "");
-    const entry = record.manifest.entry
-      ? (path.isAbsolute(record.manifest.entry) ? record.manifest.entry : path.resolve(directory, record.manifest.entry))
-      : "";
-    if (!entry) throw new Error("插件缺少运行入口");
-    const host = new PluginProcessHost({
+    const directory = record.source.root ?? (record.source.manifestPath ? path.dirname(record.source.manifestPath) : "");
+    const entry = resolvePluginEntry(directory, record.manifest.entry);
+    const currentRecord = () => this.records ? this.records.get(record.id) : record;
+    const valid = (current?: PluginRecordView) => !!current?.enabled && current.trusted && current.fingerprint === record.fingerprint;
+    const host: PluginProcessHost = new PluginProcessHost({
       pluginId: record.id,
+      capabilities: availableCapabilities(record.manifest, this.capabilities),
       manifest: record.manifest,
       entry,
-      cwd: directory,
-      ...(options.nodeArgs ? { nodeArgs: options.nodeArgs } : {}),
-      ...(options.nodePermissionArgs ? { nodePermissionArgs: options.nodePermissionArgs } : {}),
       adapter: {
         onCapability: async (request) => {
-          if (!request.method.startsWith("capability.")) throw new Error("UNAUTHORIZED: 非法能力请求");
-          const capability = request.method.slice("capability.".length) as CapabilityRequest["method"];
           // 每次读取最新登记授权；权限指纹变化后旧 plugin-version 授权由 broker 判定失效。
-          const current = this.records?.get(record.id) ?? record;
+          const current = currentRecord();
+          if (!current || !valid(current)) throw new Error("UNAUTHORIZED: 插件已停用或授权失效");
+          const entry = this.entries.get(record.id);
+          const invocation = request.correlationId ? entry?.calls.get(request.correlationId) : undefined;
+          if (entry?.host !== host || (request.correlationId !== undefined && !invocation)) {
+            throw new Error("UNAUTHORIZED: 调用已结束或关联标识无效");
+          }
+          invocation?.abortSignal.throwIfAborted();
           return this.broker.request({
+            host: this.capabilities,
+            invocation,
             pluginId: record.id,
             manifest: current.manifest,
             grants: current.permissions,
-            projectRoots: current.projectPath ? [current.projectPath] : []
+            fingerprint: current.fingerprint,
+            pluginRoot: directory,
+            current: () => {
+              const latest = currentRecord();
+              return !invocation?.abortSignal.aborted && valid(latest) && this.entries.get(record.id)?.host === host &&
+                JSON.stringify(latest?.permissions) === JSON.stringify(current.permissions);
+            },
+            projectRoots: [current.projectPath, current.source.projectPath].filter((root): root is string => !!root)
           }, {
-            method: capability,
+            method: request.method,
             params: request.params && typeof request.params === "object"
               ? request.params as Record<string, unknown>
               : undefined
@@ -92,31 +116,47 @@ export class PluginProcessRegistry {
         onRegister: async (request) => {
           const params = request.params as { tools?: RegisteredToolDescriptor[] } | undefined;
           if (!Array.isArray(params?.tools)) throw new Error("REGISTER_INVALID: 仅支持 tools 数组");
-          const tools = params.tools.filter((tool) => tool && typeof tool.name === "string" && tool.name.length <= 128);
           const entry = this.entries.get(record.id);
-          if (entry) entry.tools = tools;
-          return { registered: tools.length };
+          if (!entry || entry.host !== host || !valid(currentRecord())) throw new Error("REGISTER_INVALID: 插件实例已失效");
+          if (params.tools.some(tool => !tool || typeof tool.name !== "string" || !tool.name.trim() || tool.name.length > 128)) {
+            throw new Error("REGISTER_INVALID: 工具名无效");
+          }
+          // During hello retain the offered list for initial discovery. Later
+          // updates must commit to the host catalog before acknowledging them.
+          if (entry.initialized) {
+            if (!this.publish) throw new Error("UNAVAILABLE: 当前宿主未接入动态注册");
+            this.publish(record, params.tools);
+          }
+          entry.tools = params.tools;
+          return { registered: params.tools.length };
         },
         onExit: () => {
           const entry = this.entries.get(record.id);
-          if (entry) entry.tools = [];
+          if (!entry || entry.host !== host) return;
+          this.invalidate(entry);
+          entry.tools = [];
           if (entry?.stopping) return;
-          this.onUnexpectedExit?.(record.id, host.snapshot().lastError ?? `插件进程退出 (${host.snapshot().lastExitCode ?? "unknown"})`);
+          const reason = host.snapshot().lastError ?? `插件进程退出 (${host.snapshot().lastExitCode ?? "unknown"})`;
+          this.invalidated?.(record.id, reason);
+          this.onUnexpectedExit?.(record.id, reason);
         }
       }
     });
-    await host.start();
-    this.entries.set(record.id, { host, record, tools: [] });
-    let tools: RegisteredToolDescriptor[] = [];
+    this.entries.set(record.id, { host, record, tools: [], calls: new Map() });
+    try { await host.start(); }
+    catch (error) { await this.stop(record.id); throw error; }
+    let tools = this.entries.get(record.id)?.tools ?? [];
     try {
       const result = await host.call("plugin.tools.list", {}, 10_000) as { tools?: RegisteredToolDescriptor[] } | undefined;
       if (Array.isArray(result?.tools)) tools = result.tools;
     } catch {
       // 没有实现工具列表的纯事件/内核扩展仍可运行；不能把未知方法当成启动失败。
-      tools = [];
     }
     const registered = this.entries.get(record.id);
-    if (registered) registered.tools = tools;
+    if (registered) {
+      registered.tools = tools;
+      registered.initialized = true;
+    }
     return { host, tools };
   }
 
@@ -128,6 +168,7 @@ export class PluginProcessRegistry {
     const entry = this.entries.get(pluginId);
     if (!entry) return;
     entry.stopping = true;
+    this.invalidate(entry);
     this.entries.delete(pluginId);
     await entry.host.stop();
   }
@@ -144,10 +185,22 @@ export class PluginProcessRegistry {
     }));
   }
 
-  public async callTool(pluginId: string, name: string, args: unknown, taskId?: string): Promise<unknown> {
+  public async callTool(pluginId: string, name: string, args: unknown, taskId?: string, execution: PluginExecution = {}): Promise<unknown> {
     const entry = this.entries.get(pluginId);
     if (!entry) throw new Error("插件未运行或已停用");
-    return entry.host.call("plugin.tool.call", { name, args, taskId }, 60_000);
+    execution.abortSignal?.throwIfAborted();
+    if (!taskId) return entry.host.call("plugin.tool.call", { name, args }, 60_000);
+    // An opaque, single-call token is meaningful only inside this process generation.
+    const correlationId = randomUUID();
+    const controller = new AbortController();
+    const abortSignal = execution.abortSignal ? AbortSignal.any([execution.abortSignal, controller.signal]) : controller.signal;
+    entry.calls.set(correlationId, { ...execution, taskId, controller, abortSignal });
+    try {
+      return await entry.host.call("plugin.tool.call", { name, args, taskId }, 60_000, correlationId, abortSignal);
+    } finally {
+      entry.calls.delete(correlationId);
+      controller.abort();
+    }
   }
 
   public async shutdown(): Promise<void> {

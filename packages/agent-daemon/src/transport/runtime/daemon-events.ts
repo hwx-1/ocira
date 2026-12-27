@@ -1,3 +1,4 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { WebSocket } from "ws";
 import { daemonConfig } from "../../config.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -88,7 +89,7 @@ export class DaemonEvents {
     this.emit(outbound);
     // 手机不在线时由宿主直接推一次（在线时手机自己弹本地通知，避免重复）
     const eventType = String(event.type ?? "");
-    if ((eventType === "approval.required" && !(event.payload as { externalOutput?: boolean } | undefined)?.externalOutput)
+    if ((eventType === "approval.required" && !event.desktopOnly && !(event.payload as { externalOutput?: boolean } | undefined)?.externalOutput)
       || eventType === "plan.review_required" || eventType === "task.finished") {
       void remoteManager.notifyEvent(event);
     }
@@ -121,14 +122,21 @@ export class DaemonEvents {
     const type = String(event.type ?? "");
     const terminalId = String(event.terminalId ?? "");
     const terminalEvent = type === "terminal.output" || type === "terminal.exit";
+    let projection: Record<string, unknown> | undefined | null = null;
     for (const client of this.services.connections.clients) {
       if (client.readyState !== WebSocket.OPEN || !this.services.connections.isAuthed(client)) continue;
       const pairingId = this.services.connections.remotePairingIds.get(client);
+      const desktopComputer = type === "computer.action" || type === "approval.required" &&
+        event.desktopOnly && String(event.actionType).startsWith("computer.");
+      if (desktopComputer && (pairingId || !this.services.connections.isStdio(client))) continue;
       if (pairingId) {
-        if (type === "task.artifact_created" || (type === "approval.required" && (event.payload as { externalOutput?: boolean } | undefined)?.externalOutput)) continue;
+        if (projection === null) projection = new RemotePolicy().event(event);
+        if (!projection) continue;
         // 远控只收到自己 attach 的终端输出，其他终端内容不外泄
         if (terminalEvent && !this.services.terminal.remoteTerminals.get(client)?.has(terminalId)) continue;
-        remoteStream.deliver(pairingId, client, payload, seq);
+        const frame = projection === event ? payload :
+          JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: projection });
+        remoteStream.deliver(pairingId, client, frame, seq, typeof event.taskId === "string" ? event.taskId : undefined);
         continue;
       }
       client.send(payload);

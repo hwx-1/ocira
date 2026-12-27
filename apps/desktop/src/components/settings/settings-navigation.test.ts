@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { findSettings, moveSetting, resolveSettingRoute } from "./settings-navigation";
-import { settingAliases } from "./settings-shell-i18n";
+import { settingAliases, settingDestination } from "./settings-shell-i18n";
 
 const registry = [
   { id: "general", label: "常规", aliases: settingAliases("general") },
@@ -23,6 +23,25 @@ describe("settings routing and search", () => {
     expect(findSettings(registry, "ＤＡＲＫ mode")[0]).toBe("appearance");
     expect(findSettings(registry, "memory 置顶")[0]).toBe("personalization");
     expect(findSettings(registry, "配置 JSON")[0]).toBe("configuration");
+  });
+  it.each([
+    ["终端", "general", "files"],
+    ["网站访问权限", "browser", "permissions"],
+    [" ＤＩＡＧＮＯＳＴＩＣＳ ", "configuration", "diagnostics"],
+    ["自定义配色", "appearance", "colors"],
+    ["词典", "voice", "dictionary"],
+    ["远程权限", "connection", "permissions"],
+    ["归档任务", "archivedChats", "tasks"],
+    ["按入口", "usage", "bySource"]
+  ])("opens the correct subpage for %s", (query, id, tab) => {
+    expect(findSettings([{ id, label: id, aliases: settingAliases(id) }], query)).toEqual([id]);
+    expect(settingDestination(id, query)?.tab).toBe(tab);
+    expect(settingDestination(id, "")).toBeUndefined();
+  });
+  it("keeps previous section names searchable", () => {
+    for (const [id, query] of [["general", "一般"], ["configuration", "构成"], ["profile", "使用简介"]]) {
+      expect(findSettings([{ id, label: id, aliases: settingAliases(id) }], query)).toEqual([id]);
+    }
   });
   it("rejects unknown external routes and bounds keyboard navigation", () => {
     const ids = ["general", "appearance", "import"] as const;

@@ -45,3 +45,13 @@ it("only reuses a session decision for matching task, arguments and server lifet
   expect(approve).toHaveBeenCalledTimes(4);
   expect(callTool).toHaveBeenCalledTimes(5);
 });
+
+it("revocation between review and execution takes effect before server teardown", async () => {
+  let active = true;
+  const { manager, callTool } = fixture(async () => { active = false; return true; });
+  const [tool] = await manager.startServer({ ...config, current: () => active });
+  await expect(manager.callTool(tool.qualifiedId, {})).rejects.toThrow("审批期间已变化");
+  await expect(manager.callTool(tool.qualifiedId, {})).rejects.toThrow("授权已失效");
+  expect(callTool).not.toHaveBeenCalled();
+  await manager.shutdown();
+});

@@ -17,7 +17,7 @@ export function composeBotPrompt(params: {
   bot: Pick<BotRow, "name" | "persona">;
   soul: string;
   memory: string;
-  skills?: Pick<BotSkillView, "id" | "content">[];
+  skills?: readonly Pick<BotSkillView, "id" | "content">[];
   memoryTopics?: (Pick<BotMemoryTopicView, "topic" | "title" | "summary"> & { excerpt?: string })[];
   memoryContext?: string;
   /** Live model routes take optional data separately. Legacy editor previews

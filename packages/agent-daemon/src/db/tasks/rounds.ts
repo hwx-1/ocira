@@ -9,9 +9,13 @@ export interface TaskRoundExecution {
   desktopOwner?: string;
   /** Clean user input for this round (without injected memory/directives/history). */
   rawPrompt?: string;
+  /** Retain invocation IDs only. Re-resolve permission and content on edit. */
+  skillIds?: string[];
+  summonedBotId?: string;
   /** Daemon-owned public message boundary, never derived from model output. */
   groupBeforeMessageId?: number;
   groupBoardMode?: boolean;
+  groupStepKind?: import("../groups/plans.js").GroupStepKind;
   disableDocumentOutput?: boolean;
   /** Persist the decision made before mixing in memory and history, including across queue recovery. */
   turnIntent?: TaskTurnIntent;

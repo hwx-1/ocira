@@ -53,6 +53,7 @@ export interface DesktopPrefs extends ThemePalette {
   sendShortcut: SendShortcut;
   /** 输入框显示当前任务上下文用量 */
   showContextUsage: boolean;
+  reduceMotion: boolean;
   showSuggestedPrompts: boolean;
   /** 项目外任务默认目录（空 = 独立任务目录） */
   defaultWorkspace: string;
@@ -100,6 +101,7 @@ export const DEFAULT_PREFS: DesktopPrefs = {
   terminalPosition: "bottom",
   sendShortcut: "enter",
   showContextUsage: false,
+  reduceMotion: false,
   showSuggestedPrompts: true,
   defaultWorkspace: "",
   petId: "codex",
@@ -289,7 +291,7 @@ export function normalizeDesktopPrefs(raw: unknown): DesktopPrefs {
   normalized.terminalPosition = choice(input.terminalPosition, ["bottom", "right"], DEFAULT_PREFS.terminalPosition);
   normalized.sendShortcut = choice(input.sendShortcut, ["enter", "modEnterMultiline", "modEnter"], DEFAULT_PREFS.sendShortcut);
   normalized.voiceMode = choice(input.voiceMode, ["hold", "toggle"], DEFAULT_PREFS.voiceMode);
-  for (const key of ["autoCheckUpdate", "showContextUsage", "showSuggestedPrompts", "petVisible"] as const) {
+  for (const key of ["autoCheckUpdate", "showContextUsage", "reduceMotion", "showSuggestedPrompts", "petVisible"] as const) {
     const value = input[key];
     if (typeof value === "boolean") normalized[key] = value;
   }
@@ -353,6 +355,7 @@ export function applyPrefs(prefs: DesktopPrefs) {
   const mode = resolveTheme(prefs.theme);
   const palette = themePalette(prefs, mode);
   root.dataset.theme = mode;
+  root.dataset.reduceMotion = String(prefs.reduceMotion);
   root.dataset.accent = palette.accent;
   root.dataset.pointerCursors = String(prefs.pointerCursors);
   root.dataset.translucentSidebar = String(palette.sidebarTranslucent);

@@ -35,10 +35,11 @@ function clock(time: number) {
   return new Date(time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function locationLabel({ x, y, direction, amount }: ApprovalItem["payload"]) {
-  if (typeof x === "number" && typeof y === "number") return " · (" + x + ", " + y + ")";
-  if (direction) return " · " + (direction === "down" ? "向下" : "向上") + " × " + (amount ?? 5);
-  return "";
+function locationLabel({ x, y, toX, toY, direction, amount }: ApprovalItem["payload"]) {
+  const point = typeof x === "number" && typeof y === "number" ? ` · (${x}, ${y})` : "";
+  const end = typeof toX === "number" && typeof toY === "number" ? ` → (${toX}, ${toY})` : "";
+  const scroll = direction ? ` · 向${{ up: "上", down: "下", left: "左", right: "右" }[direction]} × ${amount ?? 5}` : "";
+  return point + end + scroll;
 }
 
 /** 审批作为独立事实展示。不会因为某次点击与当前工具同名，就把另一条请求当作已批准。 */
@@ -55,7 +56,10 @@ export function ComputerApproval({ item }: { item: ApprovalItem }) {
     Number.isInteger(payload.durationMinutes) && Number(payload.durationMinutes) > 0 :
     actionType === "computer.type" ? typeof payload.text === "string" :
     actionType === "computer.keys" ? typeof payload.keys === "string" :
-    actionType === "computer.click" ? Number.isFinite(payload.x) && Number.isFinite(payload.y) :
+    actionType === "computer.activate" ? !!payload.bundleId && payload.bundleId === payload.frontApp :
+    actionType === "computer.wait" ? Number.isInteger(payload.ms) :
+    actionType === "computer.drag" ? [payload.x, payload.y, payload.toX, payload.toY].every(Number.isFinite) :
+    actionType === "computer.click" || actionType === "computer.move" ? Number.isFinite(payload.x) && Number.isFinite(payload.y) :
     actionType === "computer.scroll" ? !!payload.direction : actionLabels.has(actionType);
   const decided = useRef(false);
   const submit = async (approved: boolean) => {
@@ -81,12 +85,12 @@ export function ComputerApproval({ item }: { item: ApprovalItem }) {
         <>
           {reviewing && <div className="my-1 max-h-40 overflow-auto rounded-lg bg-subtle p-2 whitespace-pre-wrap break-all">
             {payload.reason && <div>原因：{payload.reason}</div>}
-            {actionType === "computer.click" && <div>{payload.button === "right" ? "右键" : "左键"}{payload.clicks === 2 ? "双击" : "单击"}</div>}
+            {actionType === "computer.click" && <div>{payload.button === "right" ? "右键" : payload.button === "middle" ? "中键" : "左键"}{payload.clicks === 3 ? "三击" : payload.clicks === 2 ? "双击" : "单击"}</div>}
             {typeof payload.text === "string" && <div>将输入：{payload.text}</div>}
             {typeof payload.keys === "string" && <div>按键：{payload.keys}</div>}
             {payload.command && <div>操作：{payload.command}</div>}
             {!payloadValid ? "缺少授权范围或操作内容，无法允许。" : session ?
-              "授权期间可连续访问，无需逐次确认。" : "仅允许本次操作。屏幕快照可能包含敏感信息。"}
+              "授权期间可连续访问，无需逐次确认。" : "仅允许本次操作。Ocira 可切回已批准的应用，快照可能包含敏感信息。"}
           </div>}
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <button type="button" className={smallButton} disabled={!!busy} onClick={() => void submit(false)}>

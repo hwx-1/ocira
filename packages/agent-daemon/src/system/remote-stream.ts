@@ -24,6 +24,8 @@ interface Subscription {
   lastSentSeq: number;
   paused: boolean;
   gapTo: number;
+  withheldTo: number;
+  unacked: number[];
 }
 
 export interface StreamSink {
@@ -68,7 +70,7 @@ class RemoteStreamRegistry {
       lastAckedSeq: headSeq,
       lastSentSeq: headSeq,
       paused: false,
-      gapTo: 0
+      gapTo: 0, withheldTo: 0, unacked: []
     };
     this.byToken.set(streamToken, subscription);
     this.byPairing.set(pairingId, subscription);
@@ -88,7 +90,9 @@ class RemoteStreamRegistry {
     if (!this.verifyToken(streamToken, subscription)) return null;
     if (!Number.isSafeInteger(lastSeq) || lastSeq < 0) return null;
     subscription.lastAckedSeq = Math.min(headSeq, Math.max(subscription.lastAckedSeq, lastSeq));
-    subscription.lastSentSeq = Math.max(subscription.lastSentSeq, subscription.lastAckedSeq);
+    subscription.lastSentSeq = headSeq;
+    subscription.unacked = [];
+    subscription.withheldTo = headSeq;
     subscription.paused = false;
     subscription.gapTo = 0;
     return {
@@ -100,11 +104,14 @@ class RemoteStreamRegistry {
     };
   }
 
-  public ack(streamToken: string, seq: number, pairingId?: string): { streamToken: string; lastAckedSeq: number; catchUpTo?: number } | null {
+  public ack(streamToken: string, seq: number, pairingId?: string, headSeq?: number): { streamToken: string; lastAckedSeq: number; catchUpTo?: number } | null {
     const subscription = this.byToken.get(streamToken);
     if (!subscription || (pairingId !== undefined && subscription.pairingId !== pairingId)) return null;
-    if (!Number.isSafeInteger(seq) || seq < 0) return null;
-    const catchUpTo = subscription.paused ? subscription.lastSentSeq : 0;
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq > Math.max(headSeq ?? 0, subscription.lastSentSeq)) return null;
+    // Hold this high-water mark across lost ACK responses. The second ACK must
+    // still report withheld events even when the first one unpaused delivery.
+    const catchUpTo = subscription.withheldTo;
+    subscription.unacked = subscription.unacked.filter(sent => sent > seq);
     subscription.lastAckedSeq = Math.max(subscription.lastAckedSeq, seq);
     if (subscription.paused && subscription.lastAckedSeq >= subscription.gapTo) {
       subscription.paused = false;
@@ -115,9 +122,9 @@ class RemoteStreamRegistry {
       ...(catchUpTo > subscription.lastAckedSeq ? { catchUpTo } : {}) };
   }
 
-  public unsubscribe(streamToken: string): boolean {
+  public unsubscribe(streamToken: string, pairingId?: string): boolean {
     const subscription = this.byToken.get(streamToken);
-    if (!subscription) return false;
+    if (!subscription || (pairingId !== undefined && pairingId !== subscription.pairingId)) return false;
     this.byToken.delete(streamToken);
     if (this.byPairing.get(subscription.pairingId)?.streamToken === streamToken) {
       this.byPairing.delete(subscription.pairingId);
@@ -136,14 +143,21 @@ class RemoteStreamRegistry {
    * 投递一条 daemon.event：未订阅的连接照常直发；
    * 已订阅的连接按 ack 窗口背压，超窗时改发 remote.stream_gap 并暂停实时推送。
    */
-  public deliver(pairingId: string, sink: StreamSink, payload: string, seq: number | undefined): void {
+  public deliver(pairingId: string, sink: StreamSink, payload: string, seq: number | undefined, taskId?: string): void {
     const subscription = this.byPairing.get(pairingId);
+    if (subscription?.taskId && taskId !== subscription.taskId && (taskId || seq !== undefined)) return;
     if (!subscription || seq === undefined) {
       sink.send(payload);
       return;
     }
     subscription.lastSentSeq = Math.max(subscription.lastSentSeq, seq);
-    if (!subscription.paused && subscription.lastSentSeq - subscription.lastAckedSeq > MAX_UNACKED_EVENTS) {
+    if (subscription.paused) {
+      subscription.withheldTo = subscription.lastSentSeq;
+      return;
+    }
+    // seq is global and can be sparse after filtering or recall. Count actual sends.
+    if (subscription.unacked.length >= MAX_UNACKED_EVENTS) {
+      subscription.withheldTo = subscription.lastSentSeq;
       subscription.paused = true;
       subscription.gapTo = subscription.lastSentSeq;
       sink.send(
@@ -160,7 +174,7 @@ class RemoteStreamRegistry {
       );
       return;
     }
-    if (subscription.paused) return; // 等客户端补拉 + ack 后恢复
+    if (seq > subscription.lastAckedSeq) subscription.unacked.push(seq);
     sink.send(payload);
   }
 }

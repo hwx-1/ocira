@@ -1,57 +1,16 @@
-import https from "node:https";
-import { Readable } from "node:stream";
+import { DownloadError, deadline, registryGet, readArchive } from "./download.js";
 import { setTimeout as delay } from "node:timers/promises";
-import { httpsProxyForSite } from "../system/https-proxy.js";
-
-const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 const RETRYABLE = new Set([
   "ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ConnectionClosed", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"
 ]);
-
-class DownloadError extends Error {}
 
 interface GitHubReadOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
-function deadline(ms: number, signal?: AbortSignal) {
-  const timeout = AbortSignal.timeout(ms);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
-// Bun supports fetch({ proxy }); Node fetch ignores that option. Scope the Node
-// proxy to this GET and leave TLS verification and the global agent untouched.
-function nodeProxyGet(url: string, proxy: string, headers: Record<string, string>, signal: AbortSignal): Promise<Response> {
-  if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
-    throw new DownloadError("当前 Node.js 不支持 HTTPS 代理，请升级到最新的 Node.js 22 或 24 后重试");
-  }
-  const options = { keepAlive: false, proxyEnv: { HTTPS_PROXY: proxy } };
-  const agent = new https.Agent(options);
-  return new Promise((resolve, reject) => {
-    https.get(url, { agent, headers, signal }, (res) => {
-      const status = res.statusCode && res.statusCode >= 200 && res.statusCode <= 599 ? res.statusCode : 502;
-      const length = res.headers["content-length"];
-      if (status !== 200) {
-        res.destroy();
-        resolve(new Response(null, { status }));
-        return;
-      }
-      resolve(new Response(Readable.toWeb(res), { status, headers: length ? { "content-length": length } : {} }));
-    }).on("error", reject);
-  });
-}
-
-async function githubGet(url: string, headers: Record<string, string>, signal: AbortSignal, fetchImpl?: typeof fetch) {
-  signal.throwIfAborted();
-  const proxy = fetchImpl ? undefined : await httpsProxyForSite(url);
-  signal.throwIfAborted();
-  if (proxy && !process.versions.bun) return nodeProxyGet(url, proxy, headers, signal);
-  return (fetchImpl ?? fetch)(url, { headers, signal, redirect: "manual", ...(proxy ? { proxy } : {}) });
-}
-
 export async function readGitHubRepo(owner: string, repo: string, options: GitHubReadOptions) {
-  const response = await githubGet(`https://api.github.com/repos/${owner}/${repo}`, {
+  const response = await registryGet(`https://api.github.com/repos/${owner}/${repo}`, {
     accept: "application/vnd.github+json", "user-agent": "my-agent-platform"
   }, deadline(5000, options.signal), options.fetchImpl);
   if (!response.ok) {
@@ -61,26 +20,6 @@ export async function readGitHubRepo(owner: string, repo: string, options: GitHu
   return await response.json() as { description?: string | null; default_branch?: string };
 }
 
-async function readArchive(response: Response) {
-  const length = Number(response.headers.get("content-length"));
-  if (length > MAX_ARCHIVE_BYTES) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new DownloadError("GitHub 仓库超过 50MB 限制");
-  }
-  if (!response.body) throw new DownloadError("GitHub 返回空压缩包，请重试");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.byteLength;
-    if (size > MAX_ARCHIVE_BYTES) throw new DownloadError("GitHub 仓库超过 50MB 限制");
-    chunks.push(chunk);
-  }
-  if (!size || (length && size !== length && !response.headers.has("content-encoding"))) {
-    throw new DownloadError("GitHub 压缩包下载不完整，请检查网络后重试");
-  }
-  return Buffer.concat(chunks, size);
-}
-
 export async function downloadGitHubArchive(owner: string, repo: string, ref: string, options: GitHubReadOptions) {
   // github.com/archive and the REST tarball endpoint both redirect to codeload.
   const url = `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tar.gz/${encodeURIComponent(ref)}`;
@@ -88,7 +27,7 @@ export async function downloadGitHubArchive(owner: string, repo: string, ref: st
   for (let attempt = 0; ; attempt++) {
     try {
       if (attempt) await delay(250, undefined, { signal });
-      const response = await githubGet(url, { "user-agent": "my-agent-platform" }, signal, options.fetchImpl);
+      const response = await registryGet(url, { "user-agent": "my-agent-platform" }, signal, options.fetchImpl);
       if (response.status === 200) return await readArchive(response);
       await response.body?.cancel().catch(() => undefined);
       if (attempt === 0 && [502, 503, 504].includes(response.status)) continue;

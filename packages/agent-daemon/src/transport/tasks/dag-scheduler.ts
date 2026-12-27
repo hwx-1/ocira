@@ -59,10 +59,10 @@ export class DagScheduler {
         return task && active?.controller.signal === signal && owner === namedAgentOwner() && historySync.canUseTask(taskId, task.createdAt)
           ? owner : undefined;
       },
-      getBotMcpSession: (taskId, signal) => botMcpForAttempt(
+      getBotMcpSession: (taskId, signal, expertId) => botMcpForAttempt(
         taskId, signal, () => this.tasks.state.activeTasks.get(taskId),
         (request, abort) => this.tasks.approvals.requestApproval(request, abort),
-        event => this.host.broadcast({ type: "plugin.tool", ...event })
+        event => this.host.broadcast({ type: "plugin.tool", ...event }), expertId
       ),
       getDelegationAttempt: (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);

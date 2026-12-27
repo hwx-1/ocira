@@ -16,65 +16,30 @@ interface RuntimeSnapshot {
 
 /** 把进程/工具真实状态附加到只读记录；数据库仍只保存用户偏好与登记事实。 */
 export function decorateRecord(record: PluginRecordView, runtime: RuntimeSnapshot): PluginRecordView {
-  if (record.manifest.kinds.includes("mcp-server")) {
-    const status = runtime.mcp.status(record.id);
-    const syncError = runtime.syncErrors.get(record.id);
-    const lastError = status?.lastError ?? syncError;
-    const tools = runtime.dynamicTools.list().filter((tool) => tool.pluginId === record.id).length;
-    const runtimeState: PluginRuntimeState = {
-      status: status?.status === "running" ? "running"
-        : status?.status === "error" || syncError ? "error"
-          : status?.status === "starting" ? "enabled"
-            : record.enabled ? "enabled" : "disabled",
-      toolCount: tools,
-      restartCount: 0,
-      ...(status?.pid ? { pid: status.pid } : {}),
-      ...(lastError ? { lastError: lastError.slice(0, 2000) } : {})
-    };
-    return { ...record, status: record.enabled ? runtimeState.status : "disabled", runtimeState };
+  const { id, enabled } = record;
+  const isMcp = record.kinds.includes("mcp-server");
+  const isDsh = record.kinds.includes("dsh-plugin");
+  const isProvider = record.kinds.includes("model-provider");
+  if (!isMcp && !isDsh && !isProvider && record.runtime !== "node-child") {
+    return enabled ? { ...record, status: "enabled", runtimeState: { status: "enabled", toolCount: 0, restartCount: 0 } } : record;
   }
-  if (record.manifest.kinds.includes("dsh-plugin")) {
-    const running = runtime.dshRuntime.get(record.id);
-    const runtimeState: PluginRuntimeState = {
-      status: running ? "running" : record.enabled ? (runtime.syncErrors.has(record.id) ? "error" : "enabled") : "disabled",
-      toolCount: running?.tools.length ?? runtime.dynamicTools.list().filter((t) => t.pluginId === record.id).length,
-      restartCount: 0,
-      ...(runtime.syncErrors.get(record.id) ? { lastError: runtime.syncErrors.get(record.id)!.slice(0, 2000) } : {}),
-      ...(running?.host.snapshot().pid ? { pid: running.host.snapshot().pid } : {})
-    };
-    return { ...record, status: runtimeState.status, runtimeState };
-  }
-  if (record.runtime === "node-child"
-    && !record.manifest.kinds.includes("model-provider")
-    && !record.manifest.kinds.includes("dsh-plugin")) {
-    const running = runtime.processes.get(record.id);
-    const snapshot = running?.host.snapshot();
-    const syncError = runtime.syncErrors.get(record.id) ?? snapshot?.lastError;
-    const runtimeState: PluginRuntimeState = {
-      status: running && snapshot?.running ? "running" : record.enabled ? (syncError ? "error" : "enabled") : "disabled",
-      toolCount: running?.tools.length ?? runtime.dynamicTools.list().filter((tool) => tool.pluginId === record.id).length,
-      restartCount: snapshot?.restartCount ?? 0,
-      ...(snapshot?.pid ? { pid: snapshot.pid } : {}),
-      ...(snapshot?.startedAt ? { startedAt: snapshot.startedAt } : {}),
-      ...(snapshot?.lastExitCode !== undefined && snapshot.lastExitCode !== null ? { lastExitCode: snapshot.lastExitCode } : {}),
-      ...(syncError ? { lastError: syncError.slice(0, 2000) } : {})
-    };
-    return { ...record, status: runtimeState.status, runtimeState };
-  }
-  if (record.manifest.kinds.includes("model-provider")) {
-    const provider = runtime.providerRegistry.list().find((entry) => entry.providerId === record.id);
-    const healthy = provider?.child.healthy === true;
-    const runtimeState: PluginRuntimeState = {
-      status: provider?.enabled && healthy ? "running" : record.enabled && provider ? "error" : record.enabled ? "enabled" : "disabled",
-      toolCount: 0,
-      restartCount: 0,
-      ...(provider?.child.pid ? { pid: provider.child.pid } : {}),
-      ...(provider?.lastError ? { lastError: provider.lastError.slice(0, 2000) } : {})
-    };
-    return { ...record, status: runtimeState.status, runtimeState };
-  }
-  if (record.manifest.kinds.includes("skill") && record.enabled) {
-    return { ...record, status: "enabled", runtimeState: { status: "enabled", toolCount: 0, restartCount: 0 } };
-  }
-  return record;
+  const mcp = isMcp ? runtime.mcp.status(id) : undefined;
+  const provider = isProvider ? runtime.providerRegistry.list().find(p => p.providerId === id) : undefined;
+  const process = isDsh ? runtime.dshRuntime.get(id) : !isMcp && !isProvider ? runtime.processes.get(id) : undefined;
+  const snapshot = process?.host.snapshot();
+  const running = mcp?.running || (provider?.enabled && provider.child.healthy) || snapshot?.running;
+  const ids = runtime.dynamicTools.list().filter(tool => tool.pluginId === id).map(tool => tool.id);
+  const error = runtime.syncErrors.get(id) ?? mcp?.lastError ?? provider?.lastError ?? snapshot?.lastError
+    ?? (process && process.tools.length !== ids.length ? "运行进程与工具注册表不一致" : undefined)
+    ?? (process && !running ? "插件进程已退出" : undefined);
+  const status = !enabled ? "disabled" : error || mcp?.status === "error" ? "error" : running ? "running" : "enabled";
+  const toolIds = status === "running" ? ids : [];
+  const runtimeState: PluginRuntimeState = {
+    status, toolIds, toolCount: toolIds.length, declaredToolCount: process?.tools.length,
+    restartCount: snapshot?.restartCount ?? 0,
+    pid: snapshot?.pid ?? provider?.child.pid ?? mcp?.pid, startedAt: snapshot?.startedAt,
+    lastExitCode: snapshot?.lastExitCode ?? undefined,
+    ...(enabled && error ? { lastError: error.slice(0, 2000) } : {})
+  };
+  return { ...record, status, runtimeState };
 }

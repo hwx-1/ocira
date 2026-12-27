@@ -38,3 +38,14 @@ describe("Role templates modal", () => {
     expect(output).toMatch(/data-expert-detail-edit="true"[^>]+disabled/);
   });
 });
+
+it("keeps instructions out of the overview while exposing the effective permission and edit controls", () => {
+  const output = html();
+  expect(output).toContain("概览");
+  expect(output).toContain("工作指令");
+  expect(output).toContain("工具权限");
+  expect(output).toContain("筛选模板");
+  expect(output).not.toContain("fs.editFile");
+  expect(output).not.toContain(expert.systemPrompt);
+  expect(output).not.toContain("删除模板");
+});

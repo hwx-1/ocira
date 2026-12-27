@@ -1,9 +1,11 @@
+import { useSheetExit } from "@/navigation/useSheetExit";
+import { ChatStart } from "@/views/ChatStart";
 import { randomUUID } from "expo-crypto";
 import { buildDesktopChatParams } from "@/lib/desktop-chat-message";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -15,11 +17,13 @@ import {
   Share,
   StyleSheet,
   Text,
+  TextInput,
   View
 } from "react-native";
 import {
   ArrowDown,
-  ChevronLeft,
+  CodeXml,
+  Lightbulb,
   Cloud,
   Cpu,
   Check,
@@ -31,16 +35,16 @@ import {
   Folder,
   Laptop,
   ListChecks,
-  Menu,
-  MessageSquare,
+  Search,
   Monitor,
   MoreHorizontal,
   RefreshCw,
   Share2,
   Terminal,
-  SquarePen,
   X
 } from "lucide-react-native";
+import { Orbit, Wordmark } from "@/components/OciraArt";
+import { Compose, Computer, Inbox, Jobs, Notes, Scan, Talk } from "@/components/OciraIcons";
 import { ApprovalSheet } from "@/components/ApprovalSheet";
 import {
   CircleButton,
@@ -55,7 +59,7 @@ import { Markdown } from "@/components/Markdown";
 import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { ThinkingBlock, TypewriterCursor } from "@/components/ThinkingBlock";
 import { HistoryImage } from "@/components/HistoryImage";
-import { Appear, Banner, Button, PressableScale, Screen, Sheet, StatusDot, useReducedMotion } from "@/components/ui";
+import { Appear, Banner, Button, Field, PressableScale, Screen, Sheet, StatusDot, useReducedMotion } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
 import {
   canFlushChatQueue,
@@ -111,6 +115,12 @@ function mergeMessagePages(older: ChatMessage[], current: ChatMessage[]): ChatMe
   return [...prefix, ...current];
 }
 
+const STARTERS = [
+  { label: "梳理思路", icon: Lightbulb, tone: "amber", draft: "帮我梳理一下这个想法，列出关键问题和下一步行动。我的想法是" },
+  { label: "总结文档", icon: Notes, tone: "green", draft: "请把以下内容整理成摘要，标明结论和待办事项。\n" },
+  { label: "分析代码", icon: CodeXml, tone: "accent", draft: "解释这段代码的执行流程，指出可能出错的地方。\n" }
+] as const;
+
 const DEFAULT_MODEL_ID = "deepseek-v4.1-flash";
 const LAST_CHAT_MODEL_PREF = "last-chat-model-id";
 /** 桌面对话取消的兜底超时：daemon 未及时回 chat.done 时也要收敛 streaming */
@@ -163,6 +173,7 @@ export default function HomeChatScreen() {
   const { active, peerOnline, protocol, tasks, approvals, projects, capabilities, request, subscribeEvents, startTask, uploadAttachment, resolveApproval } = useRemote();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const [input, setInput] = useState("");
   const [chatImages, setChatImages] = useState<PickedImage[]>([]);
   const [chatFiles, setChatFiles] = useState<PickedFile[]>([]);
@@ -175,6 +186,8 @@ export default function HomeChatScreen() {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const historyRevision = useRef(0);
+  const [historyRefresh, refreshHistory] = useState(0);
   const [olderCursor, setOlderCursor] = useState<string | null>(null);
 
   const [target, setTarget] = useState<"cloud" | "desktop">("cloud");
@@ -183,6 +196,8 @@ export default function HomeChatScreen() {
   const activeDevice = useRef(active?.pairingId);
   activeDevice.current = active?.pairingId;
   const [desktopSessionId, setDesktopSessionId] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  const [nested, setNested] = useState(false);
   const [panel, setPanel] = useState<"more" | "destination" | "project" | "model" | null>(null);
   const [showLatest, setShowLatest] = useState(false);
   const followTail = useRef(true);
@@ -551,6 +566,7 @@ export default function HomeChatScreen() {
       .fetchMessagePage(targetId, { limit: 100 })
       .then((page) => {
         if (!historyCurrent()) return;
+        historyRevision.current = page.historyRevision ?? 0;
         const remote = page.messages.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
         setHasOlderMessages(page.hasMore);
         setOlderCursor(page.nextCursor);
@@ -565,7 +581,8 @@ export default function HomeChatScreen() {
           }
           conversationCacheRef.current.set(targetId, next);
           setMessages(next);
-        } else if (!cached || cached.length === 0) {
+        } else {
+          conversationCacheRef.current.delete(targetId);
           setMessages([]);
         }
       })
@@ -578,7 +595,7 @@ export default function HomeChatScreen() {
     return () => {
       cancelled = true;
     };
-  }, [openSeq, api, clearQueue, request, resetTypewriter, pinToLatest]);
+  }, [openSeq, historyRefresh, api, clearQueue, request, resetTypewriter, pinToLatest]);
 
   /** 加载更早消息：按 before 游标向前翻页并去重；切换会话后丢弃旧响应。 */
   const loadOlderMessages = useCallback(async () => {
@@ -589,6 +606,12 @@ export default function HomeChatScreen() {
     try {
       const page = await api.fetchMessagePage(requestedId, { limit: 100, before: olderCursor });
       if (activeIdRef.current !== requestedId || requestSeqRef.current !== requestSeq) return;
+      if ((page.historyRevision ?? 0) !== historyRevision.current) {
+        conversationCacheRef.current.delete(requestedId);
+        setMessages([]);
+        refreshHistory(n => n + 1);
+        return;
+      }
       const older = page.messages.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
       setMessages((current) => {
         const next = mergeMessagePages(older, current);
@@ -1037,9 +1060,17 @@ export default function HomeChatScreen() {
   const targetLabel = target === "cloud" ? "云端对话"
     : desktopMode === "chat" ? "电脑对话" : project ? `任务 · ${project.name || basename(project.path)}` : "选择项目";
   const title = activeId ? conversations.find((chat) => chat.id === activeId)?.title : undefined;
-  const showPanel = (name: "more" | "destination") => {
+  const keyword = filter.trim().toLowerCase();
+  const modelMatches = panel === "model" && keyword
+    ? cloudModels.filter(item => (item.displayName || item.id).toLowerCase().includes(keyword)) : cloudModels;
+  const projectMatches = panel === "project" && keyword
+    ? projects.filter(item => (item.name + " " + item.path).toLowerCase().includes(keyword)) : projects;
+  const menuExit = useSheetExit(() => setPanel(null));
+  const showPanel = (name: "more" | "destination" | "model" | "project") => {
     Keyboard.dismiss();
     setToolsOpen(false);
+    setFilter("");
+    setNested(panel === "destination");
     setPanel(name);
   };
 
@@ -1157,6 +1188,10 @@ export default function HomeChatScreen() {
 
     return (
       <Appear offset={6} style={styles.assistantBlock}>
+        <View style={styles.assistantName}>
+          <Orbit size={25} />
+          <Text style={[typeScale.callout, { color: theme.text, fontWeight: "600" }]}>Ocira</Text>
+        </View>
         {showThinkingBlock ? (
           <ThinkingBlock
             content={combinedThinking}
@@ -1232,12 +1267,17 @@ export default function HomeChatScreen() {
   return (
     <Screen>
       <TopBar
-        left={<CircleButton icon={Menu} label="打开历史与菜单" onPress={openDrawer} />}
-        title={inConversation ? title || (target === "desktop" ? active?.hostName : "对话") : "Ocira"}
+        left={
+          <View style={styles.homeMenu}>
+            <CircleButton flat icon={Inbox} label="打开历史与菜单" onPress={openDrawer} />
+          </View>
+        }
+        title={inConversation ? title || (target === "desktop" ? active?.hostName : "对话") : undefined}
+        titleNode={inConversation ? undefined : <Wordmark width={78} />}
         right={
           <PillGroup>
             {[
-              <CircleButton key="new" icon={SquarePen} label="新建对话" onPress={startNew} flat />,
+              <CircleButton key="new" icon={Compose} label="新建对话" onPress={startNew} flat />,
               <CircleButton
                 key="more"
                 icon={MoreHorizontal}
@@ -1266,45 +1306,37 @@ export default function HomeChatScreen() {
             <ActivityIndicator color={theme.textTertiary} />
           </View>
         ) : !inConversation ? (
-          <ScrollView
-            contentContainerStyle={styles.homeContent}
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-          >
-            <Appear style={styles.greeting}>
-              <Text style={[styles.greetingSub, { color: theme.textSecondary }]} numberOfLines={1}>
-                {greetingPrefix()}{displayName ? `，${displayName}` : ""}
-              </Text>
-              <Text style={[styles.greetingTitle, { color: theme.text }]} accessibilityRole="header">
-                今天想完成什么？
-              </Text>
-            </Appear>
-            <Appear offset={6} delay={70} style={[styles.quickActionsCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-              {active ? (
-                <>
-                  <ListRow icon={Laptop} title={active.hostName}
-                    subtitle={peerOnline ? `已连接 · 端到端加密 v${protocol}` : "已离线 · 查看上次同步的进度"}
-                    hideBorder={runningTasks.length === 0 && !peerOnline}
-                    right={<StatusDot color={peerOnline ? theme.green : theme.textTertiary} pulse={peerOnline} size={7} />}
-                    onPress={() => showPanel("more")} />
-                  {runningTasks.length > 0 ? (
-                    <ListRow icon={ListChecks} iconColor={theme.blue} title={`${runningTasks.length} 项任务进行中`}
-                      subtitle={runningTasks[0].title || runningTasks[0].prompt}
-                      hideBorder={!peerOnline}
-                      chevron onPress={() => router.navigate("/(tabs)/tasks")} />
-                  ) : null}
-                  {peerOnline ? <ListRow icon={FileEdit} title="新建电脑任务" hideBorder chevron onPress={() => setNewTaskOpen(true)} /> : null}
-                </>
-              ) : (
-                <ListRow icon={Laptop} title="连接电脑" subtitle="扫码配对后，远程派发任务和处理审批。" hideBorder chevron onPress={() => router.push("/pair")} />
-              )}
-            </Appear>
-          </ScrollView>
+          <ChatStart greeting={greetingPrefix() + (displayName ? "，" + displayName : "")}
+            starters={!input && !routeLocked && !toolsOpen && target === "cloud" ? STARTERS : []}
+            onStart={draft => { setInput(current => current || draft); inputRef.current?.focus(); }}
+            recent={!input && !hasDraft && !routeLocked && !toolsOpen && target === "cloud" ? conversations.slice(0, 2) : []}
+            onResume={open} onHistory={() => router.push("/chats")} editing={keyboardOpen || toolsOpen}>
+            {active ? (
+              <>
+                <ListRow icon={Computer} title={active.hostName}
+                  subtitle={peerOnline ? `已连接 · 端到端加密 v${protocol}` : "已离线 · 查看上次同步的进度"}
+                  hideBorder={runningTasks.length === 0 && !peerOnline}
+                  right={<StatusDot color={peerOnline ? theme.green : theme.textTertiary} pulse={peerOnline} size={7} />}
+                  onPress={() => showPanel("more")} />
+                {runningTasks.length > 0 ? (
+                  <ListRow icon={ListChecks} iconColor={theme.blue} title={`${runningTasks.length} 项任务进行中`}
+                    subtitle={runningTasks[0].title || runningTasks[0].prompt}
+                    hideBorder={!peerOnline}
+                    chevron onPress={() => router.navigate("/(tabs)/tasks")} />
+                ) : null}
+                {peerOnline ? <ListRow icon={FileEdit} title="新建电脑任务" hideBorder chevron onPress={() => setNewTaskOpen(true)} /> : null}
+              </>
+            ) : (
+              <ListRow icon={Computer} title="连接电脑" subtitle="扫码配对，远程派发任务和审批"
+                right={<Scan size={24} color={theme.accent} />} onPress={() => router.push("/pair")} />
+            )}
+          </ChatStart>
         ) : (
           <View style={styles.flex}>
           <FlatList
             ref={listRef}
             maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            keyboardDismissMode={Platform.OS === "ios" ? "interactive" : undefined}
             onScrollBeginDrag={() => { trackingScroll.current = true; }}
             onScroll={({ nativeEvent }) => {
               if (!trackingScroll.current) return;
@@ -1367,6 +1399,7 @@ export default function HomeChatScreen() {
         ) : null}
 
         <PillComposer
+          inputRef={inputRef}
           value={input}
           onChangeText={setInput}
           placeholder={
@@ -1405,7 +1438,7 @@ export default function HomeChatScreen() {
             creatingTask ? "正在派发任务…"
               : target === "desktop" && (!active || !peerOnline) ? "电脑已离线，重新连接后可发送。"
               : !keyboardOpen && target === "desktop" && desktopMode === "task" ? "使用 Git 工作树。直接修改原目录请选「新建电脑任务」。"
-              : !inConversation && !keyboardOpen && target === "cloud" && currentModel ? currentModel.displayName : undefined
+              : undefined
           }
           topSlot={
             queuedSends.length > 0 || chatImages.length > 0 || chatFiles.length > 0 ? (
@@ -1494,46 +1527,63 @@ export default function HomeChatScreen() {
             ) : undefined
           }
           leftSlot={
-            <PressableScale
-              accessibilityLabel={`发送到：${targetLabel}，${target === "cloud" ? currentModel?.displayName ?? "未选择模型" : active?.hostName ?? "未连接电脑"}`}
-              accessibilityState={{ disabled: routeLocked, expanded: panel === "destination" }}
-              disabled={routeLocked}
-              onPress={() => showPanel("destination")}
-              containerStyle={styles.targetWrap}
-              style={[styles.contextChip, { backgroundColor: theme.bgHover }]}
-            >
-              {target === "cloud" ? <Cloud size={15} color={theme.textSecondary} /> : <Laptop size={15} color={theme.textSecondary} />}
-              <Text style={[styles.contextChipText, { color: theme.textSecondary }]} numberOfLines={1}>{targetLabel}</Text>
-              {!routeLocked ? <ChevronDown size={13} color={theme.textSecondary} /> : null}
-            </PressableScale>
+            <>
+              <PressableScale
+                accessibilityLabel={`发送到：${targetLabel}，${target === "cloud" ? currentModel?.displayName ?? "未选择模型" : active?.hostName ?? "未连接电脑"}`}
+                accessibilityState={{ disabled: routeLocked, expanded: panel === "destination" }}
+                disabled={routeLocked}
+                onPress={() => showPanel("destination")}
+                containerStyle={styles.targetWrap}
+                style={[styles.contextChip, { backgroundColor: theme.accentSoft }]}
+              >
+                {target === "cloud" ? <Cloud size={15} color={theme.accent} /> : <Laptop size={15} color={theme.accent} />}
+                <Text style={[styles.contextChipText, { color: theme.accent }]} numberOfLines={1}>{targetLabel}</Text>
+                {!routeLocked ? <ChevronDown size={13} color={theme.accent} /> : null}
+              </PressableScale>
+              {target === "cloud" && !streaming ? (
+                <PressableScale
+                  accessibilityLabel={`切换云端模型，${currentModel?.displayName ?? "未选择模型"}`}
+                  disabled={routeLocked}
+                  onPress={() => showPanel("model")}
+                  containerStyle={styles.modelWrap}
+                  style={styles.modelButton}>
+                  <Text style={[styles.modelLabel, { color: theme.textSecondary }]} numberOfLines={1}>
+                    {currentModel?.displayName || "选模型"}
+                  </Text>
+                  {!routeLocked && <ChevronDown size={12} color={theme.textTertiary} />}
+                </PressableScale>
+              ) : null}
+            </>
           }
         />
       </KeyboardAvoidingView>
 
-      <Sheet visible={panel !== null} onClose={() => setPanel(null)}
+      <Sheet art={panel === "model" ? "model" : panel === "project" ? "folder" : panel === "more" ? "chat" : "send"} visible={panel !== null} onDismiss={menuExit.onDismiss} onClose={() => setPanel(null)}
         title={panel === "more" ? "更多" : panel === "project" ? "选择项目" : panel === "model" ? "云端模型" : "发送到"}
-        right={panel === "project" || panel === "model"
-          ? <CircleButton icon={ChevronLeft} label="返回发送选项" onPress={() => setPanel("destination")} /> : undefined}>
+        onBack={nested ? () => showPanel("destination") : undefined}>
         <ScrollView key={panel} contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
           {panel === "more" ? (
             <>
-              <ListRow icon={MessageSquare} title="对话历史" chevron onPress={() => { setPanel(null); router.push("/chats"); }} />
-              <ListRow icon={ListChecks} title="查看任务" chevron onPress={() => { setPanel(null); router.navigate("/(tabs)/tasks"); }} />
+              <ListRow icon={Talk} title="对话历史" subtitle="搜索、归档和管理对话" chevron onPress={() => menuExit.leave(() => router.push("/chats"))} />
+              <ListRow icon={Jobs} title="查看任务" subtitle="查看进度与验收结果" chevron onPress={() => menuExit.leave(() => router.navigate("/(tabs)/tasks"))} />
               {active ? (
                 <>
                   <ListRow icon={Terminal} title="终端" subtitle={active.hostName} chevron
-                    onPress={() => { setPanel(null); router.navigate("/(tabs)/terminals"); }} />
+                    onPress={() => menuExit.leave(() => router.navigate("/(tabs)/terminals"))} />
                   {capabilities.includes("remote.computer.v1") ? (
-                    <ListRow icon={Monitor} title="实时桌面" chevron onPress={() => { setPanel(null); router.push("/computer"); }} />
+                    <ListRow icon={Monitor} title="实时桌面" chevron onPress={() => menuExit.leave(() => router.push("/computer"))} />
                   ) : null}
                 </>
               ) : (
-                <ListRow icon={Laptop} title="连接电脑" chevron onPress={() => { setPanel(null); router.push("/pair"); }} />
+                <ListRow icon={Computer} title="连接电脑" chevron onPress={() => menuExit.leave(() => router.push("/pair"))} />
               )}
             </>
           ) : panel === "model" ? (
             <>
-              {cloudModels.map((model) => (
+              {cloudModels.length > 5 || filter ? <Field icon={Search} accessibilityLabel="搜索云端模型" value={filter}
+                autoCapitalize="none" onChangeText={setFilter} placeholder="搜索模型名称" /> : null}
+              {filter && !modelMatches.length ? <Text style={{ color: theme.textSecondary }}>没有匹配的模型</Text> : null}
+              {modelMatches.map((model) => (
                 <ListRow key={model.id} icon={Cpu} title={model.displayName} selected={model.id === modelId}
                   disabled={!model.available || routeLocked} subtitle={model.available ? undefined : "暂不可用"}
                   right={model.id === modelId ? <Check size={18} color={theme.text} /> : undefined}
@@ -1552,7 +1602,10 @@ export default function HomeChatScreen() {
               <Text style={[styles.sheetSub, { color: theme.textSecondary }]}>
                 {projects.length ? "快捷派发使用独立工作树，请选择 Git 仓库根目录。普通文件夹或需要计划审批时，请使用「新建电脑任务」。" : "请先在电脑端添加项目目录。"}
               </Text>
-              {projects.map((item) => (
+              {projects.length > 5 || filter ? <Field icon={Search} accessibilityLabel="搜索电脑项目" value={filter}
+                autoCapitalize="none" onChangeText={setFilter} placeholder="搜索项目或路径" /> : null}
+              {filter && !projectMatches.length ? <Text style={{ color: theme.textSecondary }}>没有匹配的项目</Text> : null}
+              {projectMatches.map((item) => (
                 <ListRow key={item.path} icon={Folder} title={item.name} subtitle={item.path}
                   selected={item.path === desktopWorkspace && target === "desktop" && desktopMode === "task"}
                   disabled={routeLocked || !active || !peerOnline}
@@ -1566,18 +1619,18 @@ export default function HomeChatScreen() {
                 right={target === "cloud" ? <Check size={18} color={theme.text} /> : undefined}
                 onPress={() => chooseDestination("cloud")} />
               <ListRow icon={Cpu} title="云端模型" subtitle={currentModel?.displayName ?? "选择可用模型"} chevron
-                disabled={routeLocked} onPress={() => setPanel("model")} />
+                disabled={routeLocked} onPress={() => showPanel("model")} />
               {active ? (
                 <>
-                  <ListRow icon={Laptop} title="电脑对话" subtitle={peerOnline ? active.hostName : "电脑已离线"}
+                  <ListRow icon={Computer} title="电脑对话" subtitle={peerOnline ? active.hostName : "电脑已离线"}
                     selected={target === "desktop" && desktopMode === "chat"} disabled={routeLocked || !peerOnline}
                     right={target === "desktop" && desktopMode === "chat" ? <Check size={18} color={theme.text} /> : undefined}
                     onPress={() => chooseDestination("chat")} />
                   <ListRow icon={Folder} title="执行电脑任务" disabled={routeLocked || !peerOnline}
-                    subtitle={peerOnline ? project?.path ?? "选择工作区" : "电脑已离线"} chevron onPress={() => setPanel("project")} />
+                    subtitle={peerOnline ? project?.path ?? "选择工作区" : "电脑已离线"} chevron onPress={() => showPanel("project")} />
                 </>
               ) : (
-                <ListRow icon={Laptop} title="连接电脑" chevron onPress={() => { setPanel(null); router.push("/pair"); }} />
+                <ListRow icon={Computer} title="连接电脑" chevron onPress={() => menuExit.leave(() => router.push("/pair"))} />
               )}
               {inConversation ? <Text style={[styles.sheetSub, { color: theme.textSecondary }]}>切换发送位置会开启新对话，并保留当前草稿。</Text> : null}
             </>
@@ -1595,16 +1648,11 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
   bannerWrap: { paddingHorizontal: spacing.l, paddingBottom: spacing.xs },
-  homeContent: { flexGrow: 1, justifyContent: "center", paddingHorizontal: spacing.xl, paddingVertical: spacing.xl },
-  greeting: { gap: spacing.s, paddingBottom: spacing.xl },
-  greetingTitle: { ...typeScale.largeTitle, letterSpacing: -0.5 },
-  greetingSub: { ...typeScale.body },
-  quickActionsCard: {
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.m,
-    overflow: "hidden"
-  },
+  homeMenu: { width: 88 },
+  assistantName: { flexDirection: "row", alignItems: "center", gap: 7 },
+  modelWrap: { flex: 1, minWidth: 0 },
+  modelButton: { minHeight: 42, gap: 2, flexDirection: "row", alignItems: "center" },
+  modelLabel: { ...typeScale.caption, flexShrink: 1 },
   jumpWrap: { position: "absolute", bottom: spacing.s, alignSelf: "center" },
   jump: { width: 44, height: 44, borderRadius: radius.pill, alignItems: "center", justifyContent: "center" },
   chatContent: {
@@ -1700,13 +1748,13 @@ const styles = StyleSheet.create({
     ...typeScale.footnote,
     marginTop: -spacing.xs
   },
-  targetWrap: { flexShrink: 1, minWidth: 0 },
+  targetWrap: { maxWidth: "100%", minWidth: 0 },
   contextChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    minHeight: 32,
-    paddingHorizontal: 10,
+    minHeight: 38,
+    paddingHorizontal: 9,
     borderRadius: radius.pill,
     minWidth: 0
   },

@@ -1,21 +1,22 @@
+import { useGroupModelName } from "./group/GroupModelNames";
+import "../styles/group-chat.css";
+import { DropdownMenu } from "radix-ui";
+import { OpenProjectActivity } from "./ProjectActivity";
+import { GroupNavigation, GroupTabs, type GroupView } from "./group/GroupNavigation";
+import { GroupHistorySearch } from "./group/GroupHistorySearch";
+import { GroupActivityRail } from "./group/GroupActivityRail";
+import { GroupComposerActions } from "./group/GroupComposerActions";
 import { PromptTextarea } from "./PromptTextarea";
+import { daemonRpc } from "../lib/daemon-rpc";
 import { groupPrediction } from "../lib/prompt-prediction";
 import { DecisionCard } from "./visual/DecisionCard";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AtSign,
   BookText,
-  Bot,
   Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   Cpu,
-  FileDiff,
   FileText,
-  LayoutGrid,
-  ListChecks,
   Loader2,
   MessageSquare,
   Maximize2,
@@ -23,12 +24,12 @@ import {
   Pencil,
   Plus,
   Reply,
-  Send,
   Trash2,
   UserPlus,
   Users,
   X,
-  Zap
+  FolderGit2,
+  Ellipsis
 } from "lucide-react";
 import type { GroupPlanOption, LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
@@ -39,7 +40,7 @@ import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummo
 import { buildBatchItems, cleanGroupSummary, type GroupBatchDispatch } from "../lib/group-batch";
 import { useStore } from "zustand";
 import { useGroupReply, type GroupStreamStore } from "../lib/group-stream-store";
-import { buildDiscussionGroups, discussionTimeline, findDiscussionTurn, type DiscussionFocus } from "../lib/group-discussion";
+import { buildDiscussionGroups, discussionTimeline, groupTaskOrigin, findDiscussionTurn, type DiscussionFocus } from "../lib/group-discussion";
 import {
   hideDispatchBlocks,
   pruneDispatchTargets,
@@ -55,7 +56,7 @@ import { useGroupScroll } from "../hooks/useGroupScroll";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { GroupDiscussionDetail } from "./group/GroupDiscussionDetail";
-import { Markdown } from "./thread/Markdown";
+import { CopyButton, Markdown } from "./thread/Markdown";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { GroupReplyProcess } from "./group/GroupReplyProcess";
@@ -141,7 +142,6 @@ const INPUT =
 const ICON_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
-const AVATAR = "inline-flex h-5 w-5 flex-none items-center justify-center rounded-md bg-active text-xs";
 const PRIMARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const SECONDARY_BTN =
@@ -150,6 +150,7 @@ const SECONDARY_BTN =
 /** 群聊列表折叠状态：手动选择持久化；窗口变窄时自动收起，保证右侧分屏有足够宽度 */
 const GROUP_LIST_COLLAPSED_KEY = "myagent.desktop.groupListCollapsed";
 const GROUP_LIST_AUTO_COLLAPSE_PX = 1120;
+const GROUP_LAYOUT_KEY = "myagent.desktop.groupLayout";
 
 function loadGroupListCollapsed(): boolean | null {
   try {
@@ -172,8 +173,10 @@ interface GroupChatViewProps {
   collab: CollabApi;
   skills?: LocalSkillView[];
   onRefreshSkills?: () => void;
-  creation: { botId?: string } | null;
-  setCreation: (options: { botId?: string } | null) => void;
+  request?: { id: string; taskId?: string; quoteResult?: boolean };
+  onRequestHandled?: () => void;
+  creation: { botId?: string; projectPath?: string } | null;
+  setCreation: (options: { botId?: string; projectPath?: string } | null) => void;
   projects: ProjectInfo[];
   approvals: ApprovalItem[];
   approvalBusy: Record<string, "approve" | "reject">;
@@ -184,27 +187,9 @@ interface GroupChatViewProps {
   /** 右侧工具/变更面板展开时收窄，与对话、任务详情保持同一栏宽 */
   dockOpen?: boolean;
   toolbar?: React.ReactNode;
+  onGroupNameChange?: (name: string) => void;
   onProjectPathChange?: (path: string | null) => void;
   permissions?: ConversationPermissions;
-}
-
-/** 叠放群成员头像组（仿 Orca BotGroupFaces） */
-function GroupFaces({ memberIds, botOf }: { memberIds: string[]; botOf: Map<string, BotInfo> }) {
-  const faces = memberIds.slice(0, 3).map((id) => botOf.get(id)?.avatar ?? "bot");
-  if (faces.length === 0) {
-    return (
-      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-active text-fg-faint">
-        <Users size={13} />
-      </span>
-    );
-  }
-  return (
-    <span className="flex shrink-0 -space-x-1.5">
-      {faces.map((avatar, idx) => (
-        <BotAvatar key={idx} avatar={avatar} size="sm" className="rounded-full ring-1 ring-surface" />
-      ))}
-    </span>
-  );
 }
 
 interface MentionOption {
@@ -228,7 +213,7 @@ function GroupTimeline({ groupId, count, dockOpen, jumpRef, children }: {
   React.useImperativeHandle(jumpRef, () => jump.jumpToLatest, [jump.jumpToLatest]);
   return <>
     <div className={`${chatScrollColumn(dockOpen)} min-h-0 flex-1 overflow-y-auto px-5`} ref={jump.ref}>
-      <div ref={jump.bodyRef} className="flex min-h-full flex-col gap-3 pt-5 pb-3 [&>*]:shrink-0">
+      <div ref={jump.bodyRef} className="gc-history flex min-h-full flex-col gap-5 pt-5 pb-3 [&>*]:shrink-0">
         {children}
       </div>
     </div>
@@ -247,17 +232,18 @@ function GroupStreamingMessageCard({
   bot?: BotInfo;
   onInspectBot?: () => void;
 }) {
+  const modelName = useGroupModelName();
   const item = useGroupReply(store, groupId, initial.streamId) ?? initial;
   const shown = hideDispatchBlocks(item.content);
   return (
-    <div className="group flex w-full items-start gap-2.5">
+    <div className="gc-bot-message group flex w-full items-start gap-3">
       <button
         type="button"
         className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
         title="查看本轮群聊讨论"
         onClick={onInspectBot}
       >
-        <BotAvatar avatar={bot?.avatar} size="md" state="working" />
+        <BotAvatar avatar={bot?.avatar} size="lg" state="working" />
       </button>
       <div className="min-w-0 flex-1">
         <div className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -271,7 +257,7 @@ function GroupStreamingMessageCard({
           </button>
           {item.modelId && (
             <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
-              {item.modelId}
+              {modelName(item.modelId)}
             </span>
           )}
         </div>
@@ -291,7 +277,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions: permissionsFor }: GroupChatViewProps) {
+export function GroupChatView({ collab, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, permissions: permissionsFor }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -303,7 +289,14 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
   };
   const [activeId, setActiveId] = useState<string | null>(() => collab.groups.find(g => g.id === initialGroupId)?.id ?? null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
-  const [groupView, setGroupView] = useState<"messages" | "visual" | "board" | "changes">("messages");
+  const [desktopLayout, setDesktopLayout] = useState(() => {
+    try {
+      const saved = localStorage.getItem(GROUP_LAYOUT_KEY);
+      return saved === null ? window.innerWidth >= 1180 : saved === "desktop";
+    }
+    catch { return false; }
+  });
+  const [groupView, setGroupView] = useState<GroupView>("messages");
   // 统一输入区：默认讨论，讨论结论由 daemon 自动派活；「立即开工」开关可跳过讨论直接并行派活。
   const [sendMode, setSendMode] = useState<"chat" | "task">("chat");
   /** 一次性多选的成员（讨论与开工都生效）；空 = 沿用 @ 或默认路由 */
@@ -311,7 +304,8 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
   const [targetsOpen, setTargetsOpen] = useState(false);
   const [dismissedPlanMsgId, setDismissedPlanMsgId] = useState<number | null>(null);
   const [showProgress, setShowProgress] = useState(true);
-  const [progressExpanded, setProgressExpanded] = useState(true);
+  const decisionRef = useRef<HTMLDivElement>(null);
+  const [expandPlan, setExpandPlan] = useState(0);
   const [workersOpen, setWorkersOpen] = useState(false);
   const [inspectedBot, setInspectedBot] = useState<{ botId: string; workerId?: string | null; focus?: DiscussionFocus } | null>(null);
   const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
@@ -362,8 +356,15 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
   const workersMenuRef = useRef<HTMLDivElement>(null);
 
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
+  useEffect(() => { onGroupNameChange?.(active?.name ?? ""); }, [active?.name, onGroupNameChange]);
   useEffect(() => { onProjectPathChange?.(active?.projectPath ?? null); }, [active?.projectPath, onProjectPathChange]);
-  const messages = useStore(collab.streams, state => activeId ? state.messages[activeId] : undefined) ?? EMPTY_MESSAGES;
+  const storedMessages = useStore(collab.streams, state => activeId ? state.messages[activeId] : undefined) ?? EMPTY_MESSAGES;
+  const messages = useMemo(() => storedMessages.filter(m => m.meta?.editState !== "superseded"), [storedMessages]);
+  useEffect(() => {
+    if (replyTo && storedMessages.some(m => m.id === replyTo.id &&
+      (m.meta?.editedAt || m.meta?.editState === "recalled" || m.meta?.editState === "superseded") &&
+      (!m.content || m.content.slice(0, 120) !== replyTo.snippet))) setReplyTo(null);
+  }, [storedMessages, replyTo]);
   const streamingList = useStore(collab.streams, state => activeId ? state.roster[activeId] : undefined) ?? EMPTY_STREAMS;
   const groupTaskStreams = useStore(collab.streams, state => state.progress);
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
@@ -392,6 +393,11 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     () => (active ? active.memberIds.map((id) => botOf.get(id)).filter((b): b is BotInfo => Boolean(b)) : []),
     [active, botOf]
   );
+  const coordinator = activeBots.find(bot => bot.id === active?.coordinatorBotId);
+  const planId = boardTasks.reduce((id, t) => Math.max(id, t.planSourceId ?? 0), 0);
+  const plan = planId ? boardTasks.filter(t => t.planSourceId === planId) : [];
+  const planState = planId && [...messages].reverse().find(m =>
+    m.meta?.sourceMessageId === planId && m.meta?.planState)?.meta?.planState;
   const dispatchMembers = useMemo<GroupDispatchCandidate[]>(
     () => activeBots.map((bot) => ({ id: bot.id, name: bot.name, enabled: bot.enabled })),
     [activeBots]
@@ -498,7 +504,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     if (!mentionQuery || !active) return [];
     const q = mentionQuery.query.trim().toLowerCase();
     const all: MentionOption[] = [
-      { id: "__all__", label: "all（全体成员）", insert: "all", avatar: "__all__", desc: "唤醒群内所有已启用的 Bot" },
+      { id: "__all__", label: "all（全体成员）", insert: "all", avatar: "__all__", desc: coordinator ? "开工由 " + coordinator.name + " 先分工，讨论可邀请全员" : "唤醒群内所有已启用的 Bot" },
       ...activeBots.map((b) => ({
         id: b.id,
         label: b.name,
@@ -509,7 +515,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     ];
     if (!q) return all;
     return all.filter((opt) => `${opt.label} ${opt.insert} ${opt.desc}`.toLowerCase().includes(q));
-  }, [mentionQuery, active, activeBots]);
+  }, [mentionQuery, active, activeBots, coordinator]);
 
   useEffect(() => {
     setMentionIdx(0);
@@ -519,13 +525,28 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     setSkillIdx(0);
   }, [skillTrigger?.query]);
 
+  const [locate, setLocate] = useState<{ groupId: string; taskId: string; quoteResult?: boolean }>();
   useEffect(() => {
-    if (!activeId && collab.groups.length > 0) setActiveId(collab.groups[0].id);
-  }, [collab.groups, activeId]);
+    if (!request) return;
+    setLocate(request.taskId ? { groupId: request.id, taskId: request.taskId, quoteResult: request.quoteResult } : undefined);
+    if (request.quoteResult) setSendMode("chat");
+    setMode("chat");
+    setGroupView("messages");
+    setActiveId(request.id);
+    onRequestHandled?.();
+  }, [request, onRequestHandled]);
+
+  useEffect(() => {
+    if (!activeId && !request && collab.groups.length > 0) setActiveId(collab.groups[0].id);
+  }, [collab.groups, activeId, request]);
 
   useEffect(() => {
     setHandoff(undefined);
     setSoulDialogOpen(false);
+    setMembersOpen(false);
+    setWorkersOpen(false);
+    setTurnSkillIds([]);
+    setCursorPos(0);
     setReplyTo(null);
     setRenaming(false);
     setSendError(null);
@@ -535,6 +556,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     setWorkspaceTab("work");
     setOpenedPrivateBots([]);
     setTargetsOpen(false);
+    setDispatchTargets([]);
     setDismissedPlanMsgId(null);
     collab.closeWorker();
     if (activeId) {
@@ -627,6 +649,19 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     () => (streamingList.length > 0 ? null : findLatestPendingPlanOptions(messages)),
     [messages, streamingList.length]
   );
+
+  const pendingGate = activeId && collab.gates[activeId]?.find(gate =>
+    gate.status === "pending" && messages.some(m => m.kind === "gate" && m.meta?.gateId === gate.id)
+  );
+  const openDecision = pendingGate ? () => {
+    const card = document.getElementById("group-gate-" + pendingGate.id);
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+  } : pendingPlanOptions ? () => {
+    setDismissedPlanMsgId(null);
+    setExpandPlan(value => value + 1);
+    requestAnimationFrame(() => decisionRef.current?.focus());
+  } : undefined;
 
   const sendSelectedPlanOption = async (
     option: GroupPlanOption,
@@ -726,6 +761,8 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
       if (shownGroupRef.current !== activeId) return;
       if (sameDraft) {
         setTextState("");
+        setDispatchTargets([]);
+        setTargetsOpen(false);
         setTurnSkillIds([]);
         setReplyTo(null);
       }
@@ -791,9 +828,52 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     [messages, showProgress, batchedTaskIds, streamingList, discussion]
   );
 
+  useEffect(() => {
+    if (!locate || locate.groupId !== activeId || groupView !== "messages") return;
+    const id = groupTaskOrigin(messages, locate.taskId);
+    if (!id) {
+      const timer = setTimeout(() => {
+        setSendNotice("最近的群消息中未找到该任务的派发记录。");
+        setLocate(undefined);
+      }, 2500);
+      return () => clearTimeout(timer);
+    }
+    const frame = requestAnimationFrame(() => {
+      if (locate.quoteResult) {
+        // Only quote a public group receipt. Never move the task draft,
+        // attachments, worktree instructions or private Bot history into the group.
+        const receipt = messages.slice().reverse().find(m => m.groupId === locate.groupId &&
+          m.taskId === locate.taskId && m.kind === "result" && m.sender === "bot" && !m.meta?.incomplete);
+        if (receipt) {
+          const author = botOf.get(receipt.botId ?? "")?.name ?? "Bot";
+          const snippet = cleanGroupSummary(receipt.meta?.result || receipt.content).slice(0, 120);
+          setReplyTo({ id: receipt.id, author, snippet: snippet || "任务结果" });
+          textareaRef.current?.focus({ preventScroll: true });
+        } else setSendNotice("当前群消息里没有可引用的公开结果，请核对后再发送。");
+      }
+      const element = document.getElementById(`group-message-${id}`);
+      if (element) {
+        element.scrollIntoView({ block: "center" });
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          element.animate([{ background: "var(--bg-active)" }, { background: "transparent" }], { duration: 2000 });
+        }
+      } else setSendNotice("来源记录未在当前群消息中显示。");
+      setLocate(undefined);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [locate, activeId, groupView, messages, botOf]);
+
   // Keep callbacks current without invalidating hundreds of immutable history rows.
   const messageActions: MessageActions = {
     setReplyTo, setHandoff, appendMention, dispatchFromReply,
+    change: async (m, content) => {
+      if (m.groupId !== activeId || disabled) throw new Error("请重新打开原群聊");
+      const result = await daemonRpc.request<{groupId: string; messages: GroupMessageView[]}>("group.changeMessage", {
+        groupId: m.groupId, messageId: m.id, revision: m.meta?.revision,
+        ...(content === undefined ? { action: "recall" } : { action: "edit", content })
+      });
+      if (result.groupId === m.groupId) collab.streams.accept(m.groupId, result.messages);
+    },
     inspect: (botId, focus) => inspectBot(botId, { focus }),
     inspectMessage: m => {
       if (!m.botId) return;
@@ -852,13 +932,13 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
 
     if (m.kind === "text" && (m.sender === "user" || m.sender === "bot")) {
       return <GroupTextMessage key={m.id} message={m} bots={botOf} projectPath={active?.projectPath}
-        thread={discussion.threads.get(m.id)} store={collab.streams} actions={actions} />;
+        replying={discussion.replyingTo.has(m.id)} thread={discussion.threads.get(m.id)} store={collab.streams} actions={actions} />;
     }
 
     if (m.kind === "text" && m.sender === "system" && m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
       return (
+        <div key={m.id} id={`group-message-${m.id}`} className="min-w-0 w-full">
         <GroupBatchSplit
-          key={m.id}
           batchId={m.id}
           prompt={typeof m.meta.prompt === "string" ? m.meta.prompt : ""}
           createdAt={m.createdAt}
@@ -873,6 +953,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
           onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
           onOpenTask={onOpenTask}
         />
+        </div>
       );
     }
 
@@ -951,13 +1032,14 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
         cleanGroupSummary(result ?? "") || result || ""
       );
       return (
-        <div className="group my-1.5 w-full rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
+        <div id={`group-message-${m.id}`} className="group my-1.5 w-full rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
           <div className="flex items-center gap-1.5">
             <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} state={botVisualStateFromRuntime(status)} />
             <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
             <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.completed}`}>{STATE_LABEL[status] ?? status}</span>
             {!result && <span className="min-w-0 flex-1 truncate text-fg-muted">{m.content}</span>}
             <div className="ml-auto flex items-center gap-1.5">
+              {(resultBody || m.content) && <CopyButton text={resultBody || m.content} label="复制" />}
               <button
                 type="button"
                 className="inline-flex items-center gap-0.5 rounded-full bg-surface px-2 py-0.5 text-[11px] text-fg-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover"
@@ -1062,102 +1144,53 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
     );
   };
 
+  const changeView = (view: GroupView) => {
+    setGroupView(view);
+    if (view === "changes") void groupChanges.refresh();
+  };
+  const openMember = (botId: string, workerId?: string) => inspectBot(botId, {
+    workerId: streamingList.some(item => item.botId === botId) ? null : workerId
+  });
+  const insertTrigger = (trigger: "@" | "/") => {
+    const field = textareaRef.current;
+    const start = field?.selectionStart ?? text.length;
+    const before = text.slice(0, start);
+    const prefix = before + (before && !/\s$/.test(before) ? " " : "") + trigger;
+    setText(prefix + text.slice(field?.selectionEnd ?? start));
+    setCursorPos(prefix.length);
+    requestAnimationFrame(() => {
+      field?.focus();
+      field?.setSelectionRange(prefix.length, prefix.length);
+    });
+  };
+
+  const activityRail = active && mode === "chat" && groupView === "messages" ? (
+    <GroupActivityRail key={active.id} rows={teamRows}
+      coordinatorId={coordinator?.id} projectPath={active.projectPath} tasks={boardTasks} plan={plan}
+      messages={messages} changes={groupChanges.activeSummary} onInspect={openMember}
+      onMembers={() => setMembersOpen(true)} onBoard={() => changeView("board")}
+      onChanges={() => changeView("changes")} onDecision={openDecision} decisionLabel={pendingGate ? pendingGate.question : undefined}
+    />
+  ) : null;
+
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
-      {/* 左侧群聊列表：可折叠，收起后保留一条 28px 的把手 */}
-      <div
-        id="group-list-panel"
-        aria-hidden={listCollapsed}
-        inert={listCollapsed}
-        className={`shrink-0 overflow-hidden transition-[width] duration-200 ease-out ${
-          listCollapsed ? "w-0" : "w-[clamp(196px,16vw,232px)] border-r border-line/60"
-        }`}
-      >
-        <div className="flex h-full w-[clamp(196px,16vw,232px)] flex-col bg-sidebar">
-        <div className="mt-2.5 flex gap-1 px-2.5">
-          <button
-            type="button"
-            className={`flex-1 rounded-full px-2 py-1 text-[12px] ${
-              mode === "chat" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover"
-            }`}
-            onClick={() => setMode("chat")}
-          >
-            群聊
-          </button>
-          <button
-            type="button"
-            className={`flex-1 rounded-full px-2 py-1 text-[12px] ${
-              mode === "runs" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover"
-            }`}
-            onClick={() => {
-              setMode("runs");
-              void collab.refreshRuns().catch(() => undefined);
-            }}
-          >
-            运行
-          </button>
-        </div>
-        {mode === "chat" && (
-          <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreation({})}>
-            <Plus size={14} />
-            新建群聊
-          </button>
-        )}
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-2.5">
-          {collab.groups.length === 0 && (
-            <div className="px-2 py-3 text-xs leading-[1.7] text-fg-faint">
-              还没有群聊。点击「新建群聊」拉入多位 Bot，支持轻量讨论或独立工作树并行开工。
-            </div>
-          )}
-          {collab.groups.map((g) => {
-            const gs = collab.statuses[g.id] ?? [];
-            const working = gs.some((s) => s.status === "running" || s.status === "queued");
-            const waiting = gs.some((s) => s.status === "awaiting_approval");
-            return (
-              <button
-                type="button"
-                key={g.id}
-                className={`mb-1 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition-colors ${
-                  g.id === activeId ? "bg-active font-semibold text-fg" : "text-fg hover:bg-hover"
-                }`}
-                onClick={() => setActiveId(g.id)}
-              >
-                <GroupFaces memberIds={g.memberIds} botOf={botOf} />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate" title={g.name}>{g.name}</div>
-                  <div className="truncate text-[10.5px] font-normal text-fg-faint">
-                    {baseName(g.projectPath)} · {g.memberIds.length} 位 Bot
-                  </div>
-                </div>
-                {waiting ? (
-                  <span className="h-2 w-2 shrink-0 rounded-full bg-amber" title="有待审批" />
-                ) : working ? (
-                  <Loader2 size={12} className="shrink-0 animate-spin text-green" />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-        </div>
-      </div>
-
+    <div data-group-layout={desktopLayout ? "desktop" : "chat"} className="gc-root relative flex min-h-0 min-w-0 flex-1 bg-surface">
+      <GroupNavigation activity={desktopLayout && !listCollapsed ? activityRail : null} collab={collab} bots={botOf} activeId={activeId} mode={mode}
+        collapsed={listCollapsed} onToggle={toggleGroupList}
+        onCreate={() => { setMode("chat"); setCreation({}); }}
+        onMode={value => {
+          setMode(value);
+          if (value === "runs") void collab.refreshRuns().catch(() => undefined);
+        }}
+        onSelect={id => {
+          setMode("chat");
+          setLocate(undefined);
+          setActiveId(id);
+          setGroupView("messages");
+          if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) setListCollapsed(true);
+        }} />
       <div className="@container relative flex min-h-0 min-w-0 flex-1">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={workspaceVisible && workspaceExpanded}>
-        {/* 折叠/展开群聊列表把手 */}
-        <button
-          type="button"
-          className={`absolute top-1/2 z-30 flex h-7 w-5 -translate-y-1/2 items-center justify-center rounded-full border border-line/75 bg-surface text-fg-muted shadow-xs transition-colors hover:border-line-strong hover:bg-hover hover:text-fg ${
-            listCollapsed ? "left-1.5" : "-left-2.5"
-          }`}
-          title={listCollapsed ? "展开群聊列表" : "收起群聊列表"}
-          aria-label={listCollapsed ? "展开群聊列表" : "收起群聊列表"}
-          aria-expanded={!listCollapsed}
-          aria-controls="group-list-panel"
-          onClick={toggleGroupList}
-        >
-          {listCollapsed ? <ChevronRight size={12} aria-hidden /> : <ChevronLeft size={12} aria-hidden />}
-        </button>
-
+        <div className="gc-content flex min-h-0 min-w-0 flex-1 flex-col" inert={workspaceVisible && workspaceExpanded}>
         {mode === "runs" || !active ? toolbar && <div className="absolute top-2 right-3 z-20">{toolbar}</div> : null}
         {mode === "runs" ? (
           <RunsPanel collab={collab} projects={projects} />
@@ -1165,9 +1198,8 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {active ? (
             <>
-              {/* 顶部 Header */}
-              <div className="flex flex-wrap items-center gap-2 border-b border-line/60 bg-surface px-4 py-2">
-                <GroupFaces memberIds={active.memberIds} botOf={botOf} />
+              <header className="gc-header">
+                <div className="gc-identity">
                 {renaming ? (
                   <input
                     aria-label="重命名群聊"
@@ -1191,128 +1223,50 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                       setRenaming(true);
                     }}
                   >
-                    <span className="truncate text-[13.5px] font-semibold text-fg">{active.name}</span>
+                    <span className="truncate text-base font-semibold text-fg">{active.name}</span>
                     <Pencil size={11} className="shrink-0 text-fg-faint opacity-0 group-hover:opacity-100" />
                   </button>
                 )}
-                <span className="hidden shrink-0 truncate text-xs text-fg-faint xl:inline">{baseName(active.projectPath)}</span>
-                <div className="flex-1" />
-                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-line/60 bg-subtle/60 p-0.5 text-[11.5px] whitespace-nowrap">
-                  <button
-                    type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "messages" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
-                    }`}
-                    aria-label="消息"
-                    aria-pressed={groupView === "messages"}
-                    title="消息"
-                    onClick={() => setGroupView("messages")}
-                  >
-                    <MessageSquare size={11} />
-                    <span>消息</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "visual" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
-                    }`}
-                    aria-label="协作"
-                    aria-pressed={groupView === "visual"}
-                    title="协作"
-                    onClick={() => setGroupView("visual")}
-                  >
-                    <LayoutGrid size={11} />
-                    <span>协作</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "board" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
-                    }`}
-                    aria-label="任务板"
-                    aria-pressed={groupView === "board"}
-                    title="任务板"
-                    onClick={() => setGroupView("board")}
-                  >
-                    <ListChecks size={11} />
-                    <span>任务板</span>
-                    {boardTasks.some((t) => t.status === "open") && (
-                      <span className="rounded-full bg-active px-1.5 text-[10px] font-medium text-fg">
-                        {boardTasks.filter((t) => t.status === "open").length}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "changes" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
-                    }`}
-                    aria-label="变更文件"
-                    aria-pressed={groupView === "changes"}
-                    title={
-                      groupChanges.activeSummary.totalFiles > 0
-                        ? `集中查看本群 ${groupChanges.activeSummary.totalFiles} 个待应用修改文件（+${groupChanges.activeSummary.totalAdditions} -${groupChanges.activeSummary.totalDeletions}）`
-                        : "集中查看本群各 Bot 沙箱的修改文件与 Diff"
-                    }
-                    onClick={() => {
-                      setGroupView("changes");
-                      void groupChanges.refresh();
-                    }}
-                  >
-                    <FileDiff size={11} />
-                    <span>变更</span>
-                    {groupChanges.activeSummary.totalFiles > 0 && (
-                      <span className="rounded-full bg-green-bg px-1.5 text-[10px] font-medium text-green">
-                        {groupChanges.activeSummary.totalFiles}
-                      </span>
-                    )}
-                  </button>
+                  <div className="flex items-center gap-1.5 px-1 text-xs text-fg-muted" title={active.projectPath}>
+                    <FolderGit2 size={14} className="shrink-0" /><span className="truncate">{baseName(active.projectPath)}</span>
+                    {projects.some(p => p.path === active.projectPath) && <OpenProjectActivity path={active.projectPath} />}
+                  </div>
                 </div>
-
-                <button
-                  type="button"
-                  className={`${ICON_BTN} relative`}
-                  aria-label="群规范 (GROUP_SOUL.md)"
-                  title="编辑群级共享规范（GROUP_SOUL.md），对群内全部 Bot 生效"
-                  disabled={disabled}
-                  onClick={() => setSoulDialogOpen(true)}
-                >
-                  <BookText size={15} />
-                  {Boolean(active.groupSoul?.trim()) && (
-                    <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden />
-                  )}
-                </button>
+                <GroupTabs view={groupView} count={groupChanges.activeSummary.totalFiles} onChange={changeView} />
+                <div className="gc-tools">
+                <GroupHistorySearch key={`history-${active.id}`} messages={messages} bots={botOf} onReply={reply => {
+                  changeView("messages");
+                  setReplyTo(reply);
+                  requestAnimationFrame(() => textareaRef.current?.focus());
+                }} />
                 {soulDialogOpen && (
                   <GroupSoulDialog
-                    key={active.id}
+                    key={`soul-${active.id}`}
                     groupId={active.id}
                     groupName={active.name}
+                    members={activeBots}
+                    coordinatorSetting={active.coordinatorSetting}
                     initialContent={active.groupSoul ?? ""}
                     onSave={collab.saveGroupSoul}
                     onClose={() => setSoulDialogOpen(false)}
                   />
                 )}
 
-                <button type="button" className={ICON_BTN} aria-label="群交接" title="群交接" disabled={disabled}
-                  onClick={() => setHandoff({ groupId: active.id })}><FileText size={15} /></button>
-                {handoff?.groupId === active.id && <GroupHandoffDialog key={active.id} groupId={active.id} bots={botOf}
+                <button type="button" className="gc-icon" aria-label="群交接" title="群交接" disabled={disabled}
+                  onClick={() => setHandoff({ groupId: active.id })}><FileText size={17} /></button>
+                {handoff?.groupId === active.id && <GroupHandoffDialog key={`handoff-${active.id}`} groupId={active.id} bots={botOf}
                   messages={messages} initial={handoff.initial} onClose={() => setHandoff(undefined)} />}
 
                 {groupWorkers.length > 0 && (
                   <div className="relative shrink-0" ref={workersMenuRef}>
                     <button
                       type="button"
-                      className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line/65 bg-surface px-2.5 text-[11.5px] whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-hover/60 hover:text-fg"
-                      onClick={() => setWorkersOpen((v) => !v)}
-                      title="查看各 Bot 的独立沙箱运行过程与代码变更"
-                    >
-                      {activeWorkers.length > 0 ? (
-                        <span className="h-1.5 w-1.5 rounded-full bg-blue" aria-hidden />
-                      ) : (
-                        <Cpu size={12} />
-                      )}
-                      <span>{activeWorkers.length > 0 ? `沙箱 ${activeWorkers.length}` : `沙箱 ${groupWorkers.length}`}</span>
-                      <ChevronDown size={11} className="text-fg-faint" />
+                      className="gc-icon relative"
+                      onClick={() => setWorkersOpen(v => !v)}
+                      aria-label="独立沙箱" aria-expanded={workersOpen}
+                      title={`独立沙箱 · ${activeWorkers.length} 个活跃，共 ${groupWorkers.length} 个`}>
+                      <Cpu size={17} />
+                      {activeWorkers.length > 0 && <span className="absolute right-1 top-1 size-1.5 rounded-full bg-green" />}
                     </button>
                     {workersOpen && (
                       <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] oc-popover rounded-2xl p-1.5">
@@ -1363,68 +1317,57 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
 
                 <button
                   type="button"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line/65 bg-surface px-2 text-[11.5px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-hover/60 hover:text-fg"
-                  onClick={() => setMembersOpen(true)}
-                  title="管理群成员"
-                >
-                  <UserPlus size={12} />
-                  <span>{active.memberIds.length}</span>
+                  className="gc-icon" onClick={() => setMembersOpen(true)} title="管理群成员" aria-label="管理群成员">
+                  <Users size={17} />
                 </button>
-                <button
-                  type="button"
-                  className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red"
-                  title="删除群聊（不删除机器人与任务）"
-                  onClick={() => {
-                    if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息、群交接和群内单聊会删除，Bot 与历史任务会保留。`)) return;
-                    const deletingId = active.id;
-                    void collab.deleteGroup(deletingId)
-                      .then(() => setActiveId((current) => current === deletingId ? null : current))
-                      .catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
-                  }}
-                >
-                  <Trash2 size={13} />
-                </button>
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <button type="button" className="gc-icon" title="群设置" aria-label="群设置"><Ellipsis size={18} /></button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content align="end" sideOffset={8} className="oc-popover gc-settings">
+                      <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setSoulDialogOpen(true))}>
+                        <BookText size={15} />群总控与群规范
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item onSelect={() => requestAnimationFrame(() => { setRenameDraft(active.name); setRenaming(true); })}>
+                        <Pencil size={15} />重命名群聊
+                      </DropdownMenu.Item>
+                      <DropdownMenu.CheckboxItem checked={desktopLayout} onCheckedChange={value => {
+                        const next = value === true;
+                        setDesktopLayout(next);
+                        try { localStorage.setItem(GROUP_LAYOUT_KEY, next ? "desktop" : "chat"); }
+                        catch { /* 无本地存储时仅记住本次选择。 */ }
+                      }}>
+                        <Check size={15} className={desktopLayout ? "" : "invisible"} />跟随桌面布局与配色
+                      </DropdownMenu.CheckboxItem>
+                      <DropdownMenu.CheckboxItem checked={showProgress} onCheckedChange={value => setShowProgress(value === true)}>
+                        <Check size={15} className={showProgress ? "" : "invisible"} />显示进度消息
+                      </DropdownMenu.CheckboxItem>
+                      <DropdownMenu.Item className="text-red" disabled={disabled} onSelect={() => {
+                          if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息、群交接和群内单聊会删除，Bot 与历史任务会保留。`)) return;
+                          const deletingId = active.id;
+                          void collab.deleteGroup(deletingId)
+                            .then(() => setActiveId((current) => current === deletingId ? null : current))
+                            .catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
+                      }}>
+                        <Trash2 size={15} />删除群聊
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
                 {toolbar}
-              </div>
-
-              {groupView === "messages" && (
-                <>
-                  <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id}
-                    onOpen={(botId, workerId) => inspectBot(botId, { workerId: streamingList.some(s => s.botId === botId) ? null : workerId })} />
-                  {groupChanges.activeSummary.totalFiles > 0 && (
-                    <div className="flex items-center gap-2 border-b border-line/50 bg-subtle/35 px-4 py-1.5 text-[11.5px]">
-                      <FileDiff size={13} className="shrink-0 text-green" />
-                      <span className="font-medium text-fg">
-                        本群待应用变更：{groupChanges.activeSummary.totalFiles} 个文件
-                      </span>
-                      <span className="font-code text-[11px]">
-                        <span className="text-green">+{groupChanges.activeSummary.totalAdditions}</span>{" "}
-                        <span className="text-red">-{groupChanges.activeSummary.totalDeletions}</span>
-                      </span>
-                      <span className="hidden truncate text-fg-faint sm:inline">
-                        · {groupChanges.activeSummary.files.slice(0, 3).map((f) => f.path.split("/").pop()).join("、")}
-                        {groupChanges.activeSummary.files.length > 3 ? ` 等 ${groupChanges.activeSummary.files.length} 项` : ""}
-                      </span>
-                      {groupChanges.activeSummary.conflictFileCount > 0 && (
-                        <span className="rounded-full bg-amber-bg px-1.5 py-px text-[10.5px] font-medium text-amber">
-                          {groupChanges.activeSummary.conflictFileCount} 处同文件冲突
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        className="ml-auto shrink-0 rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-medium text-fg ring-1 ring-line transition-colors hover:bg-hover hover:ring-line-strong"
-                        onClick={() => {
-                          setGroupView("changes");
-                          void groupChanges.refresh();
-                        }}
-                      >
-                        集中审阅 Diff →
-                      </button>
+                </div>
+              </header>
+              <div className="gc-body flex min-h-0 flex-1">
+                <div className="gc-main flex min-h-0 min-w-0 flex-1 flex-col">
+                  {groupView === "messages" && (
+                    <div className="gc-compact">
+                      {openDecision && <button type="button" className="gc-decision-link" onClick={openDecision}>
+                        <FileText size={14} />{pendingGate ? pendingGate.question : "查看待选方案"}
+                      </button>}
+                      <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id} onOpen={openMember} />
                     </div>
                   )}
-                </>
-              )}
-
               {/* 消息流 / 协作可视化视图 / 任务板 / 集中变更文件 */}
               {groupView === "changes" ? (
                 <GroupChangesPanel
@@ -1472,7 +1415,6 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                   onReview={async (boardTaskId, decision, note) => {
                     await collab.reviewBoardTask(active.id, boardTaskId, decision, note);
                   }}
-                  dockOpen={dockOpen}
                   onDispatch={async () => {
                     const content = "请从群任务板认领一条与你职责最匹配的任务，执行并在群里汇报进展。";
                     const key = JSON.stringify([content, "board"]);
@@ -1508,12 +1450,15 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                   dockOpen={dockOpen} jumpRef={jumpRef}>
                   {visibleMessages.length === 0 && (
                     <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
-                      <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-active text-fg-muted">
-                        <Bot size={24} />
-                      </span>
+                      <div className="flex items-center -space-x-1.5 py-1">
+                        {activeBots.length ? activeBots.slice(0, 4).map(member => (
+                          <BotAvatar key={member.id} avatar={member.avatar} title={member.name} size="lg" className="ring-2 ring-surface" />
+                        )) : <Users size={24} />}
+                      </div>
                       <h3 className="m-0 text-base font-semibold text-fg">群聊已就绪</h3>
                       <p className="m-0 max-w-[420px] text-[12px] leading-[1.7]">
-                        直接说需求即可：成员先讨论，形成结论后自动派活（可多人并行，每人独立工作树）。输入 <code className="rounded bg-active px-1">@</code> 指定成员，或开启「立即开工」跳过讨论。
+                        {coordinator ? "发送「@所有人 开始干活」并描述需求。总控会选人、安排顺序并验收结果。" :
+                          "输入 @ 指定成员，或开启「立即开工」直接派活。可在群规范中设置总控。"}
                       </p>
                     </div>
                   )}
@@ -1573,11 +1518,12 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
               )}
 
               {groupView === "messages" && (
-                <div className={`mx-auto w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
+                <div ref={decisionRef} tabIndex={-1} className={`gc-decision mx-auto w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
                   {pendingPlanOptions && dismissedPlanMsgId !== pendingPlanOptions.messageId && (
                     <GroupPlanOptionsCard
                       key={pendingPlanOptions.messageId}
                       pending={pendingPlanOptions}
+                      expandRequest={expandPlan}
                       authorName={(pendingPlanOptions.botId ? botOf.get(pendingPlanOptions.botId)?.name : undefined) ?? "成员"}
                       members={dispatchMembers}
                       selectedTargets={dispatchTargets}
@@ -1644,7 +1590,21 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                   />
                 )}
 
-                <div className="rounded-2xl border border-line/80 bg-surface px-3.5 pt-3 pb-2.5 shadow-[0_2px_12px_rgba(15,23,42,0.04)] transition-colors focus-within:border-line-strong">
+                <div className="gc-composer">
+                  {coordinator && (
+                    <div className="mb-2 flex items-center gap-2 border-b border-line/60 pb-2 text-[11.5px] text-fg-muted">
+                      <button type="button" className="truncate hover:text-fg" onClick={() => setSoulDialogOpen(true)} disabled={disabled}>
+                        总控 · {coordinator.name}{!coordinator.enabled && "（已暂停）"}
+                      </button>
+                      {plan.length > 0 && <button type="button" className="ml-auto truncate tabular-nums hover:text-fg"
+                        onClick={() => setGroupView("board")} title="查看任务顺序与交付记录。在群内发送「暂停计划」「继续」或「取消计划」可控制后续派发。">
+                        {planState === "paused" ? "已暂停" : planState === "completed" ? "验收通过" :
+                          planState === "reviewing" ? "验收中" : planState === "cancelled" ? "已取消" : "任务板"}
+                        {" · "}{plan.filter(t => t.status === "completed").length}/{plan.length} 已完成
+                        {plan.some(t => t.status === "waiting_dependency") && " · 有任务等待前置交付"}
+                      </button>}
+                    </div>
+                  )}
                   {turnSkills.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                       <TurnSkillBadges
@@ -1686,12 +1646,9 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                         ? groupPrediction(active.id, messages.at(-1)) : null}
                     onAccept={(prompt) => { setText(prompt); setCursorPos(prompt.length); }}
                     rows={2}
-                    className="max-h-[200px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
-                    placeholder={
-                      sendMode === "chat"
-                        ? "说说你的想法或需求；讨论出结论后会自动派给合适的成员开工，输入 @ 可指定成员…"
-                        : "描述要完成的任务；将跳过讨论，直接并行派给所选成员（未选时按 @ 或首位成员）…"
-                    }
+                    className="max-h-[min(24vh,200px)] w-full resize-none oc-field-inner px-1 py-0.5 text-[14px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
+                    placeholder={sendMode === "task" ? "描述任务，@ 指定执行成员…" :
+                      coordinator ? "输入消息，@所有人 由总控分工，/ 调用技能" : "输入消息，@ 提及成员，/ 调用技能"}
                     value={text}
                     disabled={disabled}
                     readOnly={sending}
@@ -1759,113 +1716,26 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
                     }}
                   />
 
-                  <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-line/45 pt-2">
-                    {permissions && (
-                      <>
-                        <ExecutionPermissions
-                          {...permissions}
-                          disabled={permissions.disabled || sending}
-                          roots={active ? [active.projectPath] : []}
-                          followUp={false}
-                        />
-                        <span className="mx-0.5 h-3.5 w-px bg-line/70" aria-hidden />
-                      </>
-                    )}
-                    {/* 统一输入：默认「讨论 → 结论自动派活」；「立即开工」跳过讨论直接并行派活 */}
-                    <button
-                      type="button"
-                      className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                        sendMode === "task"
-                          ? "bg-fg text-surface"
-                          : "text-fg-muted hover:bg-hover hover:text-fg"
-                      }`}
-                      title={sendMode === "task"
-                        ? "立即开工已开启：跳过讨论，直接并行派给所选成员（每人独立工作树）"
-                        : "默认先讨论，结论出来后自动派活；开启后跳过讨论直接开工"}
-                      aria-pressed={sendMode === "task"}
-                      onClick={() => setSendMode((mode) => (mode === "task" ? "chat" : "task"))}
-                    >
-                      <Zap size={12} />
-                      <span>立即开工</span>
-                    </button>
-                    {sendMode === "chat" && (
-                      <button
-                        type="button"
-                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] whitespace-nowrap transition-colors ${
-                          autoDispatchEnabled
-                            ? "text-fg-muted hover:bg-hover hover:text-fg"
-                            : "text-fg-faint hover:bg-hover hover:text-fg-muted"
-                        }`}
-                        title={autoDispatchEnabled
-                          ? "自动派活已开启：讨论形成结论后自动派给合适成员并行开工（点击暂停）"
-                          : "自动派活已暂停：仅进行讨论，不自动开工（点击开启）"}
-                        aria-pressed={autoDispatchEnabled}
-                        disabled={daemonSettings.saving}
-                        onClick={toggleAutoDispatch}
-                      >
-                        <span className={`h-1.5 w-1.5 rounded-full ${autoDispatchEnabled ? "bg-green" : "bg-fg-faint/45"}`} />
-                        <span>自动派活</span>
-                      </button>
-                    )}
-                    {dispatchMembers.filter((member) => member.enabled).length > 1 && (
-                      <button
-                        type="button"
-                        className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] whitespace-nowrap transition-colors ${
-                          targetsOpen || dispatchTargets.length > 0 ? "bg-subtle text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                        }`}
-                        title="选择参与成员：讨论时只让所选成员回应，开工时并行派给所选成员"
-                        aria-expanded={targetsOpen || dispatchTargets.length > 0}
-                        onClick={() => {
-                          if (targetsOpen || dispatchTargets.length > 0) {
-                            setTargetsOpen(false);
-                            setDispatchTargets([]);
-                          } else setTargetsOpen(true);
-                        }}
-                      >
-                        <Users size={12} />
-                        <span>{dispatchTargets.length > 0 ? `成员 ${dispatchTargets.length}` : "成员"}</span>
-                      </button>
-                    )}
-
-                    <div className="flex-1" />
-
-                    {/* 极简 @ 召唤按钮（点击弹出成员选择，无横向滚动条） */}
-                    <button
-                      type="button"
-                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
-                      title="召唤指定 Bot（或直接输入 @）"
-                      disabled={disabled || activeBots.length === 0}
-                      onClick={() => {
-                        const prefix = text && !/\s$/.test(text) ? `${text} @` : `${text}@`;
-                        setText(prefix);
-                        setCursorPos(prefix.length);
-                        requestAnimationFrame(() => {
-                          const el = textareaRef.current;
-                          if (el) {
-                            el.focus();
-                            el.setSelectionRange(prefix.length, prefix.length);
-                          }
-                        });
-                      }}
-                    >
-                      <AtSign size={13} />
-                      <span className="hidden sm:inline">提及</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
-                      disabled={!text.trim() || sending || disabled}
-                      onMouseDown={event => event.preventDefault()}
-                      title={
-                        sendMode === "chat" ? "发送（讨论后自动派活）" : "立即并行开工"
-                      }
-                      onClick={() => void submit()}
-                    >
-                      {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
-                    </button>
-                  </div>
+                  <GroupComposerActions
+                    task={sendMode === "task"} coordinator={Boolean(coordinator)} automatic={autoDispatchEnabled}
+                    saving={Boolean(daemonSettings.saving)} busy={sending} disabled={disabled} empty={!text.trim()}
+                    canMention={activeBots.length > 0} canPick={dispatchMembers.filter(member => member.enabled).length > 1}
+                    picking={targetsOpen || dispatchTargets.length > 0} selected={dispatchTargets.length}
+                    onMode={() => setSendMode(mode => mode === "task" ? "chat" : "task")}
+                    onAuto={toggleAutoDispatch} onInsert={insertTrigger} onSend={() => void submit()}
+                    onPick={() => {
+                      if (targetsOpen || dispatchTargets.length > 0) {
+                        setTargetsOpen(false);
+                        setDispatchTargets([]);
+                      } else setTargetsOpen(true);
+                    }}
+                    permissions={permissions && <ExecutionPermissions {...permissions}
+                      disabled={permissions.disabled || sending} roots={[active.projectPath]} followUp={false} />}
+                  />
                 </div>
+              </div>
+                </div>
+                {(!desktopLayout || listCollapsed) && activityRail}
               </div>
             </>
           ) : (
@@ -1890,7 +1760,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
             data-group-bot-workspace
             className={`oc-popover absolute z-[35] min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl ${
               workspaceVisible ? "flex" : "hidden"
-            } ${workspaceExpanded ? "inset-2" : "bottom-2 right-2 top-[52px] w-[370px] max-w-[calc(100%-1rem)] @min-[850px]:static @min-[850px]:m-2 @min-[850px]:ml-0 @min-[850px]:shrink-0 @min-[850px]:border-0 @min-[850px]:shadow-none"}`}
+            } ${workspaceExpanded ? "inset-2" : "bottom-2 right-2 top-2 w-[min(480px,100%-1rem)] @min-[1020px]:static @min-[1020px]:m-2 @min-[1020px]:ml-0 @min-[1020px]:shrink-0"}`}
             onKeyDown={(event) => {
               if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
               event.stopPropagation();
@@ -1963,6 +1833,7 @@ export function GroupChatView({ collab, initialGroupId, skills = [], onRefreshSk
         <GroupCreateDialog
           bots={collab.bots}
           initialBotId={creation.botId}
+          initialProjectPath={creation.projectPath}
           projects={projects}
           onClose={() => setCreation(null)}
           onCreate={async ({ name, projectPath, memberIds }) => {

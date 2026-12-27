@@ -4,7 +4,7 @@ import { useLocalUsage } from "./account-data";
 import { t, useI18n } from "../../../lib/i18n";
 import { BarList, Heatmap, StatTile } from "../charts";
 import { useSettings } from "../context";
-import { Button, Card, Note, SectionHeader } from "../primitives";
+import { Button, Card, Note, SectionDescription } from "../primitives";
 
 function formatDuration(ms: number, en: boolean): string {
   if (ms <= 0) return "—";
@@ -24,7 +24,7 @@ export function ProfileSection() {
 
   return (
     <div>
-      <SectionHeader title={t("profile.title")} desc={en ? "The last 90 days of activity recorded by this device. This is not a cloud account profile." : "本机最近 90 天内记录的活动，不含其他设备的云账号记录。"} />
+      <SectionDescription desc={en ? "The last 90 days of activity recorded by this device. This is not a cloud account profile." : "本机最近 90 天内记录的活动，不含其他设备的云账号记录。"} />
 
       <Card
         title={t("profile.overview")}
@@ -36,20 +36,12 @@ export function ProfileSection() {
         }
       >
         {stats && totals?.requests ? (
-          <>
-            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-              <StatTile value={(totals.inputTokens + totals.outputTokens).toLocaleString()} label={t("profile.totalTokens")} />
-              <StatTile value={String(totals.requests)} label={t("profile.requests")} />
-              <StatTile value={String(stats.streakDays)} label={t("profile.streak")} />
-              <StatTile value={formatDuration(stats.longestSessionMs, en)} label={t("profile.longestSession")} />
-            </div>
-            <div className="mt-3">
-              <div className="mb-2 text-[11.5px] text-fg-faint">
-                {t("profile.heatmap")} · {t("profile.activeDays", { days: stats.activeDays })}
-              </div>
-              <Heatmap daily={stats.daily} days={90} />
-            </div>
-          </>
+          <div className="settings-stats">
+            <StatTile value={(totals.inputTokens + totals.outputTokens).toLocaleString()} label={t("profile.totalTokens")} />
+            <StatTile value={String(totals.requests)} label={t("profile.requests")} />
+            <StatTile value={String(stats.streakDays)} label={t("profile.streak")} />
+            <StatTile value={formatDuration(stats.longestSessionMs, en)} label={t("profile.longestSession")} />
+          </div>
         ) : (
           <div className="text-xs text-fg-faint">{!connected ? t("nav.engineOffline") : loading ? t("common.loading") : !error ? t("common.empty") : null}</div>
         )}
@@ -58,12 +50,17 @@ export function ProfileSection() {
 
       {Boolean(stats?.totals.requests) && stats && (
         <>
-          <Card title={t("profile.topModels")}>
-            <BarList rows={stats.byModel} emptyLabel={t("common.empty")} />
+          <Card title={t("profile.heatmap")} right={<span className="text-xs text-fg-muted">{t("profile.activeDays", { days: stats.activeDays })}</span>}>
+            <Heatmap daily={stats.daily} days={90} />
           </Card>
-          <Card title={t("profile.topTools")}>
-            <BarList rows={stats.tools} emptyLabel={t("common.empty")} />
-          </Card>
+          <div className="settings-rankings">
+            <Card title={t("profile.topModels")}>
+              <BarList rows={stats.byModel} emptyLabel={t("common.empty")} />
+            </Card>
+            <Card title={t("profile.topTools")}>
+              <BarList rows={stats.tools} emptyLabel={t("common.empty")} />
+            </Card>
+          </div>
         </>
       )}
     </div>

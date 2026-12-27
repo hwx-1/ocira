@@ -12,9 +12,10 @@ import {
   Loader2,
   Sparkles
 } from "lucide-react";
+import type { FileChangeStat } from "./thread/ActivityLog";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import {
-  baseName,
+  baseName, isSystemNodeId,
   isAbsolutePath,
   joinPath,
   type FileProposal,
@@ -24,6 +25,10 @@ import {
 import type { WorktreeDiffState } from "./ChangesPanel";
 
 interface TaskSummaryPaneProps {
+  files: FileChangeStat[];
+  needsApproval: boolean;
+  approvalPolicy?: string;
+  onOpenChanges: () => void;
   task: TaskSummary | null;
   detail: TaskDetail | undefined;
   experts: ExpertConfig[];
@@ -58,6 +63,7 @@ function parseDiffFiles(diffText: string): string[] {
  * 上半区展示任务待办 / DAG 执行进展，下半区展示上下文与关联文件，点击文件直接在右侧「文件」标签预览。
  */
 export function TaskSummaryPane({
+  files, needsApproval, approvalPolicy, onOpenChanges,
   task,
   detail,
   experts,
@@ -90,18 +96,15 @@ export function TaskSummaryPane({
         ordered.push({ id: node.nodeId, title: node.title, expertId: node.expertId, status: node.status });
       }
     }
-    return ordered;
+    return ordered.filter(node => !isSystemNodeId(node.id));
   }, [detail]);
 
   const completedNodes = nodes.filter((n) => n.status === "completed").length;
-  const progressPct = useMemo(() => {
-    if (nodes.length > 0) return Math.round((completedNodes / nodes.length) * 100);
-    if (!task) return 0;
-    if (task.status === "completed") return 100;
-    if (task.status === "running") return 35;
-    if (task.status === "queued") return 10;
-    return 0;
-  }, [nodes.length, completedNodes, task]);
+  const status = !task ? "未选择任务" : needsApproval ? "等待确认" : ({
+    queued: "排队中", running: "执行中", completed: "已完成", waiting_input: "等待回答",
+    cancelled: "已取消", interrupted: "已中断", failed: "执行失败"
+  })[task.status];
+  const current = nodes.find(node => node.status === "running" || node.status === "waiting_approval");
 
   const relatedFiles = useMemo<RelatedFile[]>(() => {
     const map = new Map<string, RelatedFile>();
@@ -146,7 +149,18 @@ export function TaskSummaryPane({
   const expertName = (id: string) => experts.find((e) => e.id === id)?.name ?? id;
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-surface px-4 py-3 text-xs text-fg">
+    <div className="oc-summary flex h-full min-h-0 flex-col overflow-y-auto text-xs text-fg">
+      <h2 className="m-0 text-base font-medium">任务详情</h2>
+      {task && <section className="oc-progress">
+        <div className="flex items-center justify-between gap-2">
+          <span className="oc-count">{status}</span>
+          {nodes.length > 0 && <span className="font-code tabular-nums">{completedNodes} / {nodes.length}</span>}
+        </div>
+        {nodes.length > 0 && <div className="oc-segments" aria-hidden>
+          {nodes.map(node => <i key={node.id} data-done={node.status === "completed"} />)}
+        </div>}
+        {current && <span className="block truncate text-fg-muted" title={current.title}>{current.title}</span>}
+      </section>}
       {/* 待办 / 执行进展 */}
       <section className="flex flex-col">
         <button
@@ -155,7 +169,7 @@ export function TaskSummaryPane({
           aria-expanded={todosOpen}
           onClick={() => setTodosOpen((v) => !v)}
         >
-          <span>待办</span>
+          <span>执行计划</span>
           {todosOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           {nodes.length > 0 && (
             <span className="ml-1 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
@@ -167,7 +181,7 @@ export function TaskSummaryPane({
         {todosOpen && (
           <div className="mt-2">
             {nodes.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+              <div className="flex flex-col items-center justify-center gap-2 py-4 text-center">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-subtle text-fg-faint">
                   <ListTodo size={16} />
                 </div>
@@ -208,10 +222,31 @@ export function TaskSummaryPane({
         )}
       </section>
 
-      <div className="mt-4" />
+      {task && <section className="oc-summary-changes">
+        <div className="mb-3 flex items-center gap-4 text-[13px]">
+          <span className="mr-auto font-medium">文件变更</span>
+          {files.length > 0 && <>
+            <span className="text-green">+{files.reduce((sum, file) => sum + file.additions, 0)}</span>
+            <span className="text-red">−{files.reduce((sum, file) => sum + file.deletions, 0)}</span>
+          </>}
+        </div>
+        {files.map(file => <button type="button" key={file.path} title={file.path}
+          className="flex w-full items-center gap-3 rounded-md py-2.5 text-left hover:bg-hover"
+          onClick={() => onOpenFile(joinPath(detail?.worktree?.worktreePath || task.worktreePath || task.workspacePath, file.path))}>
+          <FileCode2 size={14} className="shrink-0 text-fg-muted" />
+          <span className="flex-1 truncate">{baseName(file.path)}</span>
+          <span className="text-fg-muted">+{file.additions}</span><span className="text-fg-muted">−{file.deletions}</span>
+        </button>)}
+        <button type="button" className="oc-button mt-2 w-full border-line-strong" onClick={onOpenChanges}>
+          <GitBranch size={14} />查看全部变更
+        </button>
+      </section>}
+      {approvalPolicy && <div className="flex justify-between gap-4 text-fg-muted">
+        <span className="shrink-0">审批策略</span><span>{approvalPolicy}</span>
+      </div>}
 
       {/* 上下文与关联文件 */}
-      <section className="flex min-h-0 flex-1 flex-col">
+      <section className="flex flex-col">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -222,18 +257,9 @@ export function TaskSummaryPane({
             <span>上下文</span>
             {contextOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </button>
-          <span className="text-[11px] tabular-nums text-fg-faint">{progressPct}%</span>
         </div>
-
         {contextOpen && (
           <div className="mt-2 flex flex-col gap-3">
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-active">
-              <div
-                className="h-full rounded-full bg-fg-muted/60 transition-[width] duration-300"
-                style={{ width: `${Math.max(progressPct, task ? 6 : 0)}%` }}
-              />
-            </div>
-
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -322,7 +348,7 @@ export function TaskSummaryPane({
                 )}
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-fg-faint">任务状态</span>
-                  <span className="font-medium text-fg">{task ? task.status : "未选择任务"}</span>
+                  <span className="font-medium text-fg">{status}</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-fg-faint">时间线事件</span>

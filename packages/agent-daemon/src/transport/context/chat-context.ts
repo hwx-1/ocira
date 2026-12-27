@@ -8,6 +8,7 @@ import type { createDocumentOutput } from "../../documents/document-tools.js";
 import type { DocumentPlan } from "../../documents/document-intent.js";
 import type { ProjectGuidanceStore } from "../../system/project-guidance.js";
 import { requireSummonedSkillsPrompt, type LocalSkillScanOptions } from "../../skills/local-skills.js";
+import { createTurnRetrieval } from "../../rag/turn.js";
 import { buildScopedMemorySources } from "../../system/memory-context.js";
 import type { ContextSource } from "../../context/sources.js";
 import { loadBotPrompt, readBotMetadata } from "../../system/bot-store.js";
@@ -42,15 +43,21 @@ export function buildChatContext(turn: ChatTurn) {
   const memoryProjectPath = existing?.groupId
     ? daemonDb.getGroup(existing.groupId)?.project_path
     : sessionProject ?? summonedBot?.project_path;
-  const memoryVisible = !turn.remote && (!existing || canReadThreadMemory({ kind: "chat", id: sessionId }));
-  const contextSources: ContextSource[] = memoryVisible
-    ? buildScopedMemorySources(memoryProjectPath ?? undefined, activeBot?.id, lastText, { projectOnly: Boolean(existing?.groupId) }) : [];
+  const retrieval = createTurnRetrieval({
+    audience: turn.remote ? "external" : existing?.groupId ? "project" : "private",
+    projectPath: memoryProjectPath ?? undefined, botId: activeBot?.id, query: lastText
+  }, {
+    canReadMemory: () => engineSettings.get().personalization.memoryEnabled && canReadThreadMemory({ kind: "chat", id: sessionId }),
+    memory: buildScopedMemorySources
+  });
+  const guidance: ContextSource[] = [];
+  const role: ContextSource[] = [];
   // Only an established binding (or the first turn's explicit project), never
   // a temporary @mention, pasted history or an extra root, selects the project.
   const guidanceProject = existing ? existing.projectPath : sessionProject;
   const guidanceOwner = guidanceProject && !turn.remote ? turn.owner() : undefined;
   if (guidanceOwner && guidanceProject && !existing?.groupId && !existing?.archivedAt) {
-    contextSources.push(...turn.projectGuidance.sources(guidanceOwner, guidanceProject, () =>
+    guidance.push(...turn.projectGuidance.sources(guidanceOwner, guidanceProject, () =>
       turn.owner() === guidanceOwner && (!existing || historySync.canUseConversation(sessionId, existing.createdAt))));
   }
   const usesOwnBotPrompt = bot && (!summonedBot || summonedBot.id === bot.id);
@@ -75,23 +82,15 @@ export function buildChatContext(turn: ChatTurn) {
     ? requireSummonedSkillsPrompt(input.skillIds,
       turn.skillOptions({ workspacePath: memoryProjectPath ?? undefined, bot: activeBot })).prompt
     : "";
-  const system = bot && summonedBot && summonedBot.id !== bot.id
-    ? [
-        loadBotPrompt(summonedBot, { projectPath: memoryProjectPath, memoryQuery: lastText, contextSources, includeStructuredMemory: false, includeMemory: memoryVisible }),
-        `【本轮由用户通过 @ 召唤「${summonedBot.name}」协同作答】`,
-        BOT_CHAT_SYSTEM_PROMPT
-      ].filter(Boolean)
-    : bot
-      ? [loadBotPrompt(bot, { projectPath: memoryProjectPath, memoryQuery: lastText, contextSources, includeStructuredMemory: false, includeMemory: memoryVisible, projectMemoryOnly: Boolean(existing?.groupId) }), botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT].filter(Boolean)
-      : summonedBot
-        ? [
-            loadBotPrompt(summonedBot, { projectPath: memoryProjectPath, memoryQuery: lastText, contextSources, includeStructuredMemory: false, includeMemory: memoryVisible }),
-            `【本轮由用户通过 @ 召唤「${summonedBot.name}」作答】`,
-            BOT_CHAT_SYSTEM_PROMPT
-          ].filter(Boolean)
-        : selectedExpert
-          ? [selectedExpert.systemPrompt, CHAT_SYSTEM_PROMPT].filter(Boolean)
-          : [CHAT_SYSTEM_PROMPT];
+  // A temporary mention in a group inherits the same project-only scope as the bound Bot.
+  const persona = activeBot && loadBotPrompt(activeBot, {
+    ...retrieval.botOptions(), contextSources: role
+  });
+  const mention = summonedBot && !usesOwnBotPrompt
+    ? `【本轮由用户通过 @ 召唤「${summonedBot.name}」${bot ? "协同" : ""}作答】` : "";
+  const system = activeBot
+    ? [persona, mention, botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT]
+    : [selectedExpert?.systemPrompt, CHAT_SYSTEM_PROMPT];
   const scopeNotice = existing?.groupId
     ? "【群内单聊】只和用户单独交流；此对话不会发到群里，不会自动派发任务，也不写入群项目文件。"
     : "";
@@ -102,6 +101,7 @@ export function buildChatContext(turn: ChatTurn) {
   const instructions = [
     ...system, scopeNotice, saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE, summonedSkillPrompt, buildDirectives()
   ].filter(Boolean).join("\n\n");
+  const contextSources = retrieval.assemble(guidance, role);
   return { activeBot, memoryProjectPath, selectedExpert, instructions, botFirstRunSystem, contextSources, assetProject, saveAssets };
 }
 

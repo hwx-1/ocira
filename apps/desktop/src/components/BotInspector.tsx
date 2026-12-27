@@ -25,7 +25,6 @@ import {
   type BotConnectorProvider,
   type BotConnectorView,
   type BotInfo,
-  type BotMcpServerConfig,
   type BotRun,
   type RemoteHostInfo
 } from "@myagent/protocol-sdk";
@@ -33,6 +32,7 @@ import { botBucketLabel, botProgressLabel, botResultLabel, botRunClass } from ".
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useBotFile } from "../hooks/useBotFile";
 import { useI18n } from "../lib/i18n";
+import { BotMcpSettings } from "./BotMcpSettings";
 import { BotAvatar } from "./BotAvatar";
 
 type InspectorTab = "home" | "automations" | "tools" | "files";
@@ -62,17 +62,11 @@ export function BotInspector({
   const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<"SOUL.md" | "MEMORY.md">("SOUL.md");
   const preview = useBotFile(tab === "files" ? bot.id : undefined, activeFile);
-  const [mcpServers, setMcpServers] = useState<BotMcpServerConfig[]>([]);
   const [connectors, setConnectors] = useState<BotConnectorView[]>([]);
   const [hosts, setHosts] = useState<RemoteHostInfo[]>([]);
   const [botChats, setBotChats] = useState<BotChatThreadInfo[]>([]);
   const [runnerSaving, setRunnerSaving] = useState(false);
-  const [toolsLoading, setToolsLoading] = useState(false);
   const [toolsError, setToolsError] = useState<string | null>(null);
-  const [addingMcp, setAddingMcp] = useState(false);
-  const [mcpName, setMcpName] = useState("");
-  const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
-  const [mcpTarget, setMcpTarget] = useState("");
   const [addingConn, setAddingConn] = useState(false);
   const [connProvider, setConnProvider] = useState<BotConnectorProvider>("github");
   const [connTarget, setConnTarget] = useState("");
@@ -84,23 +78,18 @@ export function BotInspector({
   const recentRuns = groups.find(g => g.bucket === "history")!.items.slice(0, 5);
 
   const reloadToolsAndChats = async () => {
-    setToolsLoading(true);
     setToolsError(null);
     try {
-      const [mcpRes, chatsRes, connRes, hostRes] = await Promise.all([
-        daemonRpc.request<{ servers: BotMcpServerConfig[] }>("bot.mcp.list", { botId: bot.id }),
+      const [chatsRes, connRes, hostRes] = await Promise.all([
         daemonRpc.request<{ chats: BotChatThreadInfo[] }>("bot.chats.list", { botId: bot.id }),
         daemonRpc.request<{ connectors: BotConnectorView[] }>("bot.connectors.list", { botId: bot.id }).catch(() => ({ connectors: [] })),
         daemonRpc.request<{ hosts: RemoteHostInfo[] }>("host.list").catch(() => ({ hosts: [] }))
       ]);
-      setMcpServers(mcpRes.servers ?? []);
       setBotChats(chatsRes.chats ?? []);
       setConnectors(connRes.connectors ?? []);
       setHosts(hostRes.hosts ?? []);
     } catch (err) {
       setToolsError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setToolsLoading(false);
     }
   };
 
@@ -509,132 +498,7 @@ export function BotInspector({
               </section>
             )}
 
-            <section className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-fg-faint">
-                  {isEn ? "Dedicated MCP Servers" : "专属 MCP 工具"}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setAddingMcp((v) => !v)}
-                  className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
-                >
-                  <Plus size={11} />
-                  <span>{isEn ? "Add" : "添加"}</span>
-                </button>
-              </div>
-              <p className="text-[11px] text-fg-muted">
-                {isEn
-                  ? "Local Bot tasks can connect to stdio servers on demand with your approval. HTTP configurations are saved only."
-                  : "本机 Bot 任务可在你确认后按需连接 stdio 服务。HTTP 目前仅保存配置，暂不支持连接。"}
-              </p>
-              {addingMcp && (
-                <div className="space-y-1.5 rounded-xl bg-surface p-2.5">
-                  <input
-                    type="text"
-                    className="oc-field w-full rounded-lg px-2 py-1 text-[11.5px] text-fg"
-                    placeholder={isEn ? "Server name (e.g. github)" : "工具名称（如 github / linear）"}
-                    value={mcpName}
-                    onChange={(e) => setMcpName(e.target.value)}
-                  />
-                  <div className="flex gap-1">
-                    {(["stdio", "http"] as const).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => setMcpTransport(t)}
-                        className={`flex-1 rounded-md py-0.5 font-code text-[10.5px] ${
-                          mcpTransport === t ? "bg-active font-medium text-fg" : "text-fg-faint hover:text-fg-muted"
-                        }`}
-                      >
-                        {t}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    type="text"
-                    className="oc-field w-full rounded-lg px-2 py-1 font-code text-[11px] text-fg"
-                    placeholder={mcpTransport === "http" ? "https://mcp.example.com/sse" : "npx -y @modelcontextprotocol/server-..."}
-                    value={mcpTarget}
-                    onChange={(e) => setMcpTarget(e.target.value)}
-                  />
-                  <div className="flex justify-end gap-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      className="rounded-md px-2 py-0.5 text-[11px] text-fg-muted hover:bg-hover"
-                      onClick={() => setAddingMcp(false)}
-                    >
-                      {isEn ? "Cancel" : "取消"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!mcpName.trim() || !mcpTarget.trim()}
-                      className="rounded-full bg-accent px-2.5 py-0.5 text-[11px] font-medium text-accent-contrast disabled:opacity-50"
-                      onClick={async () => {
-                        setToolsError(null);
-                        try {
-                          const parts = mcpTarget.trim().split(/\s+/);
-                          await daemonRpc.request("bot.mcp.save", {
-                            botId: bot.id,
-                            name: mcpName.trim(),
-                            transport: mcpTransport,
-                            ...(mcpTransport === "http"
-                              ? { url: mcpTarget.trim() }
-                              : { command: parts[0], args: parts.slice(1) })
-                          });
-                          setMcpName("");
-                          setMcpTarget("");
-                          setAddingMcp(false);
-                          await reloadToolsAndChats();
-                        } catch (err) {
-                          setToolsError(err instanceof Error ? err.message : String(err));
-                        }
-                      }}
-                    >
-                      {isEn ? "Save" : "保存"}
-                    </button>
-                  </div>
-                </div>
-              )}
-              {toolsLoading ? (
-                <div className="flex justify-center py-4 text-fg-faint">
-                  <Loader2 size={14} className="animate-spin" />
-                </div>
-              ) : mcpServers.length === 0 ? (
-                <p className="m-0 rounded-xl bg-surface/60 px-3 py-2.5 text-[11px] text-fg-faint">
-                  {isEn ? "No Bot-scoped MCP tools yet." : "尚未给该 Bot 配置专属 MCP 工具。"}
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {mcpServers.map((srv) => (
-                    <div key={srv.id} className="flex items-center gap-2 rounded-xl bg-surface px-2.5 py-2 text-[11.5px]">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate font-medium text-fg">{srv.name}</span>
-                          <span className="rounded bg-subtle px-1 py-px font-code text-[9.5px] text-fg-faint">
-                            {srv.transport}
-                          </span>
-                        </div>
-                        <div className="truncate font-code text-[10px] text-fg-faint">
-                          {srv.transport === "http" ? srv.url : [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" ")}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="rounded p-1 text-fg-faint hover:bg-hover hover:text-red"
-                        aria-label={`删除 ${srv.name}`}
-                        onClick={async () => {
-                          await daemonRpc.request("bot.mcp.delete", { botId: bot.id, id: srv.id });
-                          await reloadToolsAndChats();
-                        }}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+            <BotMcpSettings key={bot.id} bot={bot} />
 
             <section className="space-y-2">
               <div className="text-[11px] font-medium text-fg-faint">

@@ -38,3 +38,21 @@ it("reads Bot file memory without loading the role, settings or structured memor
   expect(fileMemoryOrEmpty(() => "项目使用 pnpm")).toBe("项目使用 pnpm");
   expect(fileMemoryOrEmpty(() => { throw new Error("missing file"); })).toBe("");
 });
+
+it("loads retrieval, discovery and execution policies without live services", async () => {
+  const { compileQuery } = await import("../rag/lexical.js");
+  const { rankMarkdown } = await import("../rag/passages.js");
+  const { orderSkills } = await import("../skills/relevance.js");
+  const { runAgent } = await import("../orchestrator/agent/runtime.js");
+  const { createToolSession } = await import("../orchestrator/tool-session.js");
+  const { createTurnRetrieval } = await import("../rag/turn.js");
+  const { ToolPolicy } = await import("../orchestrator/tool-policy.js");
+  const { McpToolPages } = await import("../mcp/tool-pages.js");
+  expect(rankMarkdown("guide", "", "离线编译", compileQuery("离线"))?.excerpt).toBe("离线编译");
+  expect(orderSkills([], "offline", () => "")).toEqual([]);
+  expect(runAgent).toBeTypeOf("function");
+  expect(createToolSession).toBeTypeOf("function");
+  expect(createTurnRetrieval).toBeTypeOf("function");
+  expect(ToolPolicy).toBeTypeOf("function");
+  expect(new McpToolPages().snapshot()).toEqual({});
+});

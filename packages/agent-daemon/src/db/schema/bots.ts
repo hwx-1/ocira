@@ -7,7 +7,7 @@ export const botTables = `
       CREATE TABLE IF NOT EXISTS bots (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
-        avatar TEXT NOT NULL DEFAULT '🤖',
+        avatar TEXT NOT NULL DEFAULT 'bot',
         expert_id TEXT NOT NULL DEFAULT '',
         legacy_expert_id TEXT,
         persona TEXT NOT NULL DEFAULT '',

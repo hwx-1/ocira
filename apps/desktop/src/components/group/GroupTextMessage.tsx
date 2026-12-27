@@ -1,13 +1,14 @@
+import { useGroupModelName } from "./GroupModelNames";
 import React from "react";
 import { AtSign, FileText, Reply, Terminal, Zap } from "lucide-react";
-import { cleanGroupSummary } from "../../lib/group-batch";
+import { groupAnswer } from "../../lib/group-presentation";
 import type { DiscussionFocus, GroupDiscussionThread } from "../../lib/group-discussion";
 import type { GroupStreamStore } from "../../lib/group-stream-store";
-import { parseGeneratedAssets } from "../../lib/generated-assets";
 import { relativeTime, type BotInfo, type GroupMessageView } from "../../lib/workspace-types";
 import { BotAvatar } from "../BotAvatar";
 import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
-import { Markdown } from "../thread/Markdown";
+import { MessageControls } from "../thread/MessageControls";
+import { CopyButton, Markdown } from "../thread/Markdown";
 import { GroupDiscussionSplit, type GroupDiscussionSplitProps } from "./GroupDiscussionSplit";
 import { GroupReplyProcess } from "./GroupReplyProcess";
 
@@ -31,6 +32,7 @@ function renderMentionText(text: string): React.ReactNode {
 }
 
 export interface MessageActions {
+  change: (message: GroupMessageView, content?: string) => Promise<void>;
   setReplyTo: (reply: { id: number; author: string; snippet: string }) => void;
   setHandoff: (handoff: { groupId: string; initial: GroupMessageView }) => void;
   appendMention: (name: string) => void;
@@ -40,16 +42,20 @@ export interface MessageActions {
 }
 
 export const GroupTextMessage = React.memo(function GroupTextMessage({
-  message: m, thread, bots: botOf, projectPath, store, actions
+  message: m, thread, replying, bots: botOf, projectPath, store, actions
 }: {
   message: GroupMessageView;
   thread?: GroupDiscussionThread;
+  replying: boolean;
   bots: Map<string, BotInfo>;
   projectPath?: string;
   store: GroupStreamStore;
   actions: React.RefObject<MessageActions>;
 }) {
+  const modelName = useGroupModelName();
   if (m.sender === "user") {
+    if (m.meta?.editState === "recalled") return <div role="status" className="py-1 text-center text-xs text-fg-muted">你撤回了一条消息</div>;
+    const mutable = m.meta?.editState === "discussion" && !!m.meta.revision && !replying;
     const metaReply = m.meta?.replyTo;
     const msgMode = m.meta?.mode;
     const msgSkills = Array.isArray(m.meta?.skills)
@@ -57,28 +63,37 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
       : [];
     return (
       <>
-        <div className="group flex w-full flex-col items-end gap-1">
+        <div id={`group-message-${m.id}`} className="gc-user-message group flex w-full flex-col items-end gap-1">
           {metaReply?.snippet && (
             <div className="max-w-[80%] rounded-lg border-l-2 border-accent/60 bg-subtle/70 px-2.5 py-1 text-[11px] text-fg-muted">
               <span className="font-medium text-fg">{metaReply.author ?? "引用"}：</span>
               <span className="line-clamp-1">{metaReply.snippet}</span>
             </div>
           )}
-          {/* 回复按钮浮在气泡左侧：不占位，气泡右边缘才能与整栏对齐 */}
+          <MessageControls text={m.content} version={JSON.stringify([m.groupId, m.id, m.meta?.revision])}
+            hint="原消息的直接回复将移除。只保存修改，不会派发任务" saveLabel="保存修改"
+            blocked={replying ? "等待回复结束" : m.meta?.editState === "protected" ? "执行记录，请引用补充" :
+              m.meta?.editState === "readonly" ? "请在原账号操作" : !m.meta?.revision ? "旧记录，请引用更正" : undefined}
+            onEdit={mutable ? value => actions.current.change(m, value) : undefined}
+            onRecall={mutable ? () => window.confirm("撤回这条讨论及其直接回复？其他讨论和已执行的操作会保留。")
+              ? actions.current.change(m) : false : undefined}>
+
           <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
             <button
               type="button"
-              className="absolute -left-7 bottom-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg"
+              className="absolute -left-7 bottom-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 hover:bg-hover hover:text-fg"
               title="引用回复"
               onClick={() => actions.current.setReplyTo({ id: m.id, author: "我", snippet: m.content.slice(0, 120) })}
             >
               <Reply size={12} />
             </button>
-            <div className={`rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
+            <div className={`gc-bubble rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
               {renderMentionText(m.content)}
             </div>
           </div>
+          </MessageControls>
           <div className="flex flex-wrap items-center justify-end gap-1.5 pr-1 text-[10.5px] text-fg-faint">
+            {m.meta?.editedAt && <span>已编辑</span>}
             {msgSkills.map((skill, idx) => (
               <span key={`${skill.id ?? skill.name}_${idx}`} className="rounded-full bg-active px-1.5 py-px font-code text-[10px] text-fg-muted">
                 /{skill.name}
@@ -86,7 +101,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
             ))}
             {msgMode && (
               <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
-                {msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
+                {m.meta?.discussionOnly ? "分享 · 仅讨论" : msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
               </span>
             )}
             <button type="button" className="flex size-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
@@ -116,17 +131,16 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
     const modelId = typeof m.meta?.modelId === "string" ? m.meta.modelId : "";
     const openThisBot = () => actions.current.inspectMessage(m);
     // 群聊发言里「已生成素材」清单同样渲染成可打开 / 可预览的卡片（素材落在群项目目录）
-    const summary = cleanGroupSummary(m.content) || m.content;
-    const { body: bodyText, assets: assetViews } = parseGeneratedAssets(summary);
+    const { body: bodyText, assets: assetViews } = groupAnswer(m.content);
     return (
-      <div className="group flex w-full items-start gap-2.5">
+      <div className="gc-bot-message group flex w-full items-start gap-3">
         <button
           type="button"
           className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
           title="查看本轮群聊讨论"
           onClick={openThisBot}
         >
-          <BotAvatar avatar={bot?.avatar} size="md" />
+          <BotAvatar avatar={bot?.avatar} size="lg" />
         </button>
         <div className="min-w-0 flex-1">
           <div className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -140,11 +154,11 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
             </button>
             {modelId && (
               <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
-                {modelId}
+                {modelName(modelId)}
               </span>
             )}
             <span className="text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
-            <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+            <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
               {bot && (
                 <button
                   type="button"
@@ -190,6 +204,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
           <GroupReplyProcess meta={m.meta} />
           <div className="pt-0.5">
             <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
+            {bodyText.trim() && <CopyButton text={bodyText} label="复制" className="mt-1 px-1 py-1" />}
             {assetViews.length > 0 && (
               <div className="mt-2">
                 <GeneratedAssetCards assets={assetViews} projectPath={projectPath} />

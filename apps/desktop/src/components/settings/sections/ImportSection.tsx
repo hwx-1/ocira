@@ -6,7 +6,7 @@ import { t, useI18n } from "../../../lib/i18n";
 import { MigrationPanel } from "../../MigrationWizard";
 import { LocalAppsImportPanel } from "../../LocalAppsImportPanel";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader } from "../primitives";
+import { Button, Card, Note, Row, SectionDescription } from "../primitives";
 
 /** 触发浏览器下载（设置页导出的 JSON 落到用户下载目录） */
 function downloadJson(name: string, data: unknown) {
@@ -133,31 +133,16 @@ export function ImportSection() {
 
   return (
     <div>
-      <SectionHeader title={t("import.title")} desc={t("import.desc")} />
-
-      {onOpenProjectArchive && (
-        <Card>
-          <Row label={t("projectArchive.title")} desc={t("projectArchive.settingsDescription")}>
-            <Button onClick={onOpenProjectArchive}><Archive size={13} aria-hidden />{t("projectArchive.open")}</Button>
-          </Row>
-        </Card>
-      )}
-
-      <Card>
-        <MigrationPanel connected={connected} compact onChanged={onMigrationChanged}
-          onOpenProject={onOpenMigratedProject} onOpenArchive={onOpenProjectArchive} />
-      </Card>
-
-      <Card title={t("import.localEditors")}>
-        <LocalAppsImportPanel connected={connected} autoScan={false} />
-      </Card>
+      <SectionDescription desc={t("import.desc")} />
 
       <Card title={t("import.settings")}>
-        <Row label={t("import.settings")} desc={t("import.settingsDesc")}>
+        <Row label={t("import.export")} desc={t("import.settingsDesc")}>
           <Button onClick={() => void exportSettings()} disabled={!connected || busy !== null} busy={busy === "export"}>
             <Download size={13} />
             {t("import.export")}
           </Button>
+        </Row>
+        <Row label={t("import.import")} desc={t("import.replaceWarning")}>
           <Button onClick={() => fileRef.current?.click()} disabled={!connected || busy !== null} busy={busy === "read"}>
             <Upload size={13} />
             {t("import.import")}
@@ -199,15 +184,30 @@ export function ImportSection() {
         </Row>
       </Card>
 
-      <Card title={t("import.manifest")}>
+      <Card title={t("import.projects")}>
         <Row label={t("import.manifest")} desc={t("import.manifestDesc")}>
           <Button onClick={() => void exportManifest()} disabled={!connected || busy !== null} busy={busy === "manifest"}>
             <Download size={13} />
             {t("import.exportManifest")}
           </Button>
         </Row>
+        {onOpenProjectArchive && (
+          <Row label={t("projectArchive.title")} desc={t("projectArchive.settingsDescription")}>
+            <Button onClick={onOpenProjectArchive}><Archive size={13} aria-hidden />{t("projectArchive.open")}</Button>
+          </Row>
+        )}
       </Card>
       {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
+
+      <Card>
+        <MigrationPanel connected={connected} compact onChanged={onMigrationChanged}
+          onOpenProject={onOpenMigratedProject} onOpenArchive={onOpenProjectArchive} />
+      </Card>
+
+      <Card title={t("import.localEditors")}>
+        <LocalAppsImportPanel connected={connected} autoScan={false} />
+      </Card>
+
     </div>
   );
 }

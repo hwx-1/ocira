@@ -4,7 +4,7 @@ import type { ProjectInfo } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
-import { Button, Card, DangerConfirm, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionDescription, Select, Switch, TextInput } from "../primitives";
 
 interface WorktreeItem {
   worktreePath: string;
@@ -119,7 +119,7 @@ export function WorktreesSection() {
 
   return (
     <div>
-      <SectionHeader title={t("worktrees.title")} desc={t("worktrees.desc")} />
+      <SectionDescription desc={t("worktrees.desc")} />
 
       <Card title={t("worktrees.storage")}>
         <Row label={t("worktrees.root")} desc={t("worktrees.rootDesc")}>
@@ -142,10 +142,6 @@ export function WorktreesSection() {
           />
         </Row>
         {(!rootValid || !keepValid) && <Note tone="err">{t(!rootValid ? "worktrees.invalidRoot" : "worktrees.invalidKeep")}</Note>}
-        <Row label={t("worktrees.storage")}>
-          <Button variant="primary" disabled={!connected || !storageDirty || !rootValid || !keepValid || pruning}
-            busy={saving} onClick={() => void save({ root: root.trim(), keep: nextKeep })}>{t("worktrees.save")}</Button>
-        </Row>
         <Row label={t("worktrees.autoCleanup")} desc={t("worktrees.autoCleanupDesc")}>
           <Switch
             checked={worktrees.autoCleanup}
@@ -163,6 +159,10 @@ export function WorktreesSection() {
           />
         </Row>
       </Card>
+      <div className="mb-6 -mt-3 flex justify-end">
+        <Button variant="primary" disabled={!connected || !storageDirty || !rootValid || !keepValid || pruning}
+          busy={saving} onClick={() => void save({ root: root.trim(), keep: nextKeep })}>{t("worktrees.save")}</Button>
+      </div>
 
       <Card
         title={t("worktrees.current")}
@@ -180,7 +180,7 @@ export function WorktreesSection() {
       >
         <Row label={t("worktrees.project")}>
           <Select
-            className="w-[320px]"
+            className="w-[206px]"
             value={cwd}
             disabled={!connected || projects.length === 0 || pruning}
             options={projects.map((project) => [project.path, project.name] as [string, string])}
@@ -193,7 +193,7 @@ export function WorktreesSection() {
         ) : (
           <div className="mt-2 flex flex-col">
             {items.map((item) => (
-              <div key={item.worktreePath} className="flex items-center gap-2 rounded-lg px-1.5 py-2 text-xs hover:bg-subtle">
+              <div key={item.worktreePath} className="flex flex-wrap items-center gap-2 rounded-lg px-1.5 py-3 text-xs hover:bg-subtle">
                 <span className="min-w-0 flex-1 truncate font-code text-[11.5px] text-fg" title={item.worktreePath}>
                   {item.branch ?? item.worktreePath}
                 </span>

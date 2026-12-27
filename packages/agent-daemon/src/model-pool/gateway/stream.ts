@@ -48,7 +48,11 @@ export function streamWithFallback(pool: ModelPoolState, params: StreamWithFallb
       : "当前没有可用的视觉模型，请在模型管理中配置支持图片识别的通道。");
   }
   const candidates = forEffort(pool, visionCandidates.filter(
-    (ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli" || canLocalCliEdit
+    (ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli" || canLocalCliEdit ||
+      // Pinned local Codex has its own read-only sandbox. This path cannot execute
+      // host tools and is only for a managed, explicitly non-writing analysis step.
+      (params.readOnlyGroupAnalysis && !params.allowWrite && params.groupHandoff && params.cwd &&
+        params.strict && params.source === "local" && params.endpointId === ep.endpointId && ep.extraConfig?.cliKind === "codex")
   ), params.reasoningEffort);
 
   if (candidates.length === 0) {

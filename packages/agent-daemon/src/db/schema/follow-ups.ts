@@ -10,6 +10,7 @@ export const followUpTables = `
         model_choice TEXT,
         prompt_context TEXT,
         sort_order INTEGER,
+        last_error TEXT,
         created_at INTEGER NOT NULL
       );
 
@@ -21,6 +22,9 @@ export function migrateFollowUps(db: Database.Database) {
   const followUpCols = db.prepare("PRAGMA table_info(task_followups)").all() as { name: string }[];
   if (followUpCols.length > 0 && !followUpCols.some((c) => c.name === "prompt_context")) {
     db.exec("ALTER TABLE task_followups ADD COLUMN prompt_context TEXT");
+  }
+  if (!followUpCols.some(c => c.name === "last_error")) {
+    db.exec("ALTER TABLE task_followups ADD COLUMN last_error TEXT");
   }
   if (followUpCols.length > 0 && !followUpCols.some((c) => c.name === "sort_order")) {
     db.exec("ALTER TABLE task_followups ADD COLUMN sort_order INTEGER");

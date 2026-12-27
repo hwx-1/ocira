@@ -1,9 +1,15 @@
-import { REMOTE_CAPABILITIES } from "@myagent/protocol-sdk";
+import { REMOTE_CAPABILITIES, groupCapabilities, groupGrants } from "@myagent/protocol-sdk";
 import { pushManager } from "./push.js";
+import { engineSettings } from "./settings.js";
 
-/** 配对、握手、订阅和状态页使用同一份宿主能力；不修改协议的默认能力或固定握手向量。 */
+/** Pairing, handshake, subscription and status all report the current effective grants. */
 export function hostCapabilities(): string[] {
-  return pushManager.harmonyEnabled
-    ? [...REMOTE_CAPABILITIES, "notifications.harmony-push.v1"]
-    : [...REMOTE_CAPABILITIES];
+  const grants = groupGrants(engineSettings.get().remote);
+  return [
+    ...REMOTE_CAPABILITIES,
+    ...(pushManager.harmonyEnabled ? ["notifications.harmony-push.v1"] : []),
+    ...(grants.read ? [groupCapabilities.read] : []),
+    ...(grants.send ? [groupCapabilities.send] : []),
+    ...(grants.decide ? [groupCapabilities.decide] : [])
+  ];
 }

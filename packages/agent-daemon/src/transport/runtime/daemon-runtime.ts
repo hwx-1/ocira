@@ -18,6 +18,8 @@ import { ExpertRpc } from "../rpc/experts.js";
 import { ModelRpc } from "../rpc/models.js";
 import { ChatRpc } from "../rpc/chat.js";
 import { ChatTurns } from "./chat-turns.js";
+import { ChatComputer } from "./chat-computer.js";
+import { ChatMcp } from "./chat-mcp.js";
 import { ChatStream } from "./chat-stream.js";
 import { ProjectRpc } from "../rpc/projects.js";
 import { AttachmentRpc } from "../rpc/attachments.js";
@@ -58,6 +60,8 @@ export class DaemonRuntime {
   readonly settings: SettingsRpc;
   readonly chat: ChatRpc;
   readonly chatTurns: ChatTurns;
+  readonly chatComputer: ChatComputer;
+  readonly chatMcp: ChatMcp;
   readonly chatStream: ChatStream;
   readonly projects: ProjectRpc;
   readonly plugins: PluginRpc;
@@ -84,6 +88,8 @@ export class DaemonRuntime {
     this.settings = new SettingsRpc(this);
     this.chat = new ChatRpc(this);
     this.chatTurns = new ChatTurns(this);
+    this.chatComputer = new ChatComputer(connections);
+    this.chatMcp = new ChatMcp(connections);
     this.chatStream = new ChatStream(this);
     this.projects = new ProjectRpc(this);
     this.plugins = new PluginRpc(this);
@@ -106,11 +112,13 @@ export class DaemonRuntime {
       taskRoutes(this),
       new SystemRpc(this).routes,
       this.computer.routes,
+      this.chatComputer.routes,
       this.terminal.routes,
       this.settings.routes,
       new ExpertRpc(this).routes,
       new ModelRpc(this).routes,
       this.chat.routes,
+      this.chatMcp.routes,
       this.projects.routes,
       new AttachmentRpc().routes,
       this.plugins.routes,
@@ -140,6 +148,7 @@ export class DaemonRuntime {
 
   start() {
     this.tasks.plugins.bind();
+    this.plugins.start();
     this.terminal.start();
     this.tasks.dag.start(this.connections.transport);
     this.settings.start();
@@ -187,6 +196,8 @@ export class DaemonRuntime {
     this.terminal.disconnect(ws, pairingId);
     this.computer.disconnect(pairingId);
     this.chat.disconnect(ws);
+    this.chatMcp.disconnect(ws);
+    this.chatComputer.disconnect(ws);
     this.tasks.queue.disconnect(ws);
   }
 

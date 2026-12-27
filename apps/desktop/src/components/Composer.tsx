@@ -2,7 +2,7 @@ import { PromptTextarea } from "./PromptTextarea";
 import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Paperclip, Loader2, Mic, Monitor, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Plus, Loader2, Mic, Monitor, Sparkles, Square, X } from "lucide-react";
 import type { ApprovalPolicy, BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
@@ -434,73 +434,9 @@ export function Composer(props: ComposerProps) {
   const widthClass = chatColumnMax(Boolean(dockOpen));
 
   return (
-    <div
-      className={`relative mx-auto w-full ${widthClass} rounded-[20px] px-3 pt-2.5 pb-2 oc-field ${
-        dragOver ? "ring-1 ring-accent" : ""
-      }`}
-      onDragOver={(e) => {
-        if (e.dataTransfer.types.includes("Files")) {
-          e.preventDefault();
-          setDragOver(true);
-        }
-      }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragOver(false);
-        pickAttachments(Array.from(e.dataTransfer.files));
-      }}
-    >
-      {(attachments.length > 0 || attaching) && (
-        <div className="flex flex-wrap gap-1.5 pb-2">
-          {attachments.map((a) => isImageAttachment(a) ? (
-            <span
-              className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
-              key={a.id}
-              title={`${a.name}（点击预览）`}
-            >
-              <button
-                type="button"
-                className="h-full w-full cursor-zoom-in"
-                title="预览图片"
-                onClick={() => setPreviewId(a.id)}
-              >
-                <img src={a.dataURL} alt={a.name} className="h-full w-full object-cover" />
-              </button>
-              <button
-                type="button"
-                className="absolute top-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white"
-                title="移除图片"
-                onClick={() => onRemoveAttachment?.(a.id)}
-              >
-                <X size={10} />
-              </button>
-            </span>
-          ) : <DocumentDraftChip key={a.id} file={a} onRemove={() => onRemoveAttachment?.(a.id)} />)}
-          {attaching && (
-            <span aria-label="正在上传附件" role="status" className="inline-flex h-[52px] w-[52px] items-center justify-center rounded-lg bg-hover text-fg-muted">
-              <Loader2 size={14} className="animate-spin" />
-            </span>
-          )}
-        </div>
-      )}
-      {previewAttachment && (
-        <div
-          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-6"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setPreviewId(null)}
-        >
-          <img
-            src={previewAttachment.dataURL}
-            alt={previewAttachment.name}
-            className="max-h-full max-w-full rounded-lg shadow-lg"
-            onClick={(e) => e.stopPropagation()}
-          />
-        </div>
-      )}
+    <div className={`oc-compose-wrap mx-auto w-full ${widthClass}`} data-mode={mode}>
       {/* 上下文 chip 行（Codex 式）：项目目录（含附加目录计数）/ 执行专家 */}
-      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+      <div className="oc-context flex flex-wrap items-center gap-1.5">
         {mode === "followUp" ? (
           <span
             className="flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
@@ -620,7 +556,7 @@ export function Composer(props: ComposerProps) {
                       <button type="button" className="shrink-0 rounded p-1.5 text-fg-muted hover:bg-hover"
                         title={t("composer.addRoot", { name: baseName(p) })}
                         onClick={() => onWorkspaceChange(workspace, [...extraRoots, p])}>
-                        <FolderPlus size={14} />
+                        <FolderPlus size={18} />
                       </button>
                     )}
                   </div>
@@ -703,6 +639,71 @@ export function Composer(props: ComposerProps) {
           onRemove={(id) => onTurnSkillsChange?.(turnSkillIds.filter((item) => item !== id))}
         />
       </div>
+    <div
+      className={`oc-composer relative oc-field ${
+        dragOver ? "ring-1 ring-accent" : ""
+      }`}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setDragOver(true);
+        }
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        pickAttachments(Array.from(e.dataTransfer.files));
+      }}
+    >
+      {(attachments.length > 0 || attaching) && (
+        <div className="flex flex-wrap gap-1.5 pb-2">
+          {attachments.map((a) => isImageAttachment(a) ? (
+            <span
+              className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
+              key={a.id}
+              title={`${a.name}（点击预览）`}
+            >
+              <button
+                type="button"
+                className="h-full w-full cursor-zoom-in"
+                title="预览图片"
+                onClick={() => setPreviewId(a.id)}
+              >
+                <img src={a.dataURL} alt={a.name} className="h-full w-full object-cover" />
+              </button>
+              <button
+                type="button"
+                className="absolute top-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white"
+                title="移除图片"
+                onClick={() => onRemoveAttachment?.(a.id)}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ) : <DocumentDraftChip key={a.id} file={a} onRemove={() => onRemoveAttachment?.(a.id)} />)}
+          {attaching && (
+            <span aria-label="正在上传附件" role="status" className="inline-flex h-[52px] w-[52px] items-center justify-center rounded-lg bg-hover text-fg-muted">
+              <Loader2 size={14} className="animate-spin" />
+            </span>
+          )}
+        </div>
+      )}
+      {previewAttachment && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-6"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewId(null)}
+        >
+          <img
+            src={previewAttachment.dataURL}
+            alt={previewAttachment.name}
+            className="max-h-full max-w-full rounded-lg shadow-lg"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
       {summonTrigger && (
         <SummonMenu
           trigger={summonTrigger.trigger}
@@ -724,7 +725,7 @@ export function Composer(props: ComposerProps) {
           voiceState !== "recording" && voiceState !== "transcribing" ? props.prediction : null}
         onAccept={onChange}
         rows={1}
-        className="max-h-[200px] min-h-[42px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
+        className="max-h-[200px] min-h-[42px] w-full resize-none oc-field-inner px-1 py-0.5 text-[14px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
         value={value}
         placeholder={placeholder}
         disabled={disabled}
@@ -741,29 +742,7 @@ export function Composer(props: ComposerProps) {
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
       />
-      <div className="mt-1.5 flex items-center gap-1">
-        <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
-          canResumeWithFullAccess={canResumeWithFullAccess}
-          ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
-          roots={workspace.trim() ? [...new Set(rootPaths)] : []}
-          followUp={mode === "followUp"}
-          onChange={onSandboxModeChange} onOpenApprovalSettings={onOpenApprovalSettings} />
-
-        <div className="flex-1" />
-
-        {contextTokens !== null && (
-          <span
-            className="shrink-0 rounded-full px-2 text-[11px] text-fg-faint"
-            title="当前任务已消耗的上下文（输入 + 输出 token）"
-          >
-            上下文 {contextTokens.toLocaleString()} tokens
-          </span>
-        )}
-
-        <TaskModelPicker title="选择任务模型" label={modelLabel} modelId={modelId} models={models}
-          taskModels={taskModels} hasImages={hasImages} onChange={onModelChange} onManage={onManageModels}
-          autoIssue={taskModels !== null && !autoAvailable ? autoUnavailable : undefined} />
-
+      <div className="oc-composer-tools flex flex-wrap items-center gap-1">
         <input
           ref={imageInputRef}
           type="file"
@@ -783,8 +762,29 @@ export function Composer(props: ComposerProps) {
           disabled={disabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
           onClick={() => imageInputRef.current?.click()}
         >
-          {attaching ? <Loader2 size={13} className="animate-spin" /> : <Paperclip size={14} />}
+          {attaching ? <Loader2 size={13} className="animate-spin" /> : <Plus size={18} />}
         </button>
+
+        <div className="oc-model"><TaskModelPicker title="选择任务模型" label={modelLabel} modelId={modelId} models={models}
+          taskModels={taskModels} hasImages={hasImages} onChange={onModelChange} onManage={onManageModels}
+          autoIssue={taskModels !== null && !autoAvailable ? autoUnavailable : undefined} /></div>
+        <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
+          canResumeWithFullAccess={canResumeWithFullAccess}
+          ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
+          roots={workspace.trim() ? [...new Set(rootPaths)] : []}
+          followUp={mode === "followUp"}
+          onChange={onSandboxModeChange} onOpenApprovalSettings={onOpenApprovalSettings} />
+
+        <div className="flex-1" />
+
+        {contextTokens !== null && (
+          <span
+            className="shrink-0 rounded-full px-2 text-[11px] text-fg-faint"
+            title="当前任务已消耗的上下文（输入 + 输出 token）"
+          >
+            上下文 {contextTokens.toLocaleString()} tokens
+          </span>
+        )}
 
         <button
           type="button"
@@ -800,7 +800,7 @@ export function Composer(props: ComposerProps) {
           ) : voiceState === "transcribing" ? (
             <Loader2 size={13} className="animate-spin" />
           ) : (
-            <Mic size={13} />
+            <Mic size={16} />
           )}
         </button>
 
@@ -823,7 +823,7 @@ export function Composer(props: ComposerProps) {
             title={mode === "followUp" ? "续跑任务" : "派发任务"}
             aria-label={mode === "followUp" ? "续跑任务" : "派发任务"}
           >
-            {submitting ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={16} />}
+            {submitting ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={18} />}
           </button>
         )}
       </div>
@@ -846,6 +846,7 @@ export function Composer(props: ComposerProps) {
       )}
       {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
       {voiceError && <p className="mt-1 px-1 text-[11.5px] text-red" role="status">{voiceError}</p>}
+      </div>
       <ProjectPickerDialog
         open={projectDialogOpen}
         mode="select"

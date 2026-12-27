@@ -303,6 +303,7 @@ export function CloudTaskHistoryPanel({ signedIn, onRequireAuth }: CloudTaskHist
 
   const listReqRef = useRef(0);
   const detailReqRef = useRef(0);
+  const eventRevision = useRef(0);
   const eventsReqRef = useRef(0);
 
   // 本浏览器是否已配对桌面端：只读本地配对记录，绝不在这里发起任何控制请求。
@@ -371,6 +372,7 @@ export function CloudTaskHistoryPanel({ signedIn, onRequireAuth }: CloudTaskHist
     try {
       const page = await cloudApi.listHistoryTaskEvents(task.deviceId, task.id, { limit: EVENT_PAGE_SIZE });
       if (reqId !== eventsReqRef.current) return;
+      eventRevision.current = page.historyRevision ?? 0;
       setEvents(mergeEvents(page.events, []));
       setEventsHasMore(page.hasMore);
       setNextBeforeSeq(page.nextBeforeSeq);
@@ -411,6 +413,10 @@ export function CloudTaskHistoryPanel({ signedIn, onRequireAuth }: CloudTaskHist
         beforeSeq: before
       });
       if (reqId !== eventsReqRef.current) return;
+      if (eventRevision.current !== (page.historyRevision ?? 0)) {
+        openTask(selected);
+        return;
+      }
       setEvents((prev) => mergeEvents(page.events, prev));
       setEventsHasMore(page.hasMore);
       setNextBeforeSeq(page.nextBeforeSeq);
@@ -420,7 +426,7 @@ export function CloudTaskHistoryPanel({ signedIn, onRequireAuth }: CloudTaskHist
     } finally {
       setEventsLoadingMore(false);
     }
-  }, [eventsLoadingMore, nextBeforeSeq, selected]);
+  }, [eventsLoadingMore, nextBeforeSeq, selected, openTask]);
 
   // 未登录不请求；登录态或归档筛选变化时重新拉第一页。
   useEffect(() => {

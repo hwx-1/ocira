@@ -1,4 +1,5 @@
-import type { ToolTrace } from "../mcp/types.js";
+import type { PluginExecution } from "../tools/dynamic-registry.js";
+
 import type { CoreTool } from "ai";
 import type { SystemToolName } from "@myagent/protocol-sdk/plugin-kernel";
 import { expertRegistry } from "../experts/loader.js";
@@ -15,12 +16,15 @@ export interface TaskToolExpert {
  */
 export function resolveTaskTools(options: {
   taskId: string;
-  execution?: ToolTrace & { abortSignal?: AbortSignal };
+  execution?: PluginExecution;
   expert: TaskToolExpert;
   allSystemTools: Record<SystemToolName, CoreTool>;
   /** Provider 等 OpenAI 兼容模型要求把点替换为下划线；旧路径保持原名。 */
   normalizeModelNames?: boolean;
   includeSkills?: boolean;
+  /** Direct legacy tool lists require a live registration in this project.
+   * Bot tasks instead apply their additional role restrictions in the session. */
+  mcpScope?: "session" | "project";
   projectPath?: string;
 }): {
   tools: Record<string, CoreTool>;
@@ -33,8 +37,11 @@ export function resolveTaskTools(options: {
     options.allSystemTools
   );
   const skillTools = options.includeSkills === false ? {} : pluginRuntime.skillTools(options.taskId, options.projectPath);
-  const allowedDynamic = (options.expert.allowedTools ?? []).filter((name) => name.includes(":"));
-  const dynamicTools = pluginRuntime.dynamicCoreTools(options.taskId, allowedDynamic, options.execution);
+  const dynamic = (options.expert.allowedTools ?? []).filter(name => name.includes(":"));
+  const direct = options.mcpScope === "project" && dynamic.some(name => name.startsWith("mcp:"))
+    ? new Set(pluginRuntime.registeredMcpTools(options.projectPath).map(item => item.qualifiedId)) : undefined;
+  const allowedDynamic = dynamic.filter(name => !options.mcpScope || !name.startsWith("mcp:") || direct?.has(name));
+  const dynamicTools = pluginRuntime.dynamicCoreTools(options.taskId, allowedDynamic, options.execution, options.projectPath);
   const merged = { ...scopedSystemTools, ...skillTools, ...dynamicTools };
   const tools = options.normalizeModelNames
     ? Object.fromEntries(Object.entries(merged).map(([name, tool]) => [name.replaceAll(".", "_"), tool]))

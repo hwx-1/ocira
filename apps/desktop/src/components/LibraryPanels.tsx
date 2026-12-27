@@ -32,6 +32,7 @@ function ModalShell({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
+        data-page-navigation="true" data-memory-library
         aria-label={title}
         className="oc-dialog-surface flex max-h-[min(640px,calc(100vh-48px))] w-[560px] max-w-[calc(100vw-32px)] flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
