@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isLexicalPathWithinRoot } from "@myagent/protocol-sdk/plugin-kernel";
-import { safePluginInstallDir } from "./install.js";
+import { downloadGitHubArchive, readGitHubRepo } from "./github-network.js";
+import { publishPluginDirectory, safePluginInstallDir } from "./install.js";
 import { resolveNpmVersion, searchNpmPlugins } from "./npm.js";
 
 export const NPM_REGISTRY_MIRROR_CN = "https://registry.npmmirror.com";
@@ -47,8 +48,6 @@ export interface ResolvePluginSourceResult {
   candidates: PluginInstallCandidate[];
   hint?: string;
 }
-
-const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 
 export interface ParsedGitHubTarget {
   owner: string;
@@ -237,7 +236,6 @@ export async function resolvePluginSource(
   const input = rawInput.trim();
   const registry = (options.registry || process.env.MYAGENT_NPM_REGISTRY || NPM_REGISTRY_MIRROR_CN).replace(/\/+$/, "");
   const limit = Math.max(1, Math.min(20, options.limit ?? 8));
-  const fetchImpl = options.fetchImpl ?? fetch;
 
   if (!input) {
     return { input: "", detectedKind: "empty", registry, candidates: [] };
@@ -263,23 +261,11 @@ export async function resolvePluginSource(
   const gh = parseGitHubInput(input);
   if (gh) {
     let description = `GitHub 仓库 ${gh.owner}/${gh.repo}${gh.subpath ? ` (${gh.subpath})` : ""}`;
-    let defaultBranch = gh.ref || "main";
+    let defaultBranch = gh.ref || "HEAD";
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      try {
-        const resp = await fetchImpl(`https://api.github.com/repos/${gh.owner}/${gh.repo}`, {
-          signal: options.signal ?? controller.signal,
-          headers: { accept: "application/vnd.github+json", "user-agent": "my-agent-platform" }
-        });
-        if (resp.ok) {
-          const repoInfo = await resp.json() as { description?: string | null; default_branch?: string };
-          if (repoInfo.description) description = repoInfo.description;
-          if (!gh.ref && repoInfo.default_branch) defaultBranch = repoInfo.default_branch;
-        }
-      } finally {
-        clearTimeout(timer);
-      }
+      const repoInfo = await readGitHubRepo(gh.owner, gh.repo, options);
+      if (repoInfo?.description) description = repoInfo.description;
+      if (!gh.ref && repoInfo?.default_branch) defaultBranch = repoInfo.default_branch;
     } catch {
       // 网络受限或 GitHub API 限流时降级，仍允许用户点击安装
     }
@@ -409,7 +395,7 @@ export interface InstalledGitHubPlugin {
   directory: string;
   integrity: string;
   managed: true;
-  manifestPath?: string;
+  manifestPath: string;
 }
 
 /**
@@ -436,27 +422,25 @@ export async function installGitHubPlugin(options: {
     throw new Error("非法 GitHub 子目录路径");
   }
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const tarballUrl = `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tar.gz/${encodeURIComponent(ref)}`;
-  const response = await fetchImpl(tarballUrl, {
-    signal: options.signal,
-    headers: { "user-agent": "my-agent-platform" }
-  });
-  if (!response.ok) {
-    throw new Error(`下载 GitHub 仓库压缩包失败: HTTP ${response.status}`);
-  }
-  const contentLength = Number(response.headers.get("content-length") ?? 0);
-  if (contentLength > MAX_ARCHIVE_BYTES) throw new Error("GitHub 仓库超过 50MB 限制");
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length > MAX_ARCHIVE_BYTES) throw new Error("GitHub 仓库超过 50MB 限制");
-
+  const installKey = options.subpath
+    ? `github-${owner}-${repo}-${options.subpath.replace(/[^a-zA-Z0-9._-]/g, "-")}`
+    : `github-${owner}-${repo}`;
+  const directory = safePluginInstallDir(options.myagentHome, installKey);
+  const buffer = await downloadGitHubArchive(owner, repo, ref, options);
+  options.signal?.throwIfAborted();
   const integrity = `sha256-${createHash("sha256").update(buffer).digest("base64")}`;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-github-"));
+  fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
+  const tmp = fs.mkdtempSync(path.join(path.dirname(directory), ".github-"));
   const tarball = path.join(tmp, "repo.tar.gz");
 
   try {
     fs.writeFileSync(tarball, buffer, { mode: 0o600 });
-    const listing = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+    let listing: string;
+    try {
+      listing = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8", stdio: "pipe" });
+    } catch (cause) {
+      throw new Error("无法读取 GitHub 压缩包，请检查下载是否完整后重试", { cause });
+    }
     for (const entry of listing.split("\n")) {
       const name = entry.trim();
       if (!name) continue;
@@ -466,44 +450,39 @@ export async function installGitHubPlugin(options: {
     }
     const extractDir = path.join(tmp, "extract");
     fs.mkdirSync(extractDir, { mode: 0o700 });
-    execFileSync("tar", ["-xzf", tarball, "-C", extractDir, "--no-same-owner", "--no-same-permissions"], { stdio: "pipe" });
+    try {
+      execFileSync("tar", ["-xzf", tarball, "-C", extractDir, "--no-same-owner", "--no-same-permissions"], { stdio: "pipe" });
+    } catch (cause) {
+      throw new Error("GitHub 压缩包解压失败，请检查磁盘空间和下载完整性后重试", { cause });
+    }
 
     const topEntries = fs.readdirSync(extractDir).filter((name) => !name.startsWith("."));
-    const repoRoot = topEntries.length === 1 && fs.statSync(path.join(extractDir, topEntries[0])).isDirectory()
+    const repoRoot = topEntries.length === 1 && fs.lstatSync(path.join(extractDir, topEntries[0])).isDirectory()
       ? path.join(extractDir, topEntries[0])
       : extractDir;
 
     const packageRoot = options.subpath ? path.resolve(repoRoot, options.subpath) : repoRoot;
-    if (!isLexicalPathWithinRoot(repoRoot, packageRoot) || !fs.existsSync(packageRoot)) {
+    if (!isLexicalPathWithinRoot(repoRoot, packageRoot) || !fs.existsSync(packageRoot) ||
+        !fs.lstatSync(packageRoot).isDirectory() ||
+        !isLexicalPathWithinRoot(fs.realpathSync(repoRoot), fs.realpathSync(packageRoot))) {
       throw new Error(`GitHub 仓库中不存在目标子目录: ${options.subpath}`);
     }
 
-    const installKey = options.subpath
-      ? `github-${owner}-${repo}-${options.subpath.replace(/[^a-zA-Z0-9._-]/g, "-")}`
-      : `github-${owner}-${repo}`;
-    const directory = safePluginInstallDir(options.myagentHome, installKey);
-    fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
-    if (fs.existsSync(directory)) fs.rmSync(directory, { recursive: true, force: true });
-    fs.renameSync(packageRoot, directory);
-
-    let packageName = `${owner}/${repo}`;
-    let version = ref;
-    const manifestPath = ["plugin.json", "package.json", "dsh-plugin.json"]
-      .map((file) => path.join(directory, file))
-      .find((file) => fs.existsSync(file));
-
-    if (manifestPath) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-        if (typeof parsed.name === "string" && parsed.name.trim()) packageName = parsed.name.trim();
-        if (typeof parsed.version === "string" && parsed.version.trim()) version = parsed.version.trim();
-      } catch {
-        // 保留默认仓库名与 ref
-      }
+    const manifest = ["plugin.json", "package.json", "dsh-plugin.json"]
+      .find((name) => fs.lstatSync(path.join(packageRoot, name), { throwIfNoEntry: false })?.isFile());
+    if (!manifest) throw new Error("GitHub 插件缺少清单，请核对仓库或选择包含插件的子目录");
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(packageRoot, manifest), "utf8"));
+    } catch (cause) {
+      throw new Error(`GitHub 插件清单 ${manifest} 不是有效的 JSON`, { cause });
     }
+    const packageName = [parsed?.name, parsed?.id].find((v): v is string => typeof v === "string" && !!v.trim())?.trim();
+    if (!packageName) throw new Error(`GitHub 插件清单 ${manifest} 缺少 name 或 id`);
+    const version = typeof parsed.version === "string" && parsed.version.trim() || ref;
 
     fs.writeFileSync(
-      path.join(directory, ".myagent-install.json"),
+      path.join(packageRoot, ".myagent-install.json"),
       JSON.stringify({
         packageName,
         version,
@@ -514,8 +493,9 @@ export async function installGitHubPlugin(options: {
         ...(options.subpath ? { subpath: options.subpath } : {}),
         scriptsExecuted: false
       }, null, 2),
-      { mode: 0o600 }
+      { mode: 0o600, flag: "wx" }
     );
+    publishPluginDirectory(packageRoot, directory);
 
     return {
       packageName,
@@ -523,7 +503,7 @@ export async function installGitHubPlugin(options: {
       directory,
       integrity,
       managed: true,
-      ...(manifestPath ? { manifestPath } : {})
+      manifestPath: path.join(directory, manifest)
     };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

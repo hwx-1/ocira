@@ -231,6 +231,29 @@ describe("pluginV2 扫描 RPC", () => {
   );
 
   it(
+    "卸载 GitHub 插件只清理扫描登记的受管目录，不误删与清单同名的包",
+    async () => {
+      const daemon = await startIsolatedDaemon();
+      instances.push(daemon);
+      const root = path.join(daemon.home, "plugins-v2", "packages");
+      const installed = path.join(root, "github-org-demo");
+      const other = path.join(root, "shared-name");
+      fs.mkdirSync(installed, { recursive: true });
+      fs.mkdirSync(other);
+      fs.writeFileSync(path.join(installed, ".myagent-install.json"), JSON.stringify({ packageName: "shared-name" }));
+      const manifest = path.join(installed, "package.json");
+      fs.writeFileSync(manifest, JSON.stringify({ name: "shared-name", version: "1.0.0" }));
+      const scan = await daemon.rpc<PluginListResult>("pluginV2.scan", { explicitPaths: [manifest] });
+      const record = scan.plugins.find((p) => p.name === "shared-name")!;
+      expect(record).toBeDefined();
+      expect(await daemon.rpc("pluginV2.uninstall", { pluginId: record.id, deleteFiles: true })).toMatchObject({ filesDeleted: true });
+      expect(fs.existsSync(installed)).toBe(false);
+      expect(fs.existsSync(other)).toBe(true);
+    },
+    40_000
+  );
+
+  it(
     "旧专家包安装/覆盖/启停/卸载仍可用，并映射到 V2 记录",
     async () => {
       const parent = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-legacy-rpc-"));

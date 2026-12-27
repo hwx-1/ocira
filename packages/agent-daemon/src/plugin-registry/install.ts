@@ -81,6 +81,29 @@ function directoryIntegrity(directory: string): string {
   return `sha256-${hash.digest("base64")}`;
 }
 
+/** 只发布同卷上已校验并写完元数据的目录。回滚失败时单独保留备份。 */
+export function publishPluginDirectory(staged: string, target: string): void {
+  if (!fs.existsSync(target)) return fs.renameSync(staged, target);
+  const backup = fs.mkdtempSync(path.join(path.dirname(target), ".previous-"));
+  const previous = path.join(backup, "package");
+  let preservePrevious = false;
+  try {
+    fs.renameSync(target, previous);
+    try {
+      fs.renameSync(staged, target);
+    } catch (error) {
+      try { fs.renameSync(previous, target); }
+      catch (restoreError) {
+        preservePrevious = true;
+        throw new AggregateError([error, restoreError], "插件更新失败，旧版本保留在 " + previous);
+      }
+      throw error;
+    }
+  } finally {
+    if (!preservePrevious) fs.rmSync(backup, { recursive: true, force: true });
+  }
+}
+
 /**
  * 导入用户显式选择的本地包。zip 复制/解压到受管目录；folder 只读取原目录，
  * 不复制、不执行脚本，卸载时由调用方保证 managed=false 不删除源文件夹。
@@ -101,7 +124,6 @@ export function importLocalPlugin(options: {
   const managed = managedPluginsRoot(options.myagentHome);
   fs.mkdirSync(managed, { recursive: true, mode: 0o700 });
   const tmp = fs.mkdtempSync(path.join(managed, ".import-"));
-  let preservePrevious = false;
   try {
     // 先解压到临时目录读取身份，再移动到受管目录；目标名不含用户可控路径分隔符。
     const extracted = extractPluginZip(source, path.join(tmp, "payload"));
@@ -121,37 +143,35 @@ export function importLocalPlugin(options: {
         scriptsExecuted: false
       }, null, 2), { mode: 0o600 });
 
-      const previous = path.join(tmp, "previous");
-      const updating = fs.existsSync(target);
-      if (updating) fs.renameSync(target, previous);
-      try {
-        fs.renameSync(extracted.root, target);
-      } catch (error) {
-        if (updating) {
-          try { fs.renameSync(previous, target); }
-          catch (restoreError) {
-            preservePrevious = true;
-            throw new AggregateError([error, restoreError], "插件更新失败，旧版本保留在 " + previous);
-          }
-        }
-        throw error;
-      }
+      publishPluginDirectory(extracted.root, target);
       return { directory: target, manifestPath, packageName: identity.packageName, version: identity.version, integrity, managed: true };
     } finally {
       extracted.cleanup();
     }
   } finally {
-    if (!preservePrevious) fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-/** 卸载时只有来源确实位于受管目录才允许删文件；folder 导入绝不删除原目录。 */
+/** 扫描器登记真实路径。卸载按实际受管目录定位，清单名称可能属于另一个包。 */
+export function managedPluginKey(myagentHome: string, source: PluginSourceRef): string | undefined {
+  const directory = source.root || (source.manifestPath && path.dirname(source.manifestPath));
+  const managed = managedPluginsRoot(myagentHome);
+  if (!directory || !fs.existsSync(managed) || !fs.existsSync(directory)) return;
+  const root = fs.realpathSync(managed);
+  const base = isLexicalPathWithinRoot(root, directory) ? root : path.resolve(managed);
+  if (!isLexicalPathWithinRoot(base, directory)) return;
+  const key = path.relative(base, directory).split(path.sep).join("/");
+  // GitHub / ZIP 为单层目录，npm 还支持 @scope/name。不删除包内的任意扫描子目录。
+  if (!/^(?:@[^/]+\/)?[^/]+$/.test(key)) return;
+  const target = path.resolve(root, key);
+  if (fs.realpathSync(directory) !== target) return;
+  if (!fs.lstatSync(path.join(target, ".myagent-install.json"), { throwIfNoEntry: false })?.isFile()) return;
+  return key;
+}
+
 export function ownsManagedPluginDirectory(myagentHome: string, source: PluginSourceRef): boolean {
-  const root = path.resolve(managedPluginsRoot(myagentHome));
-  const candidates = [source.root, source.manifestPath ? path.dirname(source.manifestPath) : undefined]
-    .filter((value): value is string => Boolean(value))
-    .map((value) => path.resolve(value));
-  return candidates.some((candidate) => candidate !== root && isLexicalPathWithinRoot(root, candidate));
+  return managedPluginKey(myagentHome, source) !== undefined;
 }
 
 /** 只删除由本模块计算出的受管目录；来源为用户文件夹时拒绝物理删除。 */
@@ -160,6 +180,9 @@ export function removeManagedPluginDir(myagentHome: string, pluginId: string): b
   const root = path.resolve(managedPluginsRoot(myagentHome));
   if (!isLexicalPathWithinRoot(root, target) || target === root) throw new Error("拒绝删除非受管插件目录");
   if (!fs.existsSync(target)) return false;
+  const realRoot = fs.realpathSync(root);
+  const realTarget = fs.realpathSync(target);
+  if (realTarget === realRoot || !isLexicalPathWithinRoot(realRoot, realTarget)) throw new Error("插件安装路径越界");
   fs.rmSync(target, { recursive: true, force: true });
   return true;
 }
