@@ -91,7 +91,6 @@ export class BotResourcesRpc {
       if (!file) throw new Error("file 必须为 SOUL.md 或 MEMORY.md");
       if (typeof params.content !== "string") throw new Error("文件内容必须是字符串");
       const result = saveBotFile(bot, file, params.content);
-      if (result.content !== params.content) throw new Error(`${file} 写入后内容不一致，请重新读取并检查`);
       daemonDb.touchBotFiles(bot.id);
       if (file === "SOUL.md") this.services.bots.botProfileChanged(bot.id);
       else this.services.events.emit({ type: "bot.updated", botId: bot.id });

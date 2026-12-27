@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createGroupStreamStore } from "../lib/group-stream-store";
 import type { RetryNotice } from "../lib/reply-progress";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { getBotFile } from "./useBotFile";
 import {
   discussionReceiptKey, groupTaskOutcome, reconcileGroupMembers, settleGroupTaskStream,
   terminalDiscussionKey, updateGroupMember, type GroupTaskOutcome
@@ -829,10 +830,6 @@ export function useCollab(enabled: boolean) {
     setBots((prev) => prev.filter((b) => b.id !== botId));
     void refreshGroups().catch(() => undefined);
   }, [refreshGroups]);
-
-  const getBotFile = useCallback(async (botId: string, file: "SOUL.md" | "MEMORY.md") => {
-    return daemonRpc.request<BotFileView>("bot.files.get", { botId, file });
-  }, []);
 
   const saveBotFile = useCallback(async (botId: string, file: "SOUL.md" | "MEMORY.md", content: string) => {
     return daemonRpc.request<BotFileView>("bot.files.save", { botId, file, content });
