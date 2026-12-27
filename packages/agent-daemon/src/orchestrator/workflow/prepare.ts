@@ -10,7 +10,7 @@ import { throwIfAborted } from "./failure-policy.js";
 import { normalizePlanRoutes } from "./plan-routing.js";
 import { loadWorkflowContext } from "./turn-context.js";
 
-export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, nid: (id: string) => string) {
+export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, nid: (id: string) => string, onPreparing?: () => void) {
   const { taskId, userPrompt, forcedExpertId, modelSelection, abortSignal, round, beforeTools } = input;
   let { workspaceRoot, extraRoots } = input;
   throwIfAborted(abortSignal);
@@ -111,6 +111,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     });
   }
 
+  onPreparing?.();
   if (host.hooks.prepareExecution) {
     const prepared = await host.hooks.prepareExecution({ taskId, workspaceRoot, extraRoots, abortSignal });
     if (prepared?.workspaceRoot) workspaceRoot = prepared.workspaceRoot;

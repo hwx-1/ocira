@@ -43,6 +43,10 @@ export class DagScheduler {
         this.kernelNodeDispatches++;
         return loop.run(input);
       },
+      onFailure: (taskId, signal, failure) => {
+        const active = this.tasks.state.activeTasks.get(taskId);
+        if (active && signal === active.controller.signal) active.failure = failure;
+      },
       onNodeProgress: (taskId, signal, nodes) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (active && signal === active.controller.signal) recordNodeProgress(taskId, active.attemptId, nodes);

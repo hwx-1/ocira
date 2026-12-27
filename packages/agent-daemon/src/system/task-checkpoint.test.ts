@@ -218,3 +218,11 @@ it("prefers the actual delivery over the starting Git revision and never claims 
   expect(await sampleTaskGit(path.resolve("src"), true, new AbortController().signal)).toBeUndefined();
   expect(await sampleTaskGit(path.resolve("../.."), true, AbortSignal.abort())).toBeUndefined();
 });
+
+it("keeps the originating DAG failure on the terminal receipt", () => {
+  const id = "dag-failure";
+  const attemptId = create(id);
+  const failure = { nodeId: "check", stage: "retest" as const, summary: "未取得通过验证的凭据" };
+  const result = attempts.settleAttempt(db.getTask(id)!, { status: "failed", attemptId, failure, error: failure.summary });
+  expect(result?.pending.find(item => item.event.type === "task.finished")?.event).toMatchObject({ status: "failed", failure });
+});

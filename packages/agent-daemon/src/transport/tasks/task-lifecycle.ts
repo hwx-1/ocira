@@ -194,6 +194,7 @@ export class TaskLifecycle {
     const receipt = this.tasks.receipts.recordOutcome(task, {
       status, attemptId: active?.attemptId, instructionId, commit: active?.preparationStarted,
       error: status === "failed" ? failureReason : undefined,
+      failure: status === "failed" ? active?.failure : undefined,
       transcript: active?.transcript, checks: active?.verified, checkedRevision: active?.checkedRevision,
       input: status === "waiting_input" && active?.input?.round === task.round ? active.input : undefined,
       discardQueued: decision.discardQueued,

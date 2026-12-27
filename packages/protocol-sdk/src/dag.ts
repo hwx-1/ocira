@@ -10,6 +10,13 @@ export const DagNodeStatusSchema = z.enum([
 
 export type DagNodeStatus = z.infer<typeof DagNodeStatusSchema>;
 
+/** Safe to display in task events and persisted group progress. nodeId refers to the cause, not a summary node. */
+export interface DagFailure {
+  nodeId: string;
+  stage: "planning" | "preparation" | "execution" | "verification" | "repair" | "retest" | "orchestration";
+  summary: string;
+}
+
 export const PlannedDagNodeSchema = z.object({
   id: z.string().describe("节点唯一英文短ID，如 step_1, step_2"),
   title: z.string().describe("该步骤的简短中文任务标题"),

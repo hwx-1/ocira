@@ -1,3 +1,4 @@
+import { nodeFailure } from "../dag-failure.js";
 import type { ModelRetryEvent } from "@myagent/protocol-sdk";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 
@@ -48,6 +49,8 @@ export function emitNodeStatus(host: Pick<WorkflowHost, "hooks" | "services">, t
     status: node.status,
     chunkKind: "status",
     outputChunk: chunk,
+    ...(node.status === "failed" && { failure: nodeFailure(node) }),
+    ...(node.skipped && { skipped: true }),
     ...(modelRetry ? { modelRetry, timestamp: Date.now() } : {})
   });
 }

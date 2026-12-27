@@ -1,3 +1,5 @@
+import type { DagFailure } from "@myagent/protocol-sdk";
+import { nodeFailure, summarizeDagError, unresolvedNodes } from "./dag-failure.js";
 import { ModelConnectionError } from "../model-pool/model-retry.js";
 import { ConversationCollaborators } from "./conversation-collaborators.js";
 import type { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
@@ -53,12 +55,16 @@ export class MultiExpertDagOrchestrator {
     beforeTools?: (workspaceRoot: string) => void | { promptPrefix?: string } | Promise<void | { promptPrefix?: string }>
   ) {
     const nid = (id: string) => (round > 1 ? `r${round}_${id}` : id);
+    let nodes: Map<string, RuntimeDagNode> | undefined;
+    let stage: DagFailure["stage"] = "planning";
     let swarm: EphemeralAgentSwarm | undefined;
     let detachDelegation: (() => void) | undefined;
     try {
       const run = await prepareWorkflow(this.host, {
         taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, round, extraRoots, beforeTools
-      }, nid);
+      }, nid, () => { stage = "preparation"; });
+      nodes = run.nodeMap;
+      stage = "orchestration";
       const delegation = createDelegation(this.host, run);
       swarm = delegation;
       detachDelegation = this.hooks.registerDelegation?.(taskId, abortSignal, swarm);
@@ -85,7 +91,14 @@ export class MultiExpertDagOrchestrator {
           outputChunk: "\n⏹ [任务已取消] 用户主动终止，未完成的节点已停止调度\n"
         });
       } else {
+        const origin = nodes && unresolvedNodes(nodes).find(node => !node.skipped);
+        const failure: DagFailure = origin ? nodeFailure(origin) : {
+          nodeId: nid(stage === "planning" ? "planner" : "orchestrator-error"),
+          stage, summary: summarizeDagError(err)
+        };
+        this.hooks.onFailure?.(taskId, abortSignal, failure);
         this.hooks.broadcast({
+          failure,
           type: "dag.node_update",
           taskId,
           nodeId: nid("orchestrator-error"),

@@ -1,5 +1,5 @@
 import type { BotMcpSession } from "../../mcp/bot-session.js";
-import type { TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { DagFailure, TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import type { EphemeralAgentSwarm } from "../../orchestrator/ephemeral-swarm.js";
 import type { WorktreeRevision } from "../../sandbox/git-worktree.js";
 import type { WorkspaceChecks } from "../../orchestrator/workspace-checks.js";
@@ -27,6 +27,7 @@ export interface ActiveTask {
   botMcp?: BotMcpSession;
   delegation?: EphemeralAgentSwarm;
   transcript?: { content: string; toolSummary?: string };
+  failure?: DagFailure;
   reported?: "completed" | "waiting_input" | "failed";
   checks?: WorkspaceChecks;
   verified?: TaskCheckReceipt[];

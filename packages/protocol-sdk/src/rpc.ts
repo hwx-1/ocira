@@ -1,7 +1,7 @@
 import type { GuardianApprovalReviewStatus } from "./vendor/GuardianApprovalReviewStatus.js";
 import { z } from "zod";
 import type { TaskInput } from "./task-input.js";
-import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
+import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
@@ -512,6 +512,8 @@ export type DaemonEvent = (
       expertId: string;
       title?: string;
       status: DagNodeStatus;
+      failure?: DagFailure;
+      skipped?: boolean;
       outputChunk?: string;
       chunkKind?: "text" | "status";
       timestamp?: number;
@@ -715,6 +717,7 @@ export type DaemonEvent = (
     }
   | {
       type: "task.finished";
+      failure?: DagFailure;
       botReminder?: boolean;
       botReminderSilent?: boolean;
       taskId: string;

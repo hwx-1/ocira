@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DEFAULT_GENERAL_EXPERT_ID, type TaskInput } from "@myagent/protocol-sdk";
 import { assessNoChangeDelivery } from "../output-guards.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
+import { nodeFailure, unresolvedNodes } from "../dag-failure.js";
 import { composeFinalAnswer } from "../final-answer.js";
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
@@ -60,11 +61,11 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
       toolSummary: summarizeToolLedger(ledger)
     };
   };
-  const failed = workNodes.filter((node) => node.status === "failed" &&
-    !(node.recoveredBy && nodeMap.get(node.recoveredBy)?.status === "completed"));
+  const failed = unresolvedNodes(nodeMap);
   if (failed.length > 0) {
     const rec = collectTurnRecord();
-    const cause = failed.find((n) => n.error)?.error;
+    const origin = failed.find(n => !n.skipped) ?? failed[0];
+    const cause = origin.error;
     const failureAnswer = rec.assistantOutput || (cause ? `执行失败：${cause}` : "本轮执行未完成");
     host.hooks.onTurnCompleted?.({
       taskId, signal: abortSignal,
@@ -77,7 +78,7 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
     if (!connectionError) {
       host.hooks.broadcast({
         type: "dag.node_update", taskId, nodeId: nid("orchestrator-failed"),
-        expertId: "system-orchestrator", title: "本轮未完成", status: "failed",
+        expertId: "system-orchestrator", title: "本轮未完成", status: "failed", failure: nodeFailure(origin),
         outputChunk: `\n❌ [本轮未完成] ${failed.length} 个节点失败或被跳过：${failed.map((n) => n.title).join("、")}\n`
       });
     }

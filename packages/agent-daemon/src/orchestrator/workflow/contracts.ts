@@ -1,6 +1,6 @@
 import type { ProtectedRun } from "../run-contract.js";
 import type { CoreMessage, CoreTool } from "ai";
-import type { TaskInput, DagExecutionPlan, DagNodeStatus, PlannedDagNode, SystemToolName } from "@myagent/protocol-sdk";
+import type { TaskInput, DagFailure, DagExecutionPlan, DagNodeStatus, PlannedDagNode, SystemToolName } from "@myagent/protocol-sdk";
 import type { ModelConnectionError } from "../../model-pool/model-retry.js";
 import type { ContextSource } from "../../context/sources.js";
 import type { ConversationCollaborators } from "../conversation-collaborators.js";
@@ -20,6 +20,8 @@ export interface RuntimeDagNode extends PlannedDagNode {
   connectionError?: ModelConnectionError;
   retryCount: number;
   recoveredBy?: string;
+  recoveryStage?: "repair" | "retest";
+  skipped?: boolean;
   clarification?: boolean;
   requestedUserInput?: boolean;
   askedQuestionsText?: string;
@@ -50,6 +52,7 @@ export interface PlanReviewDecision {
 export interface DagEngineHooks {
   /** Injected per node by the plugin kernel. Legacy and standalone callers use the same built-in loop. */
   runAgentLoop?: (input: AgentLoopInput) => Promise<AgentLoopResult>;
+  onFailure?: (taskId: string, signal: AbortSignal | undefined, failure: DagFailure) => void;
   onNodeProgress?: (taskId: string, signal: AbortSignal | undefined, nodes: Iterable<RuntimeDagNode>) => void;
   broadcast: (event: Record<string, unknown>) => void;
   getCollaboratorOwner?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;

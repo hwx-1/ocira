@@ -1,6 +1,6 @@
 import { validateRunCandidate } from "./run-candidates.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { DagFailure, TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { assessOutcome } from "../orchestrator/assess-outcome.js";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import {
@@ -23,6 +23,7 @@ interface Attempt {
 interface Intent {
   status: TaskOutcome;
   error?: string;
+  failure?: DagFailure;
   input?: TaskInput;
   unverifiable?: boolean;
   continueNext?: boolean;
@@ -119,6 +120,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     if (committed) append({ type: "worktree.committed", branch: task.branchName, ...operation, ...committed });
     const receipt = {
       type: "task.finished", status, ...(evidence && { evidence }), ...(input && { input }),
+      ...(status === "failed" && intent.failure && { failure: intent.failure }),
       ...(error && { error }), ...(committed && { commitSha: committed.commitSha }),
       ...(intent.checks?.length && { checks: intent.checks }),
       ...operation,
@@ -217,6 +219,7 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
   });
   let intent: Intent = {
     ...verdict, transcript: options.transcript,
+    ...(verdict.status === "failed" && options.failure && { failure: options.failure }),
     continueNext: verdict.status === options.status && options.continueNext,
     discardQueued: options.discardQueued
   };

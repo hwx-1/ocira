@@ -53,6 +53,7 @@ export function spawnAutoFixLoop(
 
   const fixNode: RuntimeDagNode = {
     id: fixNodeId,
+    recoveryStage: "repair",
     title: `自动修复: ${failedNode.title} 报错`,
     expertId: fixerExpert.id,
     instruction: `上游任务或验证步骤发生以下报错，请定位根因并修改代码修复问题：\n\n${errorDetail.slice(-4000)}`,
@@ -64,6 +65,7 @@ export function spawnAutoFixLoop(
 
   const reverifyNode: RuntimeDagNode = {
     id: reverifyNodeId,
+    recoveryStage: "retest",
     expertId: failedNode.expertId,
     isVerificationStep: true,
     instruction: failedNode.instruction,

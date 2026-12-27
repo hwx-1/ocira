@@ -427,7 +427,10 @@ describe("DAG 交接与失败条件", () => {
     ]));
     await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow("没有观察到通过");
     expect(state.stream).toHaveBeenCalledTimes(1);
-    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "consumer", status: "failed" }));
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "consumer", status: "failed", skipped: true }));
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({
+      nodeId: "orchestrator-failed", failure: expect.objectContaining({ nodeId: "verify", stage: "verification" })
+    }));
     expect(JSON.stringify(broadcast.mock.calls)).not.toContain("自动修复");
   });
 

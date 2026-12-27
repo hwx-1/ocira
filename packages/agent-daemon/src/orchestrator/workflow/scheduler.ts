@@ -23,6 +23,7 @@ export async function scheduleNodes(options: ScheduleOptions) {
   const settledDependency = (id: string) => resolveDependency(nodeMap, id);
   const block = (blocked: RuntimeDagNode, detail: string) => {
     blocked.status = "failed";
+    blocked.skipped = true;
     blocked.error = detail;
     onBlocked(blocked, detail);
   };
