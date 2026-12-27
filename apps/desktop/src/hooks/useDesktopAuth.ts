@@ -3,17 +3,13 @@ import { AUTH_RPC_ERRORS, type AuthSession, type AuthStatusResult, type AuthVeri
 import { daemonRpc, RpcError, type ConnectionDetail, type ConnectionState } from "../lib/daemon-rpc";
 import { clearSession, DEVICE_NAME, loadSession, saveSession } from "../lib/auth-storage";
 import {
-  cancelDesktopOAuth,
   clearCloudSession,
   cloudLogout,
-  isMockPreview,
   loadCloudSession,
   notifyCloudChanged,
-  openExternal,
-  pollDesktopOAuth,
-  saveCloudSession,
-  startDesktopOAuth
+  saveCloudSession
 } from "../lib/cloud-client";
+import { runBrowserLogin, type BrowserLoginState } from "../lib/browser-login";
 import { loadPrefs } from "../lib/prefs";
 
 /**
@@ -53,7 +49,7 @@ export function useDesktopAuth() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [session, setSession] = useState<CloudSession | null>(loadCloudSession());
-  const [browserWaiting, setBrowserWaiting] = useState<string | null>(null);
+  const [browserWaiting, setBrowserWaiting] = useState<BrowserLoginState | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const offlineTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bootSeq = useRef(0);
@@ -249,60 +245,45 @@ export function useDesktopAuth() {
   const loadEngineLogs = useCallback(() => daemonRpc.getLogs(), []);
 
   /** Codex 式：唤起系统浏览器授权 → relay 暂存会话 → 桌面轮询一次性取走解锁 */
-  const browserFlowRef = useRef<string | null>(null);
+  const browserFlowRef = useRef<AbortController | null>(null);
+  useEffect(() => () => browserFlowRef.current?.abort(), []);
+
   const startBrowserLogin = useCallback(async (provider: string) => {
+    if (browserFlowRef.current) return;
+    const flow = new AbortController();
+    browserFlowRef.current = flow;
+    setError(null);
     setBrowserError(null);
-    const base = loadPrefs().cloudRelayUrl;
+    setBrowserWaiting("starting");
     try {
-      const { flowId, authUrl } = await startDesktopOAuth(base, provider);
-      browserFlowRef.current = flowId;
-      setBrowserWaiting(flowId);
-      if (!isMockPreview) await openExternal(authUrl);
-      const deadline = Date.now() + 5 * 60_000;
-      while (browserFlowRef.current === flowId && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 1500));
-        if (browserFlowRef.current !== flowId) return;
-        const res = await pollDesktopOAuth(base, flowId);
-        if (res.status === "success" && res.session) {
-          browserFlowRef.current = null;
-          saveCloudSession(res.session);
-          setBrowserWaiting(null);
-          setBrowserError(null);
-          notifyCloudChanged();
-          return;
-        }
-        if (res.status === "expired") break;
-      }
-      if (browserFlowRef.current === flowId) {
+      const session = await runBrowserLogin(loadPrefs().cloudRelayUrl, provider, flow.signal, setBrowserWaiting);
+      if (flow.signal.aborted || !session) return;
+      saveCloudSession(session);
+      notifyCloudChanged();
+    } catch (err) {
+      if (!flow.signal.aborted) setBrowserError(err instanceof Error ? err.message : "登录失败，请重试");
+    } finally {
+      if (browserFlowRef.current === flow) {
         browserFlowRef.current = null;
         setBrowserWaiting(null);
-        setBrowserError("浏览器授权超时（5 分钟），请重新发起");
       }
-    } catch (err) {
-      browserFlowRef.current = null;
-      setBrowserWaiting(null);
-      setBrowserError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const cancelBrowserLogin = useCallback(() => {
-    const flowId = browserFlowRef.current;
+    browserFlowRef.current?.abort();
     browserFlowRef.current = null;
     setBrowserWaiting(null);
-    if (flowId) void cancelDesktopOAuth(loadPrefs().cloudRelayUrl, flowId);
   }, []);
 
   /** 桌面端内邮箱 / 手机号验证码登录成功：取消未完成浏览器轮询并同步给本机引擎 */
   const completeCodeLogin = useCallback((nextSession: CloudSession) => {
-    const flowId = browserFlowRef.current;
-    browserFlowRef.current = null;
-    setBrowserWaiting(null);
+    cancelBrowserLogin();
     setBrowserError(null);
     setError(null);
-    if (flowId) void cancelDesktopOAuth(loadPrefs().cloudRelayUrl, flowId);
     saveCloudSession(nextSession);
     notifyCloudChanged();
-  }, []);
+  }, [cancelBrowserLogin]);
 
   return {
     phase,

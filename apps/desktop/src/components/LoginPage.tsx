@@ -22,6 +22,7 @@ import {
   type AuthChannel,
   type OtpTicket
 } from "../lib/login-flow";
+import type { BrowserLoginState } from "../lib/browser-login";
 import { loadPrefs } from "../lib/prefs";
 
 import { OciraMark } from "./OciraMark";
@@ -31,7 +32,7 @@ const teamArt = Object.values(import.meta.glob<string>("../assets/welcome/b*.png
 interface LoginPageProps {
   busy: boolean;
   error: string | null;
-  browserWaiting: boolean;
+  browserWaiting: BrowserLoginState | null;
   browserError: string | null;
   onBrowserLogin: (provider: string) => void;
   onCancelBrowser: () => void;
@@ -121,6 +122,11 @@ export function LoginPage({
 
   const isBusy = busy || submitting !== null;
   const displayError = localError ?? error ?? browserError;
+  const beginBrowserLogin = (provider: string) => {
+    setLocalError(null);
+    setNotice(null);
+    onBrowserLogin(provider);
+  };
   const configured = (providers ?? []).filter((p) => p.configured);
   const canResume = Boolean(
     step === "input" && ticket && currentTarget && ticket.channel === channel && ticket.target === currentTarget && cooldown > 0
@@ -242,8 +248,12 @@ export function LoginPage({
           <div className="flex w-full items-center gap-2.5 rounded-xl bg-subtle px-3.5 py-3 text-left text-fg-muted">
             <Loader2 size={18} className="shrink-0 animate-spin" />
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <strong className="text-[12.5px] text-fg" role="status">等待浏览器授权…</strong>
-              <span className="text-[11px] leading-[1.5] text-fg-faint">已在系统浏览器打开登录页，完成后会自动回到这里</span>
+              <strong className="text-[12.5px] text-fg" role="status">
+                {browserWaiting === "starting" ? "正在打开浏览器…" : browserWaiting === "retrying" ? "正在重新连接登录服务…" : "等待浏览器授权…"}
+              </strong>
+              <span className="text-[11px] leading-[1.5] text-fg-faint">
+                {browserWaiting === "retrying" ? "请检查网络或系统代理，连接恢复后会自动继续" : "请在系统浏览器中完成登录，授权后这里会自动更新"}
+              </span>
             </div>
             <button
               type="button"
@@ -431,7 +441,7 @@ export function LoginPage({
                   key={p.id}
                   className="oc-button oc-button--subtle h-10 w-full rounded-xl px-3.5 text-[13px]"
                   disabled={isBusy}
-                  onClick={() => onBrowserLogin(p.id)}
+                  onClick={() => beginBrowserLogin(p.id)}
                 >
                   {p.id === "google" ? <GoogleMark /> : p.id === "github" ? <GitHubMark /> : <Globe size={15} />}
                   <span>使用 {PROVIDER_LABEL[p.id] ?? p.id} 继续</span>
@@ -441,7 +451,7 @@ export function LoginPage({
                 type="button"
                 className="oc-button oc-button--subtle h-10 w-full rounded-xl px-3.5 text-[13px]"
                 disabled={isBusy}
-                onClick={() => onBrowserLogin("web")}
+                onClick={() => beginBrowserLogin("web")}
               >
                 <Globe size={14.5} className="text-fg-muted" />
                 <span>在浏览器中登录（Web 统一页）</span>

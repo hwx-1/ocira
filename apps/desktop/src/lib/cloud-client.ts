@@ -88,9 +88,9 @@ async function httpFetch(url: string, init: RequestInit): Promise<Response> {
   return window.fetch(url, init);
 }
 
-async function request<T>(base: string, path: string, opts: { method?: string; body?: unknown; token?: string }): Promise<T> {
+async function request<T>(base: string, path: string, opts: { method?: string; body?: unknown; token?: string; timeoutMs?: number }): Promise<T> {
   const res = await httpFetch(normalizeBase(base) + path, {
-    signal: AbortSignal.timeout(25_000),
+    signal: AbortSignal.timeout(Math.min(opts.timeoutMs ?? 25_000, 25_000)),
     method: opts.method ?? "GET",
     headers: {
       "Content-Type": "application/json",
@@ -308,13 +308,13 @@ export interface DesktopFlowPoll {
 
 let mockFlowStartedAt = 0;
 
-export async function pollDesktopOAuth(base: string, flowId: string): Promise<DesktopFlowPoll> {
+export async function pollDesktopOAuth(base: string, flowId: string, timeoutMs?: number): Promise<DesktopFlowPoll> {
   if (isMockPreview) {
     // 演示：1.5s 后模拟浏览器授权完成
     if (Date.now() - mockFlowStartedAt < 1500) return { status: "pending" };
     return { status: "success", session: demoSession };
   }
-  return request<DesktopFlowPoll>(base, `/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(flowId)}`, {});
+  return request<DesktopFlowPoll>(base, `/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(flowId)}`, { timeoutMs });
 }
 
 export async function cancelDesktopOAuth(base: string, flowId: string): Promise<void> {
