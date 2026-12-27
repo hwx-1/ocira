@@ -1,182 +1,44 @@
 name: Verify Desktop Build
-
 on:
   push:
-    branches: [main, 'ci/desktop/v0.2.64-windows-smoke']
-    paths:
-      - "apps/desktop/**"
-      - "packages/agent-daemon/**"
-      - "packages/protocol-sdk/**"
-      - ".github/workflows/verify-desktop.yml"
-      - ".github/workflows/release-desktop.yml"
-      - "scripts/desktop-artifacts.mjs"
-      - "scripts/publish-desktop-release.mjs"
-      - "scripts/diagnostics/desktop-*.mjs"
-      - "scripts/diagnostics/execution-eval*.mjs"
-      - "scripts/diagnostics/task-performance.mjs"
-      - "scripts/diagnostics/run-integration-ui.mjs"
-      - "scripts/diagnostics/stdio-engine-smoke*.mjs"
-      - "scripts/diagnostics/windows-installer-smoke.ps1"
-  pull_request:
-    branches: [main]
-    paths:
-      - "apps/desktop/**"
-      - "packages/agent-daemon/**"
-      - "packages/protocol-sdk/**"
-      - ".github/workflows/verify-desktop.yml"
-      - ".github/workflows/release-desktop.yml"
-      - "scripts/desktop-artifacts.mjs"
-      - "scripts/publish-desktop-release.mjs"
-      - "scripts/diagnostics/desktop-*.mjs"
-      - "scripts/diagnostics/execution-eval*.mjs"
-      - "scripts/diagnostics/task-performance.mjs"
-      - "scripts/diagnostics/run-integration-ui.mjs"
-      - "scripts/diagnostics/stdio-engine-smoke*.mjs"
-      - "scripts/diagnostics/windows-installer-smoke.ps1"
-  workflow_dispatch:
-
+    branches: [ci/desktop/verify-plugins-32bfa61-grne89]
+permissions:
+  contents: read
 jobs:
-  execution-fixtures:
-    # The automatic version commit only updates metadata. Its tag runs the release build.
-    if: >-
-      github.event_name != 'push' ||
-      !startsWith(github.event.head_commit.message, 'chore(release): v') ||
-      !contains(github.event.head_commit.message, '[auto]')
-    # Keep the pinned Playwright release on a supported distribution.
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    timeout-minutes: 10
+  windows-plugin:
+    runs-on: windows-latest
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @myagent/protocol-sdk build
-      - run: node --test scripts/diagnostics/desktop-macos.test.mjs scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
-      - name: Check the static login entry budget and deferred workspace
-        run: |
-          pnpm --dir apps/desktop exec vite build --manifest
-          node scripts/diagnostics/desktop-entry-budget.mjs
-      - name: Test deferred tools and reconnection with the local browser fixture
-        timeout-minutes: 6
-        shell: bash
-        run: |
-          npm install --prefix "$RUNNER_TEMP/ocira-browser" --no-save --ignore-scripts playwright-core@1.56.1
-          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/ocira-browser/node_modules/playwright-core"
-          node "$PLAYWRIGHT_MODULE/cli.js" install --with-deps chromium
-          cd apps/desktop
-          ./node_modules/.bin/vite --host 127.0.0.1 --port 1420 >"$RUNNER_TEMP/ocira-preview.log" 2>&1 &
-          server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:1420/mock.html >/dev/null
-          cd ../..
-          node scripts/diagnostics/desktop-deferred-tools-ui.mjs
-          node scripts/diagnostics/desktop-permission-ui.mjs
-          node scripts/diagnostics/desktop-long-chat-ui.mjs
-          node scripts/diagnostics/desktop-delegation-ui.mjs
-          node scripts/diagnostics/run-integration-ui.mjs
-
-  build-desktop:
-    # On main, release-desktop.yml builds the installers once from the version tag.
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # 与 release-desktop.yml 保持一致，在 Intel 宿主上验证两个 macOS 目标。
-          - platform: macos-26-intel
-            artifact: macos-apple-m-series-arm64-dmg
-            args: "--target aarch64-apple-darwin"
-            sidecarTarget: aarch64-apple-darwin
-            rustTargets: "aarch64-apple-darwin"
-          - platform: macos-26-intel
-            artifact: macos-intel-x64-dmg
-            args: "--target x86_64-apple-darwin"
-            sidecarTarget: x86_64-apple-darwin
-            rustTargets: "x86_64-apple-darwin"
-          - platform: windows-latest
-            artifact: windows-x64-nsis
-            args: "--bundles nsis"
-            sidecarTarget: x86_64-pc-windows-msvc
-            rustTargets: "x86_64-pc-windows-msvc"
-
-    runs-on: ${{ matrix.platform }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
           node-version: 22
           cache: pnpm
-
-      - name: Test Windows engine diagnostic failure paths
-        if: runner.os == 'Windows'
-        run: node --test scripts/diagnostics/stdio-engine-smoke.test.mjs
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rustTargets }}
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-          shared-key: desktop-${{ matrix.sidecarTarget }}
-          # 不同版本标签不能互相读取缓存，仅在 main 手动构建时保存共享缓存。
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install workspace dependencies
-        # build:sidecar 会先编译 protocol-sdk 和 daemon。
-        run: pnpm install --frozen-lockfile --filter "@myagent/desktop..." --filter "@myagent/daemon..."
-
-      - name: Setup Bun (编译单文件 Sidecar)
-        uses: oven-sh/setup-bun@v2
-
-      - name: Build agent daemon sidecar
+      - uses: oven-sh/setup-bun@v2
+      - run: pnpm install --frozen-lockfile --filter "@myagent/desktop..." --filter "@myagent/daemon..."
+      - run: pnpm --filter @myagent/protocol-sdk build
+      - name: Test plugin isolation on Windows
+        run: pnpm --filter @myagent/daemon exec vitest run src/plugin-runtime/isolation.test.ts
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win
+      - name: Build the Windows sidecar
+        if: success() || failure()
         working-directory: apps/desktop
         env:
-          SIDECAR_TARGET: ${{ matrix.sidecarTarget }}
+          SIDECAR_TARGET: x86_64-pc-windows-msvc
         run: pnpm build:sidecar
-
-      - name: Build Tauri installer without publishing a Release
-        working-directory: apps/desktop
-        run: |
-          node -e "require('node:fs').writeFileSync('src-tauri/tauri.verify.json', JSON.stringify({bundle:{createUpdaterArtifacts:false}}))"
-          pnpm exec tauri build ${{ matrix.args }} --config src-tauri/tauri.verify.json
-
-      - name: Verify macOS app and engine in the mounted DMG
-        if: runner.os == 'macOS'
-        run: |
-          node --test scripts/diagnostics/desktop-macos.test.mjs
-          node scripts/diagnostics/desktop-macos.mjs ${{ matrix.sidecarTarget }} --installer-only
-
-      - name: Exercise installed Windows app, sidecar and crash recovery
-        if: runner.os == 'Windows'
-        timeout-minutes: 10
+      - name: Test packaged sidecar in a Unicode folder
+        if: success() || failure()
         shell: pwsh
-        run: ./scripts/diagnostics/windows-installer-smoke.ps1
-
-      - name: Label installer for download
-        run: node scripts/desktop-artifacts.mjs ${{ matrix.sidecarTarget }} --installer-only
-
-      - name: Keep the installer as an Actions artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ocira-${{ matrix.artifact }}
-          path: desktop-assets/
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'Ocira 验证/程序'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $daemon = Join-Path $root 'agent-daemon.exe'
+          Copy-Item apps/desktop/src-tauri/binaries/agent-daemon-x86_64-pc-windows-msvc.exe $daemon
+          Copy-Item apps/desktop/src-tauri/binaries/ocira-plugin-node-x86_64-pc-windows-msvc.exe (Join-Path $root 'ocira-plugin-node.exe')
+          node scripts/diagnostics/stdio-plugin-zip.mjs $daemon
+          if ($LASTEXITCODE -ne 0) { throw 'Installed plugin runtime failed' }
+          node scripts/diagnostics/stdio-engine-smoke.mjs $daemon

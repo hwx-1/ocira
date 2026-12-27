@@ -33,6 +33,9 @@ export function windowsPluginLaunch(exe: string, args: string[], code: string[],
     }
     return arg;
   };
-  const command = [exe, ...args].map(rewrite).map(quote).join(" ");
-  return { rewrite, executable: helper, args: ["--plugin", "--mode", "read-only", "--cwd", stage, "--cmd", command] };
+  const application = rewrite(exe);
+  const command = [application, ...args.map(rewrite)].map(quote).join(" ");
+  return { rewrite, executable: helper, args: [
+    "--plugin", "--mode", "read-only", "--cwd", stage, "--application", application, "--cmd", command
+  ] };
 }
