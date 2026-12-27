@@ -6,7 +6,7 @@ import { PluginCenterService } from "../../plugin-registry/service.js";
 import { buildPluginDiagnosticsExport } from "../../plugin-registry/diagnostics.js";
 import { syncLegacyPlugins } from "../../plugin-registry/legacy.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
-import { ownsManagedPluginDirectory, removeManagedPluginDir } from "../../plugin-registry/install.js";
+import { managedPluginKey, removeManagedPluginDir } from "../../plugin-registry/install.js";
 import { searchNpmPlugins } from "../../plugin-registry/npm.js";
 import { providerRegistry } from "../../model-provider-runtime/global.js";
 import { dshRuntime } from "../../dsh/runtime.js";
@@ -137,16 +137,13 @@ export class PluginRpc {
     "pluginV2.uninstall": async ({ params, reply }) => {
       const pluginId = String(params.pluginId || "");
       const info = this.pluginCenter.get(pluginId);
-      const ownsFiles = ownsManagedPluginDirectory(daemonConfig.homeDir, info.source);
-      if (ownsFiles && params.deleteFiles === true) {
-        const logical = info.manifestId.replace(/^@/, "").replaceAll("/", "__");
-        removeManagedPluginDir(daemonConfig.homeDir, logical);
-      }
+      const key = params.deleteFiles === true && managedPluginKey(daemonConfig.homeDir, info.source);
+      const filesDeleted = Boolean(key && removeManagedPluginDir(daemonConfig.homeDir, key));
       this.pluginCenter.remove(pluginId);
       this.pluginRuntimeReady = pluginRuntime.sync();
       await this.pluginRuntimeReady;
       this.services.events.broadcast({ type: "pluginV2.changed", pluginId, phase: "registry", status: "completed" });
-      reply({ removed: true, filesDeleted: Boolean(ownsFiles && params.deleteFiles) });
+      reply({ removed: true, filesDeleted });
     },
     "pluginV2.restart": async ({ params, reply }) => {
       const info = this.pluginCenter.get(String(params.pluginId || ""));
