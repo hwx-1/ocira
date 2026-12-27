@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { buildSeccompFilterInstructions } from "../sandbox/linux-seccomp.js";
 import { expect, test } from "vitest";
-import { bundledNodePath } from "./executor.js";
+import { bundledNodePath, nodeResolutionFlags } from "./executor.js";
 import { isolatedEnvironment, resolvePluginEntry, spawnIsolatedPlugin } from "./isolation.js";
 
 test("启动策略不能被环境变量改写", () => {
@@ -16,7 +16,7 @@ test("启动策略不能被环境变量改写", () => {
 });
 
 test("不用 Node 权限参数，内核仍将插件限制到自身代码并拒绝外部文件、写入、网络和子进程", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "isolation-test-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "isolation-test-")));
   const file = path.join(root, "test.mjs");
   const secret = path.join(root, "other.txt");
   const target = path.join(root, "write.txt");
@@ -47,7 +47,7 @@ console.log(JSON.stringify({
       // Release tests exercise the actual signed interpreter. Keep --permission
       // off for this probe to test the OS boundary independently of Node.
       executable: process.env.OCIRA_TEST_SIDECAR ? bundledNodePath(process.env.OCIRA_TEST_SIDECAR) : process.execPath,
-      args: [...(process.env.OCIRA_TEST_SIDECAR && process.platform === "darwin" ? ["--jitless"] : []),
+      args: [...nodeResolutionFlags(), ...(process.env.OCIRA_TEST_SIDECAR && process.platform === "darwin" ? ["--jitless"] : []),
         file, secret, target, String((server.address() as {port: number}).port)],
       code: [file]
     });

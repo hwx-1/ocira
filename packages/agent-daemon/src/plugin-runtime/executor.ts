@@ -26,10 +26,17 @@ export function pluginNodeExecutable(): string {
   throw new Error("开发环境需要支持 --permission 的 Node.js。正式版使用内置插件执行器。");
 }
 
+// Windows staging rejects every symlink. Avoid probing ancestors of the staged
+// module (including the drive root) which the private AppContainer cannot read.
+export function nodeResolutionFlags() {
+  return process.platform === "win32" ? ["--preserve-symlinks-main", "--preserve-symlinks"] : [];
+}
+
 /** Hardened Runtime does not grant JIT mappings to our signed macOS helper.
  * Keep the interpreter and Node permission model consistent across all hosts. */
 export function pluginNodeFlags(code: readonly string[]) {
   return [
+    ...nodeResolutionFlags(),
     // Development Node 22 eagerly requires a Wasm HTTP parser even for a local
     // Response. The pinned desktop runtime supports Fetch primitives without JIT.
     ...(process.platform === "darwin" && (hasBundledNode() || Number(process.versions.node.split(".")[0]) >= 26)

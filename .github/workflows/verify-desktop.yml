@@ -20,7 +20,25 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: pnpm install --frozen-lockfile --filter "@myagent/desktop..." --filter "@myagent/daemon..."
       - run: pnpm --filter @myagent/protocol-sdk build
-      - name: Compare private desktop initialization with a synthetic plugin
+      - name: Test plugin isolation on Windows
+        run: pnpm --filter @myagent/daemon exec vitest run src/plugin-runtime/isolation.test.ts
         env:
           MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win
-        run: node scripts/diagnostics/windows-fixture-check.mjs
+      - name: Build the Windows sidecar
+        if: success() || failure()
+        working-directory: apps/desktop
+        env:
+          SIDECAR_TARGET: x86_64-pc-windows-msvc
+        run: pnpm build:sidecar
+      - name: Test packaged sidecar in a Unicode folder
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'Ocira 验证/程序'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $daemon = Join-Path $root 'agent-daemon.exe'
+          Copy-Item apps/desktop/src-tauri/binaries/agent-daemon-x86_64-pc-windows-msvc.exe $daemon
+          Copy-Item apps/desktop/src-tauri/binaries/ocira-plugin-node-x86_64-pc-windows-msvc.exe (Join-Path $root 'ocira-plugin-node.exe')
+          node scripts/diagnostics/stdio-plugin-zip.mjs $daemon
+          if ($LASTEXITCODE -ne 0) { throw 'Installed plugin runtime failed' }
+          node scripts/diagnostics/stdio-engine-smoke.mjs $daemon

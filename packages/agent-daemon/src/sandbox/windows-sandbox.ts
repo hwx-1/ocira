@@ -315,6 +315,7 @@ namespace OciraWindowsSandbox
 
         private const uint CREATE_SUSPENDED = 0x00000004;
         private const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+        private const uint DETACHED_PROCESS = 0x00000008;
         private const uint CREATE_NO_WINDOW = 0x08000000;
         private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
 
@@ -533,56 +534,6 @@ namespace OciraWindowsSandbox
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GetStdHandle(int id);
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SECURITY_ATTRIBUTES
-        {
-            public int length;
-            public IntPtr descriptor;
-            public int inherit;
-        }
-
-        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string sddl, uint revision, out IntPtr descriptor, IntPtr size);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateWindowStationW(string name, uint flags, uint access, ref SECURITY_ATTRIBUTES attributes);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateDesktopW(string name, string device, IntPtr devMode, uint flags, uint access, ref SECURITY_ATTRIBUTES attributes);
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern IntPtr GetProcessWindowStation();
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SetProcessWindowStation(IntPtr station);
-        [DllImport("user32.dll")]
-        private static extern bool CloseWindowStation(IntPtr station);
-        [DllImport("user32.dll")]
-        private static extern bool CloseDesktop(IntPtr desktop);
-
-        // USER32 also initializes in console programs. A service window station can
-        // deny Low-IL clients. Give each plugin its own invisible station and desktop
-        // without changing the ACL or integrity label of any host object.
-        private static IntPtr CreatePluginObject(string stationName, string sid)
-        {
-            string user = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-            string rights = stationName != null ? "0x20327" : "0x200c7";
-            string sddl = "D:P(A;;GA;;;" + user + ")(A;;" + rights + ";;;" + sid + ")S:(ML;;NW;;;LW)";
-            var attributes = new SECURITY_ATTRIBUTES();
-            attributes.length = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out attributes.descriptor, IntPtr.Zero))
-                throw new InvalidOperationException("Plugin UI descriptor failed: " + Marshal.GetLastWin32Error());
-            try
-            {
-                IntPtr handle = stationName != null
-                    ? CreateWindowStationW(stationName, 0, 0xf037f, ref attributes)
-                    : CreateDesktopW("Default", null, IntPtr.Zero, 0, 0xf01ff, ref attributes);
-                if (handle == IntPtr.Zero)
-                    throw new InvalidOperationException((stationName != null ? "CreateWindowStation" : "CreateDesktop")
-                        + " failed: " + Marshal.GetLastWin32Error());
-                return handle;
-            }
-            finally { LocalFree(attributes.descriptor); }
-        }
-
         private static int RunIcacls(string arguments)
         {
             var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"), arguments);
@@ -767,8 +718,6 @@ namespace OciraWindowsSandbox
             IntPtr token = IntPtr.Zero;
             IntPtr job = IntPtr.Zero;
             IntPtr appContainerSid = IntPtr.Zero;
-            IntPtr pluginStation = IntPtr.Zero;
-            IntPtr pluginDesktop = IntPtr.Zero;
             IntPtr attrList = IntPtr.Zero;
             IntPtr secCapPtr = IntPtr.Zero;
 
@@ -792,16 +741,6 @@ namespace OciraWindowsSandbox
                         if (hr != 0) throw new InvalidOperationException("CreateAppContainerProfile failed: " + hr);
                         pluginProfile = name;
                         var sid = new System.Security.Principal.SecurityIdentifier(appContainerSid);
-                        IntPtr previous = GetProcessWindowStation();
-                        pluginStation = CreatePluginObject(name, sid.Value);
-                        if (previous == IntPtr.Zero || !SetProcessWindowStation(pluginStation))
-                            throw new InvalidOperationException("SetProcessWindowStation failed: " + Marshal.GetLastWin32Error());
-                        try { pluginDesktop = CreatePluginObject(null, sid.Value); }
-                        finally
-                        {
-                            if (!SetProcessWindowStation(previous))
-                                throw new InvalidOperationException("Cannot restore launcher window station");
-                        }
                         if (RunIcacls("\\"" + cwd + "\\" /grant *" + sid.Value + ":(OI)(CI)RX /Q") != 0)
                             throw new InvalidOperationException("Cannot authorize plugin staging area");
                     }
@@ -858,13 +797,15 @@ namespace OciraWindowsSandbox
                 si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
                 if (plugin)
                 {
-                    si.StartupInfo.lpDesktop = pluginProfile + "\\\\Default";
                     si.StartupInfo.dwFlags = 0x100;
                     si.StartupInfo.hStdInput = GetStdHandle(-10);
                     si.StartupInfo.hStdOutput = GetStdHandle(-11);
                     si.StartupInfo.hStdError = GetStdHandle(-12);
                 }
-                uint creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+                // The plugin speaks over inherited pipes. Allocating a hidden console
+                // inside the single-process job can abort DLL initialization (0xC0000142).
+                uint creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP |
+                    (plugin ? DETACHED_PROCESS : CREATE_NO_WINDOW);
 
                 if (noNetwork && appContainerSid != IntPtr.Zero)
                 {
@@ -926,7 +867,7 @@ namespace OciraWindowsSandbox
                     WaitForSingleObject(pi.hProcess, INFINITE);
                     uint exitCode;
                     if (!GetExitCodeProcess(pi.hProcess, out exitCode)) return 1;
-                    Console.Error.WriteLine("plugin exited " + exitCode); return unchecked((int)exitCode);
+                    return unchecked((int)exitCode);
                 }
                 finally
                 {
@@ -955,8 +896,6 @@ namespace OciraWindowsSandbox
                 }
                 if (secCapPtr != IntPtr.Zero) Marshal.FreeHGlobal(secCapPtr);
                 if (job != IntPtr.Zero) CloseHandle(job);
-                if (pluginDesktop != IntPtr.Zero) CloseDesktop(pluginDesktop);
-                if (pluginStation != IntPtr.Zero) CloseWindowStation(pluginStation);
                 if (appContainerSid != IntPtr.Zero) FreeSid(appContainerSid);
                 if (pluginProfile != null) DeleteAppContainerProfile(pluginProfile);
                 if (token != IntPtr.Zero) CloseHandle(token);
