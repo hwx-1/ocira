@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { DagExecutionPlanSchema } from "@myagent/protocol-sdk";
 import { PlatformSessionStore } from "./gateway/platform-store.js";
 import { ModelPoolGateway } from "./gateway.js";
 import { createLanguageModel } from "./gateway/language-model.js";
@@ -112,6 +113,27 @@ function fixture(store?: PlatformSessionStore) {
 describe("Platform desktop session", () => {
   beforeEach(() => { mocks.userId = "owner"; });
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("accepts an omitted write scope encoded as null in a Messages planning tool call", async () => {
+    const { login, pool, http, options } = fixture();
+    await login();
+    const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, true);
+    const node = { id: "one", title: "回答", instruction: "计算 31 + 16", expertId: "general" };
+    http.mockImplementationOnce(async (_url, init) => {
+      const tool = JSON.parse(String(init.body)).tools[0];
+      const input = { goalSummary: "计算", nodes: [{ ...node, writePaths: null }] };
+      return Response.json({ ...answer, stop_reason: "tool_use", content: [
+        { type: "tool_use", id: "t1", name: tool.name, input }
+      ] });
+    });
+    const { object } = await pool.generateStructuredWithFallback({
+      ...selection, traceId: "plan", expertId: "system-orchestrator",
+      schema: DagExecutionPlanSchema, system: "只规划", prompt: "计算"
+    });
+    expect(object.nodes).toEqual([{ ...node, dependsOn: [], isVerificationStep: false }]);
+    expect(object.nodes[0].writePaths).toBeUndefined();
+  });
+
   it("settles a complete Messages response even when the transport never closes", async () => {
     const { login, pool, http, options } = fixture();
     await login();

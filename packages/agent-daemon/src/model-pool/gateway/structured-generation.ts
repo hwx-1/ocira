@@ -1,7 +1,6 @@
 import { timing } from "../../context/turn-timing.js";
 import { generateObject, zodSchema } from "ai";
 import type { z } from "zod";
-import { zodToJsonSchema } from "zod-to-json-schema";
 import type { ContextSource } from "../../context/sources.js";
 import { prepareContextStep } from "../../context/step-budget.js";
 import type { GroupHandoff } from "../../context/handoff-budget.js";
@@ -78,9 +77,9 @@ export async function generateStructuredWithFallback<T>(pool: ModelPoolState, pa
     const startTime = Date.now();
     try {
       const textSchema = isProviderRoute(ep) || ep.providerType === "local-cli";
-      const schema = textSchema
-        ? zodToJsonSchema(params.schema as never, { target: "openAi" })
-        : zodSchema(params.schema).jsonSchema;
+      // Plain JSON prompts must preserve optional properties. OpenAI strict
+      // mode would require nullable keys even when the parser forbids null.
+      const schema = zodSchema(params.schema).jsonSchema;
       const prompt = textSchema
         ? `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${JSON.stringify(schema)}`
         : params.prompt;

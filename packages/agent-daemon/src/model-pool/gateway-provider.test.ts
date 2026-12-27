@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { zodSchema } from "ai";
+import { DagExecutionPlanSchema } from "@myagent/protocol-sdk";
 
 const state = vi.hoisted(() => {
   const providerModel = {
@@ -369,6 +370,40 @@ describe("模型池：第三方 Provider 路由", () => {
     expect(state.generate).toHaveBeenCalledOnce();
     expect(state.streamText).not.toHaveBeenCalled();
     expect(state.recordFailure).not.toHaveBeenCalled();
+  });
+
+  it("CLI 与 Provider 的规划提示允许省略 writePaths，也能解析旧响应中的 null", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "planner", displayName: "Planner", capabilities: ["reasoning"], contextWindow: 8192, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "planner-cli", logicalModelId: "planner", providerType: "local-cli", actualModelName: "mock",
+      apiKey: "", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0, extraConfig: { cliKind: "codex", cliPath: "/fixture/codex" } });
+    const plan = { goalSummary: "计算", nodes: [{ id: "one", title: "回答", instruction: "计算 31 + 16", expertId: "general", writePaths: null }] };
+    const text = JSON.stringify(plan);
+    const run = vi.spyOn(cli, "collectLocalCliText").mockResolvedValue({ text, usage: { promptTokens: 40, completionTokens: 10 } });
+    state.generate.mockImplementation(async (_id, _params, emit) => {
+      emit({ type: "text-delta", text });
+      emit({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    try {
+      const params = { traceId: "plan", expertId: "system-orchestrator", strict: true,
+        system: "只规划", prompt: "计算", schema: DagExecutionPlanSchema };
+      const expected = DagExecutionPlanSchema.parse(plan);
+      expect(expected.nodes[0].writePaths).toBeUndefined();
+      for (const [endpointId, preferredModelId] of [["planner-cli", "planner"], [providerId, providerId]]) {
+        const result = await gateway.generateStructuredWithFallback({ ...params, endpointId, preferredModelId });
+        expect(result).toEqual({ object: expected, usedEndpoint: endpointId });
+      }
+      for (const prompt of [run.mock.calls[0][0].messages[0].content, state.generate.mock.calls[0][1].messages[0].content]) {
+        const schema = JSON.parse(prompt.slice(prompt.indexOf("{")));
+        const item = schema.properties.nodes.items;
+        expect(item.required).not.toContain("writePaths");
+        expect(item.properties.writePaths).toMatchObject({ type: "array", maxItems: 16 });
+        expect(item.required).toContain("instruction");
+      }
+    } finally {
+      run.mockRestore();
+    }
   });
 
   it("结构化规划也保留交接，未知窗口提供保守上限，不把 schema 当作可裁剪历史", async () => {

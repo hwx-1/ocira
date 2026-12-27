@@ -15,7 +15,12 @@ export const PlannedDagNodeSchema = z.object({
   title: z.string().describe("该步骤的简短中文任务标题"),
   expertId: z.string().describe("分配执行的专家ID，必须严格从提供的可用专家列表中选择"),
   instruction: z.string().describe("发给该专家的具体执行指令与验收标准"),
-  writePaths: z.array(z.string().min(1).max(512)).max(16).optional().describe("仅并行写入拆分子任务时填写主项目内相对文件或目录；单步任务、需要运行终端命令的节点以及 isVerificationStep=true 的验证节点必须省略此字段（严禁填 []，否则会禁用编辑和终端）。"),
+  // Some structured-output adapters encode an omitted field as null.
+  // An explicit [] has its own read-only meaning and must survive parsing.
+  writePaths: z.preprocess(
+    value => value === null ? undefined : value,
+    z.array(z.string().min(1).max(512)).max(16).optional()
+  ).describe("仅并行写入拆分子任务时填写主项目内相对文件或目录。单步任务、需要运行终端命令的节点以及 isVerificationStep=true 的验证节点必须省略此字段。空数组表示只读，会禁用编辑和终端。"),
   dependsOn: z.array(z.string()).default([]).describe("前置依赖的节点ID列表，无依赖则为空数组实现并行"),
   isVerificationStep: z.boolean().default(false).describe("是否为运行测试/编译/审计的验证节点")
 });
