@@ -2,17 +2,17 @@ import fs from 'node:fs';
 import {spawnSync} from 'node:child_process';
 const file='packages/agent-daemon/src/sandbox/windows-sandbox.ts';
 const original=fs.readFileSync(file,'utf8');
-const variants={
-  private:original,
-  restricted:original.replace('0x200c7','0xf01ff').replace('D:P(A;;GA;;;','D:P(A;;GA;;;SY)(A;;GA;;;RC)(A;;GA;;;'),
-  perPlugin:original.replace('0x200c7','0xf01ff').replace('0x20327','0xf037f').replace('D:P(A;;GA;;;','D:P(A;;GA;;;SY)(A;;GA;;;RC)(A;;GA;;;'),
-};
-for (const [name,code] of Object.entries({...variants,systemDesktop:variants.restricted.replace('si.StartupInfo.lpDesktop = pluginProfile','si.StartupInfo.lpDesktop = pluginProfile')})){
-  const text=name==="systemDesktop"?code.replace(/si.StartupInfo.lpDesktop = pluginProfile.*;/,'si.StartupInfo.lpDesktop = null;'):code;
-  fs.writeFileSync(file,text);
+const privateUI=original.replace('0x200c7','0xf01ff').replace('D:P(A;;GA;;;','D:P(A;;GA;;;SY)(A;;GA;;;RC)(A;;GA;;;');
+const containerOnly=privateUI.replace('DISABLE_MAX_PRIVILEGE | LUA_TOKEN,','DISABLE_MAX_PRIVILEGE,');
+const standardJob=privateUI.replace('ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL;', 'ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL & ~0x40U;');
+const noHandles=privateUI.replace('ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL;', 'ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL & ~0x01U;');
+const privateSid=privateUI.replace('D:P(A;;GA;;;SY)', 'D:P(A;;GA;;;SY)(A;;" + rights + ";;;AC)');
+let pass=false;
+for(const [name,code] of Object.entries({containerOnly,standardJob,noHandles,privateSid,privateJob:privateUI.replace('ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL;', 'ui.UIRestrictionsClass = 0x3e;'),noLuaJob:containerOnly.replace('ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL;', 'ui.UIRestrictionsClass = 0x3e;'),privateSidJob:privateSid.replace('ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_ALL;', 'ui.UIRestrictionsClass = 0x3e;')})){
+  fs.writeFileSync(file,code);
   console.log("Checking", name);
   const s=spawnSync('pnpm --filter @myagent/daemon exec vitest run src/plugin-runtime/isolation.test.ts',{shell:true,stdio:'inherit'});
   console.log("Result",name,s.status);
-  if(s.status===0)process.exit(0);
+  if(s.status===0)pass=true;
 }
-process.exit(1);
+process.exit(pass?0:1);
