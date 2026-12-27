@@ -181,6 +181,13 @@ export class DaemonControlHub {
     this.wss.emit("connection", client, { socket: { remoteAddress: opts?.remoteAddress ?? "virtual" } });
   }
 
+  /** 只向本机客户端推送状态通知（如远程配对/上下线变更），不经远控转发 */
+  public emitLocalEvent(event: Record<string, unknown>) {
+    for (const client of this.clients) {
+      if (!this.remotePairingIds.has(client)) this.sendTo(client, event);
+    }
+  }
+
   /** 对话流事件只发给发起请求的客户端，避免多端互串 */
   private sendTo(ws: WebSocket, event: unknown) {
     if (ws.readyState === WebSocket.OPEN && this.isAuthed(ws)) {

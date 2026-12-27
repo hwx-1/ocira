@@ -2,6 +2,7 @@ import React, { createContext, useContext, useId } from "react";
 import { Loader2 } from "lucide-react";
 import { t } from "../../lib/i18n";
 import { eventToKeys } from "../../lib/shortcuts";
+import { SettingsConfirmDialog } from "./SettingsConfirmDialog";
 
 const RowLabelContext = createContext<{ labelId: string; descriptionId?: string } | null>(null);
 
@@ -257,64 +258,50 @@ export function Note({ tone = "muted", children }: { tone?: "muted" | "ok" | "er
   return <p className={`oc-pref-note m-0 mt-2 text-xs leading-[1.6] ${cls}`}>{children}</p>;
 }
 
-/** 危险操作：点一次进入确认态，再点一次才执行（Esc 取消） */
+/** 危险操作：统一通过确认弹窗二次确认，避免在页面下方展开内联提示。 */
 export function DangerConfirm({
   label,
   confirmLabel,
+  title,
+  description,
   onConfirm,
-  disabled
+  disabled,
+  busy
 }: {
   label: string;
   confirmLabel: string;
+  title?: string;
+  description?: React.ReactNode;
   onConfirm: () => void;
   disabled?: boolean;
+  busy?: boolean;
 }) {
-  const [armed, setArmed] = React.useState(false);
-  const trigger = React.useRef<HTMLButtonElement>(null);
-  const cancelButton = React.useRef<HTMLButtonElement>(null);
-  const restore = React.useRef(false);
-  React.useLayoutEffect(() => {
-    if (armed) cancelButton.current?.focus();
-    else if (restore.current) {
-      restore.current = false;
-      trigger.current?.focus();
-    }
-  }, [armed]);
-  const cancel = () => {
-    restore.current = true;
-    setArmed(false);
-  };
-  React.useEffect(() => {
-    if (disabled && armed) setArmed(false);
-  }, [disabled, armed]);
+  const [open, setOpen] = React.useState(false);
 
-  if (!armed) {
-    return (
-      <Button variant="danger" buttonRef={trigger} onClick={() => setArmed(true)} disabled={disabled}>
+  React.useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
+
+  return (
+    <>
+      <Button variant="danger" onClick={() => setOpen(true)} disabled={disabled} busy={busy}>
         {label}
       </Button>
-    );
-  }
-  return (
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label={confirmLabel} onKeyDown={(event) => {
-      if (event.key === "Escape" && !event.nativeEvent.isComposing) {
-        event.preventDefault();
-        event.stopPropagation();
-        cancel();
-      }
-    }}>
-      <Button
-        variant="danger"
-        onClick={() => {
-          cancel();
+      <SettingsConfirmDialog
+        open={open}
+        tone="danger"
+        title={title ?? label}
+        description={description}
+        confirmLabel={confirmLabel}
+        confirmDisabled={disabled}
+        busy={busy}
+        onCancel={() => setOpen(false)}
+        onConfirm={() => {
+          setOpen(false);
           onConfirm();
         }}
-        disabled={disabled}
-      >
-        {confirmLabel}
-      </Button>
-      <Button onClick={cancel} buttonRef={cancelButton}>{t("common.cancel")}</Button>
-    </div>
+      />
+    </>
   );
 }
 

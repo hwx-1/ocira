@@ -850,24 +850,39 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         vision: { ok: true, detail: "可用视觉通道：Claude Sonnet" },
         checkedAt: Date.now()
       };
-    case "remote.status":
+    case "remote.status": {
+      const remoteSettings = resolveEngineSettings(mockSettings).remote;
       return {
-        enabled: resolveEngineSettings(mockSettings).remote.enabled,
+        enabled: remoteSettings.enabled,
         cloudLinked: true,
-        cloudUrl: "https://cloud.example.com",
+        cloudUrl: "https://relay.hwxzi.top",
         hostId: "host_demo",
         deviceName: "演示设备",
         connected: false,
-        lastError: "预览模式：不会真的连接云中继",
-        pairings: []
+        lastError: null,
+        pairings: [],
+        protocolVersion: 2,
+        minClientProtocolVersion: 2,
+        capabilities: ["remote.events.ack.v1"],
+        e2ee: {
+          hostPublicKeyFingerprint: "demo-host-key-fp",
+          latchV2: remoteSettings.e2eeV2 === "only"
+        }
       };
-    case "remote.pair":
+    }
+    case "remote.pair": {
+      const remoteSettings = resolveEngineSettings(mockSettings).remote;
+      const v2 = remoteSettings.e2eeV2 !== "off";
       return {
-        pairingId: "pair_demo",
+        pairingId: `pair_demo_${Date.now()}`,
         code: "DEMO1234",
         expiresAt: Date.now() + 300_000,
-        url: "https://cloud.example.com/v1/remote/pair?code=DEMO1234#k=demo"
+        url: v2
+          ? "https://relay.hwxzi.top/v1/remote/pair?code=DEMO1234#pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          : "https://relay.hwxzi.top/v1/remote/pair?code=DEMO1234#k=demo",
+        offerVersion: v2 ? 2 : 1
       };
+    }
     case "remote.revoke":
       return { revoked: true };
     case "migration.preview":

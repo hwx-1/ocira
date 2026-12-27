@@ -6,6 +6,7 @@ import { t, useI18n } from "../../../lib/i18n";
 import { MigrationPanel } from "../../MigrationWizard";
 import { LocalAppsImportPanel } from "../../LocalAppsImportPanel";
 import { useSettings } from "../context";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { Button, Card, Note, Row, SectionDescription } from "../primitives";
 
 /** 触发浏览器下载（设置页导出的 JSON 落到用户下载目录） */
@@ -158,27 +159,37 @@ export function ImportSection() {
             }}
           />
         </Row>
-        {preview && (
-          <div className="mt-2 rounded-lg bg-subtle p-3">
-            <p className="mb-1 text-xs font-medium text-fg">{t("import.preview", { name: preview.filename })}</p>
-            <Note tone="warn">{t("import.replaceWarning")}</Note>
-            {daemon.replaceSupported === false && <Note tone="warn">{t("import.replaceUnsupported")}</Note>}
-            <pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap break-all font-code text-xs text-fg-muted">
+        <SettingsConfirmDialog
+          open={Boolean(preview)}
+          tone="danger"
+          title={preview ? t("import.preview", { name: preview.filename }) : t("import.import")}
+          description={t("import.replaceWarning")}
+          confirmLabel={t("import.applyReplace")}
+          confirmDisabled={!connected || !reviewed || daemon.replaceSupported === false || busy !== null}
+          busy={busy === "import"}
+          onCancel={() => {
+            setPreview(null);
+            setReviewed(false);
+            setMessage(null);
+          }}
+          onConfirm={() => void applySettings()}
+        >
+          {daemon.replaceSupported === false && <Note tone="warn">{t("import.replaceUnsupported")}</Note>}
+          {preview && (
+            <pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-subtle p-3 font-code text-xs text-fg-muted">
               {JSON.stringify(preview.patch, null, 2)}
             </pre>
-            <label className="flex items-center gap-2 text-xs text-fg">
-              <input type="checkbox" checked={reviewed} disabled={busy === "import"} onChange={(event) => setReviewed(event.currentTarget.checked)} />
-              {t("import.confirmReviewed")}
-            </label>
-            <div className="mt-2 flex flex-wrap gap-2">
-              <Button variant="danger" disabled={!connected || !reviewed || daemon.replaceSupported === false || busy !== null}
-                busy={busy === "import"} onClick={() => void applySettings()}>{t("import.applyReplace")}</Button>
-              <Button disabled={busy !== null} onClick={() => { setPreview(null); setReviewed(false); setMessage(null); }}>
-                {t("common.cancel")}
-              </Button>
-            </div>
-          </div>
-        )}
+          )}
+          <label className="flex items-center gap-2 text-xs text-fg">
+            <input
+              type="checkbox"
+              checked={reviewed}
+              disabled={busy === "import"}
+              onChange={(event) => setReviewed(event.currentTarget.checked)}
+            />
+            {t("import.confirmReviewed")}
+          </label>
+        </SettingsConfirmDialog>
         <Row label={t("import.configPath")}>
           <span className="font-code text-[11.5px] text-fg-muted">{daemon.path || "—"}</span>
         </Row>

@@ -3,6 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 import type { HookEvent, HookRule } from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { Button, Card, Note, Row, SectionDescription, Select, Switch, TextInput } from "../primitives";
 import { environmentTimeout } from "./EnvironmentSection";
 
@@ -29,6 +30,9 @@ export function HooksSection() {
     prior.current = baseline;
     setRules(current => JSON.stringify(current) === previous ? JSON.parse(baseline) as DraftRule[] : current);
   }, [baseline]);
+  useEffect(() => {
+    if (!connected) setArmed(null);
+  }, [connected]);
   const edit = (next: DraftRule[]) => { setRules(next); setArmed(null); };
   const update = async (patch: Partial<typeof hooks>) => {
     if (disabled) return;
@@ -39,25 +43,46 @@ export function HooksSection() {
   };
   const setRule = (index: number, patch: Partial<DraftRule>) =>
     edit(rules.map((rule, i) => i === index ? { ...rule, ...patch } : rule));
+  const commitRules = () => void update({
+    events: rules.map(({ command, event, seconds }) => ({
+      event, command: command.trim(), timeoutMs: environmentTimeout(seconds)!
+    }))
+  });
   const save = () => {
     if (!dirty || !valid) return;
-    if (hooks.enabled && armed !== "save") { setArmed("save"); return; }
-    void update({ events: rules.map(({ command, event, seconds }) => ({
-      event, command: command.trim(), timeoutMs: environmentTimeout(seconds)!
-    })) });
+    if (hooks.enabled) { setArmed("save"); return; }
+    commitRules();
   };
 
   return <div>
     <SectionDescription desc={t("hooks.desc")} />
+    <SettingsConfirmDialog
+      open={armed === "enable" && connected && !hooks.enabled}
+      tone="danger"
+      title={t("hooks.enable")}
+      description={t("hooks.warn")}
+      confirmLabel={t("hooks.confirmEnable")}
+      confirmDisabled={disabled}
+      busy={saving}
+      onCancel={() => setArmed(null)}
+      onConfirm={() => void update({ enabled: true })}
+    />
+    <SettingsConfirmDialog
+      open={armed === "save" && connected && hooks.enabled}
+      tone="warn"
+      title={lang === "zh" ? "确认保存钩子规则" : "Confirm hook rules"}
+      description={t("hooks.warn")}
+      confirmLabel={lang === "zh" ? "确认保存生效" : "Confirm and apply"}
+      confirmDisabled={disabled || !valid}
+      busy={saving}
+      onCancel={() => setArmed(null)}
+      onConfirm={commitRules}
+    />
     <Card>
       <Row label={t("hooks.enable")} desc={t("hooks.enableDesc")}>
         <Switch label={t("hooks.enable")} checked={hooks.enabled} disabled={disabled || (!hooks.enabled && dirty)}
           onChange={next => { if (next) setArmed("enable"); else void update({ enabled: false }); }} />
       </Row>
-      {armed === "enable" && <Row label={t("hooks.warn")}>
-        <Button variant="danger" disabled={disabled} onClick={() => void update({ enabled: true })}>{t("hooks.confirmEnable")}</Button>
-        <Button disabled={saving} onClick={() => setArmed(null)}>{t("common.cancel")}</Button>
-      </Row>}
     </Card>
     <div className="mb-6"><Note tone="warn">{t("hooks.safety")}</Note></div>
     <Card plain title={t("hooks.rules")} right={<Button variant="primary" disabled={disabled || rules.length >= 50}
@@ -82,11 +107,10 @@ export function HooksSection() {
       {dirty && <div className="mt-2 flex flex-wrap justify-end gap-2">
         <Button disabled={saving} onClick={() => edit(draftsOf(hooks.events))}>{t("common.cancel")}</Button>
         <Button variant="primary" disabled={disabled || !valid} busy={saving} onClick={save}>
-          {armed === "save" ? (lang === "zh" ? "确认保存生效" : "Confirm and apply") : t("common.save")}
+          {t("common.save")}
         </Button>
       </div>}
       {!valid && <Note tone="err">{lang === "zh" ? "每条规则须有命令，超时 1 至 600 秒。" : "Enter a command and a 1–600 second timeout for each rule."}</Note>}
-      {armed === "save" && <Note tone="warn">{t("hooks.warn")}</Note>}
       {error && <p role="alert" className="m-0 mt-2 text-xs text-red">{error}</p>}
     </Card>
   </div>;

@@ -5,6 +5,7 @@ import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
 import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
 import { Button, Card, DangerConfirm, Loading, Note, Row, SectionDescription, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
@@ -68,10 +69,8 @@ export function ConfigurationSection() {
   const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
   const [pendingPolicy, setPendingPolicy] = useState<"never" | "local-auto" | null>(null);
   const armedNever = pendingPolicy === "never";
-  const cancelNever = useRef<HTMLButtonElement>(null);
   const [resetVersion, setResetVersion] = useState(0);
   useEffect(() => { setPendingPolicy(null); }, [connected, sandbox.mode, approval.policy]);
-  useEffect(() => { if (armedNever) cancelNever.current?.focus(); }, [armedNever]);
   const [catalog, setCatalog] = useState<ModelLoad>({ busy: false });
   const [filter, setFilter] = useState("");
   const [hiddenOnly, setHiddenOnly] = useState(false);
@@ -185,19 +184,19 @@ export function ConfigurationSection() {
                 setPendingPolicy(null);
                 void write.run(() => daemon.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } }));
               }} />
-            {armedNever && <div role="group" aria-label={t("configuration.policy.neverWarn")} onKeyDown={(event) => {
-              if (event.key === "Escape") { event.stopPropagation(); setPendingPolicy(null); }
-            }}>
-              <Row label={t("configuration.policy.neverWarn")} stacked>
-                <div className="flex flex-wrap gap-2">
-                  <Button buttonRef={cancelNever} onClick={() => setPendingPolicy(null)}>{t("common.cancel")}</Button>
-                  <Button variant="danger" disabled={write.blocked} onClick={() => {
-                    setPendingPolicy(null);
-                    void write.run(() => daemon.update({ approval: { policy: "never" } }));
-                  }}>{t("configuration.policy.neverConfirm")}</Button>
-                </div>
-              </Row>
-            </div>}
+            <SettingsConfirmDialog
+              open={armedNever && connected}
+              tone="danger"
+              title={t("configuration.policy.never")}
+              description={t("configuration.policy.neverWarn")}
+              confirmLabel={t("configuration.policy.neverConfirm")}
+              confirmDisabled={write.blocked}
+              onCancel={() => setPendingPolicy(null)}
+              onConfirm={() => {
+                setPendingPolicy(null);
+                void write.run(() => daemon.update({ approval: { policy: "never" } }));
+              }}
+            />
             <Row label={t("configuration.reviewer")} desc={t("configuration.reviewerDesc")}>
               <Switch label={t("configuration.reviewer")} checked={approval.reviewer === "codex-guardian"}
                 disabled={write.blocked || ((approval.policy !== "by-risk" || daemon.settings.sandbox.mode !== "workspace-write") && approval.reviewer !== "codex-guardian")}
@@ -292,7 +291,13 @@ export function ConfigurationSection() {
             <Row label={isEn ? "Reset engine settings" : "重置引擎设置"} desc={isEn
               ? "Remove engine overrides and restore environment defaults. Device preferences are unchanged."
               : "清除引擎覆盖项，恢复环境默认值。不影响本机界面偏好。"}>
-              <DangerConfirm label={t("common.reset")} confirmLabel={t("configuration.resetConfirm")}
+              <DangerConfirm
+                label={t("common.reset")}
+                title={isEn ? "Reset engine settings" : "重置引擎设置"}
+                description={isEn
+                  ? "Remove all engine overrides in settings.json and restore environment defaults. Device preferences are unchanged."
+                  : "将清除 settings.json 中所有引擎覆盖项并恢复环境默认值，不影响本机界面偏好。"}
+                confirmLabel={t("configuration.resetConfirm")}
                 disabled={write.blocked} onConfirm={() => {
                   void write.run(() => daemon.reset()).then((ok) => {
                     if (ok) { setPendingPolicy(null); setResetVersion((version) => version + 1); }

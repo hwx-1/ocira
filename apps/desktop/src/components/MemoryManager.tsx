@@ -8,6 +8,7 @@ import {
 import type { BotInfo, ProjectInfo } from "../lib/workspace-types";
 import { useI18n } from "../lib/i18n";
 import { ProjectGuidanceControls } from "./ProjectGuidanceControls";
+import { SettingsConfirmDialog } from "./settings/SettingsConfirmDialog";
 import { Button, Note, Select, TextArea } from "./settings/primitives";
 import { projectEvidence } from "../lib/memory-evidence";
 import { MemoryEvidenceDetails } from "./MemoryEvidenceDetails";
@@ -259,44 +260,51 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
               ) : <p className="m-0 whitespace-pre-wrap text-[13px] leading-relaxed text-fg [overflow-wrap:anywhere]">{memory.content}</p>}
               {evidence && <MemoryEvidenceDetails evidence={evidence} />}
               {!evidence?.sources && origin && <span className="break-all text-[10.5px] text-fg-muted">{origin}</span>}
-              {deleting === memory.id && <div className="flex flex-wrap items-center justify-end gap-2" onKeyDown={event => {
-                if (event.key === "Escape") { event.stopPropagation(); setDeleting(null); }
-              }}>
-                <span className="mr-auto text-xs text-fg-muted">{t("memory.deleteHint")}</span>
-                <Button onClick={() => setDeleting(null)} disabled={busy === memory.id}>{t("common.cancel")}</Button>
-                <Button variant="danger" disabled={!canMutate} busy={busy === memory.id}
-                  onClick={() => void perform(memory.id, async () => {
-                    await onDelete(memory.id);
-                    if (edit?.id === memory.id) setEdit(null);
-                    setDeleting(null); setStatus(t("memory.deleted"));
-                  })}>{t("memory.confirmDelete")}</Button>
-              </div>}
             </li>
           );
         })}
       </ul>
+      <SettingsConfirmDialog
+        open={deleting !== null}
+        tone="danger"
+        title={t("memory.delete")}
+        description={t("memory.deleteHint")}
+        confirmLabel={t("memory.confirmDelete")}
+        confirmDisabled={!canMutate}
+        busy={deleting !== null && busy === deleting}
+        onCancel={() => setDeleting(null)}
+        onConfirm={() => {
+          const targetId = deleting;
+          if (!targetId) return;
+          void perform(targetId, async () => {
+            await onDelete(targetId);
+            if (edit?.id === targetId) setEdit(null);
+            setDeleting(null);
+            setStatus(t("memory.deleted"));
+          });
+        }}
+      />
       {limit < filtered.length && <Button onClick={() => setLimit(limit + PAGE_SIZE)}>{t("memory.more")}</Button>}
       {hasPin && <Note>{t("memory.pinHelp")}</Note>}
-      {allowClear && memories.length > 0 && <div className="mt-1 flex flex-wrap items-center justify-end gap-2" onKeyDown={event => {
-        if (event.key === "Escape" && clearCount !== null) { event.stopPropagation(); setClearCount(null); }
-      }}>
-        {clearCount === null ? (
-          <Button variant="danger" onClick={() => {
-            clearSnapshot.current = memories.map(memory => memory.id);
-            setClearCount(memories.length);
-          }} disabled={!canMutate} busy={busy === "clear"}>
-            {t("personalization.clearMemories")}
-          </Button>
-        ) : (
-          <>
-            <span className="mr-auto text-xs text-fg-muted">{clearChanged ? t("memory.clearChanged")
-              : t("memory.clearHint", { count: clearCount })}</span>
-            <Button onClick={() => setClearCount(null)}>{t("common.cancel")}</Button>
-            <Button variant="danger" disabled={!canMutate || clearChanged}
-              onClick={() => void clearAll()}>{t("personalization.clearMemoriesConfirm")}</Button>
-          </>
-        )}
+      {allowClear && memories.length > 0 && <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
+        <Button variant="danger" onClick={() => {
+          clearSnapshot.current = memories.map(memory => memory.id);
+          setClearCount(memories.length);
+        }} disabled={!canMutate} busy={busy === "clear"}>
+          {t("personalization.clearMemories")}
+        </Button>
       </div>}
+      <SettingsConfirmDialog
+        open={clearCount !== null}
+        tone="danger"
+        title={t("personalization.clearMemories")}
+        description={clearChanged ? t("memory.clearChanged") : t("memory.clearHint", { count: clearCount ?? 0 })}
+        confirmLabel={t("personalization.clearMemoriesConfirm")}
+        confirmDisabled={!canMutate || clearChanged}
+        busy={busy === "clear"}
+        onCancel={() => setClearCount(null)}
+        onConfirm={() => void clearAll()}
+      />
     </section>
   );
 }

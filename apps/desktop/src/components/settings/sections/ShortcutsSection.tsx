@@ -14,13 +14,14 @@ import {
   subscribeShortcuts,
   type ShortcutScope
 } from "../../../lib/shortcuts";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { Button, Card, KeyRecorder, Note, Row, SectionDescription, Segmented, TextInput } from "../primitives";
 
 const SCOPES: ShortcutScope[] = ["global", "editor", "workspace"];
 
 /** 键盘快捷键：搜索 / 重绑定 / 同作用域冲突检测 / 全部恢复默认 */
 export function ShortcutsSection() {
-  useI18n();
+  const { lang } = useI18n();
   const [, force] = useState(0);
   const [query, setQuery] = useState("");
   const [searchBy, setSearchBy] = useState<"name" | "keys">("name");
@@ -97,27 +98,29 @@ export function ShortcutsSection() {
             setInvalid(false);
           }}
         />
-        {resetArmed ? (
-          <div className="flex gap-2" onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              setResetArmed(false);
-            }
-          }}>
-            <Button variant="danger" onClick={() => {
-              resetBindings();
-              setConflict(null);
-              setInvalid(false);
-              setRecording(null);
-              setSearchRecording(false);
-              setResetArmed(false);
-            }}>{t("shortcuts.resetAllConfirm")}</Button>
-            <Button onClick={() => setResetArmed(false)}>{t("common.cancel")}</Button>
-          </div>
-        ) : (
-          <Button disabled={Object.keys(overrides()).length === 0} onClick={() => setResetArmed(true)}><RotateCcw size={13} />{t("shortcuts.resetAll")}</Button>
-        )}
+        <Button disabled={Object.keys(overrides()).length === 0} onClick={() => setResetArmed(true)}>
+          <RotateCcw size={13} />{t("shortcuts.resetAll")}
+        </Button>
       </div>
+
+      <SettingsConfirmDialog
+        open={resetArmed}
+        tone="danger"
+        title={t("shortcuts.resetAll")}
+        description={lang === "zh"
+          ? "将清除所有自定义快捷键并恢复为默认绑定。"
+          : "This will clear all custom shortcuts and restore the default bindings."}
+        confirmLabel={t("shortcuts.resetAllConfirm")}
+        onCancel={() => setResetArmed(false)}
+        onConfirm={() => {
+          resetBindings();
+          setConflict(null);
+          setInvalid(false);
+          setRecording(null);
+          setSearchRecording(false);
+          setResetArmed(false);
+        }}
+      />
 
       {invalid && <Note tone="err">{t("shortcuts.invalidBinding")}</Note>}
       {conflict && (

@@ -1,8 +1,9 @@
 import { GitBranch } from "lucide-react";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { useSettingsDraft } from "../use-settings-draft";
 import { Button, Card, Note, Row, SectionDescription, Segmented, Switch, TextInput } from "../primitives";
 
@@ -19,6 +20,9 @@ export function GitSection() {
     && !/(?:\.\.|@\{|\/\/|^[.\/-]|[.\/]$|(?:^|\/)\.|\.lock(?:\/|$))/u.test(next)
     && !/[{}]/u.test(next.replaceAll("{taskId}", ""));
   const blocked = !connected || daemon.ready === false || daemon.loading || daemon.saving;
+  useEffect(() => {
+    if (!connected || git.prAutoMerge) setConfirming(false);
+  }, [connected, git.prAutoMerge]);
   const save = async (patch: Partial<typeof git>) => {
     if (blocked) return;
     setError(null);
@@ -72,10 +76,18 @@ export function GitSection() {
             onChange={prAutoMerge => prAutoMerge ? setConfirming(true) : void save({ prAutoMerge: false })}
           />
         </Row>
-        {confirming && <Row label={lang === "zh" ? "允许随后创建的 PR 自动合并？" : "Enable automatic merge for future pull requests?"}>
-          <Button disabled={blocked} onClick={() => setConfirming(false)}>{t("common.cancel")}</Button>
-          <Button variant="primary" disabled={blocked} onClick={() => void save({ prAutoMerge: true })}>{lang === "zh" ? "确认开启" : "Enable"}</Button>
-        </Row>}
+        <SettingsConfirmDialog
+          open={confirming && connected && !git.prAutoMerge}
+          tone="warn"
+          title={t("git.prAutoMerge")}
+          description={lang === "zh"
+            ? "允许随后创建的 PR 自动合并？开启后，通过 gh CLI 创建的新 PR 会尝试启用自动合并（仍受仓库保护规则约束）。"
+            : "Enable automatic merge for future pull requests? Newly created PRs will attempt to enable auto-merge via gh CLI (subject to repository rules)."}
+          confirmLabel={lang === "zh" ? "确认开启" : "Enable"}
+          confirmDisabled={blocked}
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => void save({ prAutoMerge: true })}
+        />
         {error && <p role="alert" className="m-0 text-xs text-red">{error}</p>}
       </Card>
       <div className="settings-example">{t("git.forcePushNote")}</div>

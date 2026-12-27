@@ -77,19 +77,22 @@ export function useDesktopAuth() {
    * 若无条件回灌会把引擎已旋转的会话覆盖成失效凭证（云端判定重放后全端下线）。
    */
   const syncCloud = useCallback(async (seq: number) => {
-    const engine = await daemonRpc.request<{ linked: boolean }>("cloud.status");
+    const engine = await daemonRpc.request<{ linked: boolean; userId?: string; cloudUrl?: string }>("cloud.status");
     if (seq !== bootSeq.current) return;
-    if (engine.linked && loadCloudSession()) {
-      setSession(loadCloudSession());
+    const saved = loadCloudSession();
+    const expectedBase = loadPrefs().cloudRelayUrl.trim().replace(/\/+$/, "");
+    const engineBase = (engine.cloudUrl ?? "").trim().replace(/\/+$/, "");
+    if (engine.linked && saved && engine.userId === saved.user.id && engineBase === expectedBase) {
+      setSession(saved);
       setPhase("authenticated");
       return;
     }
-    if (!engine.linked && !loadCloudSession()) {
+    if (!engine.linked && !saved) {
       setSession(null);
       setPhase("login");
       return;
     }
-    // 引擎没有会话 → 用本地会话恢复；引擎有会话但本地无缓存 → 清掉引擎会话重新登录
+    // 引擎没有会话或与当前桌面账号/中继不一致 → 同步本地会话；本地无缓存 → 清掉引擎会话重新登录
     await pushCloud(seq);
   }, [pushCloud]);
 

@@ -40,6 +40,7 @@ export function VoiceSection() {
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
   const [channelError, setChannelError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
+  const [testingMic, setTestingMic] = useState(false);
   const [loadingEndpoints, setLoadingEndpoints] = useState(false);
   const disabled = !connected || daemon.ready === false || daemon.loading || daemon.saving;
   const updateVoice = async (patch: Partial<typeof voice>) => {
@@ -135,7 +136,12 @@ export function VoiceSection() {
             <Row label={t("voice.whisperPath")} desc={t("voice.whisperPathDesc")}>
               <div className="flex flex-wrap items-center gap-2">
                 <TextInput aria-label={t("voice.whisperPath")} className="w-[220px] max-w-full" value={whisper.draft}
-                  disabled={disabled} placeholder="/opt/homebrew/bin/whisper" onChange={e => whisper.setDraft(e.target.value)} />
+                  disabled={disabled} placeholder="/opt/homebrew/bin/whisper" onChange={e => whisper.setDraft(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === "Enter" && whisper.dirty && !disabled) void updateVoice({ whisperPath: whisper.draft.trim() });
+                    else if (e.key === "Escape" && whisper.dirty) { e.stopPropagation(); whisper.restore(); }
+                  }} />
+                {whisper.dirty && <Button disabled={disabled} onClick={whisper.restore}>{t("common.cancel")}</Button>}
                 <Button disabled={disabled || !whisper.dirty} onClick={() => void updateVoice({ whisperPath: whisper.draft.trim() })}>{t("common.save")}</Button>
               </div>
             </Row>
@@ -154,7 +160,12 @@ export function VoiceSection() {
             <Row label={t("voice.language")} desc={t("voice.languageDesc")}>
               <div className="flex flex-wrap items-center gap-2">
                 <TextInput aria-label={t("voice.language")} className="w-[120px]" value={language.draft}
-                  disabled={disabled} placeholder="zh" onChange={e => language.setDraft(e.target.value)} />
+                  disabled={disabled} placeholder="zh" onChange={e => language.setDraft(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === "Enter" && language.dirty && !disabled) void updateVoice({ language: language.draft.trim() });
+                    else if (e.key === "Escape" && language.dirty) { e.stopPropagation(); language.restore(); }
+                  }} />
+                {language.dirty && <Button disabled={disabled} onClick={language.restore}>{t("common.cancel")}</Button>}
                 <Button disabled={disabled || !language.dirty} onClick={() => void updateVoice({ language: language.draft.trim() })}>{t("common.save")}</Button>
               </div>
             </Row>
@@ -172,7 +183,20 @@ export function VoiceSection() {
           >
             <Row label={t("voice.selfcheckMic")} desc={mic?.detail}>
               <span className={`text-xs ${mic?.ok ? "text-green" : "text-red"}`}>{mic ? (mic.ok ? "OK" : "✕") : "…"}</span>
-              <Button onClick={() => void testMicrophone().then(setMic)}>{t("voice.selfcheckMicTest")}</Button>
+              <Button
+                busy={testingMic}
+                disabled={testingMic}
+                onClick={() => {
+                  setTestingMic(true);
+                  setDiagnosticError(null);
+                  void testMicrophone()
+                    .then(setMic)
+                    .catch((err) => setDiagnosticError(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setTestingMic(false));
+                }}
+              >
+                {t("voice.selfcheckMicTest")}
+              </Button>
             </Row>
             <Row label={t("voice.selfcheckHotkey")} desc={hotkey.detail}>
               <span className={`text-xs ${hotkey.ok ? "text-green" : "text-red"}`}>{hotkey.ok ? "OK" : "✕"}</span>

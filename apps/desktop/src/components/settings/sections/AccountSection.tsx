@@ -239,7 +239,13 @@ export function AccountSection() {
           <Button onClick={onOpenWeb}><ExternalLink size={14} />{t("account.openWeb")}</Button>
         </Row>
         {session && <Row label={t("account.logout")} desc={t("account.logoutDesc")}>
-          <DangerConfirm label={t("account.logout")} confirmLabel={en ? "Confirm sign out" : "确认退出登录"} onConfirm={onLogout} />
+          <DangerConfirm
+            label={t("account.logout")}
+            title={t("account.logout")}
+            description={t("account.logoutDesc")}
+            confirmLabel={en ? "Confirm sign out" : "确认退出登录"}
+            onConfirm={onLogout}
+          />
         </Row>}
       </Card>
 

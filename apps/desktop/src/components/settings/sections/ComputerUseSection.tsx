@@ -5,6 +5,7 @@ import { daemonRpc } from "../../../lib/daemon-rpc";
 import { openExternal } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { StringList } from "../StringList";
 import { Button, Card, Note, Row, SectionDescription, Segmented, Select, Switch, TextInput } from "../primitives";
 
@@ -79,6 +80,14 @@ export function ComputerUseSection() {
       setSessionInfo(null);
     }
   }, [connected]);
+
+  useEffect(() => {
+    if (!connected || computerUse.enabled) setArmedEnable(false);
+  }, [connected, computerUse.enabled]);
+
+  useEffect(() => {
+    if (!connected || !computerUse.enabled || computerUse.allowAnyApp) setArmedAnyApp(false);
+  }, [connected, computerUse.enabled, computerUse.allowAnyApp]);
 
   useEffect(() => {
     if (!connected) { setShot(null); setPermissions(null); setApps([]); return; }
@@ -177,21 +186,19 @@ export function ComputerUseSection() {
             }}
           />
         </Row>
-        {armedEnable && (
-          <Row label={t("computerUse.warn")}>
-            <Button
-              variant="danger"
-              disabled={blocked}
-              onClick={() => {
-                setArmedEnable(false);
-                void update({ enabled: true });
-              }}
-            >
-              {t("computerUse.confirmEnable")}
-            </Button>
-            <Button onClick={() => setArmedEnable(false)}>{t("common.cancel")}</Button>
-          </Row>
-        )}
+        <SettingsConfirmDialog
+          open={armedEnable && connected && !computerUse.enabled}
+          tone="danger"
+          title={t("computerUse.enable")}
+          description={t("computerUse.warn")}
+          confirmLabel={t("computerUse.confirmEnable")}
+          confirmDisabled={blocked}
+          onCancel={() => setArmedEnable(false)}
+          onConfirm={() => {
+            setArmedEnable(false);
+            void update({ enabled: true });
+          }}
+        />
         <Row label={t("computerUse.scope")} desc={t("computerUse.scopeDesc")}>
           <Segmented
             value={computerUse.allowAnyApp ? "any" : "allowlist"}
@@ -210,21 +217,19 @@ export function ComputerUseSection() {
             }}
           />
         </Row>
-        {armedAnyApp && (
-          <Row label={t("computerUse.anyAppWarn")}>
-            <Button
-              variant="danger"
-              disabled={blocked}
-              onClick={() => {
-                setArmedAnyApp(false);
-                void update({ allowAnyApp: true });
-              }}
-            >
-              {t("computerUse.confirmAnyApp")}
-            </Button>
-            <Button onClick={() => setArmedAnyApp(false)}>{t("common.cancel")}</Button>
-          </Row>
-        )}
+        <SettingsConfirmDialog
+          open={armedAnyApp && connected && computerUse.enabled && !computerUse.allowAnyApp}
+          tone="danger"
+          title={t("computerUse.scopeAny")}
+          description={t("computerUse.anyAppWarn")}
+          confirmLabel={t("computerUse.confirmAnyApp")}
+          confirmDisabled={blocked}
+          onCancel={() => setArmedAnyApp(false)}
+          onConfirm={() => {
+            setArmedAnyApp(false);
+            void update({ allowAnyApp: true });
+          }}
+        />
         <Row label={t("computerUse.resolution")} desc={t("computerUse.resolutionDesc")}>
           <Select
             value={String(computerUse.screenshotMaxEdge)}
@@ -266,7 +271,7 @@ export function ComputerUseSection() {
               <RefreshCw size={13} />
               {t("common.refresh")}
             </Button>
-            <Button onClick={() => void addFrontApp()} disabled={!connected}>
+            <Button onClick={() => void addFrontApp()} disabled={blocked}>
               <Monitor size={13} />
               {t("computerUse.addFrontApp")}
             </Button>
@@ -301,7 +306,7 @@ export function ComputerUseSection() {
                   </div>
                   <Switch
                     checked={allowed}
-                    disabled={!connected}
+                    disabled={blocked}
                     label={app.name}
                     onChange={(next) => toggleApp(app.bundleId, next)}
                   />
@@ -318,7 +323,7 @@ export function ComputerUseSection() {
           <StringList
             items={computerUse.allowedApps}
             placeholder="com.google.Chrome"
-            disabled={!connected}
+            disabled={blocked}
             onChange={(allowedApps) => void update({ allowedApps })}
           />
         </Row>

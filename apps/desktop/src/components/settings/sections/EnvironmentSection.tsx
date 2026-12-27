@@ -4,6 +4,7 @@ import type { ProjectInfo } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
+import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { useSettingsDraft } from "../use-settings-draft";
 import { Button, Card, Note, Row, SectionDescription, Select, TextArea, TextInput } from "../primitives";
 
@@ -58,13 +59,29 @@ function ProjectEnvRow({ path, name }: { path: string; name: string }) {
         </label>
         {dirty && <Button disabled={saving} onClick={() => { setup.restore(); timeout.restore(); setConfirming(false); setError(null); }}>{t("common.cancel")}</Button>}
         <Button variant="primary" busy={saving} disabled={disabled || !dirty || ms === null}
-          onClick={() => setup.draft.trim() && setup.dirty && !confirming ? setConfirming(true) : void save()}>
-          {confirming ? (lang === "zh" ? "确认保存脚本" : "Confirm script") : t("common.save")}
+          onClick={() => setup.draft.trim() && setup.dirty ? setConfirming(true) : void save()}>
+          {t("common.save")}
         </Button>
       </div>
+      <SettingsConfirmDialog
+        open={confirming && connected}
+        tone="warn"
+        title={lang === "zh" ? "确认保存初始化脚本" : "Confirm setup script"}
+        description={lang === "zh"
+          ? `此脚本会在「${name}」的任务开始前自动运行。请确认命令和来源可信。`
+          : `This script will run automatically before tasks in "${name}". Verify the commands and their source.`}
+        confirmLabel={lang === "zh" ? "确认保存脚本" : "Confirm script"}
+        confirmDisabled={disabled || ms === null}
+        busy={saving}
+        onCancel={() => setConfirming(false)}
+        onConfirm={() => void save()}
+      >
+        <pre className="m-0 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-subtle p-3 font-code text-xs text-fg">
+          {setup.draft.trim()}
+        </pre>
+      </SettingsConfirmDialog>
       <Note tone="warn">{lang === "zh" ? "脚本失败或超时会终止任务。请只为信任的项目配置脚本。" : "A failed or timed-out script stops the task. Only configure scripts for trusted projects."}</Note>
       {ms === null && <Note tone="err">{lang === "zh" ? "超时须在 1 至 600 秒之间。" : "Enter a timeout between 1 and 600 seconds."}</Note>}
-      {confirming && <Note tone="warn">{lang === "zh" ? "此脚本会在此项目的任务开始前运行。请确认命令和来源可信。" : "This will run before tasks in this project. Verify the commands and their source."}</Note>}
       {error && <p role="alert" className="m-0 text-xs text-red">{error}</p>}
     </Card>
   );

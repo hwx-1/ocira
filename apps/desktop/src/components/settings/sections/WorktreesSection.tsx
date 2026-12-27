@@ -172,9 +172,15 @@ export function WorktreesSection() {
               <RefreshCw size={13} />
               {t("common.refresh")}
             </Button>
-            <DangerConfirm key={cwd} label={t("worktrees.prune")} confirmLabel={t("worktrees.confirmPrune")}
+            <DangerConfirm
+              key={cwd}
+              label={t("worktrees.prune")}
+              title={t("worktrees.prune")}
+              description={t("worktrees.pruneSafety")}
+              confirmLabel={t("worktrees.confirmPrune")}
               disabled={!connected || !cwd || !worktrees.keep || loading || pruning || saving || storageDirty}
-              onConfirm={() => void prune()} />
+              onConfirm={() => void prune()}
+            />
           </div>
         }
       >

@@ -46,6 +46,14 @@ import { pushManager } from "./push.js";
 
 const STORE_FILE = path.join(daemonConfig.homeDir, "remote.json");
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+const WS_KEEPALIVE_MS = 25_000;
+
+class RelayHttpError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: number) {
+    super(message);
+    this.name = "RelayHttpError";
+  }
+}
 
 interface StoredPairing {
   /** 1 = 静态对称密钥（#k=）；2 = 握手式端到端加密（#pk= 宿主长期公钥）。缺省按 1 处理 */
@@ -66,8 +74,12 @@ interface RemoteStore {
   hostId: string | null;
   hostToken: string | null;
   deviceName: string;
-  /** 注册宿主时的云账号（邮箱）；换号后旧注册与配对全部作废 */
+  /** 注册宿主时的云账号（邮箱或手机号）；换号后旧注册与配对全部作废 */
   account: string | null;
+  /** 注册宿主时的云用户 ID（换号或删号重建时作废旧凭证） */
+  userId?: string | null;
+  /** 注册宿主时的中继地址（切换服务器时作废旧凭证） */
+  cloudUrl?: string | null;
   /** 是否已锁定 v2（锁定后拒绝 v1 帧） */
   latchV2?: boolean;
   pairings: Record<string, StoredPairing>;
@@ -145,6 +157,8 @@ interface PairingLink {
   /** 是否已挂进 RPC 分发（v2 需握手 + 鉴权通过后才挂） */
   attached: boolean;
   handshakeTimer: NodeJS.Timeout | null;
+  pingTimer: NodeJS.Timeout | null;
+  awaitingPong: boolean;
   peerOnline: boolean;
   retryTimer: NodeJS.Timeout | null;
   retries: number;
@@ -155,6 +169,7 @@ export interface RemoteHubLike {
     client: WebSocket,
     opts?: { trusted?: boolean; remoteAddress?: string; pairingId?: string }
   ): void;
+  emitLocalEvent?(event: Record<string, unknown>): void;
 }
 
 class RemoteManager {
@@ -164,6 +179,8 @@ class RemoteManager {
   private connected = false;
   private lastError: string | null = null;
   private starting = false;
+  private startPromise: Promise<void> | null = null;
+  private registeringHost: Promise<void> | null = null;
   private generation = 0;
   private offlineDrainTimer: NodeJS.Timeout | null = null;
   private drainingOffline = false;
@@ -217,6 +234,8 @@ class RemoteManager {
         hostToken: typeof parsed.hostToken === "string" ? parsed.hostToken : null,
         deviceName: typeof parsed.deviceName === "string" && parsed.deviceName ? parsed.deviceName : os.hostname(),
         account: typeof parsed.account === "string" ? parsed.account : null,
+        userId: typeof parsed.userId === "string" ? parsed.userId : null,
+        cloudUrl: typeof parsed.cloudUrl === "string" ? parsed.cloudUrl : null,
         latchV2: parsed.latchV2 === true,
         pairings
       };
@@ -248,40 +267,99 @@ class RemoteManager {
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
-      const message = (json.error as { message?: string } | undefined)?.message;
-      throw new Error(message ?? `中继请求失败（HTTP ${res.status}）`);
+      const errObj = json.error as { code?: unknown; message?: string } | undefined;
+      const code = typeof errObj?.code === "number" ? errObj.code : undefined;
+      throw new RelayHttpError(errObj?.message ?? `中继请求失败（HTTP ${res.status}）`, res.status, code);
     }
     return json as T;
   }
 
+  private emitStatusChanged() {
+    try {
+      this.hub?.emitLocalEvent?.({ type: "remote.updated" });
+    } catch {
+      /* 本地状态广播失败不影响远控主链路 */
+    }
+  }
+
   private async ensureHostRegistered(): Promise<void> {
     if (this.store.hostId && this.store.hostToken) return;
-    const result = await this.relayFetch<{ hostId: string; hostToken: string }>("/v1/remote/hosts", {
-      method: "POST",
-      body: { deviceName: this.store.deviceName, platform: `${os.platform()} ${os.arch()}` }
-    });
-    this.store.hostId = result.hostId;
-    this.store.hostToken = result.hostToken;
+    if (this.registeringHost) {
+      await this.registeringHost;
+      if (this.store.hostId && this.store.hostToken) return;
+    }
+    const task = (async () => {
+      const result = await this.relayFetch<{ hostId: string; hostToken: string }>("/v1/remote/hosts", {
+        method: "POST",
+        body: { deviceName: this.store.deviceName, platform: `${os.platform()} ${os.arch()}` }
+      });
+      this.store.hostId = result.hostId;
+      this.store.hostToken = result.hostToken;
+      this.writeStore();
+    })();
+    this.registeringHost = task;
+    try {
+      await task;
+    } finally {
+      if (this.registeringHost === task) this.registeringHost = null;
+    }
+  }
+
+  private resetHostRegistration(account: string | null, userId: string | null, cloudUrl: string | null) {
+    this.stop();
+    for (const id of Object.keys(this.store.pairings)) pushManager.unregister(id);
+    this.store = {
+      ...this.store,
+      hostId: null,
+      hostToken: null,
+      account,
+      userId,
+      cloudUrl,
+      pairings: {}
+    };
     this.writeStore();
+    this.emitStatusChanged();
+  }
+
+  private pruneExpiredUnclaimed(now = Date.now()): boolean {
+    let dirty = false;
+    for (const [id, pairing] of Object.entries(this.store.pairings)) {
+      if (!pairing.revoked && pairing.pairedAt === null && pairing.expiresAt <= now) {
+        const link = this.links.get(id);
+        if (link) {
+          this.closeLink(link);
+          this.links.delete(id);
+        }
+        pushManager.unregister(id);
+        delete this.store.pairings[id];
+        dirty = true;
+      }
+    }
+    if (dirty) this.writeStore();
+    return dirty;
   }
 
   /**
-   * 云账号变了（换号 / 退出后重新登录）：旧账号下的宿主注册与配对在中继侧已无意义，
+   * 云账号或中继服务器变了（换号 / 删号重建 / 切换中继）：旧账号下的宿主注册与配对在中继侧已无意义，
    * 继续用只会收到「凭证无效」，因此整体作废并按新账号重新注册。
    */
   private syncAccount(): boolean {
     const cloud = cloudSession.status();
     if (!cloud.linked) return false;
-    const account = cloud.email || cloud.phone || "";
+    const account = cloud.email || cloud.phone || cloud.userId || "";
     if (!account) return false;
-    if (this.store.account && this.store.account !== account) {
-      this.stop();
-      for (const id of Object.keys(this.store.pairings)) pushManager.unregister(id);
-      this.store = { ...this.store, hostId: null, hostToken: null, account, pairings: {} };
-      this.writeStore();
-      console.log(`[Remote] 云账号已切换为 ${account}，旧配对已作废`);
-    } else if (!this.store.account) {
-      this.store.account = account;
+    const userId = cloud.userId ?? null;
+    const cloudUrl = cloud.cloudUrl ? cloud.cloudUrl.trim().replace(/\/+$/, "") : null;
+    const accountChanged = Boolean(this.store.account && this.store.account !== account);
+    const userChanged = Boolean(this.store.userId && userId && this.store.userId !== userId);
+    const urlChanged = Boolean(this.store.cloudUrl && cloudUrl && this.store.cloudUrl !== cloudUrl);
+    if (accountChanged || userChanged || urlChanged) {
+      this.resetHostRegistration(account, userId, cloudUrl);
+      console.log(`[Remote] 云账号或中继已切换为 ${account}，旧配对已作废`);
+    } else if (!this.store.account || (!this.store.userId && userId) || (!this.store.cloudUrl && cloudUrl)) {
+      this.store.account = this.store.account || account;
+      if (!this.store.userId && userId) this.store.userId = userId;
+      if (!this.store.cloudUrl && cloudUrl) this.store.cloudUrl = cloudUrl;
       this.writeStore();
     }
     return true;
@@ -389,31 +467,39 @@ class RemoteManager {
   // ---------- 生命周期 ----------
 
   public async start(): Promise<void> {
-    if (this.starting) return;
+    if (this.starting && this.startPromise) return this.startPromise;
     if (!this.hub) return;
     const generation = this.generation;
     this.starting = true;
-    try {
-      this.lastError = null;
-      if (!this.syncAccount()) {
-        this.lastError = "尚未登录云账号：远程操作需要云中继做账号鉴权与密文转发";
-        return;
+    const run = async () => {
+      try {
+        this.lastError = null;
+        if (!this.syncAccount()) {
+          this.lastError = "尚未登录云账号：远程操作需要云中继做账号鉴权与密文转发";
+          return;
+        }
+        this.syncLatch();
+        this.pruneExpiredUnclaimed();
+        await this.ensureHostRegistered();
+        if (generation !== this.generation || !engineSettings.get().remote.enabled) return;
+        for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
+          if (!pairing.revoked) this.connectPairing(pairingId, pairing);
+        }
+        this.startOfflineDrainLoop();
+        void this.drainOfflineCommands();
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        console.error(`[Remote] 启动失败: ${this.lastError}`);
       }
-      this.syncLatch();
-      await this.ensureHostRegistered();
-      if (generation !== this.generation || !engineSettings.get().remote.enabled) return;
-      for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
-        if (!pairing.revoked) this.connectPairing(pairingId, pairing);
-      }
-      this.startOfflineDrainLoop();
-      void this.drainOfflineCommands();
-    } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
-      console.error(`[Remote] 启动失败: ${this.lastError}`);
-    } finally {
+    };
+    const work = run().finally(() => {
       this.starting = false;
+      if (this.startPromise === work) this.startPromise = null;
+      this.emitStatusChanged();
       if (generation !== this.generation && engineSettings.get().remote.enabled) void this.start();
-    }
+    });
+    this.startPromise = work;
+    return work;
   }
 
   /** 云会话变化（登录 / 换号 / 退出）：按当前开关重连，账号变了会作废旧配对 */
@@ -450,6 +536,9 @@ class RemoteManager {
     link.retryTimer = null;
     if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
     link.handshakeTimer = null;
+    if (link.pingTimer) clearInterval(link.pingTimer);
+    link.pingTimer = null;
+    link.awaitingPong = false;
     link.client?.disconnect();
     link.client = null;
     link.attached = false;
@@ -487,12 +576,19 @@ class RemoteManager {
       client: null,
       attached: false,
       handshakeTimer: null,
+      pingTimer: null,
+      awaitingPong: false,
       peerOnline: false,
       retryTimer: null,
       retries: 0
     };
     link.key = key;
     link.protocol = protocol;
+    if (link.pingTimer) {
+      clearInterval(link.pingTimer);
+      link.pingTimer = null;
+    }
+    link.awaitingPong = false;
     this.links.set(pairingId, link);
 
     const url = `${base.replace(/^http/, "ws")}/v1/remote/ws?role=host&pairingId=${encodeURIComponent(pairingId)}&token=${encodeURIComponent(hostToken)}&protocol=${protocol}`;
@@ -507,9 +603,31 @@ class RemoteManager {
     link.ws = ws;
 
     ws.on("open", () => {
+      if (link.ws !== ws) return;
       link.retries = 0;
+      link.awaitingPong = false;
+      if (link.pingTimer) clearInterval(link.pingTimer);
+      link.pingTimer = setInterval(() => {
+        if (link.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        if (link.awaitingPong) {
+          ws.terminate();
+          return;
+        }
+        link.awaitingPong = true;
+        try {
+          ws.ping();
+        } catch {
+          ws.terminate();
+        }
+      }, WS_KEEPALIVE_MS);
+      link.pingTimer.unref();
       this.connected = true;
       this.lastError = null;
+      this.emitStatusChanged();
+    });
+
+    ws.on("pong", () => {
+      if (link.ws === ws) link.awaitingPong = false;
     });
 
     ws.on("message", (raw) => {
@@ -528,8 +646,13 @@ class RemoteManager {
 
     ws.on("close", (code) => {
       if (link.ws !== ws) return;
-      // 中继主动撤销配对或拒绝旧凭证时，不能当作普通离线设备继续推送。
+      // 中继主动撤销配对或拒绝旧凭证时，不能当作普通离线设备继续推送或无限重连。
       if (code === 4001 || code === 4401) pushManager.unregister(pairingId);
+      if (link.pingTimer) {
+        clearInterval(link.pingTimer);
+        link.pingTimer = null;
+      }
+      link.awaitingPong = false;
       link.ws = null;
       link.client?.disconnect();
       link.client = null;
@@ -539,6 +662,19 @@ class RemoteManager {
       link.handshakeTimer = null;
       link.peerOnline = false;
       this.connected = [...this.links.values()].some((l) => l.ws?.readyState === WebSocket.OPEN);
+      if (code === 4001) {
+        delete this.store.pairings[pairingId];
+        this.links.delete(pairingId);
+        this.writeStore();
+        this.emitStatusChanged();
+        return;
+      }
+      if (code === 4401) {
+        this.links.delete(pairingId);
+        this.emitStatusChanged();
+        return;
+      }
+      this.emitStatusChanged();
       if (engineSettings.get().remote.enabled) this.scheduleReconnect(pairingId, link);
     });
 
@@ -602,6 +738,7 @@ class RemoteManager {
         link.attached = true;
         console.log(`[Remote] 远端已接入（配对 ${pairingId}，v1 静态密钥）`);
         this.hub?.attachClient(client as unknown as WebSocket, { trusted: true, remoteAddress: "remote", pairingId });
+        this.emitStatusChanged();
         return;
       }
 
@@ -612,6 +749,7 @@ class RemoteManager {
         link.handshakeTimer = null;
         this.failHandshake(pairingId, link, "malformed");
       }, HANDSHAKE_TIMEOUT_MS);
+      this.emitStatusChanged();
     } else {
       if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
       link.handshakeTimer = null;
@@ -621,6 +759,7 @@ class RemoteManager {
       link.session = null;
       link.peerOnline = false;
       console.log(`[Remote] 远端已断开（配对 ${pairingId}）`);
+      this.emitStatusChanged();
     }
   }
 
@@ -731,6 +870,7 @@ class RemoteManager {
     link.attached = true;
     console.log(`[Remote] 远端已完成 v2 握手（配对 ${pairingId}）`);
     this.hub?.attachClient(link.client as unknown as WebSocket, { trusted: true, remoteAddress: "remote", pairingId });
+    this.emitStatusChanged();
   }
 
   private failHandshake(pairingId: string, link: PairingLink, reason: RemoteE2eeRejectReason, code?: number) {
@@ -752,17 +892,38 @@ class RemoteManager {
 
   // ---------- 对外 RPC ----------
 
+  private async createPairingOnRelay(bodyBuilder: (hostToken: string) => Record<string, unknown>): Promise<RemoteCreatePairingResult> {
+    await this.ensureHostRegistered();
+    try {
+      return await this.relayFetch<RemoteCreatePairingResult>("/v1/remote/pairings", {
+        method: "POST",
+        body: bodyBuilder(this.store.hostToken!)
+      });
+    } catch (err) {
+      // 宿主凭证在中继侧已被注销或重建时，自动重注册一次再重试，避免卡死在「宿主凭证无效」
+      if (err instanceof RelayHttpError && err.code === REMOTE_ERRORS.INVALID_TOKEN) {
+        const cloud = cloudSession.status();
+        const account = cloud.email || cloud.phone || cloud.userId || null;
+        const cloudUrl = cloud.cloudUrl ? cloud.cloudUrl.trim().replace(/\/+$/, "") : null;
+        this.resetHostRegistration(account, cloud.userId ?? null, cloudUrl);
+        await this.ensureHostRegistered();
+        return this.relayFetch<RemoteCreatePairingResult>("/v1/remote/pairings", {
+          method: "POST",
+          body: bodyBuilder(this.store.hostToken!)
+        });
+      }
+      throw err;
+    }
+  }
+
   public async pair(): Promise<RemotePairResult> {
     if (!engineSettings.get().remote.enabled) throw new Error("请先打开远程操作开关");
     if (!this.syncAccount()) throw new Error("尚未登录云账号：远程操作需要云中继做账号鉴权与密文转发");
-    await this.ensureHostRegistered();
+    this.pruneExpiredUnclaimed();
 
     const mode = engineSettings.get().remote.e2eeV2;
     if (mode === "off") {
-      const created = await this.relayFetch<RemoteCreatePairingResult>("/v1/remote/pairings", {
-        method: "POST",
-        body: { hostToken: this.store.hostToken }
-      });
+      const created = await this.createPairingOnRelay((hostToken) => ({ hostToken }));
       const key = randomBytes(32).toString("base64url");
       this.store.pairings[created.pairingId] = {
         v: 1,
@@ -774,7 +935,9 @@ class RemoteManager {
         revoked: false
       };
       this.writeStore();
+      this.lastError = null;
       this.connectPairing(created.pairingId, this.store.pairings[created.pairingId]);
+      this.emitStatusChanged();
       // 端到端密钥放在 # 片段：浏览器不会把它发给中继
       const url = `${cloudSession.getCloudUrl()}/v1/remote/pair?code=${encodeURIComponent(created.code)}#k=${key}`;
       return { pairingId: created.pairingId, code: created.code, expiresAt: created.expiresAt, url, offerVersion: 1 };
@@ -783,16 +946,13 @@ class RemoteManager {
     // v2：配对只 pin 宿主长期公钥，会话密钥由每次连接的握手派生
     const hostKey = loadOrCreateHostKey(daemonConfig.homeDir);
     const hostPublicKeyB64 = Buffer.from(hostKey.publicKey).toString("base64");
-    const created = await this.relayFetch<RemoteCreatePairingResult>("/v1/remote/pairings", {
-      method: "POST",
-      body: {
-        hostToken: this.store.hostToken,
-        hostPublicKeyB64,
-        protocolVersion: REMOTE_PROTOCOL_VERSION,
-        capabilities: hostCapabilities(),
-        minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION
-      }
-    });
+    const created = await this.createPairingOnRelay((hostToken) => ({
+      hostToken,
+      hostPublicKeyB64,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      capabilities: hostCapabilities(),
+      minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION
+    }));
     this.store.pairings[created.pairingId] = {
       v: 2,
       hostPublicKeyB64,
@@ -803,7 +963,9 @@ class RemoteManager {
       revoked: false
     };
     this.writeStore();
+    this.lastError = null;
     this.connectPairing(created.pairingId, this.store.pairings[created.pairingId]);
+    this.emitStatusChanged();
     // 宿主长期公钥放在 # 片段：浏览器不会把它发给中继，客户端据此 pin
     const url = `${cloudSession.getCloudUrl()}/v1/remote/pair?code=${encodeURIComponent(created.code)}#pk=${Buffer.from(hostKey.publicKey).toString("base64url")}`;
     return {
@@ -829,12 +991,15 @@ class RemoteManager {
       this.writeStore();
     }
     try {
-      return await this.relayFetch<{ revoked: boolean }>(`/v1/remote/pairings/${encodeURIComponent(pairingId)}`, {
+      const result = await this.relayFetch<{ revoked: boolean }>(`/v1/remote/pairings/${encodeURIComponent(pairingId)}`, {
         method: "DELETE"
       });
+      this.emitStatusChanged();
+      return result;
     } catch (err) {
       // 中继侧撤销失败不影响本机：本地密钥已删，链路已断
       console.error(`[Remote] 中继侧撤销配对失败: ${String(err)}`);
+      this.emitStatusChanged();
       return { revoked: Boolean(local) };
     }
   }
@@ -855,7 +1020,7 @@ class RemoteManager {
     const pairing = this.store.pairings[pairingId];
     const link = this.links.get(pairingId);
     const cloud = cloudSession.status();
-    const account = cloud.email || cloud.phone || "";
+    const account = cloud.email || cloud.phone || cloud.userId || "";
     return Boolean(engineSettings.get().remote.enabled && cloud.linked && account && account === this.store.account &&
       pairing && !pairing.revoked && link?.attached && link.peerOnline &&
       Object.is(link.client, client) &&
@@ -865,7 +1030,7 @@ class RemoteManager {
   public botEventAllowed(task: TaskRow) {
     const scope = engineSettings.get().remote;
     const cloud = cloudSession.status();
-    const account = cloud.email || cloud.phone || "";
+    const account = cloud.email || cloud.phone || cloud.userId || "";
     return scope.enabled && cloud.linked && !!account && account === this.store.account &&
       !new RemotePolicy(scope).taskDenial(task);
   }
@@ -914,7 +1079,7 @@ class RemoteManager {
       // 上一次异步推送期间可能已换号、关闭远控、收紧项目范围或撤销配对。
       const scope = engineSettings.get().remote;
       const cloud = cloudSession.status();
-      const account = cloud.email || cloud.phone || "";
+      const account = cloud.email || cloud.phone || cloud.userId || "";
       if (!scope.enabled || !cloud.linked || !account || account !== this.store.account) return;
       if (type !== "task.finished" && !scope.allowApprovals) return;
       if (!new RemotePolicy(scope).taskEvent(event, message.data.taskId)) return;
@@ -924,6 +1089,17 @@ class RemoteManager {
 
   public async status(): Promise<RemoteStatus> {
     const cloud = cloudSession.status();
+    const enabled = engineSettings.get().remote.enabled;
+
+    if (enabled && cloud.linked) {
+      if (this.startPromise) {
+        await this.startPromise;
+      } else if (!this.store.hostToken && this.hub) {
+        await this.start();
+      }
+    }
+
+    this.pruneExpiredUnclaimed();
 
     // 中继侧元数据（客户端名称 / 是否已兑换 / 是否被撤销）按需刷新
     if (cloud.linked && this.store.hostToken) {
@@ -946,13 +1122,21 @@ class RemoteManager {
           }
           if (!meta) continue;
           const clientName = meta.clientName || stored.clientName;
+          const justPaired = stored.pairedAt === null && meta.pairedAt !== null;
           if (stored.clientName !== clientName || stored.pairedAt !== meta.pairedAt) {
             stored.clientName = clientName;
             stored.pairedAt = meta.pairedAt;
             dirty = true;
           }
+          if (justPaired && enabled && !this.links.get(id)?.ws) {
+            this.connectPairing(id, stored);
+          }
         }
         if (dirty) this.writeStore();
+        // 中继状态正常返回且本机存在有效链接或尚无配对时，清除历史瞬时错误
+        if (this.connected || Object.keys(this.store.pairings).length === 0) {
+          this.lastError = null;
+        }
       } catch (err) {
         // 状态刷新失败不阻断设置页：本地链路信息仍然有效
         this.lastError = err instanceof Error ? err.message : String(err);

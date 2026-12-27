@@ -107,7 +107,13 @@ export function ArchivedSection() {
                   <ArchiveRestore size={13} />
                   {t("archived.restore")}
                 </Button>
-                <DangerConfirm label={t("common.delete")} confirmLabel={t("archived.confirmDelete")}
+                <DangerConfirm
+                  label={t("common.delete")}
+                  title={t("archived.confirmDelete")}
+                  description={lang === "zh"
+                    ? `确认永久删除已归档对话「${session.title}」？删除后无法恢复。`
+                    : `Permanently delete archived chat "${session.title}"? This cannot be undone.`}
+                  confirmLabel={t("archived.confirmDelete")}
                   disabled={!connected || pending !== null}
                   onConfirm={() => void run(`delete:${session.id}`, "chat.deleteSession", { sessionId: session.id }, "deleted")} />
               </Row>

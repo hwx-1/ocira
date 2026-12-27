@@ -1,4 +1,5 @@
 import React, { useId } from "react";
+import { createPortal } from "react-dom";
 import type { ApprovalPolicy } from "@myagent/protocol-sdk";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { ShieldAlert, X } from "lucide-react";
@@ -24,9 +25,9 @@ export function FullAccessConfirmDialog({ open, policy, resumeCurrentTask, confi
 
   if (!open) return null;
 
-  return (
+  const dialog = (
     <div
-      className="oc-dialog-backdrop fixed inset-0 z-[100] flex items-center justify-center p-4"
+      className="oc-dialog-backdrop fixed inset-0 z-[220] flex items-center justify-center p-4"
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onCancel();
@@ -94,4 +95,6 @@ export function FullAccessConfirmDialog({ open, policy, resumeCurrentTask, confi
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }

@@ -241,9 +241,14 @@ export function BrowserSection() {
                 />
             </Row>
             <Row label={t("browser.clearData")} desc={t("browser.clearDataDesc")}>
-              <DangerConfirm label={t("browser.clearDataAction")}
+              <DangerConfirm
+                label={t("browser.clearDataAction")}
+                title={t("browser.clearDataAction")}
+                description={t("browser.clearDataDesc")}
                 confirmLabel={lang === "zh" ? "确认清除浏览数据" : "Confirm clear browser data"}
-                onConfirm={() => void clearBrowsingData()} disabled={busy !== null} />
+                onConfirm={() => void clearBrowsingData()}
+                disabled={busy !== null}
+              />
             </Row>
 
           </Card>
@@ -372,9 +377,15 @@ export function BrowserSection() {
                     />
                   </div>
                   {historyItems.length > 0 && (
-                    <DangerConfirm label={t("browser.historyClearAll")}
+                    <DangerConfirm
+                      label={t("browser.historyClearAll")}
+                      title={t("browser.historyClearAll")}
+                      description={lang === "zh"
+                        ? "将清空应用内置浏览器的全部访问历史记录，无法恢复。"
+                        : "This will clear all browsing history in the built-in browser and cannot be undone."}
                       confirmLabel={lang === "zh" ? "确认清除历史" : "Confirm clear history"}
-                      onConfirm={clearBrowserHistory} />
+                      onConfirm={clearBrowserHistory}
+                    />
                   )}
                 </div>
                 {filteredHistory.length === 0 ? (
