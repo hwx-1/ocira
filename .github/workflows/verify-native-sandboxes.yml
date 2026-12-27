@@ -77,7 +77,6 @@ jobs:
     permissions:
       contents: read
     env:
-      MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win-${{ github.run_id }}-${{ github.run_attempt }}
       OCIRA_REQUIRE_WINDOWS_SANDBOX: '1'
     steps:
       - uses: actions/checkout@v4
@@ -124,6 +123,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --filter @myagent/daemon...
       - run: pnpm --filter @myagent/protocol-sdk build
       - run: pnpm --filter @myagent/daemon exec vitest run src/sandbox/windows-sandbox.test.ts
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win-${{ github.run_id }}-${{ github.run_attempt }}
 
   windows:
     if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/native-sandbox-acceptance')
