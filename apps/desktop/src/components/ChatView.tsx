@@ -9,6 +9,7 @@ import { ComputerUseMiniWindow, ComputerUseRecap } from "./visual/ComputerUseMin
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { getReplyTimingRef } from "../lib/reply-timing";
 import { groupTaskModels, splitLegacyPlatformDisplay, taskModelName } from "../lib/task-models";
+import { availableDefault } from "../lib/model-preferences";
 import { ModelIcon, ProviderBrandIcon } from "./ModelIcon";
 import React, { useEffect, useRef, useState } from "react";
 import {
@@ -409,7 +410,8 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
     (updater: React.SetStateAction<ComposerAttachment[]>) => writeFiles(draftKey, updater),
     [writeFiles, draftKey]
   );
-  const { modelId, setModelId } = chat;
+  const { modelId: savedModelId, setModelId } = chat;
+  const modelId = chat.activeId ? savedModelId : availableDefault("chat", savedModelId, taskModels);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelChangeError, setModelChangeError] = useState<string | null>(null);
   const [boundExpertId, setBoundExpertId] = useState("");

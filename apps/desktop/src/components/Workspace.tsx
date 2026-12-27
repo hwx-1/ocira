@@ -33,7 +33,7 @@ import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/mi
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { taskRouteRequest } from "../lib/task-models";
-import { projectModelKey, taskPickerChoice, useModelPreferences, withChoice } from "../lib/model-preferences";
+import { availableDefault, projectModelKey, taskPickerChoice, useModelPreferences, withChoice } from "../lib/model-preferences";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
@@ -309,7 +309,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const recentUnfinishedTask = ws.tasks.find((task) => task.workspacePath === effectiveWorkspace
     && !task.workerId && task.worktreeState !== "discarded" && (task.status === "interrupted" || task.status === "failed"));
   const modelProject = selectedTask?.workspacePath ?? effectiveWorkspace;
-  const { modelId, changed: modelChanged } = taskPickerChoice(modelChoices, modelProject, selectedId, selectedTask?.modelChoice);
+  const { modelId: savedModelId, changed: modelChanged } = taskPickerChoice(modelChoices, modelProject, selectedId, selectedTask?.modelChoice);
+  const modelId = selectedId ? savedModelId : availableDefault("task", savedModelId, ws.taskModels);
   const chooseModel = (id: string) => {
     setModelChoices(prev => {
       const next = selectedTask?.groupId || selectedTask?.workerId

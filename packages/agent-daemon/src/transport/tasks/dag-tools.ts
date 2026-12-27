@@ -80,7 +80,13 @@ export class DagTools {
             || fullAccessAutoApproval(settings);
           return explicitPreset && !options?.delegated && this.tasks.approvals.isDesktopAttempt(daemonDb.getTask(taskId), abortSignal);
         };
-        const fsTools = createWorkspaceTools(roots, taskId, async (req, newTextBytes) => {
+        // Only expose the project originally chosen for this local task. Never infer a
+        // parent repository from .git or add a read-only checkout to the shell's roots.
+        const task = daemonDb.getTask(taskId);
+        const reference = !options?.delegated && task?.isolation === "worktree" && task.worktreeState === "active" &&
+          task.worktreePath === primary && this.tasks.approvals.isTrustedLocalWorkspaceAttempt(task, abortSignal)
+          ? [task.workspacePath] : [];
+        const fsTools = createWorkspaceTools({ primary, extra, reference }, taskId, async (req, newTextBytes) => {
           const approvalId = `app_${randomUUID()}`;
           if (req.payload.externalOutput && !canRequestExternalOutput()) return { approved: false };
           const decision = await this.tasks.approvals.requestApproval({ ...req, approvalId }, abortSignal, "file", undefined,
@@ -198,7 +204,6 @@ export class DagTools {
             }
           })
         } as Record<string, any>;
-        const task = daemonDb.getTask(taskId);
         if (!task?.workerId) {
           // These mailbox tools cannot address a sender or inbox outside a worker task.
           delete tools["worker.message"];

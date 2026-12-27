@@ -33,13 +33,15 @@ type ApprovalRequester = (params: {
 export interface WorkspaceRoots {
   primary: string;
   extra: string[];
+  /** Host-authorized source checkout, for file and Git reads only. */
+  reference?: string[];
 }
 
 interface RootEntry {
   /** realpath 后的绝对路径 */
   path: string;
   name: string;
-  role: "primary" | "extra";
+  role: "primary" | "extra" | "reference";
   unavailable?: true;
 }
 
@@ -77,17 +79,21 @@ function listRoots(roots: WorkspaceRoots): RootEntry[] {
     try {
       real = fs.realpathSync(absolute);
     } catch {
+      if (role === "reference") return;
       // Preserve the slot and name of an offline root. Never promote an extra to primary
       // or silently redirect a duplicate name to a different project.
       entries.push({ path: absolute, name: path.basename(absolute) || absolute, role, unavailable: true });
       return;
     }
+    // Reference paths are pinned by the host. Do not follow a replacement symlink.
+    if (role === "reference" && real !== absolute) return;
     if (seen.has(real)) return;
     seen.add(real);
     entries.push({ path: real, name: path.basename(real) || real, role });
   };
   push(roots.primary, "primary");
   for (const extra of roots.extra) push(extra, "extra");
+  for (const ref of roots.reference ?? []) push(ref, "reference");
   if (entries[0]?.role !== "primary") throw new Error("[Security] 工作区主目录为空");
   return entries;
 }
@@ -336,7 +342,7 @@ export function createWorkspaceTools(
   canRequestExternalOutput?: () => boolean
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
-  const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir");
+  const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir。reference 是隔离任务的只读源项目");
   const batchParams = z.object({
     files: z.array(z.object({
       filePath: z.string().min(1).max(4096),
@@ -727,6 +733,7 @@ export function createWorkspaceTools(
         const reason = rawReason?.trim() || "局部编辑文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
         const resolved = resolveWriteFile(root, filePath);
+        if (!("error" in resolved) && resolved.root.role === "reference") return policyDenial("只读参考根禁止写入，请在任务工作树内修改");
         const external = "error" in resolved ? fullTarget(root, filePath) : undefined;
         if ("error" in resolved && !external) return resolved;
         const patchList: FileEditPatch[] = edits && edits.length > 0
@@ -805,6 +812,7 @@ export function createWorkspaceTools(
         const reason = rawReason?.trim() || "写入文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
+        if (!("error" in resolved) && resolved.root.role === "reference") return policyDenial("只读参考根禁止写入，请在任务工作树内修改");
         if ("error" in resolved) {
           if (Buffer.byteLength(newContent) > MAX_ASSET_BYTES) return resolved;
           const full = fullTarget(root, filePath);
@@ -893,6 +901,7 @@ export function createWorkspaceTools(
         const reason = rawReason?.trim() || "写入素材文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
+        if (!("error" in resolved) && resolved.root.role === "reference") return policyDenial("只读参考根禁止写入，请在任务工作树内修改");
         const externalFull = "error" in resolved ? fullTarget(root, filePath, "asset") : undefined;
         const external = "error" in resolved && !externalFull ? candidate(root, filePath) : undefined;
         if ("error" in resolved && !external && !externalFull) return resolved;
@@ -981,10 +990,11 @@ export function createWorkspaceTools(
     }),
 
     "fs.listRoots": tool({
-      description: "列出本次任务可访问的全部根目录（主目录 + 附加目录）",
+      description: "列出主目录、附加目录和只读参考根。隔离任务可从 reference 读取源项目中尚未提交的改动",
       parameters: z.object({}),
       execute: async () => ({
         roots: listRoots(toRoots(roots)).filter(entry => !entry.unavailable)
+          .map(entry => ({ ...entry, writable: entry.role !== "reference" && !readOnlyWriteDenial() }))
       })
     })
   };

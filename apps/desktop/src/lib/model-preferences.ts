@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { TaskModelChoice } from "@myagent/protocol-sdk";
+import type { TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
 // Task pickers store physical route IDs, plain chat pickers store logical IDs.
 // An empty string is an explicit Auto choice. Absence means inherit.
@@ -7,6 +7,15 @@ type Choices = ReadonlyMap<string, string>;
 
 export function projectModelKey(path: string) {
   return "project:" + path.trim().replace(/(.+?)[\\/]+$/, "$1");
+}
+
+/** Only validate inherited defaults when the directory is available. An existing
+ * conversation or a Bot may have an explicit, locked model selection. */
+export function availableDefault(scope: "task" | "chat", saved: string, directory?: readonly TaskModelOption[] | null) {
+  if (!saved || !directory) return saved;
+  const found = directory.some(entry => entry.available && !entry.id.startsWith("pending:") &&
+    (scope === "task" ? entry.id : entry.logicalModelId ?? entry.id) === saved);
+  return found ? saved : "";
 }
 
 export function taskPickerChoice(choices: Choices, project: string, taskId: string | null, saved?: TaskModelChoice) {
