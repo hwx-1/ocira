@@ -38,6 +38,13 @@ test("v0.2.62 finishing after v0.2.63 stays downloadable without moving Latest b
   ]);
 });
 
+test("a carried version supersedes legacy three-digit patches", async () => {
+  const { publish, writes } = fixture([live(101, "v0.2.101"), draft(102, "v0.3.1"), draft(103, "v0.2.102")]);
+  await publish("v0.3.1");
+  await publish("v0.2.102");
+  assert.deepEqual(writes.map(([, body]) => body.make_latest), ["true", "false"]);
+});
+
 test("a later successful release still supersedes an earlier one", async () => {
   const { publish, writes } = fixture([draft(9, "v0.2.9"), draft(10, "v0.2.10")]);
   await publish("v0.2.9");

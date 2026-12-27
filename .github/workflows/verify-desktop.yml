@@ -10,6 +10,9 @@ on:
       - ".github/workflows/verify-desktop.yml"
       - ".github/workflows/release-desktop.yml"
       - "scripts/desktop-artifacts.mjs"
+      - "scripts/desktop-version.mjs"
+      - "scripts/bump-desktop-version.mjs"
+      - "scripts/release.mjs"
       - "scripts/publish-desktop-release.mjs"
       - "scripts/diagnostics/desktop-*.mjs"
       - "scripts/diagnostics/execution-eval*.mjs"
@@ -26,6 +29,9 @@ on:
       - ".github/workflows/verify-desktop.yml"
       - ".github/workflows/release-desktop.yml"
       - "scripts/desktop-artifacts.mjs"
+      - "scripts/desktop-version.mjs"
+      - "scripts/bump-desktop-version.mjs"
+      - "scripts/release.mjs"
       - "scripts/publish-desktop-release.mjs"
       - "scripts/diagnostics/desktop-*.mjs"
       - "scripts/diagnostics/execution-eval*.mjs"
@@ -56,7 +62,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @myagent/protocol-sdk build
-      - run: node --test scripts/diagnostics/desktop-macos.test.mjs scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
+      - run: node --test scripts/diagnostics/desktop-macos.test.mjs scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-version.test.mjs scripts/diagnostics/desktop-release-push.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
       - name: Check the static login entry budget and deferred workspace
         run: |
           pnpm --dir apps/desktop exec vite build --manifest

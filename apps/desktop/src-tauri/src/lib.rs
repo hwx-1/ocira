@@ -1,5 +1,6 @@
 mod engine_startup;
 mod platform;
+mod update_download;
 mod window_state;
 
 use std::collections::{HashMap, VecDeque};
@@ -1130,6 +1131,7 @@ pub fn run() {
         .manage(EngineState::default())
         .manage(WindowStateTracker::default())
         .invoke_handler(tauri::generate_handler![
+            update_download::install_desktop_update,
             daemon_rpc,
             platform::platform_login,
             daemon_state,

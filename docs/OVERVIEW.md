@@ -378,9 +378,13 @@ verification: [类型检查通过, 关键交互已验证, 无控制台错误]
 | `release-desktop.yml` | `v*` 标签或手动触发 | 并行构建 Mac M 系列 ARM64、Mac Intel x64 和 Windows x64 三份安装包。全部验证通过后，由单个发布任务生成更新清单，发布步骤跨版本排队 |
 | `deploy.yml` | main 推送（忽略 docs / 桌面 / 移动端 / CLI / 引擎） | runner 上构建 → rsync 产物到服务器 → 重启 systemd（服务器不参与构建） |
 
+自动发版每次加一个补丁版本。补丁满 100 向次版本进位，次版本满 10 向主版本进位，例如 `0.2.99 → 0.3.0`、`0.9.99 → 1.0.0`。手动发版按相同规则归整输入，如 `0.2.101 → 0.3.1`。两条路径同步写入桌面端的 `package.json`、`tauri.conf.json`、`Cargo.toml` 和 `Cargo.lock`。
+
 桌面端通过 `releases/latest/download/latest.json` 获取更新。`scripts/desktop-artifacts.mjs` 根据目标架构给安装包命名，分别收集两份 macOS `.app.tar.gz`、Windows 的 `-setup.exe` 和对应签名。更新清单包含 `darwin-aarch64`、`darwin-x86_64`、`windows-x86_64` 及对应的 `-app` 或 `-nsis` 条目。缺少任何安装包、更新包或签名会阻止发布。
 
 发布任务逐页检查正式版，按 `v主版本.次版本.补丁版本` 的数字大小比较。较旧版本晚完成时仍会发布供直接下载，并保留较高版本的 Latest 标记。重跑任务不会修改已经公开的版本。手动触发时选择正式版标签才会发布，在 main 上运行只构建并保存分架构的 Rust 依赖缓存。可在仓库根目录运行 `node --test scripts/diagnostics/desktop-artifacts.test.mjs scripts/diagnostics/desktop-release-publish.test.mjs` 离线验证，无需 GitHub 凭据。
+
+应用内更新从本仓库 GitHub Releases 下载 8–512 MiB 的包时，先探测 HTTP Range 和强 ETag，再用最多 4 个连接并行下载。单段中断后最多重试两次，续传未收到的字节。服务器不支持分段、文件发生变化或重试耗尽时，改由 Tauri 从头下载。安装前统一由 Tauri 验签，验签失败即停止。
 
 如需镜像更新源，在仓库 Variables 配置 `UPDATE_MIRROR_LATEST_JSON`（HTTPS 地址，内容为与 Release 同步的 `latest.json`）。构建出的客户端会优先读取镜像清单，镜像不可达时自动回退到 GitHub Releases。镜像需自行同步每个版本的更新清单与安装包。
 

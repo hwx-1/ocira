@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -19,7 +20,8 @@ type Phase = "idle" | "checking" | "uptodate" | "available" | "downloading" | "r
 interface UpdateLike {
   version: string;
   body?: string;
-  downloadAndInstall: (onEvent: (ev: { event: string; data?: { contentLength?: number; chunkLength?: number } }) => void) => Promise<void>;
+  close?: () => Promise<void>;
+  downloadAndInstall: (onProgress: (done: number, total: number | null) => void) => Promise<void>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -37,13 +39,12 @@ function updateErrorMessage(err: unknown): string {
 const mockUpdate: UpdateLike = {
   version: "0.3.0",
   body: "演示更新包：群聊协作 + 应用内更新链路",
-  async downloadAndInstall(onEvent) {
-    onEvent({ event: "Started", data: { contentLength: 24_000_000 } });
+  async downloadAndInstall(onProgress) {
+    onProgress(0, 24_000_000);
     for (let i = 0; i < 10; i++) {
       await sleep(140);
-      onEvent({ event: "Progress", data: { chunkLength: 2_400_000 } });
+      onProgress((i + 1) * 2_400_000, 24_000_000);
     }
-    onEvent({ event: "Finished" });
   }
 };
 
@@ -65,6 +66,10 @@ export function UpdateBanner() {
   const [dismissed, setDismissed] = useState(false);
   /** 下载安装期间不允许重新触发检查，否则会丢掉正在进行的下载 */
   const installingRef = useRef(false);
+
+  useEffect(() => () => {
+    void update?.close?.().catch(() => {});
+  }, [update]);
 
   const doCheck = useCallback(async (manualCheck = false) => {
     if (!isTauri && !isMockPreview) return;
@@ -89,7 +94,16 @@ export function UpdateBanner() {
       setCurrent(await getVersion());
       const found: Update | null = await check();
       if (found) {
-        setUpdate(found as unknown as UpdateLike);
+        setUpdate({
+          version: found.version,
+          body: found.body,
+          close: () => found.close(),
+          downloadAndInstall(onProgress) {
+            const progress = new Channel<[number, number | null]>();
+            progress.onmessage = ([done, total]) => onProgress(done, total);
+            return invoke<void>("install_desktop_update", { rid: found.rid, progress });
+          }
+        });
         setPhase("available");
       } else {
         setUpdate(null);
@@ -124,36 +138,26 @@ export function UpdateBanner() {
   }, [phase]);
 
   const install = async () => {
-    if (!update) return;
+    if (!update || installingRef.current) return;
     installingRef.current = true;
     setPhase("downloading");
     setPercent(0);
     setTransfer(null);
-    let total = 0;
-    let done = 0;
     let startedAt = Date.now();
     try {
-      await update.downloadAndInstall((ev) => {
-        if (ev.event === "Started") {
-          total = ev.data?.contentLength ?? 0;
-          startedAt = Date.now();
-        } else if (ev.event === "Progress") {
-          done += ev.data?.chunkLength ?? 0;
-          const progress = computeTransferProgress(done, total, Date.now() - startedAt);
-          setPercent(Math.min(99, progress.percent));
-          if (total > 0) {
-            setTransfer({
-              done,
-              total,
-              speed: progress.speedBytesPerSecond,
-              etaSeconds: progress.etaSeconds
-            });
-          }
-        } else if (ev.event === "Finished") {
-          setPercent(100);
-          setTransfer(null);
-        }
+      await update.downloadAndInstall((done, total) => {
+        if (done === 0) startedAt = Date.now();
+        const progress = computeTransferProgress(done, total ?? 0, Date.now() - startedAt);
+        setPercent(Math.min(99, progress.percent));
+        setTransfer(total ? {
+          done,
+          total,
+          speed: progress.speedBytesPerSecond,
+          etaSeconds: progress.etaSeconds
+        } : null);
       });
+      setPercent(100);
+      setTransfer(null);
       setPhase("ready");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

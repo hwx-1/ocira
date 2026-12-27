@@ -6,7 +6,7 @@
  *   node scripts/release.mjs --version 0.2.1 --notes "更新说明"
  *   node scripts/release.mjs --version 0.2.0 --no-publish --no-commit   # 只构建签名留档
  *
- * 流程：bump 三处版本 → commit+push → tauri build（自动签名 updater 产物）
+ * 流程：bump 四处版本 → commit+push → tauri build（自动签名 updater 产物）
  *       → 收集 .app.tar.gz/.sig/dmg → 生成 latest.json → gh release 上传 → push tag。
  *
  * 签名私钥：~/.myagent/updater.key（不入库）；发布凭证复用 git credential 中存储的 GitHub PAT。
@@ -18,6 +18,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { verifyMacBundles } from "./diagnostics/desktop-macos.mjs";
+import { setDesktopVersion } from "./desktop-version.mjs";
 import { desktopPackage } from "./desktop-artifacts.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,29 +33,15 @@ const opt = (name, dflt) => {
   const i = argv.indexOf(name);
   return i >= 0 && argv[i + 1] ? argv[i + 1] : dflt;
 };
-const version = opt("--version");
-const notes = opt("--notes", `Ocira v${version}`);
-if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
+const requested = opt("--version");
+if (!requested || !/^\d+\.\d+\.\d+$/.test(requested)) {
   console.error("用法: node scripts/release.mjs --version <x.y.z> [--notes ...] [--no-publish] [--no-commit]");
   process.exit(1);
 }
+const version = setDesktopVersion(ROOT, requested);
+const notes = opt("--notes", `Ocira v${version}`);
 const tag = `v${version}`;
 const run = (cmd, opts = {}) => execSync(cmd, { cwd: ROOT, stdio: "inherit", ...opts });
-const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
-const writeJson = (p, v) => fs.writeFileSync(p, `${JSON.stringify(v, null, 2)}\n`);
-
-// 1. bump 版本（desktop package.json / tauri.conf.json / Cargo.toml）
-const pkgPath = path.join(DESKTOP, "package.json");
-const pkg = readJson(pkgPath);
-pkg.version = version;
-writeJson(pkgPath, pkg);
-const confPath = path.join(TAURI, "tauri.conf.json");
-const conf = readJson(confPath);
-conf.version = version;
-writeJson(confPath, conf);
-const cargoPath = path.join(TAURI, "Cargo.toml");
-const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = "[^"]+"/m, `version = "${version}"`);
-fs.writeFileSync(cargoPath, cargo);
 console.log(`[release] 版本已 bump 到 ${version}`);
 
 // 2. 提交并推送版本 bump
