@@ -86,7 +86,7 @@ try {
     ["dsh", "dsh-plugin", "dsh/fixtures/supported.mjs", "dsh_echo"],
     ["provider", "model-provider", "model-provider-runtime/fixtures/provider.mjs", null]
   ]) {
-    const pkg = new AdmZip();
+    console.log("Verifying",name); const pkg = new AdmZip();
     pkg.addFile("plugin.json", Buffer.from(JSON.stringify({
       schemaVersion: 1, id: name, name, version: "1.0.0", kinds: [kind], provides: [tool ? "tools" : "models"],
       entry: "main.mjs", ...(name === "dsh" ? { inject: ["tools", "config", "events", "effect"] } : {})

@@ -728,6 +728,8 @@ namespace OciraWindowsSandbox
                 {
                     if (plugin)
                     {
+                        Console.Error.WriteLine("stage=" + cwd + " exe=" + application + " exists=" + File.Exists(application) + " args=" + args.Length);
+                        Console.Error.WriteLine("child=" + commandLine);
                         if (String.IsNullOrEmpty(application) || !Path.IsPathRooted(application) ||
                             !String.Equals(Path.GetDirectoryName(application), Path.Combine(cwd, "0"), StringComparison.OrdinalIgnoreCase) ||
                             !File.Exists(application))
@@ -863,7 +865,7 @@ namespace OciraWindowsSandbox
                     WaitForSingleObject(pi.hProcess, INFINITE);
                     uint exitCode;
                     if (!GetExitCodeProcess(pi.hProcess, out exitCode)) return 1;
-                    return unchecked((int)exitCode);
+                    Console.Error.WriteLine("plugin exited " + exitCode); return unchecked((int)exitCode);
                 }
                 finally
                 {
