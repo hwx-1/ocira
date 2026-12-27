@@ -50,7 +50,7 @@ function validGateway(value: string): boolean {
 }
 
 // This is not a general HTTP proxy. Keep the verb and path surface in sync
-// with apps/mobile/src/lib/cloud-api.ts and remote-client.ts.
+// with packages/mobile-shared/src/network/cloud-api.ts and src/remote/remote-client.ts.
 function validRoute(gateway: string, target: string, method: string): boolean {
   if (typeof target !== 'string' || target.length > 8192 || !target.startsWith(gateway + '/v1/') ||
       /[\\\s#\x00-\x1f\x7f]/.test(target)) return false;

@@ -1,5 +1,8 @@
 packages:
   - "packages/*"
   - "apps/*"
-  # 移动端 RN 工程自带 npm 依赖与锁文件，不参与 pnpm workspace
-  - "!apps/mobile"
+  # Mobile projects use their own npm lockfiles. Harmony's renderer lives in web/.
+  - "!apps/ios"
+  - "!apps/android"
+  - "!apps/harmony"
+  - "!packages/mobile-shared"

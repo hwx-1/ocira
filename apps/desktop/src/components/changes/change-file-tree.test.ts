@@ -38,7 +38,7 @@ describe("buildChangeTree", () => {
   it("合并同名目录，目录优先且同层按名称排序", () => {
     const tree = buildChangeTree([
       change("apps/desktop/z.ts"),
-      change("apps/mobile/a.ts"),
+      change("apps/ios/a.ts"),
       change("apps/desktop/a.ts"),
       change("README.md"),
     ]);
@@ -51,13 +51,13 @@ describe("buildChangeTree", () => {
     const apps = findDir(tree, "apps");
     expect(apps.children.map((node) => `${node.kind}:${node.name}`)).toEqual([
       "dir:desktop",
-      "dir:mobile",
+      "dir:ios",
     ]);
 
     const desktop = findDir(tree, "apps/desktop");
     expect(desktop.children.map((node) => node.name)).toEqual(["a.ts", "z.ts"]);
-    expect(findDir(tree, "apps/mobile").children.map((node) => node.path)).toEqual([
-      "apps/mobile/a.ts",
+    expect(findDir(tree, "apps/ios").children.map((node) => node.path)).toEqual([
+      "apps/ios/a.ts",
     ]);
   });
 
@@ -123,7 +123,7 @@ describe("flattenChangeTree / allDirPaths", () => {
   const tree = buildChangeTree([
     change("apps/desktop/a.ts"),
     change("apps/desktop/components/b.tsx"),
-    change("apps/mobile/c.ts"),
+    change("apps/ios/c.ts"),
   ]);
 
   it("折叠目录时保留目录行但不展开后代，并计算正确深度", () => {
@@ -132,8 +132,8 @@ describe("flattenChangeTree / allDirPaths", () => {
     expect(rows.map(({ node, depth }) => [node.path, depth])).toEqual([
       ["apps", 0],
       ["apps/desktop", 1],
-      ["apps/mobile", 1],
-      ["apps/mobile/c.ts", 2],
+      ["apps/ios", 1],
+      ["apps/ios/c.ts", 2],
     ]);
 
     expect(flattenChangeTree(tree, new Set(["apps"])).map(({ node }) => node.path)).toEqual([
@@ -147,7 +147,7 @@ describe("flattenChangeTree / allDirPaths", () => {
       "apps",
       "apps/desktop",
       "apps/desktop/components",
-      "apps/mobile",
+      "apps/ios",
     ]);
   });
 });

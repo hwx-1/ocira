@@ -13,7 +13,7 @@
 |  ├─ [Web 旗舰端] Next.js 15 + Tailwind + shadcn/ui (官网门面 / 纯对话工作台)             |
 |  ├─ [终端 CLI]   Ink 5 (React for CLI) -> 开发者本地终端 TUI 交互与 Y/N 快捷键审批      |
 |  ├─ [桌面外壳]   Tauri 2 (Rust Core) -> 系统托盘常驻 + Sidecar 守护 + 原生安装包分发   |
-|  └─ [手机端]     React Native (Expo) -> 云端对话 + 远程操作桌面端（iOS 已落地）        |
+|  └─ [手机端]     iOS / Android / HarmonyOS NEXT -> 云端对话 + 远程操作桌面端        |
 +==========================================|===========================================+
                                            | 全双工 JSON-RPC 2.0 over WebSocket
                                            v
@@ -111,4 +111,4 @@
 * **合规与分发**：完成企业主体认证、算法备案与大模型登记材料申报，接入苹果与微软代码签名证书实现自动热更新（Tauri Updater）。
 
 ### Phase 4：全平台原生移动端（规模化扩张）
-* **Flutter-OH 原生客户端**：基于共享的 `protocol-sdk` 契约，封装 iOS / Android / 纯血鸿蒙（HarmonyOS NEXT）原生对话端，三端共用同一账号与额度。
+* **移动客户端** 分为 iOS、Android 与 HarmonyOS NEXT 三个独立工程，通过 `packages/mobile-shared` 复用页面和状态，使用同一套账号、额度与 `protocol-sdk` 契约。

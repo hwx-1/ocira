@@ -1,26 +1,26 @@
 import React, { Children, createContext, useContext, useEffect, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { Pressable, View, Text } from "react-native-web";
 import type { TextStyle, ViewStyle } from "react-native";
-import TabLayout from "../../../mobile/app/(tabs)/_layout";
-import Chat from "../../../mobile/app/(tabs)/index";
-import Groups from "../../../mobile/app/(tabs)/groups";
-import GroupRoom from "../../../mobile/app/group/[id]";
-import Tasks from "../../../mobile/app/(tabs)/tasks";
-import Settings from "../../../mobile/app/(tabs)/settings";
-import Terminals from "../../../mobile/app/(tabs)/terminals";
-import History from "../../../mobile/app/chats";
-import Computer from "../../../mobile/app/computer";
-import Login from "../../../mobile/app/login";
-import Memories from "../../../mobile/app/memories";
-import Pair from "../../../mobile/app/pair";
-import CloudTask from "../../../mobile/app/cloud-task/[deviceId]/[taskId]";
-import Task from "../../../mobile/app/task/[id]";
-import Terminal from "../../../mobile/app/terminal/[id]";
-import { useSession } from "../../../mobile/src/state/session";
+import TabLayout from "@shared/app/(tabs)/_layout";
+import Chat from "@shared/app/(tabs)/index";
+import Groups from "@shared/app/(tabs)/groups";
+import GroupRoom from "@shared/app/group/[id]";
+import Tasks from "@shared/app/(tabs)/tasks";
+import Settings from "@shared/app/(tabs)/settings";
+import Terminals from "@shared/app/(tabs)/terminals";
+import History from "@shared/app/chats";
+import Computer from "@shared/app/computer";
+import Login from "@shared/app/login";
+import Memories from "@shared/app/memories";
+import Pair from "@shared/app/pair";
+import CloudTask from "@shared/app/cloud-task/[deviceId]/[taskId]";
+import Task from "@shared/app/task/[id]";
+import Terminal from "@shared/app/terminal/[id]";
+import { useSession } from "@/state/session";
 import { invoke, listen } from "./bridge";
 import { Keyboard, useKeyboardVisible } from "./native";
 
-// Files stay owned by apps/mobile. Paths and ids are kept in memory; neither
+// Files stay owned by packages/mobile-shared. Paths and ids are kept in memory; neither
 // a task id nor any pairing state belongs in a rawfile URL.
 const tabs = { index: Chat, tasks: Tasks, groups: Groups, settings: Settings, terminals: Terminals };
 const pages = {

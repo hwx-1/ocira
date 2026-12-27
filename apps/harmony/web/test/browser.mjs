@@ -416,7 +416,11 @@ test("desktop decisions, permission changes and lost connectivity close a pendin
     }
     if (update === "accepted") await text(page, "已接受").waitFor();
     else if (update === "revoked") await page.getByText(/允许手机验收 Bot 结果/).waitFor();
-    else await page.getByText(/桌面端当前离线/).waitFor();
+    else {
+      // Disconnection clears the remote snapshot, including the pending receipt.
+      await text(page, "任务不存在或尚未同步").waitFor();
+      assert.equal(await page.getByLabel("接受结果", { exact: true }).count(), 0);
+    }
     assert.deepEqual(await reviewOperations(page), []);
   }
 });
@@ -631,8 +635,11 @@ test("groups tab, member search, mentions and returning to a filtered list work 
     return copy >= 0 && window.calls.slice(copy + 1).some(c => c.method === "haptic");
   });
   assert.equal(await text(page, "复制失败，请长按选择文字").count(), 0);
-  await page.getByLabel("群成员与规范").tap();
-  await text(page, "发布前检查小屏布局。").waitFor();
+  await page.getByLabel("查看群资料").tap();
+  const members = page.getByRole("dialog");
+  await text(members, "群成员（3）").waitFor();
+  await text(members, "工程师").waitFor();
+  await text(members, "总控").waitFor();
   await back(page);
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   await page.getByLabel("提及成员").tap();

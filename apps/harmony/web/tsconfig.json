@@ -1,18 +1,11 @@
 {
-  "extends": "../../mobile/tsconfig.json",
+  "extends": "../../../packages/mobile-shared/tsconfig.json",
   "compilerOptions": {
     "paths": {
-      "@/*": [
-        "../../mobile/src/*"
-      ],
-      "react-native": [
-        "../../mobile/node_modules/react-native/types_generated/index.d.ts"
-      ]
+      "@shared/*": ["../../../packages/mobile-shared/*"],
+      "@/*": ["./src/*", "../../../packages/mobile-shared/src/*"],
+      "react-native": ["../../../packages/mobile-shared/node_modules/react-native/types_generated/index.d.ts"]
     }
   },
-  "include": [
-    "src/**/*.ts",
-    "src/**/*.tsx",
-    "test/desktop.ts"
-  ]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "test/desktop.ts"]
 }

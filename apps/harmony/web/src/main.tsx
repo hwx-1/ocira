@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import RootLayout from "../../../mobile/app/_layout";
+import RootLayout from "@shared/app/_layout";
 import { fetch, RelaySocket } from "./transport";
 import "./app.css";
 

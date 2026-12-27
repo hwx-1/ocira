@@ -1,66 +1,89 @@
 // Static coverage, not a native build or a device test. See docs/mobile-parity.md.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkMetroSources } from "./metro-sources.mjs";
+import { checkMetroSources, sharedPrefix } from "./metro-sources.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = path => readFileSync(path, "utf8");
 const json = path => JSON.parse(read(path));
-const mobile = join(root, "apps/mobile");
+const shared = join(root, "packages/mobile-shared");
 const web = join(root, "apps/harmony/web");
-const sources = dir => readdirSync(join(mobile, dir), { recursive: true })
-  .filter(file => /\.[jt]sx?$/.test(file))
+const sources = (base, dir) => readdirSync(join(base, dir), { recursive: true })
+  .filter(file => /\.[jt]sx?$/.test(file) && !file.endsWith(".d.ts"))
   .map(file => dir + "/" + file.replaceAll("\\", "/")).sort();
-const routes = sources("app");
+const routes = sources(shared, "app");
 const layouts = routes.filter(file => file.endsWith("/_layout.tsx"));
-const components = sources("src/components");
-const shared = [...routes, ...components, ...sources("src/state")];
 const doc = read(join(root, "docs/mobile-parity.md"));
 const documented = [...doc.matchAll(/^\| [A-Z]\d\d \| `(app\/[^\x60]+)` \|/gm)].map(match => match[1]);
 assert.deepEqual(documented.sort(), routes, "Update the route matrix for the shared app");
-assert.equal(json(join(mobile, "package.json")).main, "expo-router/entry");
+
+const platforms = ["ios", "android"];
+for (const platform of platforms) {
+  const app = join(root, "apps", platform);
+  const config = json(join(app, "app.json")).expo;
+  assert.deepEqual(config.platforms, [platform]);
+  assert(config[platform] && !config[platform === "ios" ? "android" : "ios"]);
+  assert.equal(json(join(app, "package.json")).main, "expo-router/entry");
+  assert.deepEqual(sources(app, "app"), routes, platform + ": route mismatch");
+  for (const route of routes) {
+    const entry = read(join(app, route));
+    assert(entry.includes('"@shared/' + route.slice(0, -4) + '"'), platform + ": wrong screen " + route);
+  }
+}
 const entry = ["main.tsx", "router.tsx"].map(file => read(join(web, "src", file))).join("\n");
-const linked = [...entry.matchAll(/^import\s+\w+\s+from\s+["']\.\.\/\.\.\/\.\.\/mobile\/(app\/[^"']+)["']/gm)]
+const linked = [...entry.matchAll(/^import\s+\w+\s+from\s+["']@shared\/(app\/[^"']+)["']/gm)]
   .map(match => match[1] + ".tsx");
 assert.deepEqual(linked.sort(), routes, "Harmony must import all and only the shared routes");
-console.log(`Routes: ${routes.length - layouts.length} screens, ${layouts.length} layouts. Source inventory only.`);
+console.log(`Routes: ${routes.length - layouts.length} screens, ${layouts.length} layouts on iOS, Android and Harmony.`);
 
 const dir = process.argv[2];
 if (!dir) {
   console.log("No export directory: skipped Metro and Harmony bundle coverage.");
 } else {
-  // Use Metro's own manifest rather than choosing a stale .map left by a prior export.
-  const inventory = new Set(shared);
-  for (const platform of ["ios", "android"]) {
+  const inventory = new Set([...routes, ...sources(shared, "src").filter(file => file.endsWith(".tsx"))]);
+  // The two Metro builds and the offline renderer must use the same business
+  // modules. Type-only and unused modules need not be in the runtime bundle.
+  const maps = new Map();
+  for (const platform of platforms) {
     const base = join(dir, platform);
     const bundle = json(join(base, "metadata.json")).fileMetadata[platform].bundle;
     const map = json(join(base, bundle + ".map"));
-    // Take the iOS bundle (not every file on disk) as the contract for runtime
-    // business logic. Type-only files and platform-specific helpers may be absent.
-    if (platform === "ios") {
-      for (const name of map.sources) {
-        if (/^\/src\/lib\/.*\.[jt]sx?$/.test(name) && !/\.(ios|native)\.[jt]sx?$/.test(name)) {
-          inventory.add(name.slice(1));
-        }
+    maps.set(platform, map);
+    for (const name of map.sources) {
+      if (name.startsWith(sharedPrefix + "src/") && name !== sharedPrefix + "src/notifications/expo-push.ts") {
+        inventory.add(name.slice(sharedPrefix.length));
       }
     }
-    checkMetroSources(mobile, platform, inventory, map);
-    console.log(platform + ": " + inventory.size + " shared modules in Metro map.");
   }
+  for (const [platform, map] of maps) {
+    const local = sources(join(root, "apps", platform), "src");
+    checkMetroSources(root, platform, new Set([...inventory, ...local, "src/notifications/expo-push.ts"]), map);
+    console.log(platform + ": checked route entries, " + local.length + " platform modules and shared sources.");
+  }
+
   const meta = json(join(dir, "harmony.json"));
   const app = Object.values(meta.outputs).find(output => output.entryPoint === "src/main.tsx");
   assert(app, "Missing Harmony app entry");
-  for (const file of inventory) {
-    const name = "../../mobile/" + file;
-    assert(app.inputs[name]?.bytesInOutput > 0, "Harmony: missing " + file);
-    assert(meta.inputs[name].bytes === readFileSync(join(mobile, file)).length, "Harmony: stale " + file);
+  const prefix = "../" + sharedPrefix;
+  for (const file of [...inventory, "src/notifications/push-platform.ts"]) {
+    const local = existsSync(join(web, file));
+    const name = local ? file : prefix + file;
+    // esbuild folds the tab layout's pure re-export into AppTabs.
+    if (file === "app/(tabs)/_layout.tsx") {
+      assert(meta.inputs[name]?.imports.some(i => i.path === prefix + "src/navigation/AppTabs.tsx"));
+    } else {
+      assert(app.inputs[name]?.bytesInOutput > 0, "Harmony: missing " + file);
+    }
+    assert.equal(meta.inputs[name].bytes, readFileSync(join(local ? web : shared, file)).length, "Harmony: stale " + file);
   }
-  // No Expo/RN native package should leak into the ArkWeb bundle.
   const adapters = new Set();
   for (const [file, source] of Object.entries(meta.inputs)) {
-    if (!file.startsWith("../../mobile/")) continue;
+    assert(!file.startsWith(prefix + "node_modules/") && !file.startsWith(prefix + "src/notifications/expo-push"),
+      "Harmony: unexpected dependency " + file);
+    assert(!/^(?:\.\.\/)+(?:apps\/)?(?:ios|android)\//.test(file), "Harmony: foreign app " + file);
+    if (!file.startsWith(prefix)) continue;
     for (const { original, path } of source.imports) {
       if (!/^(?:expo[-/]|react-native(?:-|$)|@react-native-|lucide-react-native$)/.test(original)) continue;
       const expected = original === "lucide-react-native" ? "node_modules/lucide-react/" : "src/";
@@ -69,6 +92,5 @@ if (!dir) {
     }
   }
   assert(adapters.size, "Missing Harmony import details");
-  console.log(`Harmony: ${inventory.size} shared modules in JS output, ${adapters.size} mapped import names.`);
-  console.log(`Checked ${components.length} components. No device behavior or native permissions checked.`);
+  console.log(`Harmony: checked ${inventory.size} shared paths and ${adapters.size} mapped import names.`);
 }

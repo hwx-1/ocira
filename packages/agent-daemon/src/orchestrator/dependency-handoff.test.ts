@@ -83,7 +83,7 @@ describe("verification requires observed evidence", () => {
     for (const ok of [
       "MYAGENT_HOME=/tmp/t pnpm --filter @myagent/daemon exec vitest run src/foo.test.ts",
       "pnpm --filter @myagent/desktop typecheck && pnpm --filter @myagent/desktop test",
-      "cd apps/mobile && npx tsc --noEmit && npx tsx --test src/lib/__tests__/task-timeline.test.ts",
+      "cd packages/mobile-shared && npx tsc --noEmit && npx tsx --test src/tasks/__tests__/task-timeline.test.ts",
       "node --test tests/smoke.test.mjs",
       "pnpm -C apps/desktop typecheck 2>&1"
     ]) {
@@ -94,7 +94,7 @@ describe("verification requires observed evidence", () => {
       "pnpm test; echo ok",
       "pnpm test | tail -n 20",
       "pnpm test && echo ok",
-      "cd apps/mobile && echo ok",
+      "cd packages/mobile-shared && echo ok",
       "pnpm test --help"
     ]) {
       expect(isValidationCommand(bad), bad).toBe(false);

@@ -19,7 +19,7 @@
 - [多 Agent 交付与组合验收](run-integration.md)：确认接口、候选边界、重跑验收和明确应用。
 - [交替评测](execution-eval.md)：固定样本、同机冷/热流程、仅评测数据的适用范围。
 - [桌面性能与回归](desktop-performance-diagnostics.md)：生产 manifest、浏览器模拟、真实模型和原生性能差异。
-- Android/iOS 共享 TypeScript 和鸿蒙 Web 容器可先跑非原生测试；鸿蒙浏览器脚本要先安装移动端依赖。iOS 不增加 GitHub Actions。真实移动端打包、系统权限、签名和通知另验。
+- 根目录运行 `pnpm mobile:setup`、`pnpm mobile:typecheck` 和 `pnpm mobile:test`。鸿蒙浏览器脚本使用 `apps/harmony/web` 的独立依赖。iOS 不增加 GitHub Actions。真实移动端打包、系统权限、签名和通知另验。
 
 ## 发布门槛
 

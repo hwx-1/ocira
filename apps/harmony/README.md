@@ -1,8 +1,8 @@
 # Ocira · HarmonyOS NEXT
 
-这是独立的 **HarmonyOS Stage / HAP** 工程，包名 `com.ocira.harmony`，最低 API 18（HarmonyOS 5.1）。不用 APK、兼容层或远程托管页面。界面不是逐屏重写的 ArkUI：应用将 [移动端的页面](../mobile/app)、状态、鉴权、加密和组件在构建时打包进 HAP，ArkWeb 在本地渲染，系统能力由 ArkTS 执行。
+这是独立的 **HarmonyOS Stage / HAP** 工程，包名 `com.ocira.harmony`，最低 API 18（HarmonyOS 5.1）。不用 APK、兼容层或远程托管页面。界面不是逐屏重写的 ArkUI：应用将 [共享页面](../../packages/mobile-shared/app)、状态、鉴权、加密和组件在构建时打包进 HAP，ArkWeb 在本地渲染，系统能力由 ArkTS 执行。
 
-为何不用直接替换 RN 的方式：当前 [Expo SDK 58](https://docs.expo.dev/versions/v58.0.0/) 使用 RN 0.88，而 [RNOH](https://www.npmjs.com/package/@react-native-oh/react-native-harmony) 与原生依赖需要逐版本适配，不能假设 iOS 的 Expo 相机、SecureStore、语音和路由原生实现可直接运行在 NEXT。这里的适配层让两个客户端继续使用相同的业务源码，并把平台差异留在独立目录。
+为何不用直接替换 RN 的方式：当前 [Expo SDK 58](https://docs.expo.dev/versions/v58.0.0/) 使用 RN 0.88，而 [RNOH](https://www.npmjs.com/package/@react-native-oh/react-native-harmony) 与原生依赖需要逐版本适配，不能假设 iOS 的 Expo 相机、SecureStore、语音和路由原生实现可直接运行在 NEXT。这里的适配层让三个客户端继续使用相同的业务源码，并把平台差异留在独立目录。
 
 ## 构建与安装
 
@@ -40,6 +40,8 @@
 
 ## 可选：鸿蒙离线推送
 
+[推送适配](web/src/notifications/push-platform.ts) 处理 Push Kit 令牌，[通知桥](web/src/notifications/adapter.ts) 处理系统通知和点击。
+
 1. 在 AppGallery Connect 为匹配包名和签名的应用[开通 Push Kit](https://developer.huawei.com/consumer/en/doc/harmonyos-guides-V14/push-config-setting-V14/)，按实际用途申请[工作提醒（WORK）分类权限](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/push-apply-right/)。在 `apps/harmony` 执行 `OCIRA_HARMONY_PUSH=1 npm --prefix web run build`，再构建并签名 HAP。默认构建只支持本地通知。
 2. 从华为 API Console 为同一项目创建仅供推送使用的[服务账号密钥](https://developer.huawei.com/consumer/en/doc/HarmonyOS-Guides/push-jwt-token/)。JSON 文件放在仓库外，仅允许运行桌面宿主的账号读取（macOS/Linux 建议 `chmod 600`）。**不要把私钥放进 HAP、前端环境变量、分发包或 Git。**
 3. 为实际启动桌面宿主的进程设置以下两个环境变量，重启宿主。只在终端导出变量不会影响已启动的桌面应用。
@@ -51,5 +53,5 @@
 ## 回归
 
 - `npm --prefix web test`：构建离线资源，使用真实 ArkTS 桥和客户端适配器、模拟 Kit 边界测试消息分片、存储安全、通知点击、权限相关错误、媒体、网络流与取消等。
-- `CHROMIUM_PATH=/path/to/chromium npm --prefix web run test:browser`：本地 Chromium 页面交互，使用模拟桥和测试数据，不接入真实账号。类型检查另需先在 `apps/mobile` 安装锁文件依赖，然后 `npm --prefix web run typecheck`。
+- `CHROMIUM_PATH=/path/to/chromium npm --prefix web run test:browser`：本地 Chromium 页面交互，使用模拟桥和测试数据，不接入真实账号。完整类型检查可从仓库根目录运行 `pnpm harmony:setup` 与 `pnpm harmony:typecheck`，只需本端和共享层的开发依赖。
 - [逐页核验清单](../../docs/mobile-parity.md) 汇总了功能映射和真机测试步骤。Node/浏览器测试、HAP 编译、签名安装和真机端到端验证是不同结果，不能相互替代。请特别验证安全区、键盘、系统返回、冷启动通知、离线语音包、相册与扫码权限、证书校验、后台/重连和真实桌面的配对及终端输入。

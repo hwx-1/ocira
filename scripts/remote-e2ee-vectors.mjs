@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sdk = await import(pathToFileURL(path.join(ROOT, "packages/protocol-sdk/dist/index.js")).href);
-const { x25519 } = await import(pathToFileURL(path.join(ROOT, "apps/mobile/node_modules/@noble/curves/ed25519.js")).href);
+const { x25519 } = await import(pathToFileURL(path.join(ROOT, "packages/mobile-shared/node_modules/@noble/curves/ed25519.js")).href);
 
 const {
   REMOTE_E2EE_INFO_LABEL,

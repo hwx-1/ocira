@@ -2,7 +2,7 @@
 // pipe. The mobile session, host handshake, JSON-RPC dispatcher and events are real.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { ClientSession, frameEnvelope, parseFrameEnvelope, setRemoteRandomSource } from "../../../apps/mobile/src/lib/e2ee.ts";
+import { ClientSession, frameEnvelope, parseFrameEnvelope, setRemoteRandomSource } from "../../mobile-shared/src/remote/e2ee.ts";
 import { loadOrCreateHostKey } from "../src/system/remote-e2ee.ts";
 import { remoteManager as host } from "../src/system/remote.ts";
 

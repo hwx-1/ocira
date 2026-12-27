@@ -86,7 +86,7 @@ Mac 在苹果菜单 → 关于本机查看芯片或处理器。Windows 在设置
 3. 点「生成配对码」。在手机「设置 → 已配对设备」扫码，或粘贴完整的配对链接。配对码默认 5 分钟有效且只能用一次。不要把二维码或链接发到群聊或问题单。
 4. 从「任务」页选择在线电脑，展开项目查看最近对话、任务和待审批项。终端默认以查看为起点，输入需要另外取得输入权；当前的电脑操控功能只支持 macOS 宿主，还需要系统权限与人工授权。
 
-**电脑不在线时**仍可查看已同步的云端历史，但不能从历史页发送命令、审批或应用变更。升级后看不到旧设备时，点「重新验证配对」；无法验证归属的配对会保留但不展示。[配对迁移与设备切换](./apps/mobile/PAIRING.md)
+**电脑不在线时**仍可查看已同步的云端历史，但不能从历史页发送命令、审批或应用变更。升级后看不到旧设备时，点「重新验证配对」；无法验证归属的配对会保留但不展示。[配对迁移与设备切换](./packages/mobile-shared/PAIRING.md)
 
 本地通知依赖应用与连接状态。进程被系统回收后能否收到提醒，还要看 APNs、FCM 或华为 Push Kit 的配置和真机验证结果。
 
@@ -96,11 +96,11 @@ Mac 在苹果菜单 → 关于本机查看芯片或处理器。Windows 在设置
 | --- | --- | --- |
 | macOS / Windows | Tauri 2 + React；本机执行引擎、编辑器、终端、Git 与 Bot 协作 | [桌面发布页](https://github.com/hwx-1/ocira/releases)。macOS 按芯片提供 Apple Silicon 与 Intel 安装包；Windows 为 x64 安装向导 |
 | Web | Next.js；账号、云端会话、历史及配对后的远程操作 | [工作台源码](./apps/web/src/app/app) · [远程入口](./apps/web/src/app/remote) |
-| iOS | Expo / React Native；共享页面与业务状态 | [Xcode 构建与签名](./apps/mobile/IOS.md) |
-| Android | Expo / React Native；系统选择器、原生文档读取与通知渠道 | [开发包、内测 APK 与商店 AAB](./apps/mobile/ANDROID.md) |
+| iOS | Expo / React Native；共享页面与业务状态 | [Xcode 构建与签名](./apps/ios/README.md) |
+| Android | Expo / React Native；系统选择器、原生文档读取与通知渠道 | [开发包、内测 APK 与商店 AAB](./apps/android/README.md) |
 | HarmonyOS NEXT | Stage 工程；ArkWeb 渲染 HAP 内的离线资源，ArkTS 接入系统能力 | [DevEco 构建与签名](./apps/harmony/README.md) |
 
-移动端以源码和各平台构建说明为准，桌面 Release 不包含手机安装包。三端共用 12 个业务页面与 2 个布局；原生权限、输入法、推送和后台恢复仍需分平台验收。鸿蒙版不依赖 APK 或远程托管页面。[移动端逐页验收清单](./docs/mobile-parity.md)
+移动端以源码和各平台构建说明为准，桌面 Release 不包含手机安装包。三端共用 14 个业务页面与 2 个布局；原生权限、输入法、推送和后台恢复仍需分平台验收。鸿蒙版不依赖 APK 或远程托管页面。[移动端逐页验收清单](./docs/mobile-parity.md)
 
 ## 架构与数据边界
 
@@ -213,37 +213,17 @@ pnpm --filter @myagent/web dev
 
 ### 移动端开发
 
-移动端不共用根目录的 pnpm 依赖。切换到 Node.js 24 后，按平台使用对应的 npm 锁文件。
+使用 Node.js 24，在仓库根目录选择一个平台。安装命令会按各自的 npm 锁文件准备目标应用和[共享代码](./packages/mobile-shared/README.md)，无需安装其他客户端。
 
-<details>
-<summary>iOS 与 Android：共享页面，分别生成原生工程</summary>
+| 平台 | 首次安装 | 开发入口 | 本地验证 |
+| --- | --- | --- | --- |
+| [iOS](./apps/ios/README.md) | `pnpm ios:setup` | `pnpm ios:dev` 启动模拟器，`pnpm ios:device` 选择真机 | `pnpm ios:verify`、`pnpm ios:export` |
+| [Android](./apps/android/README.md) | `pnpm android:setup` | `pnpm android:dev` 启动模拟器，`pnpm android:device` 选择真机 | `pnpm android:verify`、`pnpm android:export` |
+| [HarmonyOS NEXT](./apps/harmony/README.md) | `pnpm harmony:setup` | `pnpm harmony:build` 生成离线资源，用 DevEco Studio 打开 `apps/harmony` | `pnpm harmony:typecheck`、`pnpm harmony:test` |
 
-```sh
-cd apps/mobile
-npm ci
-npm run typecheck
-npm test
-```
+iOS 需要 Xcode 与 CocoaPods，Android 需要 JDK 与 Android SDK。两个 Expo 工程各自生成原生目录，导出命令仅生成 JS、资源和本地源映射。Android 内测 APK 与商店 AAB 见 [EAS 配置](./apps/android/eas.json)。鸿蒙使用 Stage 工程构建 HAP。离线推送按平台分别配置 APNs、FCM 或华为 Push Kit。
 
-- **iOS**：在准备好 Xcode 和 CocoaPods 的 macOS 上运行 `npm run ios`；签名真机用 `npm run ios:device`。离线推送需配置 APNs 并在构建时设置 `OCIRA_IOS_APNS=1`。
-- **Android**：按 [Android 工具链](./apps/mobile/ANDROID.md) 配置 JDK 与 SDK，运行 `npm run android:verify` 检查原生配置，再用 `npm run android:device` 启动。文档流读取测试在生成的 `android/` 下执行 `./gradlew :ocira-documents:testDebugUnitTest`。离线推送需配置 Firebase、FCM 和匹配的 EAS 项目。
-- `npm run android:export` 只导出应用代码和资源。需要 APK 时参阅 [EAS 构建配置](./apps/mobile/eas.json)；不要把调试签名用于正式发布，也不要用 Expo Go 代替原生权限验收。
-
-</details>
-
-<details>
-<summary>HarmonyOS NEXT：构建离线页面和 Stage 应用</summary>
-
-```sh
-cd apps/harmony/web
-npm ci
-npm run typecheck
-npm test
-```
-
-`npm test` 会先构建 HAP 所需的离线资源。已准备 Chromium 时，可设置 `CHROMIUM_PATH` 后运行 `npm run test:browser`。用 DevEco Studio 打开 `apps/harmony`，准备 HarmonyOS 6.0.1 SDK（编译 API 21，最低 API 18），同步后构建 HAP。真机安装前使用匹配的证书和 Profile 签名。需要离线推送时，按[鸿蒙构建说明](./apps/harmony/README.md)启用 Push Kit 并配置服务端凭据。
-
-</details>
+只启动 Metro 时使用 `pnpm ios:start` 或 `pnpm android:start`，原 `pnpm mobile:start` 默认启动 iOS。改动共享页面后可运行 `pnpm mobile:setup`、`pnpm mobile:typecheck` 和 `pnpm mobile:test`，再按[逐页清单](./docs/mobile-parity.md)比对三端产物。
 
 手机端选中文档后，请确认预览中有正文。移动端对可读文本做限量预览，Office、PDF 等二进制文件可能只有名称与元信息。需要提取正文或生成可保存文件时，优先使用桌面端。
 
@@ -269,9 +249,12 @@ npm test
 | [packages/agent-daemon](./packages/agent-daemon) | 模型路由、任务编排、审批、文件、Git、终端、文档与本机持久化 |
 | [packages/protocol-sdk](./packages/protocol-sdk) | 客户端和引擎共用的 RPC、事件、设置与类型约束 |
 | [apps/cloud-relay](./apps/cloud-relay) · [apps/web](./apps/web) | 账号、模型网关、云端历史、中继和浏览器工作台 |
-| [apps/mobile](./apps/mobile) · [apps/harmony](./apps/harmony) | 共享移动页面、iOS / Android 原生接入与鸿蒙适配 |
+| [apps/ios](./apps/ios) | Expo Router 入口、iOS 导航与界面、APNs、Xcode 检查 |
+| [apps/android](./apps/android) | Android 应用配置、原生文档模块、通知渠道与 FCM |
+| [apps/harmony](./apps/harmony) | Stage 工程、ArkTS 系统桥、ArkWeb 与 Push Kit |
+| [packages/mobile-shared](./packages/mobile-shared) | 共用页面、组件、状态、网关和设备通信 |
 
-在根目录按改动范围选择检查。前两条覆盖 pnpm 工作区，移动端另跑上面的 npm 检查。
+在根目录按改动范围选择检查。前两条覆盖 pnpm 工作区，移动端另跑上面的平台检查。
 
 ```sh
 pnpm typecheck
@@ -287,4 +270,4 @@ node scripts/diagnostics/mobile-parity.mjs
 
 ## 许可
 
-仓库根目录尚未声明统一的项目许可证。第三方内容遵循各自的许可，例如 [Expo 许可声明](./apps/mobile/LICENSE) 和 [Noto Sans SC 字体许可](./apps/desktop/src-tauri/notices/NotoSansSC-OFL.txt)。这些声明不代表整个仓库采用同一许可证。
+仓库根目录尚未声明统一的项目许可证。第三方内容遵循各自的许可，例如 [Expo 许可声明](./packages/mobile-shared/LICENSE) 和 [Noto Sans SC 字体许可](./apps/desktop/src-tauri/notices/NotoSansSC-OFL.txt)。这些声明不代表整个仓库采用同一许可证。

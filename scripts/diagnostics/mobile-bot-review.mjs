@@ -42,8 +42,8 @@ async function mobileClient(dir) {
   const outfile = path.join(dir, "mobile.mjs");
   buildSync({
     stdin: {
-      contents: 'export * from "./remote-client"; export * from "./remote-snapshots"; export * from "./bot-review";',
-      resolveDir: path.join(root, "apps/mobile/src/lib")
+      contents: 'export * from "./remote/remote-client"; export * from "./remote/remote-snapshots"; export * from "./tasks/bot-review";',
+      resolveDir: path.join(root, "packages/mobile-shared/src")
     },
     platform: "node", bundle: true, format: "esm", outfile, alias: { "expo-crypto": random }
   });
@@ -263,10 +263,20 @@ for (const moved of [false, true]) {
       assert.equal(mobile.reviewPullUrl(before.pullRequest), "https://github.com/acme/fixture/pull/5");
       assert.equal(before.pullRequest.headSha, pr.sha);
       await assert.rejects(review(before.attemptId, "accepted"), /验收/);
-      let invalidated = false;
-      phone.onEvent(event => { if (event.type === "remote.rows_changed") invalidated = true; });
-      await settings({ allowBotReview: true });
-      await waitFor("permission change", () => invalidated);
+      // Permission changes replace the host stream. Wait for the authenticated
+      // replacement instead of reading from the previous session's snapshot.
+      const changePermissions = async patch => {
+        let reconnected = false;
+        const unsubscribe = phone.onState(state => { if (state === "connected") reconnected = true; });
+        try {
+          await settings(patch);
+          await waitFor("permission handshake", () => reconnected && phone.connected);
+          snapshots.clear();
+        } finally {
+          unsubscribe();
+        }
+      };
+      await changePermissions({ allowBotReview: true });
       const active = await receipt();
       assert.ok(active.canReview && !active.canFollowUp);
       mobile.validateReviewReply(active, "returned", await review(active.attemptId, "returned"));
@@ -280,7 +290,7 @@ for (const moved of [false, true]) {
       await start();
       await connect();
       assert.equal((await receipt()).state, "returned");
-      await settings({ allowDispatch: true });
+      await changePermissions({ allowDispatch: true });
       const send = () => phone.request("task.followUp", input);
       const both = await Promise.all([send(), send()]);
       assert.ok(both[0].instructionId);

@@ -114,7 +114,7 @@
 |  ├─ [Web]      Next.js 15 + React 19 + Tailwind + shadcn/ui  官网 + /app 纯对话工作台  |
 |  ├─ [CLI]      Ink 5 (React for CLI)  终端 TUI、Y/N 快捷审批、队列与认领命令           |
 |  ├─ [Desktop]  Tauri 2 (Rust) + Vite + Monaco  对话 / 任务 / 文件 / 编辑器 / 设置     |
-|  └─ [Mobile]   React Native (Expo)  云端对话 + 远程操作桌面端（Android / 鸿蒙后续）     |
+|  └─ [Mobile]   iOS / Android / HarmonyOS NEXT  云端对话 + 远程操作桌面端     |
 +==========================================|===========================================+
                                            | JSON-RPC 2.0（Request/Response + Event Stream）
                                            v
@@ -177,7 +177,7 @@ Web 浏览器 ──HTTPS Bearer accessToken──▶ ┌───────�
 | 端 | 能力 | 连接方式 |
 | :--- | :--- | :--- |
 | Web（`/app`） | 纯对话（对齐 ChatGPT 网页版） | 浏览器直连 cloud-relay |
-| 手机端（iOS） | 纯对话 | App 直连 cloud-relay |
+| 手机端（iOS / Android / 鸿蒙） | 纯对话 | App 直连 cloud-relay |
 | 桌面端 | 对话 + 读写本机文件 + 跑任务 + 审批 + 内置编辑器 | 本机引擎（stdio 零端口 / WS 9527） |
 | CLI | 终端内全功能（含队列认领、闪电审批） | 本机引擎 WS |
 
@@ -191,7 +191,10 @@ Web 浏览器 ──HTTPS Bearer accessToken──▶ ┌───────�
 | `apps/desktop` | 桌面外壳 + 内置 AI 编辑器 | Tauri 2 + Rust + Vite + Monaco | 完成 |
 | `apps/cli` | 终端原生交互界面 | Ink 5 + ws | 完成 |
 | `apps/cloud-relay` | 账号 + 计费 + AI 云网关 | Node.js + jose + Postgres（开发期内嵌 PGlite） | 完成（待生产部署） |
-| `apps/mobile` | 移动端（iOS）云端对话 + 远程操作 | React Native (Expo) + expo-router + lucide 矢量图标 | v0.1 落地 |
+| `apps/ios` | iOS 客户端 | React Native + Expo Router | 独立工程 |
+| `apps/android` | Android 客户端 | React Native + Expo Router + Kotlin | 独立工程 |
+| `apps/harmony` | HarmonyOS NEXT 客户端 | ArkTS + ArkWeb | 独立工程 |
+| `packages/mobile-shared` | 移动端会话和远程操作 | TypeScript + React | 三端共享 |
 
 ---
 
@@ -373,7 +376,7 @@ verification: [类型检查通过, 关键交互已验证, 无控制台错误]
 | :--- | :--- | :--- |
 | `auto-release-desktop.yml` | main 上桌面端、协议 SDK 或引擎变更 | 更新四处补丁版本号，用 PAT 原子推送版本提交和标签。提交消息含 `chore(release):` 时跳过自动升版 |
 | `release-desktop.yml` | `v*` 标签或手动触发 | 并行构建 Mac M 系列 ARM64、Mac Intel x64 和 Windows x64 三份安装包。全部验证通过后，由单个发布任务生成更新清单，发布步骤跨版本排队 |
-| `deploy.yml` | main 推送（忽略 docs / 桌面 / iOS / CLI / 引擎） | runner 上构建 → rsync 产物到服务器 → 重启 systemd（服务器不参与构建） |
+| `deploy.yml` | main 推送（忽略 docs / 桌面 / 移动端 / CLI / 引擎） | runner 上构建 → rsync 产物到服务器 → 重启 systemd（服务器不参与构建） |
 
 桌面端通过 `releases/latest/download/latest.json` 获取更新。`scripts/desktop-artifacts.mjs` 根据目标架构给安装包命名，分别收集两份 macOS `.app.tar.gz`、Windows 的 `-setup.exe` 和对应签名。更新清单包含 `darwin-aarch64`、`darwin-x86_64`、`windows-x86_64` 及对应的 `-app` 或 `-nsis` 条目。缺少任何安装包、更新包或签名会阻止发布。
 
@@ -392,8 +395,11 @@ my-agent-platform/
 │   ├── desktop/        Tauri 2 外壳 + Monaco 编辑器（src-tauri 为 Rust 侧）
 │   ├── cli/            Ink 5 终端界面
 │   ├── cloud-relay/    账号 + 计费 + AI 云网关（migrations/ 为唯一 schema 真源）
-│   └── mobile/         React Native 移动端（云端对话 + 远程操作）
+│   ├── ios/            iOS 应用与 Xcode 配置
+│   ├── android/        Android 应用、Gradle 配置和原生模块
+│   └── harmony/        HarmonyOS Stage 工程和离线 Web 渲染器
 ├── packages/
+│   ├── mobile-shared/  共享移动页面、业务状态与通信
 │   ├── protocol-sdk/   跨端契约唯一真源（rpc / model-pool / expert / dag / cloud / billing / auth）
 │   └── agent-daemon/   无头执行引擎（model-pool / orchestrator / sandbox / system / transport / db）
 ├── docs/               设计手册与 41 张全端截图
@@ -429,8 +435,10 @@ pnpm relay:smoke             # 账号 / 会话安全端到端冒烟
 pnpm --filter @myagent/cloud-relay smoke:billing   # 计费 34 项断言
 pnpm --filter @myagent/cloud-relay check:prod      # 上线预检（实测数据库连通与表结构）
 pnpm desktop:build           # 打包桌面端（含 sidecar 编译）
-pnpm mobile:start            # 移动端 Expo 开发服务器（apps/mobile 需先 npm install）
-pnpm mobile:ios              # 构建并运行 iOS 模拟器
+pnpm ios:setup && pnpm ios:dev             # iOS 模拟器
+pnpm android:setup && pnpm android:dev     # Android 模拟器
+pnpm harmony:setup && pnpm harmony:build   # 构建鸿蒙离线资源
+pnpm mobile:setup && pnpm mobile:typecheck && pnpm mobile:test  # 三端验证
 pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS LaunchAgent
 ```
 
@@ -476,7 +484,7 @@ pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS Launc
 
 | 方向 | 计划 |
 | :--- | :--- |
-| **全平台移动端** | 基于共享 `protocol-sdk` 契约，用 Flutter-OH 一套代码补齐 Android / 纯血鸿蒙，三端共用同一账号与额度 |
+| **全平台移动端** | 基于共享 `protocol-sdk` 契约，按[逐页清单](mobile-parity.md)分别验收 iOS、Android 与 HarmonyOS NEXT |
 | **跨机器共享队列** | 已落地基于 Postgres 租约与单调 fencing epoch 的跨宿主分布式队列（`/v1/queue/*` + `DistributedQueueWorker`），支持能力/工作区路由、自动续租、脑裂中止与超时故障转移 |
 | **云端执行（可选）** | 保留「本机执行」为默认；桌面离线时支持通过离线 E2EE 指令邮箱排队等待宿主恢复，或通过 `/v1/remote/cloud-tasks` 触发云端回退执行并统一写入 `cloud_tasks`，**平台 Key 永不下发**原则不变 |
 | **多租户与团队协作** | 团队套餐下的成员 / 项目 / 专家共享与权限模型，审计日志导出 |
@@ -495,7 +503,7 @@ pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS Launc
 为确保从「个人本地调试」向「公网多租户商业化」演进时不推倒重写，所有开发必须遵守：
 
 1. **核壳分离**：模型池路由、DAG 编排、伪终端沙箱、文件 Diff、SQLite 审计全部在 `packages/agent-daemon`。严禁把业务逻辑耦合进 Web 页面、Tauri Rust 或 Ink UI。
-2. **协议契约唯一真源**：跨端消息体、专家配置 Schema、DAG 节点状态机、模型能力枚举统一在 `packages/protocol-sdk` 并用 zod 运行时校验。严禁在子包私造非标结构。**改协议必须同步更新 iOS 的 `Core/Models.swift` 与 `Core/AppModel.swift`。**
+2. **协议契约唯一真源**：跨端消息体、专家配置 Schema、DAG 节点状态机、模型能力枚举统一在 `packages/protocol-sdk` 并用 zod 运行时校验。严禁在子包私造非标结构。协议变动时同步核对 `packages/mobile-shared/src/lib` 中的客户端类型、各平台适配和兼容性测试。
 3. **模型路由抽象**：上层只通过能力标签或逻辑模型 ID 请求模型池；必须支持多通道加权轮询、连续失败 3 次熔断 60 秒、按 `fallbackIds` 自动降级。
 4. **物理级权限隔离 + 人机协同**：专家按 `allowedTools` 白名单裁剪工具集（未授权工具对模型不可见）；写 / 删文件与非只读命令必须挂起审批。
 5. **双模环境切换**：`personal`（内网直连、零服务器成本）与 `commercial`（云账号 + 计费 + 云网关）共用同一套引擎与协议。

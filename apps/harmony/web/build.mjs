@@ -7,9 +7,12 @@ const root = dirname(fileURLToPath(import.meta.url));
 const outdir = join(root, "../entry/src/main/resources/rawfile/web");
 const manifest = JSON.parse(await readFile(join(root, "../AppScope/app.json5"), "utf8"));
 // Resolve the shared sources against this lockfile, even if Metro's native
-// dependencies also exist in apps/mobile/node_modules. Never bundle two Reacts.
+// dependencies also exist in packages/mobile-shared/node_modules. Never bundle two Reacts.
 const alias = {
-  "@": "../../mobile/src",
+  "@shared": "../../../packages/mobile-shared",
+  "@/notifications/push-platform": "./src/notifications/push-platform.ts",
+  "@/theme/mono-font": "./src/theme/mono-font.ts",
+  "@": "../../../packages/mobile-shared/src",
   "react": "./node_modules/react",
   "react-dom": "./node_modules/react-dom",
   "@noble/ciphers": "./node_modules/@noble/ciphers",
@@ -27,7 +30,7 @@ const alias = {
   "expo-document-picker": "./src/media.tsx",
   "expo-image-picker": "./src/media.tsx",
   "expo-speech-recognition": "./src/media.tsx",
-  "expo-notifications": "./src/notifications.ts",
+  "expo-notifications": "./src/notifications/adapter.ts",
   "expo-status-bar": "./src/device.ts",
   "expo-clipboard": "./src/device.ts",
   "expo-constants": "./src/device.ts",
@@ -42,8 +45,6 @@ const result = await build({
   entryPoints: { app: "src/main.tsx" },
   outdir,
   alias,
-  // Resolve Harmony-only presentation shims without changing Metro's platform resolution.
-  resolveExtensions: [".harmony.ts", ".tsx", ".ts", ".jsx", ".js", ".json"],
   bundle: true,
   format: "iife",
   platform: "browser",

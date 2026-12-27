@@ -16,7 +16,7 @@ await import(pathToFileURL(daemonRequire.resolve("tsx")).href);
 const host = await import("../../packages/agent-daemon/src/system/remote-e2ee.ts");
 const require = createRequire(import.meta.url);
 const web = require("../../apps/web/src/lib/remote-e2ee.ts");
-const mobile = require("../../apps/mobile/src/lib/e2ee.ts");
+const mobile = require("../../packages/mobile-shared/src/remote/e2ee.ts");
 
 const fixture = readFileSync(new URL("../remote-e2ee-vectors.json", import.meta.url), "utf8");
 const original = JSON.parse(fixture);

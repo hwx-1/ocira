@@ -4,7 +4,7 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import {
   decodeCanonicalBase64, deriveSessionKeys, encodeBase64, encodeTranscript,
   frameEnvelope, openFrame, parseFrameEnvelope, sealFrame, type E2eeHello, type E2eeReady
-} from "../../../mobile/src/lib/e2ee";
+} from "../../../../packages/mobile-shared/src/remote/e2ee";
 
 const reviewMode = (window as { reviewMode?: "allowed" | "readonly" | "stale" }).reviewMode;
 const review = {
@@ -31,9 +31,9 @@ const replies = {
   "project.list": [{ name: "fixture-project", path: "/demo/project" }, { name: "fixture-other", path: "/demo/other" }],
   "approval.list": [], "models.snapshot": {},
   "group.list": [
-    { id: "mobile", name: "移动端体验", projectPath: "/demo/Ocira", memberIds: ["design", "product", "dev"],
-      coordinatorBotId: "product", groupSoul: "发布前检查小屏布局。", updatedAt: Date.now() },
-    { id: "docs", name: "文档协作", projectPath: "/demo/Docs", memberIds: ["writer", "product"], updatedAt: Date.now() - 2400000 }
+    { id: "mobile", name: "移动端体验", projectName: "Ocira", memberIds: ["design", "product", "dev"],
+      coordinatorBotId: "product", updatedAt: Date.now() },
+    { id: "docs", name: "文档协作", projectName: "Docs", memberIds: ["writer", "product"], updatedAt: Date.now() - 2400000 }
   ],
   "bot.list": [
     { id: "design", name: "设计师", avatar: "sparkles", enabled: true }, { id: "product", name: "产品经理", avatar: "rabbit-3d", enabled: true },
@@ -44,6 +44,8 @@ const replies = {
     { id: 2, sender: "bot", botId: "design", kind: "text", content: "在 320 像素宽的屏幕上，登录按钮和协议链接都可以直接看到。", createdAt: Date.now() - 40000 },
     { id: 3, sender: "bot", botId: "product", kind: "text", content: "再看一下键盘弹起时，验证码输入框会不会被遮住。", createdAt: Date.now() - 20000 }
   ].map(message => ({ ...message, groupId: "mobile", taskId: null, meta: null })) },
+  "group.gate.list": { gates: [] },
+  "group.send": { dispatches: [{ status: "dispatched" }] },
   "group.members": [{ botId: "dev", status: "running" }],
   "computer.remoteScreenshot": {
     width: 800, height: 600, logicalWidth: 400, logicalHeight: 300,
@@ -85,7 +87,8 @@ class Peer {
       type: "e2ee_ready", v: 2, desktopPublicKeyB64, desktopNonceB64: encodeBase64(desktopNonce),
       clientNonceB64: hello.clientNonceB64, selection: { framing: 2, payloadKinds: ["text"] },
       hostProtocolVersion: 2, minClientProtocolVersion: 2, context: hello.context,
-      capabilities: ["remote.e2ee.v2", "terminal.mirror.v1", "remote.computer.v1", ...(reviewMode ? ["remote.task-review.v1", "remote.tasks.snapshot.v1"] : [])]
+      capabilities: ["remote.e2ee.v2", "terminal.mirror.v1", "remote.computer.v1",
+        "remote.groups.read.v1", "remote.groups.send.v1", ...(reviewMode ? ["remote.task-review.v1", "remote.tasks.snapshot.v1"] : [])]
     };
     const transcript = encodeTranscript({ hello, ready, clientPublicKey, clientNonce, desktopPublicKey, desktopNonce });
     this.keys = deriveSessionKeys({

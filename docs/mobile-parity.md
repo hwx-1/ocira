@@ -1,10 +1,10 @@
 # Ocira 移动端对齐与验收
 
-基线为 `3be8c64` 的 [iOS 客户端](../apps/mobile/IOS.md)，不是桌面端或设计稿。[Android](../apps/mobile/ANDROID.md) 直接使用 [Expo Router 页面](../apps/mobile/app)；HarmonyOS NEXT 使用 [Stage 工程](../apps/harmony/README.md)，随 HAP 打包同一批页面、状态和业务代码，经 ArkWeb 渲染并调用 ArkTS 系统能力。不是把 APK 改名，也不是把每个页面改写为 ArkUI。画面、生命周期和权限行为仍要分别验证。
+[iOS](../apps/ios/README.md) 和 [Android](../apps/android/README.md) 分别在自己的 Expo 工程注册[共享页面](../packages/mobile-shared/app)。[HarmonyOS NEXT](../apps/harmony/README.md) 将同一批页面打包到 HAP 的本地资源，通过 ArkWeb 渲染，系统能力由 ArkTS 执行。三端各自维护构建配置、系统能力和测试。
 
 ## 路由清单
 
-相对路径基于 `apps/mobile`。**待验**指该平台安装后的整条路径尚未实测；打包成功、组件存在或模拟桥接测试均不能改成「通过」。入口包括 14 个页面和 2 个布局。字母编号对应下方回归步骤。
+相对路径基于 `packages/mobile-shared`。**待验**指该平台安装后的整条路径尚未实测；打包成功、组件存在或模拟桥接测试均不能改成「通过」。入口包括 14 个页面和 2 个布局。字母编号对应下方回归步骤。
 
 | 编号 | 共享源码 | 入口与关键结果 | Android 真机 | NEXT 真机 |
 | --- | --- | --- | --- | --- |
@@ -31,7 +31,7 @@
 
 ### A · 启动与导航
 
-- **A01** 清除测试会话后打开受限入口，不能提前展示上一账号内容。登录或冷启动恢复后才加载三行手写 `welcome / to / orica`，约 1.98 秒；切后台暂停，回前台续播，续期不重播。检查直接跳过、减弱动态效果（约 0.7 秒静态）、加载超时（3 秒回退）、长时间未完成（6 秒退出）；迟到的加载回调不能遮住新页面。
+- **A01** 清除测试会话后打开受限入口，不能提前展示上一账号内容。登录或冷启动恢复后才加载三行手写 `welcome / to / ocira`，约 1.98 秒；切后台暂停，回前台续播，续期不重播。检查直接跳过、减弱动态效果（约 0.7 秒静态）、加载超时（3 秒回退）、长时间未完成（6 秒退出）；迟到的加载回调不能遮住新页面。
 - **A01** 分别测试前后台、进程被结束后点通知、需要先登录再定位三种情况。普通任务优先打开详情并保留审批 ID；远控审批进任务页；仅终端 ID 进终端；无效内容回到任务列表。一次点击只导航一次，补拉旧事件不重复通知。权限被拒后能去系统设置或关闭说明继续使用。
 - **A02** 四个标签切换后草稿和流式消息不串会话；无审批不显示标记，超过 99 显示 99+。按返回键或手势按层关闭面板、抽屉与详情。测试窄屏、大字号、深浅色、屏幕阅读器、安全区、键盘弹出与收起，按钮有可读名称，离线和错误不能只用颜色区分。
 - **A03** 输入无效邮箱、首次登录、全角数字、错误和正确的六位码。切到邮箱再回来，60 秒重发倒计时不重置；更换邮箱不复用旧票据。只展示当前服务器已配置的 OAuth 提供商，验证外部浏览器成功、取消、超时、返回后重试、条款和隐私链接。更换网关重新加载登录选项，旧服务的请求不得写入新会话。
@@ -70,7 +70,7 @@
 
 ## 系统能力与边界
 
-下表是接口对应关系，不是运行结论。NEXT 文件相对 `apps/harmony/web/src`，同名页面共用 `apps/mobile/src` 业务逻辑。
+下表是接口对应关系，不是运行结论。NEXT 文件相对 `apps/harmony/web/src`，同名页面共用 `packages/mobile-shared/src` 业务逻辑。
 
 | 能力 | Android / Expo | NEXT 适配入口 | 必须另验 |
 | --- | --- | --- | --- |
@@ -79,49 +79,41 @@
 | 网络与加密 | fetch、expo/fetch、WebSocket、expo-crypto、@noble | main.tsx、transport.ts、device.ts、@noble | HTTPS/WSS、证书、中文分片、取消、重连、随机源、无明文降级 |
 | 浏览器及系统操作 | expo-web-browser、Linking、Share、expo-clipboard、expo-haptics、expo-constants | device.ts、native.tsx | OAuth 往返、权限设置、分享取消、复制粘贴、震动与设备名 |
 | 扫码、拍照、选图、选文件、语音 | expo-camera、expo-image-picker、expo-document-picker、expo-speech-recognition | media.tsx | 系统权限、扫码返回、图片真实格式、语音服务、取消和大小上限 |
-| 本地通知及点击 | expo-notifications、任务通知渠道 | notifications.ts | 授权、后台存活时的任务/审批通知、冷启动点击和去重 |
+| 本地通知及点击 | expo-notifications、任务通知渠道 | notifications/adapter.ts | 授权、后台存活时的任务/审批通知、冷启动点击和去重 |
 | 离线远程推送 | 需 FCM、Expo 项目与匹配凭据，且桌面支持注册 | 需启用 Push Kit、配置匹配的签名与服务凭据并由桌面端注册，不使用 Expo Token | 不能用本地通知代替进程被终止后的离线推送验收 |
 
 ## 如何复核
 
-在仓库根目录执行。第一条无需安装依赖，只检查路由清单和静态导入。后续使用 Node 24 和两个子项目各自的 npm 锁文件。构建输出包含源码映射，只放临时目录，不提交、不随应用分发。
+在仓库根目录执行。第一条仅检查各端路由、共享页面和文档的一致性。完整检查使用 Node.js 24，安装共享层、iOS、Android、鸿蒙 Web 工程各自的锁文件。源映射只用于本地验证。
 
 ```sh
 set -e
 node scripts/diagnostics/mobile-parity.mjs
+pnpm mobile:setup
+pnpm mobile:typecheck
+pnpm mobile:test
 out="$(mktemp -d)"
-(
-  cd apps/mobile
-  npm ci
-  npm run typecheck
-  npm test
-  for os in ios android; do
-    npx expo export --platform "$os" --source-maps --output-dir "$out/$os"
-  done
-)
-(
-  cd apps/harmony/web
-  npm ci
-  npm run typecheck
-  OCIRA_HARMONY_METAFILE="$out/harmony.json" npm test
-)
+for os in ios android; do
+  (cd "apps/$os" && npx expo export --platform "$os" --source-maps --output-dir "$out/$os")
+done
+OCIRA_HARMONY_METAFILE="$out/harmony.json" pnpm harmony:build
 node scripts/diagnostics/mobile-parity.mjs "$out"
 ```
 
 ### 远控握手兼容性
 
-在仓库根目录和移动端安装依赖并构建协议 SDK 后，运行 `node --test scripts/diagnostics/remote-e2ee-vectors.test.mjs`。测试会先核对 v2 固定样例能否原样生成，再用 SDK 当前公布的全部能力验证宿主、Web、移动端的握手和首帧。新增能力时保留原始样例，避免旧客户端的兼容性回归被覆盖。
+在仓库根目录和 `packages/mobile-shared` 安装依赖并构建协议 SDK 后，运行 `node --test scripts/diagnostics/remote-e2ee-vectors.test.mjs`。测试会先核对 v2 固定样例能否原样生成，再用 SDK 当前公布的全部能力验证宿主、Web、移动端的握手和首帧。新增能力时保留原始样例，避免旧客户端的兼容性回归被覆盖。
 
 运行 `node scripts/remote-e2ee-loopback.mjs` 可继续验证本机中继、引擎和 Web 客户端之间的配对、加密 RPC、终端输入授权、降级与重放拒绝。脚本使用临时账号和本机模拟模型，默认使用本机端口 9620、9530 和 9700。
 
 ### 手机验收与电脑重启
 
-在仓库根目录、移动端和鸿蒙 Web 端安装各自依赖并构建协议 SDK 后，运行 `node --test scripts/diagnostics/mobile-bot-review.mjs`。使用项目支持的 Node 版本和 Git。该测试启动仅监听本机的中继、模型和引擎，创建临时账号、仓库与 SQLite 数据库，使用实际移动端连接与快照代码。GitHub 请求由本地测试数据响应，不需要线上 Webhook、邮箱或模型凭据。
+在仓库根目录、`packages/mobile-shared` 和 `apps/harmony/web` 安装各自依赖并构建协议 SDK 后，运行 `node --test scripts/diagnostics/mobile-bot-review.mjs`。使用项目支持的 Node 版本和 Git。该测试启动仅监听本机的中继、模型和引擎，创建临时账号、仓库与 SQLite 数据库，使用实际移动端连接与快照代码。GitHub 请求由本地测试数据响应，不需要线上 Webhook、邮箱或模型凭据。
 
 两条路径都从失败检查开始，经过电脑审批、手机退回、重启引擎、重新连接、重复补充、再次审批。PR 保持原提交时可验收，提交变化时确认必须失败。测试结束前会核对数据库中恰好有两轮、只有一条接续指令、没有应用工作树的记录。
 
 ### 三端构建清单
 
-可用 `node --test scripts/diagnostics/mobile-parity.test.mjs` 验证匹配规则。对同扩展名的共享模块，按当前平台专用文件、`.native` 文件、通用文件的顺序在源码目录中选择预期实现，再逐字核对导出内容。例如 Android 应包含 `picked-document.android.ts`，iOS 使用 `picked-document.ts`。
+可用 `node --test scripts/diagnostics/mobile-parity.test.mjs` 验证匹配规则。iOS 和 Android 的路由入口及共享页面都要进入应用。对于 `src` 下的模块，先检查本平台同路径实现，再查共享实现。例如 Android 使用 `apps/android/src/media/picked-document.ts`，iOS 使用 `packages/mobile-shared/src/media/picked-document.ts`。各平台独立提供 `src/notifications/push-platform.ts`。
 
-带目录的复核再检查 Metro 源映射中的页面、布局、共享组件、状态文件及 iOS 引用的通用业务模块是否与当前源码一致，以及 NEXT 的 esbuild 输出清单中这些模块是否产出代码、原生依赖是否走适配层。应在同一份干净源码上连续执行，勿复用旧产物。它不能证明系统接口可用、页面像素一致或原生包可安装。发布前还需用 Android SDK 与 DevEco Studio 分别编译、签名、安装并执行上述回归。
+带目录的检查会逐字比对 Metro 源映射，检查鸿蒙 esbuild 清单中的模块、源码字节数与原生接口映射，并检查是否意外打入其他应用或共享层的测试依赖。发布前仍须用各平台工具链编译、签名、安装并执行真机回归。
