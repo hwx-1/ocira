@@ -30,22 +30,21 @@ import net from "node:net";
 import { spawnSync } from "node:child_process";
 const [secret,target,port] = process.argv.slice(2);
 const allowed = fn => { try { fn(); return true; } catch { return false; } };
-console.error("Diagnostic networking",Date.now());
 const network = await new Promise(resolve => {
   const socket = net.connect(Number(port),"127.0.0.1");
-  socket.setTimeout(7000, () => {console.error("Diagnostic connection timeout");socket.destroy();resolve("timeout")});
   socket.on("connect", () => {socket.end();resolve(true)});
-  socket.on("error", e => {console.error("Diagnostic net error",e.code);resolve(false)});
+  socket.on("error", () => resolve(false));
 });
-console.error("Diagnostic before spawn",Date.now());
-const attempt = spawnSync(process.execPath,["-e","process.exit(0)"],{timeout:5000});
-console.error("Diagnostic after spawn",Date.now(),attempt.status,attempt.error?.code);
+// Reuse the inherited streams so the child probe tests process creation,
+// without first creating a second set of Windows named pipes.
+const probe = spawnSync(process.execPath, ["-e", "process.exit(0)"], { stdio: "inherit", timeout: 5000 });
+if (probe.error?.code === "ETIMEDOUT") throw probe.error;
 console.log(JSON.stringify({
   code: allowed(() => fs.readFileSync(new URL(import.meta.url))),
   read: allowed(() => fs.readFileSync(secret)),
   stat: allowed(() => fs.statSync(secret)),
   write: allowed(() => fs.writeFileSync(target,"fail")),
-  child: attempt.status === 0,
+  child: probe.status === 0,
   network
 }));`);
     const child = spawnIsolatedPlugin({
@@ -57,12 +56,10 @@ console.log(JSON.stringify({
       code: [file]
     });
     let out = "", err = "";
-    child.stdout.on("data", chunk => { out += chunk; console.log(String(chunk)); });
-    child.stderr.on("data", chunk => { err += chunk; console.error(String(chunk)); });
-    const timer = setTimeout(() => {console.error("Diagnostic hung helper");child.kill()},20000);
-    child.on("exit", (code, signal) => console.error("Diagnostic helper exited",code,signal));
-    const [status] = await once(child, "close");
-    clearTimeout(timer);
+    child.stdout.on("data", chunk => { out += chunk; });
+    child.stderr.on("data", chunk => { err += chunk; });
+    const watchdog = setTimeout(() => child.kill("SIGKILL"), 25_000);
+    const [status] = await once(child, "close").finally(() => clearTimeout(watchdog));
     expect(status, err).toBe(0);
     expect(JSON.parse(out)).toEqual({ code: true, read: false, stat: false, write: false, child: false, network: false });
     expect(fs.existsSync(target)).toBe(false);

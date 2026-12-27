@@ -74,7 +74,7 @@ export class PluginProcessHost {
     this.child.on("exit", (code, signal) => {
       this.lastExitCode = code;
       if (!this.stopRequested) this.lastError = `插件进程退出 (${code ?? signal})`;
-      this.rejectAll(new Error(`插件进程退出 (${code ?? signal})${stderr ? `: ${stderr.slice(-2000)}` : ""}`));
+      this.rejectAll(new Error(`插件进程退出 (${code ?? signal})${stderr ? `: ${stderr.slice(-500)}` : ""}`));
       this.options.adapter.onExit?.(code, signal);
     });
     this.child.on("error", (error) => {
