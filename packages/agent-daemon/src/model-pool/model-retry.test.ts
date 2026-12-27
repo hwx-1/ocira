@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LanguageModelV1 } from "ai";
-import { ModelRetryBudget, ReplayText, retryableFailure } from "./model-retry.js";
+import { GeminiSignatureRejectedError, ModelRetryBudget, ReplayText, retryableFailure } from "./model-retry.js";
 import { TurnTiming } from "../context/turn-timing.js";
 import { withModelRetries } from "./retrying-model.js";
 
@@ -51,6 +51,15 @@ describe("model transport retries", () => {
       { code: "INVALID_PARAMS" }, { status: 429, responseBody: '{"code":"insufficient_quota"}' },
       new Error("model response failed validation"), ...[400, 401, 402, 403, 404, 413, 422].map(statusCode => ({ statusCode, cause: reset }))
     ]) expect(retryableFailure(error)).toBeUndefined();
+  });
+
+  it("bounds Gemini signature recovery to the step budget, without retrying arbitrary 400 messages", async () => {
+    const error = new GeminiSignatureRejectedError();
+    const request = vi.fn().mockRejectedValue(error);
+    await expect(new ModelRetryBudget().run(request)).rejects.toThrow(/Gemini.*已重试 4 次/);
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(retryableFailure({ statusCode: 400, message: "Corrupted thought signature." })).toBeUndefined();
+    expect(retryableFailure({ name: "AI_ToolExecutionError", cause: error })).toBeUndefined();
   });
 
   it("bounds retries without any UI observer, tracks jitter and honors server delay", async () => {

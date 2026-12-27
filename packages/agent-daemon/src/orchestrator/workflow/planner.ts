@@ -129,6 +129,7 @@ export async function planDag(
   onStructuredPlan?.();
   const plannerDirectives = [
     EXECUTION_GUIDE,
+    "节点 id 按 step_1、step_2 顺序编号，dependsOn 引用对应编号。",
     "仅在并行拆分子任务时为互不重叠的写节点声明 writePaths（主项目相对路径）；单步节点、需要运行终端命令的节点、以及 isVerificationStep=true 的验证节点必须省略 writePaths（严禁填 []）。",
     intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
     host.services.directives()

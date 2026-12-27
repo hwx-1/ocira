@@ -11,6 +11,8 @@ import { ModelPoolState } from "./gateway/state.js";
 import { platformWire } from "./gateway/platform-wire.js";
 import { parseModels } from "./gateway/platform-api.js";
 import { publicTextStream } from "./text-continuation.js";
+import { StreamContinuationCapture } from "../orchestrator/stream-continuation.js";
+import type { CoreMessage } from "ai";
 
 const mocks = vi.hoisted(() => ({ userId: "owner", usage: vi.fn() }));
 vi.mock("../config.js", () => ({ daemonConfig: { homeDir: "/nonexistent/ocira-test" } }));
@@ -326,6 +328,65 @@ describe("Platform desktop session", () => {
     expect(next.messages.find((m: { role: string }) => m.role === "assistant").content).toMatchObject([
       { type: "thinking", replay_state: "opaque" }, { type: "tool_use", id: "call", thought_signature: "sig" }
     ]);
+  });
+
+  it("retries only a rejected signed Gemini continuation, preserving each step and executing each tool once", async () => {
+    const { data, login, pool, http, options } = fixture();
+    data.models = [{ ...entry, model_id: "gemini-4-neon" }];
+    await login();
+    const selection = await pool.selectTaskModel({ mode: "manual", modelId: options()[0].id }, false);
+    const calls = (ids: number[], signature: string) => stream([
+      { type: "message_start", message: answer },
+      ...ids.flatMap((id, index) => [
+        { type: "content_block_start", index, content_block: { type: "tool_use", name: "lookup",
+          id: "call-" + id, input: {}, ...(index ? {} : { thought_signature: signature }) } },
+        { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify({ id }) } },
+        { type: "content_block_stop", index }
+      ]),
+      { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 4 } },
+      { type: "message_stop" }
+    ]);
+    const error = { error: { message: "Corrupted thought signature.", type: "AI_APICallError" },
+      providerMetadata: { gateway: { routing: { resolvedProvider: "vertex" } } } };
+    http.mockClear();
+    http.mockResolvedValueOnce(calls([1], "opaque-one")).mockResolvedValueOnce(calls([2, 3], "opaque-two"))
+      .mockResolvedValueOnce(Response.json({ type: "error", error: { type: "api_error",
+        message: "AI_APICallError: " + JSON.stringify(error) } }, { status: 400 }))
+      .mockResolvedValueOnce(stream());
+    const execute = vi.fn(async ({ id }: { id: number }) => {
+      if (id === 2) await new Promise(resolve => setImmediate(resolve));
+      return { found: id };
+    });
+    const messages: CoreMessage[] = [{ role: "user", content: "lookup" }];
+    const onRetry = vi.fn();
+    for (let i = 0; i < 3; i++) {
+      const capture = new StreamContinuationCapture();
+      const response = pool.streamWithFallback({
+        ...selection, traceId: "task", expertId: "e", system: "tools", messages, contextManagedSteps: true, onRetry,
+        tools: { lookup: { parameters: z.object({ id: z.number() }), execute } }
+      });
+      for await (const part of response.fullStream) {
+        if (part.type === "error") throw part.error;
+        if (part.type === "tool-call") capture.addCall(part.toolCallId, part.toolName, part.args);
+        if (part.type === "tool-result") capture.addResult(part.toolCallId, part.toolName, part.result);
+        if (part.type === "text-delta") capture.addText(part.textDelta!);
+      }
+      capture.finishStep();
+      messages.push(...capture.messages);
+      if (i === 2) expect(capture.lastText).toBe("hello");
+    }
+    expect(execute.mock.calls.map(([a]) => a.id)).toEqual([1, 2, 3]);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(onRetry.mock.calls)).not.toMatch(/opaque|vertex/);
+    expect(JSON.stringify(messages)).not.toContain("opaque");
+    expect(http).toHaveBeenCalledTimes(4);
+    const rejected = http.mock.calls[2][1].body;
+    expect(http.mock.calls[3][1].body).toBe(rejected);
+    const history = JSON.parse(String(rejected)).messages;
+    expect(history[1].content[0].thought_signature).toBe("opaque-one");
+    expect(history[3].content[0].thought_signature).toBe("opaque-two");
+    expect(history[3].content[1]).not.toHaveProperty("thought_signature");
+    expect(history[4].content).toMatchObject([{ tool_use_id: "call-2" }, { tool_use_id: "call-3" }]);
   });
 
   it("normalizes direct Anthropic streams independently without hiding missing stops, errors or unknown frames", async () => {
@@ -744,7 +805,8 @@ it("handles fragmented Platform extension frames, restores per-call metadata, an
     { type: "content_block_delta", delta: { type: "replay_state_delta", replay_state: "opaque" } },
     { type: "content_block_start", content_block: { type: "tool_use", id: "call", thought_signature: "sig" } },
     { type: "content_block_delta", delta: { type: "text_delta", text: "完成" } },
-    { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null } }
+    { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null } },
+    { type: "message_stop" }
   ];
   const payload = new TextEncoder().encode(events.map(e => "data: " + JSON.stringify(e) + "\r\n\r\n").join(""));
   const request = { body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "call" }] }] }) };
@@ -773,6 +835,32 @@ it("handles fragmented Platform extension frames, restores per-call metadata, an
   ]);
   await platformWire(send)("https://example.org", request);
   expect(send.mock.calls[2][1]?.body).toBe(request.body);
+});
+
+it("matches reused tool IDs by completed turn even after compaction and leaves unrelated 400s alone", async () => {
+  const call = { type: "tool_use", id: "gemini_call_0_0" };
+  const signed = (signature: string) => Response.json({ content: [{ ...call, thought_signature: signature }] });
+  const reject = () => Response.json({ error: { message: "Corrupted thought signature." } }, { status: 400 });
+  const send = vi.fn(async (_url: string | Request | URL, _init?: RequestInit) => reject())
+    .mockResolvedValueOnce(signed("one"))
+    .mockResolvedValueOnce(stream([{ type: "content_block_start", content_block: { ...call, thought_signature: "aborted" } }]))
+    .mockResolvedValueOnce(signed("two"))
+    .mockResolvedValueOnce(Response.json({ error: { message: "invalid tools" } }, { status: 400 }));
+  const wire = platformWire(send);
+  const invoke = (count: number, model = "google/gemini-4-neon") => wire("https://test.example", {
+    body: JSON.stringify({ model, messages: Array.from({ length: count }, () => ({ role: "assistant", content: [call] })) })
+  });
+  await invoke(0);
+  await (await invoke(1)).text();
+  await invoke(1);
+  expect((await invoke(2)).status).toBe(400);
+  const history = (index: number) => JSON.parse(String(send.mock.calls[index][1]?.body)).messages;
+  expect(history(2)[0].content[0].thought_signature).toBe("one");
+  expect(history(3).map((m: { content: { thought_signature: string }[] }) => m.content[0].thought_signature)).toEqual(["one", "two"]);
+  await expect(invoke(1)).rejects.toThrow(/Gemini.*400/);
+  expect(history(4)[0].content[0].thought_signature).toBe("two");
+  expect((await invoke(0)).status).toBe(400);
+  expect((await invoke(1, "claude")).status).toBe(400);
 });
 
 it("does not let a pending catalog refresh resurrect a logged-out account", async () => {

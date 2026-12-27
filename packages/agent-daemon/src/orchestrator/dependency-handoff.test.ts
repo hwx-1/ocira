@@ -1,8 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { assessVerification, classifyToolReceipt, formatDependencyHandoffs, isValidationCommand } from "./dependency-handoff.js";
+import { assessVerification, classifyToolReceipt, formatDependencyHandoffs, isValidationCommand,
+  normalizePlannerIds, validateDagDependencies } from "./dependency-handoff.js";
 import { workspaceWritePathDenied } from "../sandbox/workspace-write-path.js";
 
 const cmd = (command: string, exitCode: number) => classifyToolReceipt("pty_execCommand", command, { exitCode });
+
+it("renames reserved planner steps and their references without accepting invalid graphs", () => {
+  const step = (id: string, ...dependsOn: string[]) => ({
+    id, title: "test", expertId: "general-assistant", instruction: "test", dependsOn, isVerificationStep: false
+  });
+  const fix = "fix_bot_role_memory_save";
+  const plan = { goalSummary: "test", nodes: [step(fix), step("step_1", fix)] };
+  expect(() => validateDagDependencies(plan)).toThrow(/保留/);
+  const normalized = normalizePlannerIds(plan);
+  expect(normalized.nodes).toEqual([step("step_2"), step("step_1", "step_2")]);
+  validateDagDependencies(normalized);
+  for (const nodes of [[step(fix), step(fix)], [step(fix, "step_1")], [step(fix, fix)], [step("fix_/bad")]]) {
+    expect(() => validateDagDependencies(normalizePlannerIds({ ...plan, nodes }))).toThrow();
+  }
+});
 
 describe("verification requires observed evidence", () => {
   it("distinguishes stale errors, unsupported commands, and no checks", () => {

@@ -3,6 +3,7 @@ import {
   readBotFile, readBotMemoryTopic, saveBotFile, saveBotMemoryTopic, saveBotSkill
 } from "../../system/bot-store.js";
 import { deleteBotMcpServer, listBotMcpServers, saveBotMcpServer } from "../../system/bot-mcp.js";
+import { daemonDb } from "../../db/sqlite.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
@@ -88,7 +89,10 @@ export class BotResourcesRpc {
       const bot = this.services.bots.requireBot(String(params.botId || ""));
       const file = params.file === "MEMORY.md" ? "MEMORY.md" : params.file === "SOUL.md" ? "SOUL.md" : null;
       if (!file) throw new Error("file 必须为 SOUL.md 或 MEMORY.md");
-      const result = saveBotFile(bot, file, String(params.content ?? ""));
+      if (typeof params.content !== "string") throw new Error("文件内容必须是字符串");
+      const result = saveBotFile(bot, file, params.content);
+      if (result.content !== params.content) throw new Error(`${file} 写入后内容不一致，请重新读取并检查`);
+      daemonDb.touchBotFiles(bot.id);
       if (file === "SOUL.md") this.services.bots.botProfileChanged(bot.id);
       else this.services.events.emit({ type: "bot.updated", botId: bot.id });
       reply(result);

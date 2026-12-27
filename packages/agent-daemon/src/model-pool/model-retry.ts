@@ -4,6 +4,10 @@ import type { ModelRetryEvent } from "@myagent/protocol-sdk";
 
 export type RetryListener = (event: ModelRetryEvent) => void;
 export class ModelConnectionError extends Error {}
+/** Only the platform adapter can attest that this was a signed tool continuation. */
+export class GeminiSignatureRejectedError extends Error {
+  constructor() { super("Gemini 网关拒绝了工具调用的思考签名（HTTP 400）"); }
+}
 
 const networkCode = /\b(ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EAI_AGAIN|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE)\b/i;
 const transientCodes = new Set(["TIMEOUT", "UNAVAILABLE", "RATE_LIMITED", "RATE_LIMIT_EXCEEDED",
@@ -22,6 +26,7 @@ function retryAfter(headers: unknown): number | undefined {
 export function retryableFailure(error: unknown): { reason: string; retryAfterMs?: number } | undefined {
   let current = error;
   for (let depth = 0; current && depth < 6; depth++) {
+    if (current instanceof GeminiSignatureRejectedError) return { reason: current.message };
     const e = current as Record<string, unknown>;
     const code = String(e.code ?? e.type ?? "").toUpperCase();
     const message = String(e.message ?? current);

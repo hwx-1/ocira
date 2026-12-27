@@ -92,6 +92,11 @@ export function createBotsRepository(
     return true;
   }
 
+  // The inspector watches updatedAt. File contents remain in the Bot home.
+  function touchBotFiles(id: string) {
+    db.prepare("UPDATE bots SET updated_at = MAX(updated_at + 1, ?) WHERE id = ?").run(Date.now(), id);
+  }
+
   function deleteBot(id: string): boolean {
     return db.transaction(() => {
       if (!getBot(id)) return false;
@@ -106,5 +111,5 @@ export function createBotsRepository(
     })();
   }
 
-  return { createBot, getBot, listBots, updateBot, deleteBot };
+  return { createBot, getBot, listBots, updateBot, touchBotFiles, deleteBot };
 }

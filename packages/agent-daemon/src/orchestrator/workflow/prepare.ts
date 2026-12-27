@@ -1,6 +1,6 @@
 import { preflightWriteScope } from "../../sandbox/write-scope.js";
 import { DEFAULT_GENERAL_EXPERT_ID, DagExecutionPlanSchema, type DagExecutionPlan } from "@myagent/protocol-sdk";
-import { validateDagDependencies } from "../dependency-handoff.js";
+import { normalizePlannerIds, validateDagDependencies } from "../dependency-handoff.js";
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
 import { retryStatus } from "../agent/progress.js";
@@ -37,7 +37,8 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
       title: "主控调度器", status: "running", chunkKind: "status", outputChunk: retryStatus(event),
       modelRetry: event, timestamp: Date.now()
     }), onStructuredPlan, round, [...scopedMemory, ...guidance], groupHandoff, groupBotPrompt);
-  const normalizedPlan = DagExecutionPlanSchema.parse(rawPlan);
+  const parsedPlan = DagExecutionPlanSchema.parse(rawPlan);
+  const normalizedPlan = structured ? normalizePlannerIds(parsedPlan) : parsedPlan;
   validateDagDependencies(normalizedPlan);
   const routeNotes = normalizePlanRoutes(host, normalizedPlan, userPrompt, forcedExpertId);
   const plan: DagExecutionPlan =

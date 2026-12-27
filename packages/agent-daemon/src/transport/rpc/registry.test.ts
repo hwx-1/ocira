@@ -33,6 +33,34 @@ it("covers every SDK method except the five connection authentication calls", ()
   expect(new Set(createTestRuntime().routes.keys())).toEqual(methods);
 });
 
+it("persists Bot file edits in the restored directory and refreshes the inspector and prompt", async () => {
+  const { loadBotPrompt, loadGroupBotRole } = await import("../../system/bot-store.js");
+  const botId = "bot_files";
+  const directory = path.join(home, "bots", "bot_files-restored");
+  db.createBot({ id: botId, name: "QA", avatar: "Q", persona: "original", directory, preferredModelId: null });
+  const { routes } = createTestRuntime();
+  const call = async (method: RpcContext["method"], params: RpcContext["params"]) => {
+    const reply = vi.fn();
+    await routes.get(method)!({ method, params: { botId, ...params }, ws: {} as WebSocket, remote: false,
+      stdio: true, localClient: true, clientOwner: () => undefined, reply, fail: vi.fn(), notify: vi.fn() });
+    return reply.mock.calls[0][0];
+  };
+  for (const [file, content] of [["SOUL.md", "# 角色\n新的职责"], ["MEMORY.md", "private note"]]) {
+    const before = await call("bot.get", {});
+    await expect(call("bot.files.save", { file })).rejects.toThrow(/内容/);
+    const saved = await call("bot.files.save", { file, content });
+    expect(saved).toMatchObject({ botId, file, content });
+    expect(fs.readFileSync(path.join(directory, file), "utf8")).toBe(content);
+    expect(await call("bot.files.get", { file })).toEqual(saved);
+    expect((await call("bot.get", {})).updatedAt).toBeGreaterThan(before.updatedAt);
+  }
+  const bot = db.getBot(botId)!;
+  expect(loadBotPrompt(bot)).toContain("新的职责");
+  expect(loadBotPrompt(bot)).not.toContain("original");
+  expect(loadGroupBotRole(bot).system).toContain("新的职责");
+  expect(JSON.stringify(await call("bot.list", {}))).not.toContain("private note");
+});
+
 it("rejects collisions between domains and with the task runtime", async () => {
   const domain = { "bot.list": vi.fn() };
   expect(() => registerRoutes([domain, domain])).toThrow("Duplicate daemon RPC bot.list");

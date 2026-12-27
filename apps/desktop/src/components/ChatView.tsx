@@ -21,6 +21,7 @@ import {
   type AttachmentInfo, type BotAutomation, type BotInfo, type BotRun, type ExpertConfig, type LocalSkillView, type LogicalModel, type TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { savedRolePreview } from "../lib/bot-file-drafts";
 import { BotActionCards } from "./BotActionCards";
 import { BotAvatar } from "./BotAvatar";
 import { BotInspector } from "./BotInspector";
@@ -102,6 +103,18 @@ interface BotChatProps extends Omit<ChatViewProps, "chat"> {
   onOpenTask: (taskId: string) => void;
   onUpdateBotModel?: (botId: string, preferredModelId: string | null, reasoningEffort: ReasoningEffort) => Promise<void> | void;
   onRunAutomation?: (automationId: string) => Promise<void> | void;
+}
+
+function BotWelcomeRole({ botId, fallback }: { botId: string; fallback: string }) {
+  const [role, setRole] = useState<string>();
+  useEffect(() => {
+    let active = true;
+    void daemonRpc.request<{ content: string }>("bot.files.get", { botId, file: "SOUL.md" })
+      .then(view => { if (active) setRole(savedRolePreview(view.content)); })
+      .catch(() => { /* Keep the model label when the role is unavailable. */ });
+    return () => { active = false; };
+  }, [botId]);
+  return role || fallback;
 }
 
 export function BotChatView(props: BotChatProps) {
@@ -1172,7 +1185,7 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
                 </h2>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-fg-muted">
                   {bot
-                    ? (bot.persona || (isEn ? `Powered by ${modelLabel}` : `由 ${modelLabel} 驱动`))
+                    ? <BotWelcomeRole key={`${bot.id}:${bot.updatedAt}`} botId={bot.id} fallback={isEn ? `Powered by ${modelLabel}` : `由 ${modelLabel} 驱动`} />
                     : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
                 </p>
               </div>
