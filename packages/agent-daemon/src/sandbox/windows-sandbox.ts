@@ -315,6 +315,7 @@ namespace OciraWindowsSandbox
 
         private const uint CREATE_SUSPENDED = 0x00000004;
         private const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+        private const uint DETACHED_PROCESS = 0x00000008;
         private const uint CREATE_NO_WINDOW = 0x08000000;
         private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
 
@@ -523,6 +524,9 @@ namespace OciraWindowsSandbox
             out IntPtr ppSidAppContainerSid);
 
         [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        private static extern int DeleteAppContainerProfile(string pszAppContainerName);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
         private static extern int DeriveAppContainerSidFromAppContainerName(
             string pszAppContainerName,
             out IntPtr ppsidAppContainerSid);
@@ -688,6 +692,8 @@ namespace OciraWindowsSandbox
             string mode = "workspace-write";
             string cwd = Directory.GetCurrentDirectory();
             string commandLine = "";
+            string application = null;
+            string pluginProfile = null;
             var writableRoots = new List<string>();
             var protectedSubpaths = new List<string>();
             var denyReadPaths = new List<string>();
@@ -702,6 +708,7 @@ namespace OciraWindowsSandbox
                 else if (a == "--no-network") { noNetwork = true; }
                 else if (a == "--mode" && i + 1 < args.Length) { mode = args[++i]; }
                 else if (a == "--cwd" && i + 1 < args.Length) { cwd = args[++i]; }
+                else if (a == "--application" && i + 1 < args.Length) { application = args[++i]; }
                 else if (a == "--writable" && i + 1 < args.Length) { writableRoots.Add(args[++i]); }
                 else if (a == "--protect" && i + 1 < args.Length) { protectedSubpaths.Add(args[++i]); }
                 else if (a == "--deny-read" && i + 1 < args.Length) { denyReadPaths.Add(args[++i]); }
@@ -722,9 +729,17 @@ namespace OciraWindowsSandbox
                 {
                     if (plugin)
                     {
-                        // Unique SID. Only the launcher's ephemeral read-only copy gets an ACL.
-                        if (DeriveAppContainerSidFromAppContainerName("Ocira.Plugin." + Guid.NewGuid().ToString("N"), out appContainerSid) != 0)
-                            throw new InvalidOperationException("Cannot derive plugin SID");
+                        if (String.IsNullOrEmpty(application) || !Path.IsPathRooted(application) ||
+                            !String.Equals(application, Path.Combine(cwd, "0", Path.GetFileName(application)), StringComparison.OrdinalIgnoreCase) ||
+                            !File.Exists(application))
+                            throw new InvalidOperationException("Missing staged plugin runtime");
+                        // Register a fresh profile before starting the process. Deriving a SID
+                        // alone does not create the per-user AppContainer data store.
+                        string name = "Ocira.Plugin." + Guid.NewGuid().ToString("N");
+                        int hr = CreateAppContainerProfile(name, "Ocira Plugin", "Isolated plugin runtime",
+                            IntPtr.Zero, 0, out appContainerSid);
+                        if (hr != 0) throw new InvalidOperationException("CreateAppContainerProfile failed: " + hr);
+                        pluginProfile = name;
                         var sid = new System.Security.Principal.SecurityIdentifier(appContainerSid);
                         if (RunIcacls("\\"" + cwd + "\\" /grant *" + sid.Value + ":(OI)(CI)RX /Q") != 0)
                             throw new InvalidOperationException("Cannot authorize plugin staging area");
@@ -787,7 +802,10 @@ namespace OciraWindowsSandbox
                     si.StartupInfo.hStdOutput = GetStdHandle(-11);
                     si.StartupInfo.hStdError = GetStdHandle(-12);
                 }
-                uint creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+                // The plugin speaks over inherited pipes. Allocating a hidden console
+                // inside the single-process job can abort DLL initialization (0xC0000142).
+                uint creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP |
+                    (plugin ? DETACHED_PROCESS : CREATE_NO_WINDOW);
 
                 if (noNetwork && appContainerSid != IntPtr.Zero)
                 {
@@ -825,7 +843,7 @@ namespace OciraWindowsSandbox
                 var cmdBuf = new StringBuilder(commandLine);
                 if (!CreateProcessAsUserW(
                     token,
-                    null,
+                    plugin ? application : null,
                     cmdBuf,
                     IntPtr.Zero,
                     IntPtr.Zero,
@@ -877,8 +895,9 @@ namespace OciraWindowsSandbox
                     Marshal.FreeHGlobal(attrList);
                 }
                 if (secCapPtr != IntPtr.Zero) Marshal.FreeHGlobal(secCapPtr);
-                if (appContainerSid != IntPtr.Zero) FreeSid(appContainerSid);
                 if (job != IntPtr.Zero) CloseHandle(job);
+                if (appContainerSid != IntPtr.Zero) FreeSid(appContainerSid);
+                if (pluginProfile != null) DeleteAppContainerProfile(pluginProfile);
                 if (token != IntPtr.Zero) CloseHandle(token);
             }
         }

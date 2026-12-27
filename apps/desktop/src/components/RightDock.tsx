@@ -53,6 +53,11 @@ export function DesktopToolbar({ project, title, task, files, changes }: {
   const toggleDock = useShell(s => s.toggleDock);
   const en = useI18n().lang === "en";
   const details = task ? (en ? "Task details" : "任务详情") : (en ? "Tools" : "工作面板");
+  const markOpener = (target: HTMLElement) => {
+    if (dockOpen) return;
+    document.querySelectorAll<HTMLElement>("[data-tools-opener]").forEach((node) => delete node.dataset.toolsOpener);
+    target.dataset.toolsOpener = "true";
+  };
   return <header className="oc-toolbar" data-tauri-drag-region data-tools-primary>
     <div className="oc-crumb" data-tauri-drag-region>
       {project && <><FolderOpen size={16} /><span title={project}>{project}</span><span aria-hidden>›</span></>}
@@ -64,14 +69,14 @@ export function DesktopToolbar({ project, title, task, files, changes }: {
       const count = tab === "files" ? files : tab === "changes" ? changes : 0;
       return <button type="button" key={tab} title={name} aria-label={name} aria-controls="right-tools-dock"
         aria-pressed={dockOpen && dockTab === tab} className="oc-button oc-button--icon relative"
-        onClick={() => toggleDock(tab)}>
+        onClick={(e) => { markOpener(e.currentTarget); toggleDock(tab); }}>
         <Icon size={16} />
         {count > 0 && <span className="oc-count absolute -top-1 -right-1">{count}</span>}
       </button>;
     })}
     <button type="button" className="oc-button oc-button--icon ml-3" title={details} aria-label={details}
       aria-expanded={dockOpen} aria-controls="right-tools-dock" aria-pressed={dockOpen && (!task || dockTab === "summary")}
-      onClick={() => toggleDock(task ? "summary" : undefined)}>
+      onClick={(e) => { markOpener(e.currentTarget); toggleDock(task ? "summary" : undefined); }}>
       {dockOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
     </button>
   </header>;

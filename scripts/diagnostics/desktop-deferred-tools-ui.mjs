@@ -22,7 +22,7 @@ async function openWorkspace(context) {
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
   await page.goto(origin + "/mock.html", { waitUntil: "domcontentloaded" });
-  await page.getByRole("button", { name: "打开右侧工作面板" }).first().waitFor();
+  await page.locator('header.oc-toolbar button[aria-controls="right-tools-dock"][aria-expanded]').first().waitFor();
   assert(!requests.some(url => /TerminalPane|monaco-setup|BotCreateFlow|BotsPanel|SettingsShell/.test(url)), "Unused tools loaded eagerly");
   await page.evaluate(async () => {
     const { daemonRpc } = await import("/src/lib/daemon-rpc.ts");
@@ -49,7 +49,7 @@ try {
   await page.getByText("梳理项目结构并生成 README", { exact: true }).first().click();
   const header = page.locator("[data-thread-header]");
   const actions = header.getByRole("button", { name: "会话操作", exact: true });
-  const opener = header.getByRole("button", { name: "打开右侧工作面板" });
+  const opener = page.locator("header.oc-toolbar").getByRole("button", { name: "任务详情", exact: true });
   const dock = page.getByRole("complementary", { name: "右侧工作面板" });
   const closeDock = dock.getByRole("button", { name: "收起右侧工作面板" });
   const noOverlap = async () => {
@@ -83,20 +83,24 @@ try {
   await actions.click();
   await menu.getByRole("button", { name: "刷新任务事件" }).click();
   await menu.waitFor({ state: "hidden" });
-  await opener.click();
   await dock.waitFor();
   assert.equal(await header.getByRole("button", { name: /工作面板/ }).count(), 0);
   await noOverlap();
   await page.setViewportSize({ width: 1040, height: 820 });
   await noOverlap();
   await page.setViewportSize(contextOptions.viewport);
+  await closeDock.click();
+  await dock.waitFor({ state: "hidden" });
+  await opener.click();
+  await dock.waitFor();
   await dock.getByRole("button", { name: "添加功能标签" }).click();
   await dock.getByRole("group", { name: "所有工具" }).getByRole("button", { name: "代码审查" }).click();
   await dock.getByRole("tab", { name: "代码审查" }).waitFor();
   await closeDock.click();
-  await opener.waitFor();
-  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "打开右侧工作面板");
+  await dock.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "任务详情");
   await opener.click();
+  await dock.waitFor();
   await dock.getByRole("button", { name: "添加功能标签" }).click();
   await dock.getByRole("group", { name: "所有工具" }).getByRole("button", { name: "浏览器" }).click();
   await page.locator("#dock-pane-browser").waitFor();
@@ -171,7 +175,8 @@ try {
   await page.evaluate(() => localStorage.clear());
   await page.route("**/src/components/shell/TerminalPane.tsx*", route => route.abort());
   await page.reload({ waitUntil: "domcontentloaded" });
-  await page.getByRole("button", { name: "打开右侧工作面板" }).first().waitFor();
+  const toolbarToggle = page.locator('header.oc-toolbar button[aria-controls="right-tools-dock"][aria-expanded]').first();
+  await toolbarToggle.waitFor();
   await page.evaluate(async () => {
     const { useShell } = await import("/src/store/shell.ts");
     useShell.getState().openDockTab("terminal");
@@ -182,7 +187,8 @@ try {
     return (await daemonRpc.request("terminal.list", {})).terminals;
   }), []);
   await page.getByRole("button", { name: "收起右侧工作面板" }).first().click();
-  await page.getByRole("button", { name: "打开右侧工作面板" }).first().waitFor();
+  await dock.waitFor({ state: "hidden" });
+  assert.equal(await toolbarToggle.getAttribute("aria-expanded"), "false");
   console.log("PASS deferred loading, terminal restore/close, and chunk failure isolated from workspace");
 } finally {
   await browser.close();

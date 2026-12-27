@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { buildSeccompFilterInstructions } from "../sandbox/linux-seccomp.js";
 import { expect, test } from "vitest";
-import { bundledNodePath } from "./executor.js";
+import { bundledNodePath, nodeResolutionFlags } from "./executor.js";
 import { isolatedEnvironment, resolvePluginEntry, spawnIsolatedPlugin } from "./isolation.js";
 
 test("启动策略不能被环境变量改写", () => {
@@ -16,7 +16,7 @@ test("启动策略不能被环境变量改写", () => {
 });
 
 test("不用 Node 权限参数，内核仍将插件限制到自身代码并拒绝外部文件、写入、网络和子进程", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "isolation-test-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "isolation-test-")));
   const file = path.join(root, "test.mjs");
   const secret = path.join(root, "other.txt");
   const target = path.join(root, "write.txt");
@@ -35,26 +35,31 @@ const network = await new Promise(resolve => {
   socket.on("connect", () => {socket.end();resolve(true)});
   socket.on("error", () => resolve(false));
 });
+// Reuse the inherited streams so the child probe tests process creation,
+// without first creating a second set of Windows named pipes.
+const probe = spawnSync(process.execPath, ["-e", "process.exit(0)"], { stdio: "inherit", timeout: 5000 });
+if (probe.error?.code === "ETIMEDOUT") throw probe.error;
 console.log(JSON.stringify({
   code: allowed(() => fs.readFileSync(new URL(import.meta.url))),
   read: allowed(() => fs.readFileSync(secret)),
   stat: allowed(() => fs.statSync(secret)),
   write: allowed(() => fs.writeFileSync(target,"fail")),
-  child: spawnSync(process.execPath,["-e","process.exit(0)"]).status === 0,
+  child: probe.status === 0,
   network
 }));`);
     const child = spawnIsolatedPlugin({
       // Release tests exercise the actual signed interpreter. Keep --permission
       // off for this probe to test the OS boundary independently of Node.
       executable: process.env.OCIRA_TEST_SIDECAR ? bundledNodePath(process.env.OCIRA_TEST_SIDECAR) : process.execPath,
-      args: [...(process.env.OCIRA_TEST_SIDECAR && process.platform === "darwin" ? ["--jitless"] : []),
+      args: [...nodeResolutionFlags(), ...(process.env.OCIRA_TEST_SIDECAR && process.platform === "darwin" ? ["--jitless"] : []),
         file, secret, target, String((server.address() as {port: number}).port)],
       code: [file]
     });
     let out = "", err = "";
     child.stdout.on("data", chunk => { out += chunk; });
     child.stderr.on("data", chunk => { err += chunk; });
-    const [status] = await once(child, "close");
+    const watchdog = setTimeout(() => child.kill("SIGKILL"), 25_000);
+    const [status] = await once(child, "close").finally(() => clearTimeout(watchdog));
     expect(status, err).toBe(0);
     expect(JSON.parse(out)).toEqual({ code: true, read: false, stat: false, write: false, child: false, network: false });
     expect(fs.existsSync(target)).toBe(false);
