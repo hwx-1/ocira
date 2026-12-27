@@ -71,7 +71,7 @@ export function WorkingIndicator({
           type="button"
           onClick={steps.onToggle}
           aria-expanded={steps.open}
-          className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+          className="-ml-1 inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
         >
           <span>{steps.open ? "收起步骤" : "查看步骤"}</span>
           {steps.open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}

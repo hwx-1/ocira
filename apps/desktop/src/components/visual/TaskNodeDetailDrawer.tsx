@@ -20,6 +20,7 @@ import {
   X
 } from "lucide-react";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
+import { collapseTextLines } from "../../lib/text-collapse";
 import { parseGeneratedAssets } from "../../lib/generated-assets";
 import { getNodeResultText } from "../../lib/workspace-types";
 import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
@@ -96,9 +97,11 @@ export function TaskNodeDetailDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const [instructionExpanded, setInstructionExpanded] = useState(false);
   // 切换到另一个节点时，执行步骤重新收起，保持详情页默认紧凑
   useEffect(() => {
     setStepsOpen(false);
+    setInstructionExpanded(false);
   }, [item.nodeId]);
 
   const cleanResult = getNodeResultText(node);
@@ -107,7 +110,7 @@ export function TaskNodeDetailDrawer({
   const { body: outputBody, assets: outputAssets } = parseGeneratedAssets(displayOutput);
   const outputText = outputAssets.length > 0 ? outputBody : displayOutput;
   const duration = formatNodeDuration(node.startedAt, node.completedAt, nowTick);
-  const instruction = (node.instruction ?? "").trim();
+  const instruction = collapseTextLines((node.instruction ?? "").trim(), { expanded: instructionExpanded });
 
   const handleCopy = async () => {
     if (!displayOutput) return;
@@ -206,12 +209,24 @@ export function TaskNodeDetailDrawer({
           )}
         </section>
 
-        {/* 认领任务指令与验收标准：属于任务结论，完整展示，只做 Markdown 排版 */}
-        {instruction && (
+        {instruction.text && (
           <section className="pt-1">
-            <div className="mb-1.5 text-[11.5px] font-medium text-fg-faint">认领任务说明</div>
+            <div className="mb-1.5 flex items-center gap-2 text-[11.5px] font-medium text-fg-faint">
+              <span>认领任务说明</span>
+              {instruction.truncatable && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-fg-muted hover:bg-hover hover:text-fg"
+                  aria-expanded={instructionExpanded}
+                  onClick={() => setInstructionExpanded(value => !value)}
+                >
+                  {instructionExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                  {instructionExpanded ? "收起" : `展开全部（还有 ${instruction.hiddenLines} 行）`}
+                </button>
+              )}
+            </div>
             <div className="text-[12.5px] leading-[1.7] break-words text-fg">
-              <Markdown text={instruction} />
+              {instruction.hiddenLines ? <div className="whitespace-pre-wrap">{instruction.text}</div> : <Markdown text={instruction.text} />}
             </div>
           </section>
         )}
