@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1320" height="984" viewBox="0 0 1320 984" role="img" aria-labelledby="title desc">
+<title id="title">Ocira 桌面端 · 项目与其他对话</title><desc id="desc">四组侧栏切片展示项目展开和收起、独立对话直达和菜单、空状态与窄屏焦点、项目操作及移除确认。下方为尺寸、创建与恢复、键盘和读屏规范。</desc>
+<style>
+text{font:13px Inter,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif;fill:#111}.h{font-size:28px;font-weight:650}.sub{font-size:16px;font-weight:600}.bold{font-weight:600}.muted,.note{fill:#525866}.note{font-size:12px}.label,.time{font-size:12px;fill:#8a909e}.time{font-size:11px;text-anchor:end}.blue{fill:#1d4ed8;font-weight:600}.danger{fill:#b91c1c}.panel{fill:#f7f7f8;stroke:#e5e7eb}.line{stroke:#e5e7eb;fill:none}.icon{stroke:currentColor;stroke-width:1.5;fill:none;stroke-linecap:round;stroke-linejoin:round}.hover{fill:#eff0f2}.active{fill:#e8eaee}.pop{fill:white;stroke:#e5e7eb;filter:url(#shadow)}.focus{fill:none;stroke:#2563eb;stroke-width:2}
+</style>
+<defs>
+<filter id="shadow" x="-40%" y="-50%" width="180%" height="210%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#111111" flood-opacity=".10"/></filter>
+<g id="plus" class="icon"><path d="M8 2v12M2 8h12"/></g>
+<g id="search" class="icon"><circle cx="6.5" cy="6.5" r="5"/><path d="m10 10 4 4"/></g>
+<g id="folder" class="icon"><path d="M1 12V4Q1 2.5 2.5 2.5H6l2 2h5.5Q15 4.5 15 6v6q0 1.5-1.5 1.5h-11Q1 13.5 1 12Z"/></g>
+<g id="opened" class="icon"><path d="M1 12V4q0-1.5 1.5-1.5H6l2 2h5V6M1 13.5l2.5-6H16l-2.5 6Z"/></g>
+<g id="down" class="icon"><path d="m4 6 4 4 4-4"/></g>
+<g id="right" class="icon"><path d="m6 4 4 4-4 4"/></g>
+<g id="pen" class="icon"><path d="M8 2H3Q1.5 2 1.5 4v9q0 1.5 1.5 1.5h9q2 0 2-2V8M6 10l.6-3L13 1l2 2-6 6.4Z"/></g>
+<g id="dots" fill="currentColor"><circle cx="3" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="13" cy="8" r="1.2"/></g>
+<g id="box" class="icon"><path d="M1 2h14v4H1zM3 6v8h10V6M6 9h4"/></g>
+<g id="chat" class="icon"><path d="M2 2h12v10H6l-4 3Z"/></g>
+<g id="running"><circle r="5" stroke="#bfdbfe" stroke-width="2" fill="none"/><path d="M0-5a5 5 0 0 1 5 5" stroke="#2563eb" stroke-width="2" fill="none"/></g>
+<circle id="unread" r="3.5" fill="#2563eb"/>
+<g id="top"><use xlink:href="#plus" x="21" y="22"/><text x="45" y="35" class="bold">新建对话</text><use xlink:href="#search" x="251" y="22"/><path class="line" d="M20 56H268"/><text x="21" y="82" class="label">项目</text><use xlink:href="#plus" x="251" y="69"/></g>
+<g id="other"><path class="line" d="M20 0H268"/><text class="label" x="21" y="25">其他对话</text></g>
+<g id="project"><use xlink:href="#down" x="21" y="9"/><use xlink:href="#opened" x="45" y="9"/><text x="69" y="22" class="bold">Ocira 产品研发</text></g>
+<g id="closed"><use xlink:href="#right" x="21" y="9"/><use xlink:href="#folder" x="45" y="9"/><text x="69" y="22" class="muted">官网重构</text></g>
+<g id="tools"><use xlink:href="#dots" x="226" y="9"/><use xlink:href="#pen" x="252" y="9"/></g>
+<rect id="hover" x="12" width="264" height="32" rx="8" class="hover"/>
+<rect id="selected" x="12" width="264" height="32" rx="8" class="active"/>
+<g id="mainThread"><text x="45" y="21" class="bold">如何配置 MCP</text><text class="time" x="267" y="20">刚刚</text></g>
+<g id="target"><use xlink:href="#hover"/><use xlink:href="#unread" x="29" y="16"/><text x="45" y="21">分析这份报告</text><use xlink:href="#dots" x="252" y="8"/></g>
+<g id="last"><text x="45" y="21">今日工作总结</text><text class="time" x="267" y="20">2 小时前</text></g>
+</defs>
+<rect width="1320" height="984" fill="white"/><g color="#525866">
+<text x="48" y="42" class="blue" letter-spacing="2">OCIRA　/　DESKTOP　　01</text><text x="48" y="86" class="h">项目与其他对话</text><text x="300" y="84" class="muted">项目可以展开，独立对话单击直达。</text><text x="1272" y="84" text-anchor="end" class="note">P0　 /　 侧边栏局部　 ·　 1×　 /　 Light</text>
+<path d="M48 110H1272" class="line"/>
+<g transform="translate(48 174)"><text class="sub" y="-22">展开项目 · 选中与悬停</text>
+<rect class="panel" width="288" height="444" rx="12"/><use xlink:href="#top"/><use xlink:href="#project" y="94"/>
+<use xlink:href="#running" x="53" y="144"/><text x="69" y="149">产品需求讨论</text><text x="267" y="148" class="time">1 分钟前</text>
+<text x="69" y="181">技术架构评审</text><text x="267" y="180" class="time">昨天</text>
+<use xlink:href="#closed" y="196"/><use xlink:href="#other" y="244"/>
+<use xlink:href="#selected" y="280"/><use xlink:href="#mainThread" y="280"/><use xlink:href="#target" y="312"/><use xlink:href="#last" y="344"/>
+<path d="M21 402v10m0-5h24m0-5v10m0-5h24m0-5v10" stroke="#2563eb" fill="none"/><text x="82" y="412" class="blue">标题起点　45 / 69 px</text>
+<text y="472" class="bold">当前：如何配置 MCP</text><text y="495" class="note">悬停另一行只显示操作，不改变当前对话。</text></g>
+<g transform="translate(360 174)"><text class="sub" y="-22">收起项目 · 独立对话菜单</text>
+<rect class="panel" width="288" height="444" rx="12"/><use xlink:href="#top"/>
+<use xlink:href="#right" x="21" y="103"/><use xlink:href="#folder" x="45" y="103"/><text class="muted" x="69" y="116">Ocira 产品研发</text><use xlink:href="#closed" y="132"/>
+<use xlink:href="#other" y="180"/><use xlink:href="#selected" y="216"/><use xlink:href="#mainThread" y="216"/><use xlink:href="#target" y="248"/><use xlink:href="#last" y="280"/>
+<rect x="247.5" y="251.5" width="25" height="25" rx="6" class="active"/><use xlink:href="#dots" x="252" y="256"/>
+<g transform="translate(100 282)"><rect class="pop" width="172" height="78" rx="11"/><rect class="hover" x="5" y="5" width="162" height="34" rx="7"/><use xlink:href="#chat" x="15" y="14"/><text x="41" y="27">打开</text><use xlink:href="#box" x="15" y="48"/><text x="41" y="61">归档</text></g>
+<text y="472" class="bold">点行尾只开菜单，不触发整行跳转</text><text y="495" class="note">按现有能力提供归档，不出现项目管理项。</text></g>
+<g transform="translate(672 174)"><text class="sub" y="-22">空状态 · 窄栏焦点</text>
+<rect class="panel" width="288" height="210" rx="12"/><use xlink:href="#top"/><text x="21" y="113" class="note">暂无项目，点击右上角 ＋ 添加</text><use xlink:href="#other" y="135"/><text class="note" x="21" y="188">还没有独立对话</text>
+<rect class="panel" y="226" width="288" height="84" rx="12"/><use xlink:href="#down" x="21" y="245"/><use xlink:href="#opened" x="45" y="245"/><text x="69" y="258">官网重构</text><text class="label" x="69" y="289">暂无任务</text>
+<text class="note" y="340">独立对话　/　216 px　/　键盘聚焦</text>
+<rect class="panel" y="356" width="216" height="88" rx="12"/><text x="21" y="381" class="label">其他对话</text><rect class="focus" x="12" y="393" width="192" height="32" rx="8"/><use xlink:href="#running" x="29" y="409"/><text x="45" y="414">季度产品体验调研…</text><use xlink:href="#dots" x="180" y="401"/>
+<text y="472" class="bold">标题单行截断，保留状态与操作位</text><text y="495" class="note">悬停或聚焦查看全名；无悬停设备常显操作。</text></g>
+<g transform="translate(984 174)"><text class="sub" y="-22">项目菜单 · 移除确认</text>
+<rect class="panel" width="288" height="251" rx="12"/><text class="label" x="21" y="28">项目</text><use xlink:href="#plus" x="251" y="15"/>
+<rect class="hover" x="12" y="40" width="264" height="34" rx="8"/><use xlink:href="#project" y="40"/><rect x="221.5" y="44.5" class="active" width="25" height="25" rx="6"/><use xlink:href="#tools" y="40"/>
+<use xlink:href="#running" x="53" y="90"/><text x="69" y="95">产品需求讨论</text><text x="69" y="127">技术架构评审</text><use xlink:href="#closed" y="142"/>
+<g transform="translate(74 75)"><rect class="pop" width="172" height="121" rx="11"/><use xlink:href="#chat" x="15" y="14"/><text x="41" y="27">项目会话</text><use xlink:href="#box" x="15" y="48"/><text x="41" y="61">项目归档</text><path d="M6 77H166" class="line"/><g color="#b91c1c"><use xlink:href="#folder" x="15" y="91"/><path d="M20 100h6" stroke="currentColor" stroke-width="1.5"/></g><text x="41" y="104" class="danger">移除项目</text></g>
+<path d="M144 254v18m-4-4 4 4 4-4" class="icon"/>
+<g transform="translate(0 280)"><rect class="pop" width="288" height="164" rx="12"/><text x="18" y="32" class="bold">移除「Ocira 产品研发」？</text><text x="18" y="62" class="muted">不会删除本地文件或对话记录。</text><text x="18" y="84" class="muted">已有任务可在其他对话中查看。</text><rect x="97" y="112" width="64" height="32" rx="8" class="focus"/><text x="116" y="133">取消</text><rect x="172" y="112" width="98" height="32" rx="8" fill="#b91c1c"/><text x="195" y="133" style="fill:white">移除项目</text></g>
+<text y="472" class="bold">默认聚焦取消，Esc 返回原项目</text><text y="495" class="note">确认后按活跃时间平铺；重加同路径后归回。</text></g>
+<path d="M48 700H1272" class="line"/>
+<g transform="translate(48 740)"><text class="blue">01　层级与尺寸</text><text class="note" y="32">项目行 34 px，对话行 32 px，圆角 8 px。</text><text class="note" y="56">行内边距 9，图标槽 16，间隔 8，子级 +24。</text><text class="note" y="80">仅项目并列箭头和文件夹，点击切换展开。</text><text class="note" y="104">独立行只留状态槽：蓝点未读，环形执行中。</text><text class="note" y="128">正文 13，区标题 12，相对时间 11，单位 px。</text></g>
+<g transform="translate(360 740)"><text class="blue">02　新建与恢复</text><text class="note" y="32">顶部新建或快捷键 → 独立草稿，不占列表。</text><text class="note" y="56">首发成功 → 其他对话首行高亮；失败保留</text><text class="note" y="80">草稿，显示「发送失败，重试」，不插空行。</text><text class="note" y="104">项目行笔形按钮 → 展开并在该项目内新建。</text><text class="note" y="128">读取中不报空；失败显示「加载失败，重试」。</text></g>
+<g transform="translate(672 740)"><text class="blue">03　打开与定位</text><text class="note" y="32">单击、双击或 Enter 均只打开一次。</text><text class="note" y="56">搜索或外部跳转 → 滚至当前行并高亮；</text><text class="note" y="80">独立对话不触发项目展开，仅纵向滚动。</text><text class="note" y="104">悬停或聚焦：时间换为 25 × 25 操作按钮。</text><text class="note" y="128">菜单避开窗口边缘，空间不足时向上弹出。</text></g>
+<g transform="translate(984 740)"><text class="blue">04　键盘与读屏</text><text class="note" y="32">Tab 到行和操作；菜单 ↑ ↓ 选择，Enter 确认。</text><text class="note" y="56">Esc 收起菜单并返回触发按钮，焦点环 2 px。</text><text class="note" y="80">项目按钮标注 aria-expanded；当前行标注</text><text class="note" y="104">aria-current="page"，读出完整标题与状态。</text><text class="note" y="128">按钮读作「分析这份报告，更多操作」。</text></g>
+<rect x="48" y="904" width="1224" height="48" fill="#f7f7f8" rx="9"/><text x="66" y="933" class="bold">P1 待评审</text><text x="174" y="933" class="label">今天　　 昨天　　 最近 7 天　　 更早</text><text x="452" y="933" class="note">时间标题 12 px，与区标题左对齐，不可折叠，不增加行缩进。</text><text x="1254" y="933" text-anchor="end" class="muted">其他对话　/　Other conversations</text>
+</g></svg>
