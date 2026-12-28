@@ -396,6 +396,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const [skillIdx, setSkillIdx] = useState(0);
   const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
+  const [stoppingPlan, setStoppingPlan] = useState(false);
   const sendingRef = useRef(false);
   const pendingGroupSends = useRef(new Map<string, { key: string; requestId: string }>());
   const [sendError, setSendError] = useState<string | null>(null);
@@ -455,6 +456,13 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const plan = planId ? threadBoardTasks.filter(t => t.planSourceId === planId) : [];
   const planState = planId && [...messages].reverse().find(m =>
     m.meta?.sourceMessageId === planId && m.meta?.planState)?.meta?.planState;
+  const canStopPlan = Boolean(
+    plan.length > 0 &&
+    coordinator &&
+    planState !== "paused" &&
+    planState !== "completed" &&
+    planState !== "cancelled"
+  );
   const dispatchMembers = useMemo<GroupDispatchCandidate[]>(
     () => activeBots.map((bot) => ({ id: bot.id, name: bot.name, enabled: bot.enabled })),
     [activeBots]
@@ -927,6 +935,28 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     } finally {
       sendingRef.current = false;
       setSending(false);
+    }
+  };
+
+  const stopPlan = async () => {
+    if (!activeId || !canStopPlan || sendingRef.current || disabled) return;
+    sendingRef.current = true;
+    setStoppingPlan(true);
+    setSendError(null);
+    setSendNotice(null);
+    const threadAtStop = resolvedThreadId;
+    try {
+      await collab.sendGroupMessage(activeId, "暂停计划", {
+        threadId: threadAtStop ?? undefined,
+        mode: "chat"
+      });
+    } catch (err) {
+      if (shownGroupRef.current === activeId && shownThreadRef.current === threadAtStop) {
+        setSendError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      sendingRef.current = false;
+      setStoppingPlan(false);
     }
   };
 
@@ -1855,39 +1885,13 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                         </span>
                       )}
                       {plan.length > 0 && (
-                        <div className="ml-auto flex items-center gap-2">
-                          <button type="button" className="truncate tabular-nums hover:text-fg"
-                            onClick={() => setGroupView("board")} title="查看任务顺序与交付记录。在群内发送「暂停计划」「继续」或「取消计划」可控制后续派发。">
-                            {planState === "paused" ? "已暂停" : planState === "completed" ? "验收通过" :
-                              planState === "reviewing" ? "验收中" : planState === "cancelled" ? "已取消" : "任务板"}
-                            {" · "}{plan.filter(t => t.status === "completed").length}/{plan.length} 已完成
-                            {plan.some(t => t.status === "waiting_dependency") && " · 有任务等待前置交付"}
-                          </button>
-                          {coordinator && planState !== "paused" && planState !== "completed" && planState !== "cancelled" && (
-                            <button
-                              type="button"
-                              disabled={disabled || sending}
-                              className="shrink-0 rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
-                              title="暂停后续待执行步骤的派发（发送「继续」可恢复）"
-                              onClick={() => {
-                                if (!activeId || sendingRef.current || disabled) return;
-                                sendingRef.current = true;
-                                setSending(true);
-                                setSendError(null);
-                                void collab.sendGroupMessage(activeId, "暂停计划", { mode: "chat" })
-                                  .catch((err) => {
-                                    if (shownGroupRef.current === activeId) setSendError(err instanceof Error ? err.message : String(err));
-                                  })
-                                  .finally(() => {
-                                    sendingRef.current = false;
-                                    setSending(false);
-                                  });
-                              }}
-                            >
-                              暂停计划
-                            </button>
-                          )}
-                        </div>
+                        <button type="button" className="ml-auto truncate tabular-nums hover:text-fg"
+                          onClick={() => setGroupView("board")} title="查看任务顺序与交付记录。在群内发送「暂停计划」「继续」或「取消计划」可控制后续派发。">
+                          {planState === "paused" ? "已暂停" : planState === "completed" ? "验收通过" :
+                            planState === "reviewing" ? "验收中" : planState === "cancelled" ? "已取消" : "任务板"}
+                          {" · "}{plan.filter(t => t.status === "completed").length}/{plan.length} 已完成
+                          {plan.some(t => t.status === "waiting_dependency") && " · 有任务等待前置交付"}
+                        </button>
                       )}
                     </div>
                   )}
@@ -1904,7 +1908,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       members={dispatchMembers}
                       selected={dispatchTargets}
                       mode={sendMode}
-                      disabled={disabled || sending}
+                      disabled={disabled || sending || stoppingPlan}
                       onToggle={(botId) =>
                         setDispatchTargets((prev) => toggleDispatchTarget(prev, botId, dispatchMembers))
                       }
@@ -1926,7 +1930,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
 
                   <PromptTextarea
                     fieldRef={textareaRef}
-                    prediction={!sending && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
+                    prediction={!sending && !stoppingPlan && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
                       !skillTrigger && !turnSkillIds.length && !streamingList.length && !activeWorkers.length &&
                       !statuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
                         ? groupPrediction(active.id, messages.at(-1)) : null}
@@ -1946,7 +1950,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                     }
                     value={text}
                     disabled={disabled}
-                    readOnly={sending}
+                    readOnly={sending || stoppingPlan}
                     onChange={(e) => {
                       setText(e.target.value);
                       setCursorPos(e.target.selectionStart ?? e.target.value.length);
@@ -2013,11 +2017,12 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
 
                   <GroupComposerActions
                     task={sendMode === "task"} coordinator={Boolean(coordinator)} automatic={autoDispatchEnabled}
-                    saving={Boolean(daemonSettings.saving)} busy={sending} disabled={disabled} empty={!text.trim()}
+                    saving={Boolean(daemonSettings.saving)} busy={sending} stoppingPlan={stoppingPlan} canStopPlan={canStopPlan}
+                    disabled={disabled} empty={!text.trim()}
                     canMention={activeBots.length > 0} canPick={dispatchMembers.filter(member => member.enabled).length > 1}
                     picking={targetsOpen || dispatchTargets.length > 0} selected={dispatchTargets.length}
                     onMode={() => setSendMode(mode => mode === "task" ? "chat" : "task")}
-                    onAuto={toggleAutoDispatch} onInsert={insertTrigger} onSend={() => void submit()}
+                    onAuto={toggleAutoDispatch} onInsert={insertTrigger} onStopPlan={() => void stopPlan()} onSend={() => void submit()}
                     onPick={() => {
                       if (targetsOpen || dispatchTargets.length > 0) {
                         setTargetsOpen(false);
@@ -2025,7 +2030,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       } else setTargetsOpen(true);
                     }}
                     permissions={permissions && <ExecutionPermissions {...permissions}
-                      disabled={permissions.disabled || sending} roots={activeProjectPaths} followUp={false} />}
+                      disabled={permissions.disabled || sending || stoppingPlan} roots={activeProjectPaths} followUp={false} />}
                   />
                 </div>
               </div>

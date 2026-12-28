@@ -17,15 +17,51 @@ describe("群聊工作区控件", () => {
 
   it("发送期间锁定提及、技能和重复发送，保留权限状态", () => {
     const html = renderToStaticMarkup(<GroupComposerActions task={false} coordinator automatic saving={false}
-      canMention canPick picking selected={2} busy disabled={false} empty={false}
+      canMention canPick picking selected={2} busy canStopPlan disabled={false} empty={false}
       permissions={<span>工作区可写</span>} onMode={vi.fn()} onAuto={vi.fn()}
-      onPick={vi.fn()} onInsert={vi.fn()} onSend={vi.fn()} />);
-    for (const name of ["提及成员", "调用技能", "发送消息"]) {
+      onPick={vi.fn()} onInsert={vi.fn()} onStopPlan={vi.fn()} onSend={vi.fn()} />);
+    for (const name of ["提及成员", "调用技能", "停止计划", "发送消息"]) {
       const tag = html.match(new RegExp('<button[^>]*aria-label="' + name + '"[^>]*>'))?.[0];
       expect(tag).toContain('disabled=""');
     }
     expect(html).toContain("工作区可写");
     expect(html).toContain("成员 2");
+  });
+
+  it("停止计划按钮以方形图标置于发送键同一操作区，不阻断空输入停计划与正常发送", () => {
+    const activeHtml = renderToStaticMarkup(<GroupComposerActions task={false} coordinator automatic saving={false}
+      canMention canPick picking={false} selected={0} busy={false} canStopPlan disabled={false} empty
+      permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
+      onPick={vi.fn()} onInsert={vi.fn()} onStopPlan={vi.fn()} onSend={vi.fn()} />);
+    const groupMatch = activeHtml.match(/<div class="gc-send-group">([\s\S]*?)<\/div>/);
+    expect(groupMatch?.[1]).toBeTruthy();
+    expect(groupMatch?.[1]).toContain('class="gc-stop"');
+    expect(groupMatch?.[1]).toContain('title="停止计划"');
+    expect(groupMatch?.[1]).toContain('aria-label="停止计划"');
+    expect(groupMatch?.[1]).toContain("lucide-square");
+    expect(groupMatch?.[1]).toContain('class="gc-send"');
+    expect(groupMatch?.[1]).not.toContain(">暂停计划<");
+    expect(groupMatch?.[1]).not.toContain(">停止计划<");
+    const stopTag = activeHtml.match(/<button[^>]*aria-label="停止计划"[^>]*>/)?.[0];
+    const sendTag = activeHtml.match(/<button[^>]*aria-label="发送消息"[^>]*>/)?.[0];
+    expect(stopTag).not.toContain('disabled=""');
+    expect(sendTag).toContain('disabled=""');
+
+    const stoppingHtml = renderToStaticMarkup(<GroupComposerActions task={false} coordinator automatic saving={false}
+      canMention canPick picking={false} selected={0} busy={false} stoppingPlan canStopPlan disabled={false} empty={false}
+      permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
+      onPick={vi.fn()} onInsert={vi.fn()} onStopPlan={vi.fn()} onSend={vi.fn()} />);
+    const stoppingTag = stoppingHtml.match(/<button[^>]*aria-label="停止计划"[^>]*>/)?.[0];
+    expect(stoppingTag).toContain('disabled=""');
+    expect(stoppingTag).toContain('aria-busy="true"');
+    expect(stoppingHtml.match(/<button[^>]*aria-label="发送消息"[^>]*>/)?.[0]).toContain('disabled=""');
+
+    const idleHtml = renderToStaticMarkup(<GroupComposerActions task={false} coordinator automatic saving={false}
+      canMention canPick picking={false} selected={0} busy={false} canStopPlan={false} disabled={false} empty={false}
+      permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
+      onPick={vi.fn()} onInsert={vi.fn()} onStopPlan={vi.fn()} onSend={vi.fn()} />);
+    expect(idleHtml).not.toContain('aria-label="停止计划"');
+    expect(idleHtml.match(/<button[^>]*aria-label="发送消息"[^>]*>/)?.[0]).not.toContain('disabled=""');
   });
 
   it("待确认卡可以从团队进度定位，已完成的回执不会重复出现操作按钮", () => {

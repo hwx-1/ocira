@@ -435,7 +435,7 @@
 .oc-desktop .gc-composer { border-radius: 20px; box-shadow: var(--oc-lift); border-color: var(--border-strong); }
 .oc-desktop .gc-lanes article { border-radius: 14px; box-shadow: var(--oc-lift); }
 .oc-desktop .gc-lanes [data-lane=active] header::before { color: var(--oc-coral); }
-.oc-desktop .gc-actions .gc-send { border-radius: 50%; }
+.oc-desktop .gc-actions :is(.gc-send, .gc-stop) { border-radius: 50%; }
 @container group (width < 701px) {
   .oc-desktop .gc-nav[data-collapsed=false] { inset: 0 0 0 auto; }
 }

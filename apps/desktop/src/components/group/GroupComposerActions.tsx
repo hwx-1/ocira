@@ -1,19 +1,21 @@
-import { ArrowUp, AtSign, ChevronDown, Loader2, MessagesSquare, Slash, Users, Zap } from "lucide-react";
+import { ArrowUp, AtSign, ChevronDown, Loader2, MessagesSquare, Slash, Square, Users, Zap } from "lucide-react";
 import type { ReactNode } from "react";
 
 export function GroupComposerActions({ task, coordinator, automatic, saving, canMention, canPick,
-  picking, selected, busy, disabled, empty, permissions, onMode, onAuto, onPick, onInsert, onSend }: {
+  picking, selected, busy, stoppingPlan = false, canStopPlan = false, disabled, empty, permissions,
+  onMode, onAuto, onPick, onInsert, onStopPlan, onSend }: {
   task: boolean; coordinator: boolean; automatic: boolean; saving: boolean;
   canMention: boolean; canPick: boolean; picking: boolean; selected: number;
-  busy: boolean; disabled: boolean; empty: boolean; permissions: ReactNode;
+  busy: boolean; stoppingPlan?: boolean; canStopPlan?: boolean; disabled: boolean; empty: boolean; permissions: ReactNode;
   onMode: () => void; onAuto: () => void; onPick: () => void;
-  onInsert: (trigger: "@" | "/") => void; onSend: () => void;
+  onInsert: (trigger: "@" | "/") => void; onStopPlan?: () => void; onSend: () => void;
 }) {
+  const locked = busy || stoppingPlan;
   return <div className="gc-actions">
     <button type="button" className="gc-icon" title="提及成员" aria-label="提及成员"
-      disabled={disabled || busy || !canMention} onClick={() => onInsert("@")}><AtSign size={17} /></button>
+      disabled={disabled || locked || !canMention} onClick={() => onInsert("@")}><AtSign size={17} /></button>
     <button type="button" className="gc-icon" title="调用技能" aria-label="调用技能"
-      disabled={disabled || busy} onClick={() => onInsert("/")}><Slash size={16} /></button>
+      disabled={disabled || locked} onClick={() => onInsert("/")}><Slash size={16} /></button>
     <button type="button" className="gc-send-mode" aria-label="立即开工" aria-pressed={task}
       title={task ? "切回群内讨论" : coordinator ? "切换为立即开工，@所有人 仍由总控分工" : "切换为立即开工，跳过讨论直接派发"}
       onClick={onMode}>{task ? <Zap size={14} /> : <MessagesSquare size={14} />}
@@ -28,10 +30,27 @@ export function GroupComposerActions({ task, coordinator, automatic, saving, can
       className="gc-auto" onClick={onAuto}><i />自动派活</button>}
     <div className="flex-1" />
     {permissions}
-    <button className="gc-send" type="button" disabled={empty || busy || disabled}
-      title={task ? "立即并行开工" : "发送讨论消息"} aria-label="发送消息"
-      onMouseDown={event => event.preventDefault()} onClick={onSend}>
-      {busy ? <Loader2 size={17} className="animate-spin" /> : <ArrowUp size={20} />}
-    </button>
+    <div className="gc-send-group">
+      {canStopPlan && (
+        <button
+          className="gc-stop"
+          type="button"
+          disabled={disabled || locked || !onStopPlan}
+          title="停止计划"
+          aria-label="停止计划"
+          aria-busy={stoppingPlan || undefined}
+          onMouseDown={event => event.preventDefault()}
+          onClick={onStopPlan}
+        >
+          {stoppingPlan ? <Loader2 size={16} className="animate-spin" aria-hidden /> : <Square size={13} fill="currentColor" aria-hidden />}
+        </button>
+      )}
+      <button className="gc-send" type="button" disabled={empty || locked || disabled}
+        title={task ? "立即并行开工" : "发送讨论消息"} aria-label="发送消息"
+        aria-busy={busy || undefined}
+        onMouseDown={event => event.preventDefault()} onClick={onSend}>
+        {busy ? <Loader2 size={17} className="animate-spin" aria-hidden /> : <ArrowUp size={20} aria-hidden />}
+      </button>
+    </div>
   </div>;
 }
