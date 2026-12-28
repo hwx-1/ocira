@@ -47,6 +47,8 @@ it("loads retrieval, discovery and execution policies without live services", as
   const { createToolSession } = await import("../orchestrator/tool-session.js");
   const { createTurnRetrieval } = await import("../rag/turn.js");
   const { ToolPolicy } = await import("../orchestrator/tool-policy.js");
+  const { analyzeTurnIntent } = await import("../intent/index.js");
+  const { rankExperts } = await import("../experts/router.js");
   const { McpToolPages } = await import("../mcp/tool-pages.js");
   expect(rankMarkdown("guide", "", "离线编译", compileQuery("离线"))?.excerpt).toBe("离线编译");
   expect(orderSkills([], "offline", () => "")).toEqual([]);
@@ -54,5 +56,7 @@ it("loads retrieval, discovery and execution policies without live services", as
   expect(createToolSession).toBeTypeOf("function");
   expect(createTurnRetrieval).toBeTypeOf("function");
   expect(ToolPolicy).toBeTypeOf("function");
+  expect(analyzeTurnIntent({ prompt: "解释代码" }).orchestration.strategy).toBe("single_loop");
+  expect(rankExperts([], "离线")).toEqual([]);
   expect(new McpToolPages().snapshot()).toEqual({});
 });

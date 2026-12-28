@@ -1,15 +1,48 @@
 import { createTurnRetrieval } from "../../rag/turn.js";
-import { resolveTurnIntent } from "../prompt-intent.js";
+import { analyzeTurnIntent, type TurnIntentSnapshot } from "../../intent/index.js";
 import type { WorkflowInput, WorkflowHost } from "./contracts.js";
 
 export function loadWorkflowContext(host: Pick<WorkflowHost, "hooks" | "services">, input: WorkflowInput) {
-  const { taskId, round, userPrompt, workspaceRoot } = input;
+  const { taskId, round, userPrompt, workspaceRoot, extraRoots, forcedExpertId } = input;
   // Resolve memory against the stable project root (not an ephemeral worktree).
   // Fetch at execution time, never persist the memory block in task prompts.
   const taskRecord = host.services.tasks.getTask(taskId);
   const roundRecord = host.services.tasks.getTaskRound?.(taskId, round);
-  const intent = host.hooks.getTurnIntent?.(taskId, round)
-    ?? resolveTurnIntent(roundRecord?.rawPrompt ?? userPrompt, round === 1 ? userPrompt : "");
+  const rawQuery = roundRecord?.rawPrompt ?? (round === 1 ? taskRecord?.prompt : undefined) ?? userPrompt;
+  const autoExpertsCount = typeof host.services.experts.listAutoRoutableExperts === "function"
+    ? host.services.experts.listAutoRoutableExperts().length
+    : host.services.experts.listExperts().filter((expert) => expert.invocationMode === "auto").length;
+  const computed = analyzeTurnIntent({
+    prompt: rawQuery,
+    skillBlock: round === 1 ? userPrompt : "",
+    mode: roundRecord?.turnMode,
+    orchestration: {
+      orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
+      requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
+      untrustedEvent: Boolean(taskRecord?.untrustedEvent),
+      groupId: taskRecord?.groupId,
+      workerId: taskRecord?.workerId,
+      parentTaskId: taskRecord?.parentTaskId,
+      botId: taskRecord?.botId,
+      forcedExpertId,
+      hasRunContract: Boolean(host.hooks.getRunContract?.(taskId)),
+      extraRootsCount: extraRoots.length,
+      autoExpertsCount,
+      disableDocumentOutput: roundRecord?.disableDocumentOutput
+    }
+  });
+  const persistedIntent = host.hooks.getTurnIntent?.(taskId, round);
+  const intent = persistedIntent ?? computed.intent;
+  const analysis: TurnIntentSnapshot = persistedIntent && persistedIntent !== computed.intent
+    ? {
+        ...computed,
+        intent: persistedIntent,
+        deliverables: {
+          ...computed.deliverables,
+          workspaceWrite: persistedIntent === "edit" || persistedIntent === "resume_edit" || computed.deliverables.explicitWorkspaceTarget
+        }
+      }
+    : computed;
   const guidance = host.hooks.getProjectGuidance?.(taskId, round, workspaceRoot) ?? [];
   // Resolve against the authoritative group + stable root before planning, never a worktree.
   // Capture one immutable revision per execution. Later turns re-read the current sheet.
@@ -22,12 +55,13 @@ export function loadWorkflowContext(host: Pick<WorkflowHost, "hooks" | "services
   // pass a parent's private checklists or identity to a temporary agent.
   const projectOnly = Boolean(taskRecord?.groupId || roundRecord?.disableDocumentOutput ||
     taskRecord?.parentTaskId || taskRecord?.workerId || publicHandoff);
+  const read = taskRecord && !taskRecord.untrustedEvent ? host.services.captureMemoryRead?.(taskId) : undefined;
   const retrieval = createTurnRetrieval({
     audience: taskRecord?.untrustedEvent ? "external" : projectOnly ? "project" : "private",
     projectPath: taskRecord?.workspacePath ?? workspaceRoot, botId: taskRecord?.botId ?? undefined,
-    query: roundRecord?.rawPrompt ?? (round === 1 ? taskRecord?.prompt : undefined) ?? userPrompt
+    query: rawQuery
   }, {
-    canReadMemory: () => Boolean(taskRecord) && host.services.canReadMemory(taskId),
+    canReadMemory: read ?? (() => Boolean(taskRecord) && host.services.canReadMemory(taskId)),
     memory: host.services.readMemory,
     skills: (project, query) => host.services.skills.skillSources(project, query)
   });
@@ -40,5 +74,5 @@ export function loadWorkflowContext(host: Pick<WorkflowHost, "hooks" | "services
   const groupHandoff = role
     ? { core: publicHandoff?.core ?? "", details: [...role.details, ...(publicHandoff?.details ?? [])] }
     : publicHandoff;
-  return { intent, taskRecord, roundRecord, retrieval, guidance, publicHandoff, groupBotPrompt, groupHandoff };
+  return { intent, analysis, taskRecord, roundRecord, retrieval, guidance, publicHandoff, groupBotPrompt, groupHandoff };
 }

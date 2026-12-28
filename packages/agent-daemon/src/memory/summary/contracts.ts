@@ -30,7 +30,7 @@ export const reviewSelect = "SELECT id, path AS projectPath, content, sources, c
 export const args = (p: Scope) => [p.owner, p.projectPath, p.born] as const;
 export const scope = "owner=? AND path=? AND born=?";
 
-export type SummaryStore = Pick<DaemonDatabase, "db" | "getTask" | "getChatSession" | "getProject" |
+export type SummaryStore = Pick<DaemonDatabase, "db" | "memory" | "getTask" | "getChatSession" | "getProject" |
   "countQueuedFollowUps" | "addMemory" | "attachProjectMemoryProvenance" | "projectMemoryConflicts" |
   "projectMemoryHasReviewedClaim">;
 

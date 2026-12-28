@@ -12,13 +12,13 @@ fs.mkdirSync(tmpProject, { recursive: true });
 
 let daemonDb: typeof import("../db/sqlite.js").daemonDb;
 let createGroupCollabTools: typeof import("./group-collab-tools.js").createGroupCollabTools;
-let MAX_COLLAB_HOP_DEPTH: number;
+
 
 beforeAll(async () => {
   process.env.MYAGENT_HOME = tmpHome;
   process.env.DAEMON_DB_PATH = path.join(tmpHome, "collab.db");
   ({ daemonDb } = await import("../db/sqlite.js"));
-  ({ createGroupCollabTools, MAX_COLLAB_HOP_DEPTH } = await import("./group-collab-tools.js"));
+  ({ createGroupCollabTools } = await import("./group-collab-tools.js"));
 });
 
 afterAll(() => {
@@ -63,7 +63,7 @@ describe("WorkerCircuitBreaker 3 次连续失败熔断器", () => {
 });
 
 describe("群聊 Bot 自主协作工具与决策门闭环", () => {
-  it("支持 Bot 间提问、回信唤醒、非打扰状态与阻塞型决策门，并防自发自收和超深循环", async () => {
+  it("只向发起任务投递回信，禁止自发自收和二次转派，保留群决策门", async () => {
     const groupId = "grp_collab_1";
     daemonDb.createBot({
       id: "bot_fe",
@@ -87,8 +87,14 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
     daemonDb.updateGroupSoul(groupId, "必须保持三端协议字段一致");
     expect(daemonDb.getGroup(groupId)?.group_soul).toBe("必须保持三端协议字段一致");
 
+    const { beginAttempt } = await import("./task-settlement.js");
+    const { bindRequest } = await import("./group-requests.js");
+    for (const name of ["fe", "be"]) {
+      daemonDb.createWorker({ id: "w_" + name, taskId: "task_" + name + "_1", groupId,
+        botId: "bot_" + name, projectPath: tmpProject, agentKind: "builtin" });
+    }
     daemonDb.createTask({
-      id: "task_fe_1",
+      id: "task_fe_1", workerId: "w_fe",
       prompt: "改造群聊消息布局",
       workspacePath: tmpProject,
       groupId,
@@ -96,7 +102,7 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
       isolation: "worktree"
     });
     daemonDb.createTask({
-      id: "task_be_1",
+      id: "task_be_1", workerId: "w_be",
       prompt: "核对后端字段",
       workspacePath: tmpProject,
       groupId,
@@ -114,8 +120,12 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
     expect(daemonDb.claimGroupBoardTask(boardTask.id, groupId, "bot_fe", "task_fe_1")).toBe(true);
 
     const groupMsgs: Array<{ kind: string; content: string; meta: Record<string, unknown> }> = [];
-    const wakeTarget = vi.fn(() => ({ queued: true, taskId: "task_be_1" }));
-    const wakeAsker = vi.fn(() => ({ woken: true, taskId: "task_fe_1" }));
+    const feAttempt = beginAttempt("task_fe_1", 1);
+    const beAttempt = beginAttempt("task_be_1", 1);
+    const dispatchQuestion = vi.fn(async (mailId: number) => {
+      bindRequest(mailId, "task_be_1", "w_be", "desktop");
+      return { queued: true, taskId: "task_be_1" };
+    });
     const emitGate = vi.fn();
     const emitBoard = vi.fn();
 
@@ -124,15 +134,14 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
       groupId,
       botId: "bot_fe",
       botName: "前端主程",
-      workerId: null,
-      hopDepth: 0,
+      workerId: "w_fe", owner: "desktop", attemptId: feAttempt, active: () => true,
+      emitMessage: vi.fn(),
       isBotBusy: () => false,
       appendGroupMessage: (row) => groupMsgs.push({ kind: row.kind, content: row.content, meta: row.meta }),
       emitMailboxMessage: vi.fn(),
       emitGateUpdated: emitGate,
       emitBoardUpdated: emitBoard,
-      wakeTargetBot: wakeTarget,
-      wakeAskingBot: wakeAsker
+      dispatchQuestion
     });
 
     // 1. 成员发现
@@ -158,31 +167,35 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
     });
     expect(askRes.ok).toBe(true);
     expect(askRes.woken).toBe(true);
-    expect(wakeTarget).toHaveBeenCalledOnce();
+    expect(dispatchQuestion).toHaveBeenCalledOnce();
 
-    // 4. 后端主程回信并唤醒前端主程
+    // 4. 回复只关联原尝试，不能启动新轮次
     const beTools = createGroupCollabTools({
       taskId: "task_be_1",
       groupId,
       botId: "bot_be",
       botName: "后端主程",
-      workerId: null,
-      hopDepth: 1,
+      workerId: "w_be", owner: "desktop", attemptId: beAttempt, active: () => true,
+      emitMessage: vi.fn(),
       isBotBusy: () => false,
       appendGroupMessage: (row) => groupMsgs.push({ kind: row.kind, content: row.content, meta: row.meta }),
       emitMailboxMessage: vi.fn(),
       emitGateUpdated: emitGate,
       emitBoardUpdated: emitBoard,
-      wakeTargetBot: wakeTarget,
-      wakeAskingBot: wakeAsker
+      dispatchQuestion
     });
     const replyRes = await (beTools["collab.replyMail"].execute as (args: any) => Promise<any>)({
       mailId: askRes.mailId,
       body: "已核对 relay 源码，四个字段均透传不改写。"
     });
     expect(replyRes.ok).toBe(true);
-    expect(replyRes.wokenAskingBot).toBe(true);
-    expect(wakeAsker).toHaveBeenCalledOnce();
+    expect(replyRes.wokenAskingBot).toBe(false);
+    expect(daemonDb.consumeGroupReplies("task_fe_1", beAttempt, "desktop")).toEqual([]);
+    expect(daemonDb.consumeGroupReplies("task_fe_1", feAttempt, "other")).toEqual([]);
+    expect(daemonDb.consumeGroupReplies("task_fe_1", feAttempt, "desktop")).toEqual([
+      { mailId: askRes.mailId, body: "已核对 relay 源码，四个字段均透传不改写。" }
+    ]);
+    expect(daemonDb.consumeGroupReplies("task_fe_1", feAttempt, "desktop")).toEqual([]);
 
     // 5. 非打扰进度汇报（不触发任何唤醒）
     const statusRes = await (feTools["collab.postStatus"].execute as (args: any) => Promise<any>)({
@@ -190,7 +203,7 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
       summary: "已收到后端核对结论，准备实施改造"
     });
     expect(statusRes.ok).toBe(true);
-    expect(wakeTarget).toHaveBeenCalledTimes(1);
+    expect(dispatchQuestion).toHaveBeenCalledTimes(1);
 
     // 6. 创建阻塞型决策门（自动挂起任务板条目为 pending_approval）
     const gateRes = await (feTools["collab.createGate"].execute as (args: any) => Promise<any>)({
@@ -216,30 +229,12 @@ describe("群聊 Bot 自主协作工具与决策门闭环", () => {
     const reviewed = daemonDb.reviewGroupBoardTask(boardTask.id, "approved", "按 A 执行");
     expect(reviewed?.status).toBe("approved");
 
-    // 8. 超过最大跳数上限禁止继续外发
-    const deepTools = createGroupCollabTools({
-      taskId: "task_fe_1",
-      groupId,
-      botId: "bot_fe",
-      botName: "前端主程",
-      workerId: null,
-      hopDepth: MAX_COLLAB_HOP_DEPTH,
-      isBotBusy: () => false,
-      appendGroupMessage: vi.fn(),
-      emitMailboxMessage: vi.fn(),
-      emitGateUpdated: vi.fn(),
-      emitBoardUpdated: vi.fn(),
-      wakeTargetBot: vi.fn(() => ({ queued: true })),
-      wakeAskingBot: vi.fn(() => ({ woken: true }))
-    });
-    const blocked = await (deepTools["collab.askBot"].execute as (args: any) => Promise<any>)({
-      toBot: "bot_be",
-      type: "question",
-      subject: "超深追问",
-      body: "应被拦下"
+    // 8. 接收任务不能再转派，重建工具集或重启不重置此限制
+    const blocked = await (beTools["collab.askBot"].execute as (args: any) => Promise<any>)({
+      toBot: "bot_fe", type: "question", subject: "嵌套追问", body: "应被拦下"
     });
     expect(blocked.ok).toBe(false);
-    expect(blocked.error).toContain("最大深度");
+    expect(blocked.error).toContain("不可再次转派");
 
     // 9. 调用 collab.createGate 后 0 文件改动允许安全结案等待唤醒
     expect(

@@ -3,6 +3,7 @@ import type { ModelStream } from "../../model-pool/gateway/types.js";
 import { toolTargetFromArgs, type ToolLedgerEntry } from "../dependency-handoff.js";
 import type { StreamContinuationCapture } from "../stream-continuation.js";
 import { captureObservedReceipt } from "./receipts.js";
+import { isFileBlock, type FileIssue } from "../../delivery/decision.js";
 
 /** The model protocol ends here. Observers never receive private reasoning or raw tool results. */
 export interface StreamObserver {
@@ -30,6 +31,7 @@ export class AgentStream {
     let start = this.fullOutput.length;
     let sawToolCall = false;
     let sawFinish = false;
+    let blocked: FileIssue | undefined;
     let finishReason: string | undefined;
     let responded = false;
     let thinking = false;
@@ -78,6 +80,7 @@ export class AgentStream {
             call.toolName, toolTargetFromArgs(call.args), part.result, this.validationJobs
           );
           if (typeof part.toolCallId === "string") observer.result?.(part.toolCallId, receipt);
+          if (receipt?.fileIssue && isFileBlock(receipt.fileIssue)) blocked ??= receipt.fileIssue;
           break;
         }
         case "step-finish": {
@@ -94,6 +97,9 @@ export class AgentStream {
           }
           capture.finishStep(true, replacement);
           observer.stepEnd?.();
+          // Drain all tool results in this step, then stop. A policy decision is
+          // terminal for this attempt, including on model routes with more steps.
+          if (blocked) return { sawToolCall, sawFinish, finishReason, blocked };
           start = this.fullOutput.length;
           break;
         }
@@ -106,6 +112,6 @@ export class AgentStream {
       }
     }
     append(splitter.flush());
-    return { sawToolCall, sawFinish, finishReason };
+    return { sawToolCall, sawFinish, finishReason, blocked };
   }
 }

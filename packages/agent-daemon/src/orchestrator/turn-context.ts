@@ -1,3 +1,4 @@
+import type { TurnCollaborationMode } from "@myagent/protocol-sdk";
 import type { TaskTranscriptEntry } from "../db/sqlite.js";
 import { priorTurnRecords } from "./turn-records.js";
 import { resolveTurnIntent } from "./prompt-intent.js";
@@ -47,10 +48,19 @@ export function buildFollowUpTurn(
   prompt: string,
   round: number,
   skillBlock = "",
-  transcript: TaskTranscriptEntry[] = []
+  transcript: TaskTranscriptEntry[] = [],
+  options?: { mode?: TurnCollaborationMode; explicitInputReply?: boolean }
 ) {
   const { turns, nodes, settled, feedback } = priorTurnRecords(original, rows, round, transcript);
-  const intent = resolveTurnIntent(prompt, skillBlock, turns.map(t => t.user));
+  const rawPriorStatus = settled.get(round - 1);
+  const priorStatus = rawPriorStatus === "completed" || rawPriorStatus === "waiting_input"
+    || rawPriorStatus === "failed" || rawPriorStatus === "cancelled"
+    ? rawPriorStatus : undefined;
+  const intent = resolveTurnIntent(prompt, skillBlock, turns.map(t => t.user), {
+    mode: options?.mode,
+    priorStatus,
+    explicitInputReply: options?.explicitInputReply
+  });
   // A completed node is not a completed turn. Do not revive a draft from a
   // cancelled or failed run, or an already superseded question, as a decision.
   const outputs = [...nodes.values()].map(node => {

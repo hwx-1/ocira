@@ -98,7 +98,9 @@ export const EngineSettingsSchema = z.object({
     outputVerbosity: OutputVerbositySchema.default("default"),
     memoryEnabled: z.boolean().default(true),
     /** 允许本机已完成的对话和任务识别明确的长期记忆指令（不额外调用模型） */
-    memoryAutoGenerate: z.boolean().default(false)
+    memoryAutoGenerate: z.boolean().default(false),
+    /** 本地记忆语义检索。仅使用内置模型，不影响文件检索或外部模型授权。 */
+    memorySemanticSearch: z.boolean().default(false)
   }).default({}),
 
   notifications: z.object({

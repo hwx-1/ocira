@@ -83,9 +83,14 @@ async function taskOutput(daemon: IsolatedDaemon, taskId: string): Promise<{ out
 }
 
 describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
-  it(
-    "同一真实任务同时使用三个来源，停用/撤销后消失且无遗留进程",
-    async () => {
+  it.each([
+    { transport: "ws", mode: "read-only", canInvoke: false },
+    { transport: "ws", mode: "workspace-write", canInvoke: false },
+    { transport: "stdio", mode: "read-only", canInvoke: false },
+    { transport: "stdio", mode: "workspace-write", canInvoke: true }
+  ] as const)(
+    "预设的 MCP 工具仍须桌面归属、沙箱许可和人工审批 ($transport, $mode)",
+    async ({ transport, mode, canInvoke }) => {
       const parent = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-triad-smoke-"));
       parents.push(parent);
       const project = path.join(parent, "project");
@@ -114,7 +119,10 @@ describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
         permissions: []
       }));
 
-      const daemon = await startIsolatedDaemon({ workspace: project });
+      const daemon = await startIsolatedDaemon({
+        workspace: project, transport, executable: process.env.OCIRA_TEST_SIDECAR,
+        env: { SANDBOX_MODE: mode, BOT_WEBHOOK_ENABLED: "0" }
+      });
       instances.push(daemon);
 
       // 1) 只读扫描：项目 Skill/MCP 未信任，Provider 走显式清单路径。
@@ -134,17 +142,18 @@ describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
         projectPath: project,
         trusted: true,
         confirmed: true,
-        pluginIds: [skill!.id, mcp!.id]
+        pluginIds: [skill!.id, mcp!.id],
+        fingerprints: { [mcp!.id]: mcp!.fingerprint, [skill!.id]: skill!.fingerprint }
       });
-      expect((await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: skill!.id, enabled: true })).enabled).toBe(true);
-      await daemon.rpc("pluginV2.approvePermissions", { pluginId: mcp!.id });
-      const mcpEnabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, enabled: true });
+      expect((await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: skill!.id, fingerprint: skill!.fingerprint, enabled: true })).enabled).toBe(true);
+      await daemon.rpc("pluginV2.approvePermissions", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint });
+      const mcpEnabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint, enabled: true });
       expect(mcpEnabled.runtimeState?.status).toBe("running");
       expect(mcpEnabled.runtimeState?.toolCount).toBe(2);
       const mcpPid = mcpEnabled.runtimeState?.pid;
       expect(Number.isInteger(mcpPid) && mcpPid! > 0).toBe(true);
 
-      await daemon.rpc("pluginV2.setEnabled", { pluginId: provider!.id, enabled: true });
+      await daemon.rpc("pluginV2.setEnabled", { pluginId: provider!.id, fingerprint: provider!.fingerprint, enabled: true });
       const registered = await daemon.rpc<{ models: Array<{ logicalModelId: string }> }>("pluginV2.provider.register", {
         pluginId: provider!.id
       });
@@ -184,11 +193,12 @@ describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
       const firstRun = await driveTask(daemon, first.taskId);
       expect(firstRun.status, JSON.stringify(await taskOutput(daemon, first.taskId))).toBe("completed");
       const firstOutput = await taskOutput(daemon, first.taskId);
-      expect(firstOutput.output).toContain("triad-ok skill=true mcp=true");
+      expect(firstOutput.output).toContain(canInvoke ? "triad-ok skill=true mcp=true" : "triad-ok skill=true mcp=missing");
+      expect(firstRun.approvals.filter(type => type === "mcp.tool")).toHaveLength(canInvoke ? 1 : 0);
       const mcpToolEvents = firstOutput.events
         .map((row) => row.event)
         .filter((event) => event.type === "plugin.tool");
-      expect(mcpToolEvents.some((event) => event.phase === "completed")).toBe(true);
+      expect(mcpToolEvents.filter(event => event.phase === "completed")).toHaveLength(canInvoke ? 1 : 0);
 
       // 4) 停用 Skill 与 MCP 后，同一真实任务中两者同时消失；拒绝写入审计可查。
       await daemon.rpc("pluginV2.setEnabled", { pluginId: skill!.id, enabled: false });

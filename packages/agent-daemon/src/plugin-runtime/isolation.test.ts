@@ -40,6 +40,11 @@ const network = await new Promise(resolve => {
 const probe = spawnSync(process.execPath, ["-e", "process.exit(0)"], { stdio: "inherit", timeout: 5000 });
 if (probe.error?.code === "ETIMEDOUT") throw probe.error;
 console.log(JSON.stringify({
+  ...(process.platform === "darwin" && {
+    privateDirectory: process.cwd() === process.env.HOME && process.cwd().includes("/ocira-child-"),
+    listParent: allowed(() => fs.readdirSync("..")),
+    scratchWrite: allowed(() => fs.writeFileSync("scratch.txt","fail"))
+  }),
   code: allowed(() => fs.readFileSync(new URL(import.meta.url))),
   read: allowed(() => fs.readFileSync(secret)),
   stat: allowed(() => fs.statSync(secret)),
@@ -61,7 +66,9 @@ console.log(JSON.stringify({
     const watchdog = setTimeout(() => child.kill("SIGKILL"), 25_000);
     const [status] = await once(child, "close").finally(() => clearTimeout(watchdog));
     expect(status, err).toBe(0);
-    expect(JSON.parse(out)).toEqual({ code: true, read: false, stat: false, write: false, child: false, network: false });
+    expect(JSON.parse(out)).toEqual({
+      ...(process.platform === "darwin" && { privateDirectory: true, listParent: false, scratchWrite: false }),
+      code: true, read: false, stat: false, write: false, child: false, network: false });
     expect(fs.existsSync(target)).toBe(false);
   } finally {
     server.close();

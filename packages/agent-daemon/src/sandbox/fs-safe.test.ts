@@ -89,6 +89,25 @@ describe("createWorkspaceTools 多根", () => {
     } finally { settings.mockRestore(); }
   });
 
+  it("compares bytes when a concurrent asset replacement preserves both size and mtime", async () => {
+    const call = { toolCallId: "asset-race", messages: [] };
+    const filename = "reviewed.svg";
+    const target = path.join(primary, filename);
+    const timestamp = new Date("2025-01-01T00:00:00Z");
+    fs.writeFileSync(target, "<svg id='a'/>");
+    fs.utimesSync(target, timestamp, timestamp);
+    const beforeWrite = vi.fn(() => true);
+    const tools = createWorkspaceTools(roots(), "asset-race", async () => {
+      fs.writeFileSync(target, "<svg id='b'/>");
+      fs.utimesSync(target, timestamp, timestamp);
+      return { approved: true, beforeWrite };
+    });
+    expect(await tools["fs.writeAsset"].execute!({ filePath: filename, text: "<svg/>", reason: "fixture" }, call))
+      .toMatchObject({ status: "conflict" });
+    expect(beforeWrite).not.toHaveBeenCalled();
+    expect(fs.readFileSync(target, "utf8")).toBe("<svg id='b'/>");
+  });
+
   it("uses canonical target for path policies and rechecks read-only after an approval", async () => {
     const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" } }));
     try {

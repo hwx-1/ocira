@@ -16,6 +16,7 @@ export interface ApprovalDecision {
   reviewedConfinedTerminal?: true;
   /** A hard policy denial is not a denial by the owner or a prompt to try an escape. */
   blockedByPolicy?: boolean;
+  denialCode?: "POLICY_DENIED" | "READ_ONLY" | "PERMISSIONS_CHANGED" | "APPROVAL_EXPIRED" | "REVIEW_DENIED";
   /** 插件工具授权范围；普通内置工具不使用。缺省按 once 处理。 */
   scope?: "once" | "session" | "plugin-version";
   /** 用户编辑后的最终文件内容；缺省表示按提案原样执行 */

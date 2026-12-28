@@ -1,4 +1,6 @@
 import type { ExpertConfig, ExpertDomain, ExpertRouteMatch } from "@myagent/protocol-sdk";
+import { compileRetrieval } from "../rag/hybrid.js";
+import type { EmbeddingModel } from "../rag/vector.js";
 
 const DOMAIN_HINTS: Record<ExpertDomain, string[]> = {
   engineering: [
@@ -16,6 +18,8 @@ const DOMAIN_HINTS: Record<ExpertDomain, string[]> = {
   ],
   general: ["总结", "分析", "整理", "计划", "协助"]
 };
+
+const SEMANTIC_THRESHOLD = 0.42;
 
 function tokens(text: string): string[] {
   const lower = text.toLowerCase();
@@ -36,16 +40,23 @@ function includesNeedle(haystack: string, needle: string): boolean {
 }
 
 /**
- * 本地语义候选排序：不依赖额外模型调用，只负责缩小主控选择范围。
+ * 本地混合语义候选排序（词法 + 本机 Blink 256 维向量）：
+ * 不依赖额外远程模型调用，且在无本地向量模型时自动退化为纯词法打分。
  * 主控仍可结合 DAG 上下文做最终选择；显式专家由调用方直接放行。
  */
-export function rankExperts(experts: ExpertConfig[], prompt: string, limit = 8): ExpertRouteMatch[] {
+export function rankExperts(
+  experts: ExpertConfig[],
+  prompt: string,
+  limit = 8,
+  model?: () => EmbeddingModel | undefined
+): ExpertRouteMatch[] {
   const query = prompt.toLowerCase();
   const queryTokens = new Set(tokens(prompt));
+  const retrieval = compileRetrieval(prompt, model);
+
   const matches = experts.map((expert) => {
     let score = 0;
     const reasons: string[] = [];
-    const id = expert.id.toLowerCase();
     const name = expert.name.toLowerCase();
 
     if (includesNeedle(query, expert.id) || query.includes(name)) {
@@ -72,7 +83,6 @@ export function rankExperts(experts: ExpertConfig[], prompt: string, limit = 8):
       }
     }
 
-    const description = expert.description.toLowerCase();
     const descTokens = tokens(expert.description);
     const descOverlap = descTokens.filter((token) => token.length >= 2 && queryTokens.has(token)).length;
     if (descOverlap > 0) {
@@ -88,6 +98,14 @@ export function rankExperts(experts: ExpertConfig[], prompt: string, limit = 8):
     if (domainHits > 0) {
       score += Math.min(12, domainHits * 3);
       if (reasons.length === 0) reasons.push(`属于${domainLabel(expert.domain)}领域`);
+    }
+
+    // 复用本机 Blink 64M int8 向量通道，补齐跨语言/同义改写召回（无模型时返回 undefined）。
+    const profileText = `${expert.name} ${expert.description} ${expert.skills.slice(0, 12).join(" ")}`.slice(0, 800);
+    const similarity = retrieval.similarity?.(profileText);
+    if (similarity !== undefined && similarity >= SEMANTIC_THRESHOLD) {
+      score += Math.round(8 + 28 * (similarity - SEMANTIC_THRESHOLD));
+      if (reasons.length < 3) reasons.push("语义高度相关");
     }
 
     // 有交付清单的专家通常更适合作为执行候选；只做轻微加权，不压过语义匹配。

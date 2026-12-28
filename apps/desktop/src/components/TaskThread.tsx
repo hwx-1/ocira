@@ -710,13 +710,16 @@ function TurnSection({
       const split = splitFinalAnswer(steps);
       const fallback = getNodeResultText(node);
       const resolved = split.finalText ? split : { processSteps: steps, finalText: fallback };
-      const keepInProcess = Boolean(daemonAnswer) && node.nodeId !== answerSource;
+      const keepInProcess = turnStatus === "failed" || Boolean(daemonAnswer) && node.nodeId !== answerSource;
       map.set(node.nodeId, keepInProcess ? { processSteps: steps, finalText: resolved.finalText } : resolved);
     }
     return map;
-  }, [workNodes, detail, turn.round]);
+  }, [workNodes, detail, turn.round, turnStatus]);
 
   const finalResult = useMemo(() => {
+    // A failed receipt supersedes any streamed completion claim or legacy answer.
+    // The node text stays expandable in the process. Show the reason once below.
+    if (turnStatus === "failed" || finishItem?.files?.outcome === "uncertain") return getFinalAnswer(detail, turn.round);
     // 优先用 daemon 收口的唯一答案（Codex 语义：一轮一份干净 Markdown，不带节点标题）
     const fromDaemon = getFinalAnswer(detail, turn.round);
     if (fromDaemon) return fromDaemon;
@@ -729,7 +732,7 @@ function TurnSection({
       .filter((s) => s.content);
     if (sections.length <= 1) return sections[0]?.content ?? "";
     return sections.map((s) => `### ${s.title}\n\n${s.content}`).join("\n\n");
-  }, [detail, turn.round, workNodes, nodeSplits]);
+  }, [detail, turn.round, workNodes, nodeSplits, turnStatus, finishItem?.files?.outcome]);
   // 最终答复里如果带「已生成素材」清单，同样渲染成可打开 / 可预览的卡片（落在任务工作目录）
   const { body: finalResultBody, assets: finalResultAssets } = useMemo(
     () => parseGeneratedAssets(finalResult),
@@ -997,7 +1000,9 @@ function TurnSection({
         <div className="rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] leading-[1.6] text-red">
           <div className="flex items-center gap-1.5 font-medium">
             <CircleX size={14} className="shrink-0" />
-            <span>任务执行失败</span>
+            <span>{finishItem?.files?.outcome === "blocked" ? "文件交付受阻" :
+              finishItem?.files?.outcome === "partial" ? "文件交付未完成" :
+              finishItem?.files?.outcome === "uncertain" ? "文件写入结果待核对" : "任务执行失败"}</span>
           </div>
           {errorSummary && <div className="mt-1 break-words text-xs opacity-90">{errorSummary}</div>}
         </div>

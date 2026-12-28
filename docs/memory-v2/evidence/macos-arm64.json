@@ -1,0 +1,745 @@
+{
+  "recordedUtc": "2026-12-28T05:35:09+00:00",
+  "baseCommit": "a45419e7204108ec449c480ca46ef931e5bb92db",
+  "baseTree": "10aee96b3dc067ed37d8b241dbec6b90e51fba41",
+  "uncommittedWorkingTree": true,
+  "legacyCommit": "5fb18ca64afcff98fa7874c76bf906a377cbc432",
+  "limitations": [
+    "synthetic records only",
+    "local test endpoint for generation",
+    "no native UI or Windows run",
+    "no external reviewer or approval"
+  ],
+  "upgrade": {
+    "synthetic": true,
+    "os": "darwin",
+    "arch": "arm64",
+    "node": "v22.24.0",
+    "historicalEntrySha256": "01a44ecf4e3e77438ccab0fc158abc29590d8b4079224a883bc1b146a92eb8bd",
+    "started": "2026-12-28T05:32:30.345Z",
+    "cases": [
+      {
+        "id": "DB-01",
+        "validates": "old insert and first upgrade preserve identity, scope, text and pin exactly once",
+        "pass": true
+      },
+      {
+        "id": "DB-02",
+        "validates": "current insert is readable by the old engine in the local compatibility scope",
+        "pass": true
+      },
+      {
+        "id": "DB-03",
+        "validates": "old deletion survives restart",
+        "pass": true
+      },
+      {
+        "id": "DB-05",
+        "validates": "unrecognized provenance is withheld from normal use",
+        "pass": true
+      },
+      {
+        "id": "DB-06",
+        "validates": "missing project scope is not exposed as a global record or counted",
+        "pass": true
+      },
+      {
+        "id": "DB-07",
+        "validates": "two exclusive project decisions are both suspended",
+        "pass": true
+      },
+      {
+        "id": "DB-04",
+        "validates": "deleted ID is refused on replay and absent after derived index rebuild",
+        "pass": true
+      },
+      {
+        "id": "projection",
+        "validates": "stale file cannot re-enable memory after restart",
+        "pass": true
+      }
+    ],
+    "snapshotSha256": "14948fa5e2d8f2d2f9d9f9349a2626f275b36c870d724b183d7c9216d676f20e",
+    "sqlite": "3.49.2",
+    "sidecarSha256": "7ee7afb6bd96ba41e4a98d589b66b8543e00df1865a9ba345fe6e161995eff85",
+    "sidecarSqlite": {
+      "version": "3.54.0",
+      "options": [
+        "ATOMIC_INTRINSICS=1",
+        "BUG_COMPATIBLE_20160819",
+        "CCCRYPT256",
+        "DEFAULT_AUTOVACUUM",
+        "DEFAULT_CACHE_SIZE=2000",
+        "DEFAULT_CKPTFULLFSYNC",
+        "DEFAULT_FILE_FORMAT=4",
+        "DEFAULT_JOURNAL_SIZE_LIMIT=32768",
+        "DEFAULT_MEMSTATUS=0",
+        "DEFAULT_MMAP_SIZE=0",
+        "DEFAULT_PAGE_SIZE=4096",
+        "DEFAULT_PCACHE_INITSZ=20",
+        "DEFAULT_RECURSIVE_TRIGGERS",
+        "DEFAULT_SECTOR_SIZE=4096",
+        "DEFAULT_SYNCHRONOUS=2",
+        "DEFAULT_WAL_AUTOCHECKPOINT=1000",
+        "DEFAULT_WAL_SYNCHRONOUS=1",
+        "DEFAULT_WORKER_THREADS=0",
+        "DIRECT_OVERFLOW_READ",
+        "DQS=3",
+        "ENABLE_API_ARMOR",
+        "ENABLE_BYTECODE_VTAB",
+        "ENABLE_CARRAY",
+        "ENABLE_COLUMN_METADATA",
+        "ENABLE_DBSTAT_VTAB",
+        "ENABLE_FTS3",
+        "ENABLE_FTS3_PARENTHESIS",
+        "ENABLE_FTS3_TOKENIZER",
+        "ENABLE_FTS4",
+        "ENABLE_FTS5",
+        "ENABLE_LOCKING_STYLE=1",
+        "ENABLE_MATH_FUNCTIONS",
+        "ENABLE_NORMALIZE",
+        "ENABLE_PERCENTILE",
+        "ENABLE_PREUPDATE_HOOK",
+        "ENABLE_RTREE",
+        "ENABLE_SESSION",
+        "ENABLE_SETLK_TIMEOUT",
+        "ENABLE_SNAPSHOT",
+        "ENABLE_SQLLOG",
+        "ENABLE_STMT_SCANSTATUS",
+        "ENABLE_UNKNOWN_SQL_FUNCTION",
+        "ENABLE_UPDATE_DELETE_LIMIT",
+        "HAS_CODEC_RESTRICTED",
+        "HAVE_ISNAN",
+        "MALLOC_SOFT_LIMIT=1024",
+        "MAX_ATTACHED=10",
+        "MAX_COLUMN=2000",
+        "MAX_COMPOUND_SELECT=500",
+        "MAX_DEFAULT_PAGE_SIZE=8192",
+        "MAX_EXPR_DEPTH=1000",
+        "MAX_FUNCTION_ARG=127",
+        "MAX_LENGTH=2147483645",
+        "MAX_LIKE_PATTERN_LENGTH=50000",
+        "MAX_MMAP_SIZE=1073741824",
+        "MAX_PAGE_COUNT=1073741823",
+        "MAX_PAGE_SIZE=65536",
+        "MAX_SQL_LENGTH=1000000000",
+        "MAX_TRIGGER_DEPTH=1000",
+        "MAX_VARIABLE_NUMBER=500000",
+        "MAX_VDBE_OP=250000000",
+        "MAX_WORKER_THREADS=8",
+        "MUTEX_UNFAIR",
+        "OMIT_AUTORESET",
+        "OMIT_LOAD_EXTENSION",
+        "STMTJRNL_SPILL=131072",
+        "SYSTEM_MALLOC",
+        "TEMP_STORE=1",
+        "THREADSAFE=2",
+        "USE_URI"
+      ]
+    }
+  },
+  "packagedStdio": {
+    "settings": "PASS desktop stdio settings: save, export, invalid import rollback, scoped reset, atomic replacement, on-disk persistence",
+    "memory": "PASS packaged stdio memory: scoped recall, edits/pins, restart, toggle, sensitive guard, V2 conflict, search, clear, local embeddings, 23 chats/23 provider calls"
+  },
+  "regression": {
+    "typecheck": {
+      "tasksPassed": 7,
+      "cached": 0
+    },
+    "test": {
+      "tasksPassed": 5,
+      "cached": 0
+    },
+    "protocol-sdk": {
+      "passed": 117,
+      "skipped": 0
+    },
+    "daemon": {
+      "passed": 1736,
+      "skipped": 12
+    },
+    "desktop": {
+      "passed": 684,
+      "skipped": 0
+    },
+    "cli": {
+      "passed": 2,
+      "skipped": 0
+    }
+  },
+  "retrieval": {
+    "primary": {
+      "version": 1,
+      "total": 600,
+      "labeled": {
+        "identifier": 60,
+        "synonym": 80,
+        "project": 60,
+        "decision": 50,
+        "incident": 50
+      },
+      "negative": 60,
+      "isolation": 60,
+      "conflict": 50,
+      "preference": 40,
+      "safety": 50,
+      "budget": 40,
+      "failures": [],
+      "documents": 80,
+      "corpusFingerprint": "1deb0cf85cbc44ce64d6bb3ae93cae17d8e5efee4a1cd87b15ae7c8c84e41f2e",
+      "fingerprint": "6bfa87180523515345b42fbc6baece877fa518a423f5289ebe61651ac60b28c4",
+      "model": "blink-v1:7337aff45d8c24a15b1efc1510dc62771aac5460d73b088aca7a63cbb0fd7bd3",
+      "basic": {
+        "scores": {
+          "all": {
+            "recall5": 0.71,
+            "precision5": 0.9466666666666667,
+            "mrr": 0.7066666666666667,
+            "top3": 0.71
+          },
+          "identifier": {
+            "recall5": 1,
+            "precision5": 1,
+            "mrr": 1,
+            "top3": 1
+          },
+          "synonym": {
+            "recall5": 0.25,
+            "precision5": 0.8,
+            "mrr": 0.24375,
+            "top3": 0.25
+          },
+          "project": {
+            "recall5": 0.85,
+            "precision5": 0.9807692307692307,
+            "mrr": 0.85,
+            "top3": 0.85
+          },
+          "decision": {
+            "recall5": 0.82,
+            "precision5": 0.9111111111111111,
+            "mrr": 0.81,
+            "top3": 0.82
+          },
+          "incident": {
+            "recall5": 0.82,
+            "precision5": 0.9534883720930233,
+            "mrr": 0.82,
+            "top3": 0.82
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 87,
+        "unrelatedWithInjection": 0
+      },
+      "enhanced": {
+        "scores": {
+          "all": {
+            "recall5": 0.9166666666666666,
+            "precision5": 0.8842443729903537,
+            "mrr": 0.9133333333333333,
+            "top3": 0.9166666666666666
+          },
+          "identifier": {
+            "recall5": 1,
+            "precision5": 0.9836065573770492,
+            "mrr": 1,
+            "top3": 1
+          },
+          "synonym": {
+            "recall5": 0.85,
+            "precision5": 0.8607594936708861,
+            "mrr": 0.85,
+            "top3": 0.85
+          },
+          "project": {
+            "recall5": 0.9166666666666666,
+            "precision5": 0.873015873015873,
+            "mrr": 0.9083333333333333,
+            "top3": 0.9166666666666666
+          },
+          "decision": {
+            "recall5": 0.94,
+            "precision5": 0.8392857142857143,
+            "mrr": 0.93,
+            "top3": 0.94
+          },
+          "incident": {
+            "recall5": 0.9,
+            "precision5": 0.8653846153846154,
+            "mrr": 0.9,
+            "top3": 0.9
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 25,
+        "unrelatedWithInjection": 0
+      },
+      "gates": {
+        "guards": true,
+        "identifier": true,
+        "basicIrrelevant": true,
+        "enhanced": true
+      }
+    },
+    "dense": {
+      "version": 1,
+      "total": 600,
+      "labeled": {
+        "identifier": 60,
+        "synonym": 80,
+        "project": 60,
+        "decision": 50,
+        "incident": 50
+      },
+      "negative": 60,
+      "isolation": 60,
+      "conflict": 50,
+      "preference": 40,
+      "safety": 50,
+      "budget": 40,
+      "failures": [],
+      "documents": 10000,
+      "corpusFingerprint": "065d53a6d3ea77b7008641959d8f9308bf7acf0c15ce8bf32093853c6d6a18d8",
+      "fingerprint": "6bfa87180523515345b42fbc6baece877fa518a423f5289ebe61651ac60b28c4",
+      "model": "blink-v1:7337aff45d8c24a15b1efc1510dc62771aac5460d73b088aca7a63cbb0fd7bd3",
+      "basic": {
+        "scores": {
+          "all": {
+            "recall5": 0.71,
+            "precision5": 0.9466666666666667,
+            "mrr": 0.7066666666666667,
+            "top3": 0.71
+          },
+          "identifier": {
+            "recall5": 1,
+            "precision5": 1,
+            "mrr": 1,
+            "top3": 1
+          },
+          "synonym": {
+            "recall5": 0.25,
+            "precision5": 0.8,
+            "mrr": 0.24375,
+            "top3": 0.25
+          },
+          "project": {
+            "recall5": 0.85,
+            "precision5": 0.9807692307692307,
+            "mrr": 0.85,
+            "top3": 0.85
+          },
+          "decision": {
+            "recall5": 0.82,
+            "precision5": 0.9111111111111111,
+            "mrr": 0.81,
+            "top3": 0.82
+          },
+          "incident": {
+            "recall5": 0.82,
+            "precision5": 0.9534883720930233,
+            "mrr": 0.82,
+            "top3": 0.82
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 87,
+        "unrelatedWithInjection": 0
+      },
+      "enhanced": {
+        "scores": {
+          "all": {
+            "recall5": 0.9166666666666666,
+            "precision5": 0.8842443729903537,
+            "mrr": 0.9133333333333333,
+            "top3": 0.9166666666666666
+          },
+          "identifier": {
+            "recall5": 1,
+            "precision5": 0.9836065573770492,
+            "mrr": 1,
+            "top3": 1
+          },
+          "synonym": {
+            "recall5": 0.85,
+            "precision5": 0.8607594936708861,
+            "mrr": 0.85,
+            "top3": 0.85
+          },
+          "project": {
+            "recall5": 0.9166666666666666,
+            "precision5": 0.873015873015873,
+            "mrr": 0.9083333333333333,
+            "top3": 0.9166666666666666
+          },
+          "decision": {
+            "recall5": 0.94,
+            "precision5": 0.8392857142857143,
+            "mrr": 0.93,
+            "top3": 0.94
+          },
+          "incident": {
+            "recall5": 0.9,
+            "precision5": 0.8653846153846154,
+            "mrr": 0.9,
+            "top3": 0.9
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 25,
+        "unrelatedWithInjection": 0
+      },
+      "gates": {
+        "guards": true,
+        "identifier": true,
+        "basicIrrelevant": true,
+        "enhanced": true
+      }
+    },
+    "transfer": {
+      "version": 1,
+      "total": 100,
+      "labeled": {
+        "transfer": 60
+      },
+      "negative": 40,
+      "failures": [],
+      "documents": 20,
+      "corpusFingerprint": "8f00c4df4091473326a191ee9816b7f6dee5ca34b44b871970ac785f35d4e0f8",
+      "fingerprint": "0f25380fbf0b4489c56be6c2bd778c97305e32127d333d77fbaa9b9f8618b86d",
+      "model": "blink-v1:7337aff45d8c24a15b1efc1510dc62771aac5460d73b088aca7a63cbb0fd7bd3",
+      "basic": {
+        "scores": {
+          "all": {
+            "recall5": 0.45,
+            "precision5": 1,
+            "mrr": 0.45,
+            "top3": 0.45
+          },
+          "transfer": {
+            "recall5": 0.45,
+            "precision5": 1,
+            "mrr": 0.45,
+            "top3": 0.45
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 33,
+        "unrelatedWithInjection": 0
+      },
+      "enhanced": {
+        "scores": {
+          "all": {
+            "recall5": 0.9166666666666666,
+            "precision5": 1,
+            "mrr": 0.9166666666666666,
+            "top3": 0.9166666666666666
+          },
+          "transfer": {
+            "recall5": 0.9166666666666666,
+            "precision5": 1,
+            "mrr": 0.9166666666666666,
+            "top3": 0.9166666666666666
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 5,
+        "unrelatedWithInjection": 0
+      },
+      "gates": {
+        "basicIrrelevant": true,
+        "enhanced": true
+      }
+    },
+    "audit": {
+      "version": 1,
+      "total": 100,
+      "labeled": {
+        "audit": 60
+      },
+      "negative": 40,
+      "failures": [],
+      "documents": 20,
+      "corpusFingerprint": "28fac23ffc41c0a8081dda8eafbfcd2478c4a4936c4f25a40a62c2c6cf079e26",
+      "fingerprint": "2a5f7a564c3928152310d1dc3cfdf31f1ec6448e2b7514f6a5add189b2fbe807",
+      "model": "blink-v1:7337aff45d8c24a15b1efc1510dc62771aac5460d73b088aca7a63cbb0fd7bd3",
+      "basic": {
+        "scores": {
+          "all": {
+            "recall5": 0.48333333333333334,
+            "precision5": 0.9666666666666667,
+            "mrr": 0.48333333333333334,
+            "top3": 0.48333333333333334
+          },
+          "audit": {
+            "recall5": 0.48333333333333334,
+            "precision5": 0.9666666666666667,
+            "mrr": 0.48333333333333334,
+            "top3": 0.48333333333333334
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 31,
+        "unrelatedWithInjection": 0
+      },
+      "enhanced": {
+        "scores": {
+          "all": {
+            "recall5": 0.9,
+            "precision5": 1,
+            "mrr": 0.9,
+            "top3": 0.9
+          },
+          "audit": {
+            "recall5": 0.9,
+            "precision5": 1,
+            "mrr": 0.9,
+            "top3": 0.9
+          }
+        },
+        "irrelevantRate": 0,
+        "missed": 6,
+        "unrelatedWithInjection": 0
+      },
+      "gates": {
+        "basicIrrelevant": true,
+        "enhanced": true
+      }
+    }
+  },
+  "performance": {
+    "holdout": [
+      {
+        "count": 10000,
+        "vectorsOnly": false,
+        "legacy": false,
+        "background": false,
+        "noSource": false,
+        "stream": true,
+        "paragraphs": false,
+        "replay": false,
+        "holdout": true,
+        "validation": false,
+        "queries": 72,
+        "effective": 72,
+        "checked": {
+          "originals": 10000,
+          "members": 10000,
+          "textUnits": 214169,
+          "shortest": 20,
+          "longest": 26,
+          "vectorsChecked": 7,
+          "vectorSHA256": "52be47f7186148fc2d0e74571cc1853f521437ce2ef003df5f75a7ca3b950e90",
+          "documents": 10000,
+          "postings": 144061,
+          "segments": 75235,
+          "setBits": 144061,
+          "terms": 20665
+        },
+        "insertMs": 1068,
+        "beforeAnalyzeHybridMs": 33.49,
+        "analyzeAndCheckpointMs": 23,
+        "reopenMs": 2.9,
+        "firstQueryMs": 13.93,
+        "auditMs": 94,
+        "recallAt10": 0.9930362116991643,
+        "found": 713,
+        "total": 718,
+        "top1": 0.9861111111111112,
+        "exactBatchMs": 229,
+        "indexMs": {
+          "p50": 4.72,
+          "p95": 6.15
+        },
+        "hybridMs": {
+          "p50": 12.02,
+          "p95": 14.54
+        },
+        "coarse": {
+          "p50": 6302,
+          "p95": 6492
+        },
+        "scored": {
+          "p50": 128,
+          "p95": 128
+        },
+        "routed": {
+          "p50": 277,
+          "p95": 277
+        },
+        "maxCoarse": 6621,
+        "maxScored": 128,
+        "databaseMiB": 33,
+        "peakRSSMiB": 326
+      },
+      {
+        "count": 100000,
+        "vectorsOnly": false,
+        "legacy": true,
+        "background": false,
+        "noSource": false,
+        "stream": false,
+        "paragraphs": false,
+        "replay": false,
+        "holdout": true,
+        "validation": false,
+        "queries": 72,
+        "effective": 72,
+        "checked": {
+          "originals": 100000,
+          "members": 100000,
+          "textUnits": 2152470,
+          "shortest": 20,
+          "longest": 27,
+          "vectorsChecked": 9,
+          "vectorSHA256": "32a4206b90c82dc326536da82149dad8247d9bab7e7880cac4c6c6c364ed7000",
+          "documents": 100000,
+          "postings": 1441389,
+          "segments": 751333,
+          "setBits": 1441389,
+          "terms": 200665
+        },
+        "seedMs": 431,
+        "schemaMs": 5249,
+        "rebuildMs": 5073,
+        "migrationMs": 10324,
+        "documentsEncoded": 100000,
+        "beforeAnalyzeHybridMs": 43.26,
+        "analyzeAndCheckpointMs": 236,
+        "reopenMs": 13.06,
+        "firstQueryMs": 26.39,
+        "auditMs": 933,
+        "recallAt10": 0.9875,
+        "found": 711,
+        "total": 720,
+        "top1": 1,
+        "exactBatchMs": 2107,
+        "indexMs": {
+          "p50": 18.45,
+          "p95": 25.46
+        },
+        "hybridMs": {
+          "p50": 26.26,
+          "p95": 36.16
+        },
+        "coarse": {
+          "p50": 18133,
+          "p95": 19314
+        },
+        "scored": {
+          "p50": 128,
+          "p95": 128
+        },
+        "routed": {
+          "p50": 3074,
+          "p95": 3074
+        },
+        "maxCoarse": 19666,
+        "maxScored": 128,
+        "databaseMiB": 321,
+        "peakRSSMiB": 598
+      }
+    ],
+    "browse": [
+      {
+        "saved": 10000,
+        "name": "first",
+        "matches": 10000,
+        "samples": 30,
+        "p50Ms": 3.91,
+        "p95Ms": 4.75,
+        "p99Ms": 4.96
+      },
+      {
+        "saved": 10000,
+        "name": "next",
+        "matches": 10000,
+        "samples": 30,
+        "p50Ms": 3.92,
+        "p95Ms": 4.55,
+        "p99Ms": 4.63
+      },
+      {
+        "saved": 10000,
+        "name": "identifier",
+        "matches": 1,
+        "samples": 30,
+        "p50Ms": 11.07,
+        "p95Ms": 11.53,
+        "p99Ms": 11.57
+      },
+      {
+        "saved": 10000,
+        "name": "many",
+        "matches": 10000,
+        "samples": 30,
+        "p50Ms": 7.69,
+        "p95Ms": 8.4,
+        "p99Ms": 8.86
+      },
+      {
+        "saved": 100000,
+        "name": "first",
+        "matches": 100000,
+        "samples": 30,
+        "p50Ms": 38.96,
+        "p95Ms": 39.99,
+        "p99Ms": 40.17
+      },
+      {
+        "saved": 100000,
+        "name": "next",
+        "matches": 100000,
+        "samples": 30,
+        "p50Ms": 38.74,
+        "p95Ms": 40.23,
+        "p99Ms": 40.38
+      },
+      {
+        "saved": 100000,
+        "name": "identifier",
+        "matches": 1,
+        "samples": 30,
+        "p50Ms": 109.47,
+        "p95Ms": 112.73,
+        "p99Ms": 113.13
+      },
+      {
+        "saved": 100000,
+        "name": "many",
+        "matches": 100000,
+        "samples": 30,
+        "p50Ms": 72.44,
+        "p95Ms": 75.04,
+        "p99Ms": 77.57
+      }
+    ],
+    "warmup": [
+      {
+        "records": 10000,
+        "coldCalls": 1,
+        "coldMs": 5.5674580000001015,
+        "buildMs": 574.3618329999999,
+        "turns": 172,
+        "p95TurnMs": 5.492666999999983,
+        "maxTurnMs": 12.442625000000021,
+        "hotMs": 18.597541999999976,
+        "indexed": 10000,
+        "retrieved": true
+      },
+      {
+        "records": 100000,
+        "coldCalls": 1,
+        "coldMs": 6.1122919999997976,
+        "buildMs": 7628.816458,
+        "turns": 1692,
+        "p95TurnMs": 5.6675410000007105,
+        "maxTurnMs": 22.8817080000008,
+        "hotMs": 33.11058400000002,
+        "indexed": 100000,
+        "retrieved": true
+      }
+    ]
+  }
+}

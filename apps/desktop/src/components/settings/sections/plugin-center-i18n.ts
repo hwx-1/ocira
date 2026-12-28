@@ -1,6 +1,7 @@
 import { getLanguage } from "../../../lib/i18n";
 
 const zh: Record<string, string> = {
+  "common.refresh": "刷新",
   "plugins.trust.confirm": "信任来自 {path} 的「{name}」这一配置来源？配置变更需要重新确认。",
   "plugins.uninstall.confirm": "停用并移除「{name}」的登记？",
   "plugins.review.title": "确认插件操作",
@@ -54,12 +55,15 @@ const zh: Record<string, string> = {
   "plugins.install.folder": "导入文件夹",
   "plugins.install.zip": "导入 zip",
   "plugins.install.npmName": "npm 包名",
+  "plugins.install.npmInput": "npm 包名、npx 命令或单个 MCP 配置",
+  "plugins.install.noMcpBin": "这个包未声明可用的 Node.js 命令，无法作为 MCP 服务启动。",
+  "plugins.install.chooseMcp": "请选择要授权的 MCP 入口",
   "plugins.install.npm": "下载并安装指定版本",
   "plugins.install.version": "npm 版本",
   "plugins.install.resolve": "获取版本与摘要",
   "plugins.install.entry": "安装入口",
   "plugins.install.native": "Ocira 插件清单",
-  "plugins.install.npmNote": "安装时校验主包和运行依赖，跳过安装脚本。MCP 入口在授权后由内置 Node.js 隔离运行，不直接联网。",
+  "plugins.install.npmNote": "支持粘贴无凭据的 npx 命令或单个 MCP 配置。只解析包名和 stdio 参数，校验依赖，不执行 npx 或安装脚本。MCP 入口在授权后由内置 Node.js 隔离运行，不直接联网。",
   "plugins.install.confirmSource": "我已核对来源、版本和权限，确认安装",
   "plugins.install.pathRequired": "请填写或选择本地路径",
   "plugins.install.confirmRequired": "请先勾选来源与版本确认",
@@ -80,6 +84,7 @@ const zh: Record<string, string> = {
 };
 
 const en: Record<string, string> = {
+  "common.refresh": "Refresh",
   "plugins.trust.confirm": "Trust the configuration source for {name} from {path}? Configuration changes require new confirmation.",
   "plugins.uninstall.confirm": "Stop and unregister {name}?",
   "plugins.review.title": "Review plugin action",
@@ -133,12 +138,15 @@ const en: Record<string, string> = {
   "plugins.install.folder": "Import folder",
   "plugins.install.zip": "Import zip",
   "plugins.install.npmName": "npm package name",
+  "plugins.install.npmInput": "npm package, npx command or one MCP configuration",
+  "plugins.install.noMcpBin": "This package has no eligible Node.js command for an MCP server.",
+  "plugins.install.chooseMcp": "Select an MCP entry point",
   "plugins.install.npm": "Download pinned version",
   "plugins.install.version": "npm version",
   "plugins.install.resolve": "Get version and integrity",
   "plugins.install.entry": "Entry point",
   "plugins.install.native": "Ocira manifest",
-  "plugins.install.npmNote": "The installer verifies packages and dependencies and skips lifecycle scripts. Approved MCP commands run in isolated Node.js without direct network access.",
+  "plugins.install.npmNote": "Paste a credential-free npx command or single MCP config. Only the package and stdio arguments are imported. Dependencies are verified without running npx or lifecycle scripts. Approved MCP commands run in isolated Node.js without direct network access.",
   "plugins.install.confirmSource": "I verified source, version and permissions for installation",
   "plugins.install.pathRequired": "Enter or choose a local path",
   "plugins.install.confirmRequired": "Confirm the source and version first",

@@ -273,6 +273,10 @@ test("approval resolves once and rejection feedback reaches next round context",
   // 群聊 / Bot 交互任务遵循全局执行权限预设（工作区可写 / 完全访问），不再逐项弹审批；
   // 但携带不可信事件（untrustedEvent）或越界外部写入仍强制人工审批。
   const groupTaskId = "task_group_perm";
+  daemonDb.createBot({ id: "bot_fe", name: "前端", avatar: "F", expertId: null, persona: "",
+    preferredModelId: null, directory: path.join(home, "bot_fe"), projectPath: process.cwd() });
+  daemonDb.createGroup({ id: "grp_1", name: "测试群", projectPath: process.cwd(), isolation: "worktree" });
+  daemonDb.addGroupMember("grp_1", "bot_fe");
   daemonDb.createTask({
     id: groupTaskId, prompt: "群聊派活任务", workspacePath: process.cwd(),
     botId: "bot_fe", groupId: "grp_1", requirePlanApproval: false, untrustedEvent: false
@@ -321,6 +325,10 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.equal(approvals.resolveApproval("grp_nonlocal", false), true);
   assert.equal((await noSource).approved, false);
   groupEntry.localWorkspace = true;
+  daemonDb.removeGroupMember("grp_1", "bot_fe");
+  assert.equal(approvals.isTrustedLocalWorkspaceAttempt(daemonDb.getTask(groupTaskId), groupController.signal), false);
+  daemonDb.addGroupMember("grp_1", "bot_fe");
+  assert.equal(approvals.isTrustedLocalWorkspaceAttempt(daemonDb.getTask(groupTaskId), groupController.signal), false);
 
   // 越界外部输出对群聊/Bot 仍不允许自动放行
   const groupExternal = approvals.requestApproval({

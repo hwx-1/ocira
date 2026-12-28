@@ -54,7 +54,10 @@ export const MEMORY_SUMMARY_INCIDENTS: readonly {
   { topic: "依赖管理", symptom: "构建失败", cause: "依赖版本不兼容", remedy: "固定依赖版本" }
 ];
 
+export const MEMORY_SINGLE_VALUE_TOPICS: readonly string[] = ["依赖管理", "单元测试", "主数据库", "运行时", "格式化"];
+
 export const MEMORY_SUMMARY_LABELS: Readonly<Record<string, string>> = {
+  "单元测试": "Unit test framework", "主数据库": "Primary database", "运行时": "Runtime", "格式化": "Formatter",
   "依赖管理": "Package manager", "前端框架": "Frontend framework", "开发语言": "Language",
   "测试工具": "Test framework", "代码格式": "Formatting", "回复语言": "Reply language",
   "界面布局": "Interface layout", "样式方案": "Styling", "列表加载": "List loading", "消息更新": "Message updates",

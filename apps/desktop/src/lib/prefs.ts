@@ -9,7 +9,7 @@ import { applyWindowChrome } from "./window-chrome";
 
 export type ThemePref = "system" | "light" | "dark";
 export type ThemeMode = Exclude<ThemePref, "system">;
-export type AccentPref = "ink" | "blue" | "green" | "purple";
+export type AccentPref = "coral" | "ink" | "blue" | "green" | "purple";
 export type FontSizePref = "s" | "m" | "l";
 export type LanguagePref = "system" | "zh" | "en";
 export type SendShortcut = "enter" | "modEnterMultiline" | "modEnter";
@@ -79,7 +79,7 @@ export const DEFAULT_PREFS: DesktopPrefs = {
   theme: "system",
   lightPalette: {},
   darkPalette: {},
-  accent: "ink",
+  accent: "coral",
   fontSize: "m",
   accentColor: "",
   foreground: "",
@@ -116,7 +116,7 @@ export const DEFAULT_PREFS: DesktopPrefs = {
 };
 
 const KEY = "myagent.desktop.prefs";
-export const DEFAULT_CODE_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
+export const DEFAULT_CODE_FONT = '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 export const DEFAULT_UI_FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "PingFang SC", "Segoe UI", sans-serif';
 const LEGACY_ZOOM = { s: 0.92, m: 1, l: 1.1 };
 const PALETTE_KEYS = [
@@ -167,7 +167,7 @@ function parseThemePalette(value: unknown): Partial<ThemePalette> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
   const input = value as Record<string, unknown>;
   const patch: Partial<ThemePalette> = {};
-  if (input.accent === "ink" || input.accent === "blue" || input.accent === "green" || input.accent === "purple") patch.accent = input.accent;
+  if (input.accent === "coral" || input.accent === "ink" || input.accent === "blue" || input.accent === "green" || input.accent === "purple") patch.accent = input.accent;
   for (const key of ["accentColor", "background", "sidebarBackground", "foreground"] as const) {
     const parser = key === "background" || key === "sidebarBackground" ? parseBackgroundColor : parseHexColor;
     const parsed = parser(input[key]);

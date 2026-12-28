@@ -42,6 +42,12 @@ if (!prompt || fs.existsSync("fail")) {
   let cloudCalls = 0;
   const relay = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
+    if (req.method === "GET" && req.url === "/v1/auth/me" && req.headers.authorization === "Bearer test") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        id: "test", email: "fixture@example.test", emailVerified: true, displayName: "Fixture", createdAt: 1
+      }));
+      return;
+    }
     if (req.url?.startsWith("/v1/ai/models")) {
       res.end(JSON.stringify({ data: [{
         id: "test", display_name: "Cloud", capabilities: ["fast"], pricing: { input_per_1k: 1, output_per_1k: 1 }

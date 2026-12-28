@@ -1,3 +1,4 @@
+import { CloudRelay } from "../../system/cloud-relay.js";
 import {
   OfficialModelDirectorySchema,
   OfficialModelProtocolSchema,
@@ -22,28 +23,39 @@ export async function syncOfficialModels(pool: ModelPoolState) {
  * 平台厂商 Key 不落本地，通道凭云账号 accessToken 动态鉴权；未登录时清空云通道。
  */
 export async function syncCloudModels(pool: ModelPoolState): Promise<ModelPoolSnapshot> {
-  const cloudUrl = cloudSession.getCloudUrl();
-  const token = await cloudSession.getAccessToken();
+  const relay = new CloudRelay(cloudSession);
+  const { cloudUrl } = relay.owner;
+  const owner = JSON.stringify([cloudUrl, relay.owner.userId, relay.owner.sessionId]);
+  if (pool.cloudOwner !== owner) {
+    pool.cloudOwner = owner;
+    pool.cloudRefreshAfter = 0;
+    for (const id of pool.cloudModels.keys()) pool.logicalModels.delete(id);
+    pool.cloudModels.clear();
+    pool.endpoints = pool.endpoints.filter(e => !e.endpointId.startsWith("ep-cloud-"));
+  }
   let entries: OfficialModelEntry[] = [];
 
-  if (token && cloudUrl) {
+  if (relay.current()) {
     try {
       const protocols = OfficialModelProtocolSchema.options.join(",");
-      const res = await fetch(`${cloudUrl}/v1/ai/models?protocols=${protocols}`, {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await relay.request(`/v1/ai/models?protocols=${protocols}`, {
         signal: AbortSignal.timeout(15_000)
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      entries = OfficialModelDirectorySchema.parse(await res.json()).data
+      entries = OfficialModelDirectorySchema.parse(await relay.json(res)).data
         .filter((m) => m.available);
       console.log(`[ModelPool] 云网关目录同步完成：${entries.length} 个官方模型`);
-    } catch (err) {
-      console.warn(`[ModelPool] 云网关目录拉取失败，保留既有云通道: ${String(err)}`);
-      pool.cloudRefreshAfter = Date.now() + 5000;
-      return getSnapshot(pool);
+    } catch {
+      // A transient outage must not remove this account's directory. An old
+      // response must never replace the new account's model selection.
+      if (cloudSession.status().linked) {
+        if (relay.current()) pool.cloudRefreshAfter = Date.now() + 5000;
+        return getSnapshot(pool);
+      }
     }
   }
 
+  if (pool.cloudOwner !== owner) return getSnapshot(pool);
   const next = new Map<string, OfficialModelEntry>();
   const alive = new Set<string>();
   for (const m of entries) {

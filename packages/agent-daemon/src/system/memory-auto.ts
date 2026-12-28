@@ -39,6 +39,7 @@ export function captureChatMemories(input: ChatMemoryCapture): number {
   if (live === undefined || (input.revision !== undefined && input.revision !== live)) return 0;
   const session = daemonDb.getChatSession(input.sessionId);
   if (!session || session.groupId || session.archivedAt || (session.botId ?? undefined) !== input.botId) return 0;
+  if (session.projectPath && (!input.projectPath || path.resolve(input.projectPath) !== path.resolve(session.projectPath))) return 0;
   if (!daemonDb.hasCompletedChatTextPair(input.sessionId, input.userMessageId, input.assistantMessageId, input.rawUserMessage)) return 0;
   const projectPath = input.botId ? undefined : registeredProject(input.projectPath);
   if (input.botId) {

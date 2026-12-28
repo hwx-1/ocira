@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { CloudAccountContext } from "../lib/cloud-client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CloudConversationSummary, CloudHistoryMessage } from "@myagent/protocol-sdk";
 import {
@@ -25,6 +27,8 @@ function errorText(error: unknown): string {
  * 不持久化消息正文；账号切换/退出时立即清空，并通过 generation + AbortController 丢弃在途旧请求。
  */
 export function useCloudHistory(enabled: boolean, accountId: string | null, localDeviceId?: string | null) {
+  const identity = useContext(CloudAccountContext);
+  const sessionId = identity?.user.id === accountId ? identity?.sessionId : undefined;
   const [list, setList] = useState<ConversationListState>(EMPTY_LIST);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -81,10 +85,10 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     setError(null);
     setAvailable(null);
     resetMessages();
-  }, [accountId, enabled, resetMessages]);
+  }, [sessionId, accountId, enabled, resetMessages]);
 
   const refresh = useCallback(async () => {
-    if (!enabled || !accountId) return;
+    if (!enabled || !sessionId || !accountId) return;
     const generation = generationRef.current;
     const requestId = ++listRequestRef.current;
     listAbortRef.current?.abort();
@@ -93,7 +97,7 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     setLoading(true);
     setError(null);
     try {
-      const page = await listCloudConversations({ accountId, signal: controller.signal });
+      const page = await listCloudConversations({ accountId, sessionId, signal: controller.signal });
       if (generation !== generationRef.current || requestId !== listRequestRef.current) return;
       setList({ items: page.conversations ?? [], hasMore: Boolean(page.hasMore), nextCursor: page.nextCursor ?? null });
       setAvailable(true);
@@ -105,10 +109,10 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     } finally {
       if (generation === generationRef.current && requestId === listRequestRef.current) setLoading(false);
     }
-  }, [accountId, enabled]);
+  }, [sessionId, accountId, enabled]);
 
   const loadMore = useCallback(async () => {
-    if (!enabled || !accountId || !list.hasMore || loadingMore || loading || !list.nextCursor) return;
+    if (!enabled || !sessionId || !accountId || !list.hasMore || loadingMore || loading || !list.nextCursor) return;
     const generation = generationRef.current;
     const requestId = ++moreRequestRef.current;
     moreAbortRef.current?.abort();
@@ -119,7 +123,7 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     try {
       const page = await listCloudConversations({
         cursor: list.nextCursor,
-        accountId,
+        accountId, sessionId,
         signal: controller.signal
       });
       if (generation !== generationRef.current || requestId !== moreRequestRef.current) return;
@@ -137,10 +141,10 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     } finally {
       if (generation === generationRef.current && requestId === moreRequestRef.current) setLoadingMore(false);
     }
-  }, [accountId, enabled, list.hasMore, list.nextCursor, loading, loadingMore]);
+  }, [sessionId, accountId, enabled, list.hasMore, list.nextCursor, loading, loadingMore]);
 
   const openConversation = useCallback(async (conversationId: string) => {
-    if (!enabled || !accountId) return;
+    if (!enabled || !sessionId || !accountId) return;
     const generation = generationRef.current;
     const requestId = ++messageRequestRef.current;
     messageAbortRef.current?.abort();
@@ -153,7 +157,7 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     setHasMoreMessages(false);
     setNextMessageCursor(null);
     try {
-      const page = await listCloudMessages({ conversationId, accountId, signal: controller.signal });
+      const page = await listCloudMessages({ conversationId, accountId, sessionId, signal: controller.signal });
       if (generation !== generationRef.current || requestId !== messageRequestRef.current) return;
       setMessages(page.messages ?? []);
       setHasMoreMessages(Boolean(page.hasMore));
@@ -164,12 +168,12 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     } finally {
       if (generation === generationRef.current && requestId === messageRequestRef.current) setMessagesLoading(false);
     }
-  }, [accountId, enabled]);
+  }, [sessionId, accountId, enabled]);
 
   const loadOlderMessages = useCallback(async () => {
     const conversationId = selectedIdRef.current;
     const before = nextCursorRef.current;
-    if (!conversationId || !before || olderLoading || messagesLoading || !accountId) return;
+    if (!conversationId || !before || olderLoading || messagesLoading || !sessionId || !accountId) return;
     const generation = generationRef.current;
     const requestId = ++messageRequestRef.current;
     const controller = new AbortController();
@@ -180,7 +184,7 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
       const page = await listCloudMessages({
         conversationId,
         before,
-        accountId,
+        accountId, sessionId,
         signal: controller.signal
       });
       if (generation !== generationRef.current || requestId !== messageRequestRef.current) return;
@@ -196,15 +200,15 @@ export function useCloudHistory(enabled: boolean, accountId: string | null, loca
     } finally {
       if (generation === generationRef.current && requestId === messageRequestRef.current) setOlderLoading(false);
     }
-  }, [accountId, messagesLoading, olderLoading]);
+  }, [sessionId, accountId, messagesLoading, olderLoading]);
 
   useEffect(() => {
-    if (!enabled || !accountId) return;
+    if (!enabled || !sessionId || !accountId) return;
     void refresh();
     const onCloudChanged = () => void refresh();
     window.addEventListener("myagent:cloud-changed", onCloudChanged);
     return () => window.removeEventListener("myagent:cloud-changed", onCloudChanged);
-  }, [accountId, enabled, refresh]);
+  }, [sessionId, accountId, enabled, refresh]);
 
   // 本地删除/归档后服务端可能尚未完成上行：立即刷新并在两秒后补刷一次。
   useEffect(() => {

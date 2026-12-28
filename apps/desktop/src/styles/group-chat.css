@@ -3,13 +3,13 @@
 .gc-root { --gc-quiet: color-mix(in srgb, var(--text-primary) 65%, var(--bg-main)); }
 /* The desktop preset inherits the shell palette and right-hand list. */
 :root .gc-root[data-group-layout=chat] {
-  --accent: #3456e8;
-  --accent-contrast: white;
-  --gc-wash: color-mix(in srgb, var(--accent) 8%, var(--bg-main));
-  --gc-muted: color-mix(in srgb, var(--accent) 1.6%, var(--bg-subtle));
-  --gc-line: color-mix(in srgb, var(--text-primary) 9%, var(--gc-wash));
+  --accent: #e85435;
+  --accent-contrast: #ffffff;
+  --gc-wash: color-mix(in srgb, var(--accent) 10%, var(--bg-main));
+  --gc-muted: var(--bg-sidebar);
+  --gc-line: var(--border);
 }
-:root[data-theme=dark] .gc-root[data-group-layout=chat] { --accent: #91aaff; --accent-contrast: #12182b; }
+:root[data-theme=dark] .gc-root[data-group-layout=chat] { --accent: #ff6a4a; --accent-contrast: #ffffff; }
 .gc-content { container: conversation / inline-size; }
 .gc-root button:focus-visible, .gc-decision:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .gc-root button:disabled { cursor: default; }

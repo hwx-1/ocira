@@ -179,6 +179,48 @@ export const CloudSessionSchema = z.object({
 });
 export type CloudSession = z.infer<typeof CloudSessionSchema>;
 
+/** This projection, never the rotating token pair, may cross desktop IPC. */
+export interface CloudSessionStatus {
+  linked: boolean;
+  cloudUrl: string;
+  sessionId?: string;
+  userId?: string;
+  user?: CloudUserProfile;
+  email?: string;
+  phone?: string | null;
+  displayName?: string;
+  accessExpiresAt?: number;
+  state?: "signed-out" | "ready" | "refreshing" | "retry" | "expired";
+  issue?: string;
+}
+
+/** A renderer holds only the identity it is currently showing. */
+export interface DesktopCloudAccount {
+  user: CloudUserProfile;
+  cloudUrl: string;
+  sessionId: string;
+}
+
+export interface DesktopCloudScope {
+  accountId: string;
+  sessionId: string;
+}
+
+export type DesktopHistoryQuery = DesktopCloudScope & (
+  | { kind: "conversations"; cursor?: string | null }
+  | { kind: "messages"; conversationId: string; before?: string | null }
+  | { kind: "events"; deviceId: string; taskId: string; beforeSeq?: number | null; limit?: number }
+);
+
+export type DesktopBillingQuery = DesktopCloudScope & { cloudUrl: string } & (
+  | { kind: "overview" }
+  | { kind: "redeem"; code: string }
+);
+
+export type DesktopCloudReply<T> =
+  | { ok: true; data: T }
+  | { ok: false; status: number; error: string; accountChanged?: boolean };
+
 export const CloudRefreshInputSchema = z.object({ refreshToken: z.string().min(16).max(256) });
 export type CloudRefreshInput = z.infer<typeof CloudRefreshInputSchema>;
 

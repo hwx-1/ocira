@@ -2,6 +2,7 @@ import type { ModelRetryEvent } from "@myagent/protocol-sdk";
 import { SELECT_TOOL_PROFILE } from "../tool-profile.js";
 
 export function retryStatus({ phase, reason, attempt, limit, delayMs }: ModelRetryEvent) {
+  if (phase === "structure") return `\n计划结构校验未通过（${reason}），正在由原模型重新规划（${attempt}/${limit}），尚未执行任何工具。\n`;
   const cause = phase === "stream" ? "模型响应中断" : "模型请求暂时失败";
   return `\n↻ [自动重试 ${attempt}/${limit}] ${cause}（${reason}），${(delayMs / 1000).toFixed(1)} 秒后重连，保留已完成的步骤。\n`;
 }

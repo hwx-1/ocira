@@ -19,6 +19,10 @@ export function initializeSummaries(storage: SummaryStore) {
       UNIQUE(owner,path,born,fact_key)
     );
     CREATE INDEX IF NOT EXISTS idx_summary_pending ON memory_summary_reviews(owner,pending,path,born);
+    CREATE TRIGGER IF NOT EXISTS summary_global_revoke AFTER UPDATE OF enabled ON memory_policy_state
+      WHEN NEW.enabled=0 AND OLD.enabled=1 BEGIN
+      DELETE FROM memory_summary_reviews WHERE pending=1;
+    END;
     CREATE TRIGGER IF NOT EXISTS summary_drop_project AFTER DELETE ON projects BEGIN
       DELETE FROM memory_summary_projects WHERE path=OLD.path;
       DELETE FROM memory_summary_reviews WHERE path=OLD.path;

@@ -65,6 +65,38 @@ describe("Bot Markdown 文件", () => {
     fs.rmSync(outside, { recursive: true, force: true });
   });
 
+  it("revalidates private files on model retries without injecting edits or recreating deletions", async () => {
+    const { currentContextSources } = await import("../context/sources.js");
+    const { createTurnRetrieval } = await import("../rag/turn.js");
+    const bot = {
+      ...row("resend", path.join(home, "bots", "resend")),
+      avatar: "", expert_id: null, preferred_model_id: null, enabled: 1, approval_mode: "manual" as const,
+      project_path: null, created_by: "user", created_at: 0, updated_at: 0
+    };
+    store.saveBotFile(bot, "MEMORY.md", "PRIVATE_BEFORE");
+    store.saveBotMemoryTopic(bot, "alpha", "# alpha ALPHA_BEFORE");
+    store.saveBotMemoryTopic(bot, "beta", "# beta BETA_BEFORE");
+    const turn = createTurnRetrieval({ audience: "private", botId: bot.id, query: "alpha beta" },
+      { canReadMemory: () => true, memory: () => [] });
+    const role: import("../context/sources.js").ContextSource[] = [];
+    const system = store.loadBotPrompt(bot, { ...turn.botOptions(), contextSources: role });
+    expect(system).not.toContain("PRIVATE_BEFORE");
+    const sources = turn.assemble([], role);
+    const sent = () => currentContextSources(sources).map(s => "text" in s ? s.text : "").join(" ");
+    for (const value of ["PRIVATE_BEFORE", "ALPHA_BEFORE", "BETA_BEFORE"]) expect(sent()).toContain(value);
+    const file = path.join(bot.directory, "MEMORY.md");
+    fs.unlinkSync(file);
+    expect(sent()).not.toContain("PRIVATE_BEFORE");
+    expect(fs.existsSync(file)).toBe(false);
+    store.saveBotMemoryTopic(bot, "alpha", "# alpha ALPHA_AFTER");
+    expect(sent()).not.toMatch(/PRIVATE_BEFORE|ALPHA_BEFORE|ALPHA_AFTER/);
+    expect(sent()).toContain("BETA_BEFORE");
+    fs.unlinkSync(path.join(bot.directory, "memory", "beta.md"));
+    expect(sent()).not.toMatch(/BETA_BEFORE/);
+    store.saveBotFile(bot, "MEMORY.md", "PRIVATE_BEFORE");
+    expect(sent()).not.toContain("PRIVATE_BEFORE");
+  });
+
   it("每轮只初始化目录一次，保留当前角色、记忆、主题及技能", () => {
     const bot = {
       ...row("prompt_sources", path.join(home, "bots", "prompt_sources")),

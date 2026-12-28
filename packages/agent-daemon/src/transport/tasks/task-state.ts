@@ -12,11 +12,14 @@ export interface ActiveTask {
   attemptId: string;
   started: boolean;
   preparationStarted?: boolean;
+  fileBaseline?: import("../../delivery/evidence.js").FileBaseline;
   input?: TaskInput;
   remember?: { round: number; text: string; revision?: number };
   guidanceOwner?: string;
   memoryCandidate?: { revision: number; owner: string; projectCreatedAt: number };
   summaryOwner?: string;
+  canSettleMemory?: () => boolean;
+  canSaveExplicit?: () => boolean;
   delegationOwner: string;
   collaboratorOwner?: string;
   /** An interactive desktop dispatch for this round, including Bot/group workspaces. */
@@ -26,7 +29,7 @@ export interface ActiveTask {
   steeringIds?: Set<number>;
   botMcp?: BotMcpSession;
   delegation?: EphemeralAgentSwarm;
-  transcript?: { content: string; toolSummary?: string };
+  transcript?: import("../../system/task-settlement.js").TurnTranscript;
   failure?: DagFailure;
   reported?: "completed" | "waiting_input" | "failed";
   checks?: WorkspaceChecks;

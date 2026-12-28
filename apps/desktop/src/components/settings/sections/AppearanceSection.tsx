@@ -19,9 +19,10 @@ import { useSettings } from "../context";
 import { Button, Card, Note, Row, SectionDescription, Select, Switch, TextInput } from "../primitives";
 
 const ACCENTS: Array<{ id: AccentPref; color: string }> = [
-  { id: "ink", color: "#0d0d0d" },
-  { id: "blue", color: "#0969da" },
-  { id: "green", color: "#1a7f37" },
+  { id: "coral", color: "#ff6a4a" },
+  { id: "ink", color: "#16181d" },
+  { id: "blue", color: "#3b5bdb" },
+  { id: "green", color: "#13875e" },
   { id: "purple", color: "#8250df" }
 ];
 
@@ -106,15 +107,15 @@ function ColorSetting({ label, value, fallback, onChange, background }: {
 function ThemePreview({ theme }: { theme: "light" | "dark" | "system" }) {
   const clip = React.useId();
   function scene(dark: boolean) {
-    const ink = dark ? "#aeb8cb" : "#9daabd";
-    const soft = dark ? "#555e6f" : "#dfe5ee";
-    const accent = dark ? "#659dff" : "#376eea";
-    const selection = dark ? "#284576" : "#dde8ff";
+    const ink = dark ? "#9ca3b4" : "#8b919e";
+    const soft = dark ? "#313748" : "#e6e6e0";
+    const accent = dark ? "#ff6a4a" : "#e85435";
+    const selection = dark ? "#2c1b19" : "#fff0ec";
     return <g>
-      <rect width="232" height="108" fill={theme === "system" ? "#bbc9e0" : dark ? "#414958" : "#dce8ff"} />
-      <rect x="16" y="14" width="200" height="86" rx="6" fill={dark ? "#232830" : "#fff"} stroke={dark ? "#384152" : "#d8e0ec"} />
-      <path d="M22 14H71V100H22Q16 100 16 94V20Q16 14 22 14" fill={dark ? "#191d23" : "#eff3f8"} />
-      {[25, 32, 39].map(x => <circle key={x} cx={x} cy="23" r="2" fill={ink} />)}
+      <rect width="232" height="108" fill={theme === "system" ? "#262b36" : dark ? "#0c0d10" : "#f2f2ee"} />
+      <rect x="16" y="14" width="200" height="86" rx="7" fill={dark ? "#15181f" : "#ffffff"} stroke={dark ? "#222632" : "#e6e6e0"} />
+      <path d="M22 14H71V100H22Q16 100 16 94V20Q16 14 22 14" fill={dark ? "#111318" : "#f8f8f5"} />
+      {[25, 32, 39].map((x, idx) => <circle key={x} cx={x} cy="23" r="2" fill={["#ff5f56", "#ffbd2e", "#27c93f"][idx]} />)}
       <rect x="21" y="33" width="45" height="10" rx="3" fill={selection} />
       {[38, 50, 62, 74].map((y, i) => <g key={y}>
         <rect x="25" y={y - 2} width="4" height="4" rx="1" fill={i ? ink : accent} />
@@ -125,7 +126,7 @@ function ThemePreview({ theme }: { theme: "light" | "dark" | "system" }) {
       <circle cx="88" cy="59" r="4.5" fill={accent} />
       <rect x="97" y="56" width="101" height="3.5" rx="2" fill={ink} />
       <rect x="97" y="64" width="73" height="3.5" rx="2" fill={soft} />
-      <rect x="83" y="76" width="122" height="15" rx="4" stroke={soft} fill={dark ? "#343c49" : "#f3f5f8"} />
+      <rect x="83" y="76" width="122" height="15" rx="5" stroke={soft} fill={dark ? "#1c2029" : "#f4f4f0"} />
       <circle cx="196" cy="83.5" r="5" fill={accent} />
     </g>;
   }
@@ -196,7 +197,11 @@ export function AppearanceSection() {
   const paletteKey = mode === "light" ? "lightPalette" : "darkPalette";
   const palette = themePalette(prefs, mode);
   const dark = mode === "dark";
-  const accent = palette.accentColor || (dark && palette.accent === "ink" ? "#ececec" : ACCENTS.find(({ id }) => id === palette.accent)?.color ?? "#0969da");
+  const accent = palette.accentColor || (dark && palette.accent === "ink"
+    ? "#f3f4f7"
+    : !dark && palette.accent === "coral"
+      ? "#e85435"
+      : ACCENTS.find(({ id }) => id === palette.accent)?.color ?? "#ff6a4a");
   const updatePalette = (patch: Partial<typeof palette>) => updatePrefs({ [paletteKey]: { ...prefs[paletteKey], ...patch } });
   const themeJson = () => JSON.stringify(themePreferences(prefs), null, 2);
 
@@ -257,7 +262,10 @@ export function AppearanceSection() {
           const active = !palette.accentColor && palette.accent === id;
           return <button type="button" key={id} aria-pressed={active}
             title={t(`appearance.accent.${id}`)} aria-label={t(`appearance.accent.${id}`)}
-            style={{ background: dark && id === "ink" ? "#ececec" : color, color: dark && id === "ink" ? "#111" : "#fff" }}
+            style={{
+              background: dark && id === "ink" ? "#f3f4f7" : !dark && id === "coral" ? "#e85435" : color,
+              color: dark && id === "ink" ? "#0c0d10" : "#ffffff"
+            }}
             onClick={() => updatePalette({ accent: id, accentColor: "" })}>
             {active && <Check size={15} strokeWidth={2.5} aria-hidden />}
           </button>;
@@ -292,11 +300,11 @@ export function AppearanceSection() {
           {swatches}
           <ColorSetting label={t("appearance.customAccent")} value={palette.accentColor} fallback={accent}
             onChange={(accentColor) => updatePalette({ accentColor })} />
-          <ColorSetting label={t("appearance.background")} value={palette.background} fallback={dark ? "#212121" : "#ffffff"}
+          <ColorSetting label={t("appearance.background")} value={palette.background} fallback={dark ? "#15181f" : "#ffffff"}
             background onChange={(background) => updatePalette({ background })} />
-          <ColorSetting label={t("appearance.foreground")} value={palette.foreground} fallback={dark ? "#ededed" : "#0d0d0d"}
+          <ColorSetting label={t("appearance.foreground")} value={palette.foreground} fallback={dark ? "#f3f4f7" : "#16181d"}
             onChange={(foreground) => updatePalette({ foreground })} />
-          <ColorSetting label={t("appearance.sidebarBackground")} value={palette.sidebarBackground} fallback={dark ? "#181818" : "#f9f9f9"}
+          <ColorSetting label={t("appearance.sidebarBackground")} value={palette.sidebarBackground} fallback={dark ? "#111318" : "#f8f8f5"}
             background onChange={(sidebarBackground) => updatePalette({ sidebarBackground })} />
           <Row label={t("appearance.themeContrast")}>
             <input type="range" aria-label={t("appearance.themeContrast")} min={0} max={100}
@@ -324,13 +332,13 @@ export function AppearanceSection() {
         {typography}
         <Card title={t("appearance.preview")}>
           <div className="mt-3 flex flex-wrap items-center gap-4 rounded-lg px-3.5 py-3" style={{
-            background: palette.sidebarBackground || (dark ? "#181818" : "#f9f9f9"),
-            color: palette.foreground || (dark ? "#ededed" : "#0d0d0d"),
+            background: palette.sidebarBackground || (dark ? "#111318" : "#f8f8f5"),
+            color: palette.foreground || (dark ? "#f3f4f7" : "#16181d"),
             fontFamily: palette.uiFontFamily || undefined
           }}>
             <span className="font-medium">Ocira</span>
             <code className="rounded-md px-2 py-1 font-code" style={{
-              background: palette.background || (dark ? "#212121" : "#ffffff"),
+              background: palette.background || (dark ? "#15181f" : "#ffffff"),
               fontFamily: palette.codeFontFamily || undefined
             }}>git status</code>
             <span aria-label={t("appearance.accent")} className="ml-auto size-4 rounded-full" style={{ background: accent }} />

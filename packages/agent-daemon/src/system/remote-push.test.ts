@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-remote-push-"));
 const project = path.join(home, "allowed");
-const account = { linked: true, userId: "fixture", email: "test@example.invalid" };
+const account = { linked: true, cloudUrl: "https://example.invalid", userId: "fixture", email: "test@example.invalid" };
 const scope = { enabled: true, allowApprovals: true, allowedProjects: [project] };
 const getTask = vi.fn(() => ({ workspacePath: project, extraRootsJson: "[]" }));
 const send = vi.fn(async (_id: string, _message: unknown) => true);

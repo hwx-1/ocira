@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import type { CloudSession } from "@myagent/protocol-sdk";
+import type { DesktopCloudAccount } from "@myagent/protocol-sdk";
 import { cloudRedeem, cloudRequiresEngine } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatCount } from "../../../lib/workspace-types";
@@ -9,7 +9,7 @@ import { Button, Card, Note, SectionDescription, TextInput } from "../primitives
 import { BalanceBar, StatTile } from "../charts";
 import { errorText, nextGrantAt, useCloudOverview } from "./account-data";
 
-function Redeem({ base, session, refresh }: { base: string; session: CloudSession; refresh: () => Promise<void> }) {
+function Redeem({ base, session, refresh }: { base: string; session: DesktopCloudAccount; refresh: () => Promise<void> }) {
   const { lang } = useI18n();
   const en = lang === "en";
   const [code, setCode] = useState("");

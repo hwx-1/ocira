@@ -1,14 +1,18 @@
+import { assertInstallDestination, assertOriginReceipt, legacyGithubKey } from "./managed-origin.js";
+import { requireReviewedVersion } from "./permission-transitions.js";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { isLexicalPathWithinRoot, qualifyPluginId, validatePermissionRequests, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
+import { isLexicalPathWithinRoot, qualifyPluginId, validatePermissionRequests, PluginPackageOriginSchema, type PluginPackageOrigin, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonDb } from "../db/sqlite.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
 import type { PluginScanner } from "../plugin-scanner/scanner.js";
-import { buildRecord, fingerprintPlugin } from "../plugin-scanner/records.js";
+import { deploymentFingerprint } from "./activation.js";
+import { buildRecord } from "../plugin-scanner/records.js";
 import { directoryIntegrity, managedPluginKey, managedPluginsRoot, safePluginInstallDir } from "./install.js";
 
 interface Package {
+  origin?: PluginPackageOrigin;
   directory: string;
   manifestPath?: string;
   packageName: string;
@@ -16,6 +20,7 @@ interface Package {
   managed: boolean;
   integrity: string;
   mcpEntry?: string;
+  mcpArgs?: string[];
   dependencyCount?: number;
 }
 interface Journal {
@@ -114,6 +119,11 @@ export async function deployPlugin<T extends Package>(home: string, scanner: Plu
     const pkg = await acquire(stage);
     phase = "validate";
     if (!pkg.manifestPath) throw new Error("安装包缺少插件清单");
+    const origin = pkg.managed ? PluginPackageOriginSchema.parse(pkg.origin) : undefined;
+    if (origin && (origin.kind !== sourceType || origin.packageName !== pkg.packageName || origin.integrity !== pkg.integrity)) {
+      throw new Error("插件来源与下载结果不一致");
+    }
+    if (origin) assertOriginReceipt(pkg.directory, origin);
     const content = directoryIntegrity(pkg.directory);
     // Only a host-verified bin from the managed npm installer can select a package mount.
     // A package's own plugin.json, hooks, command, cwd and env have no authority in this mode.
@@ -122,10 +132,10 @@ export async function deployPlugin<T extends Package>(home: string, scanner: Plu
         logicalId: pkg.packageName, name: pkg.packageName, version: pkg.version, now: Date.now(),
         kinds: ["mcp-server"], provides: ["tools"], runtime: "mcp-stdio", entry: pkg.mcpEntry,
         source: { kind: "explicit-path", root: pkg.directory, manifestPath: pkg.manifestPath, sourceKey: pkg.directory },
-        fingerprintMaterial: content, metadata: { command: "node", args: [pkg.mcpEntry], managedNodeMcp: true,
+        fingerprintMaterial: content, metadata: { command: "node", args: [pkg.mcpEntry, ...(pkg.mcpArgs ?? [])], managedNodeMcp: true,
           dependencyCount: pkg.dependencyCount },
         manifestExtra: { permissions: [{ permission: "process.spawn", commands: ["node"],
-          reason: "使用内置 Node.js 在系统沙箱内启动 " + pkg.mcpEntry }] }
+          reason: "使用内置 Node.js 在系统沙箱内启动 " + [pkg.mcpEntry, ...(pkg.mcpArgs ?? [])].join(" ") }] }
       }).record]
     } : await scanner.scan({ explicitOnly: true, explicitPaths: [pkg.manifestPath] });
     const [record] = scan.plugins;
@@ -141,13 +151,28 @@ export async function deployPlugin<T extends Package>(home: string, scanner: Plu
       if (!entry || path.isAbsolute(entry) || !file || !isLexicalPathWithinRoot(pkg.directory, file) ||
         !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error("插件缺少有效的包内相对入口文件");
     }
-    const key = pkg.managed ? path.relative(managedPluginsRoot(stage), pkg.directory).split(path.sep).join("/") : undefined;
-    const directory = key ? targetFor(fs.realpathSync(home), key) : fs.realpathSync(pkg.directory);
+    const stagedKey = pkg.managed ? path.relative(managedPluginsRoot(stage), pkg.directory).split(path.sep).join("/") : undefined;
+    const realHome = fs.realpathSync(home);
+    const managedRoot = managedPluginsRoot(realHome);
+    const key = origin?.kind === "github" && stagedKey && !fs.existsSync(targetFor(realHome, stagedKey))
+      ? legacyGithubKey(managedRoot, origin) ?? stagedKey : stagedKey;
+    const directory = key ? targetFor(realHome, key) : fs.realpathSync(pkg.directory);
+    if (!key && isLexicalPathWithinRoot(managedRoot, directory)) {
+      throw new Error("受管安装目录不能作为本地插件再次导入");
+    }
     const manifestPath = path.join(directory, path.basename(pkg.manifestPath));
     const transaction = randomUUID();
-    record.source = { ...record.source, root: directory, sourceKey: directory, manifestPath };
+    if (path.basename(manifestPath) === "SKILL.md") {
+      if (record.runtime !== "declarative" || !record.kinds.includes("skill") || !record.manifest.metadata.valid) {
+        throw new Error("独立 SKILL.md 必须是有效的声明式技能");
+      }
+      // A staged path becomes invalid immediately after directory publication.
+      record.manifest.metadata.skillFile = manifestPath;
+    }
+    record.source = { ...record.source, root: directory, sourceKey: directory, manifestPath,
+      ...(origin && { origin, packageName: origin.packageName }) };
     record.id = qualifyPluginId(record.source, record.manifestId);
-    record.fingerprint = fingerprintPlugin({ sourceKey: directory, content, ...(pkg.mcpEntry ? { mcpEntry: pkg.mcpEntry } : {}) });
+    record.fingerprint = deploymentFingerprint(directory, content, pkg.mcpEntry, pkg.mcpArgs, origin);
     record.installedAt = Date.now();
     Object.assign(record.manifest.metadata, {
       packageDirectory: directory, manifestPath, managed: pkg.managed, contentDigest: content, deploymentId: transaction, sourceType
@@ -159,10 +184,19 @@ export async function deployPlugin<T extends Package>(home: string, scanner: Plu
       if (directoryIntegrity(pkg.directory) !== content) throw new Error("安装期间插件内容已变化，请重新确认");
       const store = daemonDb.pluginRegistry;
       const originalPath = key ? targetFor(home, key) : pkg.directory;
-      const previous = store.list().filter(r => r.source.kind === "explicit-path" &&
+      const known = store.list();
+      const previous = known.filter(r => r.source.kind === "explicit-path" &&
         (r.source.root === directory || r.source.root === originalPath));
+      if (known.some(r => r.id === record.id && !previous.includes(r))) {
+        throw new Error("插件标识与其他来源冲突，已保留原登记");
+      }
+      if (origin) {
+        assertOriginReceipt(pkg.directory, origin);
+        assertInstallDestination(directory, origin, previous);
+      }
       const existing = previous.find(r => r.id === record.id && r.fingerprint === record.fingerprint);
       if (existing && (!key || (fs.existsSync(directory) && directoryIntegrity(directory) === content))) {
+        if (origin) assertOriginReceipt(directory, origin);
         return { ...pkg, directory, manifestPath, scanned: [pluginRuntime.decorate(existing)], diagnostics };
       }
       const ids = new Set(previous.map(r => r.id));
@@ -171,9 +205,10 @@ export async function deployPlugin<T extends Package>(home: string, scanner: Plu
         for (const id of ids) if (id !== record.id) store.remove(id);
         store.upsertScanned([record]);
         if (existing?.enabled) store.setEnabled(record.id, false);
+        const revision = origin?.kind === "github" ? origin.ref : origin?.version ?? record.version;
         store.audit({ pluginId: record.id, action: ids.size ? "upgraded" : "installed", decision: "allowed",
-          summary: `安装 ${record.name}@${record.version}，未执行安装脚本`,
-          metadata: { integrity: pkg.integrity, directory, sourceType, transaction } });
+          summary: `安装 ${record.name}@${revision}，未执行安装脚本`,
+          metadata: { integrity: pkg.integrity, directory, sourceType, transaction, origin } });
         return store.get(record.id)!;
       });
       return { ...pkg, directory, manifestPath, scanned: [installed!], diagnostics };
@@ -191,9 +226,7 @@ export function removeDeployment(home: string, id: string, deleteFiles: boolean,
   return pluginRuntime.exclusive(async () => {
     const record = daemonDb.pluginRegistry.get(id);
     if (!record || record.source.sourceKey.startsWith("legacy-plugin:")) throw new Error("插件未登记或由旧版专家包管理");
-    if (expectedFingerprint !== undefined && record.fingerprint !== expectedFingerprint) {
-      throw new Error("插件已更新，请重新核对卸载目标");
-    }
+    if (deleteFiles || expectedFingerprint !== undefined) requireReviewedVersion(record, expectedFingerprint);
     const key = deleteFiles && record.manifest.metadata.managed !== false ? managedPluginKey(home, record.source) : undefined;
     const stage = begin(home);
     try {

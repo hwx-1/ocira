@@ -55,6 +55,7 @@ async function parseSkillFile(
   const baseName = path.basename(filePath);
   const directoryName = path.basename(path.dirname(filePath));
   const logicalId = explicitId
+    || (singleFile && location.kind === "explicit-path" && baseName.toLowerCase() === "skill.md" && name)
     || (baseName.toLowerCase() === "skill.md" ? directoryName : path.basename(filePath, path.extname(filePath)));
 
   const looksLikeExpert = Boolean(

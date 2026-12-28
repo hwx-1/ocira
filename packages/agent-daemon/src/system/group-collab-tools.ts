@@ -1,18 +1,6 @@
-/**
- * 群聊 Bot 自主协作工具集（对标 Orca orchestration send / reply / gate-create + bot list）：
- *
- * 将底层持久化的 `mailbox_messages` 与 `decision_gates` 封装为受控的 Agent Tool：
- * - `collab.listBots`：发现同群其他启用成员、职责摘要与忙闲状态；
- * - `collab.askBot`：向同群另一位 Bot 发起 `question`（提问）或 `handoff`（子任务转交），持久化入邮箱并事件驱动唤醒对方；
- * - `collab.replyMail`：回复发给自己的待处理邮箱消息，自动标记已处理并唤醒提问方继续执行；
- * - `collab.postStatus`：仅记录进展到群消息/任务板，**绝不唤醒任何 Bot**（对标 Orca `--type status`，防死循环寒暄）；
- * - `collab.createGate`：创建阻塞型决策门（Decision Gate），挂起等待群主拍板，决断后自动唤醒本 Bot。
- *
- * 安全与防循环约束：
- * - 每次工具调用实时复核 `groupWorkerScope` 与当前任务状态，禁止跨群、跨项目或向已禁用成员发信；
- * - 禁止自发自收；单任务最多发出 5 封协作邮件；跨 Bot 调用链深度上限 3 跳；
- * - 邮件正文与状态自动经过密钥/隐私检测拦截，避免敏感信息泄漏到群聊或跨 Bot 上下文。
- */
+// Group tools create durable, addressed requests. Scheduling and authorization belong to the host.
+import { contractPaths, deliveryContract } from "../delivery/contract.js";
+import { answerQuestion, createGroupRequest, MAX_COLLAB_MAILS_PER_TASK } from "./group-requests.js";
 import { randomUUID } from "node:crypto";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
@@ -22,17 +10,17 @@ import { groupWorkerScope } from "./group-handoff.js";
 import { sensitiveMemoryReason } from "../memory/privacy.js";
 import { listRemoteHosts, resolveWorkPlacement } from "./remote-hosts.js";
 
-export const MAX_COLLAB_MAILS_PER_TASK = 5;
-export const MAX_COLLAB_HOP_DEPTH = 3;
-
 export interface GroupCollabToolDeps {
   taskId: string;
   groupId: string;
   botId: string;
   botName: string;
-  workerId: string | null;
-  /** 当前任务在跨 Bot 提问/转交链中的跳数（默认 0，超过 MAX_COLLAB_HOP_DEPTH 禁止继续外发） */
-  hopDepth?: number;
+  workerId: string;
+  attemptId: string;
+  owner: string;
+  active: () => boolean;
+  emitMessage: (message: import("../db/sqlite.js").GroupMessageRow) => void;
+  dispatchQuestion: (mailId: number) => Promise<{ queued: boolean; taskId?: string; reason?: string }>;
   isBotBusy: (botId: string) => boolean;
   /** 落一条群消息（kind = collab 或 gate）并广播 */
   appendGroupMessage: (row: {
@@ -49,22 +37,7 @@ export interface GroupCollabToolDeps {
   emitGateUpdated: (gate: DecisionGateView) => void;
   /** 广播任务板条目变化 */
   emitBoardUpdated: (task: GroupBoardTaskRow) => void;
-  /** 事件驱动唤醒目标 Bot（处理 question / handoff 邮件） */
-  wakeTargetBot: (input: {
-    groupId: string;
-    mail: MailboxMessageRow;
-    fromBot: BotRow;
-    toBot: BotRow;
-    nextHopDepth: number;
-  }) => { queued: boolean; taskId?: string; reason?: string };
-  /** 回复邮件后自动唤醒发起提问的 Bot 继续推进 */
-  wakeAskingBot: (input: {
-    groupId: string;
-    originalMail: MailboxMessageRow;
-    replyMail: MailboxMessageRow;
-    replierBot: BotRow;
-    askingBot: BotRow;
-  }) => { woken: boolean; taskId?: string; reason?: string };
+
 }
 
 function clip(text: string, max: number): string {
@@ -91,16 +64,14 @@ export function decisionGateView(row: DecisionGateRow): DecisionGateView {
 }
 
 export function createGroupCollabTools(deps: GroupCollabToolDeps): Record<string, CoreTool> {
-  const { taskId, groupId, botId, botName, workerId } = deps;
-  const hopDepth = deps.hopDepth ?? 0;
+  const { taskId, groupId, botId, botName } = deps;
   const round = daemonDb.getTask(taskId)?.round;
-  let sentMailCount = 0;
 
   const authorized = (): boolean => {
     const task = daemonDb.getTask(taskId);
     return (
-      task?.status === "running" &&
-      task.round === round &&
+      deps.active() && task?.status === "running" &&
+      task.round === round && daemonDb.groupAttemptCurrent(task.id, deps.attemptId) &&
       task.botId === botId &&
       groupWorkerScope(task)?.id === groupId
     );
@@ -110,14 +81,9 @@ export function createGroupCollabTools(deps: GroupCollabToolDeps): Record<string
     const memberIds = daemonDb.listGroupMembers(groupId);
     const key = targetBotIdOrName.trim();
     const lower = key.toLowerCase();
-    for (const memberId of memberIds) {
-      const bot = daemonDb.getBot(memberId);
-      if (!bot || !bot.enabled) continue;
-      if (bot.id === key || bot.name.toLowerCase() === lower) {
-        return bot;
-      }
-    }
-    return undefined;
+    const members = memberIds.map(id => daemonDb.getBot(id)).filter((b): b is BotRow => !!b?.enabled);
+    const named = members.filter(bot => bot.name.toLowerCase() === lower);
+    return members.find(bot => bot.id === key) ?? (named.length === 1 ? named[0] : undefined);
   };
 
   return {
@@ -140,171 +106,61 @@ export function createGroupCollabTools(deps: GroupCollabToolDeps): Record<string
         return {
           ok: true,
           selfBotId: botId,
-          hopDepth,
-          remainingMailBudget: Math.max(0, MAX_COLLAB_MAILS_PER_TASK - sentMailCount),
+          remainingMailBudget: Math.max(0, MAX_COLLAB_MAILS_PER_TASK - daemonDb.groupRequestCount(taskId)),
           peers: bots
         };
       }
     }),
 
     "collab.askBot": tool({
-      description:
-        "向本群另一位 Bot 发起提问（question）或子任务转交（handoff）。消息会持久化到邮箱并自动唤醒对方；对方回复后系统会自动唤醒你，禁止轮询等待。",
+      description: "question 只读咨询，回信只投到本次任务。handoff 建议转交文件工作，必须列出 inputs 和 outputs。" +
+        "上游通过交付检查、桌面确认后才会执行。不要等待或轮询，不可声称对方已完成。",
       parameters: z.object({
-        toBot: z.string().trim().min(1).max(128).describe("目标 Bot 的 botId 或准确名称（从 collab.listBots 获取）"),
-        type: z.enum(["question", "handoff"]).default("question").describe("question=询问信息待回复；handoff=转交子任务给对方"),
-        subject: z.string().trim().min(1).max(120).describe("简明主题（一句说清需要什么）"),
-        body: z.string().trim().min(1).max(4000).describe("自包含的上下文、具体问题或验收要求（不含密钥）")
+        toBot: z.string().trim().min(1).max(128).describe("同群成员的 botId 或准确名称"),
+        type: z.enum(["question", "handoff"]).default("question"),
+        subject: z.string().trim().min(1).max(120),
+        body: z.string().trim().min(1).max(4000).describe("自包含的问题或工作要求，不含密钥"),
+        inputs: contractPaths.optional().describe("上游交付后必须存在的项目相对文件路径"),
+        outputs: contractPaths.optional().describe("接收方需要新增或修改的全部具体文件路径，禁止目录和通配符")
       }),
-      execute: async ({ toBot, type, subject, body }) => {
+      execute: async ({ toBot, type = "question", subject, body, inputs, outputs }) => {
         if (!authorized()) return { ok: false, error: "当前任务无群协作权限或已结束" };
-        if (hopDepth >= MAX_COLLAB_HOP_DEPTH) {
-          return {
-            ok: false,
-            error: `已达到跨 Bot 协作链最大深度（${MAX_COLLAB_HOP_DEPTH} 跳），请直接完成当前职责或创建决策门交由群主拍板。`
-          };
-        }
-        if (sentMailCount >= MAX_COLLAB_MAILS_PER_TASK) {
-          return {
-            ok: false,
-            error: `本轮协作发信已达上限（${MAX_COLLAB_MAILS_PER_TASK} 条），请收敛当前任务结论。`
-          };
-        }
-        const secretReason = sensitiveMemoryReason(`${subject}\n${body}`);
-        if (secretReason) {
-          return { ok: false, error: `消息内容疑似包含敏感凭证（${secretReason}），已拦截外发。` };
-        }
         const target = resolvePeerBot(toBot);
-        if (!target) {
-          return { ok: false, error: `未在本群找到已启用的成员「${toBot}」，请先调用 collab.listBots 确认。` };
+        if (!target) return { ok: false, error: "未找到唯一的已启用成员，请用成员 ID 指定接收方" };
+        if (target.id === botId) return { ok: false, error: "不能给自己发送协作邮件" };
+        if (sensitiveMemoryReason(subject + "\n" + body)) return { ok: false, error: "消息内容疑似包含敏感凭证，已拦截外发" };
+        try {
+          const contract = type === "handoff" ? deliveryContract(body, { inputs, outputs }) : { inputs: [], outputs: outputs ?? [] };
+          const { request, mail, message } = createGroupRequest(deps, target.id, type, subject, body, contract ?? { inputs: [], outputs: [] });
+          if (message) deps.emitMessage(message);
+          if (mail) deps.emitMailboxMessage(mail);
+          const result = type === "question" && request.state === "ready" ? await deps.dispatchQuestion(request.mailId)
+            : { queued: !!request.targetTaskId, taskId: request.targetTaskId };
+          return {
+            ok: type === "handoff" || result.queued, mailId: request.mailId, type, toBotId: target.id, toBotName: target.name,
+            woken: result.queued, targetTaskId: result.taskId ?? null, duplicated: !mail,
+            hint: type === "handoff" ? "已记录转交建议。请完成本步骤交付，后续由桌面用户按范围启动。"
+              : result.queued ? "已发起只读咨询。回信仅供原任务参考，不会重启已结束的任务。" : "咨询未启动，请检查成员状态。"
+          };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : "协作请求未能记录" };
         }
-        if (target.id === botId) {
-          return { ok: false, error: "不能给自己发送协作邮件；请直接在当前任务中处理。" };
-        }
-        const senderBot = daemonDb.getBot(botId);
-        if (!senderBot) return { ok: false, error: "当前 Bot 状态异常" };
-
-        const mail = daemonDb.appendMailboxMessage({
-          workerId,
-          to: `bot:${target.id}`,
-          type,
-          subject,
-          body: `[from_bot:${botId}][from_task:${taskId}][group:${groupId}][depth:${hopDepth + 1}]\n${body}`,
-          priority: type === "handoff" ? 1 : 0,
-          delivery: "queue",
-          requestId: `collab_${taskId}_${randomUUID().slice(0, 8)}`
-        });
-        sentMailCount += 1;
-        deps.emitMailboxMessage(mail);
-
-        const typeLabel = type === "handoff" ? "转交子任务" : "发起提问";
-        deps.appendGroupMessage({
-          sender: "bot",
-          botId,
-          kind: "collab",
-          content: `${botName} → ${target.name}（${typeLabel}）：${subject}\n${clip(body, 600)}`,
-          taskId,
-          meta: {
-            collabKind: "mail",
-            mailId: mail.id,
-            mailType: type,
-            fromBotId: botId,
-            toBotId: target.id,
-            subject
-          }
-        });
-
-        const wake = deps.wakeTargetBot({
-          groupId,
-          mail,
-          fromBot: senderBot,
-          toBot: target,
-          nextHopDepth: hopDepth + 1
-        });
-        return {
-          ok: true,
-          mailId: mail.id,
-          toBotId: target.id,
-          toBotName: target.name,
-          type,
-          woken: wake.queued,
-          targetTaskId: wake.taskId ?? null,
-          hint: wake.queued
-            ? `已发送给 ${target.name} 并唤醒对方处理。请先完成你当前可独立推进的部分，或直接结束本轮等待回信唤醒。`
-            : `已投递到 ${target.name} 邮箱（${wake.reason ?? "待空闲处理"}）。`
-        };
       }
     }),
 
     "collab.replyMail": tool({
-      description: "回复另一位 Bot 发来的待处理协作邮件（question/handoff），自动标记已处理并唤醒提问方继续推进。",
-      parameters: z.object({
-        mailId: z.number().int().positive().safe().describe("要回复的邮箱消息 ID（来自任务提示中的 #mailId）"),
-        body: z.string().trim().min(1).max(4000).describe("明确、自包含的回答与核查依据")
-      }),
+      description: "回复绑定到当前任务的只读咨询。已结束的原任务仅保留回信记录。",
+      parameters: z.object({ mailId: z.number().int().positive().safe(), body: z.string().trim().min(1).max(4000) }),
       execute: async ({ mailId, body }) => {
         if (!authorized()) return { ok: false, error: "当前任务无群协作权限或已结束" };
-        const secretReason = sensitiveMemoryReason(body);
-        if (secretReason) {
-          return { ok: false, error: `回复内容疑似包含敏感凭证（${secretReason}），已拦截发送。` };
+        try {
+          const { reply, message, sourceTaskId } = answerQuestion(deps, mailId, body);
+          deps.emitMailboxMessage(reply);
+          deps.emitMessage(message);
+          return { ok: true, replyMailId: reply.id, askingTaskId: sourceTaskId, wokenAskingBot: false };
+        } catch {
+          return { ok: false, error: "无权回复此邮件、邮件已处理或内容包含敏感信息" };
         }
-        const original = daemonDb.getMailboxMessage(mailId);
-        if (!original || original.to_addr !== `bot:${botId}`) {
-          return { ok: false, error: `未找到发给你的待处理邮件 #${mailId}` };
-        }
-        if (original.state === "handled") {
-          return { ok: false, error: `邮件 #${mailId} 已经回复处理过，无需重复发送` };
-        }
-        const fromMatch = /^\[from_bot:([^\]]+)\]/.exec(original.body);
-        const askingBotId = fromMatch?.[1] ?? "";
-        const askingBot = askingBotId ? daemonDb.getBot(askingBotId) : undefined;
-        const replierBot = daemonDb.getBot(botId);
-        if (!replierBot) return { ok: false, error: "当前 Bot 状态异常" };
-
-        daemonDb.markMailboxHandled(original.id);
-        const reply = daemonDb.appendMailboxMessage({
-          workerId,
-          to: askingBot ? `bot:${askingBot.id}` : "coordinator",
-          type: "status",
-          subject: `回复 #${original.id}：${original.subject}`,
-          body: `[from_bot:${botId}][reply_to:${original.id}][group:${groupId}]\n${body}`,
-          replyTo: original.id
-        });
-        deps.emitMailboxMessage(reply);
-
-        deps.appendGroupMessage({
-          sender: "bot",
-          botId,
-          kind: "collab",
-          content: `${botName} 回复 ${askingBot?.name ?? "发起方"}（#${original.id}）：${clip(body, 600)}`,
-          taskId,
-          meta: {
-            collabKind: "mail_reply",
-            mailId: reply.id,
-            replyToMailId: original.id,
-            fromBotId: botId,
-            toBotId: askingBot?.id ?? undefined,
-            subject: original.subject
-          }
-        });
-
-        const wake = askingBot
-          ? deps.wakeAskingBot({
-              groupId,
-              originalMail: original,
-              replyMail: reply,
-              replierBot,
-              askingBot
-            })
-          : { woken: false, reason: "未找到原发起 Bot" };
-
-        return {
-          ok: true,
-          replyMailId: reply.id,
-          originalMailId: original.id,
-          wokenAskingBot: wake.woken,
-          askingTaskId: wake.taskId ?? null
-        };
       }
     }),
 
@@ -368,10 +224,10 @@ export function createGroupCollabTools(deps: GroupCollabToolDeps): Record<string
         const secretReason = sensitiveMemoryReason(`${question}\n${JSON.stringify(options)}`);
         if (secretReason) return { ok: false, error: `决策门内容疑似包含敏感凭证（${secretReason}），已拦截。` };
 
-        const linkedBoard =
-          (boardTaskId ? daemonDb.getGroupBoardTask(boardTaskId) : undefined) ??
-          daemonDb.findGroupBoardTaskByTaskId(taskId);
-        const validBoardId = linkedBoard && linkedBoard.groupId === groupId ? linkedBoard.id : null;
+        const linkedBoard = boardTaskId ? daemonDb.getGroupBoardTask(boardTaskId) : daemonDb.findGroupBoardTaskByTaskId(taskId);
+        const validBoardId = linkedBoard && linkedBoard.groupId === groupId && linkedBoard.taskId === taskId &&
+          linkedBoard.claimedByBotId === botId && !linkedBoard.planSourceId ? linkedBoard.id : null;
+        if (boardTaskId && !validBoardId) return { ok: false, error: "只能关联当前任务已认领的任务板条目" };
 
         const normalizedOptions: DecisionGateOption[] = options.map((opt, index) => ({
           key: opt.key || String.fromCharCode(65 + index),
@@ -383,6 +239,7 @@ export function createGroupCollabTools(deps: GroupCollabToolDeps): Record<string
           id: `gate_${randomUUID().slice(0, 8)}`,
           groupId,
           taskId,
+          sourceAttemptId: deps.attemptId,
           boardTaskId: validBoardId,
           botId,
           question,

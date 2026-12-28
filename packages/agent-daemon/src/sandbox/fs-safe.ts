@@ -3,28 +3,19 @@ import { daemonConfig } from "../config.js";
 import { engineSettings } from "../system/settings.js";
 import { fullAccessAutoApproval, readOnlyWriteDenial } from "./policy.js";
 import { resolveRealPath } from "./real-path.js";
-import { checkWriteTarget } from "./write-scope.js";
+import { workspaceWriter, type ApprovalRequester, type WorkspaceAuthority } from "./workspace-writer.js";
 import { workspaceWritePathDenied } from "./workspace-write-path.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { createTwoFilesPatch } from "diff";
 import { tool } from "ai";
 import { z } from "zod";
 import { MAX_BATCH_FILES } from "@myagent/protocol-sdk";
 import { readBoundedFile } from "../system/file-reader.js";
 import { withFileLock } from "./file-locks.js";
 import { MAX_ASSET_BYTES, resolveAssetMime } from "../system/generated-assets.js";
-import type { ApprovalDecision } from "./approvals.js";
-
-type ApprovalRequester = (params: {
-  taskId: string;
-  riskLevel: "medium" | "high";
-  actionType: "fs.writeFile";
-  summary: string;
-  payload: { filePath: string; policyPath: string; unifiedDiff: string; rootPath?: string; rootName?: string; externalOutput?: true; outputBytes?: number };
-}, newTextBytes?: number) => Promise<ApprovalDecision & { onApplied?: () => void }>;
+export type { ApprovalRequester, FileAccess, FileDecision } from "./workspace-writer.js";
 
 /**
  * 多根工作区：primary = 主目录（终端 cwd / 工作树基准），extra = 附加根
@@ -337,11 +328,13 @@ function fileExcerpt(raw: string, options: { startLine?: number; endLine?: numbe
 export function createWorkspaceTools(
   roots: WorkspaceRoots | string,
   taskId: string,
-  requestApproval: ApprovalRequester,
+  authority: ApprovalRequester | WorkspaceAuthority,
   abortSignal?: AbortSignal,
   canRequestExternalOutput?: () => boolean
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
+  const { approve: requestApproval, write, invalid, readOnly } = workspaceWriter(taskId, authority, multiRoot, abortSignal);
+  const fileAccess = typeof authority === "function" ? undefined : authority.access;
   const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir。reference 是隔离任务的只读源项目");
   const batchParams = z.object({
     files: z.array(z.object({
@@ -382,18 +375,14 @@ export function createWorkspaceTools(
   // AI SDK treats thrown tool execution errors as a fatal stream error. A
   // denied target is safe to report to the same node as an ordinary result:
   // no approval was requested, no content was written, no path was changed.
-  const policyDenial = (reason: string) => ({ status: "denied" as const, code: "READ_ONLY", error: reason });
-  const checkMode = (decision?: ApprovalDecision) => {
-    const denial = readOnlyWriteDenial();
-    if (denial) return policyDenial(denial);
-    if (decision?.autoLocal && !fullAccessAutoApproval(engineSettings.get())) {
-      return { status: "denied" as const, code: "PERMISSIONS_CHANGED", error: "完全访问授权已变化，未写入文件" };
-    }
-  };
   const resolveWriteFile = (root: string | undefined, filePath: string) => {
-    const denied = checkMode();
-    if (denied) return denied;
+    const denied = readOnlyWriteDenial();
+    // A global denial must not inspect the target or fall through to an external export.
+    if (denied) return readOnly(root ?? toRoots(roots).primary, filePath, denied);
     const resolved = resolveFile(root, filePath);
+    if (!("error" in resolved) && resolved.root.role === "reference") {
+      return readOnly(resolved.root.path, path.relative(resolved.root.path, resolved.fullPath), "只读参考根禁止写入，请在任务工作树内修改");
+    }
     if (!("error" in resolved)) return resolved;
     return workspaceWritePathDenied(resolved.error ?? "根目录无效", retryWritePathHint);
   };
@@ -733,7 +722,7 @@ export function createWorkspaceTools(
         const reason = rawReason?.trim() || "局部编辑文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        if (!("error" in resolved) && resolved.root.role === "reference") return policyDenial("只读参考根禁止写入，请在任务工作树内修改");
+        if ("status" in resolved) return resolved;
         const external = "error" in resolved ? fullTarget(root, filePath) : undefined;
         if ("error" in resolved && !external) return resolved;
         const patchList: FileEditPatch[] = edits && edits.length > 0
@@ -754,49 +743,7 @@ export function createWorkspaceTools(
           } catch { return { error: "无法读取外部文件或文件超过大小上限" }; }
         }
         if ("error" in resolved) return resolved;
-        const { root: entry, fullPath } = resolved;
-        if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}。若需创建新文件请改用 fs.writeFile` };
-        const oldContent = fs.readFileSync(fullPath, "utf8");
-        const applied = applyFileEdits(oldContent, patchList);
-        if (!applied.ok) return { error: applied.error };
-
-        const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, applied.nextContent);
-        const decision = await requestApproval({
-          taskId,
-          riskLevel: "medium",
-          actionType: "fs.writeFile",
-          summary: multiRoot ? `[${entry.name}] 编辑文件 ${filePath}: ${reason}` : `编辑文件 ${filePath}: ${reason}`,
-          payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
-        });
-        if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
-        if (!decision.approved) {
-          return {
-            status: "rejected",
-            message: decision.feedback
-              ? `用户拒绝了此次文件修改，并给出以下审阅意见：\n${decision.feedback}\n请逐条处理后重新提交。`
-              : "用户拒绝了此次文件修改操作"
-          };
-        }
-        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
-
-        const finalContent = typeof decision.content === "string" ? decision.content : applied.nextContent;
-        return withFileLock(fullPath, () => {
-          if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-          const denied = checkMode(decision);
-          if (denied) return denied;
-          checkWriteTarget(entry.path, fullPath);
-          const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
-          if (currentContent !== oldContent) {
-            return {
-              status: "conflict",
-              filePath,
-              message: "文件在审批期间已被其他并发节点或任务修改，本次编辑已阻止。请重新 fs.readFile 获取最新内容后重试。"
-            };
-          }
-          fs.writeFileSync(fullPath, finalContent, "utf8");
-          decision.onApplied?.();
-          return { status: "applied", filePath, root: entry.name, editsApplied: applied.replacements };
-        });
+        return write(resolved, filePath, reason, { kind: "edit", apply: text => applyFileEdits(text, patchList) });
       }
     }),
 
@@ -812,7 +759,7 @@ export function createWorkspaceTools(
         const reason = rawReason?.trim() || "写入文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        if (!("error" in resolved) && resolved.root.role === "reference") return policyDenial("只读参考根禁止写入，请在任务工作树内修改");
+        if ("status" in resolved) return resolved;
         if ("error" in resolved) {
           if (Buffer.byteLength(newContent) > MAX_ASSET_BYTES) return resolved;
           const full = fullTarget(root, filePath);
@@ -823,64 +770,7 @@ export function createWorkspaceTools(
           const target = candidate(root, filePath);
           return target ? exportOnce(target, newContent, reason) : resolved;
         }
-        const { root: entry, fullPath } = resolved;
-        const existed = fs.existsSync(fullPath);
-        const oldContent = existed ? fs.readFileSync(fullPath, "utf8") : "";
-        const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, newContent);
-        const decision = await requestApproval({
-          taskId,
-          riskLevel: "medium",
-          actionType: "fs.writeFile",
-          summary: multiRoot ? `[${entry.name}] 修改文件 ${filePath}: ${reason}` : `修改文件 ${filePath}: ${reason}`,
-          payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
-        }, !existed && entry.role === "primary" && !newContent.includes("\0") ? Buffer.byteLength(newContent) : undefined);
-        if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
-        if (!decision.approved) {
-          return {
-            status: "rejected",
-            message: decision.feedback
-              ? `用户拒绝了此次文件写入，并给出以下审阅意见：\n${decision.feedback}\n请逐条处理后重新提交写入。`
-              : "用户拒绝了此次文件写入操作"
-          };
-        }
-        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-
-        // 按真实路径加锁串行化写入；审批等待期间文件可能被其他并发节点/任务修改，
-        // 落盘前重读校验，防止基于过期内容的写入悄悄覆盖他人变更（lost update）
-        // 逐块接受：用户可能只勾选了部分 hunk，按回传内容落盘而不是模型提案
-        const finalContent = typeof decision.content === "string" ? decision.content : newContent;
-
-        return withFileLock(fullPath, () => {
-          if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-          const denied = checkMode(decision);
-          if (denied) return denied;
-          checkWriteTarget(entry.path, fullPath);
-          const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
-          if (currentContent !== oldContent) {
-            return {
-              status: "conflict",
-              filePath,
-              message: "文件在审批期间已被其他并发节点或任务修改，本次写入已阻止。请重新 fs.readFile 获取最新内容，合并你的修改后重试。"
-            };
-          }
-          if (decision.reviewedNewFile) {
-            const { sandbox, approval } = engineSettings.get();
-            if (sandbox.mode !== "workspace-write" || approval.policy !== "by-risk" || approval.reviewer !== "codex-guardian") {
-              return { status: "denied", error: "Guardian 审阅设置已改变，未创建文件" };
-            }
-            try {
-              fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-              checkWriteTarget(entry.path, fullPath);
-              fs.writeFileSync(fullPath, newContent, { flag: "wx", mode: 0o600 });
-            }
-            catch { return { status: "conflict", error: "新文件目标已存在或无法创建；未覆盖文件" }; }
-          } else {
-            fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-            fs.writeFileSync(fullPath, finalContent, "utf8");
-          }
-          decision.onApplied?.();
-          return { status: "applied", filePath, root: entry.name };
-        });
+        return write(resolved, filePath, reason, { kind: "file", content: newContent });
       }
     }),
 
@@ -901,31 +791,32 @@ export function createWorkspaceTools(
         const reason = rawReason?.trim() || "写入素材文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        if (!("error" in resolved) && resolved.root.role === "reference") return policyDenial("只读参考根禁止写入，请在任务工作树内修改");
+        if ("status" in resolved) return resolved;
         const externalFull = "error" in resolved ? fullTarget(root, filePath, "asset") : undefined;
         const external = "error" in resolved && !externalFull ? candidate(root, filePath) : undefined;
         if ("error" in resolved && !external && !externalFull) return resolved;
 
+        const invalidAsset = (message: string) => invalid("error" in resolved ? undefined : resolved, message);
         let buffer: Buffer | undefined;
         let declaredMime = mimeType;
         if (dataUrl?.trim()) {
           const match = /^data:([^;,]+)?(;base64)?,/i.exec(dataUrl.trim());
-          if (!match) return { error: "dataUrl 格式不正确，应形如 data:image/png;base64,...." };
+          if (!match) return invalidAsset("dataUrl 格式不正确，应形如 data:image/png;base64,....");
           declaredMime = declaredMime ?? match[1];
           const body = dataUrl.trim().slice(match[0].length);
-          buffer = match[2]
-            ? Buffer.from(body.replace(/\s+/g, ""), "base64")
-            : Buffer.from(decodeURIComponent(body), "utf8");
+          try {
+            buffer = match[2] ? Buffer.from(body.replace(/\s+/g, ""), "base64") : Buffer.from(decodeURIComponent(body), "utf8");
+          } catch { return invalidAsset("dataUrl 包含无效编码"); }
         } else if (base64?.trim()) {
           buffer = Buffer.from(base64.replace(/\s+/g, ""), "base64");
         } else if (typeof text === "string") {
           buffer = Buffer.from(text, "utf8");
         }
         if (!buffer || buffer.length === 0) {
-          return { error: "必须提供 text / base64 / dataUrl 之一，且内容不能为空" };
+          return invalidAsset("必须提供 text / base64 / dataUrl 之一，且内容不能为空");
         }
         if (buffer.length > MAX_ASSET_BYTES) {
-          return { error: `素材过大（${buffer.length} 字节），单文件上限 ${MAX_ASSET_BYTES} 字节` };
+          return invalidAsset(`素材过大（${buffer.length} 字节），单文件上限 ${MAX_ASSET_BYTES} 字节`);
         }
         const mime = resolveAssetMime(buffer, declaredMime, filePath);
 
@@ -935,57 +826,7 @@ export function createWorkspaceTools(
         }
         if (external) return exportOnce(external, buffer, reason);
         if ("error" in resolved) return resolved;
-        const { root: entry, fullPath } = resolved;
-
-        const snapshot = () => {
-          try {
-            const stat = fs.statSync(fullPath);
-            return `${stat.size}:${stat.mtimeMs}`;
-          } catch {
-            return "";
-          }
-        };
-        const before = snapshot();
-        // 二进制素材无法按行审阅：用可读摘要作为审批时的 Diff 文本
-        const oldSummary = before ? `（已有文件 ${before.split(":")[0]} 字节）` : "";
-        const newSummary = `（新素材 ${buffer.length} 字节 · ${mime}）`;
-        const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldSummary, newSummary);
-        const decision = await requestApproval({
-          taskId,
-          riskLevel: "medium",
-          actionType: "fs.writeFile",
-          summary: multiRoot ? `[${entry.name}] 写入素材 ${filePath}: ${reason}` : `写入素材 ${filePath}: ${reason}`,
-          payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
-        });
-        if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
-        if (!decision.approved) {
-          return {
-            status: "rejected",
-            message: decision.feedback
-              ? `用户拒绝了此次素材写入，并给出以下审阅意见：\n${decision.feedback}\n请逐条处理后重新提交。`
-              : "用户拒绝了此次素材写入操作"
-          };
-        }
-        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-
-        return withFileLock(fullPath, () => {
-          if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-          const denied = checkMode(decision);
-          if (denied) return denied;
-          checkWriteTarget(entry.path, fullPath);
-          // 审批期间同路径文件被其他节点/任务改写时阻止写入，避免不知不觉覆盖已有素材
-          if (snapshot() !== before) {
-            return {
-              status: "conflict",
-              filePath,
-              message: "目标文件在审批期间已被其他并发节点或任务修改，本次写入已阻止。请重新确认后再写入。"
-            };
-          }
-          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-          fs.writeFileSync(fullPath, buffer);
-          decision.onApplied?.();
-          return { status: "applied", filePath, root: entry.name, bytes: buffer.length, mimeType: mime };
-        });
+        return write(resolved, filePath, reason, { kind: "asset", content: buffer, mime });
       }
     }),
 
@@ -994,7 +835,10 @@ export function createWorkspaceTools(
       parameters: z.object({}),
       execute: async () => ({
         roots: listRoots(toRoots(roots)).filter(entry => !entry.unavailable)
-          .map(entry => ({ ...entry, writable: entry.role !== "reference" && !readOnlyWriteDenial() }))
+          .map(entry => {
+            const access = entry.role === "reference" || readOnlyWriteDenial() ? "read-only" : fileAccess?.() ?? "allowed";
+            return { ...entry, writable: access === "allowed", writeAccess: access };
+          })
       })
     })
   };

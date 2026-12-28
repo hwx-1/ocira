@@ -1,4 +1,4 @@
-import { needsPluginLaunchGrant, type PluginPermissionRequest, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
+import { reviewedStdioArgs, needsPluginLaunchGrant, type PluginPermissionRequest, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { pluginCenterText as t } from "./plugin-center-i18n";
 
 export type PluginDecision = boolean | "keep";
@@ -33,6 +33,8 @@ export interface NpmPluginInstallInput {
   version: string;
   expectedIntegrity: string;
   mcpBin?: string;
+  expectedEntry?: string;
+  mcpArgs?: string[];
   registry?: string;
   confirmed: boolean;
 }
@@ -43,16 +45,46 @@ export async function installNpmPlugin(input: NpmPluginInstallInput, request: Pl
   const expectedIntegrity = input.expectedIntegrity.trim();
   if (!packageName || !version || !expectedIntegrity) throw new Error(t("plugins.install.npmRequirements"));
   if (!input.confirmed) throw new Error(t("plugins.install.confirmRequired"));
+  if (input.mcpBin && !input.expectedEntry || input.mcpArgs && !input.mcpBin) {
+    throw new Error(t("plugins.install.chooseMcp"));
+  }
   return await request("pluginV2.install", {
     sourceType: "npm",
     ...(input.registry ? { registry: input.registry } : {}),
-    ...(input.mcpBin ? { mcpBin: input.mcpBin } : {}),
+    ...(input.mcpBin ? { mcpBin: input.mcpBin, expectedEntry: input.expectedEntry,
+      mcpArgs: reviewedStdioArgs(input.mcpArgs ?? []) } : {}),
     packageName,
     version,
     expectedIntegrity,
     confirmSource: true,
     confirmPermissions: true
   });
+}
+
+type Versioned = { version: string; source?: PluginRecordView["source"] };
+
+/** A release version and a Git ref have different meanings. Display the ref
+ * even for a skill that has no version in its Markdown frontmatter. */
+export function pluginRelease(plugin: Versioned) {
+  const origin = plugin.source?.origin;
+  if (origin?.kind !== "github") return "v" + (origin?.version ?? plugin.version);
+  const ref = /^[0-9a-f]{40}$/i.test(origin.ref) ? origin.ref.slice(0, 12) : origin.ref;
+  return [origin.version && "v" + origin.version, "GitHub " + ref].filter(Boolean).join(" · ");
+}
+
+export function pluginOriginLabel(source?: PluginRecordView["source"]) {
+  const origin = source?.origin;
+  if (!origin) return "";
+  if (origin.kind === "github") {
+    const subpath = origin.subpath ? "/" + origin.subpath.split("/").map(encodeURIComponent).join("/") : "";
+    return `https://github.com/${origin.owner}/${origin.repo}/tree/${encodeURIComponent(origin.ref)}${subpath}`;
+  }
+  const name = `${origin.packageName}@${origin.version}`;
+  return origin.kind === "npm" ? origin.registry + " · " + name : "ZIP · " + name;
+}
+
+function reviewSource(message: string, source?: PluginRecordView["source"]) {
+  return [message, pluginOriginLabel(source), source?.origin?.integrity].filter(Boolean).join("\n");
 }
 
 export function highRiskPermissions(plugin: Pick<PluginRecordView, "manifest">) {
@@ -68,7 +100,7 @@ export async function decidePluginPermission(plugin: PluginRecordView, permissio
   decision: "allow" | "deny", confirm: PluginConfirmation, request: PluginRpcRequest) {
   const message = t(decision === "allow" ? "plugins.permission.allowConfirm" : "plugins.permission.denyConfirm",
     { name: plugin.name, scope: permissionText(permission) });
-  if (await confirm(message) !== true) return false;
+  if (await confirm(reviewSource(message, plugin.source)) !== true) return false;
   const result = await request("pluginV2.setPermissions", {
     pluginId: plugin.id, fingerprint: plugin.fingerprint, permission: permission.permission, decision
   }) as PluginRecordView | undefined;
@@ -99,7 +131,7 @@ export async function setPluginEnabledWithConfirmation(
   const needsTrust = enabled && plugin.projectPath && !plugin.trusted;
   if (needsTrust && await confirmRisk(t("plugins.trust.confirm", { name: plugin.name ?? plugin.id, path: plugin.projectPath! })) !== true) return false;
   const confirmation = enabled ? buildEnableConfirmation(plugin) : null;
-  if (confirmation !== null && await confirmRisk(confirmation + (plugin.source?.root ? "\n" + plugin.source.root : "")) !== true) return false;
+  if (confirmation !== null && await confirmRisk(reviewSource(confirmation, plugin.source) + (plugin.source?.root ? "\n" + plugin.source.root : "")) !== true) return false;
   if (needsTrust) {
     await request("pluginV2.trustProject", {
       projectPath: plugin.projectPath, confirmed: true, trusted: true, pluginIds: [plugin.id], fingerprint: plugin.fingerprint
@@ -121,14 +153,14 @@ export function legacyPluginId(plugin: Pick<PluginRecordView, "manifest">): stri
 }
 
 export async function removePluginWithConfirmation(
-  plugin: Pick<PluginRecordView, "id" | "name" | "manifest"> & Partial<Pick<PluginRecordView, "fingerprint">>,
+  plugin: Pick<PluginRecordView, "id" | "name" | "manifest"> & Partial<Pick<PluginRecordView, "fingerprint" | "source">>,
   confirmRemoval: PluginConfirmation,
   request: PluginRpcRequest
 ): Promise<boolean> {
   const legacy = legacyPluginId(plugin);
   const managed = !legacy && plugin.manifest.metadata?.managed === true;
-  const decision = await confirmRemoval(t(managed ? "plugins.uninstall.files" : "plugins.uninstall.confirm",
-    { name: plugin.name }), managed);
+  const message = t(managed ? "plugins.uninstall.files" : "plugins.uninstall.confirm", { name: plugin.name });
+  const decision = await confirmRemoval(reviewSource(message, plugin.source), managed);
   if (decision !== true && !(managed && decision === "keep")) return false;
   if (legacy) {
     await request("plugin.uninstall", { pluginId: legacy });

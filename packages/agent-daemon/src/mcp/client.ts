@@ -1,3 +1,6 @@
+import { reviewedStdioArgs } from "@myagent/protocol-sdk/plugin-kernel";
+import { answerMcpRequest, initializeMcp, listAllTools, negotiateMcp, parseMcpMessage, parseMcpToolResult } from "./protocol.js";
+export { listAllTools, MCP_SUPPORTED_PROTOCOL } from "./protocol.js";
 import { hasBundledNode, markNodeReady, nodeHandshakeBudget, pluginNodeExecutable, pluginNodeFlags } from "../plugin-runtime/executor.js";
 import path from "node:path";
 import { commonBinDirs } from "../model-pool/local-agents/discovery.js";
@@ -48,7 +51,8 @@ export class McpStdioClient implements McpClient {
     // cwd is for locating an explicitly supplied entry only. It is never a read grant.
     const node = /^(node|node\.exe)$/i.test(path.basename(executable)) || bundled;
     if (this.config.managedNodeRoot) {
-      if (!node || argv.length !== 1) throw new Error("受管 MCP 必须使用 Node 单入口");
+      if (!node || !argv[0] || command !== "node") throw new Error("受管 MCP 必须使用 Node 单入口");
+      reviewedStdioArgs(argv.slice(1));
       const root = fs.realpathSync(this.config.managedNodeRoot);
       argv[0] = resolvePluginEntry(root, argv[0]);
       code.push(root);
@@ -81,11 +85,9 @@ export class McpStdioClient implements McpClient {
     });
     this.child.on("error", (error) => this.rejectAll(error));
 
-    await this.request("initialize", {
-      protocolVersion: MCP_SUPPORTED_PROTOCOL,
-      capabilities: {},
-      clientInfo: { name: "myagent", version: "2.0.0" }
-    }, this.config.timeoutMs ?? (bundled ? nodeHandshakeBudget(15_000) : 15_000));
+    const info = await this.request("initialize", initializeMcp(),
+      this.config.timeoutMs ?? (bundled ? nodeHandshakeBudget(15_000) : 15_000));
+    negotiateMcp(info, "stdio");
     if (bundled) markNodeReady();
     this.notify("notifications/initialized", {});
   }
@@ -96,7 +98,7 @@ export class McpStdioClient implements McpClient {
   }
 
   public callTool(name: string, args: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<McpToolResult> {
-    return this.request("tools/call", { name, arguments: args }, timeoutMs, signal) as Promise<McpToolResult>;
+    return this.request("tools/call", { name, arguments: args }, timeoutMs, signal).then(parseMcpToolResult);
   }
 
   public stop(): void {
@@ -126,6 +128,7 @@ export class McpStdioClient implements McpClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         signal?.removeEventListener("abort", onAbort);
+        if (method !== "initialize") this.notify("notifications/cancelled", { requestId: id, reason: "timeout" });
         reject(new Error(`MCP 请求超时: ${method}`));
       }, timeoutMs);
       const onAbort = () => {
@@ -161,14 +164,22 @@ export class McpStdioClient implements McpClient {
   }
 
   private onMessage(value: unknown): void {
-    if (!value || typeof value !== "object") return;
-    const message = value as { id?: number; result?: unknown; error?: { message?: string }; jsonrpc?: string };
-    if (typeof message.id !== "number") return;
+    let message: ReturnType<typeof parseMcpMessage>;
+    try { message = parseMcpMessage(value); }
+    catch (err) {
+      this.parser?.onProtocolError?.((err as Error).message);
+      return;
+    }
+    if (message.kind === "request") {
+      if (this.config.current?.() !== false) this.write(answerMcpRequest(message));
+      return;
+    }
+    if (message.kind !== "reply" || typeof message.id !== "number") return;
     const pending = this.pending.get(message.id);
     if (!pending) return;
     clearTimeout(pending.timer);
     this.pending.delete(message.id);
-    if (message.error) pending.reject(new Error(message.error.message ?? "MCP 协议错误"));
+    if (message.error) pending.reject(new Error(message.error));
     else pending.resolve(message.result);
   }
 
@@ -178,34 +189,5 @@ export class McpStdioClient implements McpClient {
       pending.reject(error);
     }
     this.pending.clear();
-  }
-}
-
-/** 仅供测试/诊断：确认协议版本常量不会被误用为插件 IPC 版本。 */
-export const MCP_SUPPORTED_PROTOCOL = "2025-06-18";
-
-export async function listAllTools(request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
-  timeoutMs: number): Promise<{ tools: McpToolDefinition[] }> {
-  const tools: McpToolDefinition[] = [];
-  const cursors = new Set<string>();
-  const deadline = Date.now() + timeoutMs;
-  let cursor: string | undefined;
-  for (;;) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("MCP 工具发现超时");
-    const page = await request(cursor, remaining) as {
-      tools: McpToolDefinition[]; nextCursor?: string;
-    };
-    if (!Array.isArray(page?.tools) || page.tools.some(t => !t || typeof t.name !== "string" || !t.name)) {
-      throw new Error("MCP 工具列表格式无效");
-    }
-    if (tools.length + page.tools.length > 4096) throw new Error("MCP 工具数量超出上限");
-    tools.push(...page.tools);
-    cursor = page.nextCursor;
-    if (!cursor) return { tools };
-    if (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 127) {
-      throw new Error("MCP 工具列表分页异常");
-    }
-    cursors.add(cursor);
   }
 }

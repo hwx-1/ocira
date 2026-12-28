@@ -10,7 +10,7 @@ import { formatBotConnectorsPrompt } from "../bot-connectors.js";
 import { BOT_FILE_MAX_BYTES, ensureBotFiles, readBotFileFromDirectory } from "./files.js";
 import { readBotSkills } from "./skills.js";
 import { orderSkills } from "../../skills/relevance.js";
-import { fileMemoryOrEmpty, relatedTopicIndex } from "./memory-recall.js";
+import { fileMemoryOrEmpty, memoryFileGuard, relatedTopicIndex } from "./memory-recall.js";
 import { composeBotPrompt } from "./prompt.js";
 
 function roleSkills(directory: string, query?: string | RetrievalQuery) {
@@ -37,13 +37,15 @@ export function loadBotPrompt(bot: BotRow, options: {
   const includeFileMemory = enableMemory && !options.projectMemoryOnly;
   const query = options.memoryQuery ?? options.instruction;
   const search = options.search ?? query;
+  const memory = includeFileMemory ? fileMemoryOrEmpty(() => readBotFileFromDirectory(bot.id, directory, "MEMORY.md").content) : "";
   const basePrompt = composeBotPrompt({
     ...options,
     bot,
     soul: readBotFileFromDirectory(bot.id, directory, "SOUL.md").content,
-    memory: includeFileMemory ? fileMemoryOrEmpty(() => readBotFileFromDirectory(bot.id, directory, "MEMORY.md").content) : "",
+    memory,
+    memoryCurrent: options.contextSources && memory ? memoryFileGuard(path.join(directory, "MEMORY.md"), memory) : undefined,
     skills: roleSkills(directory, search),
-    memoryTopics: includeFileMemory ? relatedTopicIndex(directory, search) : undefined,
+    memoryTopics: includeFileMemory ? relatedTopicIndex(directory, search, !!options.contextSources) : undefined,
     memoryContext: enableMemory && options.includeStructuredMemory !== false
       ? buildMemoryContext(options.projectPath ?? undefined, bot.id, query, { projectOnly: options.projectMemoryOnly })
       : ""

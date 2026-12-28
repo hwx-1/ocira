@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { BillingOverview, CloudSession, UsageStats } from "@myagent/protocol-sdk";
+import type { BillingOverview, DesktopCloudAccount, UsageStats } from "@myagent/protocol-sdk";
 import { cloudOverview, cloudRequiresEngine } from "../../../lib/cloud-client";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 
@@ -48,10 +48,10 @@ export function useLocalUsage(connected: boolean, days: number) {
   return useScopedSettingsData(connected ? `local:${days}` : null, load);
 }
 
-export function useCloudOverview(base: string, session: CloudSession | null, connected: boolean) {
+export function useCloudOverview(base: string, session: DesktopCloudAccount | null, connected: boolean) {
   const available = Boolean(session && (!cloudRequiresEngine || connected));
   const key = available && session
-    ? JSON.stringify([base.trim().replace(/\/+$/, ""), session.user.id, session.user.createdAt])
+    ? JSON.stringify([base.trim().replace(/\/+$/, ""), session.user.id, session.sessionId])
     : null;
   const load = useCallback(() => cloudOverview(base, session!), [base, session]);
   return useScopedSettingsData<BillingOverview>(key, load);

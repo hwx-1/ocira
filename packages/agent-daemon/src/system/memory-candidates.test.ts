@@ -135,6 +135,58 @@ describe("reviewable local task memory", () => {
     expect(db.getMemory(row.id)?.sourceTaskId).toBeNull();
   });
 
+  it("rejects truncated, edited and over-limit V1 approvals without consuming evidence", () => {
+    expect(store.stage(win("legacy"))).toBe(1);
+    const [candidate] = store.list(owner);
+    const legacy = (content: string) => store.approve(owner, candidate.id, candidate.revision, content, undefined, true);
+    expect(() => legacy(candidate.content.slice(0, -1))).toThrow(/完整原文/);
+    expect(() => legacy(candidate.content + " ")).toThrow(/完整原文/);
+    const long = "甲".repeat(499) + "🎉";
+    db.db.prepare("UPDATE memory_candidates SET content=? WHERE id=?").run(long, candidate.id);
+    expect(() => legacy(long.slice(0, 499))).toThrow(/500/);
+    expect(() => legacy(long)).toThrow(/500/);
+    expect(db.db.prepare("SELECT content,state,revision FROM memory_candidates WHERE id=?").get(candidate.id))
+      .toEqual({ content: long, state: "pending", revision: candidate.revision });
+    expect(db.listMemories()).toEqual([]);
+    const blocked = new MemoryCandidateStore(db, () => false);
+    expect(() => blocked.approve(owner, candidate.id, candidate.revision, long, undefined, true)).toThrow(/来源已变化/);
+    db.db.prepare("UPDATE memory_candidates SET content=? WHERE id=?").run(candidate.content, candidate.id);
+    expect(legacy(candidate.content).content).toEqual(candidate.content);
+  });
+
+  it("will not approve a stale receipt or reuse an old grant after off then on", () => {
+    expect(store.stage(win("disputed", { checks: [check("pnpm test"), check("pnpm run test", { exitCode: 1 })] }))).toBe(0);
+    const source = win("revoked");
+    db.db.prepare("INSERT INTO task_memory_policy(task_id,contribute) VALUES(?,1)").run(source.taskId);
+    expect(store.stage(source)).toBe(1);
+    const [pending] = store.list(owner);
+    const accept = () => store.approve(owner, pending.id, pending.revision, pending.content);
+    const receipt = db.db.prepare("UPDATE task_attempts SET receipt_json=json_set(receipt_json,'$.checks[0].exitCode',?) WHERE id=?");
+    receipt.run(1, source.attemptId);
+    expect(store.list(owner)).toEqual([]);
+    expect(accept).toThrow(/刷新/);
+    receipt.run(0, source.attemptId);
+    const flip = db.db.prepare("UPDATE task_memory_policy SET contribute=?,contribution_version=contribution_version+1 WHERE task_id=?");
+    flip.run(0, source.taskId);
+    flip.run(1, source.taskId);
+    expect(accept).toThrow(/刷新/);
+    expect(store.list(owner)).toEqual([]);
+    expect(db.listMemories()).toEqual([]);
+    expect(store.stage(win("next"))).toBe(1);
+  });
+
+  it("does not misrepresent an edited decision as independently verified", () => {
+    const source = win("edited", { revisionProof: { checkedCommit: true, delivery: "task_branch", commitSha: "a".repeat(40) } });
+    expect(store.stage(source)).toBe(1);
+    const [pending] = store.list(owner);
+    const changed = "订单同步流程".repeat(100);
+    const approved = store.approve(owner, pending.id, pending.revision, changed);
+    expect(approved.content).toBe(changed);
+    expect(approved.provenance?.edited).toBe(true);
+    expect(approved.provenance?.historicalCheck).toBeUndefined();
+    expect(approved.provenance?.sources?.[0].verifiedRevision).toBeUndefined();
+  });
+
   it("rejects unsafe or stale scope, run, input, and receipt states before any proposal can appear", () => {
     const unauthorized = [
       win("group", { task: { groupId: "group" } }),

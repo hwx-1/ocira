@@ -3,6 +3,7 @@ import type { CoreTool } from "ai";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import type { DaemonDatabase } from "../db/sqlite.js";
 import { listEnabledSkills, buildSkillSources, visibleSkillRecord, skillPage, readSkill, readSkillResource } from "../skills/catalog.js";
+import { assertDeploymentContent } from "../plugin-registry/activation.js";
 import { fitContextSources } from "../context/sources.js";
 import { jsonSchemaToZod, DynamicToolRegistry } from "../tools/dynamic-registry.js";
 
@@ -17,8 +18,14 @@ export class SkillAccess {
     return buildSkillSources(visible, query, skill => {
       // The catalog can outlive a plugin disable, update or unpin while a node waits.
       const current = this.registry().get(skill.pluginId);
-      return !!current && visibleSkillRecord(current, projectPath) && current.fingerprint === skill.fingerprint
-        && (!skill.pinned || current.pinnedSkills.includes(skill.name) || current.pinnedSkills.includes(skill.pluginId));
+      if (!current || !visibleSkillRecord(current, projectPath) || current.fingerprint !== skill.fingerprint) return false;
+      if (skill.pinned && !current.pinnedSkills.includes(skill.name) && !current.pinnedSkills.includes(skill.pluginId)) return false;
+      try {
+        assertDeploymentContent(current);
+        return true;
+      } catch {
+        return false;
+      }
     });
   }
 

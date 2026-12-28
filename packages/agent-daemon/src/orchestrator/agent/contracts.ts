@@ -1,8 +1,9 @@
 import type { CoreMessage, CoreTool } from "ai";
-import type { ExpertConfig, ModelRetryEvent, ReasoningEffort, TaskModelOption } from "@myagent/protocol-sdk";
+import type { ExpertConfig, ExplicitReasoningEffort, ModelRetryEvent, ReasoningEffort, TaskModelOption } from "@myagent/protocol-sdk";
 import type { ContextSource } from "../../context/sources.js";
 import type { GroupHandoff } from "../../context/handoff-budget.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
+import type { ExecutionExpectation, FallbackRuntimeContext } from "./governor.js";
 
 /** 用户在客户端显式选择的模型（覆盖专家默认偏好）；strict=true 时故障不降级 */
 export interface TaskModelSelection {
@@ -29,11 +30,14 @@ export interface AgentLoopInput {
   groupHandoff?: GroupHandoff;
   contextSources?: readonly ContextSource[];
   modelSelection?: TaskModelSelection;
+  advisoryReasoningEffort?: Extract<ExplicitReasoningEffort, "low" | "medium" | "high">;
   expert: Pick<ExpertConfig, "id" | "modelPreference">;
   allowWrite: boolean;
   readOnlyGroupAnalysis?: boolean;
   tools: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
+  expectation?: ExecutionExpectation;
+  fallback?: FallbackRuntimeContext;
   onSteering?: (updates: string[]) => void;
   node: {
     id: string;
@@ -47,6 +51,7 @@ export interface AgentLoopInput {
   broadcast: (event: Record<string, unknown>) => void;
   progress: (chunk: string, retry?: ModelRetryEvent) => void;
   consumeSteeringMessages?: (taskId: string, signal?: AbortSignal) => string[];
+  consumePeerReplies?: (taskId: string, signal?: AbortSignal) => { mailId: number; body: string }[];
 }
 
 export interface AgentLoopResult {

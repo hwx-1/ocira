@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "smoke": "node scripts/smoke-account.mjs",
+    "test:session": "node --import tsx --test scripts/test-session-rotation.mjs",
     "test:memory": "node --import tsx --test scripts/test-cloud-memory.mjs",
     "test:bots": "node --import tsx --test scripts/test-account-bots.mjs",
     "test:distributed": "node --import tsx --test scripts/test-distributed-offline.mjs",

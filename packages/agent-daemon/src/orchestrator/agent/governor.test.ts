@@ -1,0 +1,165 @@
+import { describe, expect, it, vi } from "vitest";
+import { tool, type CoreMessage } from "ai";
+import { z } from "zod";
+import type { ModelStreamPart, StreamWithFallbackParams } from "../../model-pool/gateway/types.js";
+import { AgentExecutionGovernor } from "./governor.js";
+import { nodeLimits, runAgent, type AgentModels } from "./runtime.js";
+
+function stepMessages(toolName: string, args: unknown, result: unknown = { ok: true }, id = "c1"): CoreMessage[] {
+  return [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName, args }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName, result }] }
+  ];
+}
+
+describe("AgentExecutionGovernor", () => {
+  it("detects repeated identical shell commands and escalates from nudge to circuit-breaker stop", () => {
+    const governor = new AgentExecutionGovernor({ workspaceWrite: true });
+    const tools = ["fs_readFile", "fs_editFile", "fs_writeFile", "pty_execCommand"];
+
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "git status" }, { exitCode: 0 }, "c1"), tools)).toEqual({ action: "continue" });
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "git status" }, { exitCode: 0 }, "c2"), tools)).toEqual({ action: "continue" });
+
+    const nudge = governor.evaluate(stepMessages("pty_execCommand", { command: "git status" }, { exitCode: 0 }, "c3"), tools);
+    expect(nudge).toMatchObject({ action: "nudge", reason: "duplicate-loop" });
+
+    const stop = governor.evaluate(stepMessages("pty_execCommand", { command: "git status" }, { exitCode: 0 }, "c4"), tools);
+    expect(stop).toMatchObject({ action: "stop", reason: "duplicate-loop" });
+  });
+
+  it("does not misclassify legitimate background job polling as a duplicate loop", () => {
+    const governor = new AgentExecutionGovernor({ verification: true });
+    for (let i = 1; i <= 6; i++) {
+      expect(
+        governor.evaluate(stepMessages("job_status", { jobId: "job_1" }, { status: "running" }, `c${i}`), ["job_status"])
+      ).toEqual({ action: "continue" });
+    }
+  });
+
+  it("detects consecutive tools_select churn and tells the model which tools are already loaded", () => {
+    const governor = new AgentExecutionGovernor({ workspaceWrite: true });
+    const loaded = ["fs_readFile", "fs_editFile", "fs_writeFile", "tools_select"];
+
+    expect(governor.evaluate(stepMessages("tools_select", { profile: "read" }, { loaded: ["fs_searchCode"] }, "s1"), loaded)).toEqual({ action: "continue" });
+    const nudge = governor.evaluate(stepMessages("tools_select", { profile: "edit" }, { loaded: ["fs_editFile"] }, "s2"), loaded);
+    expect(nudge).toMatchObject({ action: "nudge", reason: "tool-select-churn" });
+    if (nudge.action === "nudge") expect(nudge.message).toContain("fs_editFile");
+
+    expect(governor.evaluate(stepMessages("tools_select", { profile: "terminal" }, { loaded: ["pty_execCommand"] }, "s3"), loaded)).toEqual({ action: "continue" });
+    expect(governor.evaluate(stepMessages("tools_select", { profile: "git" }, { loaded: ["git_status"] }, "s4"), loaded)).toMatchObject({
+      action: "stop",
+      reason: "tool-select-churn"
+    });
+  });
+
+  it("nudges shell-spinning edit tasks to apply file writes, resets on real edit, and stops if ignored", () => {
+    const governor = new AgentExecutionGovernor(
+      { workspaceWrite: true },
+      { shellNudgeAfter: 3, exploreNudgeAfter: 5, secondNudgeGap: 2, stopAfterSecondNudge: 2 }
+    );
+    const tools = ["fs_readFile", "fs_editFile", "fs_writeFile", "pty_execCommand"];
+
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "ls src" }, { exitCode: 0 }, "1"), tools)).toEqual({ action: "continue" });
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "rg foo src" }, { exitCode: 0 }, "2"), tools)).toEqual({ action: "continue" });
+    const first = governor.evaluate(stepMessages("pty_execCommand", { command: "git log -n 5" }, { exitCode: 0 }, "3"), tools);
+    expect(first).toMatchObject({ action: "nudge", reason: "stalled-exploration" });
+    if (first.action === "nudge") expect(first.message).toContain("fs_editFile");
+
+    // A successful edit immediately clears the stall counter.
+    expect(governor.evaluate(stepMessages("fs_editFile", { filePath: "src/a.ts" }, { status: "applied" }, "4"), tools)).toEqual({ action: "continue" });
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "pnpm test" }, { exitCode: 0 }, "5"), tools)).toEqual({ action: "continue" });
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "pnpm typecheck" }, { exitCode: 0 }, "6"), tools)).toEqual({ action: "continue" });
+    expect(governor.evaluate(stepMessages("pty_execCommand", { command: "git diff" }, { exitCode: 0 }, "7"), tools)).toEqual({ action: "continue" });
+
+    // A separate stalled run that ignores both nudges hits circuit-breaker stop.
+    const stalled = new AgentExecutionGovernor(
+      { documentOutput: true },
+      { shellNudgeAfter: 2, exploreNudgeAfter: 3, secondNudgeGap: 2, stopAfterSecondNudge: 2 }
+    );
+    const docTools = ["fs_readFile", "create_document", "pty_execCommand"];
+    expect(stalled.evaluate(stepMessages("pty_execCommand", { command: "ls a" }, { exitCode: 0 }, "1"), docTools)).toEqual({ action: "continue" });
+    const n1 = stalled.evaluate(stepMessages("pty_execCommand", { command: "ls b" }, { exitCode: 0 }, "2"), docTools);
+    expect(n1).toMatchObject({ action: "nudge", reason: "stalled-exploration" });
+    if (n1.action === "nudge") expect(n1.message).toContain("create_document");
+    expect(stalled.evaluate(stepMessages("fs_readFile", { filePath: "a.ts" }, { content: "x" }, "3"), docTools)).toEqual({ action: "continue" });
+    expect(stalled.evaluate(stepMessages("fs_readFile", { filePath: "b.ts" }, { content: "y" }, "4"), docTools)).toMatchObject({
+      action: "nudge",
+      reason: "final-action-warning"
+    });
+    expect(stalled.evaluate(stepMessages("fs_readFile", { filePath: "c.ts" }, { content: "z" }, "5"), docTools)).toEqual({ action: "continue" });
+    expect(stalled.evaluate(stepMessages("fs_readFile", { filePath: "d.ts" }, { content: "w" }, "6"), docTools)).toMatchObject({
+      action: "stop",
+      reason: "stalled-no-action"
+    });
+  });
+
+  it("integrates with runAgent to inject a convergence nudge with tools intact, then stops cleanly if loop persists", async () => {
+    const requests: StreamWithFallbackParams[] = [];
+    const segments: ModelStreamPart[][] = [
+      [
+        { type: "tool-call", toolCallId: "c1", toolName: "pty_execCommand", args: { command: "ls -la" } },
+        { type: "tool-result", toolCallId: "c1", toolName: "pty_execCommand", result: { exitCode: 0, output: "a.ts" } },
+        { type: "step-finish" },
+        { type: "finish", finishReason: "tool-calls" }
+      ],
+      [
+        { type: "tool-call", toolCallId: "c2", toolName: "pty_execCommand", args: { command: "ls -la" } },
+        { type: "tool-result", toolCallId: "c2", toolName: "pty_execCommand", result: { exitCode: 0, output: "a.ts" } },
+        { type: "step-finish" },
+        { type: "finish", finishReason: "tool-calls" }
+      ],
+      [
+        { type: "tool-call", toolCallId: "c3", toolName: "pty_execCommand", args: { command: "ls -la" } },
+        { type: "tool-result", toolCallId: "c3", toolName: "pty_execCommand", result: { exitCode: 0, output: "a.ts" } },
+        { type: "step-finish" },
+        { type: "finish", finishReason: "tool-calls" }
+      ],
+      [
+        { type: "tool-call", toolCallId: "c4", toolName: "pty_execCommand", args: { command: "ls -la" } },
+        { type: "tool-result", toolCallId: "c4", toolName: "pty_execCommand", result: { exitCode: 0, output: "a.ts" } },
+        { type: "step-finish" },
+        { type: "finish", finishReason: "tool-calls" }
+      ],
+      [
+        { type: "text-delta", textDelta: "已停止重复命令，未做修改。" },
+        { type: "finish", finishReason: "stop" }
+      ]
+    ];
+    const models: AgentModels = {
+      streamWithFallback(params) {
+        const parts = segments[requests.length];
+        if (!parts) throw new Error(`unexpected segment ${requests.length}`);
+        requests.push({ ...params, messages: params.messages?.slice() });
+        params.onRoute?.({ endpointId: "ep", logicalModelId: "m", toolEventsObservable: true });
+        return {
+          fullStream: (async function* () { yield* parts; })(),
+          textStream: (async function* () {})(),
+          usage: Promise.resolve(undefined)
+        };
+      }
+    };
+    const dummy = tool({ parameters: z.object({}), execute: async () => "ok" });
+    const governed = vi.fn();
+    const summarizing = vi.fn();
+    const res = await runAgent(models, {
+      request: { system: "sys", traceId: "t", expertId: "e" },
+      messages: [{ role: "user", content: "修复 bug" }],
+      tools: () => ({ fs_editFile: dummy, pty_execCommand: dummy }),
+      allowWrite: () => true,
+      expectation: { workspaceWrite: true },
+      limits: nodeLimits(24),
+      observer: { governed, summarizing }
+    });
+
+    expect(res.finalText).toBe("已停止重复命令，未做修改。");
+    expect(governed).toHaveBeenCalledTimes(2);
+    expect(governed.mock.calls[0][0]).toMatchObject({ action: "nudge", reason: "duplicate-loop" });
+    expect(governed.mock.calls[1][0]).toMatchObject({ action: "stop", reason: "duplicate-loop" });
+    expect(summarizing).toHaveBeenCalledOnce();
+    // Nudge turn keeps tools available so the model can actually pivot to editing.
+    expect(requests[3].tools).toHaveProperty("fs_editFile");
+    // Circuit-breaker stop closes tools cleanly for the final summary turn.
+    expect(requests[4].tools).toEqual({});
+    expect(requests[4].allowWrite).toBe(false);
+  });
+});

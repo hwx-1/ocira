@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { WorktreeInfo } from "./git-worktree.js";
+import { contentVersion, validSvg } from "./file-version.js";
 
 const GIT_TIMEOUT_MS = 30_000;
 const LOCK_RETRY_DELAY_MS = 150;
@@ -81,6 +82,42 @@ function runGitRaw(
     maxBuffer: 16 * 1024 * 1024,
     stdio: [options.input ? "pipe" : "ignore", "pipe", "pipe"]
   });
+}
+
+/** Examine the exact isolated tree that will be committed. A rename away, deletion,
+ * ignored file or symlink can never count as a delivered file. */
+export function checkDeliveryTree(info: WorktreeInfo, tree: string, outputs: string[], versions?: ReadonlyMap<string, string>) {
+  const paths = outputs.map(file => ":(literal)" + file);
+  const changed = new Set(runGitRaw(info.worktreePath, ["diff", "--no-ext-diff", "--no-renames",
+    "--name-only", "-z", info.baseRef, tree, "--", ...(versions ? [] : paths)]).split("\0").filter(Boolean));
+  const outside = !!versions && [...changed].some(name => !outputs.includes(name));
+  const verified = outputs.map(name => {
+    if (!changed.has(name)) return false;
+    const file = runGitRaw(info.worktreePath, ["--literal-pathspecs", "ls-tree", "-z", "-l", tree, "--", name]);
+    const blob = /^100(?:644|755) blob ([a-f0-9]+)\s+(\d+)\t/u.exec(file);
+    if (!blob || !Number(blob[2])) return false;
+    const svg = /\.svg$/i.test(name);
+    if (!versions && !svg) return true;
+    const maxBuffer = 16 * 1024 * 1024;
+    if (Number(blob[2]) > maxBuffer) return false;
+    const bytes = execFileSync("git", ["cat-file", "blob", blob[1]], {
+      cwd: info.worktreePath, timeout: GIT_TIMEOUT_MS, maxBuffer, stdio: ["ignore", "pipe", "pipe"]
+    });
+    // The staged bytes may differ from the working copy (filters, late edits, prior index entries).
+    if (versions && versions.get(name) !== contentVersion(bytes)) return false;
+    if (!svg) return true;
+    try { return validSvg(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+    catch { return false; }
+  });
+  return { outside, missing: verified.filter(ok => !ok).length };
+}
+
+export function observeWorktreeDirty(info: WorktreeInfo) {
+  try {
+    assertWorktreeBranch(info);
+    return !!runGitRaw(info.worktreePath, ["--no-optional-locks", "status", "--porcelain", "-z",
+      "--untracked-files=normal", ...WORKTREE_COMMIT_PATHS]);
+  } catch { return undefined; }
 }
 
 export function extractGitErrorDetail(err: unknown): string {

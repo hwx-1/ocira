@@ -1,5 +1,11 @@
 import { taskToolRestrictions, ToolPolicy } from "./tool-policy.js";
 import { isComputerRequest } from "./computer-guidance.js";
+import { hasExplicitWorkspaceFileTarget, WORKSPACE_WRITE_VERB } from "./delivery-contract.js";
+import {
+  analyzeConstraints,
+  EXPLICIT_DELEGATION_RE,
+  sanitizeUserTurn
+} from "../intent/index.js";
 import { COMPUTER_TOOL_NAMES } from "@myagent/protocol-sdk";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
@@ -22,12 +28,24 @@ const matchGroup = (name: string): Profile | undefined => profiles.find((p) =>
   p.prefixes.some((prefix) => prefix.endsWith("_") ? name.startsWith(prefix) : name === prefix)
 )?.id;
 
-const WRITE = /(?:修改|修复|实现|改写|重构|改造|写入|新增|编辑|落实|开发|落地|\b(?:implement|refactor|modify|edit|write|patch|fix|add|create)\b)/iu;
+const WRITE = WORKSPACE_WRITE_VERB;
+const CODE_EDIT_VERB = /(?:修改|修复|修好|实现|改写|重构|改造|写入|新增|编辑|落实|开发|落地|打通|删除|移除|替换|\b(?:implement|refactor|modify|edit|write|patch|fix|add|delete|replace)\b)/iu;
 const RUN = /(?:运行|执行|跑一下|构建|编译|类型检查|安装依赖|(?:同步|更新|提交|推送|拉取|合并|切换|检出).{0,12}(?:分支|仓库|远端|main|master|代码)|\b(?:run|execute|build|compile|typecheck|pnpm|npm|yarn|pytest|curl|cargo|git\s+(?:fetch|pull|push|checkout|switch|merge|commit|rebase|status|log))\b)/iu;
 const MULTI_FILE = /(?:多(?:个)?文件|跨(?:项目|目录|仓库|文件)|(?:同时|一起|批量|对比).{0,16}(?:读|文件)|multi[- ]?file|across (?:files|projects)|read (?:both|multiple)|\.[a-z0-9]{1,8}\b.{1,80}\.[a-z0-9]{1,8}\b)/iu;
 const BROWSE = /(?:网页|网址|浏览器|联网|上网|线上文档|官方网站|(?<![\w./-])(?:browse|website|web search|browser)(?![\w./-])|https?:\/\/)/iu;
-const DIAGNOSIS = /^(?:请(?:先|你)?\s*)?(?:定位|排查).{0,60}(?:方案|建议|复现步骤)(?:\s|[。！!]|$)/u;
+const PURE_INFO_LEAD = /^(?:请(?:问|帮我)?\s*)?(?:解释|说明|分析一下|查看|查找|找出|列出|概括|总结|翻译|怎么|为什么|如何|什么是|请问|介绍|看看|帮我看看|what\b|why\b|how\b|explain\b|show\b|list\b|find\b|summari[sz]e\b|describe\b|translate\b)/iu;
 const DELEGATE = /(?:多智能体|子智能体|并发|并行|派发|分工|子\s*(?:agent|任务)|多\s*agent|智能体团队|(?<![\w./-])(?:agent|agents|delegate|swarm|parallel)(?![\w./-]))/iu;
+
+/** Core built-in workbench tools have known bounded schemas and must never be
+ * starved out by the conservative cap that protects against huge MCP definitions. */
+const CORE_WORKBENCH_TOOLS = new Set([
+  "create_document", "fs_searchCode", "fs_listDir", "fs_editFile", "fs_writeFile",
+  "pty_execCommand", "job_status", "job_output", "user_ask"
+]);
+const CORE_WORKBENCH_BUDGET = 3_600;
+const DEFERRED_AUTO_BUDGET = 1_600;
+const DEFERRED_SINGLE_TOOL_CAP = 1_200;
+const MAX_ORDINARY_TOOLS = 8;
 
 function exactMention(text: string, name: string): boolean {
   const pattern = Array.from(name, char => char === "_" || char === "." ? "[._]"
@@ -35,9 +53,6 @@ function exactMention(text: string, name: string): boolean {
   return new RegExp(`(?:^|[^a-z0-9_])${pattern}(?=$|[^a-z0-9_])`, "iu").test(text);
 }
 
-// A task about an Agent module, AGENTS.md, or a concurrency bug isn't a
-// delegation request. Opening the agents group later is always possible.
-const EXPLICIT_TEAM = /(?:并行分工|并行派发|派发子任务|多智能体协作|(?:派发|交给|分配给|启动|创建|调用|使用|安排|让|请|用).{0,18}(?:子智能体|子\s*agent|智能体团队)|(?:子智能体|子\s*agent).{0,12}(?:分工|并行|协作)|\b(?:delegate|spawn subagents?|parallel agents?)\b)/iu;
 const coordination = ["agent_create", "agent_publishTask", "agent_waitTasks"];
 const essentials = ["fs_readFile", "history_readRound", "agent_readHandoff", "group_readSource", "skill_host_read"];
 const compactGroups = {
@@ -52,8 +67,16 @@ const compactGroups = {
   ask: ["user_ask"]
 };
 type CompactGroup = keyof typeof compactGroups;
-/** The selector can swap one bounded set of already scoped tools, not invoke
- * them. Keep source readers and settlement available across changes. */
+
+/**
+ * Codex-aligned `direct` + `deferred` compact tool profile:
+ * - Always exposes the bounded discovery core (`fs_readFile`, `fs_searchCode`, `fs_listDir`, `user_ask`).
+ * - For actionable workspace turns (non-diagnosis, non-pure-question, non-document-only),
+ *   exposes the full standard workbench (`fs_editFile`, `fs_writeFile`, `pty_execCommand`) directly
+ *   without brittle verb guessing, while keeping specialized/external tool families
+ *   (MCP, browser, computer, git, swarm agents) deferred behind `tools_select`.
+ * - Reads sanitized user text only (pasted code/quotes never trigger unintended tool loading).
+ */
 function compactProfile(options: ToolProfileOptions) {
   const { signal } = options;
   const indexed = new Map(Object.entries(options.catalog).filter(([name]) => name !== SELECT_TOOL_PROFILE));
@@ -80,13 +103,16 @@ function compactProfile(options: ToolProfileOptions) {
     } });
   }
   const update = (user: string, directive = "", edit = false, verify = false) => {
-    const text = user + "\n" + directive;
+    const cleanUser = sanitizeUserTurn(user).text;
+    const cleanDirective = sanitizeUserTurn(directive).text;
+    const text = [cleanUser, cleanDirective].filter(Boolean).join("\n");
+    const constraints = analyzeConstraints(user);
     const explicit: string[] = [];
     for (const name of indexed.keys()) {
-      if (!user || explicit.length === 2) break;
-      if (name.length <= 128 && permitted(name) && exactMention(user, name)) explicit.push(name);
+      if (!cleanUser || explicit.length === 2) break;
+      if (name.length <= 128 && permitted(name) && exactMention(cleanUser, name)) explicit.push(name);
     }
-    if (permitted("agent_create") && (EXPLICIT_TEAM.test(text) || explicit.some(name => coordination.includes(name)))) {
+    if (permitted("agent_create") && (EXPLICIT_DELEGATION_RE.test(text) || explicit.some(name => coordination.includes(name)))) {
       delegated = true;
       joined = false;
     }
@@ -96,10 +122,15 @@ function compactProfile(options: ToolProfileOptions) {
       if (isComputerRequest(text)) active = compactGroups.computer.filter(permitted);
       // The host already scoped this tool to a document request for this round.
       if (permitted("create_document")) initial.push("create_document");
-      const diagnosis = DIAGNOSIS.test(user.trim());
-      const editing = !diagnosis && (edit || WRITE.test(text) || /改成|改为|更改|创建文件/u.test(text));
-      const needsTerminal = !diagnosis && (edit || verify || RUN.test(text));
-      // 验证与编辑核心工具排在前面，避免被 user_ask 或 5 个工具上限挤掉
+      const diagnosis = constraints.diagnosisOnly;
+      const documentOnly = permitted("create_document") && !edit && !hasExplicitWorkspaceFileTarget(text) && !CODE_EDIT_VERB.test(text);
+      const explicitWrite = edit || hasExplicitWorkspaceFileTarget(text) || (!documentOnly && WRITE.test(text));
+      const pureQuestion = !explicitWrite && (constraints.questionOnly || PURE_INFO_LEAD.test(cleanUser));
+      const editing = !diagnosis && !pureQuestion && !documentOnly && (explicitWrite || (!verify && cleanUser.length > 0));
+      const needsTerminal = !diagnosis && (edit || verify || RUN.test(text) || editing);
+      // Always expose structured workspace discovery ahead of terminal so the agent
+      // inspects files via fs_listDir / fs_searchCode instead of shelling out ls/grep/find.
+      initial.push("fs_searchCode", "fs_listDir");
       if (verify && needsTerminal) initial.push("pty_execCommand", "job_status", "job_output");
       if (editing) initial.push("fs_editFile", "fs_writeFile");
       if (!verify && needsTerminal) initial.push("pty_execCommand");
@@ -108,28 +139,32 @@ function compactProfile(options: ToolProfileOptions) {
       if (BROWSE.test(text)) initial.push(/打开|open\b/iu.test(text) ? "browser_open" : "browser_fetch");
       if (/(?:git\s+status|工作区状态|仓库状态)/iu.test(text)) initial.push("git_status");
       if (/(?:git\s+diff|变更差异|改动内容)/iu.test(text)) initial.push("git_diff");
-      if (/列出|目录|结构|list\b/iu.test(text)) initial.push("fs_listDir");
-      if (/定位|排查|搜索|查找|找出|审查|search|find\b/iu.test(text)) initial.push("fs_searchCode");
     }
-    // Limit *predicted* definitions, not permissions. Only inspect schema
-    // costs for these few candidates, never serialize a whole MCP catalog.
-    // An exact selection can still load a large tool on a capable route;
-    // the gateway enforces the actual model's full input budget each step.
+    // Separate known bounded workbench tools from deferred/external schemas so
+    // core discovery & edit tools are never starved out while oversized MCP/plugin
+    // schemas still stay deferred until explicit selection & gateway admission.
     ordinary = [];
-    let remaining = 1_600;
+    let coreRemaining = CORE_WORKBENCH_BUDGET;
+    let deferredRemaining = DEFERRED_AUTO_BUDGET;
     for (const name of new Set(initial)) {
       if (!permitted(name) || essentials.includes(name) || (delegated && coordination.includes(name))) continue;
       const entry = indexed.get(name)!;
+      const isCore = CORE_WORKBENCH_TOOLS.has(name);
       try {
         const parameters = zodToJsonSchema(entry.parameters as never, { target: "openAi" });
         const cost = estimateContextTokens({ name, description: entry.description, parameters });
-        if (cost > remaining) continue;
-        remaining -= cost;
+        if (isCore) {
+          if (cost > coreRemaining) continue;
+          coreRemaining -= cost;
+        } else {
+          if (cost > DEFERRED_SINGLE_TOOL_CAP || cost > deferredRemaining) continue;
+          deferredRemaining -= cost;
+        }
       } catch {
         continue;
       }
       ordinary.push(name);
-      if (ordinary.length === 5) break;
+      if (ordinary.length === MAX_ORDINARY_TOOLS) break;
     }
     // 验证节点若允许终端且预算已满，仍强制保底保留 pty_execCommand（否则验证节点必然无法运行检查）
     if (verify && !delegated && permitted("pty_execCommand") && !ordinary.includes("pty_execCommand")) {
@@ -190,6 +225,12 @@ function compactProfile(options: ToolProfileOptions) {
       if (!options.policy) policy.restrict(updates);
       for (const text of updates) update(text);
     },
+    promote: (group: CompactGroup): string[] => {
+      signal?.throwIfAborted();
+      const next = compactGroups[group].filter(permitted);
+      if (next.length) active = [...new Set([...active, ...next])];
+      return next;
+    },
     canDelegate: () => delegated && permitted("agent_create")
   };
 }
@@ -210,7 +251,12 @@ interface ToolProfileOptions {
  * from the caller's already authorized catalog. Tool objects and their host
  * approval/sandbox checks are never modified or invoked by the selector.
  */
-export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapshot: () => ToolCatalog; steer: (updates: string[]) => void; canDelegate: () => boolean } {
+export function createOrdinaryToolProfile(options: ToolProfileOptions): {
+  snapshot: () => ToolCatalog;
+  steer: (updates: string[]) => void;
+  promote: (group: CompactGroup) => string[];
+  canDelegate: () => boolean;
+} {
   if (options.compact) return compactProfile(options);
   const { catalog, userRequest, nodeInstruction, signal } = options;
   const authorized = new Map<Profile, Array<[string, CoreTool]>>();
@@ -229,10 +275,12 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapsh
   };
   applyRestrictions(userRequest);
   function activateImplied(user: string, directive: string, edit = false, verify = false) {
-    const instruction = `${user}\n${directive}`;
+    const cleanUser = sanitizeUserTurn(user).text;
+    const cleanDirective = sanitizeUserTurn(directive).text;
+    const instruction = [cleanUser, cleanDirective].filter(Boolean).join("\n");
     // Planning can specify tools but cannot override an explicit user read-only
     // constraint. Actual authority is enforced inside the original host tools.
-    const diagnosis = DIAGNOSIS.test(user.trim());
+    const diagnosis = analyzeConstraints(user).diagnosisOnly;
     if (authorized.has("edit") && !diagnosis && (edit || WRITE.test(instruction))) requested.add("edit");
     if (authorized.has("terminal") && !diagnosis && (edit || verify || RUN.test(instruction))) requested.add("terminal");
     if (authorized.has("computer") && isComputerRequest(instruction)) requested.add("computer");
@@ -242,9 +290,10 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapsh
   activateImplied(userRequest, nodeInstruction, options.edit, options.verify);
   // A literal tool request should not pay for sibling tools of its family.
   // Capture exact names but never inspect arbitrary chat history or tool output.
+  const sanitizedRequest = sanitizeUserTurn(userRequest).text;
   const literal = new Set(Object.keys(catalog).filter(name =>
     matchGroup(name)
-    && exactMention(userRequest, name)
+    && exactMention(sanitizedRequest, name)
   ));
   const optionalIds = profiles.map(p => p.id).filter(id => authorized.has(id) && !prohibited.has(id));
   const selected = new Set<Profile>();
@@ -279,8 +328,16 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): { snapsh
       for (const update of updates) {
         applyRestrictions(update);
         activateImplied(update, "");
-        for (const name of Object.keys(catalog)) if (matchGroup(name) && exactMention(update, name)) literal.add(name);
+        const cleanUpdate = sanitizeUserTurn(update).text;
+        for (const name of Object.keys(catalog)) if (matchGroup(name) && exactMention(cleanUpdate, name)) literal.add(name);
       }
+    },
+    promote: (group) => {
+      signal?.throwIfAborted();
+      const id = (profiles.find(p => p.id === group))?.id;
+      if (!id || prohibited.has(id) || !authorized.has(id)) return [];
+      selected.add(id);
+      return (authorized.get(id) ?? []).map(([name]) => name);
     },
     canDelegate: () => (authorized.get("agents") ?? []).some(([name]) => name === "agent_create")
       && (requested.has("agents") || selected.has("agents") || literal.has("agent_create"))

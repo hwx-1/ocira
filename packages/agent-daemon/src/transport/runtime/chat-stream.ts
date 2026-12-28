@@ -31,8 +31,8 @@ export class ChatStream {
       mcpOwner?: string;
       committedUserId?: number;
       replacement?: { target: ChatTurnTarget; owner?: string; user: {role: "user"; content: string; images: string[]; attachmentIds: string[]} };
-      memoryCapture?: Omit<Parameters<typeof captureChatMemories>[0], "sessionId" | "assistantMessageId">;
-      summaryTurn?: { userId: number; owner: string };
+      memoryCapture?: Omit<Parameters<typeof captureChatMemories>[0], "sessionId" | "assistantMessageId"> & { canSave(): boolean };
+      summaryTurn?: { userId: number; owner: string; canSave(): boolean };
       expertId?: string;
       temperature?: number;
       requestId?: string;
@@ -214,11 +214,11 @@ export class ChatStream {
       });
       const assistantMessageId = messageId;
       const memoryCapture = options.memoryCapture;
-      if (assistantMessageId !== undefined && !controller.signal.aborted && memoryCapture) {
+      if (replyComplete && assistantMessageId !== undefined && !controller.signal.aborted && !artifacts.length && memoryCapture?.canSave()) {
         this.services.memory.completeMemoryCapture(() => captureChatMemories({ sessionId, assistantMessageId, ...memoryCapture }));
       }
       const summary = options.summaryTurn;
-      if (summary && assistantMessageId && !controller.signal.aborted && !artifacts.length && assistantText.trim()) {
+      if (replyComplete && summary?.canSave() && assistantMessageId && !controller.signal.aborted && !artifacts.length && assistantText.trim()) {
         this.services.memory.completeMemoryCapture(() => {
           this.services.memory.summaries?.attest({ kind: "chat", id: sessionId }, summary.owner, summary.userId, String(assistantMessageId));
           return 0;

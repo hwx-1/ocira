@@ -14,8 +14,10 @@ import type {
   CloudTaskRoundSyncInput,
   CloudTaskSyncInput
 } from "@myagent/protocol-sdk";
+import { validateHistoryOwnership } from "./history-ownership.js";
 import { readChanges, reconcileLegacy } from "../db/history-journal.js";
 import { daemonDb, type TaskRow } from "../db/sqlite.js";
+import { CloudRelay, type CloudAuthority } from "./cloud-relay.js";
 import { cloudSession, type CloudSessionStatus } from "./cloud-session.js";
 import { daemonConfig } from "../config.js";
 import { restrictPrivatePath } from "./private-files.js";
@@ -88,6 +90,7 @@ interface PendingAttachmentEntry {
 }
 
 interface AccountSyncState {
+  relay?: string;
   historyRevision: number;
   reconcileLegacy: boolean;
   conversations: CursorMap<ConversationCursor>;
@@ -105,7 +108,7 @@ interface AccountSyncState {
   failures: number;
   nextRetryAt: number;
   retryDelayMs: number;
-  /** 新账号只认领本次登录之后创建的行；首个账号/最近账号返回时可认领全部无主行。 */
+  /** 可认领无主记录的最早时间。重启和同账号恢复不得扩大历史范围。 */
   activatedAt: number;
   lastActiveAt: number;
   lastDeactivatedAt: number | null;
@@ -162,23 +165,17 @@ interface ApprovalRow {
   resolved_at: number | null;
 }
 
-interface EventMaxRow {
-  task_id: string;
-  max_seq: number | null;
-}
-
-interface CloudSessionLike {
-  status(): CloudSessionStatus;
-  getAccessToken(): Promise<string | null>;
-}
-
 interface HistorySyncOptions {
   homeDir?: string;
   db?: typeof daemonDb;
-  cloud?: CloudSessionLike;
+  cloud?: CloudAuthority;
   autoStart?: boolean;
 }
 
+// Task events and approvals have extensible payloads. Keep engine-only
+// context, sources and usage out of the history channel, even when nested.
+// User messages and answers follow their existing history policy separately.
+const LOCAL_CONTEXT_KEY = /^(?:contextSources|memory(?:Context|Sources?|Usage|Policy|Manifest|Candidates?|Records?|Snapshot|Blocks?|Embeddings?|Evidence|Provenance|Recall|Injection))$/i;
 const SECRET_KEY = /(api[_-]?key|token|secret|password|authorization|credential)/i;
 const IMAGE_DATA_URL = /data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*,[^\s"']+/gi;
 /** 只认白名单图片类型；其它 dataURL（文本/PDF/SVG 等）一律不上传。 */
@@ -308,8 +305,12 @@ export function sanitizeHistoryJson(value: unknown, depth = 0): unknown {
     return value.slice(0, 100).map((item) => sanitizeHistoryJson(item, depth + 1));
   }
   if (typeof value !== "object") return undefined;
+  // Preserve the sequence of old events while removing local-only payloads.
+  const type = (value as Record<string, unknown>).type;
+  if (typeof type === "string" && type.startsWith("memory.")) return { type: "event" };
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value as Record<string, unknown>).slice(0, 100)) {
+    if (LOCAL_CONTEXT_KEY.test(key.replace(/[_-]/g, ""))) continue;
     if (SECRET_KEY.test(key)) {
       out[key] = "[redacted]";
       continue;
@@ -401,10 +402,12 @@ function safeErrorMessage(err: unknown): string {
 
 export class HistorySyncManager {
   private readonly stateFile: string;
+  private ownershipIssue?: string;
   private writeDirectory?: string;
   private readonly db: typeof daemonDb;
-  private readonly cloud: CloudSessionLike;
+  private readonly cloud: CloudAuthority;
   private state: HistorySyncState;
+  private pass?: CloudRelay;
   private activeUserId: string | null = null;
   private timer: NodeJS.Timeout | null = null;
   private started = false;
@@ -426,19 +429,22 @@ export class HistorySyncManager {
   }
 
   private loadState(): HistorySyncState {
-    let parsed: Record<string, unknown> = {};
+    let parsed: Record<string, unknown>;
     try {
-      parsed = asObject(JSON.parse(fs.readFileSync(this.stateFile, "utf8")));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.error(`[HistorySync] 状态文件无法读取，将使用新状态: ${safeErrorMessage(err)}`);
+      const file = fs.lstatSync(this.stateFile, { throwIfNoEntry: false });
+      if (!file) {
+        const state = emptyState(`inst_${randomUUID()}`);
+        if (!this.saveState(state)) this.ownershipIssue = "无法保存本机历史归属，已暂停同步，请检查存储后重启";
+        return state;
       }
+      if (!file.isFile()) throw new Error("invalid history file");
+      parsed = validateHistoryOwnership(JSON.parse(fs.readFileSync(this.stateFile, "utf8")));
+    } catch {
+      this.ownershipIssue = "无法核实本机历史归属，已保留原文件并暂停同步，请检查 history-sync.json 后重启";
+      console.error(`[HistorySync] ${this.ownershipIssue}`);
+      return emptyState("");
     }
-    const installationId =
-      typeof parsed.installationId === "string" && parsed.installationId.length >= 8
-        ? parsed.installationId.slice(0, 128)
-        : `inst_${randomUUID()}`;
-    const state = emptyState(installationId);
+    const state = emptyState(parsed.installationId as string);
     const owners = asObject(parsed.owners);
     state.owners.conversations = { ...asObject(owners.conversations) } as Record<string, string>;
     state.owners.tasks = { ...asObject(owners.tasks) } as Record<string, string>;
@@ -446,6 +452,7 @@ export class HistorySyncManager {
     for (const [userId, rawAccount] of Object.entries(accounts)) {
       const raw = asObject(rawAccount);
       const account = emptyAccount();
+      if (typeof raw.relay === "string") account.relay = raw.relay;
       account.historyRevision = Number.isSafeInteger(raw.historyRevision) ? Number(raw.historyRevision) : 0;
       account.reconcileLegacy = raw.historyRevision == null || raw.reconcileLegacy === true;
       account.conversations = { ...asObject(raw.conversations) } as CursorMap<ConversationCursor>;
@@ -486,7 +493,6 @@ export class HistorySyncManager {
     state.lastUserId = typeof parsed.lastUserId === "string" ? parsed.lastUserId : null;
     state.lastDeactivatedUserId =
       typeof parsed.lastDeactivatedUserId === "string" ? parsed.lastDeactivatedUserId : null;
-    if (!parsed.installationId || Object.keys(accounts).length === 0) this.saveState(state);
     return state;
   }
 
@@ -506,6 +512,7 @@ export class HistorySyncManager {
   }
 
   private saveState(state = this.state): boolean {
+    if (this.ownershipIssue) return false;
     let temporary: string | undefined;
     try {
       temporary = path.join(this.stateWriteDirectory(), randomUUID() + ".tmp");
@@ -528,12 +535,13 @@ export class HistorySyncManager {
     this.started = true;
     this.timer = setInterval(() => this.poke(), SYNC_INTERVAL_MS);
     this.timer.unref?.();
-    this.poke();
+    this.syncNow();
   }
 
   /** Legacy Bot rows have no account column. Shared installations must not
    * silently upload every old identity to whichever user signs in next. */
   public canBindLegacyBots(userId: string, savedSession: boolean): boolean {
+    if (this.ownershipIssue) return false;
     const ids = Object.keys(this.state.accounts);
     return ids.length === 0 ? savedSession : ids.length === 1 && ids[0] === userId;
   }
@@ -554,7 +562,7 @@ export class HistorySyncManager {
   /** RPC history.syncNow：只调度后台任务，不等待网络。 */
   public syncNow(): { accepted: boolean; status: CloudSyncStatus } {
     const status = this.cloud.status();
-    const accepted = Boolean(status.linked && status.userId);
+    const accepted = Boolean(status.linked && status.userId && this.matchesRelay(status.userId));
     if (accepted) {
       this.queuedForce = true;
       this.poke();
@@ -580,8 +588,10 @@ export class HistorySyncManager {
 
   /** Read-only ownership check: do not claim or sync a session on an agent RPC. */
   public canUseConversation(id: string, createdAt: number): boolean {
+    if (this.ownershipIssue) return false;
     const owner = this.state.owners.conversations[id];
     const { userId } = this.cloud.status();
+    if (userId && !this.matchesRelay(userId)) return false;
     if (owner) return owner === userId;
     if (!userId) return true;
     const account = this.state.accounts[userId];
@@ -590,8 +600,10 @@ export class HistorySyncManager {
 
   /** Reading a task for memory review must not claim it for the active account. */
   public canUseTask(id: string, createdAt: number): boolean {
+    if (this.ownershipIssue) return false;
     const owner = this.state.owners.tasks[id];
     const { userId } = this.cloud.status();
+    if (userId && !this.matchesRelay(userId)) return false;
     if (owner) return owner === userId;
     if (!userId) return true;
     const account = this.state.accounts[userId];
@@ -601,7 +613,7 @@ export class HistorySyncManager {
   /** cloud.session 写入前调用：把已产生但尚未扫描的无主数据留给旧账号。 */
   public beforeCloudSessionChange(): void {
     const current = this.cloud.status();
-    if (current.linked && current.userId && this.activeUserId !== current.userId) {
+    if (current.linked && current.userId && this.matchesRelay(current.userId) && this.activeUserId !== current.userId) {
       this.reconcileAccount(current);
     }
     if (!this.activeUserId) return;
@@ -613,10 +625,13 @@ export class HistorySyncManager {
 
   /** cloud.session 写入后调用：停止旧账号队列并立即调度新账号。 */
   public onCloudSessionChanged(): void {
+    // Distinguish an explicit login from restoring an existing installation.
+    // Never decide account ownership by whether some observer already created
+    // an empty queue entry during the transition.
     const status = this.cloud.status();
-    if (status.linked && status.userId) {
+    if (status.linked && status.userId && this.matchesRelay(status.userId)) {
+      this.reconcileAccount(status, true);
       const account = this.ensureAccount(status.userId);
-      // 用户显式登录/恢复会话后立即重试，不沿用离线期间的退避窗口。
       account.nextRetryAt = 0;
       this.saveState();
     }
@@ -659,7 +674,14 @@ export class HistorySyncManager {
     return account;
   }
 
-  private reconcileAccount(status: CloudSessionStatus): string | null {
+  private matchesRelay(userId: string): boolean {
+    if (this.ownershipIssue) return false;
+    const origin = this.state.accounts[userId]?.relay;
+    return !origin || origin === this.cloud.status().cloudUrl;
+  }
+
+  private reconcileAccount(status: CloudSessionStatus, explicitLogin = false): string | null {
+    if (this.ownershipIssue) return null;
     const userId = status.linked ? status.userId : undefined;
     if (!userId) {
       if (this.activeUserId) this.deactivateAccount(this.activeUserId);
@@ -672,15 +694,20 @@ export class HistorySyncManager {
       const previous = this.state.accounts[this.state.lastUserId];
       if (previous) this.claimAllUnowned(this.state.lastUserId, previous);
     }
+    if (!this.matchesRelay(userId)) throw new Error("该账号的历史属于另一云中继，已拒绝跨中继同步");
     if (this.activeUserId === userId) return userId;
 
     const firstAccount = Object.keys(this.state.accounts).length === 0;
     const account = this.ensureAccount(userId);
+    account.relay = status.cloudUrl;
     const wasLatestUser = this.state.lastUserId === userId;
     const resumesAfterLogout = this.state.lastDeactivatedUserId === userId;
-    // 首个账号、最近账号或退出后重登同一账号，可接收其未认领/离线新增；
-    // 明确切换到另一账号时，只能认领本次登录之后新建的行，避免串号。
-    account.activatedAt = firstAccount || wasLatestUser || resumesAfterLogout ? 0 : Date.now();
+    // Only an already-authenticated legacy installation can adopt existing
+    // rows on its first migration. An explicit new login cannot acquire local
+    // data that predates it. Persist this lower bound across logout/restart.
+    if (!wasLatestUser && !resumesAfterLogout) {
+      account.activatedAt = firstAccount && !explicitLogin ? 0 : Date.now();
+    }
     account.lastActiveAt = Date.now();
     this.state.lastUserId = userId;
     this.state.lastDeactivatedUserId = null;
@@ -703,7 +730,7 @@ export class HistorySyncManager {
   }
 
   private canClaim(createdAt: number, account: AccountSyncState): boolean {
-    return account.activatedAt === 0 || !Number.isFinite(createdAt) || createdAt >= account.activatedAt;
+    return Number.isFinite(createdAt) && createdAt >= account.activatedAt;
   }
 
   private claimAllUnowned(userId: string, account: AccountSyncState): void {
@@ -727,11 +754,12 @@ export class HistorySyncManager {
     }
   }
 
-  private owns(kind: OwnershipKind, id: string, createdAt: number, account: AccountSyncState, userId: string): boolean {
+  private owns(kind: OwnershipKind, id: string, createdAt: number, account: AccountSyncState, userId: string, claim = true): boolean {
+    if (account.tombstones[kind][id]) return false;
     const existing = this.state.owners[kind][id];
     if (existing) return existing === userId;
     if (!this.canClaim(createdAt, account)) return false;
-    this.state.owners[kind][id] = userId;
+    if (claim) this.state.owners[kind][id] = userId;
     return true;
   }
 
@@ -745,12 +773,12 @@ export class HistorySyncManager {
     let first = true;
     try {
       while (this.queued || first) {
-        const runForce = first ? force || this.queuedForce : false;
+        const runForce = this.queuedForce || (first && force);
         this.queued = false;
         this.queuedForce = false;
         first = false;
         const outcome = await this.syncOnce(runForce);
-        if (outcome === "failure" || outcome === "backoff" || outcome === "unlinked") break;
+        if (outcome !== "success" && !this.queuedForce) break;
       }
     } finally {
       this.running = false;
@@ -771,6 +799,7 @@ export class HistorySyncManager {
       if (this.activeUserId) this.deactivateAccount(this.activeUserId);
       return "unlinked";
     }
+    if (!this.matchesRelay(userId)) return "unlinked";
     if (this.activeUserId !== userId) {
       const reconciled = this.reconcileAccount(status);
       if (!reconciled) return "unlinked";
@@ -779,6 +808,7 @@ export class HistorySyncManager {
     if (!force && Date.now() < account.nextRetryAt) return "backoff";
 
     try {
+      this.pass = new CloudRelay(this.cloud);
       this.attachmentError = null;
       await this.syncConversationDeletes(userId, account);
       this.assertSameAccount(userId);
@@ -797,6 +827,7 @@ export class HistorySyncManager {
         while (await this.syncOneTaskBatch(userId, account)) this.assertSameAccount(userId);
       } while (this.pendingChanges(userId, account).length);
 
+      this.assertSameAccount(userId);
       account.lastSuccessAt = Date.now();
       // 正文同步成功；附件失败只保留错误，不进入退避重试。
       account.lastError = this.attachmentError;
@@ -806,7 +837,7 @@ export class HistorySyncManager {
       this.saveState();
       return "success";
     } catch (err) {
-      if (this.cloud.status().userId !== userId) {
+      if (!this.pass?.current() || this.cloud.status().userId !== userId) {
         // 账号切换/退出导致的中断不是旧账号的网络故障；已确认游标此前已落盘。
         this.saveState();
         return "unlinked";
@@ -819,32 +850,26 @@ export class HistorySyncManager {
       this.saveState();
       console.warn(`[HistorySync] 同步失败（${account.failures}）: ${message}`);
       return "failure";
+    } finally {
+      this.pass = undefined;
     }
   }
 
-  private assertSameAccount(userId: string): void {
-    const current = this.cloud.status();
-    if (!current.linked || current.userId !== userId) throw new Error("cloud account changed");
+  private assertSameAccount(userId: string): CloudRelay {
+    if (!this.pass?.current() || this.pass.owner.userId !== userId || !this.matchesRelay(userId)) {
+      throw new Error("cloud account changed");
+    }
+    return this.pass;
   }
 
   private async sendBatch(userId: string, batch: CloudSyncBatchRequest): Promise<CloudSyncBatchResult> {
-    this.assertSameAccount(userId);
-    const cloudUrl = this.cloud.status().cloudUrl.replace(/\/+$/, "");
-    if (!cloudUrl) throw new Error("cloudUrl 为空");
-    const accessToken = await this.cloud.getAccessToken();
-    // getAccessToken 可能触发刷新；若期间账号已切换，绝不能把旧账号数据发给新 token。
-    this.assertSameAccount(userId);
-    if (!accessToken) throw new Error("云账号 accessToken 不可用");
+    const relay = this.assertSameAccount(userId);
     batch.historyRevision ??= this.ensureAccount(userId).historyRevision;
-    const response = await fetch(`${cloudUrl}/v1/history/sync`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${accessToken}`
-      },
+    const response = await relay.request("/v1/history/sync", {
+      method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(batch),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
-    });
+    }, true);
     if (response.status === 401 || response.status === 403) {
       throw new Error(`云端拒绝历史同步（HTTP ${response.status}），保留本地数据并等待会话恢复`);
     }
@@ -852,7 +877,7 @@ export class HistorySyncManager {
       throw new Error(`云端历史同步暂时不可用（HTTP ${response.status}）`);
     }
     if (!response.ok) throw new Error(`云端历史同步失败（HTTP ${response.status}）`);
-    const result = (await response.json()) as CloudSyncBatchResult;
+    const result = (await relay.json(response)) as CloudSyncBatchResult;
     this.assertSameAccount(userId);
     if (result?.accepted !== true) throw new Error("云端历史同步响应未被接受");
     if ((result.historyRevision ?? 0) !== batch.historyRevision) {
@@ -861,14 +886,14 @@ export class HistorySyncManager {
     return result;
   }
 
-  private pendingChanges(userId: string, account: AccountSyncState): CloudHistoryChange[] {
+  private pendingChanges(userId: string, account: AccountSyncState, claim = true): CloudHistoryChange[] {
     const db = this.db.db;
     return readChanges(db, account.historyRevision, change => {
       const chat = change.kind === "messages";
       const row = db.prepare(chat
         ? "SELECT created_at FROM chat_sessions WHERE id=? AND group_id IS NULL"
         : "SELECT created_at FROM tasks WHERE id=?").get(change.localId) as { created_at: number } | undefined;
-      return !!row && this.owns(chat ? "conversations" : "tasks", change.localId, row.created_at, account, userId);
+      return !!row && this.owns(chat ? "conversations" : "tasks", change.localId, row.created_at, account, userId, claim);
     });
   }
 
@@ -1169,19 +1194,9 @@ export class HistorySyncManager {
     localId: string,
     image: ParsedAttachmentImage
   ): Promise<string> {
-    this.assertSameAccount(userId);
-    const cloudUrl = this.cloud.status().cloudUrl.replace(/\/+$/, "");
-    if (!cloudUrl) throw new Error("cloudUrl 为空");
-    const accessToken = await this.cloud.getAccessToken();
-    this.assertSameAccount(userId);
-    if (!accessToken) throw new Error("云账号 accessToken 不可用");
-    // 图片走独立请求，不受 history 批次 MAX_REQUEST_BYTES 限制。
-    const response = await fetch(`${cloudUrl}/v1/attachments/upload`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${accessToken}`
-      },
+    const relay = this.assertSameAccount(userId);
+    const response = await relay.request("/v1/attachments/upload", {
+      method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         deviceId: this.state.installationId,
         localId,
@@ -1191,7 +1206,7 @@ export class HistorySyncManager {
         data: `data:${image.mimeType};base64,${image.base64}`
       }),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
-    });
+    }, true);
     if (response.status === 401 || response.status === 403) {
       throw new Error(`云端拒绝附件上传（HTTP ${response.status}），保留本地图片并等待会话恢复`);
     }
@@ -1199,7 +1214,7 @@ export class HistorySyncManager {
       throw new Error(`云端附件上传暂时不可用（HTTP ${response.status}）`);
     }
     if (!response.ok) throw new Error(`云端附件上传失败（HTTP ${response.status}）`);
-    const result = (await response.json()) as { id?: unknown };
+    const result = (await relay.json(response)) as { id?: unknown };
     if (typeof result?.id !== "string" || !result.id) throw new Error("云端附件上传响应缺少 id");
     return result.id;
   }
@@ -1241,22 +1256,22 @@ export class HistorySyncManager {
     };
   }
 
-  private listFollowUpRows(): FollowUpRow[] {
+  private listFollowUpRows(taskIds: string): FollowUpRow[] {
     return this.db.db
       .prepare(
-        "SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups ORDER BY id ASC"
+        "SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY id ASC"
       )
-      .all() as FollowUpRow[];
+      .all(taskIds) as FollowUpRow[];
   }
 
-  private listApprovalRows(): ApprovalRow[] {
+  private listApprovalRows(taskIds: string): ApprovalRow[] {
     return this.db.db
       .prepare(
         `SELECT id, task_id, action_type, summary, payload, status, resolved_by, created_at, resolved_at
-          FROM approvals a WHERE NOT EXISTS (SELECT 1 FROM history_retired_approvals r
+          FROM approvals a WHERE a.task_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS (SELECT 1 FROM history_retired_approvals r
             WHERE r.task_id=a.task_id AND r.approval_id=a.id) ORDER BY created_at ASC, id ASC`
       )
-      .all() as ApprovalRow[];
+      .all(taskIds) as ApprovalRow[];
   }
 
   private followUpInput(row: FollowUpRow): CloudTaskFollowUpSyncInput {
@@ -1313,45 +1328,35 @@ export class HistorySyncManager {
     return hashSignature([row.prompt, row.expert_id, row.attachment_ids, row.model_choice, row.created_at]);
   }
 
-  private async syncOneTaskBatch(userId: string, account: AccountSyncState): Promise<boolean> {
-    const taskIds = this.db.db.prepare("SELECT id FROM tasks ORDER BY created_at ASC, id ASC").all() as Array<{ id: string }>;
-    if (taskIds.length === 0) return false;
-    const eventMaxRows = this.db.db
-      .prepare("SELECT task_id, MAX(seq) AS max_seq FROM task_events GROUP BY task_id")
-      .all() as EventMaxRow[];
-    const eventMax = new Map(eventMaxRows.map((row) => [row.task_id, Number(row.max_seq) || 0]));
+  /** Status and upload traverse the same account-bound queue. Never read
+   * another owner's approval payloads or re-create tombstoned tasks. Status
+   * is read-only, only an upload pass may claim a previously unowned row. */
+  private *taskQueue(userId: string, account: AccountSyncState, claim: boolean) {
+    const all = this.db.db.prepare("SELECT id, created_at FROM tasks ORDER BY created_at ASC, id ASC")
+      .all() as Array<{ id: string; created_at: number }>;
+    const tasks = all.filter(task => this.owns("tasks", task.id, task.created_at, account, userId, claim));
+    if (!tasks.length) return;
+    const scope = JSON.stringify(tasks.map(task => task.id));
     const followUpsByTask = new Map<string, FollowUpRow[]>();
-    for (const row of this.listFollowUpRows()) {
+    for (const row of this.listFollowUpRows(scope)) {
       const list = followUpsByTask.get(row.task_id) ?? [];
       list.push(row);
       followUpsByTask.set(row.task_id, list);
     }
     const approvalsByTask = new Map<string, ApprovalRow[]>();
-    for (const row of this.listApprovalRows()) {
+    for (const row of this.listApprovalRows(scope)) {
       const list = approvalsByTask.get(row.task_id) ?? [];
       list.push(row);
       approvalsByTask.set(row.task_id, list);
     }
 
-    for (const { id } of taskIds) {
+    for (const { id } of tasks) {
       const row = this.db.getTask(id);
       if (!row) continue;
       const cursor = this.getTaskCursor(account, id);
-      if (!this.owns("tasks", id, row.createdAt, account, userId)) continue;
       const signature = hashSignature(this.taskInput(row));
       const mainChanged = !cursor || (cursor.signature ?? "") !== signature;
-      const currentEventMax = eventMax.get(id) ?? 0;
-      let eventSince = cursor?.eventSeq ?? 0;
-      let events = currentEventMax > eventSince
-        ? this.db.getTaskEvents({ taskId: id, sinceSeq: eventSince, limit: EVENT_BATCH_SIZE })
-        : [];
-      if (currentEventMax > eventSince && events.length === 0) {
-        // 回放缓冲已裁剪掉游标后的所有行；无法恢复，但不能让状态永久停留在待同步。
-        if (cursor) account.tasks[id] = { ...cursor, eventSeq: currentEventMax };
-        eventSince = currentEventMax;
-        events = [];
-        this.saveState();
-      }
+      const eventSince = cursor?.eventSeq ?? 0;
       const followUps = followUpsByTask.get(id) ?? [];
       const changedFollowUps = followUps.filter(
         (item) => account.followUps[`${id}:${item.id}`] !== this.followUpSignature(item)
@@ -1359,8 +1364,18 @@ export class HistorySyncManager {
       const changedApprovals = (approvalsByTask.get(id) ?? []).filter(
         (approval) => account.approvals[approval.id] !== this.approvalSignature(approval)
       );
-      const rounds = this.db.listTaskRoundsForSync(id);
-      const newRounds = rounds.filter((round) => round.round > (cursor?.roundsMax ?? 0)).slice(0, ROUND_BATCH_SIZE);
+      const roundsPending = !!this.db.db.prepare("SELECT 1 FROM task_rounds WHERE task_id = ? AND round > ? LIMIT 1")
+        .get(id, cursor?.roundsMax ?? 0);
+      yield { id, row, cursor, signature, mainChanged, eventSince, changedApprovals, changedFollowUps, roundsPending };
+    }
+  }
+
+  private async syncOneTaskBatch(userId: string, account: AccountSyncState): Promise<boolean> {
+    for (const item of this.taskQueue(userId, account, true)) {
+      const { id, row, cursor, signature, mainChanged, eventSince, changedApprovals, changedFollowUps, roundsPending } = item;
+      const events = this.db.getTaskEvents({ taskId: id, sinceSeq: eventSince, limit: EVENT_BATCH_SIZE });
+      const newRounds = roundsPending ? this.db.listTaskRoundsForSync(id)
+        .filter(round => round.round > (cursor?.roundsMax ?? 0)).slice(0, ROUND_BATCH_SIZE) : [];
       if (!mainChanged && events.length === 0 && changedFollowUps.length === 0 && changedApprovals.length === 0 && newRounds.length === 0) {
         continue;
       }
@@ -1466,21 +1481,21 @@ export class HistorySyncManager {
     tasks: number;
     events: number;
   } {
-    let conversations = Object.values(account.tombstones.conversations).filter((tombstone) => !tombstone.ackedAt).length;
+    const pendingChats = new Set(Object.keys(account.tombstones.conversations).filter(id => !account.tombstones.conversations[id].ackedAt));
     const pendingAttachmentSessions = new Set(
       Object.values(account.pendingAttachments).map((pending) => pending.sessionId)
     );
-    let tasks = Object.values(account.tombstones.tasks).filter((tombstone) => !tombstone.ackedAt).length;
-    const pendingTaskIds = new Set<string>();
+    const pendingTaskIds = new Set(Object.keys(account.tombstones.tasks).filter(id => !account.tombstones.tasks[id].ackedAt));
+    for (const change of this.pendingChanges(userId, account, false)) {
+      (change.kind === "messages" ? pendingChats : pendingTaskIds).add(change.localId);
+    }
     let events = 0;
 
     const conversationRows = this.db.db
       .prepare("SELECT id, title, created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt FROM chat_sessions WHERE group_id IS NULL")
       .all() as Array<{ id: string; title: string; createdAt: number; updatedAt: number; archivedAt: number | null }>;
     for (const row of conversationRows) {
-      if (account.tombstones.conversations[row.id]) continue;
-      const owner = this.state.owners.conversations[row.id];
-      if (owner ? owner !== userId : !this.canClaim(row.createdAt, account)) continue;
+      if (!this.owns("conversations", row.id, row.createdAt, account, userId, false)) continue;
       const cursor = this.getConversationCursor(account, row.id);
       const maxRow = this.db.db
         .prepare("SELECT COALESCE(MAX(id), 0) AS maxId FROM chat_messages WHERE named_agent_owner IS NULL AND session_id = ?")
@@ -1492,57 +1507,23 @@ export class HistorySyncManager {
         cursor.messageMaxId !== (Number(maxRow.maxId) || 0) ||
         pendingAttachmentSessions.has(row.id)
       ) {
-        conversations += 1;
+        pendingChats.add(row.id);
       }
     }
 
-    const taskRows = this.db.db
-      .prepare("SELECT id, created_at AS createdAt, updated_at AS updatedAt, status, round FROM tasks")
-      .all() as Array<{ id: string; createdAt: number; updatedAt: number; status: string; round: number }>;
-    const eventMax = new Map<string, number>();
-    const eventRows = this.db.db
-      .prepare("SELECT task_id, MAX(seq) AS maxSeq FROM task_events GROUP BY task_id")
-      .all() as Array<{ task_id: string; maxSeq: number | null }>;
-    for (const row of eventRows) eventMax.set(row.task_id, Number(row.maxSeq) || 0);
-    for (const row of taskRows) {
-      const owner = this.state.owners.tasks[row.id];
-      if (owner ? owner !== userId : !this.canClaim(row.createdAt, account)) continue;
-      const cursor = this.getTaskCursor(account, row.id);
-      const fullTask = this.db.getTask(row.id);
-      const mainChanged = !cursor || !fullTask || (cursor.signature ?? "") !== hashSignature(this.taskInput(fullTask));
-      const maxRoundRow = this.db.db
-        .prepare("SELECT COALESCE(MAX(round), 0) AS maxRound FROM task_rounds WHERE task_id = ?")
-        .get(row.id) as { maxRound: number };
-      if (mainChanged || (Number(maxRoundRow.maxRound) || 0) > (cursor?.roundsMax ?? 0)) pendingTaskIds.add(row.id);
-      events += Math.max(0, (eventMax.get(row.id) ?? 0) - (cursor?.eventSeq ?? 0));
-    }
-    // 有新追问/审批但任务主记录未变时，也计入待同步任务。
-    const approvals = this.listApprovalRows();
-    const approvalTaskIds = new Set(
-      approvals
-        .filter((approval) => account.approvals[approval.id] !== this.approvalSignature(approval))
-        .map((approval) => approval.task_id)
-    );
-    const followUpsByTask = new Map<string, FollowUpRow[]>();
-    for (const row of this.listFollowUpRows()) {
-      const list = followUpsByTask.get(row.task_id) ?? [];
-      list.push(row);
-      followUpsByTask.set(row.task_id, list);
-    }
-    for (const row of taskRows) {
-      if (approvalTaskIds.has(row.id)) pendingTaskIds.add(row.id);
-      const followUps = followUpsByTask.get(row.id);
-      if (followUps?.some((item) => account.followUps[`${row.id}:${item.id}`] !== this.followUpSignature(item))) {
-        pendingTaskIds.add(row.id);
+    for (const item of this.taskQueue(userId, account, false)) {
+      if (item.mainChanged || item.roundsPending || item.changedApprovals.length || item.changedFollowUps.length) {
+        pendingTaskIds.add(item.id);
       }
+      events += this.db.countTaskEventsAfter(item.id, item.eventSince);
     }
-    tasks += pendingTaskIds.size;
-    return { conversations, tasks, events };
+    return { conversations: pendingChats.size, tasks: pendingTaskIds.size, events };
   }
 
   public getStatus(): CloudSyncStatus {
     const cloud = this.cloud.status();
-    if (!cloud.linked || !cloud.userId) {
+    const mismatch = !!cloud.userId && !this.matchesRelay(cloud.userId);
+    if (!cloud.linked || !cloud.userId || mismatch) {
       return {
         installationId: this.state.installationId,
         linked: false,
@@ -1551,7 +1532,7 @@ export class HistorySyncManager {
         pendingEvents: 0,
         failed: 0,
         lastSuccessAt: null,
-        lastError: null,
+        lastError: this.ownershipIssue ?? (mismatch ? "已阻止跨中继历史同步" : cloud.state === "expired" ? "云账号会话已失效，请重新登录" : null),
         syncing: this.running
       };
     }
@@ -1560,9 +1541,6 @@ export class HistorySyncManager {
     let pending = { conversations: 0, tasks: 0, events: 0 };
     try {
       pending = this.computePending(userId, account);
-      const changes = this.pendingChanges(userId, account);
-      pending.conversations = Math.max(pending.conversations, new Set(changes.filter(c => c.kind === "messages").map(c => c.localId)).size);
-      pending.tasks = Math.max(pending.tasks, new Set(changes.filter(c => c.kind !== "messages").map(c => c.localId)).size);
     } catch (err) {
       account.lastError = safeErrorMessage(err);
     }
@@ -1574,7 +1552,7 @@ export class HistorySyncManager {
       pendingEvents: pending.events,
       failed: account.failures,
       lastSuccessAt: account.lastSuccessAt,
-      lastError: account.lastError,
+      lastError: cloud.issue ?? account.lastError,
       syncing: this.running
     };
   }

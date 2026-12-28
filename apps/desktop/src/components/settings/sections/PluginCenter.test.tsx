@@ -6,6 +6,8 @@ import { setLanguage } from "../../../lib/i18n";
 import { SettingsProvider, type SettingsContextValue } from "../context";
 import {
   buildEnableConfirmation,
+  pluginRelease,
+  pluginOriginLabel,
   decidePluginPermission,
   canRestartPlugin,
   exportPluginDiagnostics,
@@ -38,6 +40,31 @@ afterEach(() => {
 });
 
 describe("插件安装确认", () => {
+  it("GitHub 子目录显示固定来源，未声明版本时保留引用，授权和移除都显示来源和摘要", async () => {
+    const plugin = makePlugin([{ permission: "process.spawn", commands: ["node"] }]);
+    plugin.name = "review";
+    plugin.version = "0.0.0";
+    plugin.manifest.kinds = ["mcp-server"];
+    plugin.manifest.metadata = { managed: true };
+    const ref = "0123456789abcdef".repeat(2) + "01234567";
+    plugin.source = { kind: "explicit-path", sourceKey: "test", root: "/plugins/demo", origin: {
+      kind: "github", owner: "org", repo: "demo", packageName: plugin.name, subpath: "skills/one two", ref, integrity: "sha256-AQ=="
+    } };
+    const url = "https://github.com/org/demo/tree/" + ref + "/skills/one%20two";
+    expect(pluginRelease(plugin)).toBe("GitHub 0123456789ab");
+    expect(pluginOriginLabel(plugin.source)).toBe(url);
+    const confirm = vi.fn((_message: string) => false);
+    const rpc = vi.fn();
+    await setPluginEnabledWithConfirmation(plugin, true, confirm, rpc);
+    await decidePluginPermission(plugin, plugin.manifest.permissions[0], "deny", confirm, rpc);
+    await removePluginWithConfirmation(plugin, confirm, rpc);
+    expect(confirm).toHaveBeenCalledTimes(3);
+    for (const call of confirm.mock.calls) {
+      expect(call[0]).toContain(url);
+      expect(call[0]).toContain("sha256-AQ==");
+    }
+    expect(rpc).not.toHaveBeenCalled();
+  });
   it.each(["folder", "zip"] as const)("%s 未确认时不发 RPC，勾选后发送修剪后的真实路径", async (sourceType) => {
     const request = vi.fn().mockResolvedValue({ scanned: [] });
 
@@ -73,7 +100,7 @@ describe("插件安装确认", () => {
     const request = vi.fn().mockResolvedValue({});
     const input = {
       packageName: "@scope/plugin",
-      mcpBin: "demo",
+      mcpBin: "demo", expectedEntry: "./index.mjs", mcpArgs: ["--stdio"],
       registry: "https://registry.npmjs.org",
       version: "1.2.3",
       expectedIntegrity: "sha512-verified",
@@ -87,7 +114,7 @@ describe("插件安装确认", () => {
     expect(request).toHaveBeenCalledWith("pluginV2.install", {
       sourceType: "npm",
       packageName: "@scope/plugin",
-      mcpBin: "demo",
+      mcpBin: "demo", expectedEntry: "./index.mjs", mcpArgs: ["--stdio"],
       registry: "https://registry.npmjs.org",
       version: "1.2.3",
       expectedIntegrity: "sha512-verified",
@@ -142,6 +169,15 @@ describe("高风险权限确认与运行时状态", () => {
       pluginId: plugin.id,
       enabled: false
     });
+  });
+
+  it.each(["zh", "en"] as const)("插件中心的刷新按钮有可读名称 %s", lang => {
+    setLanguage(lang);
+    const html = renderToStaticMarkup(
+      <SettingsProvider value={{ connected: false } as SettingsContextValue}><PluginCenter /></SettingsProvider>
+    );
+    expect(html).toContain(lang === "zh" ? 'title="刷新"' : 'title="Refresh"');
+    expect(html).not.toContain("common.refresh");
   });
 
   it("英文文案随插件中心 i18n 切换", () => {

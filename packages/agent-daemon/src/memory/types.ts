@@ -10,8 +10,15 @@ export interface MemoryContextCandidate {
   source: "manual" | "automatic";
   pinned: boolean;
   updatedAt: number;
+  state?: "active" | "disabled" | "stale";
+  validUntil?: number;
   /** Query-local cosine similarity. Never serialized into prompts or memory records. */
   similarity?: number;
+  topicSimilarity?: number;
+  /** Keep the raw hit measurable, but do not count it as support for injection. */
+  semanticSuppressed?: true;
+  /** Query-local flag for hits supported only by very common posting lists. */
+  commonTermsOnly?: true;
   provenance?: ProjectMemoryProvenance;
 }
 export interface MemoryContextVisibility {
@@ -22,6 +29,8 @@ export interface MemoryContextOptions extends MemoryContextVisibility {
   projectPath?: string;
   botId?: string;
   query?: string;
+  /** Only for callers that will fit full records against the actual model window. */
+  routeBudget?: boolean;
 }
 
 export const SCOPES: readonly Scope[] = ["global", "project", "bot"];

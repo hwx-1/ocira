@@ -5,6 +5,9 @@ import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import type { ApprovalDecision } from "../../sandbox/approvals.js";
+import type { FileAccess } from "../../sandbox/fs-safe.js";
+import { executionRequest } from "../../system/group-requests.js";
+import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { pendingAttemptId } from "../../system/task-settlement.js";
 import { notifyDesktop } from "../../system/notify.js";
 import { decideApproval, fullAccessAutoApproval } from "../../sandbox/policy.js";
@@ -84,8 +87,35 @@ export class ApprovalManager {
     }
     const entry = this.tasks.state.activeTasks.get(task.id);
     if (!entry?.localWorkspace || entry.controller.signal.aborted || entry.delegationOwner !== namedAgentOwner()) return false;
+    if (!historySync.canUseTask(task.id, task.createdAt) ||
+        (task.groupId && !daemonDb.groupAttemptCurrent(task.id, entry.attemptId))) return false;
     return (entry.controller.signal === signal || allowDelegated && this.tasks.state.delegatedSignals.get(signal) === entry.controller.signal)
       && entry.attemptId === pendingAttemptId(task.id);
+  }
+
+  /** Capability discovery, preflight, and the mutation boundary use the same policy.
+   * A rule that names particular paths cannot make the whole root writable. */
+  fileAccess(task: TaskRow | undefined, signal?: AbortSignal, filePath?: string): FileAccess {
+    const settings = engineSettings.get();
+    if (settings.sandbox.mode === "read-only") return "read-only";
+    if (!task || signal?.aborted || task.archivedAt || task.status !== "running") return "blocked";
+    const round = daemonDb.getTaskRound(task.id, task.round);
+    if (round?.groupStepKind === "analysis" || taskToolRestrictions(round?.rawPrompt ?? "").noWrite) return "read-only";
+    if (task.groupId && !daemonDb.groupAttemptCurrent(task.id, this.tasks.state.activeTasks.get(task.id)?.attemptId ?? "")) return "blocked";
+    let request;
+    try { request = executionRequest(task, namedAgentOwner()); } catch { return "blocked"; }
+    if (request) {
+      if (request.kind === "question") return "read-only";
+      if (!this.isTrustedLocalWorkspaceAttempt(task, signal) ||
+        filePath && !request.contract.outputs.includes(filePath.replaceAll("\\", "/"))) return "blocked";
+      if (!filePath) return "by-path";
+    }
+    const result = decideApproval({ actionType: "fs.writeFile", filePath,
+      requireHuman: botRequiresManualApproval(task),
+      localOrigin: this.isTrustedLocalWorkspaceAttempt(task, signal, true) ? "file" : undefined });
+    if (result.decision === "allow") return "allowed";
+    if (!filePath && settings.approval.allowedWritePaths.length && !botRequiresManualApproval(task)) return "by-path";
+    return result.decision === "ask" ? "approval" : "blocked";
   }
 
   public async requestApproval(params: {
@@ -185,7 +215,7 @@ export class ApprovalManager {
           const resolvedBy = `reviewer:guardian-${reviewStatus}`;
           recordReview({ type: "approval.resolved", approved: false, auto: true, reason, reviewStatus, resolvedBy },
             () => { create(); daemonDb.resolveApproval(approvalId, false, resolvedBy); });
-          return { approved: false, blockedByPolicy: true, feedback: reason };
+          return { approved: false, blockedByPolicy: true, denialCode: invalidated ? "PERMISSIONS_CHANGED" : "REVIEW_DENIED", feedback: reason };
         }
         reviewed = true;
       }
@@ -208,7 +238,8 @@ export class ApprovalManager {
         ? { approved: true, ...(localOnly && { autoExternal: true as const }),
           ...(resolvedBy === "policy:local-auto" && { autoLocal: true as const }),
           ...(reviewed && (terminalReview ? { reviewedConfinedTerminal: true as const } : { reviewedNewFile: true as const })) }
-        : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
+        : { approved: false, feedback: outcome.reason, blockedByPolicy: true,
+          denialCode: params.actionType === "fs.writeFile" && reviewSettings.sandbox.mode === "read-only" ? "READ_ONLY" : "POLICY_DENIED" });
     }
 
     const interactive = trustedLocalWorkspace && !request.requireHuman;
@@ -299,6 +330,8 @@ export class ApprovalManager {
     if (pending.timer) clearTimeout(pending.timer);
     pending.resolve({
       approved,
+      ...(!approved && pending.invalidated && { blockedByPolicy: true,
+        denialCode: pending.invalidated === "timeout" ? "APPROVAL_EXPIRED" as const : "PERMISSIONS_CHANGED" as const }),
       ...(approved && !auto && { humanReviewed: true as const }),
       ...(auto && { autoLocal: true as const, ...(pending.localOnly && { autoExternal: true as const }) }),
       ...(withdrawn && { blockedByPolicy: true, feedback: "终端沙箱或联网权限已变化，旧命令未执行。仍需执行时请在当前权限下重新发起命令。" }),

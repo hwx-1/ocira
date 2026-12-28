@@ -154,6 +154,8 @@ export class ProviderRegistry {
     logicalModelId: string,
     params: {
       system?: string;
+      /** Host only. Never sent to the child provider. */
+      refreshSystem?: () => string;
       messages: Array<{
         role: "system" | "user" | "assistant" | "tool";
         content: string;
@@ -189,7 +191,7 @@ export class ProviderRegistry {
           trace?.attempt();
           result = await entry.child.generate({
             model: upstream,
-            system: params.system,
+            system: params.refreshSystem?.() ?? params.system,
             messages: params.messages,
             temperature: params.temperature,
             maxOutputTokens: params.maxOutputTokens,

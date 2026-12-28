@@ -1,4 +1,4 @@
-import { bundlePluginRuntime } from "./plugin-runtime.mjs";
+import { bundlePluginRuntime, version as pluginNodeVersion } from "./plugin-runtime.mjs";
 import os from "node:os";
 import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
@@ -76,7 +76,8 @@ function compileOne(triple) {
     const ragModel = path.resolve("../../packages/agent-daemon/models/blink.bin");
     fs.writeFileSync(path.join(staging, "adapter.ts"),
       'import model from ' + JSON.stringify(ragModel) + ' with { type: "file" };\n' +
-      "globalThis.__ociraRagModel = model; globalThis.__ociraPluginNode = true; globalThis.__ociraDshAdapter = " +
+      "globalThis.__ociraRagModel = model; globalThis.__ociraPluginNode = true; globalThis.__ociraPluginNodeVersion = " +
+      JSON.stringify(pluginNodeVersion) + "; globalThis.__ociraDshAdapter = " +
       JSON.stringify(fs.readFileSync(adapter, "utf8")) + ";");
     const boot = path.join(staging, "boot.ts");
     fs.writeFileSync(boot, 'import "./adapter.ts"; import ' + JSON.stringify(path.resolve(entry)) + ';');

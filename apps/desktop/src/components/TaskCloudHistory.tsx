@@ -1,21 +1,24 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Cloud, Loader2, RefreshCw } from "lucide-react";
 import type { CloudSyncStatus } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { CloudHistoryError, listCloudTaskEvents } from "../lib/cloud-history-client";
+import { CloudAccountContext } from "../lib/cloud-client";
 import { useI18n } from "../lib/i18n";
 
 interface TaskCloudHistoryProps {
   taskId: string;
   /** 仅作本地时间线参照，不用于推断云端完整事件总数。 */
   localLastSeq?: number;
-  accountId?: string | null;
   onAccountChange: () => void;
 }
 
 /** 任务头部的轻量云端历史入口：只读事件数量/seq，不还原或重放任务。 */
-export function TaskCloudHistory({ taskId, localLastSeq = 0, accountId, onAccountChange }: TaskCloudHistoryProps) {
+export function TaskCloudHistory({ taskId, localLastSeq = 0, onAccountChange }: TaskCloudHistoryProps) {
   const { t } = useI18n();
+  const identity = useContext(CloudAccountContext);
+  const accountId = identity?.user.id;
+  const sessionId = identity?.sessionId;
   const [unsupported, setUnsupported] = useState(false);
   const [status, setStatus] = useState<CloudSyncStatus | null>(null);
   const [eventCount, setEventCount] = useState<number | null>(null);
@@ -39,7 +42,7 @@ export function TaskCloudHistory({ taskId, localLastSeq = 0, accountId, onAccoun
   useEffect(() => {
     setUnsupported(false);
     reset();
-  }, [taskId, accountId, reset]);
+  }, [taskId, accountId, sessionId, reset]);
 
   useEffect(() => {
     const onCloudChanged = () => {
@@ -78,15 +81,16 @@ export function TaskCloudHistory({ taskId, localLastSeq = 0, accountId, onAccoun
         return;
       }
       try {
+        if (!sessionId || !accountId) return;
         const page = await listCloudTaskEvents({
           deviceId: nextStatus.installationId,
           taskId,
           limit: 200,
-          accountId,
+          accountId, sessionId,
           signal: controller.signal
         });
         if (generation !== generationRef.current) return;
-        setEventCount(page.events.length);
+        setEventCount(page.count);
         setLastSeq(page.lastSeq);
       } catch (err) {
         // 任务尚未上行时云端可能返回 404；保留同步状态，只把事件数视为暂不可用。
@@ -104,7 +108,7 @@ export function TaskCloudHistory({ taskId, localLastSeq = 0, accountId, onAccoun
     } finally {
       if (generation === generationRef.current) setLoading(false);
     }
-  }, [accountId, taskId]);
+  }, [sessionId, accountId, taskId]);
 
   useEffect(() => {
     if (unsupported) return;

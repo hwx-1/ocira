@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import matter from "gray-matter";
+import { parseMarkdownFrontmatter } from "../plugin-scanner/frontmatter.js";
 import type { LocalSkillScope, LocalSkillView } from "@myagent/protocol-sdk";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { listEnabledSkills, visibleSkillRecord } from "./catalog.js";
@@ -107,9 +107,9 @@ function parseSkillMetadata(filePath: string, singleFile: boolean): { name: stri
   let data: Record<string, unknown> = {};
   let body = read.text;
   try {
-    const parsed = matter(read.text);
+    const parsed = parseMarkdownFrontmatter(read.text);
     data = (parsed.data ?? {}) as Record<string, unknown>;
-    body = parsed.content ?? "";
+    body = parsed.body;
   } catch {
     const fallback = parseFallbackFrontmatter(read.text);
     data = fallback.data;

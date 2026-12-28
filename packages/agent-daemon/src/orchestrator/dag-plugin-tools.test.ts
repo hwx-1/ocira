@@ -166,7 +166,10 @@ beforeEach(() => {
     diagnostics: [],
     updatedAt: 1
   };
-  state.records = [record];
+  state.records = [record, ...["mcp-allowed", "mcp-denied"].map(id => ({
+    ...record, id, manifestId: id, name: id, kinds: ["mcp-server"],
+    manifest: { ...record.manifest, id, kinds: ["mcp-server"], metadata: {} }
+  }))];
   state.generate.mockReset();
   state.usage.mockReset();
   state.upsertDagNode.mockReset();

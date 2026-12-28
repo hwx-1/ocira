@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { contractPaths, deliveryContract } from "../delivery/contract.js";
 import { expertRegistry, hasCapability } from "../experts/loader.js";
 import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, groupMentions, isGroupDiscussionOnly, isGroupProgressQuery, isGroupResume,
   isUserExecutionGoAhead, mentionsAll, resolveGroupCoordinator, routeGroupTargets, withoutGroupAddress } from "@myagent/protocol-sdk";
@@ -43,13 +44,14 @@ const item = z.object({
   kind: z.enum(["analysis", "edit", "verify", "general"]).optional(),
   goal: z.string().trim().min(1).max(120), work: z.string().trim().min(2).max(5000),
   deliverables: z.string().trim().max(1200).optional(), acceptanceCriteria: z.string().trim().max(1200).optional(),
+  inputs: contractPaths.optional(), outputs: contractPaths.optional(),
   dependsOn: z.array(name).max(16).default([])
 });
 
 // Legacy planners may omit the step type. Only infer concrete actions, not
 // references to implementation in a specification or an upstream result.
 export function stepKind(goal: string, work: string, declared?: GroupStepKind): GroupStepKind {
-  if (declared === "analysis") return "analysis";
+  if (declared === "analysis" || declared === "verify") return declared;
   const text = (goal + "\n" + work).replace(/(?:不要|不得|无需|不必|禁止|不允许|不能|不需要)[^，。\n；]{0,50}/g, "");
   if (declared === "edit" || /(?:新建|新增|写入|修改|编辑|创建|更新|编写|保存到|落盘)[^，。\n；]{0,32}(?:\.[a-z]{1,8}\b|文件|源码|代码|脚本|组件)|(?:^|\s)(?:create|write|edit|modify)\s+\S+\.\w+\b/i.test(text)) return "edit";
   if (declared) return declared;
@@ -89,13 +91,53 @@ export function readGroupPlan(text: string, members: BotRow[], lead: BotRow): Pl
     if (!bot?.enabled || matches.length !== 1 || bot.id === lead.id || keys.has(key) ||
       (bot.agent_runner && bot.agent_runner !== "builtin")) throw new Error("成员不可用或编号重复");
     if (row.botId && row.bot && ![bot.id, bot.name].includes(row.bot.replace(/^@/, ""))) throw new Error("成员标识不一致");
-    const kind = stepKind(row.goal, row.work, row.kind);
+    if (row.outputs?.length && (row.kind === "analysis" || row.kind === "verify")) {
+      throw new GroupAssignmentError("只读分析和验证不能声明文件交付，请单独安排编辑步骤。");
+    }
+    const files = deliveryContract([row.goal, row.work, row.deliverables && "交付 " + row.deliverables].filter(Boolean).join("\n"),
+      { inputs: row.inputs, outputs: row.kind === "analysis" || row.kind === "verify" ? [] : row.outputs });
+    const kind: GroupStepKind = files?.outputs.length ? "edit" : stepKind(row.goal, row.work, row.kind);
     checkAssignment(bot, kind);
     keys.add(key);
     const instruction = [row.work, row.deliverables && "交付物：" + row.deliverables,
-      row.acceptanceCriteria && "验收要求：" + row.acceptanceCriteria].filter(Boolean).join("\n");
-    return { key, kind, botId: bot.id, title: row.goal, instruction, dependencies: [...new Set(row.dependsOn)] };
+      row.acceptanceCriteria && "验收要求：" + row.acceptanceCriteria,
+      files?.inputs.length && "必需输入文件：" + JSON.stringify(files.inputs),
+      files?.outputs.length && "必交文件：" + JSON.stringify(files.outputs)].filter(Boolean).join("\n");
+    return { key, kind, botId: bot.id, title: row.goal, instruction,
+      ...(files && { deliveryContract: files }), dependencies: [...new Set(row.dependsOn)] };
   });
+  return linkDependencies(steps);
+}
+
+/** Infer targets only from instructions addressed to this member. */
+export function directedFiles(text: string, bot: BotRow, recipients: BotRow[]) {
+  const lines = recipients.length < 2 ? [text] : text.split(/[\n；;。]/u).filter(line => {
+    const names = groupMentions(recipients, line);
+    return names.size === 1 && names.has(bot.name);
+  });
+  return deliveryContract(lines.join("\n"));
+}
+
+export function directedPlan(text: string, recipients: BotRow[]): PlannedWork[] {
+  return linkDependencies(recipients.map(bot => {
+    const files = directedFiles(text, bot, recipients);
+    return { botId: bot.id, key: bot.id, title: text.slice(0, 120), instruction: text, dependencies: [],
+      kind: files?.outputs.length ? "edit" : stepKind("", text), deliveryContract: files };
+  }));
+}
+
+function linkDependencies(steps: PlannedWork[]): PlannedWork[] {
+  // A consumer of another step's file must use that step's commit. A textual filename
+  // alone must never make a worker read the project's independent checkout.
+  for (const step of steps) {
+    for (const file of step.deliveryContract?.inputs ?? []) {
+      const producers = steps.filter(s => s !== step && s.deliveryContract?.outputs.includes(file));
+      if (producers.length > 1 && producers.filter(s => step.dependencies.includes(s.key)).length !== 1) {
+        throw new GroupAssignmentError("有多个步骤修改同一输入文件，请指定唯一的依赖版本。");
+      }
+      if (producers.length === 1 && !step.dependencies.includes(producers[0].key)) step.dependencies.push(producers[0].key);
+    }
+  }
   const sorted = new Set<string>();
   while (sorted.size < steps.length) {
     const ready = steps.find(s => !sorted.has(s.key) && s.dependencies.every(id => sorted.has(id)));
@@ -121,6 +163,7 @@ export function planningDirection(lead: BotRow, members: BotRow[], busy: Set<str
     execute ? [
       "用户已要求开工。用一句话说明选人和先后顺序，然后只输出一个紧凑的 dispatch JSON 数组代码块。不要表格，不要重复需求，不附额外状态行。每项用简短 goal 和自足的 work 说明文件、交付和验收，省略重复的可选字段。需要用户决策时只提问，不附任务。",
       "每步必须指定 kind。analysis 为只读分析和文字交付，不能改文件或运行终端。edit 必须实际新增或修改项目文件。verify 运行已有验证命令，不要求修改文件。其他任务用 general。写测试文件也属于 edit。",
+      "已知文件路径时，用 inputs 和 outputs 数组声明必需读取和必须新增或修改的项目相对文件路径。只列明确文件，不写目录、通配符或示例。输入来自其他步骤时同时声明 dependsOn。",
       "按需选择成员，不给自己派任务。只用成员表中的精确 botId。每个 id 唯一，dependsOn 只能引用本计划任务 id。无依赖可并行，依赖代码或接口的步骤必须等上游完成；写清文件边界和验收。最多 16 项。",
       '```dispatch\n[{"id":"a","botId":"成员ID","kind":"edit","goal":"标题","work":"具体工作和验证标准","dependsOn":[]}]\n```'
     ].join("\n") : NO_DISPATCH

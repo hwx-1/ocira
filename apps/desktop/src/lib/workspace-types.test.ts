@@ -2,6 +2,24 @@ import { describe, expect, it } from "vitest";
 import { applyTaskEvent, emptyDetail, getFinalAnswer, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
+  it("uses one authoritative failure and does not present an unverified dirty tree as fact", () => {
+    const proposal = applyTaskEvent(emptyDetail(true), { type: "task.final_answer", round: 1, finalAnswer: "已完成修改" });
+    const failure = { type: "task.finished", status: "failed", error: "写入未获授权", round: 1,
+      checkpoint: { possibleChanges: true, delivery: "draft" } };
+    const old = applyTaskEvent(proposal, { ...failure, finalAnswer: failure.error, receiptSummary: "请检查未提交的改动" });
+    expect(getFinalAnswer(old, 1)).toBe("");
+    expect(old.items.at(-1)).toMatchObject({ kind: "finished", error: failure.error, receiptSummary: "历史回执未核实是否存在文件改动" });
+    const files = { outcome: "blocked", reason: "policy_denied", applied: 0, required: 1, missing: 1, dirty: false };
+    const current = applyTaskEvent(proposal, { ...failure, files });
+    expect(getFinalAnswer(current, 1)).toBe("");
+    expect(current.items.at(-1)).toEqual({ kind: "finished", status: "failed", error: failure.error, files });
+    expect(getFinalAnswer(proposal, 1)).toBe("已完成修改");
+    const interrupted = applyTaskEvent(proposal, { type: "task.finished", status: "interrupted", round: 1,
+      files: { ...files, outcome: "uncertain", reason: "write_unknown" } });
+    expect(getFinalAnswer(interrupted, 1)).toBe("");
+    const nonFile = applyTaskEvent(proposal, { ...failure, receiptSummary: "检查通过 1/2" });
+    expect(nonFile.items.at(-1)).toMatchObject({ receiptSummary: "检查通过 1/2" });
+  });
   it("replays a Guardian review as a single non-interactive item and settles interrupted reviews", () => {
     const base = { taskId: "t", approvalId: "g1", reviewedPath: "docs/notes.md", round: 1, reviewer: "codex-guardian" };
     const started = { ...base, type: "approval.review_started", reviewStatus: "inProgress", seq: 1 };

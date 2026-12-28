@@ -914,6 +914,8 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
         <GroupGateCard
           key={m.id}
           gateId={gateId}
+          handoff={m.meta.mailType === "handoff"}
+          requestText={m.meta.requestText}
           question={m.meta.gateQuestion || m.content.replace(/^【决策门】/, "")}
           options={Array.isArray(m.meta.gateOptions) ? m.meta.gateOptions : []}
           liveGate={liveGate}

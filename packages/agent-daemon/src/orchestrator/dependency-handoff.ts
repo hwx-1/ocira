@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DagExecutionPlan } from "@myagent/protocol-sdk";
 import { isWorkspaceWriteTool, WORKSPACE_WRITE_PATH_DENIED } from "../sandbox/workspace-write-path.js";
+import { denialReason, type FileIssue } from "../delivery/decision.js";
 
 export interface ToolLedgerEntry {
   toolName: string;
@@ -13,6 +14,7 @@ export interface ToolLedgerEntry {
   executionBlocked?: boolean;
   workspaceWritePathDenied?: boolean;
   workspaceWriteApplied?: boolean;
+  fileIssue?: FileIssue;
 }
 
 export interface DependencyHandoff {
@@ -136,10 +138,14 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
     : /^(?:fs\.(?:readFiles?|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
   const workspaceWrite = isWorkspaceWriteTool(name);
   const workspaceWritePathDenied = failed && workspaceWrite && obj?.code === WORKSPACE_WRITE_PATH_DENIED;
+  const fileIssue = !workspaceWrite || obj?.externalOutput === true || workspaceWritePathDenied ? undefined :
+    rejected ? "user_rejected" : obj?.code === "WRITE_UNKNOWN" ? "write_unknown" :
+      statusLabel === "denied" && typeof obj?.code === "string" ? denialReason(obj.code) : undefined;
   const workspaceWriteApplied = workspaceWrite && obj?.externalOutput !== true && status === "ok" && statusLabel === "applied";
   return { toolName, ...(sanitized && !workspaceWritePathDenied && obj?.externalOutput !== true ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
     ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}),
     ...(workspaceWritePathDenied ? { workspaceWritePathDenied: true } : {}),
+    ...(fileIssue && { fileIssue }),
     ...(workspaceWriteApplied ? { workspaceWriteApplied: true } : {}) };
 }
 

@@ -16,6 +16,45 @@ afterEach(async () => {
 });
 
 describe("MCP stdio 工具闭环", () => {
+  it("keeps state within one attempt and never shares it with another caller of the same name", async () => {
+    const audit = vi.fn();
+    const verifyLaunch = vi.fn();
+    const manager = new McpManager(undefined, audit);
+    managers.push(manager);
+    const [echo] = await manager.startServer({
+      pluginId: "stateful", name: "counter", command: process.execPath, args: [serverPath, "--count"], verifyLaunch
+    });
+    function turn() {
+      const controller = new AbortController();
+      const caller = manager.scopedCaller(async () => true, () => {}, {
+        lifetime: controller.signal, check: () => {}
+      });
+      return { close: () => controller.abort(),
+        call: async () => (await caller.callTool(echo.qualifiedId, {}, { taskId: "identical" })).content[0].text };
+    }
+    const a = turn(), b = turn();
+    expect(await Promise.all([a.call(), b.call()])).toEqual(["1", "1"]);
+    expect(await a.call()).toBe("2");
+    expect(verifyLaunch).toHaveBeenCalledTimes(2);
+    a.close();
+    await expect(a.call()).rejects.toThrow();
+    expect(await b.call()).toBe("2");
+    manager.stopServer("stateful");
+    await expect(b.call()).rejects.toThrow(/未启用/);
+    const entries = audit.mock.calls.map(([event]) => event);
+    expect(entries.filter(e => e.action === "process_exited")).toHaveLength(3);
+    expect(entries.filter(e => e.action === "tool_called" && e.decision === "allowed")).toHaveLength(4);
+  });
+
+  it("回答服务端同编号的 ping，仍等待真实的初始化响应", async () => {
+    const manager = new McpManager();
+    managers.push(manager);
+    const tools = await manager.startServer({
+      pluginId: "plugin-ping", name: "fixture", command: process.execPath, args: [serverPath, "--ping"], timeoutMs: 5000
+    });
+    expect(tools).toHaveLength(2);
+  });
+
   it.each(["call", "task"])("cancels hanging dynamic calls through the %s signal with paired trace IDs", async source => {
     const events: Parameters<McpToolEventSink>[0][] = [];
     const manager = new McpManager(async () => true, undefined, undefined, e => events.push(e));

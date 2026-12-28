@@ -9,13 +9,14 @@ export interface MemoryReader {
     options: MemoryContextVisibility & { query?: string }): readonly MemoryContextCandidate[];
 }
 
-export function selectMemory(reader: MemoryReader, projectPath?: string, botId?: string, query?: string, visibility?: MemoryContextVisibility) {
+export function selectMemory(reader: MemoryReader, projectPath?: string, botId?: string, query?: string,
+  visibility?: MemoryContextVisibility, budget: "route" | "legacy" = "legacy") {
   const empty = { global: [], project: [], bot: [] } as ReturnType<typeof rankMemoryContext>;
   if (!reader.enabled()) return { optional: empty, required: [] };
   const resolved = projectPath ? path.resolve(projectPath) : undefined;
   const scopedBotId = visibility?.projectOnly ? undefined : botId;
   if (visibility?.projectOnly && !resolved) return { optional: empty, required: [] };
-  const options = { projectPath: resolved, botId: scopedBotId, query, projectOnly: visibility?.projectOnly };
+  const options = { projectPath: resolved, botId: scopedBotId, query, projectOnly: visibility?.projectOnly, routeBudget: budget === "route" };
   const rows = reader.candidates(resolved, scopedBotId, { projectOnly: visibility?.projectOnly, query });
   const required = rows.filter(row => row.provenance?.supersededAt === undefined && !row.provenance?.historicalCheck
     && row.provenance?.conflict?.state !== "unresolved" && row.scope === "project" && row.pinned && row.source === "manual"

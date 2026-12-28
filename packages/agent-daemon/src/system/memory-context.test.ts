@@ -42,7 +42,9 @@ describe("local memory context", () => {
     expect(result.counts.contextMemoryBlocks).toBe(1);
     expect(fitContextSources({ ...params, maxPromptBytes: 20 }).system).toBe("");
     expect(fitContextSources({ ...params, maxSystemChars: 20 }).system).toBe("");
-    expect(fitContextSources({ ...params, estimatedTokens: 100 }).system).toBe(sources[0].text);
+    // A large free area in a small model does not expand the memory allowance.
+    expect(fitContextSources({ ...params, estimatedTokens: 100 }).system).toBe(result.system);
+    expect(fitContextSources({ ...params, window: 16384, estimatedTokens: 100 }).system).toBe(sources[0].text);
   });
 
   it("disabling memory does not read it; unrelated scopes are rejected even on corrupt DB results", () => {

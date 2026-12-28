@@ -32,6 +32,10 @@ export function createTurnRetrieval(request: TurnRequest, readers: Readers) {
     return sources.map(source => {
       if (source.kind !== "memory" && !(source.kind === "project-policy" && !source.origin)) return source;
       const check = source.assertActive;
+      if (source.refresh) {
+        const refresh = source.refresh;
+        return { ...source, assertActive, refresh: () => canRead() ? refresh() : undefined };
+      }
       return { ...source, assertActive: check ? () => { assertActive(); check(); } : assertActive };
     });
   }

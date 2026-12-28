@@ -1,3 +1,4 @@
+import { CloudRelay } from "./cloud-relay.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -142,15 +143,15 @@ export class BotSyncManager {
   }
 
   private async syncAccount(owner: string, signal: AbortSignal) {
-    const { cloudUrl, userId } = cloudSession.status();
-    const token = await cloudSession.getAccessToken();
+    const relay = new CloudRelay(cloudSession);
+    const { userId } = relay.owner;
     const checkSession = () => {
-      if (signal.aborted || owner !== botCloudOwner() || !token) throw new Error("会话已变化");
+      if (signal.aborted || owner !== botCloudOwner() || !relay.current()) throw new Error("会话已变化");
     };
     const request = async (suffix: string, method = "GET", body?: unknown) => {
       checkSession();
-      const res = await fetch(cloudUrl + "/v1/bots" + suffix, {
-        method, redirect: "error", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      const res = await relay.request("/v1/bots" + suffix, {
+        method, redirect: "error", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)])
       });
       if (!res.ok) throw new Error("Bot 备份请求失败");

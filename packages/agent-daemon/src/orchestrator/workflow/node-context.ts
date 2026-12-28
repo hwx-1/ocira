@@ -18,7 +18,7 @@ interface NodeContextInput {
   contextPrefix: string;
   run: Pick<PreparedWorkflow, "workspaceRoot" | "extraRoots" | "nodeMap" | "turn" | "retrieval" | "guidance" | "groupBotPrompt">;
   bot: ReturnType<WorkflowServices["tasks"]["getBot"]>;
-  catalog: Pick<ReturnType<typeof prepareNodeTools>, "canSwarmDelegate" | "compact" | "toolNames">;
+  catalog: Pick<ReturnType<typeof prepareNodeTools>, "canSwarmDelegate" | "compact" | "toolNames" | "controls">;
 }
 
 export function buildNodeContext(services: Pick<WorkflowServices, "botPrompt" | "directives">, input: NodeContextInput) {
@@ -46,6 +46,9 @@ export function buildNodeContext(services: Pick<WorkflowServices, "botPrompt" | 
     `【当前子任务目标】${node.title}`,
     `【详细执行指令】${node.instruction}`,
     compact ? "" : `【本节点可用工具】${toolNames.length > 0 ? toolNames.join(", ") : "无系统工具，只能基于已有上下文输出"}`,
+    compact && toolNames.includes("create_document")
+      ? "【文件交付提示】本节点已提供 create_document，请直接调用它生成最终文档文件，不要只用终端命令或口头声称已生成。"
+      : "",
     expert.verification.length > 0 && (node.isVerificationStep || turn?.intent === "edit" || turn?.intent === "resume_edit")
       ? `【交付验收清单】\n${expert.verification.map((item, index) => `${index + 1}. ${item}`).join("\n")}`
       : "",
@@ -72,9 +75,14 @@ export function buildNodeContext(services: Pick<WorkflowServices, "botPrompt" | 
     ...retrieval.botOptions(), contextSources: role
   }) : "");
   const contextSources = [...retrieval.assemble(guidance, role), ...retrieval.skills()];
+  const inspectionOnly = turn.policy.limits.noWrite || !catalog.controls.canWriteWorkspace &&
+    !catalog.controls.available("create_document") && !catalog.controls.available("pty_execCommand");
+  const compactRole = inspectionOnly
+    ? "本轮只读。按授权查阅并引用实际证据，直接回答。不得写文件、执行命令或声称完成修改。"
+    : COMPACT_GENERAL_ROLE;
   const systemPrompt = (botPersonaPrompt
     ? `${botPersonaPrompt}\n\n【底层能力角色参考（仅工具权限与交付风格参考，优先遵循上述 Bot 身份与职责）】\n${expert.systemPrompt}`
-    : compact ? COMPACT_GENERAL_ROLE : expert.systemPrompt)
+    : compact ? compactRole : expert.systemPrompt)
     + `${swarmGuide}\n\n${describeRoots(workspaceRoot, extraRoots)}`
     + "\n" + (toolNames.some(name => /^mcp[:_]/.test(name)) ? "" : mcpGuidance(toolNames.includes("bot_mcp_connect"), botPersonaPrompt + node.instruction))
     + (toolNames.some(name => /^computer[._]/.test(name)) ? "\n" + COMPUTER_GUIDANCE + (compact ? "缺少工具时先用 tools_select({profile:\"computer\"})。" : "") : "")

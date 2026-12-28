@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+/**
+ * Explicit Codex-aligned collaboration mode for a task turn.
+ * - auto: Default single-loop execution (model reads code, edits, or spawns subagents as needed).
+ * - plan: Explicit planning mode (generates a structured plan before execution).
+ * - clarify: Interactive interview / requirements clarification mode (read-only + user.ask).
+ * - execute: Explicit confirmation to execute an agreed proposal / plan.
+ */
+export const TurnCollaborationModeSchema = z.enum(["auto", "plan", "clarify", "execute"]);
+export type TurnCollaborationMode = z.infer<typeof TurnCollaborationModeSchema>;
+
 /** Model-facing question shape. Suggestions are always plain text, never a default or an approval. */
 export const UserAskSchema = z.object({
   summary: z.string().trim().max(2000).optional().describe("已查证的事实摘要"),

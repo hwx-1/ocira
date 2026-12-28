@@ -715,7 +715,8 @@ fsSeed("/Users/dev/projects/agent-platform", true);
 fsSeed("/Users/dev/projects/agent-platform/notes.md", false, "# notes\n\n- parallel bots\n- group routing\n");
 
 /** 云账号会话状态（cloud.session 写入，account.overview 读取） */
-let mockCloud: { linked: boolean; cloudUrl: string; email?: string; displayName?: string; accessExpiresAt?: number } = {
+let mockCloud: import("@myagent/protocol-sdk").CloudSessionStatus = {
+  sessionId: "initial",
   linked: false,
   cloudUrl: ""
 };
@@ -1061,8 +1062,6 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { token: "mock-local-token", expiresAt: Date.now() + 30 * 86_400_000, deviceName: "Ocira 桌面端" };
     case "cloud.status":
       return mockCloudStatus();
-    case "cloud.token":
-      return { accessToken: mockCloud.linked ? "mock-access-token" : null, status: mockCloudStatus() };
     case "history.syncStatus": {
       const status: CloudSyncStatus = {
         installationId: "mock-installation",
@@ -1078,17 +1077,19 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return status;
     }
     case "cloud.session": {
-      const session = params.session as { user?: { email?: string; displayName?: string }; accessExpiresAt?: number } | null | undefined;
+      const session = params.session as import("@myagent/protocol-sdk").CloudSession | null;
       mockCloud = session
         ? {
             linked: true,
             cloudUrl: String(params.cloudUrl ?? ""),
+            sessionId: crypto.randomUUID(), user: session.user, userId: session.user.id,
             email: session.user?.email,
             displayName: session.user?.displayName,
             accessExpiresAt: session.accessExpiresAt
           }
-        : { linked: false, cloudUrl: "" };
+        : { linked: false, cloudUrl: "", sessionId: crypto.randomUUID() };
       broadcast({ type: "models.updated" });
+      broadcast({ type: "cloud.changed" });
       return mockCloudStatus();
     }
     case "task.list":
@@ -1966,18 +1967,22 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "memory.candidates.list":
       return memoryCandidates;
+    case "memory.v2.review":
     case "memory.candidates.approve":
     case "memory.candidates.reject": {
       const i = memoryCandidates.findIndex(item => item.id === params.candidateId && item.revision === params.expectedRevision);
       if (i < 0) throw new Error("建议已变化");
-      if (method === "memory.candidates.reject") {
+      if (method === "memory.candidates.reject" || (method === "memory.v2.review" && params.action === "reject")) {
         memoryCandidates.splice(i, 1);
         broadcast({ type: "memory.updated" });
         return { rejected: true };
       }
       const content = typeof params.content === "string" ? params.content.trim() : "";
-      if (!content || content.length > 500) throw new Error("无效的记忆内容");
       const candidate = memoryCandidates[i];
+      if (method === "memory.candidates.approve" && (candidate.content.length > 500 || params.content !== candidate.content)) {
+        throw new Error("旧版仅支持完整原文且最多 500 个字符");
+      }
+      if (!content || content.length > 4000) throw new Error("无效的记忆内容");
       const prior = replacementOptions(memories, candidate.projectPath)
         .find(row => row.id === params.supersedesId && row.updatedAt === params.supersedesUpdatedAt);
       if ((params.supersedesId !== undefined || params.supersedesUpdatedAt !== undefined) && !prior) throw new Error("旧记忆已变化");
@@ -1989,7 +1994,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       memoryCandidates.splice(i, 1);
       const entry: ManagedMemory = {
         id: "mem_" + crypto.randomUUID(), scope: "project", projectPath: candidate.projectPath, botId: null,
-        provenance: { sources, historicalCheck, edited: content !== candidate.content },
+        provenance: { sources, historicalCheck: content === candidate.content ? historicalCheck : undefined, edited: content !== candidate.content },
         content, source: "manual", sourceTaskId: "sourceTaskId" in candidate ? candidate.sourceTaskId : null,
         pinned: false, createdAt: now, updatedAt: now
       };
@@ -2023,6 +2028,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         effectiveContribute: current.contribute && personalization.memoryEnabled &&
           (contributionMode === "candidate" || personalization.memoryAutoGenerate) };
     }
+    case "memory.v2.policy":
+      // The mock models a legacy desktop without session-bound writes.
+      throw new Error("Method not found: memory.v2.policy");
     case "memory.list":
       return memories.filter(memory => !params.projectPath && !params.botId || memory.scope === "global" ||
         memory.scope === "project" && memory.projectPath === params.projectPath ||
@@ -3023,16 +3031,9 @@ export function installMockDaemon() {
 
   // 预置云账户会话，跳过登录页直达工作台（?login=1 保留登录页用于冒烟）
   if (!new URLSearchParams(window.location.search).has("login")) {
-    localStorage.setItem(
-      "myagent.cloud.session",
-      JSON.stringify({
-        accessToken: "mock-access-token",
-        refreshToken: "mock-refresh-token",
-        accessExpiresAt: Date.now() + 86_400_000,
-        refreshExpiresAt: Date.now() + 30 * 86_400_000,
-        user: { id: "u_mock", email: "demo@myagent.dev", emailVerified: true, displayName: "演示用户（预览）", createdAt: now - 90 * 86_400_000 }
-      })
-    );
+    const user = { id: "u_mock", email: "demo@myagent.dev", emailVerified: true, displayName: "演示用户（预览）", createdAt: now - 90 * 86_400_000 };
+    mockCloud = { linked: true, user, userId: user.id, sessionId: "mock", cloudUrl: "https://cloud.example.com",
+      email: user.email, displayName: user.displayName };
   }
   if (!localStorage.getItem("myagent.desktop.workspace")) {
     localStorage.setItem("myagent.desktop.workspace", "/Users/dev/projects/fitness-tracker");

@@ -1,6 +1,6 @@
 import { usePluginConfirmation } from "./settings/sections/PluginConfirmation";
 import { NpmInstallForm } from "./settings/sections/NpmInstallForm";
-import { decidePluginPermission, permissionText, installedRecord, legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation } from "./settings/sections/plugin-actions";
+import { pluginOriginLabel, pluginRelease, decidePluginPermission, permissionText, installedRecord, legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation } from "./settings/sections/plugin-actions";
 import React from "react";
 import { useDialogFocus } from "../lib/dialog-focus";
 import {
@@ -48,6 +48,7 @@ export interface PluginInstallCandidate {
   npmUrl?: string;
   date?: string;
   packageName?: string;
+  mcpArgs?: string[];
   registry?: string;
   integrity?: string;
   github?: {
@@ -469,7 +470,7 @@ export function PluginsHarnessModal({
                   <Package size={22} className="mb-2 text-fg-faint" />
                   <p className="text-xs font-medium text-fg">还没有安装外部插件</p>
                   <p className="mt-1 text-[11.5px] text-fg-muted">
-                    点击右上角「添加插件」，直接输入插件名、npm 包名、GitHub 链接或本地目录即可识别安装。
+                    点击右上角「添加插件」，直接输入插件名、npm 包名、npx 命令、GitHub 链接或本地目录即可识别安装。
                   </p>
                   <button
                     type="button"
@@ -495,8 +496,8 @@ export function PluginsHarnessModal({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="truncate text-[13px] font-medium text-fg">{record.name}</span>
-                            <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
-                              v{record.version}
+                            <span className="max-w-[48%] truncate rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted" title={pluginOriginLabel(record.source)}>
+                              {pluginRelease(record)}
                             </span>
                             <span className="text-[11px] text-fg-muted">
                               {record.runtimeState?.status ?? record.status}
@@ -511,6 +512,9 @@ export function PluginsHarnessModal({
                           <p className="truncate text-xs text-fg-muted">
                             {record.manifest.description || record.source.packageName || record.source.root || record.id}
                           </p>
+                          {record.source.origin && <p className="truncate text-[11px] text-fg-faint" title={pluginOriginLabel(record.source)}>
+                            {pluginOriginLabel(record.source)}
+                          </p>}
                           {record.runtimeState?.lastError && <p role="alert" className="break-words text-xs text-red">{record.runtimeState.lastError}</p>}
                           {record.manifest.permissions.map(permission => {
                             const grant = record.permissions.find(g => g.permission === permission.permission &&
@@ -734,7 +738,8 @@ function AddPluginDialog({
         throw new Error("不支持的安装候选类型");
       }
       const actual = candidate.sourceType === "legacy-expert" ? candidate : installedRecord(result);
-      await onInstalled(`${actual.name}@${actual.version}`);
+      await onInstalled("source" in actual && actual.source?.origin?.kind === "github"
+        ? `${actual.name} · ${pluginRelease(actual)}` : `${actual.name}@${actual.version}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -929,7 +934,7 @@ function AddPluginDialog({
         {selectedCandidate?.sourceType === "npm" ?
           <NpmInstallForm key={queryKey + selectedCandidate.id}
             preset={{ name: selectedCandidate.packageName ?? selectedCandidate.name,
-              version: selectedCandidate.version, registry: selectedCandidate.registry ?? registry }}
+              version: selectedCandidate.version, registry: selectedCandidate.registry ?? registry, mcpArgs: selectedCandidate.mcpArgs }}
             busy={Boolean(installingId) || resolving}
             request={(method, params) => daemonRpc.request(method, params)}
             installed={(_, label) => onInstalled(label)}

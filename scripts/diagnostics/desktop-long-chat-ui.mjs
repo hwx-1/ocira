@@ -36,11 +36,12 @@ try {
   assert.equal(await composer.isEnabled(), true);
   // Replace the signed-in mock identity without reloading the JS heap. An
   // authenticated topic from the old workspace must not stay selected.
-  await page.evaluate(() => {
-    const current = JSON.parse(localStorage.getItem("myagent.cloud.session"));
-    current.user = { ...current.user, id: "u_mock_2", email: "offline-second@example.invalid" };
-    localStorage.setItem("myagent.cloud.session", JSON.stringify(current));
-    window.dispatchEvent(new CustomEvent("myagent:cloud-changed"));
+  await page.evaluate(async () => {
+    const { daemonRpc } = await import("/src/lib/daemon-rpc.ts");
+    const current = await daemonRpc.request("cloud.status");
+    if (localStorage.getItem("myagent.cloud.session") !== null) throw new Error("A credential was cached in the UI");
+    const user = { ...current.user, id: "u_mock_2", email: "offline-second@example.invalid" };
+    await daemonRpc.request("cloud.session", { session: { user }, cloudUrl: current.cloudUrl, expectedSessionId: current.sessionId });
   });
   await composer.waitFor({ state: "hidden" });
   assert.equal(await end.count(), 0);

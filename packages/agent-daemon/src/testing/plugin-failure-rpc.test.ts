@@ -69,10 +69,11 @@ describe("插件故障 RPC 诊断", () => {
         projectPath: project,
         trusted: true,
         confirmed: true,
-        pluginIds: [mcp!.id, skill!.id]
+        pluginIds: [mcp!.id, skill!.id],
+        fingerprints: { [mcp!.id]: mcp!.fingerprint, [skill!.id]: skill!.fingerprint }
       });
-      await daemon.rpc("pluginV2.approvePermissions", { pluginId: mcp!.id });
-      const enabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, enabled: true });
+      await daemon.rpc("pluginV2.approvePermissions", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint });
+      const enabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint, enabled: true });
       expect(enabled.runtimeState?.status).toBe("error");
       expect(enabled.runtimeState?.lastError?.length).toBeGreaterThan(0);
 
@@ -85,13 +86,13 @@ describe("插件故障 RPC 诊断", () => {
       expect(JSON.stringify(exported)).not.toContain("secret-that-must-not-leak");
 
       // 健康 Skill 不受坏 MCP 影响；坏 MCP 可单独停用并重试重启。
-      await daemon.rpc("pluginV2.setEnabled", { pluginId: skill!.id, enabled: true });
+      await daemon.rpc("pluginV2.setEnabled", { pluginId: skill!.id, fingerprint: skill!.fingerprint, enabled: true });
       expect((await daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId: skill!.id })).enabled).toBe(true);
       const disabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, enabled: false });
       expect(disabled.enabled).toBe(false);
       expect(disabled.runtimeState?.status).toBe("disabled");
 
-      await daemon.rpc("pluginV2.setEnabled", { pluginId: mcp!.id, enabled: true });
+      await daemon.rpc("pluginV2.setEnabled", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint, enabled: true });
       try {
         const restarted = await daemon.rpc<PluginRecordView>("pluginV2.restart", { pluginId: mcp!.id });
         expect(restarted.runtimeState?.status).toBe("error");

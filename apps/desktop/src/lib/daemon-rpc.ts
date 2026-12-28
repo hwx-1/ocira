@@ -24,6 +24,7 @@ export interface ConnectionDetail {
   reason?: string | null;
   diagnostic?: EngineDiagnostic;
   exitCode?: number;
+  memoryMigration?: boolean;
 }
 
 function normalizeNativeState(raw?: string): ConnectionState {
@@ -43,10 +44,12 @@ function normalizeNativeState(raw?: string): ConnectionState {
 
 export function nativeConnectionDetail(status: {
   state?: string; alive?: boolean; attempt?: number; maxAttempts?: number; reason?: string | null;
-  diagnostic?: unknown; code?: unknown;
+  diagnostic?: unknown; code?: unknown; memoryMigration?: unknown;
 }): ConnectionDetail {
+  const state = status.alive === true ? "open" : normalizeNativeState(status.state);
   return {
-    state: status.alive === true ? "open" : normalizeNativeState(status.state),
+    state,
+    ...(status.memoryMigration === true && (state === "connecting" || state === "restarting") && { memoryMigration: true }),
     attempt: status.attempt, maxAttempts: status.maxAttempts, reason: status.reason ?? null,
     diagnostic: normalizeEngineDiagnostic(status.diagnostic),
     exitCode: typeof status.code === "number" && Number.isSafeInteger(status.code) ? status.code : undefined
@@ -206,14 +209,7 @@ class DaemonRpcClient {
       const offEvent = await listen<Record<string, unknown>>("daemon-event", (ev) => {
         for (const listener of this.eventListeners) listener(ev.payload);
       });
-      const offState = await listen<{
-        state?: string;
-        attempt?: number;
-        maxAttempts?: number;
-        reason?: string | null;
-        diagnostic?: unknown;
-        code?: unknown;
-      }>("daemon-state", (ev) => {
+      const offState = await listen<Parameters<typeof nativeConnectionDetail>[0]>("daemon-state", (ev) => {
         const p = ev.payload;
         if (!p?.state || p.state === "timeout") return;
         liveStatusReceived = true;

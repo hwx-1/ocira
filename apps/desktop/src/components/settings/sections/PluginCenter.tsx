@@ -1,7 +1,7 @@
 import { usePluginConfirmation } from "./PluginConfirmation";
 import { NpmInstallForm } from "./NpmInstallForm";
 import {
-  type PluginRpcRequest, decidePluginPermission, permissionText, highRiskPermissions, installLocalPlugin, installedRecord,
+  type PluginRpcRequest, pluginOriginLabel, pluginRelease, decidePluginPermission, permissionText, highRiskPermissions, installLocalPlugin, installedRecord,
   legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation
 } from "./plugin-actions";
 export * from "./plugin-actions";
@@ -154,7 +154,7 @@ export function PluginCenter() {
   }, [connected, load]);
 
   const visible = useMemo(() => data.plugins.filter((plugin) => {
-    if (query && !`${plugin.name} ${plugin.manifestId} ${plugin.description} ${plugin.source.root ?? ""}`.toLowerCase().includes(query.toLowerCase())) return false;
+    if (query && !`${plugin.name} ${plugin.manifestId} ${plugin.description} ${plugin.source.root ?? ""} ${pluginOriginLabel(plugin.source)}`.toLowerCase().includes(query.toLowerCase())) return false;
     if (filter === "attention") return plugin.runtimeState?.status === "error" || !!plugin.runtimeState?.lastError ||
       !plugin.trusted || ["incompatible", "partial"].includes(plugin.compatibility.status) || plugin.diagnostics.some(d => d.severity !== "info");
     if (filter === "skill") return plugin.manifest.kinds.includes("skill");
@@ -309,7 +309,7 @@ export function PluginCenter() {
                     <span className="truncate">{plugin.name}</span>
                     <span className="max-w-[48%] truncate rounded bg-subtle px-1 py-0.5 text-[9px] text-fg-muted">{plugin.manifest.kinds.map((k) => KIND_LABEL[k] ?? k).join("/")}</span>
                   </span>
-                  <span className="mt-0.5 block truncate text-[10.5px] text-fg-faint">{plugin.source.root ?? plugin.source.packageName ?? plugin.id}</span>
+                  <span className="mt-0.5 block truncate text-[10.5px] text-fg-faint">{pluginOriginLabel(plugin.source) || (plugin.source.root ?? plugin.source.packageName ?? plugin.id)}</span>
                   {plugin.projectPath && !plugin.trusted && <span className="mt-1 flex items-center gap-1 text-[10px] text-amber"><AlertTriangle size={10} />{t("plugins.untrusted")}</span>}
                   {plugin.compatibility.status === "incompatible" && <span className="mt-1 block text-[10px] text-red">{t("plugins.incompatible")}</span>}
                 </span>
@@ -327,7 +327,7 @@ export function PluginCenter() {
         <div className="settings-panel">
           <div className="mb-2 flex items-start justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-fg">{selected.name} <span className="text-[10px] font-normal text-fg-faint">v{selected.version}</span></div>
+              <div className="text-sm font-semibold text-fg">{selected.name} <span className="break-all text-[10px] font-normal text-fg-faint">{pluginRelease(selected)}</span></div>
               <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">{selected.description || t("plugins.noDescription")}</div>
             </div>
             <PluginStatusBadge plugin={selected} />
@@ -335,7 +335,13 @@ export function PluginCenter() {
           <PluginRuntimeError plugin={selected} />
           {selected.runtimeState?.toolIds?.map(id => <code className="block select-text break-all text-xs" key={id}>{id}</code>)}
 
-          <Row label={t("plugins.source")} desc={selected.source.root ?? selected.source.url ?? selected.source.packageName} />
+          <Row label={t("plugins.source")} desc={pluginOriginLabel(selected.source) || (selected.source.root ?? selected.source.url ?? selected.source.packageName)} />
+          {selected.source.origin && (
+            <div className="select-text space-y-1 break-all text-[11px] text-fg-muted">
+              <div>{selected.source.root}</div>
+              <code>{selected.source.origin.integrity}</code>
+            </div>
+          )}
           {selected.projectPath && (
             <Row label={t("plugins.projectTrust")} desc={selected.projectPath}>
               {selected.trusted ? <ShieldCheck size={15} className="text-green" /> : (

@@ -18,7 +18,7 @@ import {
   type CloudUserProfile
 } from "@myagent/protocol-sdk";
 import { relayConfig } from "../config.js";
-import type { RelayDb } from "../db/index.js";
+import type { RelayDb, RelayQuery } from "../db/index.js";
 import { sendVerificationEmail } from "../email/mailer.js";
 import { sendVerificationSms, SmsNotConfiguredError } from "../sms/sender.js";
 import {
@@ -355,26 +355,35 @@ export class AccountService {
   /** 旋转式刷新：旧 refreshToken 即刻作废；检测到已作废 token 被重放时吊销该用户全部会话 */
   public async refresh(rawRefreshToken: string): Promise<CloudSession> {
     const tokenHash = sha256(rawRefreshToken);
-    const rows = await this.db.query<SessionRow>("SELECT * FROM auth_sessions WHERE token_hash = $1", [tokenHash]);
-    const session = rows[0];
-    if (!session) {
-      throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话不存在，请重新登录");
-    }
-    if (session.revoked) {
-      // 旋转后的旧 token 再次出现 = 凭证泄露重放，全端下线保护
-      await this.db.query("UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1", [session.user_id]);
-      throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "检测到会话重放，已吊销全部会话，请重新登录");
-    }
-    if (Number(session.expires_at) <= Date.now()) {
-      throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话已过期，请重新登录");
-    }
-    const user = await this.mustFindUserById(session.user_id);
-    const next = await this.issueSession(user, session.device_name);
-    await this.db.query("UPDATE auth_sessions SET revoked = TRUE, replaced_by = $1 WHERE token_hash = $2", [
-      sha256(next.refreshToken),
-      tokenHash
-    ]);
-    return next;
+    const result = await this.db.transaction(async tx => {
+      // Serialize rotations per owner before locking any of their sessions.
+      // A replay can revoke all sessions, including the just-issued successor.
+      const [user] = await tx.query<UserRow>(
+        "SELECT * FROM users WHERE id = (SELECT user_id FROM auth_sessions WHERE token_hash = $1) FOR UPDATE",
+        [tokenHash]
+      );
+      if (!user) throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话不存在，请重新登录");
+      const [session] = await tx.query<SessionRow>(
+        "SELECT * FROM auth_sessions WHERE user_id = $1 AND token_hash = $2 FOR UPDATE",
+        [user.id, tokenHash]
+      );
+      if (!session) throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话不存在，请重新登录");
+      if (session.revoked) {
+        // Throwing inside the transaction would undo the revocation.
+        await tx.query("UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1", [user.id]);
+        return null;
+      }
+      if (Number(session.expires_at) <= Date.now()) {
+        throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话已过期，请重新登录");
+      }
+      if (user.status !== "active") throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 403, "账号已被禁用");
+      const next = await this.issueSession(user, session.device_name, tx);
+      await tx.query("UPDATE auth_sessions SET revoked = TRUE, replaced_by = $1 WHERE token_hash = $2",
+        [sha256(next.refreshToken), tokenHash]);
+      return next;
+    });
+    if (!result) throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "检测到会话重放，已吊销全部会话，请重新登录");
+    return result;
   }
 
   public async logout(rawRefreshToken: string): Promise<{ revoked: boolean }> {
@@ -389,11 +398,11 @@ export class AccountService {
     return toProfile(await this.mustFindUserById(userId));
   }
 
-  private async issueSession(user: UserRow, deviceName: string): Promise<CloudSession> {
+  private async issueSession(user: UserRow, deviceName: string, db: RelayQuery = this.db): Promise<CloudSession> {
     const refreshToken = randomToken(32);
     const now = Date.now();
     const refreshExpiresAt = now + relayConfig.refreshTokenTtlMs;
-    await this.db.query(
+    await db.query(
       "INSERT INTO auth_sessions (token_hash, user_id, device_name, expires_at, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $5)",
       [sha256(refreshToken), user.id, deviceName, refreshExpiresAt, now]
     );

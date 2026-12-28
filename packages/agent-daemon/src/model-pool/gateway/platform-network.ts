@@ -1,21 +1,8 @@
-import { macSystemProxy } from "../../system/https-proxy.js";
+import { hostFetch } from "../../system/host-http.js";
 export { macProxyForSite } from "../../system/https-proxy.js";
 
-/** Bun does not inherit the macOS network service proxy. Retry only DNS failures,
- * before any request was delivered. HTTP failures and timeouts must never replay a charge. */
-export async function platformFetch(url: string, init: RequestInit): Promise<Response> {
-  try {
-    return await fetch(url, init);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (process.platform !== "darwin" || !process.versions.bun || init.signal?.aborted ||
-        (code !== "ENOTFOUND" && code !== "EAI_AGAIN") ||
-        process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy ||
-        process.env.NO_PROXY || process.env.no_proxy) throw error;
-    const proxy = await macSystemProxy(url);
-    if (!proxy || init.signal?.aborted) throw error;
-    return fetch(url, { ...init, proxy } as RequestInit);
-  }
+export function platformFetch(url: string, init: RequestInit): Promise<Response> {
+  return hostFetch(url, { ...init, redirect: "error" });
 }
 
 /** Only catalog/profile GETs are replayable. In particular never retry a chat or an OAuth code exchange. */

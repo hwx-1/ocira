@@ -53,6 +53,8 @@ import { GitRpc } from "../rpc/git.js";
 
 /** One graph per daemon. Constructors wire dependencies, start() binds process services. */
 export class DaemonRuntime {
+  private readonly account: AccountRpc;
+  private stopAccount?: () => void;
   readonly tasks: TaskRuntime;
   readonly events: DaemonEvents;
   readonly computer: ComputerRpc;
@@ -108,6 +110,7 @@ export class DaemonRuntime {
     this.instructions = new WorkerInstructions(this);
     this.mailbox = new MailboxRpc(this);
     this.tasks = new TaskRuntime(createTaskHost(this));
+    this.account = new AccountRpc(this);
     this.routes = registerRoutes([
       taskRoutes(this),
       new SystemRpc(this).routes,
@@ -139,7 +142,7 @@ export class DaemonRuntime {
       this.workers.routes,
       this.mailbox.routes,
       new FileRpc(this).routes,
-      new AccountRpc(this).routes,
+      this.account.routes,
       new MigrationRpc().routes,
       new RemoteRpc().routes,
       new GitRpc(this).routes
@@ -147,6 +150,7 @@ export class DaemonRuntime {
   }
 
   start() {
+    this.stopAccount = this.account.start();
     this.tasks.plugins.bind();
     this.plugins.start();
     this.terminal.start();
@@ -202,6 +206,7 @@ export class DaemonRuntime {
   }
 
   private readonly shutdown = () => {
+    this.stopAccount?.();
     this.bots.botSync.stop();
     this.memory.summaries?.stop();
     this.tasks.receipts.shutdown();

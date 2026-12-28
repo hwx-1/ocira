@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { TaskModelChoice } from "@myagent/protocol-sdk";
+import type { TaskModelChoice, TurnCollaborationMode } from "@myagent/protocol-sdk";
 import type { TaskTurnIntent } from "../../orchestrator/prompt-intent.js";
 import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
 
@@ -15,10 +15,15 @@ export interface TaskRoundExecution {
   /** Daemon-owned public message boundary, never derived from model output. */
   groupBeforeMessageId?: number;
   groupBoardMode?: boolean;
+  groupRequestId?: number;
   groupStepKind?: import("../groups/plans.js").GroupStepKind;
+  /** Host-bound obligations only. No live execution authority is persisted. */
+  deliveryContract?: import("../../delivery/contract.js").DeliveryContract;
   disableDocumentOutput?: boolean;
   /** Persist the decision made before mixing in memory and history, including across queue recovery. */
   turnIntent?: TaskTurnIntent;
+  /** Explicit Codex-aligned collaboration mode requested for this round. */
+  turnMode?: TurnCollaborationMode;
   expertId?: string;
   attachmentIds: string[];
   modelChoice?: TaskModelChoice;

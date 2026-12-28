@@ -1,4 +1,5 @@
-import type { McpAuditSink, McpServerConfig, McpToolDescriptor, McpClientFactory, McpClient } from "./types.js";
+import { McpExecutionPool } from "./execution-pool.js";
+import type { McpExecutionScope, McpAuditSink, McpServerConfig, McpToolDescriptor, McpClientFactory, McpClient } from "./types.js";
 import { sourceToken, toModelFunctionName } from "./tool-identity.js";
 
 interface ServerEntry {
@@ -10,6 +11,7 @@ interface ServerEntry {
 }
 
 export class McpServerPool {
+  private readonly executions: McpExecutionPool;
   private readonly servers = new Map<string, ServerEntry>();
   private readonly modelNameOwners = new Map<string, string>();
   private readonly byId = new Map<string, McpToolDescriptor>();
@@ -28,7 +30,9 @@ export class McpServerPool {
     private readonly clearGrants: (id: string) => void,
     private readonly onUnexpectedExit: (id: string, error: string) => void,
     private readonly audit?: McpAuditSink
-  ) {}
+  ) {
+    this.executions = new McpExecutionPool(createClient, audit);
+  }
 
   public async startServer(config: McpServerConfig): Promise<McpToolDescriptor[]> {
     const key = config.pluginId;
@@ -42,6 +46,7 @@ export class McpServerPool {
     const client = this.createClient(config, (code, signal, stderr) => {
       const current = this.servers.get(key);
       if (!current || current.client !== client || current.status === "stopped") return;
+      this.executions.stop(key);
       this.release(current);
       current.status = "error";
       this.clearGrants(key);
@@ -93,6 +98,7 @@ export class McpServerPool {
     const entry = this.servers.get(pluginId);
     if (!entry || entry.status === "stopped") return;
     entry.status = "stopped";
+    this.executions.stop(pluginId);
     this.release(entry);
     entry.client.stop();
     this.clearGrants(pluginId);
@@ -121,14 +127,17 @@ export class McpServerPool {
     } : undefined;
   }
 
-  resolve(qualifiedId: string) {
+  resolve(qualifiedId: string, scope?: McpExecutionScope) {
     const tool = this.byId.get(qualifiedId);
     if (!tool) throw new Error(`MCP 工具未启用或已消失: ${qualifiedId}`);
     const entry = this.servers.get(tool.pluginId)!;
     const version = entry.config.pluginVersion ?? "";
     const isCurrent = () => this.servers.get(tool.pluginId) === entry && entry.status === "running"
       && (entry.config.pluginVersion ?? "") === version && entry.config.current?.() !== false;
-    return { tool, client: entry.client, version, isCurrent };
+    const client = entry.config.verifyLaunch || scope
+      ? this.executions.clientFor(entry.config, tool, isCurrent, scope)
+      : entry.client; // already scoped to a private Bot server
+    return { tool, client, version, isCurrent };
   }
 
   public async shutdown(): Promise<void> {

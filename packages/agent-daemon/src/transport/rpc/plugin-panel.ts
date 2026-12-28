@@ -54,7 +54,7 @@ export class PluginPanelRpc {
       const current = await this.services.plugins.change(pluginId, () => {
         if (!this.services.plugins.pluginCenter.get(pluginId).kinds.includes("model-provider")) throw new Error("类型不匹配");
         this.services.plugins.pluginCenter.setEnabled(pluginId, params.enabled === true);
-      });
+      }, params.fingerprint, params.enabled === true ? "review" : "disable");
       if (current.runtimeState?.lastError) throw new Error(current.runtimeState.lastError);
       reply({ ok: true });
     }

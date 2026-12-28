@@ -4,7 +4,7 @@ import path from "node:path";
 import { MEMORY_SUMMARY_CHECKS, type VerificationCandidate as MemoryCandidate, type TaskCheckReceipt } from "@myagent/protocol-sdk";
 import type { DaemonDatabase } from "../db/sqlite.js";
 import type { MemoryRow } from "./storage/records.js";
-import { assertNoSecretInMemory } from "./privacy.js";
+import { reviewedText, LegacyApprovalError } from "./review.js";
 
 const recipes = new Map(Object.keys(MEMORY_SUMMARY_CHECKS).map(recipe => [digest(recipe), recipe]));
 const PENDING_LIMIT = 100;
@@ -44,6 +44,20 @@ export function checkedCommitSha(proof: unknown): string | undefined {
       typeof row.commitSha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(row.commitSha)) return row.commitSha;
 }
 
+/** Validate the current executor receipt both on staging and at review.
+ * A contradictory result for the same normalized recipe vetoes success. */
+function verifiedChecks(raw: string | null | undefined) {
+  if (!raw || raw.length > 128 * 1024) return;
+  try {
+    const proof = JSON.parse(raw);
+    if (proof?.status !== "completed" || proof.evidence !== "executor") return;
+    const checks = knownChecks(proof.checks);
+    const passed = new Set(checks.filter(check => check.passed).map(check => recipeKey(check.recipe)));
+    for (const check of checks) if (!check.passed) passed.delete(recipeKey(check.recipe));
+    return { passed, revision: checkedCommitSha(proof) };
+  } catch { return; }
+}
+
 function safeProject(input: string | undefined): string | undefined {
   if (!input || !path.isAbsolute(input) || input.includes("\0")) return;
   const resolved = path.resolve(input);
@@ -56,7 +70,9 @@ const SELECT = `SELECT c.id, 'project' AS scope, c.project_path AS projectPath, 
   FROM memory_candidates c JOIN projects p ON p.path = c.project_path AND p.created_at = c.project_created_at
   JOIN tasks t ON t.id = c.source_task_id AND t.archived_at IS NULL
   JOIN task_attempts a ON a.id = c.source_attempt_id AND a.task_id = t.id AND a.round = c.source_round AND a.status = 'completed'
-  JOIN task_checkpoints proof ON proof.attempt_id = a.id`;
+  JOIN task_checkpoints proof ON proof.attempt_id=a.id AND proof.task_id=t.id AND proof.round=c.source_round
+  LEFT JOIN task_memory_policy policy ON policy.task_id=t.id
+  WHERE t.workspace_path=c.project_path AND a.instruction_id IS NULL AND COALESCE(policy.contribute,1)=1`;
 type StoredCandidate = Omit<MemoryCandidate, "evidence"> & { recipe: string; taskCreatedAt: number; sourceReceipt: string | null };
 type SourceAccess = (taskId: string, createdAt: number) => boolean;
 
@@ -64,7 +80,7 @@ function view({ recipe, taskCreatedAt: _, sourceReceipt: _receipt, ...row }: Sto
   return { ...row, evidence: { kind: "verification-command", check: recipe } };
 }
 
-type CandidateStore = Pick<DaemonDatabase, "db" | "getTask" | "getProject" | "getTaskRound" | "addMemory" | "attachProjectMemoryProvenance">;
+type CandidateStore = Pick<DaemonDatabase, "db" | "memory" | "getTask" | "getProject" | "getTaskRound" | "addMemory" | "attachProjectMemoryProvenance">;
 
 /** Proposals live apart from memories. Only a real durable task receipt may
  * materialize a fixed recipe, and only a separate owner action can approve it. */
@@ -79,6 +95,18 @@ export class MemoryCandidateStore {
         UNIQUE (owner, project_path, project_created_at, recipe)
       );
       CREATE INDEX IF NOT EXISTS idx_memory_candidates_pending ON memory_candidates(owner, state, created_at DESC, id);
+      CREATE TRIGGER IF NOT EXISTS memory_candidates_global_revoke AFTER UPDATE OF enabled ON memory_policy_state
+        WHEN NEW.enabled=0 AND OLD.enabled=1 BEGIN
+        DELETE FROM memory_candidates WHERE state='pending';
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_candidates_revoke AFTER UPDATE OF contribute ON task_memory_policy
+        WHEN NEW.contribute=0 BEGIN
+        DELETE FROM memory_candidates WHERE source_task_id=NEW.task_id AND state='pending';
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_candidates_disable AFTER INSERT ON task_memory_policy
+        WHEN NEW.contribute=0 BEGIN
+        DELETE FROM memory_candidates WHERE source_task_id=NEW.task_id AND state='pending';
+      END;
       CREATE TRIGGER IF NOT EXISTS memory_candidates_project_removed AFTER DELETE ON projects BEGIN
         DELETE FROM memory_candidates WHERE project_path = OLD.path;
       END;
@@ -98,10 +126,20 @@ export class MemoryCandidateStore {
     const scope = projectPath === undefined ? null : safeProject(projectPath);
     if (scope === undefined) return [];
     return (this.storage.db.prepare(`${SELECT}
-      WHERE c.owner = ? AND c.state = 'pending' AND (? IS NULL OR c.project_path = ?)
+      AND c.owner = ? AND c.state = 'pending' AND (? IS NULL OR c.project_path = ?)
       ORDER BY c.created_at DESC, c.id LIMIT ${PENDING_LIMIT}`)
       .all(owner, scope, scope) as StoredCandidate[])
-      .filter(row => this.mayReadSource(row.sourceTaskId, row.taskCreatedAt)).map(view);
+      .filter(row => this.eligible(row) && row.content === singleCheckContent(row.recipe)).map(view);
+  }
+
+  private eligible(row: StoredCandidate) {
+    if (!this.mayReadSource(row.sourceTaskId, row.taskCreatedAt) || !safeProject(row.projectPath)) return false;
+    const task = this.storage.getTask(row.sourceTaskId);
+    if (!task || task.workspacePath !== row.projectPath || task.groupId || task.botId || task.workerId ||
+        task.parentTaskId || task.untrustedEvent || task.archivedAt || row.sourceRound < 2) return false;
+    const execution = this.storage.getTaskRound(task.id, row.sourceRound);
+    if (!execution || execution.disableDocumentOutput || execution.attachmentIds.length) return false;
+    return Boolean(verifiedChecks(row.sourceReceipt)?.passed.has(row.recipe));
   }
 
   stage(input: { owner: string; taskId: string; round: number; attemptId: string; projectCreatedAt: number; canContribute: () => boolean }): number {
@@ -124,11 +162,8 @@ export class MemoryCandidateStore {
         JOIN task_checkpoints c ON c.attempt_id = a.id AND c.task_id = a.task_id AND c.round = a.round
         WHERE a.id = ? AND a.task_id = ? AND a.round = ? AND a.status = 'completed' AND a.instruction_id IS NULL`)
         .get(input.attemptId, task.id, input.round) as { proof?: string } | undefined;
-      if (!row?.proof || row.proof.length > 128 * 1024) return 0;
-      let proof: { status?: string; evidence?: string; checks?: TaskCheckReceipt[] };
-      try { proof = JSON.parse(row.proof); } catch { return 0; }
-      if (!proof || proof.status !== "completed" || proof.evidence !== "executor" || !Array.isArray(proof.checks)) return 0;
-      const known = knownChecks(proof.checks).filter(check => check.passed).map(check => check.recipe);
+      const known = verifiedChecks(row?.proof)?.passed;
+      if (!known?.size) return 0;
       const insert = this.storage.db.prepare(`INSERT INTO memory_candidates
         (id, owner, project_path, project_created_at, recipe, content, source_task_id, source_round, source_attempt_id, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner, project_path, project_created_at, recipe) DO NOTHING`);
@@ -138,17 +173,14 @@ export class MemoryCandidateStore {
         JOIN tasks t ON t.id = c.source_task_id AND t.archived_at IS NULL
         JOIN task_attempts a ON a.id = c.source_attempt_id AND a.status = 'completed'
         JOIN task_checkpoints proof ON proof.attempt_id = a.id
-        WHERE c.owner = ? AND c.state = 'pending'`).get(input.owner) as { count: number }).count);
-      for (const recipe of new Set(known)) {
+        AND c.owner = ? AND c.state = 'pending'`).get(input.owner) as { count: number }).count);
+      for (const recipe of known) {
         if (slots <= 0) break;
         // Tasks using different package managers may need different recipes;
         // collapse equivalent npm/pnpm "test" vs "run test" executions.
         const normalized = recipeKey(recipe);
         const content = singleCheckContent(normalized);
-        const exists = this.storage.db.prepare(`SELECT 1 FROM memories WHERE scope = 'project' AND project_path = ? AND bot_id IS NULL AND content_key = ?
-          UNION ALL SELECT 1 FROM memory_tombstones WHERE scope = 'project' AND scope_id = ? AND content_key = ? LIMIT 1`)
-          .get(projectPath, memoryTextKey(content), projectPath, memoryTextKey(content));
-        if (exists) continue;
+        if (this.storage.memory.hasProjectContent(projectPath, content)) continue;
         const added = Number(insert.run(`memc_${randomUUID()}`, input.owner, projectPath, project.createdAt, normalized,
           content, task.id, input.round, input.attemptId, Date.now()).changes);
         count += added;
@@ -158,11 +190,12 @@ export class MemoryCandidateStore {
     }).immediate();
   }
 
-  private decide(owner: string, id: string, revision: number, state: "approved" | "rejected") {
+  private decide(owner: string, id: string, revision: number, state: "approved" | "rejected", legacy = false) {
     const pending = this.storage.db.prepare(`${SELECT}
-      WHERE c.id = ? AND c.owner = ? AND c.revision = ? AND c.state = 'pending'`)
+      AND c.id = ? AND c.owner = ? AND c.revision = ? AND c.state = 'pending'`)
       .get(id, owner, revision) as StoredCandidate | undefined;
-    if (!pending || !this.mayReadSource(pending.sourceTaskId, pending.taskCreatedAt)) {
+    if (!pending || !this.eligible(pending)) {
+      if (legacy) throw new LegacyApprovalError("stale");
       throw new Error("这条候选已处理或不再可用，请刷新记忆列表");
     }
     this.storage.db.prepare(`UPDATE memory_candidates SET state = ?, revision = revision + 1, content = '',
@@ -171,25 +204,20 @@ export class MemoryCandidateStore {
     return pending;
   }
 
-  approve(owner: string, id: string, revision: number, input: string, replaces?: { id: string; updatedAt: number }): MemoryRow {
-    const content = input.trim();
-    if (!content || content.length > 500) throw new Error("记忆内容长度须在 1 至 500 字符之间");
-    assertNoSecretInMemory(content);
+  approve(owner: string, id: string, revision: number, input: string, replaces?: { id: string; updatedAt: number }, legacy = false): MemoryRow {
     return this.storage.db.transaction(() => {
-      const pending = this.decide(owner, id, revision, "approved");
-      const key = memoryTextKey(content);
-      if (this.storage.db.prepare("SELECT 1 FROM memories WHERE scope = 'project' AND project_path = ? AND content_key = ?")
-        .get(pending.projectPath, key)) throw new Error("该项目已存在内容相同的记忆");
+      const pending = this.decide(owner, id, revision, "approved", legacy);
+      const content = reviewedText(pending.content, input, legacy);
+      if (pending.content !== singleCheckContent(pending.recipe)) throw new Error("验证证据已变化，请刷新后核对");
+      if (this.storage.memory.hasProjectContent(pending.projectPath, content)) throw new Error("该项目已存在内容相同的记忆");
       const row = this.storage.addMemory({ scope: "project", projectPath: pending.projectPath, content, id: `mem_${randomUUID()}` });
       // Keep user-facing provenance on the accepted memory. Do not make this
       // an automatic record or a rule; explicit manual pinning is separate.
       this.storage.db.prepare("UPDATE memories SET source_task_id = ? WHERE id = ?").run(pending.sourceTaskId, row.id);
-      let verifiedRevision: string | undefined;
-      if (pending.sourceReceipt && pending.sourceReceipt.length <= 128 * 1024) {
-        try { verifiedRevision = checkedCommitSha(JSON.parse(pending.sourceReceipt)); } catch { /* no revision evidence */ }
-      }
+      const edited = content !== pending.content;
+      const verifiedRevision = !edited && verifiedChecks(pending.sourceReceipt)?.revision;
       return this.storage.attachProjectMemoryProvenance(row.id, owner, {
-        historicalCheck: pending.recipe, edited: content !== pending.content,
+        ...(!edited && { historicalCheck: pending.recipe }), edited,
         sources: [{ kind: "task", id: pending.sourceTaskId, turn: pending.sourceRound, completedAt: pending.createdAt,
           ...(verifiedRevision && { verifiedRevision }) }]
       }, replaces);
@@ -202,8 +230,4 @@ export class MemoryCandidateStore {
       return { rejected: true as const };
     }).immediate();
   }
-}
-
-function memoryTextKey(content: string) {
-  return digest(content.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase());
 }

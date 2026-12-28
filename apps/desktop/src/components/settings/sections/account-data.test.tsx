@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_ENGINE_SETTINGS, type BillingOverview, type CloudSession } from "@myagent/protocol-sdk";
+import { DEFAULT_ENGINE_SETTINGS, type BillingOverview, type DesktopCloudAccount } from "@myagent/protocol-sdk";
 import { AccountRequestScope, nextGrantAt } from "./account-data";
 import { AccountSection } from "./AccountSection";
 import { BillingSection } from "./BillingSection";
@@ -9,17 +9,16 @@ import { ConnectionSection } from "./ConnectionSection";
 import { ProfileSection } from "./ProfileSection";
 import { UsageSection } from "./UsageSection";
 import { SettingsProvider, type SettingsContextValue } from "../context";
-import { assertBillingSession } from "../../../lib/cloud-client";
+import { billingScope } from "../../../lib/cloud-client";
 
 vi.mock("./ReplyTimingSummary", () => ({ ReplyTimingSummary: () => null }));
 
-const session: CloudSession = {
+const session: DesktopCloudAccount = {
   user: { id: "a", email: "test@example.test", displayName: "Fixture", emailVerified: true, createdAt: 1 },
-  accessToken: "not-a-real-token", refreshToken: "not-a-real-refresh", accessExpiresAt: 1e12, refreshExpiresAt: 1e12
+  sessionId: "current-login", cloudUrl: "https://relay.example.test"
 };
 
 const relay = "https://relay.example.test";
-const status = { linked: true, cloudUrl: relay, userId: "a" };
 
 const plan = { id: "plan", name: "Fixture plan", priceCents: 0, currency: "CNY", periodDays: 30, periodCredits: 1000, features: [] };
 const day = 86_400_000;
@@ -51,11 +50,10 @@ describe("account and local usage lifecycle", () => {
     expect(next.ticket()()).toBe(true);
   });
 
-  it("never sends an unrelated account or relay token", () => {
-    expect(assertBillingSession(relay + "/", session, { accessToken: "ok", status })).toBe("ok");
-    expect(() => assertBillingSession(relay, session, { accessToken: "secret", status: { ...status, userId: "b" } })).toThrow();
-    expect(() => assertBillingSession("https://other.example.test", session, { accessToken: "secret", status })).toThrow();
-    expect(() => assertBillingSession(relay, session, { accessToken: null, status })).toThrow(/暂时/);
+  it("scopes billing to the current engine login and exact relay, with no bearer credential", () => {
+    expect(billingScope(relay + "/", session)).toEqual({ cloudUrl: relay, sessionId: "current-login", accountId: "a" });
+    expect(() => billingScope("https://other.example.test", session)).toThrow();
+    expect(() => billingScope(relay, { ...session, sessionId: "" })).toThrow();
   });
 
   it("does not claim a future grant when the plan expires first or has no grant", () => {

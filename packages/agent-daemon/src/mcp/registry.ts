@@ -1,6 +1,6 @@
 import { McpHttpClient } from "./http-client.js";
 import { McpStdioClient } from "./client.js";
-import type { McpApprovalHandler, McpAuditSink, McpServerConfig, McpToolEventSink, McpClientFactory, McpCallContext } from "./types.js";
+import type { McpExecutionScope, McpApprovalHandler, McpAuditSink, McpServerConfig, McpToolEventSink, McpClientFactory, McpCallContext } from "./types.js";
 import { ToolGrants } from "./grants.js";
 import { McpServerPool } from "./server-pool.js";
 import { McpToolInvoker } from "./invocation.js";
@@ -24,9 +24,9 @@ export class McpManager {
     this.invoker = new McpToolInvoker(this.servers, grants, approve, audit, emitToolEvent);
   }
 
-  /** Borrow a live connection without reusing grants or changing its owner's approval handler. */
-  scopedCaller(approve: McpApprovalHandler, emit: McpToolEventSink) {
-    const invoker = new McpToolInvoker(this.servers, new ToolGrants(), approve, this.audit, emit);
+  /** Reuse only the registered catalog. The caller owns its grants and execution lifetime. */
+  scopedCaller(approve: McpApprovalHandler, emit: McpToolEventSink, scope?: McpExecutionScope) {
+    const invoker = new McpToolInvoker(this.servers, new ToolGrants(), approve, this.audit, emit, scope);
     return { callTool: invoker.call.bind(invoker) };
   }
 

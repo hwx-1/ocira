@@ -1,4 +1,4 @@
-/* 在 React 和主样式加载前就绘制窗口，原生底色及各面板共用这一组主题变量。 */
+/* Ocira Desktop V2: Warm Alabaster (Light) & Carbon Studio (Dark) native root surfaces. */
 :root {
   --bg-main: #ffffff;
   background-color: var(--bg-main);
@@ -6,6 +6,6 @@
 }
 
 :root[data-theme="dark"] {
-  --bg-main: #18191c;
+  --bg-main: #15181f;
   color-scheme: dark;
 }

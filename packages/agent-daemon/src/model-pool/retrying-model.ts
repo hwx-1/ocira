@@ -6,13 +6,30 @@ type ResponseStream = Awaited<ReturnType<LanguageModelV1["doStream"]>>;
 type Part = ResponseStream["stream"] extends ReadableStream<infer T> ? T : never;
 const IDLE_MS = 300_000;
 
+export type SystemAdmission = { system: string; refreshSystem?: () => string };
+type WirePrompt = Parameters<LanguageModelV1["doStream"]>[0]["prompt"];
+
+/** Revalidate after backoff, just before each physical call. Replace only
+ * the exact host prefix supplied to the SDK, never user/history messages. */
+export function currentWirePrompt(prompt: WirePrompt, admission?: SystemAdmission): WirePrompt {
+  if (!admission?.refreshSystem) return prompt;
+  const fresh = admission.refreshSystem();
+  if (fresh === admission.system) return prompt;
+  const first = prompt[0];
+  if (!admission.system || first?.role !== "system" || !first.content.startsWith(admission.system)) {
+    throw new Error("记忆授权或内容已变化，无法安全更新当前请求");
+  }
+  const content = fresh + first.content.slice(admission.system.length);
+  return content ? [{ ...first, content }, ...prompt.slice(1)] : prompt.slice(1);
+}
+
 /**
  * Retry below the AI SDK's tool executor. Some adapters yield a complete tool call
  * as soon as its JSON parses, well before the HTTP body has finished. Only release
  * those calls once this response is complete. A failed attempt owns no side effects.
  */
 export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener,
-  onReplacement?: (text: string) => void, onBufferedReplay?: () => void): LanguageModelV1 {
+  onReplacement?: (text: string) => void, onBufferedReplay?: () => void, admission?: () => SystemAdmission | undefined): LanguageModelV1 {
   return wrapLanguageModel({
     model,
     middleware: {
@@ -23,7 +40,7 @@ export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener
           trace?.attempt();
           const timeout = AbortSignal.timeout(IDLE_MS);
           try {
-            return await model.doGenerate({ ...params, abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, timeout]) : timeout });
+            return await model.doGenerate({ ...params, prompt: currentWirePrompt(params.prompt, admission?.()), abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, timeout]) : timeout });
           } catch (error) { throw timeout.aborted ? timeout.reason : error; }
         });
       },
@@ -40,7 +57,7 @@ export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener
           const expire = () => idle.abort(new DOMException("模型连接超时", "TimeoutError"));
           const timer = setTimeout(expire, IDLE_MS);
           try {
-            const response = await model.doStream({ ...params, abortSignal: AbortSignal.any([signal, idle.signal]) });
+            const response = await model.doStream({ ...params, prompt: currentWirePrompt(params.prompt, admission?.()), abortSignal: AbortSignal.any([signal, idle.signal]) });
             trace?.relay(response.rawResponse?.headers?.["server-timing"]);
             return { response, idle };
           } catch (error) {

@@ -1,9 +1,10 @@
-import { launchValues } from "../plugin-registry/activation.js";
+import { isDeepStrictEqual } from "node:util";
+import { assertLaunchPermissions, deploymentFingerprint, launchValues } from "../plugin-registry/activation.js";
 import { mcpSection, parseCodexToml } from "../plugin-scanner/mcp.js";
 import { fingerprintPlugin } from "../plugin-scanner/records.js";
 import { mcpEndpoint } from "../mcp/http-client.js";
 import fs from "node:fs";
-import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
+import { reviewedStdioArgs, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { mcpDynamicTool } from "../mcp/dynamic-tool.js";
 import type { McpManager } from "../mcp/registry.js";
 import type { McpServerConfig } from "../mcp/types.js";
@@ -16,7 +17,12 @@ export async function registerMcpTools(
   try {
     const config = mcpConfigFromRecord(record);
     if (!current()) throw new Error("MCP 启动授权已失效");
-    const tools = await mcp.startServer({ ...config, current });
+    const verifyLaunch = () => {
+      if (!current()) throw new Error("MCP 启动授权已失效");
+      assertLaunchPermissions(record);
+      if (!isDeepStrictEqual(config, mcpConfigFromRecord(record))) throw new Error("MCP 启动配置已变化");
+    };
+    const tools = await mcp.startServer({ ...config, current, verifyLaunch });
     if (!current()) throw new Error("MCP 发现期间授权已失效");
     catalog.replace(record.id, tools.map(tool => mcpDynamicTool(mcp, tool, beforeCall)));
   } catch (error) {
@@ -78,8 +84,16 @@ export function mcpConfigFromRecord(record: PluginRecordView): McpServerConfig {
   }
   const keys = launchValues(record, "env.read");
   if (Object.keys(env).some(key => !keys.includes(key))) throw new Error("MCP 环境变量未逐项声明并授权");
-  const managed = metadata.managedNodeMcp === true && metadata.managed === true && metadata.sourceType === "npm" &&
-    typeof metadata.contentDigest === "string" && command === "node" && args.length === 1 && args[0] === record.manifest.entry;
+  const managed = metadata.managedNodeMcp === true;
+  if (managed) {
+    const entry = record.manifest.entry;
+    if (!entry || !record.source.root || metadata.managed !== true || metadata.sourceType !== "npm" ||
+        typeof metadata.contentDigest !== "string" || command !== "node" || args[0] !== entry ||
+        Object.keys(env).length || typeof metadata.configPath === "string" ||
+        record.fingerprint !== deploymentFingerprint(record.source.root, metadata.contentDigest, entry, reviewedStdioArgs(args.slice(1)), record.source.origin)) {
+      throw new Error("受管 MCP 启动配置与授权指纹不符，请重新安装并授权");
+    }
+  }
   return {
     ...(managed ? { managedNodeRoot: record.source.root } : {}),
     pluginId: record.id,

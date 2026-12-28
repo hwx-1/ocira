@@ -21,23 +21,37 @@ export function renderMemoryBlocks(blocks: readonly MemoryBlock[]): string {
   ].join("\n");
 }
 
+/** Independent of the shared spare capacity for optional Skills. */
+export function memoryAllowance(window: number) {
+  if (!Number.isSafeInteger(window) || window <= 0) return { tokens: 0, records: 0 };
+  if (window >= 128_000) return { tokens: 3072, records: 12 };
+  if (window >= 64_000) return { tokens: 2048, records: 10 };
+  if (window >= 32_000) return { tokens: 1536, records: 8 };
+  if (window >= 16_000) return { tokens: 768, records: 6 };
+  return { tokens: Math.min(384, Math.floor(window * 0.048)), records: 4 };
+}
+
 /** At most three scopes of eight records. Share one data envelope, reserve
  * conflict notices and give each scope a chance before taking its next record. */
-export function fitMemoryBlocks(blocks: readonly MemoryBlock[], fits: (text: string) => boolean) {
+export function fitMemoryBlocks(blocks: readonly MemoryBlock[], fits: (text: string) => boolean, maxRecords = Infinity) {
   const full = renderMemoryBlocks(blocks);
-  if (full && fits(full)) return { text: full, included: blocks.length };
+  const total = blocks.reduce((n, b) => n + b.records.length, 0);
+  if (full && total <= maxRecords && fits(full)) return { text: full, included: blocks.length, records: total };
 
   const selected = blocks.map(block => ({ ...block, records: [] as string[] }));
   const render = () => renderMemoryBlocks(selected);
-  if (selected.some(block => block.notice) && !fits(render())) return { text: "", included: 0 };
+  if (selected.some(block => block.notice) && !fits(render())) return { text: "", included: 0, records: 0 };
+  let count = 0;
   const rounds = Math.max(0, ...blocks.map(block => block.records.length));
   for (let rank = 0; rank < rounds; rank++) {
     for (const [i, block] of blocks.entries()) {
+      if (count >= maxRecords) break;
       if (rank >= block.records.length) continue;
       const records = selected[i].records;
       records.push(block.records[rank]);
       if (!fits(render())) records.pop();
+      else count++;
     }
   }
-  return { text: render(), included: selected.filter(block => block.notice || block.records.length).length };
+  return { text: render(), records: count, included: selected.filter(block => block.notice || block.records.length).length };
 }

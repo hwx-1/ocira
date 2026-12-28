@@ -123,7 +123,7 @@ export class MemorySummaries {
     return listCandidates(this.context, projectPath, candidateId);
   }
 
-  decide(id: string, revision: number, edited?: string, replaces?: { id: string; updatedAt: number }) {
-    return decideCandidate(this.context, id, revision, edited, replaces);
+  decide(id: string, revision: number, edited?: string, replaces?: { id: string; updatedAt: number }, legacy = false) {
+    return decideCandidate(this.context, id, revision, edited, replaces, legacy);
   }
 }

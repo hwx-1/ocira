@@ -2,7 +2,7 @@ import type { GroupStepKind } from "./plans.js";
 import type { GroupBoardTaskProgress, GroupBoardTaskStatus } from "@myagent/protocol-sdk";
 
 export const GROUP_BOARD_TASK_SELECT =
-  "SELECT id, group_id as groupId, title, instruction, publisher, status, plan_source as planSource, plan_kind as planKind, plan_dependencies as planDependencies, prerequisite_id as prerequisiteId, assignee_bot_id as assigneeBotId, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
+  "SELECT id, group_id as groupId, title, instruction, publisher, status, plan_source as planSource, plan_kind as planKind, plan_contract as planContract, plan_dependencies as planDependencies, prerequisite_id as prerequisiteId, assignee_bot_id as assigneeBotId, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
 
 export interface GroupBoardTaskRow {
   id: string;
@@ -14,6 +14,7 @@ export interface GroupBoardTaskRow {
   status: GroupBoardTaskStatus;
   planSourceId?: number;
   planKind?: GroupStepKind;
+  deliveryContract?: import("../../delivery/contract.js").DeliveryContract;
   dependencyIds?: string[];
   prerequisiteId: string | null;
   assigneeBotId: string | null;
@@ -28,7 +29,7 @@ export interface GroupBoardTaskRow {
   completedAt: number | null;
 }
 
-export type GroupBoardTaskRaw = Omit<GroupBoardTaskRow, "progress"> & { progress: string; planSource?: string; planDependencies?: string };
+export type GroupBoardTaskRaw = Omit<GroupBoardTaskRow, "progress"> & { progress: string; planSource?: string; planDependencies?: string; planContract?: string };
 
 export function parseGroupBoardTask(row: GroupBoardTaskRaw): GroupBoardTaskRow {
   let progress: GroupBoardTaskProgress[] = [];
@@ -38,6 +39,10 @@ export function parseGroupBoardTask(row: GroupBoardTaskRaw): GroupBoardTaskRow {
   } catch {
     progress = [];
   }
-  const { planSource, planKind, planDependencies, ...rest } = row;
-  return { ...rest, progress, ...(planSource ? { planSourceId: Number(planSource), planKind: planKind ?? "general", dependencyIds: JSON.parse(planDependencies || "[]") as string[] } : {}) };
+  const { planSource, planKind, planDependencies, planContract, ...rest } = row;
+  return { ...rest, progress, ...(planSource ? {
+    planSourceId: Number(planSource), planKind: planKind ?? "general",
+    dependencyIds: JSON.parse(planDependencies || "[]") as string[],
+    ...(planContract && { deliveryContract: JSON.parse(planContract) })
+  } : {}) };
 }

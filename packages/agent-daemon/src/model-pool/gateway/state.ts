@@ -11,6 +11,7 @@ export class ModelPoolState {
   cloudModels = new Map<string, OfficialModelEntry>();
   cloudRefresh?: Promise<void>;
   cloudRefreshAfter = 0;
+  cloudOwner?: string;
   readonly summaries = new ContextSummaryCache();
   readonly contextIds = new WeakMap<object, string>();
   // A node owns one message array across SDK steps. Reuse its adapter so the next

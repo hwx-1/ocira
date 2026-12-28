@@ -4,6 +4,8 @@ export * from "./expert.js";
 export * from "./dag.js";
 export * from "./rpc.js";
 export * from "./memory-insights.js";
+export * from "./memory.js";
+export * from "./memory-contracts.js";
 export * from "./task-replay.js";
 export * from "./auth.js";
 export * from "./billing.js";

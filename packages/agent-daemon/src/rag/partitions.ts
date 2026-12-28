@@ -17,7 +17,10 @@ export function combine(points: readonly Cluster[]): Cluster {
   return { sum, size };
 }
 
-export function affinity(query: Float32Array, cluster: Cluster): number {
+/** Rank routes, never documents. For unit vectors, 1 - |mean|² measures
+ * dispersion. Allow a mixed cluster some angular slack, strongest away
+ * from the query axis. This estimate cannot change the cosine cutoff. */
+export function routingScore(query: Float32Array, cluster: Cluster): number {
   let dot = 0;
   let norm = 0;
   const value = cluster.sum;
@@ -25,7 +28,10 @@ export function affinity(query: Float32Array, cluster: Cluster): number {
     dot += query[i] * value[i];
     norm += value[i] * value[i];
   }
-  return norm > 0 ? dot / Math.sqrt(norm) : 0;
+  if (!norm) return 0;
+  const cosine = dot / Math.sqrt(norm);
+  const variance = Math.max(0, 1 - norm / (cluster.size * cluster.size));
+  return cosine + 0.2 * Math.sqrt(variance * Math.max(0, 1 - cosine * cosine));
 }
 
 export const direction = (point: Cluster) => normalize(point.sum.slice()) ?? point.sum;
@@ -39,7 +45,12 @@ export function dot(a: Float32Array, b: Float32Array) {
 /** Deterministic bisecting spherical k-means. Split only one overflowing
  * page. Internal pages retain minimum fanout. Identical points split evenly. */
 export function bisect<T extends Cluster>(points: readonly T[], leaf: boolean): [T[], T[]] {
-  const axes = points.map(point => leaf ? point.sum : direction(point));
+  return divide(points, leaf);
+}
+
+function divide<T extends Cluster>(points: readonly T[], leaf: boolean,
+  centers?: ReadonlyMap<T, Float32Array>): [T[], T[]] {
+  const axes = points.map(point => leaf ? point.sum : centers?.get(point) ?? direction(point));
   const farthest = (from: Float32Array) => {
     let least = Infinity;
     let selected = axes[0];
@@ -74,6 +85,41 @@ export function bisect<T extends Cluster>(points: readonly T[], leaf: boolean): 
 }
 
 export function partition<T extends Cluster>(items: T[], leaf: boolean): T[][] {
-  if (items.length <= (leaf ? LEAF_SIZE : FANOUT)) return [items];
-  return bisect(items, leaf).flatMap(group => partition(group, leaf));
+  const limit = leaf ? LEAF_SIZE : FANOUT;
+  if (items.length <= limit) return [items];
+  // Each split reuses the same children. Normalize internal sums once per
+  // level and keep their unmodified, size-weighted sums for the next one.
+  // Leaf members already carry unit vectors and need no cache.
+  const centers = leaf ? undefined : new Map(items.map(point => [point, direction(point)]));
+  const result: T[][] = [];
+  function split(group: T[]) {
+    if (group.length <= limit) { result.push(group); return; }
+    const [left, right] = divide(group, leaf, centers);
+    split(left);
+    split(right);
+  }
+  split(items);
+  return result;
+}
+
+/** Learn a bounded binary routing tree from the first page. Every following
+ * page uses the same planes. This keeps similar points in one run even if
+ * they occur very far apart in the input, without comparing every centroid. */
+export function trainRouter(sample: Cluster[], maxDepth = 10) {
+  type Route = { cell: number } | { plane: Float32Array; left: Route; right: Route };
+  let cells = 0;
+  function train(items: Cluster[], depth: number): Route {
+    if (depth >= maxDepth || items.length < 12) return { cell: cells++ };
+    const [left, right] = bisect(items, true);
+    const plane = direction(combine(left));
+    const other = direction(combine(right));
+    for (let i = 0; i < plane.length; i++) plane[i] -= other[i];
+    return { plane, left: train(left, depth + 1), right: train(right, depth + 1) };
+  }
+  const root = train(sample, 0);
+  return (point: Cluster) => {
+    let node = root;
+    while ("plane" in node) node = dot(node.plane, point.sum) > 0 ? node.left : node.right;
+    return node.cell;
+  };
 }

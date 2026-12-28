@@ -19,6 +19,9 @@ export interface McpServerConfig {
   pluginVersion?: string;
   /** Host-only live grant check. Never serialized into plugin IPC. */
   current?: () => boolean;
+  /** Registered plugins use a discovery-only client. Recheck the reviewed
+   * deployment and launch grants before each private execution client. */
+  verifyLaunch?: () => void;
 }
 
 export interface McpToolDefinition {
@@ -80,6 +83,12 @@ export type McpToolEventSink = (event: ToolTrace & {
 }) => void;
 
 export type McpInputSchema = z.ZodTypeAny;
+
+/** Issued by the host for one attempt or chat turn, never from model input. */
+export interface McpExecutionScope {
+  lifetime: AbortSignal;
+  check: () => void;
+}
 
 export interface McpCallContext extends ToolTrace {
   taskId?: string;

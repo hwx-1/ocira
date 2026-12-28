@@ -1,14 +1,106 @@
 // The engine's stderr can contain arbitrary text, including local paths and
 // credentials. Keep only a strictly typed, bounded projection in host logs.
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
-pub fn startup_log(line: &str) -> Option<String> {
+pub const READY_IDLE: Duration = Duration::from_secs(25);
+
+#[derive(Debug, PartialEq)]
+pub enum Signal {
+    DatabaseBegin,
+    MemoryProgress(u32),
+    DatabaseEnd,
+    Other,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Probe {
+    Wait,
+    Ping(Duration),
+    Timeout,
+}
+
+#[derive(Default, PartialEq)]
+enum DatabasePhase {
+    #[default]
+    Pending,
+    Running,
+    Finished,
+}
+
+/// Scoped to one child. Only advancing SQLite checkpoints inside the database
+/// startup phase count. Ignore child timestamps when enforcing the idle limit.
+#[derive(Default)]
+pub struct Readiness {
+    database: DatabasePhase,
+    checkpoint: u32,
+    last_progress: Option<Instant>,
+}
+
+impl Readiness {
+    pub fn migrating(&self) -> bool {
+        self.database == DatabasePhase::Running && self.checkpoint > 0
+    }
+
+    pub fn observe(&mut self, signal: Signal, now: Instant) -> bool {
+        let previous = self.migrating();
+        match signal {
+            Signal::DatabaseBegin if self.database == DatabasePhase::Pending => {
+                self.database = DatabasePhase::Running;
+            }
+            Signal::MemoryProgress(n)
+                if self.database == DatabasePhase::Running && n > self.checkpoint =>
+            {
+                self.checkpoint = n;
+                self.last_progress = Some(now);
+            }
+            Signal::DatabaseEnd if self.database == DatabasePhase::Running => {
+                self.database = DatabasePhase::Finished;
+                if previous {
+                    self.last_progress = Some(now);
+                }
+            }
+            _ => {}
+        }
+        previous != self.migrating()
+    }
+
+    pub fn probe(&self, started: Instant, now: Instant) -> Probe {
+        let idle = now.saturating_duration_since(self.last_progress.unwrap_or(started));
+        let remaining = READY_IDLE.saturating_sub(idle);
+        let ping = Duration::from_secs(2);
+        if remaining.is_zero() {
+            Probe::Timeout
+        } else if self.migrating() && remaining > ping {
+            // Stdio is attached only after migration. Avoid filling stdin
+            // with expired requests. Still probe if the last signal was lost.
+            Probe::Wait
+        } else {
+            Probe::Ping(remaining.min(ping))
+        }
+    }
+}
+
+pub fn startup_log(line: &str) -> Option<(String, Signal)> {
     let raw = line.strip_prefix("OCIRA_STARTUP ")?;
     if raw.len() > 512 {
         return None;
     }
     let record = serde_json::from_str::<Value>(raw).ok()?;
     let stage = record.get("stage")?.as_str()?;
+    let tool = record.get("tool")?.as_str()?;
+    let phase = record.get("phase")?.as_str()?;
+    let elapsed = record.get("elapsedMs")?.as_u64()?;
+    if (stage, tool, phase) == ("startup.memory", "sqlite", "progress") {
+        let checkpoint = u32::try_from(record.get("checkpoint")?.as_u64()?).ok()?;
+        if checkpoint == 0 {
+            return None;
+        }
+        return Some((
+            format!("stage={stage} tool={tool} phase={phase} elapsedMs={elapsed}"),
+            Signal::MemoryProgress(checkpoint),
+        ));
+    }
     if !matches!(
         stage,
         "startup.config"
@@ -31,18 +123,15 @@ pub fn startup_log(line: &str) -> Option<String> {
     ) {
         return None;
     }
-    let tool = record.get("tool")?.as_str()?;
     if !matches!(
         tool,
         "fs" | "sqlite" | "daemon" | "whoami" | "icacls" | "chmod"
     ) {
         return None;
     }
-    let phase = record.get("phase")?.as_str()?;
     if !matches!(phase, "begin" | "ok" | "failed") {
         return None;
     }
-    let elapsed = record.get("elapsedMs")?.as_u64()?;
     let mut result = format!("stage={stage} tool={tool} phase={phase} elapsedMs={elapsed}");
     if phase == "failed" {
         let category = record.get("category")?.as_str()?;
@@ -76,7 +165,12 @@ pub fn startup_log(line: &str) -> Option<String> {
             }
         }
     }
-    Some(result)
+    let signal = match (stage, tool, phase) {
+        ("startup.database", "sqlite", "begin") => Signal::DatabaseBegin,
+        ("startup.database", "sqlite", "ok" | "failed") => Signal::DatabaseEnd,
+        _ => Signal::Other,
+    };
+    Some((result, signal))
 }
 
 pub fn lock_marker(line: &str) -> Option<&'static str> {
@@ -120,7 +214,8 @@ mod tests {
     #[test]
     fn exports_only_the_allowed_projection() {
         let line = r#"OCIRA_STARTUP {"stage":"backup.settings_copy","tool":"icacls","phase":"failed","elapsedMs":10004,"category":"timeout","system":"timeout","raw":"private/path","sid":"S-1-5-1","exitStatus":5}"#;
-        let safe = startup_log(line).unwrap();
+        let (safe, signal) = startup_log(line).unwrap();
+        assert_eq!(signal, Signal::Other);
         assert_eq!(safe, "stage=backup.settings_copy tool=icacls phase=failed elapsedMs=10004 category=timeout system=timeout exitStatus=5");
         for bad in ["icacls", "backup.settings_copy", "failed", "timeout"] {
             assert!(startup_log(&line.replace(bad, "PRIVATE")).is_none());
@@ -132,6 +227,79 @@ mod tests {
             lock_marker("[Daemon] ENGINE_LOCK_UNAVAILABLE private"),
             Some("lock_unavailable")
         );
+    }
+
+    #[test]
+    fn waits_for_real_migration_work_and_still_requires_a_ping() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut host = Readiness::default();
+        assert!(!host.observe(Signal::MemoryProgress(1), at(20)));
+        assert_eq!(host.probe(start, at(25)), Probe::Timeout);
+        let mut host = Readiness::default();
+        let begin = r#"OCIRA_STARTUP {"stage":"startup.database","tool":"sqlite","phase":"begin","elapsedMs":0}"#;
+        host.observe(startup_log(begin).unwrap().1, start);
+        let line = r#"OCIRA_STARTUP {"stage":"startup.memory","tool":"sqlite","phase":"progress","checkpoint":1,"elapsedMs":999999999,"raw":"PRIVATE"}"#;
+        let (message, signal) = startup_log(line).unwrap();
+        assert!(!message.contains("PRIVATE"));
+        assert!(host.observe(signal, at(10)));
+        for i in 2..=80 {
+            assert_eq!(host.probe(start, at(i * 10)), Probe::Wait);
+            assert!(!host.observe(Signal::MemoryProgress(i as u32), at(i * 10)));
+        }
+        assert!(host.observe(
+            startup_log(&begin.replace("begin", "ok")).unwrap().1,
+            at(805)
+        ));
+        assert!(!host.migrating());
+        assert_eq!(
+            host.probe(start, at(806)),
+            Probe::Ping(Duration::from_secs(2))
+        );
+        assert!(!host.observe(Signal::MemoryProgress(81), at(829)));
+        assert_eq!(host.probe(start, at(830)), Probe::Timeout);
+        for fake in [
+            line.replace("sqlite", "daemon"),
+            line.replace("progress", "ok"),
+            line.replace(":1,", ":0,"),
+            line.replace(":1,", ":4294967296,"),
+            line.replace(":1,", ":\"1\","),
+        ] {
+            assert!(startup_log(&fake).is_none());
+        }
+    }
+
+    #[test]
+    fn stalled_duplicate_or_out_of_order_checkpoints_do_not_renew_the_deadline() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut host = Readiness::default();
+        host.observe(Signal::DatabaseBegin, start);
+        host.observe(Signal::MemoryProgress(5), at(3));
+        host.observe(Signal::Other, at(20));
+        host.observe(Signal::DatabaseBegin, at(21));
+        host.observe(Signal::MemoryProgress(5), at(22));
+        host.observe(Signal::MemoryProgress(4), at(23));
+        assert_eq!(
+            host.probe(start, at(27)),
+            Probe::Ping(Duration::from_secs(1))
+        );
+        assert_eq!(host.probe(start, at(28)), Probe::Timeout);
+        let new_child = Readiness::default();
+        assert!(!new_child.migrating());
+        assert_eq!(new_child.probe(start, at(25)), Probe::Timeout);
+    }
+
+    #[test]
+    fn unrelated_startup_work_cannot_reopen_a_completed_database_phase() {
+        let start = Instant::now();
+        let mut host = Readiness::default();
+        host.observe(Signal::DatabaseBegin, start);
+        host.observe(Signal::DatabaseEnd, start);
+        host.observe(Signal::DatabaseBegin, start + Duration::from_secs(15));
+        host.observe(Signal::MemoryProgress(1), start + Duration::from_secs(16));
+        assert!(!host.migrating());
+        assert_eq!(host.probe(start, start + READY_IDLE), Probe::Timeout);
     }
 
     #[test]

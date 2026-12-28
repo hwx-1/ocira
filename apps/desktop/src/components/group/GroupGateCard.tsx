@@ -4,6 +4,8 @@ import type { DecisionGateOption, DecisionGateStatus, DecisionGateView } from ".
 
 export interface GroupGateCardProps {
   gateId: string;
+  handoff?: boolean;
+  requestText?: string;
   question: string;
   options: DecisionGateOption[];
   /** 来自持久化 gate 列表的最新权威状态（若已决断则优先生效） */
@@ -28,6 +30,8 @@ export interface GroupGateCardProps {
  */
 export function GroupGateCard({
   gateId,
+  handoff = false,
+  requestText,
   question,
   options,
   liveGate,
@@ -76,9 +80,10 @@ export function GroupGateCard({
         ) : (
           <CheckCircle2 size={13} className="shrink-0 text-green" />
         )}
-        <span className="font-medium text-fg">决策门已{isRejected ? "驳回" : "拍板"}</span>
+        <span className="font-medium text-fg">{handoff ? (isRejected ? "已取消转交" : "文件转交已启动") :
+          (isRejected ? "决策门已驳回" : "决策门已拍板")}</span>
         <span className="min-w-0 flex-1 truncate">{question}</span>
-        {chosen && (
+        {chosen && !handoff && (
           <span className="shrink-0 rounded-full bg-active px-2 py-0.5 text-[11px] font-medium text-fg">
             {chosen.key}. {chosen.label}
           </span>
@@ -105,14 +110,20 @@ export function GroupGateCard({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-faint">
-            <span className="font-semibold text-amber">决策门 · 等待拍板</span>
+            <span className="font-semibold text-amber">{handoff ? "文件转交 · 等待桌面确认" : "决策门 · 等待拍板"}</span>
             {authorName && <span>发起方：{authorName}</span>}
           </div>
-          <p className="m-0 mt-1 text-[13px] font-medium leading-[1.55] text-fg">{question}</p>
+          <p className="m-0 mt-1 whitespace-pre-wrap break-words text-[13px] font-medium leading-[1.55] text-fg">{question}</p>
+          {handoff && requestText && (
+            <details className="mt-2 text-xs text-fg-muted">
+              <summary className="cursor-pointer">查看成员提交的工作要求</summary>
+              <p className="my-2 max-h-48 overflow-auto whitespace-pre-wrap break-words" dir="auto">{requestText}</p>
+            </details>
+          )}
         </div>
       </div>
 
-      {effectiveOptions.length > 0 && (
+      {!handoff && effectiveOptions.length > 0 && (
         <div className="gc-options mt-3 grid gap-2">
           {effectiveOptions.map((opt) => {
             const active = selectedKey === opt.key;
@@ -149,30 +160,30 @@ export function GroupGateCard({
       )}
 
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
-        <input
+        {!handoff && <input
           type="text"
           className="oc-field min-w-[160px] flex-1 rounded-lg px-2.5 py-1.5 text-[12px] text-fg"
           placeholder="可选：补充拍板说明或约束条件…"
           value={note}
           disabled={busy || disabled}
           onChange={(e) => setNote(e.target.value)}
-        />
+        />}
         <button
           type="button"
           className="oc-button oc-button--compact oc-button--subtle px-2.5 py-1.5 text-[11.5px] text-red hover:bg-red-bg/50"
           disabled={busy || disabled}
           onClick={() => void submit("rejected")}
         >
-          驳回调整
+          {handoff ? "取消转交" : "驳回调整"}
         </button>
         <button
           type="button"
           className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1.5 text-[11.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-          disabled={busy || disabled}
+          disabled={busy || disabled || (handoff && selectedKey !== "start")}
           onClick={() => void submit("resolved")}
         >
           <Check size={12} />
-          <span>{selectedKey ? `确认方案 ${selectedKey} 并唤醒继续` : "确认并唤醒继续"}</span>
+          <span>{handoff ? "按以上范围启动" : selectedKey ? `确认方案 ${selectedKey} 并唤醒继续` : "确认并唤醒继续"}</span>
         </button>
       </div>
       {error && <p className="m-0 mt-1.5 text-[11.5px] text-red">{error}</p>}

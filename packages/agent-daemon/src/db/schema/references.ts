@@ -7,9 +7,13 @@ export function migrateReferences(db: Database.Database) {
     ["bot_webhook_deliveries", ["content_hash"]],
     ["approvals", ["attempt_id", "file_result"]],
     ["task_checkpoints", ["continuity"]],
+    ["group_members", ["membership_id"]],
+    ["task_attempts", ["group_membership"]],
+    ["group_requests", ["target_membership"]],
+    ["decision_gates", ["source_attempt_id"]],
     ["group_messages", ["request_id", "send_result", "author_id"]],
     ["worker_instructions", ["return_attempt_id", "desktop_owner"]],
-    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind"]]
+    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind", "plan_contract", "delivery_attempt_id"]]
   ] as const) {
     const existing = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     for (const column of columns) {
@@ -17,6 +21,7 @@ export function migrateReferences(db: Database.Database) {
     }
   }
   db.exec(`
+      UPDATE group_members SET membership_id=lower(hex(randomblob(16))) WHERE membership_id IS NULL;
       CREATE INDEX IF NOT EXISTS idx_attempt_approvals ON approvals(attempt_id) WHERE attempt_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_send_request ON group_messages(group_id, request_id) WHERE request_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_return_attempt ON worker_instructions(return_attempt_id) WHERE return_attempt_id IS NOT NULL;

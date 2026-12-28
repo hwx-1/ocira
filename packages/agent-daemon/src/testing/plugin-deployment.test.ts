@@ -14,6 +14,47 @@ const dsh = fixture("dsh/fixtures/supported.mjs");
 const confirm = { confirmSource: true, confirmPermissions: true };
 
 describe("插件部署事务", () => {
+  it("独立技能按声明式内容安装，启用前、文件变化后和禁用后均不向模型提供", async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-skill-"));
+    const daemon = await startIsolatedDaemon({ executable, transport: "stdio" });
+    const sourcePath = path.join(parent, "skill.zip");
+    const archive = new AdmZip();
+    const name = "ocira-verification-skill";
+    const skill = `---\nname: ${name}\ndescription: test only\n---\nQA skill body`;
+    const list = () => daemon.rpc<{ id: string; name: string }[]>("skills.list", {});
+    try {
+      archive.addFile("SKILL.md", Buffer.from(skill));
+      archive.addFile("package.json", Buffer.from('{"name":"unrelated","scripts":{"prepare":"unused"}}'));
+      archive.writeZip(sourcePath);
+      const result = await daemon.rpc<{ directory: string; scanned: PluginRecordView[] }>("pluginV2.install",
+        { ...confirm, sourceType: "zip", sourcePath });
+      const [record] = result.scanned;
+      const manifest = path.join(result.directory, "SKILL.md");
+      expect(record).toMatchObject({ enabled: false, permissions: [], name, runtime: "declarative",
+        manifestId: name, manifest: { permissions: [], metadata: { skillFile: manifest } } });
+      const identity = { pluginId: record.id, fingerprint: record.fingerprint };
+      const enable = (enabled: boolean) => daemon.rpc("pluginV2.setEnabled", { ...identity, enabled });
+      const read = () => daemon.rpc<{ content: string }>("skills.read", { id: record.id });
+      expect((await list()).some(s => s.id === record.id)).toBe(false);
+      await expect(read()).rejects.toThrow(/未找到/);
+      await enable(true);
+      expect((await list()).find(s => s.id === record.id)?.name).toBe(name);
+      expect((await read()).content).toBe(skill);
+      fs.appendFileSync(manifest, "\nchanged");
+      await expect(read()).rejects.toThrow(/未找到/);
+      await enable(false);
+      await expect(enable(true)).rejects.toThrow(/变化/);
+      fs.writeFileSync(manifest, skill);
+      await expect(read()).rejects.toThrow(/未找到/);
+      await daemon.rpc("pluginV2.uninstall", { ...identity, deleteFiles: true });
+      expect(fs.existsSync(result.directory)).toBe(false);
+      expect(fs.existsSync(sourcePath)).toBe(true);
+    } finally {
+      await daemon.stop();
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  }, 40_000);
+
   it("清单拒绝不覆盖、同版代码变更停机、冷启动恢复、受管卸载", async () => {
     const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-deployment-"));
     const home = path.join(parent, "data");
@@ -21,10 +62,10 @@ describe("插件部署事务", () => {
     fs.mkdirSync(home);
     let daemon = await startIsolatedDaemon({ executable, env });
     const sourcePath = path.join(parent, "示例.zip");
-    const install = (code: string, entry = "main.mjs") => {
+    const install = (code: string, entry = "main.mjs", id = "@scope/example") => {
       const archive = new AdmZip();
       archive.addFile("plugin.json", Buffer.from(JSON.stringify({
-        schemaVersion: 1, id: "@scope/example", name: "Echo", entry, version: "1.0.0",
+        schemaVersion: 1, id, name: "Echo", entry, version: "1.0.0",
         kinds: ["tool"], provides: ["tools"], runtime: "node-child", permissions: []
       })));
       archive.addFile("main.mjs", Buffer.from(code));
@@ -34,10 +75,12 @@ describe("插件部署事务", () => {
     try {
       const first = await install(standard);
       expect(first.scanned).toHaveLength(1);
+      expect(first.scanned[0].source.origin).toMatchObject({ kind: "zip", packageName: "@scope/example" });
+      await expect(install(standard, "main.mjs", "scope__example")).rejects.toThrow(/来源不同/);
       const pluginId = first.scanned[0].id;
       const get = () => daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId });
-      const enable = () => daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId, enabled: true });
-      const running = (await enable()).runtimeState;
+      const enable = (fingerprint: string) => daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true });
+      const running = (await enable(first.scanned[0].fingerprint)).runtimeState;
       expect(running, JSON.stringify(running)).toMatchObject({ status: "running", toolCount: 1 });
       expect(running?.toolIds?.[0]).toMatch(/^plugin:[^:]+:echo$/);
       await expect(install("invalid", "missing.js")).rejects.toThrow(/入口/);
@@ -49,7 +92,7 @@ describe("插件部署事务", () => {
       expect(updated.fingerprint).not.toBe(first.scanned[0].fingerprint);
       expect((await get()).runtimeState).toMatchObject({ status: "disabled", toolCount: 0 });
       await expect(daemon.rpc("pluginV2.setEnabled", { pluginId, enabled: true, fingerprint: first.scanned[0].fingerprint })).rejects.toThrow(/更新/);
-      await enable();
+      await enable(updated.fingerprint);
       await daemon.rpc("pluginV2.scan", { explicitPaths: [path.join(first.directory, "plugin.json")] });
       expect((await get()).fingerprint).toBe(updated.fingerprint);
       for (const committed of [false, true]) {
@@ -73,7 +116,7 @@ describe("插件部署事务", () => {
         expect(fs.readFileSync(path.join(first.directory, "main.mjs"), "utf8")).toEqual(standard + "\n// changed");
         expect(fs.existsSync(stage)).toBe(false);
       }
-      expect(await daemon.rpc("pluginV2.uninstall", { pluginId, deleteFiles: true })).toMatchObject({ filesDeleted: true });
+      expect(await daemon.rpc("pluginV2.uninstall", { pluginId, fingerprint: updated.fingerprint, deleteFiles: true })).toMatchObject({ filesDeleted: true });
       expect(fs.existsSync(first.directory)).toBe(false);
       await expect(get()).rejects.toThrow(/未登记/);
     } finally {
@@ -94,8 +137,8 @@ describe("插件部署事务", () => {
       fs.writeFileSync(path.join(sourcePath, "dsh-plugin.json"), JSON.stringify({
         name: "@scope/demo", entry: "main.mjs", kinds: ["dsh-plugin"], inject: ["tools", "config", "events", "effect"]
       }));
-      const pluginId = (await install()).scanned[0].id;
-      const enable = () => daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId, enabled: true });
+      const { id: pluginId, fingerprint } = (await install()).scanned[0];
+      const enable = () => daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true });
       const running = (await enable()).runtimeState;
       expect(running, JSON.stringify(running)).toMatchObject({ status: "running", toolCount: 1 });
       expect(running?.toolIds?.[0]).toMatch(/^plugin:[^:]+:dsh_echo$/);
@@ -115,9 +158,9 @@ describe("插件部署事务", () => {
       const matches = scan.plugins.filter(p => p.name === "mirror");
       expect(matches).toHaveLength(2);
       expect(JSON.stringify(matches)).not.toContain("never-persist-this-value");
-      const pluginId = matches.find(p => p.projectPath === daemon.workspace)!.id;
-      await daemon.rpc("pluginV2.trustProject", { projectPath: daemon.workspace, pluginIds: [pluginId], confirmed: true, trusted: true });
-      const result = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId, enabled: true, approvePermissions: true });
+      const { id: pluginId, fingerprint } = matches.find(p => p.projectPath === daemon.workspace)!;
+      await daemon.rpc("pluginV2.trustProject", { projectPath: daemon.workspace, pluginIds: [pluginId], fingerprint, confirmed: true, trusted: true });
+      const result = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true, approvePermissions: true });
       expect(result.runtimeState, JSON.stringify(result.runtimeState)).toMatchObject({ status: "running", toolCount: 2 });
       selected.env.FIXTURE_SECRET = "updated";
       fs.writeFileSync(config, JSON.stringify({ projects: { [daemon.workspace]: { mcpServers: { mirror: selected } } } }));
@@ -135,9 +178,9 @@ describe("插件部署事务", () => {
       } }));
       const scan = () => daemon.rpc<{ plugins: PluginRecordView[] }>("pluginV2.scan", { projectPaths: [daemon.workspace] });
       update(["a"]);
-      const pluginId = (await scan()).plugins.find(p => p.name === "stable")!.id;
-      await daemon.rpc("pluginV2.trustProject", { projectPath: daemon.workspace, pluginIds: [pluginId], confirmed: true, trusted: true });
-      await daemon.rpc("pluginV2.setEnabled", { pluginId, enabled: true, approvePermissions: true });
+      const { id: pluginId, fingerprint } = (await scan()).plugins.find(p => p.name === "stable")!;
+      await daemon.rpc("pluginV2.trustProject", { projectPath: daemon.workspace, pluginIds: [pluginId], fingerprint, confirmed: true, trusted: true });
+      await daemon.rpc("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true, approvePermissions: true });
       update(["b"]);
       const stable = (await scan()).plugins.find(p => p.id === pluginId);
       expect(stable?.runtimeState, JSON.stringify(stable?.runtimeState)).toMatchObject({ status: "running" });
@@ -147,10 +190,10 @@ describe("插件部署事务", () => {
       await decide("deny");
       const revoked = await daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId });
       expect(revoked.runtimeState).toMatchObject({ status: "disabled", toolCount: 0 });
-      await expect(daemon.rpc("pluginV2.setEnabled", { pluginId, enabled: true, approvePermissions: true })).rejects.toThrow(/process.spawn/);
+      await expect(daemon.rpc("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true, approvePermissions: true })).rejects.toThrow(/process.spawn/);
       await decide("allow");
       expect((await daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId })).enabled).toBe(false);
-      await daemon.rpc("pluginV2.setEnabled", { pluginId, enabled: true, approvePermissions: true });
+      await daemon.rpc("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true, approvePermissions: true });
       fs.unlinkSync(config);
       expect((await scan()).plugins.some(p => p.id === pluginId)).toBe(false);
       await expect(daemon.rpc("pluginV2.get", { pluginId })).rejects.toThrow(/未登记/);

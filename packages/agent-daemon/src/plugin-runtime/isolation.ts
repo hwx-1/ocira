@@ -20,7 +20,7 @@ export function seatbeltPolicy(executable: string, code: string[], cwd: string) 
     if (/[\x00-\x1f\x7f]/.test(p)) throw new Error("插件路径含控制字符");
     return JSON.stringify(p);
   };
-  const parents = new Set<string>([cwd]);
+  const parents = new Set<string>();
   for (const file of [executable, cwd, ...code]) {
     for (let dir = path.dirname(file); dir !== path.dirname(dir); dir = path.dirname(dir)) parents.add(dir);
   }
@@ -28,6 +28,9 @@ export function seatbeltPolicy(executable: string, code: string[], cwd: string) 
     "(version 1)", "(deny default)",
     `(allow process-exec (literal ${quote(executable)}))`,
     "(allow sysctl-read)",
+    // getcwd(3) needs read access to the private, empty working directory.
+    // Never use a subpath here. No workspace, home or writable mount.
+    `(allow file-read* (literal ${quote(cwd)}))`,
     ...[...parents].map(p => `(allow file-read-metadata (literal ${quote(p)}))`),
     '(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom"))',
     `(allow file-read* file-map-executable (literal ${quote(executable)}) (subpath "/System/Library") (subpath "/usr/lib"))`,

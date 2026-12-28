@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -66,6 +67,12 @@ test("desktop named runs: isolated model call, durable identity, lifecycle, scop
   let closed = 0;
   let failOnce = true;
   const relay = createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/v1/auth/me" && req.headers.authorization === "Bearer test") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        id: "another", email: "fixture@example.test", emailVerified: true, displayName: "Fixture", createdAt: 1
+      }));
+      return;
+    }
     if (req.url?.startsWith("/v1/ai/models")) {
       res.writeHead(200, { "content-type": "application/json" }).end('{"data":[]}');
       return;
@@ -285,9 +292,9 @@ test("desktop thread read policy changes actual outgoing model requests and surv
       actualModelName: model, apiKey: "fixture-key" });
     await app.rpc("settings.update", { patch: { personalization: { memoryEnabled: true, memoryAutoGenerate: true } } });
     await app.rpc("memory.add", { content: "RECALL_BOUNDARY_TOKEN", scope: "global", pinned: true });
-    async function send(text: string, sessionId?: string, projectPath?: string) {
+    async function send(text: string, sessionId?: string, projectPath?: string, summonedBotId?: string) {
       const reply = await app.rpc("chat.send", { messages: [{ role: "user", content: text }], sessionId,
-        projectPath, preferredModelId: model, strict: true });
+        projectPath, summonedBotId, preferredModelId: model, strict: true });
       while (true) {
         const evt = await app.read();
         if (evt.params?.chatId !== reply.chatId) continue;
@@ -391,6 +398,10 @@ test("desktop thread read policy changes actual outgoing model requests and surv
       candidateId: abandoned.id, expectedRevision: abandoned.revision, content: abandoned.content
     });
     expect(fresh.id).not.toBe(candidate.id);
+    await expect(app.rpc("memory.candidates.approve", {
+      candidateId: fresh.id, expectedRevision: fresh.revision, content: fresh.content.slice(0, -1)
+    })).rejects.toThrow(/完整原文/);
+    expect(await app.rpc("memory.candidates.list", scope)).toEqual([fresh]);
     expect(await app.rpc("memory.candidates.approve", {
       candidateId: fresh.id, expectedRevision: fresh.revision, content: fresh.content
     })).toMatchObject({ content: fresh.content, source: "manual", projectPath, pinned: false });
@@ -461,6 +472,23 @@ test("desktop thread read policy changes actual outgoing model requests and surv
     expect(recalled.provenance.sources).toEqual([]);
     expect(recalled.content).toBe(saved.content);
 
+    // An existing unbound thread stays unbound: neither a later request
+    // hint nor a one-turn mention establishes a durable project binding.
+    const mentioned = await app.rpc("bot.create", { name: "Local review", persona: "CHECK_ROLE",
+      preferredModelId: model, projectPath });
+    await app.rpc("memory.add", { scope: "project", projectPath, content: "PINNED_BOUND_PROJECT", pinned: true });
+    await app.rpc("memory.add", { scope: "bot", botId: mentioned.id, content: "PINNED_PRIVATE_BOT", pinned: true });
+    await send("本轮仍是独立对话", id, projectPath);
+    const lateHint = wire.at(-1);
+    await send("请临时检查", id, undefined, mentioned.id);
+    const temporary = wire.at(-1);
+    await send("在已绑定项目中继续检查", a);
+    expect(wire.at(-1)).toContain("PINNED_BOUND_PROJECT");
+    expect(lateHint).not.toContain("PINNED_BOUND_PROJECT");
+    expect(temporary).toContain("CHECK_ROLE");
+    expect(temporary).not.toContain("PINNED_BOUND_PROJECT");
+    expect(temporary).not.toContain("PINNED_PRIVATE_BOT");
+
   } finally {
     await app.stop();
     relay.closeAllConnections();
@@ -472,10 +500,165 @@ test("desktop thread read policy changes actual outgoing model requests and surv
   try {
     await expect(ws.rpc("memory.thread.get", { kind: "chat", id: "unknown" })).rejects.toThrow(/本机桌面端/);
     await expect(ws.rpc("memory.thread.update", { kind: "task", id: "unknown", read: false })).rejects.toThrow(/本机桌面端/);
+    for (const method of ["memory.list", "memory.add", "memory.update", "memory.delete", "memory.v2.review", "memory.v2.resolveConflict",
+      "memory.v2.list", "memory.v2.search", "memory.v2.get", "memory.v2.sources",
+      "memory.v2.policy", "memory.v2.create", "memory.v2.update", "memory.v2.setStatus", "memory.v2.delete", "memory.v2.clear"]) {
+      await expect(ws.rpc(method, {})).rejects.toThrow(/本机桌面端/);
+    }
+    for (const params of [{ patch: { personalization: { memoryAutoGenerate: true } } },
+      { patch: { personalization: { memorySemanticSearch: true } } },
+      { patch: { personalization: null } }, { patch: {}, replace: true }]) {
+      await expect(ws.rpc("settings.update", params)).rejects.toThrow(/本机桌面端/);
+    }
+    await expect(ws.rpc("settings.reset", { scope: "personalization" })).rejects.toThrow(/本机桌面端/);
+    await expect(ws.rpc("settings.reset", {})).rejects.toThrow(/本机桌面端/);
     for (const method of ["memory.summaries.get", "memory.summaries.set", "memory.summaries.run"]) {
       await expect(ws.rpc(method, { projectPath: "/tmp" })).rejects.toThrow(/本机桌面端/);
     }
   } finally {
     await ws.stop();
+  }
+}, 45_000);
+
+test("memory management and compatibility stay consistent over stdio, concurrency and restart", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-memory-rpc-"));
+  const projectPath = path.join(home, "sample");
+  fs.mkdirSync(projectPath);
+  let app = desktop(home);
+  try {
+    await app.rpc("project.add", { path: projectPath });
+    const policy = () => app.rpc("memory.v2.policy", { op: "get" });
+    const before = await policy();
+    expect(before).toMatchObject({ memoryEnabled: true, memoryAutoGenerate: false, projectionState: "in_sync", semantic: "off" });
+    await app.rpc("settings.update", { patch: { personalization: { memorySemanticSearch: true } } });
+    expect(["local", "unavailable"]).toContain((await policy()).semantic);
+    await app.rpc("settings.update", { patch: { personalization: { memorySemanticSearch: false } } });
+    expect((await policy()).semantic).toBe("off");
+    const create = { requestId: randomUUID(), sessionId: before.sessionId, scope: { kind: "project", projectPath },
+      content: "订单回放由对账消费者处理。" + "甲".repeat(3000) };
+    await expect(app.rpc("memory.v2.create", { ...create, sessionId: undefined })).rejects.toThrow();
+    await expect(app.rpc("memory.v2.clear", { action: "preview" })).rejects.toThrow();
+    const saved = await app.rpc("memory.v2.create", create);
+    const browse = { sessionId: before.sessionId, limit: 1, projectPath };
+    expect(before.paging).toBe(true);
+    expect(await app.rpc("memory.v2.list", browse)).toMatchObject({ records: [{ id: saved.id }], total: 1, matches: 1 });
+    expect(await app.rpc("memory.v2.search", { ...browse, query: "订单 对账" })).toMatchObject({ matches: 1 });
+    expect(await app.rpc("memory.v2.search", { ...browse, query: "无结果" })).toMatchObject({ matches: 0 });
+    expect(await app.rpc("memory.v2.get", { sessionId: before.sessionId, ...saved })).toMatchObject({ content: create.content });
+    expect(await app.rpc("memory.v2.sources", { sessionId: before.sessionId, ...saved })).toEqual({
+      ...saved, sourceTaskId: null, sourceSessionId: null
+    });
+    await expect(app.rpc("memory.v2.list", { ...browse, ownerId: "desktop" })).rejects.toThrow();
+    const list = () => app.rpc("memory.list");
+    expect(await app.rpc("memory.v2.create", create)).toEqual(saved);
+    await expect(app.rpc("memory.v2.create", { ...create, content: "changed" })).rejects.toThrow(/编号/);
+    await expect(app.rpc("memory.v2.create", { ...create, ownerId: "desktop" })).rejects.toThrow();
+    await expect(app.rpc("memory.v2.create", { ...create, scope: { kind: "global" } })).rejects.toThrow();
+    await expect(app.rpc("memory.v2.create", { ...create, requestId: randomUUID(), content: "a".repeat(4001) })).rejects.toThrow();
+    for (let i = 0; i < 9; i++) {
+      expect(await app.rpc("memory.v2.create", { ...create, requestId: randomUUID() })).toEqual(saved);
+    }
+    expect(await list()).toHaveLength(1);
+    expect((await list())[0]).toMatchObject({ id: saved.id, content: create.content, updatedAt: saved.revision });
+    await app.stop();
+    app = desktop(home);
+    const now = await policy();
+    expect(now.sessionId).not.toBe(before.sessionId);
+    for (const method of ["memory.list", "memory.candidates.list"]) {
+      await expect(app.rpc(method, { sessionId: before.sessionId })).rejects.toThrow(/账号/);
+      await expect(app.rpc(method, { sessionId: now.sessionId })).resolves.toBeInstanceOf(Array);
+    }
+    await expect(app.rpc("memory.v2.review", { requestId: randomUUID(), sessionId: before.sessionId,
+      candidateId: "memc_" + randomUUID(), expectedRevision: 1, action: "reject" })).rejects.toThrow(/账号/);
+    await expect(app.rpc("memory.v2.list", browse)).rejects.toThrow(/账号/);
+    await expect(app.rpc("memory.v2.create", create)).rejects.toThrow(/账号/);
+    expect(await app.rpc("memory.v2.create", { ...create, sessionId: now.sessionId })).toEqual(saved);
+
+    const update = { requestId: randomUUID(), sessionId: now.sessionId, id: saved.id, expectedRevision: saved.revision, pinned: true };
+    const pinned = await app.rpc("memory.v2.update", update);
+    expect(pinned.revision).toBeGreaterThan(saved.revision);
+    expect(await app.rpc("memory.v2.update", update)).toEqual(pinned);
+    await expect(app.rpc("memory.v2.update", { ...update, requestId: randomUUID(), pinned: false })).rejects.toThrow(/更新/);
+    const disabled = await app.rpc("memory.v2.setStatus", {
+      id: saved.id, sessionId: now.sessionId, requestId: randomUUID(), expectedRevision: pinned.revision, status: "disabled"
+    });
+    expect((await list())[0].state).toBe("disabled");
+    const stale = await app.rpc("memory.v2.setStatus", {
+      id: saved.id, sessionId: now.sessionId, requestId: randomUUID(), expectedRevision: disabled.revision, status: "stale"
+    });
+    const active = await app.rpc("memory.v2.setStatus", {
+      id: saved.id, sessionId: now.sessionId, requestId: randomUUID(), expectedRevision: stale.revision, status: "active"
+    });
+    const later = await app.rpc("memory.add", { scope: "project", projectPath, content: "独立记录" });
+    const preview = () => app.rpc("memory.v2.clear", { action: "preview", sessionId: now.sessionId, projectPath });
+    const clear = { requestId: randomUUID(), sessionId: now.sessionId, action: "confirm", projectPath, expectedRevision: (await preview()).revision };
+    await app.rpc("memory.update", { id: later.id, content: "独立记录已经更新" });
+    await expect(app.rpc("memory.v2.clear", clear)).rejects.toThrow(/变化/);
+    expect(await list()).toHaveLength(2);
+    const remove = { requestId: randomUUID(), sessionId: now.sessionId, id: saved.id, expectedRevision: active.revision };
+    await expect(app.rpc("memory.v2.delete", { ...remove, expectedRevision: saved.revision })).rejects.toThrow(/更新/);
+    expect(await app.rpc("memory.v2.delete", remove)).toEqual({ deleted: true, recallBlocked: true });
+    expect(await app.rpc("memory.v2.delete", remove)).toEqual({ deleted: true, recallBlocked: true });
+    await expect(app.rpc("memory.v2.create", { ...create, sessionId: now.sessionId })).rejects.toThrow(/变更/);
+    await expect(app.rpc("memory.v2.get", { sessionId: now.sessionId, ...saved })).rejects.toThrow(/不可用/);
+    const previewed = await preview();
+    expect(previewed.count).toBe(1);
+    const confirmed = { ...clear, expectedRevision: previewed.revision };
+    await app.rpc("memory.add", { scope: "global", content: "个人偏好" });
+    expect(await app.rpc("memory.v2.clear", confirmed)).toEqual({ deleted: true, recallBlocked: true });
+    expect(await app.rpc("memory.v2.clear", confirmed)).toEqual({ deleted: true, recallBlocked: true });
+    expect(await list()).toMatchObject([{ content: "个人偏好" }]);
+    expect(await policy()).toEqual(now);
+  } finally {
+    await app.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("a resolution is bound to every opposing claim, including new arrivals and pinned revisions", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-claim-rpc-"));
+  const projectPath = path.join(home, "sample");
+  fs.mkdirSync(projectPath);
+  const app = desktop(home);
+  try {
+    await app.rpc("project.add", { path: projectPath });
+    const { sessionId } = await app.rpc("memory.v2.policy", { op: "get" });
+    const create = (choice: string, module = "桌面端") => app.rpc("memory.v2.create", {
+      requestId: randomUUID(), sessionId, scope: { kind: "project", projectPath },
+      content: `${module}默认使用 ${choice} 运行单元测试。`
+    });
+    const prior = await create("Jest");
+    const winner = await create("Vitest");
+    const other = await create("Jest", "后端");
+    const target = { sessionId, id: winner.id, expectedRevision: winner.revision };
+    const resolve = (input: object) => app.rpc("memory.v2.resolveConflict", { ...target, ...input });
+    const preview = () => resolve({ action: "preview" });
+    const keep = (p: { revision: string }) => ({ requestId: randomUUID(), action: "keep", expectedGroupRevision: p.revision });
+    const first = await preview();
+    expect(first.alternatives).toMatchObject([{ id: prior.id, revision: prior.revision }]);
+    const newcomer = await create("Mocha");
+    await expect(resolve(keep(first))).rejects.toThrow(/已更新/);
+    const current = await preview();
+    const pin = (expectedRevision: number, pinned: boolean) => app.rpc("memory.v2.update", {
+      id: newcomer.id, sessionId, requestId: randomUUID(), expectedRevision, pinned
+    });
+    const pinned = await pin(newcomer.revision, true);
+    await expect(resolve(keep(current))).rejects.toThrow(/已更新/);
+    await expect(resolve(keep(await preview()))).rejects.toThrow(/置顶/);
+    const get = (id: string) => app.rpc("memory.v2.get", { sessionId, id });
+    expect((await get(prior.id)).provenance.conflict).toBeDefined();
+    await pin(pinned.revision, false);
+    const decision = keep(await preview());
+    const saved = await resolve(decision);
+    expect(saved.id).toBe(winner.id);
+    expect(saved.revision).toBeGreaterThan(winner.revision);
+    expect(await resolve(decision)).toEqual(saved);
+    expect((await get(winner.id)).provenance?.conflict).toBeUndefined();
+    expect((await get(other.id)).updatedAt).toBe(other.revision);
+    await app.rpc("memory.v2.delete", { sessionId, id: saved.id, expectedRevision: saved.revision, requestId: randomUUID() });
+    for (const row of [prior, newcomer]) expect((await get(row.id)).provenance.supersededAt).toBeGreaterThan(0);
+  } finally {
+    await app.stop();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 }, 45_000);

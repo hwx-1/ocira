@@ -6,10 +6,40 @@ import { cloudSession } from "../../system/cloud-session.js";
 import { historySync } from "../../system/history-sync.js";
 import { remoteManager } from "../../system/remote.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
-import type { RpcRoutes } from "./context.js";
+import { desktopBilling, readDesktopHistory } from "../../system/cloud-desktop.js";
+import { CloudRelay } from "../../system/cloud-relay.js";
+import { guardRoutes, type RpcRoutes } from "./context.js";
 
 export class AccountRpc {
   constructor(private readonly services: Pick<DaemonRuntime, "bots" | "chat" | "events" | "memory" | "tasks">) {}
+
+  start() {
+    return cloudSession.onTransition(() => {
+      historySync.beforeCloudSessionChange();
+      const previousMemoryOwner = namedAgentOwner();
+      return () => {
+        modelPool.platform.checkOwner();
+        if (cloudSession.status().linked) {
+          void modelPool.platform.restore().catch(() => console.warn("[Cloud] 平台模型尚未恢复"));
+        }
+        if (previousMemoryOwner !== namedAgentOwner()) {
+          this.services.tasks.ownerChanged(previousMemoryOwner);
+          this.services.memory.summaries?.invalidate();
+          this.services.tasks.state.clearMemoryCandidates();
+          this.services.events.emit({ type: "memory.updated" });
+        }
+        this.services.chat.namedAgents.interruptDisconnected();
+        modelPool.clearContextSummaries();
+        this.services.bots.botSync.onSessionChanged();
+        historySync.onCloudSessionChanged();
+        this.services.events.broadcast({ type: "cloud.changed" });
+        // Local identity has changed. Network availability must not block login or sign-out.
+        void modelPool.syncCloudModels().then(() => this.services.events.broadcast({ type: "models.updated" }))
+          .catch(() => console.warn("[Cloud] 云模型目录暂时不可用"));
+        void remoteManager.handleCloudSessionChanged().catch(() => console.warn("[Cloud] 远程连接暂未恢复"));
+      };
+    });
+  }
 
   readonly routes: RpcRoutes = {
     "account.overview": ({ reply }) => {
@@ -20,42 +50,22 @@ export class AccountRpc {
       const taskId = params.taskId ? String(params.taskId) : undefined;
       reply(buildUsageStats(days, taskId));
     },
-    "cloud.status": ({ reply }) => {
-      reply(cloudSession.status());
-    },
-    "cloud.session": async ({ params, reply }) => {
-      // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
-      historySync.beforeCloudSessionChange();
-      const previousMemoryOwner = namedAgentOwner();
-      cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
-      modelPool.platform.checkOwner();
-      if (previousMemoryOwner !== namedAgentOwner()) {
-        this.services.tasks.ownerChanged(previousMemoryOwner);
-        this.services.memory.summaries?.invalidate();
-        this.services.tasks.state.clearMemoryCandidates();
-        this.services.events.emit({ type: "memory.updated" });
-      }
-      this.services.chat.namedAgents.interruptDisconnected();
-      modelPool.clearContextSummaries();
-      this.services.bots.botSync.onSessionChanged();
-      historySync.onCloudSessionChanged();
-      await modelPool.syncCloudModels();
-      // 账号变化会影响远程操作：换号后旧配对作废并按新账号重连
-      await remoteManager.handleCloudSessionChanged();
-      this.services.events.broadcast({ type: "models.updated" });
-      // 同步过程中 refreshToken 可能已失效并被清除，必须回读最新状态
-      reply(cloudSession.status());
-    },
-    "cloud.token": async ({ reply }) => {
-      // 云账号凭证的唯一持有者是本机引擎：桌面端计费/用量接口统一从这里取 accessToken，
-      // 避免桌面与引擎各持一份旋转 refreshToken 并发刷新触发云端「重放 → 全端下线」。
-      const accessToken = await cloudSession.getAccessToken();
-      if (!accessToken) {
-        await modelPool.syncCloudModels();
-        this.services.events.broadcast({ type: "models.updated" });
-      }
-      reply({ accessToken, status: cloudSession.status() });
-    },
+    ...guardRoutes(({ localClient, remote }) => {
+      if (remote || !localClient) throw new Error("云会话仅限本机客户端");
+    }, {
+      "cloud.status": ({ reply }) => reply(cloudSession.status()),
+      "cloud.session": async ({ params, reply }) => {
+        if (params.session === undefined) throw new Error("缺少云账号会话");
+        if (params.expectedSessionId !== undefined && params.expectedSessionId !== cloudSession.status().sessionId) {
+          throw new Error("云账号已切换，请刷新后重试");
+        }
+        if (params.session === null) await cloudSession.logout();
+        else await cloudSession.login(String(params.cloudUrl ?? ""), params.session);
+        reply(cloudSession.status());
+      },
+      "cloud.history": async ({ params, reply }) => reply(await readDesktopHistory(new CloudRelay(cloudSession), params)),
+      "cloud.billing": async ({ params, reply }) => reply(await desktopBilling(new CloudRelay(cloudSession), params))
+    }),
     "history.syncStatus": ({ reply }) => {
       reply(historySync.getStatus());
     },

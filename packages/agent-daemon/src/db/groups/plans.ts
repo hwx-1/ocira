@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import type { GroupBoardTaskRow } from "./board-records.js";
+import { GROUP_BOARD_TASK_SELECT, parseGroupBoardTask, type GroupBoardTaskRaw, type GroupBoardTaskRow } from "./board-records.js";
 
 export type PlanState = "executing" | "reviewing" | "paused" | "completed" | "cancelled";
 export interface GroupPlan {
@@ -13,6 +13,7 @@ export interface GroupPlan {
 }
 export type GroupStepKind = "analysis" | "edit" | "verify" | "general";
 export interface PlannedWork {
+  deliveryContract?: import("../../delivery/contract.js").DeliveryContract;
   kind?: GroupStepKind;
   key: string;
   botId: string;
@@ -40,7 +41,7 @@ export function createGroupPlansRepository(db: Database.Database) {
       db.prepare(`INSERT INTO group_plans(source_id,group_id,coordinator_id,state,created_at)
         VALUES(?,?,?,'executing',?)`).run(sourceId, groupId, coordinatorId, now);
       const insert = db.prepare(`INSERT INTO group_board_tasks(id,group_id,title,instruction,publisher,status,
-        assignee_bot_id,plan_source,plan_dependencies,plan_kind,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+        assignee_bot_id,plan_source,plan_dependencies,plan_kind,plan_contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       for (const step of steps) {
         const deps = step.dependencies.map(key => {
           const id = ids.get(key);
@@ -48,7 +49,8 @@ export function createGroupPlansRepository(db: Database.Database) {
           return id;
         });
         insert.run(ids.get(step.key), groupId, step.title, step.instruction, coordinatorId,
-          deps.length ? "waiting_dependency" : "queued", step.botId, String(sourceId), JSON.stringify(deps), step.kind ?? "general", now, now);
+          deps.length ? "waiting_dependency" : "queued", step.botId, String(sourceId), JSON.stringify(deps), step.kind ?? "general",
+          step.deliveryContract ? JSON.stringify(step.deliveryContract) : null, now, now);
       }
     })();
   }
@@ -60,7 +62,7 @@ export function createGroupPlansRepository(db: Database.Database) {
 
   function retryGroupStep(step: GroupBoardTaskRow) {
     return db.prepare(`UPDATE group_board_tasks SET status='queued', task_id=NULL, claimed_by_bot_id=NULL,
-      output=NULL, error=NULL, completed_at=NULL, updated_at=? WHERE id=? AND status='failed' AND plan_source=?`)
+      delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, updated_at=? WHERE id=? AND status='failed' AND plan_source=?`)
       .run(Date.now(), step.id, String(step.planSourceId)).changes === 1;
   }
 
@@ -87,6 +89,9 @@ export function createGroupPlansRepository(db: Database.Database) {
       substr(json_extract(w.event_json, '$.diffStat'),1,1000) AS diffStat,
       json_extract(a.receipt_json, '$.delivery') AS delivery,
       json_extract(a.receipt_json, '$.evidence') AS evidence,
+      json_extract(a.receipt_json, '$.files.outcome') AS fileOutcome,
+      json_extract(a.receipt_json, '$.files.required') AS required,
+      json_extract(a.receipt_json, '$.files.missing') AS missing,
       json_extract(e.event_json, '$.failure.stage') AS stage,
       json_extract(e.event_json, '$.failure.summary') AS summary,
       a.status='failed' AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE task_id=a.task_id)
@@ -101,8 +106,10 @@ export function createGroupPlansRepository(db: Database.Database) {
           AND json_extract(event_json,'$.commitSha')=json_extract(a.receipt_json,'$.commitSha')
         ORDER BY seq DESC LIMIT 1)
       WHERE a.task_id=? AND b.plan_source IS NOT NULL AND a.status IN ('completed','failed','interrupted','cancelled') AND a.receipt_json IS NOT NULL
+        AND (b.delivery_attempt_id IS NULL OR a.id=b.delivery_attempt_id)
       ORDER BY a.round, a.receipt_seq DESC LIMIT 1`).get(taskId) as
         { status: string; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
+          fileOutcome?: string; required?: number; missing?: number;
           changedFiles: number | null; diffStat: string | null; stage?: string; summary?: string; noRecordedActions: number } | undefined;
     if (!row) return;
     // CLI tools run outside tool_calls. Only a failed planning call may use that
@@ -113,27 +120,33 @@ export function createGroupPlansRepository(db: Database.Database) {
     return { ...proof, ...(retryablePlanningFailure && { retryablePlanningFailure }) };
   }
 
-  function validGroupDelivery(step: GroupBoardTaskRow) {
+  function verifiedGroupCommit(step: GroupBoardTaskRow) {
     const proof = step.taskId ? groupStepReceipt(step.taskId) : undefined;
+    const required = step.deliveryContract?.outputs.length ?? 0;
     return step.status === "completed" && !!step.output?.trim() &&
       proof?.status === "completed" && proof.delivery === "task_branch" &&
+      (!proof.fileOutcome || proof.fileOutcome === "satisfied") &&
+      (!required || proof.required === required && proof.missing === 0 && proof.fileOutcome === "satisfied") &&
       (proof.evidence === "executor" || proof.evidence === "user_review") &&
       (step.planKind !== "edit" || (proof.commitSha !== proof.baseRef && (proof.changedFiles ?? 0) > 0)) &&
-      /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.commitSha ?? "");
+      /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.commitSha ?? "") ? proof.commitSha : undefined;
+  }
+
+  function validGroupDelivery(step: GroupBoardTaskRow) {
+    return !!verifiedGroupCommit(step);
   }
 
   function groupDependencyCommits(taskId: string): string[] {
-    const rows = db.prepare(`SELECT parent.status, json_extract(a.receipt_json,'$.commitSha') AS sha
-      FROM group_board_tasks step JOIN json_each(step.plan_dependencies) dep
-      LEFT JOIN group_board_tasks parent ON parent.id=dep.value AND parent.group_id=step.group_id AND parent.plan_source=step.plan_source
-      LEFT JOIN tasks t ON t.id=parent.task_id AND t.group_id=parent.group_id AND t.bot_id=parent.claimed_by_bot_id
-      LEFT JOIN task_attempts a ON a.id=(SELECT id FROM task_attempts
-        WHERE task_id=t.id AND status='completed' ORDER BY round,receipt_seq DESC LIMIT 1)
-      WHERE step.task_id=? AND step.plan_source IS NOT NULL AND step.status='claimed'`).all(taskId) as
-      { status: string; sha?: string }[];
-    return [...new Set(rows.map(r => {
-      if (r.status !== "completed" || !r.sha) throw new Error("前置任务缺少有效交付提交，已停止下游执行。");
-      return r.sha;
+    const raw = db.prepare(GROUP_BOARD_TASK_SELECT + " WHERE task_id=? AND plan_source IS NOT NULL AND status='claimed'")
+      .get(taskId) as GroupBoardTaskRaw | undefined;
+    if (!raw) return [];
+    const step = parseGroupBoardTask(raw);
+    const parent = db.prepare(GROUP_BOARD_TASK_SELECT + " WHERE id=? AND group_id=? AND plan_source=?");
+    return [...new Set((step.dependencyIds ?? []).map(id => {
+      const row = parent.get(id, step.groupId, String(step.planSourceId)) as GroupBoardTaskRaw | undefined;
+      const sha = row && verifiedGroupCommit(parseGroupBoardTask(row));
+      if (!sha) throw new Error("前置任务缺少有效交付提交，已停止下游执行。");
+      return sha;
     }))];
   }
 

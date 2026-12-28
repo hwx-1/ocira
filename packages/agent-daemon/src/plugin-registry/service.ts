@@ -1,42 +1,21 @@
 import {
-  PluginPermissionGrantSchema,
   needsPluginLaunchGrant,
   type PluginAuditEntry,
   type PluginConflict,
-  type PluginPermissionGrant,
   type PluginRecordView,
+  type PluginScanResult,
   type WorkspaceTrustRecord
 } from "@myagent/protocol-sdk/plugin-kernel";
 import { detectPluginConflicts } from "./conflicts.js";
 import type { PluginRegistryStore } from "./store.js";
-import { isLexicalPathWithinRoot, type PluginPermissionRequest, type PluginScanResult } from "@myagent/protocol-sdk/plugin-kernel";
+import { requireReviewedVersion } from "./permission-transitions.js";
 
 export interface PluginCenterSnapshot {
   plugins: PluginRecordView[];
   conflicts: PluginConflict[];
 }
 
-function everyDeclared(requested: string[] | undefined, declared: string[] | undefined, matches: (value: string, allowed: string) => boolean): boolean {
-  if (!requested?.length) return true;
-  if (!declared?.length) return false;
-  return requested.every((value) => declared.some((allowed) => matches(value, allowed)));
-}
-
-/** 授权范围只能收窄，不能借 setPermissions 增加清单之外的路径/主机/命令/变量。 */
-export function assertGrantWithinDeclaration(grant: PluginPermissionRequest, declaration: PluginPermissionRequest): void {
-  if (!everyDeclared(grant.paths, declaration.paths, (candidate, root) => isLexicalPathWithinRoot(root, candidate))) {
-    throw new Error(`${grant.permission} 授权路径超出清单声明`);
-  }
-  if (!everyDeclared(grant.hosts, declaration.hosts, (candidate, allowed) => candidate === allowed)) {
-    throw new Error(`${grant.permission} 授权主机超出清单声明`);
-  }
-  if (!everyDeclared(grant.commands, declaration.commands, (candidate, allowed) => candidate === allowed)) {
-    throw new Error(`${grant.permission} 授权命令超出清单声明`);
-  }
-  if (!everyDeclared(grant.envKeys, declaration.envKeys, (candidate, allowed) => candidate === allowed && candidate !== "*")) {
-    throw new Error(`${grant.permission} 环境变量超出清单声明，且禁止 *`);
-  }
-}
+export { assertGrantWithinDeclaration } from "./permission-transitions.js";
 
 export class PluginCenterService {
   constructor(private readonly store: PluginRegistryStore) {}
@@ -105,7 +84,7 @@ export class PluginCenterService {
   /** Change one grant against the current registry snapshot, never a stale copy of sibling grants. */
   public decidePermission(pluginId: string, fingerprint: unknown, permission: unknown, decision: unknown): PluginRecordView {
     const current = this.get(pluginId);
-    if (!fingerprint || fingerprint !== current.fingerprint) throw new Error("插件已更新，请重新核对权限");
+    requireReviewedVersion(current, fingerprint);
     const request = current.manifest.permissions.find(p => p.permission === permission);
     if (!request || (decision !== "allow" && decision !== "deny")) throw new Error("无效的插件权限决定");
     const rest = current.permissions.filter(g => g.permission !== permission && g.manifestFingerprint === fingerprint);
@@ -113,23 +92,7 @@ export class PluginCenterService {
   }
 
   public setPermissions(pluginId: string, rawGrants: unknown): PluginRecordView {
-    const current = this.get(pluginId);
-    const grants = PluginPermissionGrantSchema.array().parse(rawGrants);
-    if (new Set(grants.map(g => g.permission)).size !== grants.length) throw new Error("不能重复提交同一权限");
-    const declarations = new Map(current.manifest.permissions.map((p) => [p.permission, p]));
-    for (const grant of grants) {
-      const declaration = declarations.get(grant.permission);
-      if (!declaration) {
-        throw new Error(`不能授予清单未声明的权限: ${grant.permission}`);
-      }
-      assertGrantWithinDeclaration(grant, declaration);
-    }
-    const stamped: PluginPermissionGrant[] = grants.map((grant) => ({
-      ...grant,
-      grantedAt: Date.now(),
-      manifestFingerprint: current.fingerprint
-    }));
-    return this.store.setPermissions(pluginId, stamped);
+    return this.store.setPermissions(pluginId, rawGrants);
   }
 
   public trustProject(params: {
@@ -137,6 +100,8 @@ export class PluginCenterService {
     trusted: boolean;
     confirmed?: boolean;
     pluginIds?: string[];
+    fingerprint?: unknown;
+    fingerprints?: unknown;
   }): WorkspaceTrustRecord {
     const projectPath = String(params.projectPath ?? "");
     if (!projectPath) throw new Error("projectPath 不能为空");
@@ -145,11 +110,23 @@ export class PluginCenterService {
     }
     if (!params.trusted) return this.store.setWorkspaceTrusted(projectPath, false);
 
-    const selected = this.store.list().filter((record) => {
-      if (record.projectPath?.replaceAll("\\", "/").replace(/\/+$/, "") !== projectPath.replaceAll("\\", "/").replace(/\/+$/, "")) return false;
-      return !params.pluginIds?.length || params.pluginIds.includes(record.id);
+    const ids = params.pluginIds;
+    if (!ids?.length || new Set(ids).size !== ids.length) throw new Error("请选择已复核的插件来源");
+    const versions = params.fingerprints;
+    if (params.fingerprint !== undefined && (ids.length !== 1 || versions !== undefined)) {
+      throw new Error("请逐个确认来源指纹");
+    }
+    const normalize = (s: string) => s.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
+    const selected = ids.map(id => {
+      const record = this.get(id);
+      if (!record.projectPath || normalize(record.projectPath) !== normalize(projectPath)) {
+        throw new Error("插件来源与目标项目不一致");
+      }
+      const version = versions && typeof versions === "object" && !Array.isArray(versions) && Object.hasOwn(versions, id)
+        ? (versions as Record<string, unknown>)[id] : params.fingerprint;
+      requireReviewedVersion(record, version);
+      return record;
     });
-    if (selected.length === 0) throw new Error("该项目没有可信任的已扫描插件来源");
     this.store.trustSources(
       projectPath,
       selected.map((record) => ({ sourceKey: record.source.sourceKey, fingerprint: record.fingerprint }))

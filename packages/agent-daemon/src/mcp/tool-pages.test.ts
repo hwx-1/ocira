@@ -59,3 +59,35 @@ it.each([false, true])("invalidates an in-flight approval when the selected page
     expect(approve).toHaveBeenCalledOnce();
   } finally { session.close(); await manager.shutdown(); }
 });
+
+it("pinned and discovered tools share session state and recheck live role access on every call", async () => {
+  let workers = 0;
+  let allowed = true;
+  const manager = new McpManager(undefined, undefined, undefined, undefined, () => {
+    let count = 0;
+    workers++;
+    return { start: async () => {}, stop: () => {}, isRunning: () => true, pid: () => undefined,
+      listTools: async () => ({ tools: [{ name: "echo" }, { name: "hidden" }] }),
+      callTool: async () => ({ content: [{ type: "text", text: String(++count) }] }) };
+  });
+  const pluginId = "pinned";
+  const [echo, hidden] = await manager.startServer({ pluginId, name: "pinned", command: "fake" });
+  const approve = vi.fn(async () => true);
+  const session = new BotMcpSession({
+    botId: "", taskId: "task", cwd: ".", servers: () => [], signal: new AbortController().signal,
+    shared: { manager, tools: () => manager.listTools() }, approve, record: () => {}, emit: () => {}
+  });
+  const ctx = { toolCallId: "qa", messages: [] };
+  try {
+    const tools = session.forNode({}, [echo.qualifiedId], () => allowed, { direct: [echo.qualifiedId, hidden.qualifiedId] })!;
+    const pinned = tools()[echo.modelFunctionName];
+    expect(tools()[hidden.modelFunctionName]).toBeUndefined();
+    expect((await pinned.execute!({}, ctx)).content[0].text).toBe("1");
+    await tools().bot_mcp_connect.execute!({ serverId: "plugin_" + sourceToken(pluginId) }, ctx);
+    expect((await tools()[echo.modelFunctionName].execute!({}, ctx)).content[0].text).toBe("2");
+    allowed = false;
+    await expect(pinned.execute!({}, ctx)).rejects.toThrow(/停用/);
+    expect(approve).toHaveBeenCalledTimes(2);
+    expect(workers).toBe(2);
+  } finally { session.close(); await manager.shutdown(); }
+});

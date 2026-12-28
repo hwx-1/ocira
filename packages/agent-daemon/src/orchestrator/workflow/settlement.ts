@@ -100,7 +100,7 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   }
   throwIfAborted(abortSignal);
   host.hooks.onTurnCompleted?.({
-    taskId, signal: abortSignal, round, status: outcome.status, assistantOutput,
+    taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, sourceNodeId: answer.sourceNodeId,
     input: outcome.status === "waiting_input" ? outcome.input : undefined,
     toolSummary: summarizeToolLedger(nodes.flatMap(n => n.toolLedger ?? []))
   });
@@ -108,7 +108,8 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
     host.hooks.broadcast({
       type: "dag.node_update", taskId, nodeId: nid("summary"), expertId: "system-orchestrator",
       title: "编排汇总", status: "completed",
-      outputChunk: outcome.status === "waiting_input" ? "\n等待用户回答。\n" : "\n🏁 [任务执行完毕]\n"
+      outputChunk: outcome.status === "waiting_input" ? "\n等待用户回答。\n" :
+        host.hooks.deferFinalAnswer ? "\n正在核对交付结果。\n" : "\n🏁 [任务执行完毕]\n"
     });
   } else if (outcome.origin && !outcome.origin.connectionError) {
     host.hooks.broadcast({
@@ -117,7 +118,9 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
       outputChunk: "\n❌ [本轮未完成] " + outcome.origin.title + "\n"
     });
   }
-  emitFinalAnswer(host, taskId, round, outcome.status, assistantOutput, answer.sourceNodeId, delegationAttemptId);
+  if (!host.hooks.deferFinalAnswer) {
+    emitFinalAnswer(host, taskId, round, outcome.status, assistantOutput, answer.sourceNodeId, delegationAttemptId);
+  }
   if (outcome.status === "failed") throw outcome.error;
   if (outcome.status === "waiting_input") return outcome.status;
 }

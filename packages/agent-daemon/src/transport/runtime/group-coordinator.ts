@@ -1,7 +1,7 @@
 import { resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type GroupBoardTaskRow, type BotRow } from "../../db/sqlite.js";
 import type { GroupPlan, PlannedWork } from "../../db/groups/plans.js";
-import { checkAssignment, GroupAssignmentError, NO_DISPATCH, planningDirection, readGroupPlan, stepKind, type groupRoute } from "../../system/group-plan.js";
+import { checkAssignment, directedPlan, GroupAssignmentError, NO_DISPATCH, planningDirection, readGroupPlan, type groupRoute } from "../../system/group-plan.js";
 import { engineSettings } from "../../system/settings.js";
 import { prepareGroupModels } from "./group-model.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
@@ -146,9 +146,7 @@ export class GroupCoordinator {
           this.post(groupId, "已有总控计划，未重复派发。请核对任务板。");
           return;
         }
-        this.publish(grant, groupId, lead, turn.targets.map(bot => ({
-          botId: bot.id, key: bot.id, kind: stepKind("", userContent), title: userContent.slice(0, 120), instruction: userContent, dependencies: []
-        })));
+        this.publish(grant, groupId, lead, directedPlan(userContent, turn.targets));
         return;
       }
 

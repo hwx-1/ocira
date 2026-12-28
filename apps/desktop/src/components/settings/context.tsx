@@ -1,5 +1,5 @@
 import React, { createContext, useContext } from "react";
-import type { CloudSession } from "@myagent/protocol-sdk";
+import type { DesktopCloudAccount } from "@myagent/protocol-sdk";
 import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
 import type { DesktopPrefs } from "../../lib/prefs";
 import type { MemoryManagerProps } from "../MemoryManager";
@@ -18,7 +18,7 @@ export interface SettingsContextValue {
   onMigrationChanged?: () => void;
   onOpenMigratedProject?: (path: string) => void;
   overview: AccountOverview | null;
-  session: CloudSession | null;
+  session: DesktopCloudAccount | null;
   onRefreshLocal: () => void;
   onManageModels: () => void;
   onLogout: () => void;

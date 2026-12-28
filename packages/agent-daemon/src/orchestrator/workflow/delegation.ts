@@ -32,7 +32,8 @@ export function createDelegation(host: WorkflowHost, run: PreparedWorkflow) {
     runSubagent: async input => {
       const prepared = prepareSubagentContext({
         directives: () => host.services.directives(),
-        sandboxWritable: () => host.services.settings.get().sandbox?.mode !== "read-only",
+        sandboxWritable: () => host.services.settings.get().sandbox?.mode !== "read-only" &&
+          !["blocked", "read-only"].includes(host.hooks.fileAccess?.(taskId, abortSignal) ?? ""),
         groupSource: () => host.hooks.getExtraTools?.(taskId)?.["group.readSource"]
       }, context, input);
       return executeSubagent(host.services.models, swarm, prepared);

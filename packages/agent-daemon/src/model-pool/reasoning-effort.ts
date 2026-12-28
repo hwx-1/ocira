@@ -39,6 +39,22 @@ export function endpointEfforts(ep: EffortEndpoint, cloud?: OfficialModelEntry):
   return [];
 }
 
+export function resolveAdvisoryEffort(
+  supported: readonly ExplicitReasoningEffort[],
+  advisory?: Extract<ExplicitReasoningEffort, "low" | "medium" | "high">
+): ExplicitReasoningEffort | undefined {
+  if (!advisory || supported.length === 0) return undefined;
+  if (supported.includes(advisory)) return advisory;
+  // Map medium onto the closest available tier when a vendor only exposes low/high.
+  if (advisory === "medium") {
+    if (supported.includes("low")) return "low";
+    if (supported.includes("high")) return "high";
+  }
+  if (advisory === "low" && supported.includes("minimal")) return "minimal";
+  if (advisory === "high" && supported.includes("max")) return "max";
+  return undefined;
+}
+
 /** The pinned SDK drops reasoning options for Responses model IDs it does not
  * recognise (including relay aliases). Apply the override at the actual wire
  * boundary, before vendor-specific tool continuity/credential handling. */

@@ -69,9 +69,9 @@ export function botMcpForAttempt(
     }
   });
   return {
-    forNode(trace, allowed, permitted) {
+    forNode(trace, allowed, permitted, direct) {
       const ceiling = allowed && access.allowed ? allowed.filter(id => access.allowed!.includes(id)) : allowed ?? access.allowed;
-      return session.forNode(trace, ceiling, () => permitted() && live() && access.current(), access);
+      return session.forNode(trace, ceiling, () => permitted() && live() && access.current(), { ...access, direct });
     }
   };
 }

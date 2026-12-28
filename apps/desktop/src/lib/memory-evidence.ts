@@ -1,4 +1,4 @@
-import { MEMORY_SUMMARY_CHECKS, MEMORY_SUMMARY_CHOICES, MEMORY_SUMMARY_INCIDENTS,
+import { MEMORY_SINGLE_VALUE_TOPICS, MEMORY_SUMMARY_CHECKS, MEMORY_SUMMARY_CHOICES, MEMORY_SUMMARY_INCIDENTS,
   type MemorySummarySource, type ProjectMemoryProvenance } from "@myagent/protocol-sdk";
 
 const positiveInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -52,9 +52,12 @@ export function projectEvidence(value: ProjectMemoryProvenance | undefined): Pro
     result.supersededBy = validMemoryId(supersededBy) ? supersededBy : null;
   }
   if (edited === true) result.edited = true;
-  if (!edited && supersededAt == null && !supersededBy && conflict?.state === "unresolved" &&
-      typeof conflict.topic === "string" && (Object.hasOwn(MEMORY_SUMMARY_CHOICES, conflict.topic) ||
-        MEMORY_SUMMARY_INCIDENTS.some(item => item.topic === conflict.topic))) {
+  // Edits detach an old insight, but a new explicit default can still
+  // conflict in its own right. Never display an arbitrary wire label.
+  if (supersededAt == null && !supersededBy && conflict?.state === "unresolved" &&
+      typeof conflict.topic === "string" && (MEMORY_SINGLE_VALUE_TOPICS.includes(conflict.topic) ||
+        !edited && (Object.hasOwn(MEMORY_SUMMARY_CHOICES, conflict.topic) ||
+          MEMORY_SUMMARY_INCIDENTS.some(item => item.topic === conflict.topic)))) {
     result.conflict = { topic: conflict.topic, state: "unresolved" };
   }
   return Object.keys(result).length ? result : undefined;

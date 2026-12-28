@@ -5,7 +5,7 @@ import type { ContextSource } from "../../context/sources.js";
 import { prepareContextStep } from "../../context/step-budget.js";
 import type { GroupHandoff } from "../../context/handoff-budget.js";
 import type { ModelCapability, ReasoningEffort, TaskModelOption } from "@myagent/protocol-sdk";
-import { daemonDb } from "../../db/sqlite.js";
+import { invalidResponse, InvalidStructure, structureIssue, type StructuredContract } from "./structured-contract.js";
 import { collectLocalCliText } from "../local-cli-runner.js";
 import { withModelRetries } from "../retrying-model.js";
 import type { RetryListener } from "../model-retry.js";
@@ -15,7 +15,7 @@ import { routeWindow, prepareCliContext } from "./route-context.js";
 import { resolveCandidateEndpoints, forEffort } from "./routing.js";
 import { createLanguageModel } from "./language-model.js";
 import { localCliParams } from "./cli-params.js";
-import { markSuccess, markFailure } from "./usage.js";
+import { markSuccess, markFailure, recordUsage } from "./usage.js";
 import { runProviderCandidate } from "./provider-run.js";
 import { terminalBudgetFailure } from "./stream-fallback.js";
 
@@ -47,6 +47,7 @@ export async function generateStructuredWithFallback<T>(pool: ModelPoolState, pa
   strict?: boolean;
   reasoningEffort?: ReasoningEffort;
   schema: z.ZodType<T>;
+  contract?: StructuredContract;
   system: string;
   prompt: string;
   abortSignal?: AbortSignal;
@@ -70,7 +71,19 @@ export async function generateStructuredWithFallback<T>(pool: ModelPoolState, pa
     );
   }
 
+  const { contract, schema: validator } = params;
+  const fromText = (text: string) => {
+    let raw: unknown;
+    try {
+      raw = extractJsonFromText(text);
+      return validator.parse(raw);
+    } catch (err) {
+      if (!contract) throw err;
+      throw structureIssue(contract, validator, JSON.stringify(raw));
+    }
+  };
   let lastError: unknown;
+  let correctionUsed = false;
   for (const [index, ep] of candidates.entries()) {
     if (index) timing()?.fallback();
     const finishPlanning = params.expertId === "system-orchestrator" ? timing()?.plan() : undefined;
@@ -99,7 +112,7 @@ export async function generateStructuredWithFallback<T>(pool: ModelPoolState, pa
           expertId: params.expertId,
           startedAt: startTime
         });
-        const object = params.schema.parse(extractJsonFromText(providerResult.text));
+        const object = fromText(providerResult.text);
         return { object, usedEndpoint: ep.endpointId };
       }
       if (ep.providerType === "local-cli") {
@@ -111,53 +124,62 @@ export async function generateStructuredWithFallback<T>(pool: ModelPoolState, pa
             ephemeral: true
           })
         );
-        const object = params.schema.parse(extractJsonFromText(res.text));
+        const object = fromText(res.text);
         markSuccess(ep);
-        daemonDb.recordUsage({
-          traceId: params.traceId,
-          expertId: params.expertId,
-          logicalModelId: ep.logicalModelId,
-          endpointId: ep.endpointId,
-          inputTokens: res.usage.promptTokens,
-          outputTokens: res.usage.completionTokens,
-          latencyMs: Date.now() - startTime,
-          isSuccess: true
+        recordUsage(ep, {
+          traceId: params.traceId, expertId: params.expertId,
+          inputTokens: res.usage.promptTokens, outputTokens: res.usage.completionTokens,
+          latencyMs: Date.now() - startTime, success: true
         });
-        return { object: object as T, usedEndpoint: ep.endpointId };
+        return { object, usedEndpoint: ep.endpointId };
       }
-      // The ordinary SDK planner has a fixed request too: count the output
-      // schema even when the SDK sends it as JSON mode or a synthetic tool.
-      // Provider planners go through the same admission in runProviderTask;
-      // there their schema is already included in the literal user prompt.
-      const admission = await prepareContextStep({
-        system, contextSources: params.contextSources, toolsDescription: schema, messages: [{ role: "user", content: prompt }],
-        contextWindow: routeWindow(pool, ep), groupHandoff: params.groupHandoff, signal: params.abortSignal,
-        summarize: async () => { throw new Error("规划请求没有可摘要的历史"); }
-      });
-      params.abortSignal?.throwIfAborted();
-      const model = createLanguageModel(pool, ep, params.reasoningEffort);
-      const res = await generateObject({
-        model: withModelRetries(model, params.onRetry),
-        maxRetries: 0,
-        schema: params.schema,
-        system: admission.system, prompt,
-        temperature: 0.1,
-        abortSignal: params.abortSignal
-      });
 
-      markSuccess(ep);
-      daemonDb.recordUsage({
-        traceId: params.traceId,
-        expertId: params.expertId,
-        logicalModelId: ep.logicalModelId,
-        endpointId: ep.endpointId,
-        inputTokens: res.usage?.promptTokens ?? 0,
-        outputTokens: res.usage?.completionTokens ?? 0,
-        latencyMs: Date.now() - startTime,
-        isSuccess: true
-      });
-      return { object: res.object as T, usedEndpoint: ep.endpointId };
+      // Only SDK object generation is tool-free and safe to re-plan. Never
+      // replay a CLI process, provider tool, approval, or executed task step.
+      const adapter = createLanguageModel(pool, ep, params.reasoningEffort);
+      let correction = "";
+      for (;;) {
+        const admission = await prepareContextStep({
+          system: system + correction, contextSources: params.contextSources,
+          toolsDescription: contract ? { name: contract.name, description: contract.description, schema } : schema,
+          messages: [{ role: "user", content: prompt }],
+          contextWindow: routeWindow(pool, ep), groupHandoff: params.groupHandoff, signal: params.abortSignal,
+          summarize: async () => { throw new Error("规划请求没有可摘要的历史"); }
+        });
+        params.abortSignal?.throwIfAborted();
+        const started = Date.now();
+        const usage = (actual: { promptTokens: number; completionTokens: number } | undefined, success: boolean) =>
+          recordUsage(ep, {
+            traceId: params.traceId, expertId: params.expertId,
+            inputTokens: actual?.promptTokens ?? 0, outputTokens: actual?.completionTokens ?? 0,
+            latencyMs: Date.now() - started, success
+          });
+        try {
+          const res = await generateObject({
+            model: withModelRetries(adapter, params.onRetry, undefined, undefined, () => admission), maxRetries: 0, schema: params.schema,
+            ...(contract ? { schemaName: contract.name, schemaDescription: contract.description } : {}),
+            system: admission.system, prompt, temperature: 0.1,
+            abortSignal: params.abortSignal
+          });
+          params.abortSignal?.throwIfAborted();
+          markSuccess(ep);
+          usage(res.usage, true);
+          return { object: res.object as T, usedEndpoint: ep.endpointId };
+        } catch (err) {
+          params.abortSignal?.throwIfAborted();
+          if (!contract || !invalidResponse(err)) throw err;
+          usage(err.usage, false);
+          const failure = structureIssue(contract, validator, err.text);
+          if (correctionUsed || err.finishReason === "content-filter" || err.finishReason === "error") throw failure;
+          correctionUsed = true;
+          correction = `\n\n前一份输出未通过结构校验（${failure.detail}）。${contract.correction}`;
+          params.onRetry?.({ phase: "structure", reason: failure.detail, delayMs: 0, attempt: 1, limit: 1 });
+        }
+      }
     } catch (err) {
+      // A rejected plan is not a sick endpoint. Never send a malformed plan
+      // to a different model or silently change a user-selected route.
+      if (err instanceof InvalidStructure) throw err;
       // 用户取消：立即上抛，不再降级尝试其他通道，也不计入通道故障
       if (params.abortSignal?.aborted || terminalBudgetFailure(err, params)) throw err;
       lastError = err;

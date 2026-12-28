@@ -6,17 +6,49 @@ import {
 import pptxgen from "pptxgenjs";
 import { PDFDocument, rgb, type PDFPage } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
+import { makeExcel, type DocumentTable } from "./excel.js";
+import type { ArtifactFormatId } from "./formats.js";
+import { makeEpub, makeHtml, makeRtf, makeTxt } from "./generators/office-extra.js";
+import { makeCsv, makeJson, makeSql, makeToml, makeTsv, makeXml, makeYaml } from "./generators/data.js";
+import {
+  makeDesignTokens, makeDrawio, makeExcalidraw, makeFreeMind, makeGraphviz,
+  makeMermaid, makePlantUml, makeSvg, makeXMind,
+  type DiagramInput, type MindMapNode
+} from "./generators/design-diagrams.js";
+import {
+  makeDxf, makeGlb, makeGltf, makeObj, makeScad, makeStl,
+  type Cad2DInput, type Scene3DInput
+} from "./generators/model3d.js";
+import {
+  makeIcs, makeSrt, makeVcf, makeVtt, makeZip,
+  type BundleFileInput, type CalendarEventInput, type ContactInput, type SubtitleCueInput
+} from "./generators/misc.js";
 
-export type DocumentFormat = "md" | "docx" | "pptx" | "pdf";
+export type { DocumentTable } from "./excel.js";
+export type { ArtifactFormatId, DocumentFormat } from "./formats.js";
+export type { DiagramInput, MindMapNode } from "./generators/design-diagrams.js";
+export type { Cad2DInput, Scene3DInput } from "./generators/model3d.js";
+export type { BundleFileInput, CalendarEventInput, ContactInput, SubtitleCueInput } from "./generators/misc.js";
+
 export interface DocumentSection {
   heading?: string;
   paragraphs: string[];
   bullets?: string[];
 }
 export interface DocumentInput {
-  format: DocumentFormat;
+  format: ArtifactFormatId;
   title: string;
   sections: DocumentSection[];
+  tables?: DocumentTable[];
+  diagram?: DiagramInput;
+  mindmap?: MindMapNode;
+  scene3d?: Scene3DInput;
+  cad2d?: Cad2DInput;
+  events?: CalendarEventInput[];
+  contacts?: ContactInput[];
+  subtitles?: SubtitleCueInput[];
+  files?: BundleFileInput[];
+  rawContent?: string;
 }
 
 const MAX_SECTIONS = 24;
@@ -35,7 +67,19 @@ function clean(input: string, max: number): string {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]/gu, "").trim();
 }
 
-function normalize(input: DocumentInput): { title: string; sections: DocumentSection[] } {
+function tableToMarkdown(table: DocumentTable): string {
+  const cols = Math.max(table.headers.length, ...table.rows.map(r => r.length), 1);
+  const pad = (row: string[]) => Array.from({ length: cols }, (_, i) => String(row[i] ?? "").replaceAll("|", "\\|").replace(/\r?\n/g, " "));
+  const header = pad(table.headers.length ? table.headers : Array.from({ length: cols }, (_, i) => `列${i + 1}`));
+  const lines = [
+    `| ${header.join(" | ")} |`,
+    `| ${header.map(() => "---").join(" | ")} |`,
+    ...table.rows.map(r => `| ${pad(r).join(" | ")} |`)
+  ];
+  return lines.join("\n");
+}
+
+function normalize(input: DocumentInput): { title: string; sections: DocumentSection[]; tables?: DocumentTable[] } {
   const title = clean(input.title, 120);
   if (!title) throw new Error("文档需要标题");
   if (input.sections.length > MAX_SECTIONS) throw new Error("文档章节过多");
@@ -50,9 +94,26 @@ function normalize(input: DocumentInput): { title: string; sections: DocumentSec
     total += heading.length + [...paragraphs, ...bullets].reduce((sum, text) => sum + text.length, 0);
     return { heading, paragraphs, bullets };
   }).filter(({ heading, paragraphs, bullets }) => heading || paragraphs.length || bullets.length);
+  const tables = input.tables?.length ? input.tables : undefined;
+  if (tables) {
+    for (const table of tables) {
+      total += (table.name?.length ?? 0)
+        + table.headers.reduce((sum, cell) => sum + cell.length, 0)
+        + table.rows.reduce((sum, row) => sum + row.reduce((s, cell) => s + cell.length, 0), 0);
+    }
+  }
   if (total > MAX_CONTENT_LENGTH) throw new Error("文档正文超过 40000 字符");
-  if (sections.length === 0) throw new Error("文档需要正文");
-  return { title, sections };
+  const hasRichPayload = Boolean(
+    tables?.length || input.rawContent?.trim() || input.diagram?.nodes?.length || input.mindmap?.text
+    || input.scene3d?.parts?.length || input.cad2d?.entities?.length || input.events?.length
+    || input.contacts?.length || input.subtitles?.length || input.files?.length
+  );
+  if (sections.length === 0 && !hasRichPayload) throw new Error("文档需要正文");
+  const effectiveSections = sections.length > 0 ? sections : (tables ?? []).map((table, idx) => ({
+    heading: table.name || `表格 ${idx + 1}`,
+    paragraphs: [tableToMarkdown(table)]
+  }));
+  return { title, sections: effectiveSections, tables };
 }
 
 function wrap(text: string, maximum: number, width: (text: string) => number): string[] {
@@ -271,20 +332,75 @@ async function makePdf(title: string, sections: DocumentSection[]): Promise<Uint
 }
 
 export async function generateDocument(input: DocumentInput): Promise<Uint8Array> {
-  const { title, sections } = normalize(input);
+  const { title, sections, tables } = normalize(input);
   switch (input.format) {
+    // Office & Publishing
     case "md": {
+      if (input.rawContent?.trim() && sections.length === 0) {
+        return new TextEncoder().encode(input.rawContent.trim() + "\n");
+      }
       const blocks = [`# ${title}`];
       for (const { heading, paragraphs, bullets } of sections) {
         if (heading) blocks.push(`## ${heading}`);
         blocks.push(...paragraphs);
         if (bullets?.length) blocks.push(bullets.map(text => "- " + text.replaceAll("\n", "\n  ")).join("\n"));
       }
+      if (tables?.length && input.sections.length > 0) {
+        for (const table of tables) {
+          if (table.name) blocks.push(`## ${table.name}`);
+          blocks.push(tableToMarkdown(table));
+        }
+      }
       return new TextEncoder().encode(blocks.join("\n\n") + "\n");
     }
     case "docx": return makeWord(title, sections);
     case "pptx": return makeSlides(title, sections);
     case "pdf": return makePdf(title, sections);
+    case "rtf": return makeRtf(title, sections, input.rawContent);
+    case "epub": return makeEpub(title, sections);
+    case "html": return makeHtml(title, sections, tables, input.rawContent);
+    case "txt": return makeTxt(title, sections, input.rawContent);
+
+    // Spreadsheets
+    case "xlsx": return makeExcel(title, sections, tables);
+    case "csv": return makeCsv(title, sections, tables, input.rawContent);
+    case "tsv": return makeTsv(title, sections, tables, input.rawContent);
+
+    // Structured Data
+    case "json": return makeJson(title, sections, tables, input.rawContent);
+    case "yaml": return makeYaml(title, sections, tables, input.rawContent);
+    case "xml": return makeXml(title, sections, tables, input.rawContent);
+    case "toml": return makeToml(title, sections, input.rawContent);
+    case "sql": return makeSql(title, sections, tables, input.rawContent);
+
+    // 2D Design & Figma Interchange
+    case "svg": return makeSvg(title, sections, input.diagram, input.rawContent);
+    case "tokens_json": return makeDesignTokens(title, sections, input.rawContent);
+
+    // Diagrams & Mindmaps
+    case "drawio": return makeDrawio(title, sections, input.diagram, input.rawContent);
+    case "excalidraw": return makeExcalidraw(title, sections, input.diagram, input.rawContent);
+    case "mmd": return makeMermaid(title, sections, input.diagram, input.rawContent);
+    case "puml": return makePlantUml(title, sections, input.diagram, input.rawContent);
+    case "dot": return makeGraphviz(title, sections, input.diagram, input.rawContent);
+    case "mm": return makeFreeMind(title, sections, input.mindmap, input.rawContent);
+    case "xmind": return makeXMind(title, sections, input.mindmap);
+
+    // 3D Models & CAD
+    case "glb": return makeGlb(title, input.scene3d);
+    case "gltf": return makeGltf(title, input.scene3d, input.rawContent);
+    case "obj": return makeObj(title, input.scene3d, input.rawContent);
+    case "stl": return makeStl(title, input.scene3d, input.rawContent);
+    case "scad": return makeScad(title, input.scene3d, input.rawContent);
+    case "dxf": return makeDxf(title, input.cad2d, input.rawContent);
+
+    // Schedule, Contacts, Subtitles & Archives
+    case "ics": return makeIcs(title, sections, input.events, input.rawContent);
+    case "vcf": return makeVcf(title, sections, input.contacts, input.rawContent);
+    case "srt": return makeSrt(sections, input.subtitles, input.rawContent);
+    case "vtt": return makeVtt(sections, input.subtitles, input.rawContent);
+    case "zip": return makeZip(title, sections, input.files);
+
     default: throw new Error("未支持的文档格式");
   }
 }

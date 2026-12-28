@@ -52,6 +52,12 @@ it("enforces declared scope before approval and rechecks under the file lock", a
   const all = { ...createWorkspaceTools({ primary: root, extra: [other] }, "t", approval),
     "pty.execCommand": { execute: vi.fn() } as any, "agent.create": { execute: vi.fn() } as any };
   const tools = scopeTools(all, root, ["src"]);
+  expect(await tools["fs.listRoots"]!.execute!({}, call)).toMatchObject({ roots: [
+    { role: "primary", writable: false, writeAccess: "by-path" },
+    { role: "extra", writable: false, writeAccess: "read-only" }
+  ] });
+  expect(await scopeTools(all, root, [])["fs.listRoots"]!.execute!({}, call))
+    .toMatchObject({ roots: [{ writeAccess: "read-only" }, { writeAccess: "read-only" }] });
   expect(tools["pty.execCommand"]).toBeUndefined();
   expect(tools["agent.create"]).toBeUndefined();
   expect(scopeTools(all, root, [])["fs.editFile"]).toBeUndefined();

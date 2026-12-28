@@ -2,16 +2,38 @@ import { useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useDialogFocus } from "../../lib/dialog-focus";
 import { ArtifactLinks, Markdown } from "./Markdown";
-import { Download, File, FileText, Loader2, Presentation, X } from "lucide-react";
+import {
+  Box, Calendar, Download, File, FileArchive, FileCode2, FileSpreadsheet,
+  FileText, Loader2, PenTool, Presentation, Workflow, X
+} from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { daemonRpc } from "../../lib/daemon-rpc";
-import { attachmentFormat, attachmentSize, type AttachmentDisplay } from "../../lib/document-attachments";
+import {
+  artifactCategory, artifactPreviewMode, attachmentFormat, attachmentSize,
+  type ArtifactDisplayCategory, type ArtifactPreviewMode, type AttachmentDisplay
+} from "../../lib/document-attachments";
+
+const CATEGORY_STYLE: Record<ArtifactDisplayCategory, { Icon: typeof File; color: string }> = {
+  document: { Icon: FileText, color: "bg-blue/10 text-blue" },
+  presentation: { Icon: Presentation, color: "bg-amber-bg text-amber" },
+  spreadsheet: { Icon: FileSpreadsheet, color: "bg-green/10 text-green" },
+  data: { Icon: FileCode2, color: "bg-blue/10 text-blue" },
+  design: { Icon: PenTool, color: "bg-purple-500/10 text-purple-500" },
+  diagram: { Icon: Workflow, color: "bg-indigo-500/10 text-indigo-500" },
+  model3d: { Icon: Box, color: "bg-cyan-500/10 text-cyan-600" },
+  cad: { Icon: Box, color: "bg-cyan-500/10 text-cyan-600" },
+  schedule: { Icon: Calendar, color: "bg-amber-bg text-amber" },
+  archive: { Icon: FileArchive, color: "bg-subtle text-fg-muted" },
+  other: { Icon: File, color: "bg-blue/10 text-blue" }
+};
 
 function FileLabel({ file }: { file: AttachmentDisplay }) {
   const format = attachmentFormat(file);
   const size = attachmentSize(file.size);
-  const Icon = format === "PPTX" ? Presentation : format === "PDF" || format === "DOCX" || format === "MD" ? FileText : File;
-  const color = format === "PPTX" ? "bg-amber-bg text-amber" : format === "PDF" ? "bg-red-bg text-red" : "bg-blue/10 text-blue";
+  const category = artifactCategory(file);
+  const { Icon, color } = format === "PDF"
+    ? { Icon: FileText, color: "bg-red-bg text-red" }
+    : CATEGORY_STYLE[category];
   return <>
     <span className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg ${color}`}><Icon size={14} aria-hidden /></span>
     <span className="min-w-0 flex-1">
@@ -32,10 +54,13 @@ export function DocumentDraftChip({ file, onRemove }: { file: AttachmentDisplay;
   );
 }
 
-function MarkdownPreview({ file, body, onClose, onSave }: {
-  file: AttachmentDisplay; body: string; onClose: () => void; onSave: () => void;
+type PreviewPayload = { mode: Exclude<ArtifactPreviewMode, "none">; text: string; svgDataUrl?: string };
+
+function ArtifactPreviewDialog({ file, payload, onClose, onSave }: {
+  file: AttachmentDisplay; payload: PreviewPayload; onClose: () => void; onSave: () => void;
 }) {
   const ref = useDialogFocus({ onClose, initialFocus: "[aria-label=关闭]" });
+  const [showSvgSource, setShowSvgSource] = useState(false);
   return createPortal(
     <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 p-5" onClick={onClose}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={file.name}
@@ -43,21 +68,41 @@ function MarkdownPreview({ file, body, onClose, onSave }: {
         className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-line bg-surface text-fg shadow-2xl">
         <div className="flex items-center gap-3 border-b border-line px-5 py-3">
           <FileLabel file={file} />
+          {payload.mode === "svg-image" && (
+            <button type="button" className="rounded-lg px-2 py-1.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
+              onClick={() => setShowSvgSource(v => !v)}>
+              {showSvgSource ? "查看预览" : "查看源码"}
+            </button>
+          )}
           <button type="button" className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-blue hover:bg-hover" onClick={onSave}>
             <Download size={14} />保存
           </button>
           <button type="button" aria-label="关闭" className="rounded-lg p-1.5 hover:bg-hover" onClick={onClose}><X size={16} /></button>
         </div>
         <div className="min-h-0 overflow-auto break-words px-6 py-5 text-[14px] leading-[1.78] sm:px-10">
-          <ArtifactLinks.Provider value={null}><Markdown text={body} /></ArtifactLinks.Provider>
+          {payload.mode === "markdown" && (
+            <ArtifactLinks.Provider value={null}><Markdown text={payload.text} /></ArtifactLinks.Provider>
+          )}
+          {payload.mode === "svg-image" && !showSvgSource && payload.svgDataUrl && (
+            <div className="flex items-center justify-center rounded-xl border border-line bg-subtle p-6">
+              {/* Render SVG strictly via <img> so embedded scripts/handlers can never execute in the app DOM. */}
+              <img src={payload.svgDataUrl} alt={file.name} className="max-h-[60vh] max-w-full object-contain" />
+            </div>
+          )}
+          {(payload.mode === "code" || (payload.mode === "svg-image" && showSvgSource)) && (
+            <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-xl bg-subtle p-4 font-mono text-xs leading-relaxed text-fg">
+              <code>{payload.text}</code>
+            </pre>
+          )}
         </div>
       </div>
     </div>, document.body);
 }
 
 export function DocumentLink({ file, children }: { file: AttachmentDisplay; children?: ReactNode }) {
-  const previewable = file.kind === "artifact" && attachmentFormat(file) === "MD";
-  const [preview, setPreview] = useState<string>();
+  const previewMode = artifactPreviewMode(file);
+  const previewable = previewMode !== "none";
+  const [preview, setPreview] = useState<PreviewPayload>();
   const [state, setState] = useState<"idle" | "loading" | "saved">("idle");
   const [error, setError] = useState("");
   async function open(read = false) {
@@ -69,9 +114,14 @@ export function DocumentLink({ file, children }: { file: AttachmentDisplay; chil
       const record = records?.find((item) => item.id === file.id);
       const data = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/.exec(record?.dataUrl ?? "")?.[1];
       if (!data) throw new Error("文件不在本机，或已被清理。");
-      if (read && previewable) {
+      if (read && previewMode !== "none") {
         const bytes = Uint8Array.from(atob(data), character => character.charCodeAt(0));
-        setPreview(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        setPreview({
+          mode: previewMode,
+          text,
+          svgDataUrl: previewMode === "svg-image" ? `data:image/svg+xml;base64,${data}` : undefined
+        });
         setState("idle");
         return;
       }
@@ -106,7 +156,7 @@ export function DocumentLink({ file, children }: { file: AttachmentDisplay; chil
   const status = <>
     {state === "saved" && <span className="px-1 text-[10.5px] text-fg-muted" role="status">{isTauri() ? "已保存文件" : "已发起下载"}</span>}
     {error && <span className="px-1 text-[11px] break-words text-red" role="alert">{error}</span>}
-    {preview !== undefined && <MarkdownPreview file={file} body={preview} onClose={() => setPreview(undefined)}
+    {preview !== undefined && <ArtifactPreviewDialog file={file} payload={preview} onClose={() => setPreview(undefined)}
       onSave={() => { setPreview(undefined); void open(); }} />}
   </>;
   if (children) return <>

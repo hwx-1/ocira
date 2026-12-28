@@ -1,17 +1,32 @@
-import { randomUUID } from "node:crypto";
+import {
+  MemoryGetSchema, MemoryListSchema, MemoryManagedRecordSchema, MemoryPageSchema, MemorySearchSchema,
+  MemorySourcesSchema, MemorySourcesResultSchema
+} from "@myagent/protocol-sdk";
+import { memoryPage } from "../../memory/storage/browse.js";
+import { projectMemoryView } from "../../system/memory-projection.js";
+import { cloudSession } from "../../system/cloud-session.js";
+import { addManualMemory, manageMemory, memoryMutationMethods } from "../../memory/management.js";
 import path from "node:path";
 import { z } from "zod";
-import { ThreadMemoryTargetSchema, ThreadMemoryUpdateSchema } from "@myagent/protocol-sdk";
+import { MemoryRequestIdSchema, MemoryPolicyQuerySchema, MemoryPolicyViewSchema, MemoryTextSchema, LegacyMemoryApprovalSchema, MemoryCandidateTargetSchema, MemoryReviewSchema, MemoryReviewResultSchema,
+  ThreadMemoryTargetSchema, ThreadMemoryUpdateSchema } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { assertNoSecretInMemory } from "../../system/bot-store.js";
 import { MemoryCandidateStore, recipeKey } from "../../memory/candidates.js";
+import { LegacyApprovalError } from "../../memory/review.js";
+import { memoryWrite } from "../../memory/storage/receipts.js";
 import { MemorySummaries } from "../../system/memory-summaries.js";
+import { resolveMemoryConflict } from "../../memory/resolution.js";
 import { readThreadMemoryPolicy, updateThreadMemoryPolicy } from "../../system/thread-memory.js";
 import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
-import { routeGroup, type RpcRoutes } from "./context.js";
+import { guardRoutes, routeGroup, type RpcRoutes } from "./context.js";
+
+function validateSession(id?: string) {
+  if (id && cloudSession.status().sessionId !== id) throw new Error("账号已变化，请重新打开记忆管理");
+}
 
 export class MemoryRpc {
   constructor(private readonly services: Pick<DaemonRuntime, "chat" | "connections" | "events" | "tasks">) {}
@@ -36,7 +51,7 @@ export class MemoryRpc {
       this.memoryCandidatesForOwner(); // Also initializes the verified legacy receipt table.
       this.summaries = new MemorySummaries(daemonDb, {
         owner: namedAgentOwner,
-        enabled: () => engineSettings.get().personalization.memoryEnabled,
+        enabled: () => engineSettings.memoryState()?.memoryEnabled === true,
         canRead: (target, createdAt) => target.kind === "chat"
           ? historySync.canUseConversation(target.id, createdAt) : historySync.canUseTask(target.id, createdAt),
         busy: () => this.services.tasks.state.busy || this.services.chat.activeChats.size > 0
@@ -49,7 +64,58 @@ export class MemoryRpc {
     }
   }
 
-  readonly routes: RpcRoutes = {
+  readonly routes: RpcRoutes = guardRoutes(({ stdio, remote, clientOwner }) => {
+    if (!stdio || remote || clientOwner() !== daemonDb.memory.currentOwner()) {
+      throw new Error("只有当前账号的本机桌面端可管理记忆");
+    }
+  }, {
+    "memory.v2.policy": ({ params, reply }) => {
+      const { sessionId } = MemoryPolicyQuerySchema.parse(params);
+      const session = cloudSession.status().sessionId;
+      validateSession(sessionId);
+      const state = engineSettings.memoryState();
+      if (!state) throw new Error("暂时无法确认记忆设置");
+      reply(MemoryPolicyViewSchema.parse({ paging: true, resolveConflict: true, semantic: daemonDb.memory.semanticStatus(), sessionId: session,
+        memoryEnabled: state.memoryEnabled,
+        memoryAutoGenerate: state.memoryAutoGenerate, projectionState: state.projectionState, revision: state.revision }));
+    },
+    ...routeGroup(["memory.v2.list", "memory.v2.search"], ({ method, params, reply }) => {
+      const input = (method === "memory.v2.search" ? MemorySearchSchema : MemoryListSchema).parse(params);
+      validateSession(input.sessionId);
+      const owner = daemonDb.memory.currentOwner();
+      const page = daemonDb.db.transaction(() => memoryPage(daemonDb.db, owner, input,
+        (row, proof) => projectMemoryView(row, owner, proof)))();
+      reply(MemoryPageSchema.parse(page));
+    }),
+    ...routeGroup(["memory.v2.get", "memory.v2.sources"], ({ method, params, reply }) => {
+      const input = (method === "memory.v2.get" ? MemoryGetSchema : MemorySourcesSchema).parse(params);
+      validateSession(input.sessionId);
+      const row = daemonDb.db.transaction(() => {
+        const record = daemonDb.getMemory(input.id);
+        if (!record || input.revision !== undefined && input.revision !== record.updatedAt) {
+          throw new Error("记忆或指定版本已不可用");
+        }
+        const proof = daemonDb.db.prepare("SELECT evidence_owner AS owner FROM project_memory_provenance WHERE memory_id=?")
+          .get(input.id) as { owner?: string } | undefined;
+        return projectMemoryView(record, daemonDb.memory.currentOwner(), proof?.owner);
+      })();
+      if (method === "memory.v2.get") reply(MemoryManagedRecordSchema.parse(row));
+      else reply(MemorySourcesResultSchema.parse({ id: row.id, revision: row.updatedAt,
+        sourceTaskId: row.sourceTaskId, sourceSessionId: row.sourceSessionId, provenance: row.provenance }));
+    }),
+    "memory.v2.resolveConflict": ({ params, reply }) => {
+      if (!engineSettings.memoryState()?.memoryEnabled) throw new Error("长期记忆已关闭");
+      const result = resolveMemoryConflict(daemonDb, params, cloudSession.status().sessionId);
+      reply(result);
+      if ("id" in result) this.services.events.emit({ type: "memory.updated" });
+    },
+    ...routeGroup(memoryMutationMethods, ({ method, params, reply }) => {
+      const result = manageMemory(daemonDb, method, params, {
+        sessionId: cloudSession.status().sessionId, enabled: () => engineSettings.memoryState()?.memoryEnabled === true
+      });
+      reply(result);
+      if (!("count" in result)) this.services.events.emit({ type: "memory.updated" });
+    }),
     ...routeGroup(["memory.thread.get", "memory.thread.update"], ({ method, params, clientOwner, reply }) => {
       const owner = clientOwner();
       if (!owner) throw new Error("会话记忆设置仅在本机桌面端可用");
@@ -71,52 +137,28 @@ export class MemoryRpc {
         if (result.summarize !== undefined) this.services.events.emit({ type: "memory.updated" });
       }
     }),
-    "memory.list": ({ params, clientOwner, reply }) => {
+    "memory.list": ({ params, reply }) => {
       const list = z.object({
+        sessionId: MemoryRequestIdSchema.optional(),
         projectPath: z.string().trim().min(1).max(4096).optional(),
         botId: z.string().trim().min(1).max(128).optional()
       }).parse(params);
+      validateSession(list.sessionId);
       const rows = daemonDb.listMemories(list.projectPath ? path.resolve(list.projectPath) : undefined, list.botId);
-      const owner = clientOwner();
+      const owner = daemonDb.memory.currentOwner();
       const evidenceOwners = daemonDb.memoryEvidenceOwners();
-      const result = rows.flatMap(row => {
-        const { provenance, ...base } = row;
-        if (!owner && (provenance?.supersededAt !== undefined || provenance?.conflict)) return [];
-        const evidenceOwner = evidenceOwners.get(row.id);
-        if (!owner || (evidenceOwner && evidenceOwner !== owner)) {
-          if (evidenceOwner) base.sourceTaskId = null;
-          return [{ ...base, ...(owner && (provenance?.supersededAt !== undefined || provenance?.conflict) && {
-            provenance: { ...(provenance?.supersededAt !== undefined && { supersededAt: provenance.supersededAt, supersededBy: provenance.supersededBy }),
-              ...(provenance?.conflict && { conflict: provenance.conflict }) }
-          }) }];
-        }
-        if (!provenance?.sources?.length) return [row];
-        // Source identifiers are local evidence, not a way to discover a
-        // deleted conversation, revoked account scope, or another project.
-        const sources = provenance.sources.filter(ref => {
-          if (ref.kind === "task") {
-            const task = daemonDb.getTask(ref.id);
-            return task?.workspacePath === row.projectPath && !task.archivedAt && historySync.canUseTask(ref.id, task.createdAt) &&
-              Boolean(daemonDb.db.prepare("SELECT 1 FROM task_checkpoints WHERE task_id=? AND round=?").get(ref.id, ref.turn));
-          }
-          const chat = daemonDb.getChatSession(ref.id);
-          return chat?.projectPath === row.projectPath && !chat.archivedAt && historySync.canUseConversation(ref.id, chat.createdAt) &&
-            Boolean(daemonDb.db.prepare("SELECT 1 FROM chat_messages WHERE session_id=? AND id=? AND role='user'").get(ref.id, ref.turn));
-        });
-        if (row.sourceTaskId && !sources.some(ref => ref.kind === "task" && ref.id === row.sourceTaskId)) base.sourceTaskId = null;
-        return [{ ...base, provenance: { ...provenance, sources } }];
-      });
-      reply(result);
+      reply(rows.map(row => projectMemoryView(row, owner, evidenceOwners.get(row.id))));
     },
     "memory.add": ({ params, reply }) => {
       const input = z.object({
-        content: z.string().trim().min(1).max(500),
+        content: MemoryTextSchema,
         scope: z.enum(["global", "project", "bot"]).default("global"),
         projectPath: z.string().trim().min(1).max(4096).nullable().optional(),
         botId: z.string().trim().min(1).max(128).nullable().optional(),
         pinned: z.boolean().optional()
       }).parse(params);
-      if (input.scope === "project" && !input.projectPath) throw new Error("项目级记忆必须指定 projectPath");
+      if (input.scope === "project" && (!input.projectPath || !path.isAbsolute(input.projectPath)
+          || !daemonDb.getProject(path.resolve(input.projectPath)))) throw new Error("项目级记忆必须指定已登记项目的 projectPath");
       if (input.scope === "bot" && (!input.botId || !daemonDb.getBot(input.botId))) {
         throw new Error("机器人级记忆必须指定存在的 botId");
       }
@@ -124,8 +166,8 @@ export class MemoryRpc {
         throw new Error("记忆的项目或 Bot 标识与所选作用域不符");
       }
       assertNoSecretInMemory(input.content);
-      const row = daemonDb.addMemory({
-        id: `mem_${randomUUID()}`,
+      if (!engineSettings.memoryState()?.memoryEnabled) throw new Error("长期记忆已关闭");
+      const row = addManualMemory(daemonDb, {
         scope: input.scope,
         projectPath: input.scope === "project" ? path.resolve(input.projectPath!) : null,
         botId: input.scope === "bot" ? input.botId : null,
@@ -133,16 +175,17 @@ export class MemoryRpc {
         pinned: input.pinned
       });
       this.services.events.emit({ type: "memory.updated" });
-      reply(row);
+      reply(projectMemoryView(row, daemonDb.memory.currentOwner(), row.provenance ? daemonDb.memoryEvidenceOwners().get(row.id) : undefined));
     },
     "memory.update": ({ params, reply }) => {
       const { id: memoryId, ...changes } = z.object({
         id: z.string().trim().min(1).max(128),
-        content: z.string().trim().min(1).max(500).optional(),
+        content: MemoryTextSchema.optional(),
         pinned: z.boolean().optional()
       }).parse(params);
       if (changes.content === undefined && changes.pinned === undefined) throw new Error("未提供记忆修改内容");
       if (changes.content !== undefined) assertNoSecretInMemory(changes.content);
+      if (!engineSettings.memoryState()?.memoryEnabled) throw new Error("长期记忆已关闭");
       if (!daemonDb.updateMemory(memoryId, changes)) throw new Error("记忆条目不存在");
       this.services.events.emit({ type: "memory.updated" });
       reply({ updated: true });
@@ -166,40 +209,55 @@ export class MemoryRpc {
       }
       reply(result);
     }),
-    ...routeGroup(["memory.candidates.list", "memory.candidates.approve", "memory.candidates.reject"], ({ method, params, stdio, remote, reply }) => {
-      if (!stdio || remote) throw new Error("只有本机桌面可管理记忆候选");
-      const owner = namedAgentOwner();
+    ...routeGroup(["memory.candidates.list", "memory.candidates.approve", "memory.candidates.reject", "memory.v2.review"], ({ method, params, reply, fail }) => {
+      const owner = daemonDb.memory.currentOwner();
       const candidates = this.memoryCandidatesForOwner();
-      const target = z.object({
-        candidateId: z.string().regex(/^mem[cs]_[a-f0-9-]{36}$/u),
-        expectedRevision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
-      }).strict();
+      if (!engineSettings.memoryState()?.memoryEnabled) {
+        if (method === "memory.candidates.list") return reply([]);
+        throw new Error("长期记忆已关闭");
+      }
       let result: unknown;
       if (method === "memory.candidates.list") {
-        const { projectPath } = z.object({ projectPath: z.string().trim().min(1).max(4096).optional() }).strict().parse(params);
+        const { projectPath, sessionId } = z.object({ projectPath: z.string().trim().min(1).max(4096).optional(),
+          sessionId: MemoryRequestIdSchema.optional() }).strict().parse(params);
+        validateSession(sessionId);
         const summaries = this.summaries?.list(projectPath) ?? [];
         const repeated = new Set(summaries.flatMap(({ projectPath: path, evidence }) =>
           evidence.insight?.kind === "verification" ? [JSON.stringify([path, recipeKey(evidence.insight.check)])] : []));
         const singles = candidates.list(owner, projectPath)
           .filter(row => !repeated.has(JSON.stringify([row.projectPath, row.evidence.check])));
         result = [...singles, ...summaries];
-      } else if (method === "memory.candidates.approve") {
-        const { candidateId, expectedRevision, content, supersedesId, supersedesUpdatedAt } = target.extend({
-          content: z.string().trim().min(1).max(500),
-          supersedesId: z.string().trim().min(1).max(128).optional(),
-          supersedesUpdatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()
-        }).refine(p => (p.supersedesId === undefined) === (p.supersedesUpdatedAt === undefined)).parse(params);
-        const replaces = supersedesId && supersedesUpdatedAt !== undefined ? { id: supersedesId, updatedAt: supersedesUpdatedAt } : undefined;
-        result = candidateId.startsWith("mems_") && this.summaries ? this.summaries.decide(candidateId, expectedRevision, content, replaces)
-          : candidates.approve(owner, candidateId, expectedRevision, content, replaces);
-        this.services.events.emit({ type: "memory.updated" });
       } else {
-        const { candidateId, expectedRevision } = target.parse(params);
-        result = candidateId.startsWith("mems_") && this.summaries ? this.summaries.decide(candidateId, expectedRevision)
-          : candidates.reject(owner, candidateId, expectedRevision);
+        const input = method === "memory.v2.review" ? MemoryReviewSchema.parse(params)
+          : method === "memory.candidates.approve"
+            ? { ...LegacyMemoryApprovalSchema.parse(params), action: "approve" as const, requestId: undefined }
+            : { ...MemoryCandidateTargetSchema.parse(params), action: "reject" as const, requestId: undefined };
+        if ("sessionId" in input) validateSession(input.sessionId);
+        const { candidateId, expectedRevision } = input;
+        const decide = () => {
+          const summary = candidateId.startsWith("mems_") && this.summaries;
+          if (input.action === "reject") return summary ? summary.decide(candidateId, expectedRevision)
+            : candidates.reject(owner, candidateId, expectedRevision);
+          const { content, supersedesId, supersedesUpdatedAt } = input;
+          const replaces = supersedesId && supersedesUpdatedAt !== undefined ? { id: supersedesId, updatedAt: supersedesUpdatedAt } : undefined;
+          const legacy = method === "memory.candidates.approve";
+          return summary ? summary.decide(candidateId, expectedRevision, content, replaces, legacy)
+            : candidates.approve(owner, candidateId, expectedRevision, content, replaces, legacy);
+        };
+        try {
+          if (input.requestId !== undefined) {
+            const saved = memoryWrite(daemonDb, method, input, decide);
+            result = MemoryReviewResultSchema.parse("id" in saved
+              ? { id: saved.id, scope: saved.scope, projectPath: saved.projectPath } : saved);
+          } else result = decide();
+        } catch (error) {
+          if (!(error instanceof LegacyApprovalError)) throw error;
+          return fail({ code: -32602, message: error.message,
+            data: { details: { code: "MEMORY_LEGACY_APPROVAL_REJECTED", reasonClass: error.reasonClass } } });
+        }
         this.services.events.emit({ type: "memory.updated" });
       }
       reply(result);
     })
-  };
+  });
 }

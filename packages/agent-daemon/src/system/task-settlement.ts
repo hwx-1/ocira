@@ -1,15 +1,20 @@
 import { validateRunCandidate } from "./run-candidates.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { DagFailure, TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { DagFailure, FileDelivery, TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import { fileMessage } from "../delivery/decision.js";
+import { assessAttemptFiles } from "../delivery/assessment.js";
+import { evaluateFiles, type FileBaseline } from "../delivery/evidence.js";
+import { fileOperations } from "../delivery/operations.js";
 import { assessOutcome } from "../orchestrator/assess-outcome.js";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import {
   WorktreeCommitError, commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
 } from "../sandbox/git-worktree.js";
-import { extractGitErrorDetail } from "../sandbox/worktree-transaction.js";
+import { extractGitErrorDetail, observeWorktreeDirty } from "../sandbox/worktree-transaction.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
 import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
 import { recordBotReminder } from "./bot-reminders.js";
+import { settleGroupRequests } from "./group-requests.js";
 import { recordBotReceipt, resumeReturnedRun } from "./bot-review.js";
 
 interface Attempt {
@@ -20,8 +25,16 @@ interface Attempt {
   intent: string | null;
 }
 
+export interface TurnTranscript {
+  content: string;
+  toolSummary?: string;
+  sourceNodeId?: string;
+  publish?: boolean;
+}
+
 interface Intent {
   status: TaskOutcome;
+  files?: FileDelivery;
   error?: string;
   failure?: DagFailure;
   input?: TaskInput;
@@ -33,10 +46,11 @@ interface Intent {
   operationId?: string;
   evidence?: "executor" | "user_review";
   checks?: TaskCheckReceipt[];
-  transcript?: { content: string; toolSummary?: string };
+  transcript?: TurnTranscript;
 }
 
 interface Settlement extends Intent {
+  fileBaseline?: FileBaseline;
   attemptId?: string;
   instructionId?: number;
   commit?: boolean;
@@ -59,8 +73,10 @@ export function beginAttempt(taskId: string, round: number, instructionId?: numb
     // A prepared operation must be reconciled first (the unique index enforces this).
     db.db.prepare(`UPDATE task_attempts SET status = 'superseded', updated_at = ?
       WHERE task_id = ? AND status = 'running' AND intent IS NULL`).run(Date.now(), taskId);
-    db.db.prepare("INSERT INTO task_attempts(id, task_id, round, instruction_id, updated_at) VALUES (?,?,?,?,?)")
-      .run(id, taskId, round, instructionId ?? null, Date.now());
+    db.db.prepare(`INSERT INTO task_attempts(id, task_id, round, instruction_id, updated_at, group_membership)
+      VALUES (?,?,?,?,?,(SELECT m.membership_id FROM tasks t JOIN group_members m
+        ON m.group_id=t.group_id AND m.bot_id=t.bot_id WHERE t.id=?))`)
+      .run(id, taskId, round, instructionId ?? null, Date.now(), taskId);
     openCheckpoint(taskId, round, id, desktopOwner);
     resumeReturnedRun(taskId, round);
   })();
@@ -96,6 +112,20 @@ function worktree(task: TaskRow): WorktreeInfo {
 
 type VerifiedCommit = ReturnType<typeof inspectWorktreeCommit>;
 
+function rejectFiles(intent: Intent, files: FileDelivery, stage: DagFailure["stage"]): Intent {
+  const summary = fileMessage(files);
+  return { ...intent, files, status: "failed", error: summary, evidence: undefined, continueNext: false,
+    unverifiable: intent.unverifiable || files.outcome === "uncertain",
+    failure: { summary, stage, nodeId: intent.failure?.nodeId ?? "delivery" } };
+}
+
+function inspectDraft(task: TaskRow, intent: Intent) {
+  if (!intent.files || intent.status === "completed" || task.worktreeState !== "active" ||
+    !task.worktreePath || !task.branchName || !task.baseRef) return;
+  const dirty = observeWorktreeDirty(worktree(task));
+  if (dirty !== undefined) intent.files = { ...intent.files, dirty };
+}
+
 function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: VerifiedCommit) {
   const { id: taskId, round } = task;
   // A text-only exit cannot satisfy a requested code delivery. Recheck here so
@@ -106,6 +136,10 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       error: "本步骤要求修改文件，但未取得相对于任务基线的新提交。已停止后续派发。" };
   }
   const { status, error, input, evidence } = intent;
+  // Never publish a model's completion claim after the actual delivery failed.
+  if (intent.transcript && status !== "completed" && status !== "waiting_input") {
+    intent.transcript = { ...intent.transcript, content: "" };
+  }
   return db.db.transaction(() => {
     const claim = db.db.prepare(`UPDATE task_attempts SET status = ?, updated_at = ?
       WHERE id = ? AND task_id = ? AND round = ? AND status = 'running'
@@ -121,14 +155,25 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     };
     if (intent.discardQueued) db.clearQueuedFollowUps(taskId);
     db.updateTaskStatus(taskId, status);
-    if (intent.transcript) db.appendTaskTranscript({ taskId, round, role: "assistant", ...intent.transcript, status });
+    if (intent.transcript) {
+      const { content, toolSummary, sourceNodeId, publish } = intent.transcript;
+      db.appendTaskTranscript({ taskId, round, role: "assistant", content, toolSummary, status });
+      if (publish && content.trim() && (status === "completed" || status === "waiting_input")) {
+        append({ type: "task.final_answer", status, finalAnswer: content.trim(), ...(sourceNodeId && { sourceNodeId }), timestamp: Date.now() });
+      }
+    }
     const projections = persistOutcome(task, attempt.instructionId, status, intent);
+    if (projections.board?.planSourceId && !intent.continueNext) {
+      db.db.prepare("UPDATE group_board_tasks SET delivery_attempt_id=? WHERE id=? AND task_id=?")
+        .run(attempt.id, projections.board.id, taskId);
+    }
     const operation = intent.operationId ? { operationId: intent.operationId } : {};
     if (committed) append({ type: "worktree.committed", branch: task.branchName, ...operation, ...committed });
     const receipt = {
       type: "task.finished", status, ...(evidence && { evidence }), ...(input && { input }),
       ...(status === "failed" && intent.failure && { failure: intent.failure }),
       ...(error && { error }), ...(committed && { commitSha: committed.commitSha }),
+      ...(intent.files && { files: intent.files }),
       ...(intent.checks?.length && { checks: intent.checks }),
       ...operation,
       // 终态回执带上本轮唯一一份最终答案（干净 Markdown），供只消费终态的客户端直接展示。
@@ -137,10 +182,11 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       ...(status === "interrupted" && { reason: "daemon-restart" })
     };
     // Retain compact evidence independently of editable conversation history. No prompts, tool output or questions.
-    const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks,
+    const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks, files: intent.files,
       commitSha: committed?.commitSha, checkedCommit: !!(committed && intent.checkedCommit), delivery: receipt.delivery };
     db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")
       .run(JSON.stringify(proof), attempt.id);
+    settleGroupRequests(task, attempt.id, status, receipt.finalAnswer, projections.notifications, !!intent.continueNext);
     const checkpoint = readCheckpoint(taskId);
     if (intent.continueNext) {
       // Publish the verdict atomically, without closing the task or triggering
@@ -154,7 +200,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       recordBotReminder(projections.botRunId, taskId, seq);
     }
     return { task, status, pending, ...projections, instructionId: attempt.instructionId,
-      continueNext: !!intent.continueNext, unverifiable: !!intent.unverifiable, error };
+      continueNext: !!intent.continueNext, unverifiable: !!intent.unverifiable, error, finalAnswer: receipt.finalAnswer };
   })();
 }
 
@@ -164,7 +210,8 @@ function settleWorktreeCommit(
   task: TaskRow,
   attempt: Attempt,
   initialIntent: Intent,
-  options: Pick<Settlement, "reviewed" | "checkedRevision">
+  options: Pick<Settlement, "reviewed" | "checkedRevision">,
+  verifyTree: ReturnType<typeof assessAttemptFiles>["verifyTree"]
 ): { intent: Intent; committed?: VerifiedCommit } {
   let intent = initialIntent;
   try {
@@ -174,6 +221,11 @@ function settleWorktreeCommit(
       reviewed: options.reviewed ?? options.checkedRevision,
       prepare: (revision, willCommit) => {
         const { branch, parent, tree } = revision;
+        const problem = verifyTree(worktree(task), tree);
+        if (problem) {
+          intent = rejectFiles(intent, problem, "verification");
+          throw new Error(intent.error);
+        }
         const operationId = willCommit
           ? createHash("sha256").update(JSON.stringify(["git.commit", task.id, branch, parent, tree])).digest("hex")
           : undefined;
@@ -188,6 +240,7 @@ function settleWorktreeCommit(
     if (!result.commitSha) throw new WorktreeCommitError("VERIFICATION_FAILED", "没有可核对的提交");
     return { intent, committed: { ...result, commitSha: result.commitSha } };
   } catch (err) {
+    if (intent.status === "failed") return { intent };
     console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
     const error = err instanceof WorktreeCommitError
       ? err.userMessage()
@@ -195,6 +248,7 @@ function settleWorktreeCommit(
     return {
       intent: {
         operationId: intent.operationId,
+        files: intent.files,
         revision: intent.revision,
         checks: intent.checks,
         transcript: intent.transcript,
@@ -231,20 +285,35 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
     discardQueued: options.discardQueued
   };
   let committed: VerifiedCommit | undefined;
+  const expected = board?.deliveryContract ?? db.getTaskRound(task.id, task.round)?.deliveryContract;
+  const { result: files, verifyTree } = assessAttemptFiles(task, attempt.id, options.fileBaseline, expected?.outputs);
+  if (files && intent.status !== "waiting_input") {
+    intent.files = files;
+    if (files.outcome !== "satisfied" && intent.status !== "cancelled" &&
+        (options.status === "completed" || options.fileBaseline?.issue || files.reason !== "missing_output")) {
+      intent = rejectFiles(intent, files, options.fileBaseline?.issue ? "preparation" :
+        files.reason === "missing_output" ? "verification" : "execution");
+    } else if (files.outcome === "satisfied" && intent.checks?.some(c => c.status !== "passed")) {
+      intent.files = { ...files, outcome: "partial", reason: "check_failed" };
+    }
+  }
   if (intent.status === "completed" && task.workerId) {
     try {
       validateRunCandidate(task, options.commit && !options.reviewed ? options.checkedRevision : undefined, options.checks);
     } catch (error) {
-      intent = { status: "failed", unverifiable: true, transcript: intent.transcript, checks: intent.checks,
+      intent = { status: "failed", files: intent.files, unverifiable: true, transcript: intent.transcript, checks: intent.checks,
         error: "候选未通过：" + (error instanceof Error ? error.message.split("\n")[0].slice(0, 160) : "未取得验收凭据") };
     }
   }
   if (intent.status === "completed" && options.commit && task.isolation === "worktree") {
-    const settled = settleWorktreeCommit(task, attempt, intent, options);
+    const settled = settleWorktreeCommit(task, attempt, intent, options, verifyTree);
     intent = settled.intent;
     committed = settled.committed;
   }
-  if (!committed) prepare(attempt, intent);
+  if (!committed) {
+    inspectDraft(task, intent);
+    prepare(attempt, intent);
+  }
   return finalize(task, attempt, intent, committed);
 }
 
@@ -268,6 +337,10 @@ export function prepareRecovery(task: TaskRow, retryId?: string) {
     } catch {
       intent = { status: "interrupted", error: "无法核对已执行的操作，请检查任务分支与执行记录。未重复提交。" };
     }
+  }
+  if (saved && !intent.files && intent.status === "interrupted") {
+    intent.files = evaluateFiles(fileOperations(saved.id));
+    inspectDraft(task, intent);
   }
   return () => {
     if (saved && current(task.id)?.id !== saved.id) return;

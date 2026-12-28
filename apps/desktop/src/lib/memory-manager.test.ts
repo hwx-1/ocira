@@ -52,6 +52,9 @@ describe("project history and replacement", () => {
     const conflict = { state: "unresolved" as const, topic: "对话上下文" };
     const row = { ...project, pinned: true, provenance: { conflict: { ...conflict, private: "not for display" } } };
     expect(activeConflict(row)).toEqual(conflict);
+    for (const topic of ["单元测试", "主数据库", "运行时", "格式化", "依赖管理"]) {
+      expect(projectEvidence({ conflict: { ...conflict, topic }, edited: true })?.conflict?.topic).toBe(topic);
+    }
     expect(projectEvidence({ conflict: { ...conflict, topic: "架构方案" } })?.conflict?.topic).toEqual("架构方案");
     for (const outside of [{ ...row, botId: "b1" }, { ...row, projectPath: null }, { ...row, scope: "global" as const }]) {
       expect(activeConflict(outside)).toBeUndefined();

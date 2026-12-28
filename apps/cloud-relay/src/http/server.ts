@@ -510,7 +510,7 @@ export function createHttpServer(
         ...m,
         attachments: (m.attachments ?? []).map((a) => byId.get(a.id)).filter((a): a is NonNullable<typeof a> => Boolean(a))
       }));
-      sendJson(ctx.res, 200, result);
+      sendJson(ctx.res, 200, { ...result, conversationId: ctx.params.id });
     }),
     route("PATCH", "/v1/history/conversations/:id", async (ctx) => {
       const userId = await requireUser(ctx);

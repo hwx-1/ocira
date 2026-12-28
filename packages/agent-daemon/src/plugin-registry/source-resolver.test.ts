@@ -1,9 +1,12 @@
+import { githubInstallKey, legacyGithubKey, assertInstallDestination, assertOriginReceipt } from "./managed-origin.js";
+import { deploymentFingerprint } from "./activation.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readPackageTar } from "./package-tar.js";
 import { managedPluginsRoot } from "./install.js";
 import { httpsProxyForSite } from "../system/https-proxy.js";
 import {
@@ -72,6 +75,21 @@ describe("插件来源智能识别（URL / 包名 / 本地路径）", () => {
     });
   });
 
+  it("启动配置、私密参数和未知地址不能回落成公共 npm 搜索", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));
+    try {
+      for (const input of [
+        "npx -y demo --api-key private", "npm exec -- demo --token=private", "uvx demo --secret private",
+        '{"mcpServers":{"demo":{"command":"npx","args":["demo"],"env":{"KEY":"private"}}}}',
+        '{"command":"npx","args":[', "command: npx\nargs: [demo]", "https://example.invalid/mcp?key=private",
+        "foo; echo private", "Bearer private", "KEY=private demo"
+      ]) {
+        await expect(resolvePluginSource(input)).rejects.toThrow();
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
+  });
+
   it("识别本地插件目录（只读解析 package.json，不执行代码）", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-local-resolve-"));
     dirs.push(dir);
@@ -135,16 +153,16 @@ describe("插件来源智能识别（URL / 包名 / 本地路径）", () => {
     vi.stubEnv("NO_PROXY", "");
     vi.stubEnv("no_proxy", "");
     vi.stubEnv("https_proxy", "http://proxy.example:8080");
-    const get = vi.spyOn(https, "get").mockImplementation(() => {
+    const request = vi.spyOn(https, "request").mockImplementation(() => {
       throw Object.assign(new Error("proxy unavailable"), { code: "ECONNREFUSED" });
     });
     const result = await resolvePluginSource("github:org/demo");
     expect(result.candidates).toHaveLength(1);
     await expect(installGitHubPlugin(options)).rejects.toThrow(/HTTPS 代理/);
-    expect(get.mock.calls.map(([url]) => url)).toEqual([
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
       "https://api.github.com/repos/org/demo", "https://codeload.github.com/org/demo/tar.gz/HEAD"
     ]);
-    for (const call of get.mock.calls) {
+    for (const call of request.mock.calls) {
       expect(call[1]).toMatchObject({ agent: { options: { proxyEnv: { HTTPS_PROXY: "http://proxy.example:8080" } } } });
     }
     expect(fs.existsSync(root)).toBe(false);
@@ -170,7 +188,9 @@ describe("插件来源智能识别（URL / 包名 / 本地路径）", () => {
     const installed = await installGitHubPlugin({ ...options, fetchImpl, ref: "release/v1", subpath: "plugin" });
     expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(Array(2).fill("https://codeload.github.com/org/demo/tar.gz/release%2Fv1"));
     expect(installed.packageName).toBe("demo");
-    expect(fs.readdirSync(root)).toEqual(["github-org-demo-plugin"]);
+    expect(fs.readdirSync(root)).toEqual([githubInstallKey("org", "demo", "plugin")]);
+    expect(installed.origin).toEqual({ kind: "github", owner: "org", repo: "demo", packageName: "demo",
+      ref: "release/v1", subpath: "plugin", integrity: installed.integrity });
   });
 
   it("网关错误只重试一次，释放未消费的响应体", async () => {
@@ -210,6 +230,104 @@ describe("插件来源智能识别（URL / 包名 / 本地路径）", () => {
     expect(fs.existsSync(root)).toBe(false);
   });
 
+  it("归档数量、解压字节和保留文件都在写盘前检查", async () => {
+    const { options, src, archive, root } = gitFixture();
+    fs.writeFileSync(path.join(src, "plugin.json"), '{"id":"plain"}');
+    const bytes = archive();
+    await expect(readPackageTar(bytes, { source: "GitHub", budget: { entries: 9999, expanded: 0 } }))
+      .rejects.toThrow(/数量超限/);
+    await expect(readPackageTar(bytes, { source: "GitHub", budget: { entries: 0, expanded: 200 * 1024 * 1024 - 512 } }))
+      .rejects.toThrow(/解压总量超限/);
+    fs.writeFileSync(path.join(src, ".myagent-install.json"), "{}");
+    await expect(installGitHubPlugin({ ...options, fetchImpl: async () => new Response(archive()) }))
+      .rejects.toThrow(/保留路径/);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("仓库只导入选定目录，拒绝包内软硬链接并保留旧版", async () => {
+    const { options, src, archive, root } = gitFixture();
+    const subpath = "skills/中文 例子";
+    expect(parseGitHubInput("https://github.com/org/demo/tree/release%2Fv1/" + encodeURI(subpath)))
+      .toEqual({ owner: "org", repo: "demo", ref: "release/v1", subpath });
+    const skill = path.join(src, subpath);
+    fs.mkdirSync(skill, { recursive: true });
+    const main = path.join(skill, "SKILL.md");
+    fs.writeFileSync(main, "---\nname: review\ndescription: demo\n---\napproved");
+    fs.symlinkSync(subpath, path.join(src, "other"));
+    fs.writeFileSync(path.join(src, "sibling.txt"), "sibling");
+    const install = () => installGitHubPlugin({ ...options, subpath, fetchImpl: async () => new Response(archive()) });
+    const previous = await install();
+    expect(fs.readdirSync(previous.directory).sort()).toEqual([".myagent-install.json", "SKILL.md"]);
+    expect(previous.packageName).toBe("review");
+    fs.appendFileSync(main, "\nchanged");
+    const alias = path.join(skill, "alias.md");
+    fs.symlinkSync("SKILL.md", alias);
+    await expect(install()).rejects.toThrow(/普通文件/);
+    fs.unlinkSync(alias);
+    fs.linkSync(main, alias);
+    await expect(install()).rejects.toThrow(/普通文件/);
+    expect(fs.readFileSync(previous.manifestPath, "utf8")).toMatch(/approved$/);
+    expect(fs.readdirSync(root)).toEqual([path.basename(previous.directory)]);
+  });
+
+  it("名称折叠相同的子目录可同时安装，仓库大小写不产生重复，切换引用必须复核", async () => {
+    const { options, src, archive, root } = gitFixture();
+    const paths = ["a-b/c", "a/b-c", "技能/文档", "技能/代码", "A/b-c", "long/" + "名".repeat(70)];
+    expect(new Set(paths.map(subpath => githubInstallKey("ORG", "Demo", subpath))).size).toBe(paths.length);
+    expect(githubInstallKey("a-b", "c")).not.toEqual(githubInstallKey("a", "b-c"));
+    for (const subpath of paths.slice(0, 4)) {
+      fs.mkdirSync(path.join(src, subpath), { recursive: true });
+      fs.writeFileSync(path.join(src, subpath, "SKILL.md"), "---\nname: demo\ndescription: example\n---\n" + subpath);
+    }
+    const bytes = archive();
+    const install = (subpath: string, ref = "v1") => installGitHubPlugin({ ...options, ref, subpath, owner: "ORG",
+      fetchImpl: async () => new Response(bytes) });
+    const installed = await Promise.all(paths.slice(0, 4).map(p => install(p)));
+    expect(fs.readdirSync(root)).toHaveLength(4);
+    for (const [index, pkg] of installed.entries()) {
+      expect(path.basename(pkg.directory)).toBe(githubInstallKey("org", "demo", paths[index]));
+      expect(fs.readFileSync(pkg.manifestPath, "utf8").split("\n").at(-1)).toBe(paths[index]);
+      expect(() => assertOriginReceipt(pkg.directory, pkg.origin)).not.toThrow();
+    }
+    const first = installed[0];
+    const next = await install(paths[0], "v2");
+    expect(next.directory).toBe(first.directory);
+    expect(next.integrity).toBe(first.integrity);
+    const fingerprint = (pkg: typeof first) => deploymentFingerprint(pkg.directory, "same", undefined, [], pkg.origin);
+    expect(fingerprint(first)).not.toBe(fingerprint(next));
+    expect(() => assertOriginReceipt(next.directory, first.origin)).toThrow(/安装记录/);
+    expect(() => assertInstallDestination(next.directory, installed[1].origin, [])).toThrow(/安装目录已被占用/);
+  });
+
+  it("旧版目录只允许同仓库和完全相同的子路径升级，无法确认的现有文件保持原样", () => {
+    const { root } = gitFixture();
+    const key = "github-org-demo-a-b-c";
+    const dir = path.join(root, key);
+    const origin = { kind: "github" as const, owner: "org", repo: "demo", packageName: "test",
+      subpath: "a-b/c", ref: "v2", integrity: "sha256-AQ==" };
+    fs.mkdirSync(dir, { recursive: true });
+    expect(() => assertInstallDestination(dir, origin, [])).toThrow(/安装目录已被占用/);
+    fs.writeFileSync(path.join(dir, ".myagent-install.json"), JSON.stringify({
+      source: "https://github.com/ORG/demo", scriptsExecuted: false, ref: "v1", subpath: "a-b/c"
+    }));
+    expect(legacyGithubKey(root, origin)).toBe(key);
+    expect(legacyGithubKey(root, { ...origin, subpath: "a/b-c" })).toBeUndefined();
+    expect(() => assertInstallDestination(dir, { ...origin, subpath: "a/b-c" }, [])).toThrow(/原目录/);
+    expect(() => assertInstallDestination(dir, origin, [])).not.toThrow();
+  });
+
+  it("子目录路径检查先于下载，缺失的子目录不得回落到仓库根", async () => {
+    const { options, src, archive, root } = gitFixture();
+    const fetchImpl = vi.fn(async () => new Response(archive()));
+    for (const subpath of ["..", "a//b", "a\\b", "nul", "plugin."]) {
+      await expect(installGitHubPlugin({ ...options, subpath, fetchImpl })).rejects.toThrow(/子目录/);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    fs.writeFileSync(path.join(src, "plugin.json"), '{"id":"root"}');
+    await expect(installGitHubPlugin({ ...options, subpath: "missing", fetchImpl })).rejects.toThrow(/不存在/);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
   it("下载损坏、清单缺失、清单损坏和发布失败都清理暂存并保留旧版本", async () => {
     const { options, src, archive, root } = gitFixture();
     const manifest = path.join(src, "plugin.json");
@@ -229,10 +347,10 @@ describe("插件来源智能识别（URL / 包名 / 本地路径）", () => {
     });
     await expect(install(archive())).rejects.toThrow("publish failed");
     fail.mockRestore();
-    expect(fs.readdirSync(root)).toEqual(["github-org-demo"]);
+    expect(fs.readdirSync(root)).toEqual([githubInstallKey("org", "demo")]);
     expect(JSON.parse(fs.readFileSync(previous.manifestPath, "utf8")).name).toBe("original");
     expect((await install(archive())).packageName).toBe("updated");
-    expect(fs.readdirSync(root)).toEqual(["github-org-demo"]);
+    expect(fs.readdirSync(root)).toEqual([githubInstallKey("org", "demo")]);
   });
 
   it("installGitHubPlugin 安全下载解压到受管目录并写入 .myagent-install.json", async () => {

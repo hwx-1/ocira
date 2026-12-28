@@ -1,4 +1,5 @@
-import { assertDeploymentContent, assertLaunchPermissions } from "./activation.js";
+import { grantTransition, reviewedGrants } from "./permission-transitions.js";
+import { assertDeploymentContent, assertLaunchPermissions, missingLaunchPermissions } from "./activation.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -243,6 +244,7 @@ export class PluginRegistryStore {
           // 旧 JSON 损坏时仍按指纹变化清空授权，不阻塞新清单登记。
         }
       }
+      if (changed) this.retireSource(this.get(record.id)!, "version-changed");
       upsert.run(
         record.id,
         record.manifestId,
@@ -306,6 +308,7 @@ export class PluginRegistryStore {
     const removed = candidates;
     const stmt = this.db.prepare("DELETE FROM plugin_v2_records WHERE id = ?");
     const apply = (record: PluginRecordView) => {
+      this.retireSource(record, "uninstalled");
       stmt.run(record.id);
       this.audit({
         pluginId: record.id,
@@ -375,28 +378,40 @@ export class PluginRegistryStore {
     return this.get(id)!;
   }
 
-  setPermissions(id: string, permissions: PluginPermissionGrant[]): PluginRecordView {
-    const current = this.get(id);
-    if (!current) throw new Error(`插件未登记: ${id}`);
-    // Never block a revocation when a package has been deleted or modified.
-    const extendsAccess = permissions.some(grant => {
-      if (grant.decision !== "allow") return false;
-      const old = current.permissions.find(p => p.permission === grant.permission &&
-        p.decision === "allow" && p.manifestFingerprint === current.fingerprint);
-      return !old || old.scope !== grant.scope || (["commands", "hosts", "paths", "envKeys"] as const)
-        .some(field => grant[field]?.some(value => !old[field]?.includes(value)));
+  private atomic<T>(write: () => T): T {
+    return this.db.transaction ? this.db.transaction(write)() : write();
+  }
+
+  /** Re-evaluate live trust and the installed bytes at the same boundary that
+   * persists grants. A revocation never depends on access to the package. */
+  setPermissions(id: string, rawGrants: unknown): PluginRecordView {
+    return this.atomic(() => {
+      const current = this.get(id);
+      if (!current) throw new Error(`插件未登记: ${id}`);
+      const next = reviewedGrants(current, rawGrants, this.now());
+      this.writeGrants(current, next, "review");
+      const updated = this.get(id)!;
+      return updated.enabled && missingLaunchPermissions(updated).length ? this.setEnabled(id, false) : updated;
     });
+  }
+
+  private writeGrants(current: PluginRecordView, next: PluginPermissionGrant[], cause: "review" | "project-revoked") {
+    const { entries, extendsAccess } = grantTransition(current, next, cause);
+    if (!entries.length) return;
     if (extendsAccess) assertDeploymentContent(current);
     this.db.prepare("UPDATE plugin_v2_records SET permissions_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(permissions), this.now(), id);
-    this.audit({
-      pluginId: id,
-      projectPath: current.projectPath,
-      action: "permission_changed",
-      decision: "allowed",
-      summary: `更新 ${permissions.length} 项权限授权`
-    });
-    return this.get(id)!;
+      .run(JSON.stringify(next), this.now(), current.id);
+    for (const entry of entries) this.audit(entry);
+  }
+
+  /** An uninstalled or replaced source cannot inherit trust even if the same
+   * path and byte-for-byte version are discovered again in the future. */
+  private retireSource(record: PluginRecordView, cause: "version-changed" | "uninstalled") {
+    if (record.projectPath) {
+      this.db.prepare("DELETE FROM plugin_source_trust WHERE project_path = ? AND source_key = ?")
+        .run(normalizeProjectPath(record.projectPath), record.source.sourceKey);
+    }
+    for (const entry of grantTransition(record, [], cause).entries) this.audit(entry);
   }
 
   readValue(id: string, project: string, key: string): string | null {
@@ -415,30 +430,48 @@ export class PluginRegistryStore {
   }
 
   remove(id: string): void {
-    const current = this.get(id);
-    this.db.prepare("DELETE FROM plugin_v2_records WHERE id = ?").run(id);
-    if (current) {
+    this.atomic(() => {
+      const current = this.get(id);
+      if (!current) return;
+      this.retireSource(current, "uninstalled");
+      this.db.prepare("DELETE FROM plugin_v2_records WHERE id = ?").run(id);
       this.audit({ pluginId: id, projectPath: current.projectPath, action: "uninstalled", summary: "删除插件登记" });
+    });
+  }
+
+  private revokeProject(normalized: string) {
+    this.db.prepare("DELETE FROM plugin_source_trust WHERE project_path = ?").run(normalized);
+    // Registered paths may contain Windows separators or a trailing slash.
+    const rows = this.db.prepare("SELECT * FROM plugin_v2_records WHERE project_path IS NOT NULL").all() as PluginRow[];
+    const disable = this.db.prepare("UPDATE plugin_v2_records SET enabled = 0, status = 'disabled', updated_at = ? WHERE id = ?");
+    for (const row of rows) {
+      if (!row.project_path || normalizeProjectPath(row.project_path) !== normalized) continue;
+      const current = this.hydrate(row);
+      this.writeGrants(current, current.permissions.filter(grant => grant.decision === "deny"), "project-revoked");
+      disable.run(this.now(), row.id);
+      if (row.enabled) this.audit({ pluginId: row.id, projectPath: normalized, action: "disabled",
+        decision: "recorded", summary: "工作区撤销信任，已停用插件" });
     }
   }
 
   setWorkspaceTrusted(projectPath: string, trusted: boolean): WorkspaceTrustRecord {
-    const normalized = normalizeProjectPath(projectPath);
-    const now = this.now();
-    this.db.prepare(`
-      INSERT INTO plugin_workspace_trust(project_path, trusted, trusted_at, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(project_path) DO UPDATE SET
-        trusted = excluded.trusted,
-        trusted_at = excluded.trusted_at,
-        updated_at = excluded.updated_at
-    `).run(normalized, trusted ? 1 : 0, trusted ? now : null, now);
-    if (!trusted) {
-      this.db.prepare("UPDATE plugin_v2_records SET enabled = 0, status = 'disabled' WHERE project_path = ?")
-        .run(normalized);
-    }
-    this.audit({ projectPath: normalized, action: "trust_changed", decision: trusted ? "allowed" : "denied", summary: trusted ? "信任工作区" : "撤销工作区信任" });
-    return this.getWorkspaceTrust(normalized)!;
+    return this.atomic(() => {
+      const normalized = normalizeProjectPath(projectPath);
+      const before = this.getWorkspaceTrust(normalized);
+      if (trusted && before?.trusted) return before;
+      // Also invalidate grants left behind by an older version's revoked row.
+      if (!trusted || before?.trusted === false) this.revokeProject(normalized);
+      const now = this.now();
+      this.db.prepare(`
+        INSERT INTO plugin_workspace_trust(project_path, trusted, trusted_at, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(project_path) DO UPDATE SET
+          trusted = excluded.trusted, trusted_at = excluded.trusted_at, updated_at = excluded.updated_at
+      `).run(normalized, trusted ? 1 : 0, trusted ? now : null, now);
+      this.audit({ projectPath: normalized, action: "trust_changed", decision: trusted ? "allowed" : "denied",
+        summary: trusted ? "信任工作区" : "撤销工作区信任" });
+      return this.getWorkspaceTrust(normalized)!;
+    });
   }
 
   getWorkspaceTrust(projectPath: string): WorkspaceTrustRecord | undefined {
@@ -457,16 +490,16 @@ export class PluginRegistryStore {
   trustSources(projectPath: string, sources: Array<Pick<PluginSourceRef, "sourceKey"> & { fingerprint: string }>): void {
     const normalized = normalizeProjectPath(projectPath);
     const now = this.now();
-    this.setWorkspaceTrusted(normalized, true);
     const stmt = this.db.prepare(`
       INSERT INTO plugin_source_trust(project_path, source_key, fingerprint, trusted, updated_at)
       VALUES (?, ?, ?, 1, ?)
       ON CONFLICT(project_path, source_key) DO UPDATE SET
         fingerprint = excluded.fingerprint, trusted = 1, updated_at = excluded.updated_at
     `);
-    const apply = () => sources.forEach((source) => stmt.run(normalized, source.sourceKey, source.fingerprint, now));
-    if (this.db.transaction) this.db.transaction(apply)();
-    else apply();
+    this.atomic(() => {
+      this.setWorkspaceTrusted(normalized, true);
+      for (const source of sources) stmt.run(normalized, source.sourceKey, source.fingerprint, now);
+    });
   }
 
   isTrusted(record: Pick<PluginRecordView, "projectPath" | "source" | "fingerprint">): boolean {

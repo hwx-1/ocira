@@ -74,7 +74,12 @@ async function runTaskMode(mode: "v2" | "legacy") {
     });
     const provider = scan.plugins.find((plugin) => plugin.kinds.includes("model-provider"));
     expect(provider).toBeDefined();
-    await daemon.rpc("pluginV2.setEnabled", { pluginId: provider!.id, enabled: true });
+    const enable = { pluginId: provider!.id, enabled: true };
+    await expect(daemon.rpc("pluginV2.setEnabled", enable)).rejects.toThrow(/指纹/);
+    const inactive = await daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId: provider!.id });
+    expect(inactive.enabled).toBe(false);
+    expect(inactive.runtimeState?.pid).toBeUndefined();
+    await daemon.rpc("pluginV2.setEnabled", { ...enable, fingerprint: provider!.fingerprint });
     const registered = await daemon.rpc<{ models: Array<{ logicalModelId: string }> }>("pluginV2.provider.register", {
       pluginId: provider!.id
     });

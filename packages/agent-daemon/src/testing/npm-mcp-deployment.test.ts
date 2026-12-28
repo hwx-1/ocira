@@ -56,13 +56,39 @@ it("npm MCP 解析依赖、安装不执行脚本、授权后隔离运行、撤�
     const preview = await daemon.rpc<{ integrity: string }>("pluginV2.resolve", query);
     expect(preview).toMatchObject({ name: root, version, bins: [{ name: "fixture-mcp", entry: "./main.mjs" }] });
     const input = { ...query, sourceType: "npm", version, expectedIntegrity: preview.integrity,
-      confirmSource: true, confirmPermissions: true, mcpBin: "fixture-mcp" };
+      confirmSource: true, confirmPermissions: true, mcpBin: "fixture-mcp", expectedEntry: "./main.mjs", mcpArgs: ["--stdio"] };
+    await expect(daemon.rpc("pluginV2.install", { ...input, expectedEntry: "other.mjs" })).rejects.toThrow(/入口/);
+    await expect(daemon.rpc("pluginV2.install", { ...input, mcpArgs: ["--eval", "1"] })).rejects.toThrow(/stdio/);
     await expect(daemon.rpc("pluginV2.install", { ...input, expectedIntegrity: "wrong" })).rejects.toThrow(/摘要/);
     const result = await daemon.rpc<{ scanned: PluginRecordView[]; directory: string }>("pluginV2.install", input);
     const [record] = result.scanned;
     expect(record.enabled).toBe(false);
+    expect(record.source.origin).toEqual({ kind: "npm", registry, packageName: root, version, integrity: preview.integrity });
+    await expect(daemon.rpc("pluginV2.install", { sourcePath: result.directory, sourceType: "folder",
+      confirmSource: true, confirmPermissions: true })).rejects.toThrow();
+    const file = path.join(result.directory, ".myagent-install.json");
+    const receipt = fs.readFileSync(file, "utf8");
+    const modified = JSON.parse(receipt);
+    modified.origin.registry = "https://example.org";
+    fs.writeFileSync(file, JSON.stringify(modified));
+    await expect(daemon.rpc("pluginV2.setEnabled", { pluginId: record.id, fingerprint: record.fingerprint,
+      enabled: true, approvePermissions: true })).rejects.toThrow(/安装记录/);
+    await expect(daemon.rpc("pluginV2.install", input)).rejects.toThrow(/安装目录已被占用/);
+    expect((await daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId: record.id })).source.origin).toEqual(record.source.origin);
+    fs.writeFileSync(file, receipt);
+    expect(record.manifest.metadata.args).toEqual(["./main.mjs", "--stdio"]);
     expect(fs.existsSync(marker)).toBe(false);
     const identity = { pluginId: record.id, fingerprint: record.fingerprint };
+    for (const [method, params] of [
+      ["pluginV2.setEnabled", { enabled: true, approvePermissions: true }],
+      ["pluginV2.approvePermissions", {}],
+      ["pluginV2.setPermissions", { permissions: [] }],
+      ["pluginV2.uninstall", { deleteFiles: true }]
+    ] as const) {
+      await expect(daemon.rpc(method, { pluginId: record.id, ...params })).rejects.toThrow(/指纹/);
+    }
+    expect((await daemon.rpc<PluginRecordView>("pluginV2.get", { pluginId: record.id })).permissions).toEqual([]);
+    expect(fs.existsSync(result.directory)).toBe(true);
     const enable = (approvePermissions: boolean) => daemon.rpc<PluginRecordView>("pluginV2.setEnabled",
       { ...identity, enabled: true, approvePermissions });
     await expect(enable(false)).rejects.toThrow(/process.spawn/);

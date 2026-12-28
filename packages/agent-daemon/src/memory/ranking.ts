@@ -1,4 +1,5 @@
 import path from "node:path";
+import { discriminativeQuery, hasHanModifier, installation, memoryQuery, packageManager, preferenceOverride, singleHanAnchor } from "./intent.js";
 import { hybridScore } from "../rag/vector.js";
 import { compileQuery, scoreText, normalizeText } from "../rag/lexical.js";
 import {
@@ -16,8 +17,9 @@ import {
 } from "./types.js";
 import { recordLine } from "./format.js";
 
-// Independent serialized-character budgets. One full/hostile scope cannot
-// crowd out the others, including when quote escapes expand a record.
+// The concatenated legacy prompt has no downstream per-record admission
+// step and needs independent serialized-character limits. Typed routes use
+// fitMemoryBlocks instead, after the actual model window is known.
 const SCOPE_BUDGET: Readonly<Record<Scope, number>> = { global: 780, project: 860, bot: 820 };
 // Per scope: three lexical, three semantic, three recent fallback buckets and a
 // small explicit preference bucket. Explicit project rules are handled separately.
@@ -31,6 +33,7 @@ const REVIEW_BOILERPLATE = compileQuery(
 ).words;
 
 export function authorizedScope(row: MemoryContextCandidate, options: MemoryContextOptions): boolean {
+  if ((row.state && row.state !== "active") || (row.validUntil !== undefined && row.validUntil <= Date.now())) return false;
   if (options.projectOnly && row.scope !== "project") return false;
   switch (row.scope) {
     case "global": return row.projectPath === null && row.botId === null;
@@ -42,11 +45,14 @@ export function authorizedScope(row: MemoryContextCandidate, options: MemoryCont
 
 export function rankMemoryContext(rows: readonly MemoryContextCandidate[], options: MemoryContextOptions = {}) {
   const scoped = { ...options, projectPath: options.projectPath ? path.resolve(options.projectPath) : undefined };
-  const query = compileQuery(options.query);
+  const query = discriminativeQuery(memoryQuery(options.query));
+  const overridden = preferenceOverride(options.query);
+  const installing = installation.test(query.text);
+  const multipleTopics = /(?:、|以及|和|还有|[,，;；\n]|\band\b)/iu.test(query.text);
   const directed = query.words.size > 0 || query.signals.size > 0;
   let relatedConflict = false;
   const conflictQuery = { ...query, words: new Set([...query.words].filter(word => !REVIEW_BOILERPLATE.has(word))) };
-  type Ranked = { row: MemoryContextCandidate; relevance: number; preference: boolean };
+  type Ranked = { row: MemoryContextCandidate; relevance: number; preference: boolean; direct: boolean };
   const byScope: Record<Scope, Ranked[]> = { global: [], project: [], bot: [] };
   for (const row of rows) {
     // Defense in depth: storage querying by scope is required, but a caller
@@ -55,16 +61,27 @@ export function rankMemoryContext(rows: readonly MemoryContextCandidate[], optio
     if (row.source !== "manual" && row.source !== "automatic") continue;
     const content = row.content.trim();
     if (!searchableMemory(content)) continue;
+    const rawSimilarity = row.semanticSuppressed ? undefined : row.similarity;
     if (row.provenance?.conflict?.state === "unresolved") {
       // DB compares *all* active approvals, including peers outside the hit
       // bucket. Neither freshness nor an ordinary pin resolves a disagreement.
-      if (row.scope === "project" && hybridScore(scoreText(content, conflictQuery), row.similarity)) relatedConflict = true;
+      if (row.scope === "project" && hybridScore(scoreText(content, conflictQuery), rawSimilarity)) relatedConflict = true;
       continue;
     }
-    byScope[row.scope].push({
-      row: { ...row, content }, relevance: hybridScore(scoreText(content, query), row.similarity),
-      preference: row.scope === "global" && isGlobalReplyPreference(content)
-    });
+    const preference = row.scope === "global" && isGlobalReplyPreference(content);
+    if (preference && overridden(content)) continue;
+    const lexical = scoreText(content, query);
+    const dependency = row.scope === "project" && installing && packageManager.test(content);
+    // A lone bigram in a longer question (e.g. "窗口") is too weak on
+    // its own. Keep short exact queries, diagnostic signals and semantic hits.
+    const anchor = (lexical === 2 || lexical === 4) && query.words.size > 2
+      ? singleHanAnchor(query.text, query.words, content) : undefined;
+    const weak = lexical <= 2 && query.words.size > 2 || lexical === 4 && query.words.size >= 5 && !!anchor;
+    const score = dependency ? Math.max(lexical, 18) : weak ? 0 : lexical;
+    const similarity = Math.max(rawSimilarity ?? 0, row.topicSimilarity ?? 0);
+    const relevance = hybridScore(score, similarity) || row.topicSimilarity
+      || (weak && !row.commonTermsOnly && anchor && hasHanModifier(query, content, anchor) ? 0.15 : 0);
+    byScope[row.scope].push({ row: { ...row, content }, relevance, preference, direct: multipleTopics && lexical >= 6 });
   }
 
   const selected: RankedMemory = { global: [], project: [], bot: [] };
@@ -76,7 +93,9 @@ export function rankMemoryContext(rows: readonly MemoryContextCandidate[], optio
       || Number(b.preference) - Number(a.preference)
       || b.relevance - a.relevance || b.row.updatedAt - a.row.updatedAt
       || a.row.id.localeCompare(b.row.id));
+    const strongest = byScope[scope].reduce((best, item) => Math.max(best, item.relevance), 0);
     const seen = new Set<string>();
+    let marginal = false;
     let fallback = 0;
     let automatic = 0;
     let outputLength = 2; // JSON array brackets
@@ -86,27 +105,35 @@ export function rankMemoryContext(rows: readonly MemoryContextCandidate[], optio
     const reserveNotice = () => {
       if (scope !== "project" || !relatedConflict || selected.projectConflict || count >= MAX_SCOPE_RECORDS) return;
       const size = CONFLICT_NOTICE.length + (count ? 1 : 0);
-      if (outputLength + size > SCOPE_BUDGET.project) return;
+      if (!options.routeBudget && outputLength + size > SCOPE_BUDGET.project) return;
       selected.projectConflict = true;
       outputLength += size;
       count++;
     };
-    for (const { row, relevance, preference } of byScope[scope]) {
+    for (const { row, relevance, preference, direct } of byScope[scope]) {
       if (!row.pinned) reserveNotice();
       if (count >= MAX_SCOPE_RECORDS) break;
       // Recency is not evidence for a directed question. Unrelated manual
       // facts (e.g. another record's number) can be mistaken for the answer.
+      // A match for the first part of a compound question should not
+      // suppress a clear lexical answer to an independent second topic.
+      if (!row.pinned && !preference && !direct && (query.words.size > 2 || relevance < 1)
+        && relevance < strongest * 0.55) continue;
+      // A weak semantic match is a fallback only. Never fill the context
+      // with every marginal neighbour when the strongest signal is weak.
+      if (!row.pinned && !preference && relevance > 0 && relevance < 1 && marginal) continue;
       if (!row.pinned && row.source === "automatic" && ((!relevance && !preference) || automatic >= 3)) continue;
       if (!row.pinned && row.source === "manual" && !relevance && !preference &&
           (directed || row.provenance?.sources?.length || row.provenance?.historicalCheck || fallback >= 2)) continue;
       const normalized = normalizeText(row.content);
       if (seen.has(normalized)) continue;
       const size = recordLine(row).length + (count ? 1 : 0);
-      if (outputLength + size > SCOPE_BUDGET[scope]) continue;
+      if (!options.routeBudget && outputLength + size > SCOPE_BUDGET[scope]) continue;
       outputLength += size;
       count++;
       selected[scope].push(row);
       seen.add(normalized);
+      if (relevance > 0 && relevance < 1) marginal = true;
       if (!row.pinned && row.source === "automatic") automatic++;
       if (!row.pinned && row.source === "manual" && !relevance && !preference) fallback++;
     }

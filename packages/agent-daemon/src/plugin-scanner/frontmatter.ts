@@ -27,9 +27,11 @@ export function parseMarkdownFrontmatter(text: string): FrontmatterDocument {
   const raw = afterOpening.slice(0, closing.index);
   const closingEnd = closing.index + closing[0].length;
   const bodyStart = afterOpening.slice(closingEnd).replace(/^\r?\n/, "");
-  const parsed = matter(`---\n${raw}\n---\n${bodyStart}`);
+  // Only the delimited YAML is data. Do not pass the body or any user-selected
+  // language identifier to a frontmatter engine or cache entire skill files.
+  const parsed = matter(`---\n${raw}\n---\n`, { language: "yaml" });
   const data = isRecord(parsed.data) ? parsed.data : {};
-  return { data, body: parsed.content, raw, complete: true };
+  return { data, body: bodyStart, raw, complete: true };
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

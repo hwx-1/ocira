@@ -3,6 +3,9 @@ import type { TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonDb, type WorkerInstructionRow, type WorkerRow } from "../../db/sqlite.js";
 import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
 import { resolveTurnIntent } from "../../orchestrator/prompt-intent.js";
+import type { DeliveryContract } from "../../delivery/contract.js";
+import { bindRequest } from "../../system/group-requests.js";
+import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { createWorktree } from "../../sandbox/git-worktree.js";
 import { linkCheckTask } from "../../system/github-check.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
@@ -10,6 +13,8 @@ import type { TaskHost } from "./task-host.js";
 import type { TaskRuntime } from "./task-runtime.js";
 
 interface WorkerLaunch {
+  request?: { mailId: number; owner: string; note?: string | null };
+  deliveryContract?: DeliveryContract;
   desktopOwner?: string;
   groupBeforeMessageId?: number;
   groupBoardMode?: boolean;
@@ -81,8 +86,14 @@ export class WorkerTasks {
         branchName: worktree.branch,
         baseRef: worktree.baseRef
       });
-      const groupStepKind = params.groupStepId ? daemonDb.getGroupBoardTask(params.groupStepId)?.planKind : undefined;
+      const step = params.groupStepId ? daemonDb.getGroupBoardTask(params.groupStepId) : undefined;
+      const request = params.request && daemonDb.getGroupRequest(params.request.mailId);
+      if (params.request && (!request || params.groupStepId || params.groupBoardMode ||
+        (request.kind === "question" ? !!desktopOwner : request.owner !== desktopOwner))) throw new Error("无效的协作派发");
+      const groupStepKind = request ? request.kind === "question" ? "analysis" : "edit" : step?.planKind;
       const userIntent = resolveTurnIntent(params.prompt, params.skillPrompt);
+      const files = request ? request.contract : step ? step.deliveryContract :
+        !taskToolRestrictions(params.prompt).noWrite && userIntent !== "clarify" ? params.deliveryContract : undefined;
       daemonDb.createTask({
         id: taskId,
         prompt: params.prompt,
@@ -106,7 +117,9 @@ export class WorkerTasks {
           ...(params.groupId ? { groupBeforeMessageId: params.groupBeforeMessageId, groupBoardMode: params.groupBoardMode === true } : {}),
           // Restrictive policy is derived from the user message. Delivery evidence is per step.
           groupStepKind,
-          turnIntent: userIntent === "clarify" ? userIntent : groupStepKind === "edit" ? "edit"
+          ...(request && { groupRequestId: request.mailId }),
+          deliveryContract: files,
+          turnIntent: userIntent === "clarify" ? userIntent : groupStepKind === "edit" || files?.outputs.length ? "edit"
             : groupStepKind === "analysis" || groupStepKind === "verify" ? "default" : userIntent,
           expertId: params.expertId,
           attachmentIds: params.attachmentIds ?? [],
@@ -114,6 +127,7 @@ export class WorkerTasks {
         }
       });
       if (params.groupStepId) daemonDb.bindGroupStep(params.groupStepId, params.groupId!, params.botId!, taskId);
+      if (params.request) bindRequest(params.request.mailId, taskId, workerId, params.request.owner, params.request.note);
       if (params.gitHubRunId) linkCheckTask(params.gitHubRunId, taskId);
       if (params.runTaskId && daemonDb.getRunTask(params.runTaskId)?.contract_json) {
         const claimed = daemonDb.db.prepare("UPDATE run_tasks SET task_id=?,worker_id=?,status='dispatched',updated_at=? WHERE id=? AND run_id=? AND status='ready'")
@@ -131,7 +145,7 @@ export class WorkerTasks {
       daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
       return instruction;
     };
-    const instruction = params.botRunId || params.runTaskId || params.groupStepId ? daemonDb.db.transaction(prepareWorker)() : prepareWorker();
+    const instruction = daemonDb.transaction(prepareWorker);
     this.host.workerCurrentInstruction.set(workerId, instruction.id);
     if (params.groupId && params.botId) this.host.groupTasks.set(taskId, { groupId: params.groupId, botId: params.botId });
     if (worktree.worktreePath) {

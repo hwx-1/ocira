@@ -1,6 +1,6 @@
 import { boundToolResult } from "./tool-result.js";
 import { redactPluginMetadata } from "../tools/metadata.js";
-import type { McpApprovalHandler, McpAuditSink, McpToolResult, McpToolEventSink, McpCallContext } from "./types.js";
+import type { McpExecutionScope, McpApprovalHandler, McpAuditSink, McpToolResult, McpToolEventSink, McpCallContext } from "./types.js";
 import type { ToolGrants } from "./grants.js";
 import type { McpServerPool } from "./server-pool.js";
 
@@ -10,12 +10,15 @@ export class McpToolInvoker {
     private readonly grants: ToolGrants,
     private readonly approve?: McpApprovalHandler,
     private readonly audit?: McpAuditSink,
-    private readonly emitToolEvent?: McpToolEventSink
+    private readonly emitToolEvent?: McpToolEventSink,
+    private readonly scope?: McpExecutionScope
   ) {}
 
-  async call(qualifiedId: string, args: unknown, context: McpCallContext): Promise<McpToolResult> {
+  async call(qualifiedId: string, args: unknown, context: McpCallContext = {}): Promise<McpToolResult> {
     context.abortSignal?.throwIfAborted();
-    const { tool, client, version, isCurrent } = this.servers.resolve(qualifiedId);
+    this.scope?.lifetime.throwIfAborted();
+    this.scope?.check();
+    const { tool, client, version, isCurrent } = this.servers.resolve(qualifiedId, this.scope);
     if (!isCurrent()) throw new Error("MCP 服务授权已失效");
     const readOnly = tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
     const startedAt = Date.now();

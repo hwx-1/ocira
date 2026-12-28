@@ -1,0 +1,1219 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Ocira Memory V2 local RPC requests",
+  "$comment": "Generated from MemoryV2Contracts. Each method has .request (params) and .response (result) definitions. The SDK additionally validates UTF-16 lengths, paired fields, well-formed text and action-dependent responses. Authorization is enforced by the local engine.",
+  "type": "object",
+  "properties": {
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "id": {
+      "type": [
+        "string",
+        "number"
+      ]
+    },
+    "method": {
+      "type": "string"
+    },
+    "params": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "method",
+    "params"
+  ],
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.clear"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.clear.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.create"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.create.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.delete"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.delete.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.get"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.get.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.list"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.list.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.policy"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.policy.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.resolveConflict"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.resolveConflict.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.review"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.review.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.search"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.search.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.setStatus"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.setStatus.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.sources"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.sources.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.update"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.update.request"
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "memory.v2.list.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "after": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "id",
+            "revision"
+          ],
+          "additionalProperties": false
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "global",
+            "project",
+            "bot"
+          ]
+        },
+        "projectPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "botId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "automatic"
+          ]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "conflicted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.list.response": {
+      "type": "object",
+      "properties": {
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/memory.v2.get.response"
+          },
+          "maxItems": 100
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matches": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "conflicts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "next": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after"
+        }
+      },
+      "required": [
+        "records",
+        "total",
+        "matches",
+        "conflicts"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.search.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "limit": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/limit"
+        },
+        "after": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after"
+        },
+        "scope": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/scope"
+        },
+        "projectPath": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/projectPath"
+        },
+        "botId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/botId"
+        },
+        "source": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/source"
+        },
+        "pinned": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/pinned"
+        },
+        "conflicted": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/conflicted"
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "sessionId",
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.search.response": {
+      "type": "object",
+      "properties": {
+        "records": {
+          "$ref": "#/definitions/memory.v2.list.response/properties/records"
+        },
+        "total": {
+          "$ref": "#/definitions/memory.v2.list.response/properties/total"
+        },
+        "matches": {
+          "$ref": "#/definitions/memory.v2.list.response/properties/matches"
+        },
+        "conflicts": {
+          "$ref": "#/definitions/memory.v2.list.response/properties/conflicts"
+        },
+        "next": {
+          "$ref": "#/definitions/memory.v2.list.response/properties/next"
+        }
+      },
+      "required": [
+        "records",
+        "total",
+        "matches",
+        "conflicts"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.get.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "revision": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/revision"
+        }
+      },
+      "required": [
+        "sessionId",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.get.response": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "global",
+            "project",
+            "bot"
+          ]
+        },
+        "projectPath": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/memory.v2.list.request/properties/projectPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "botId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "updatedAt": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "automatic"
+          ]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "sourceTaskId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceSessionId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance": {
+          "type": "object",
+          "properties": {
+            "edited": {
+              "type": "boolean"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "task",
+                      "chat"
+                    ]
+                  },
+                  "id": {
+                    "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+                  },
+                  "turn": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "completedAt": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "verifiedRevision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{40}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "turn",
+                  "completedAt"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 4
+            },
+            "historicalCheck": {
+              "type": "string"
+            },
+            "supersededAt": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "supersededBy": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "conflict": {
+              "type": "object",
+              "properties": {
+                "topic": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string",
+                  "const": "unresolved"
+                }
+              },
+              "required": [
+                "topic",
+                "state"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "active",
+            "disabled",
+            "stale"
+          ]
+        },
+        "validUntil": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "id",
+        "scope",
+        "projectPath",
+        "botId",
+        "content",
+        "createdAt",
+        "updatedAt",
+        "source",
+        "pinned",
+        "sourceTaskId",
+        "sourceSessionId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.sources.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "revision": {
+          "$ref": "#/definitions/memory.v2.get.request/properties/revision"
+        }
+      },
+      "required": [
+        "sessionId",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.sources.response": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "revision": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/revision"
+        },
+        "sourceTaskId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceSessionId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance": {
+          "$ref": "#/definitions/memory.v2.get.response/properties/provenance"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "sourceTaskId",
+        "sourceSessionId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.policy.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "op": {
+          "type": "string",
+          "const": "get"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.policy.response": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "memoryEnabled": {
+          "type": "boolean"
+        },
+        "memoryAutoGenerate": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "projectionState": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "in_sync",
+            "failed"
+          ]
+        },
+        "paging": {
+          "type": "boolean",
+          "const": true
+        },
+        "resolveConflict": {
+          "type": "boolean",
+          "const": true
+        },
+        "semantic": {
+          "type": "string",
+          "enum": [
+            "off",
+            "local",
+            "building",
+            "unavailable"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "memoryEnabled",
+        "memoryAutoGenerate",
+        "revision",
+        "projectionState"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.create.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "requestId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "project"
+                },
+                "projectPath": {
+                  "$ref": "#/definitions/memory.v2.list.request/properties/projectPath"
+                }
+              },
+              "required": [
+                "kind",
+                "projectPath"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "global"
+                },
+                "confirmCrossProject": {
+                  "type": "boolean",
+                  "const": true
+                }
+              },
+              "required": [
+                "kind",
+                "confirmCrossProject"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "bot"
+                },
+                "botId": {
+                  "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+                }
+              },
+              "required": [
+                "kind",
+                "botId"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "validUntil": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 8640000000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "requestId",
+        "scope",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.create.response": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "revision": {
+          "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+        }
+      },
+      "required": [
+        "id",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.update.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "requestId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "expectedRevision": {
+          "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+        },
+        "content": {
+          "$ref": "#/definitions/memory.v2.create.request/properties/content"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "validUntil": {
+          "$ref": "#/definitions/memory.v2.create.request/properties/validUntil"
+        }
+      },
+      "required": [
+        "sessionId",
+        "requestId",
+        "id",
+        "expectedRevision"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.update.response": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "revision": {
+          "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+        }
+      },
+      "required": [
+        "id",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.setStatus.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "requestId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "expectedRevision": {
+          "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "disabled",
+            "stale"
+          ]
+        },
+        "validUntil": {
+          "$ref": "#/definitions/memory.v2.create.request/properties/validUntil"
+        }
+      },
+      "required": [
+        "sessionId",
+        "requestId",
+        "id",
+        "expectedRevision",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.setStatus.response": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "revision": {
+          "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+        }
+      },
+      "required": [
+        "id",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.delete.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "requestId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "id": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "expectedRevision": {
+          "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+        }
+      },
+      "required": [
+        "sessionId",
+        "requestId",
+        "id",
+        "expectedRevision"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.delete.response": {
+      "type": "object",
+      "properties": {
+        "deleted": {
+          "type": "boolean",
+          "const": true
+        },
+        "recallBlocked": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "deleted",
+        "recallBlocked"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.clear.request": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "action": {
+              "type": "string",
+              "const": "preview"
+            },
+            "projectPath": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/projectPath"
+            }
+          },
+          "required": [
+            "sessionId",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "requestId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "action": {
+              "type": "string",
+              "const": "confirm"
+            },
+            "projectPath": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/projectPath"
+            },
+            "expectedRevision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "sessionId",
+            "requestId",
+            "action",
+            "expectedRevision"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "memory.v2.clear.response": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "count",
+            "revision"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/definitions/memory.v2.delete.response"
+        }
+      ]
+    },
+    "memory.v2.review.request": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "candidateId": {
+              "type": "string",
+              "pattern": "^mem[cs]_[a-f0-9-]{36}$"
+            },
+            "expectedRevision": {
+              "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+            },
+            "supersedesId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "supersedesUpdatedAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "requestId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "sessionId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "action": {
+              "type": "string",
+              "const": "approve"
+            },
+            "content": {
+              "$ref": "#/definitions/memory.v2.create.request/properties/content"
+            }
+          },
+          "required": [
+            "candidateId",
+            "expectedRevision",
+            "requestId",
+            "sessionId",
+            "action",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "candidateId": {
+              "$ref": "#/definitions/memory.v2.review.request/anyOf/0/properties/candidateId"
+            },
+            "expectedRevision": {
+              "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+            },
+            "requestId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "sessionId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "action": {
+              "type": "string",
+              "const": "reject"
+            }
+          },
+          "required": [
+            "candidateId",
+            "expectedRevision",
+            "requestId",
+            "sessionId",
+            "action"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "memory.v2.review.response": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scope": {
+              "type": "string",
+              "const": "project"
+            },
+            "projectPath": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "id",
+            "scope",
+            "projectPath"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rejected": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          "required": [
+            "rejected"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "memory.v2.resolveConflict.request": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "action": {
+              "type": "string",
+              "const": "preview"
+            },
+            "id": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            "expectedRevision": {
+              "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+            }
+          },
+          "required": [
+            "sessionId",
+            "action",
+            "id",
+            "expectedRevision"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "requestId": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+            },
+            "id": {
+              "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+            },
+            "expectedRevision": {
+              "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+            },
+            "action": {
+              "type": "string",
+              "const": "keep"
+            },
+            "expectedGroupRevision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "sessionId",
+            "requestId",
+            "id",
+            "expectedRevision",
+            "action",
+            "expectedGroupRevision"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "memory.v2.resolveConflict.response": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "alternatives": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+                  },
+                  "revision": {
+                    "$ref": "#/definitions/memory.v2.policy.response/properties/revision"
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "pinned": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "revision",
+                  "content",
+                  "pinned"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 100
+            }
+          },
+          "required": [
+            "revision",
+            "alternatives"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/definitions/memory.v2.setStatus.response"
+        }
+      ]
+    }
+  }
+}

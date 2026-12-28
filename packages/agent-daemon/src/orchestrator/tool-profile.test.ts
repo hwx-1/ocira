@@ -1,5 +1,9 @@
 import { ToolPolicy } from "./tool-policy.js";
 import { createToolSession } from "./tool-session.js";
+import { createWorkspaceTools } from "../sandbox/fs-safe.js";
+import { PtySandboxRunner } from "../sandbox/pty-runner.js";
+import { sanitizeModelToolNames } from "../model-pool/tool-names.js";
+import { userQuestionTool } from "./workflow/questions.js";
 import { tool } from "ai";
 import { expect, test, vi } from "vitest";
 import { z } from "zod";
@@ -221,4 +225,62 @@ test("steering updates limits and blocks new delegation across tool snapshots wh
   expect(controls.getStepTools!()).not.toHaveProperty("agent_create");
   expect(controls.getStepTools!()).not.toHaveProperty("agent_publishTask");
   expect(controls.getStepTools!()).toHaveProperty("agent_waitTasks");
+});
+
+test("真实工具 Schema 下，普通修改、建文件和混合文档任务不会挤掉探索、编辑或文档工具", () => {
+  const fsTools = createWorkspaceTools("/tmp", "t-real", async () => ({ approved: true }));
+  const pty = new PtySandboxRunner(() => {}, async () => ({ approved: true }));
+  const docTool = tool({
+    description: "生成本轮可下载的真实文档（pdf）。title 不带路径或扩展名。",
+    parameters: z.object({
+      format: z.enum(["md", "docx", "pptx", "pdf"]),
+      title: z.string().trim().min(1).max(100),
+      sections: z.array(z.object({
+        heading: z.string().trim().max(120).optional(),
+        paragraphs: z.array(z.string().max(1800)).max(14),
+        bullets: z.array(z.string().max(600)).max(14).optional()
+      })).min(1).max(24)
+    }),
+    execute: async () => ({ ok: true })
+  });
+  const base = sanitizeModelToolNames({
+    ...fsTools,
+    "pty.execCommand": pty.createExecTool("/tmp", "t-real"),
+    "user.ask": userQuestionTool({ id: "step_1", title: "t", expertId: "e", instruction: "i", dependsOn: [], isVerificationStep: false, status: "running", retryCount: 0 })
+  })!;
+  const withDoc = { ...base, create_document: docTool };
+
+  // 1) 编辑 + 排查：保留 fs_listDir、fs_searchCode、fs_editFile、fs_writeFile、pty_execCommand
+  const editTools = Object.keys(createOrdinaryToolProfile({
+    catalog: base, compact: true, edit: true,
+    userRequest: "彻底排查现在的问题并修改代码", nodeInstruction: "排查并修改"
+  }).snapshot());
+  expect(editTools).toEqual(expect.arrayContaining([
+    "fs_readFile", "fs_listDir", "fs_searchCode", "fs_editFile", "fs_writeFile", "pty_execCommand"
+  ]));
+
+  // 2) 写文件到项目路径：不要求魔法动词也能直接拿到 fs_writeFile 与 fs_editFile
+  const fileWriteTools = Object.keys(createOrdinaryToolProfile({
+    catalog: base, compact: true, edit: false,
+    userRequest: "把分析结果写到 docs/report.md", nodeInstruction: "输出到 docs/report.md"
+  }).snapshot());
+  expect(fileWriteTools).toEqual(expect.arrayContaining(["fs_readFile", "fs_listDir", "fs_searchCode", "fs_editFile", "fs_writeFile"]));
+
+  // 3) 纯独立文档生成：暴露 create_document + 探索工具，不暴露干扰性的写文件/终端工具
+  const docOnlyTools = Object.keys(createOrdinaryToolProfile({
+    catalog: withDoc, compact: true, edit: false,
+    userRequest: "生成一份架构说明文档", nodeInstruction: "生成架构文档"
+  }).snapshot());
+  expect(docOnlyTools).toEqual(expect.arrayContaining(["fs_readFile", "fs_listDir", "fs_searchCode", "create_document"]));
+  expect(docOnlyTools).not.toContain("fs_writeFile");
+  expect(docOnlyTools).not.toContain("pty_execCommand");
+
+  // 4) 混合任务（修代码 + 生成 PDF）：全部核心工具同时就绪，互不挤压
+  const mixedTools = Object.keys(createOrdinaryToolProfile({
+    catalog: withDoc, compact: true, edit: true,
+    userRequest: "修复导出失败的 bug 并生成一份排查报告 PDF", nodeInstruction: "修复 bug 并生成 PDF"
+  }).snapshot());
+  expect(mixedTools).toEqual(expect.arrayContaining([
+    "fs_readFile", "fs_listDir", "fs_searchCode", "fs_editFile", "fs_writeFile", "pty_execCommand", "create_document"
+  ]));
 });

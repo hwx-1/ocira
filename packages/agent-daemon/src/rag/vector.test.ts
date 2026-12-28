@@ -5,9 +5,19 @@ import { expect, it } from "vitest";
 import { scoreText, compileQuery } from "./lexical.js";
 import { compileRetrieval } from "./hybrid.js";
 import { localModel, loadBlink } from "./model.js";
+import { wordPiece } from "./wordpiece.js";
 import { cosine, decodeVector, embedQuery, encodeVector, hybridScore, normalize } from "./vector.js";
 import { relatedTopicIndex } from "../system/bot/memory-recall.js";
 import { orderSkills } from "../skills/relevance.js";
+
+it("chooses the longest added token before normalization and handles prefix misses", () => {
+  const vocabulary = Array<string>(220000).fill("unused");
+  vocabulary.splice(0, 6, "[PAD]", "[UNK]", "x", "##y", "中", "华");
+  vocabulary.push("中华", "中华人民", "中华人", "𠮷野", "；");
+  const tokenize = wordPiece(vocabulary);
+  expect(tokenize("XY中华人民中华人中华")).toEqual([2, 3, 220001, 220002, 220000]);
+  expect(tokenize("[PAD]中[UNK]𠮷野；华中")).toEqual([0, 4, 220003, 220004, 5, 4]);
+});
 
 it("matches Model2Vec's int8 reference on mixed-case, added CJK tokens, punctuation and accents", () => {
   // StaticModel.encode with the revision pinned in model.json.
@@ -19,6 +29,13 @@ it("matches Model2Vec's int8 reference on mixed-case, added CJK tokens, punctuat
   expect(cosine(sample, sample)).toBeCloseTo(1, 6);
   expect(model.embed("[UNK]")).toBeUndefined();
   expect(embedQuery(model, "  ")).toBeUndefined();
+});
+
+it("preserves the single-row Blink pooling result across groups of eight and a partial group", () => {
+  const text = "The regional team will verify the documents before the next weekly meeting. 中国团队确认交接说明，编号 902137";
+  const sample = localModel()!.embed(text)!;
+  [-0.011168242, -0.056958038, -0.048023444, 0.051373918, -0.056958038, 0.131785259, 0.008934595, -0.062542163]
+    .forEach((value, i) => expect(sample[i]).toBeCloseTo(value, 7));
 });
 
 it.each([

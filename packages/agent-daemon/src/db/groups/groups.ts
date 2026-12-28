@@ -46,6 +46,7 @@ export function createGroupsRepository(db: Database.Database) {
       db.prepare("DELETE FROM chat_messages WHERE session_id IN (SELECT id FROM chat_sessions WHERE group_id = ?)").run(id);
       db.prepare("DELETE FROM chat_sessions WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM decision_gates WHERE group_id = ?").run(id);
+      db.prepare("DELETE FROM group_requests WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_handoffs WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_plans WHERE group_id = ?").run(id);
@@ -58,9 +59,25 @@ export function createGroupsRepository(db: Database.Database) {
   function addGroupMember(groupId: string, botId: string): boolean {
     return (
       db
-        .prepare("INSERT INTO group_members (group_id, bot_id, added_at) VALUES (?, ?, ?) ON CONFLICT(group_id, bot_id) DO NOTHING")
+        .prepare(`INSERT INTO group_members (group_id, bot_id, added_at, membership_id)
+          VALUES (?, ?, ?, lower(hex(randomblob(16)))) ON CONFLICT(group_id, bot_id) DO NOTHING`)
         .run(groupId, botId, Date.now()).changes > 0
     );
+  }
+
+  function groupMembership(groupId: string, botId: string) {
+    return (db.prepare("SELECT membership_id FROM group_members WHERE group_id=? AND bot_id=?")
+      .get(groupId, botId) as { membership_id: string } | undefined)?.membership_id;
+  }
+
+  /** A removed member cannot regain access to old work by re-joining under the same bot id. */
+  function groupAttemptCurrent(taskId: string, attemptId: string) {
+    return !!db.prepare(`SELECT 1 FROM task_attempts a
+      JOIN tasks t ON a.task_id=t.id AND t.round=a.round
+      JOIN group_members m ON m.group_id=t.group_id AND m.bot_id=t.bot_id AND m.membership_id=a.group_membership
+      JOIN groups g ON g.id=m.group_id AND g.project_path=t.workspace_path
+      JOIN bots b ON b.id=m.bot_id AND b.enabled=1
+      WHERE a.id=? AND a.task_id=?`).get(attemptId, taskId);
   }
 
   function removeGroupMember(groupId: string, botId: string): boolean {
@@ -75,6 +92,6 @@ export function createGroupsRepository(db: Database.Database) {
 
   return {
     createGroup, getGroup, listGroups, renameGroup, updateGroupSoul, deleteGroup, addGroupMember,
-    removeGroupMember, listGroupMembers, setGroupCoordinator
+    removeGroupMember, listGroupMembers, groupMembership, groupAttemptCurrent, setGroupCoordinator
   };
 }

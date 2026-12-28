@@ -1,7 +1,7 @@
 import type { CoreMessage, CoreTool } from "ai";
 import type { ContextSource } from "../../context/sources.js";
 import type { GroupHandoff } from "../../context/handoff-budget.js";
-import type { EndpointExtraConfig, ModelCapability, ProviderType, ReasoningEffort, TaskModelOption } from "@myagent/protocol-sdk";
+import type { EndpointExtraConfig, ExplicitReasoningEffort, ModelCapability, ProviderType, ReasoningEffort, TaskModelOption } from "@myagent/protocol-sdk";
 import type { ProviderTaskModel } from "../../model-provider-runtime/registry.js";
 import type { RetryListener } from "../model-retry.js";
 
@@ -56,6 +56,8 @@ export interface StreamWithFallbackParams {
   /** Host-only: named agent jobs never dispatch plugins, editor integrations or CLI processes. */
   isolatedTextOnly?: boolean;
   reasoningEffort?: ReasoningEffort;
+  /** Best-effort intent-derived reasoning effort; applied only when user did not lock an effort and endpoint supports it. */
+  advisoryReasoningEffort?: Extract<ExplicitReasoningEffort, "low" | "medium" | "high">;
   onRetry?: RetryListener;
   /** Opt in only when the consumer applies the final step replacement. */
   onBufferedReplay?: () => void;

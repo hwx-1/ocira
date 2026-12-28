@@ -11,6 +11,12 @@ export function hasBundledNode() {
   return Boolean((globalThis as { __ociraPluginNode?: boolean }).__ociraPluginNode);
 }
 
+/** Read build-time runtime metadata. Never execute a binary supplied by a package. */
+export function pluginRuntimeVersion(): string | undefined {
+  return hasBundledNode() ? (globalThis as { __ociraPluginNodeVersion?: string }).__ociraPluginNodeVersion :
+    process.versions.bun ? undefined : process.versions.node;
+}
+
 /** A packaged engine trusts only its co-installed, target-matched runtime.
  * No PATH lookup, version subprocess, shell or daemon-as-Node fallback. */
 export function pluginNodeExecutable(): string {

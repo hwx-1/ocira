@@ -185,3 +185,114 @@ it("启用只授予必要权限，明确拒绝不可被批量批准覆盖，单�
   expect(result.permissions).toHaveLength(2);
   expect(result.permissions.find(g => g.permission === "process.spawn")).toMatchObject({ decision: "allow", commands: ["node"] });
 });
+
+describe("授权事务与版本边界", () => {
+  function setup() {
+    const store = new PluginRegistryStore(db, () => ++now);
+    const center = new PluginCenterService(store);
+    const a = record("alpha", "/project", "fp-a");
+    const b = record("beta", "/project/", "fp-b");
+    const other = record("outside", "/different", "fp-c");
+    for (const item of [a, b, other]) item.manifest.permissions = [
+      { permission: "process.spawn", commands: ["node"] },
+      { permission: "file.read", paths: ["/private/sensitive-path"] }
+    ];
+    store.upsertScanned([a, b, other]);
+    const approval = { projectPath: "/project", trusted: true, confirmed: true, pluginIds: [a.id, b.id],
+      fingerprints: { [a.id]: a.fingerprint, [b.id]: b.fingerprint } };
+    return { store, center, a, b, other, approval };
+  }
+
+  it("批量信任必须明确选择每个来源，任一过期或跨项目均不信任整批", () => {
+    const { store, center, a, b, other, approval } = setup();
+    for (const change of [
+      { pluginIds: [] }, { pluginIds: [a.id, a.id] }, { fingerprints: undefined },
+      { fingerprints: { [a.id]: a.fingerprint, [b.id]: "stale" } },
+      { pluginIds: [a.id, other.id], fingerprints: { [a.id]: a.fingerprint, [other.id]: other.fingerprint } }
+    ]) expect(() => center.trustProject({ ...approval, ...change })).toThrow();
+    expect(store.get(a.id)?.trusted).toBe(false);
+    expect(store.get(b.id)?.trusted).toBe(false);
+    expect(() => center.approveDeclaredPermissions(a.id)).toThrow(/信任/);
+  });
+
+  it("撤信清除授权和所有来源信任，重新信任一个来源不会恢复同项目其他插件", () => {
+    const { store, center, a, b, other, approval } = setup();
+    center.trustProject(approval);
+    center.trustProject({ projectPath: other.projectPath!, confirmed: true, trusted: true,
+      pluginIds: [other.id], fingerprint: other.fingerprint });
+    for (const item of [a, b, other]) {
+      center.approveDeclaredPermissions(item.id);
+      store.setEnabled(item.id, true);
+    }
+    center.decidePermission(b.id, b.fingerprint, "file.read", "deny");
+    center.trustProject({ projectPath: "/project/", trusted: false });
+    const restarted = new PluginRegistryStore(db);
+    new PluginCenterService(restarted).trustProject({ projectPath: "/project", confirmed: true, trusted: true,
+      pluginIds: [a.id], fingerprint: a.fingerprint });
+    expect(restarted.get(a.id)).toMatchObject({ trusted: true, enabled: false, permissions: [] });
+    expect(restarted.get(b.id)).toMatchObject({ trusted: false, enabled: false,
+      permissions: [{ permission: "file.read", decision: "deny" }] });
+    expect(restarted.get(other.id)).toMatchObject({ trusted: true, enabled: true });
+    expect(restarted.get(other.id)?.permissions).toHaveLength(2);
+    expect(restarted.listAudit(30, a.id).find(e => e.metadata.cause === "project-revoked"))
+      .toMatchObject({ decision: "denied", metadata: { before: "allow", after: null } });
+  });
+
+  it("清除旧客户端撤信后遗留的授权，版本回退与移除再扫描都不能复活信任", () => {
+    const { store, center, a, b, approval } = setup();
+    center.trustProject(approval);
+    center.approveDeclaredPermissions(b.id);
+    db.prepare("UPDATE plugin_workspace_trust SET trusted=0 WHERE project_path=?").run("/project");
+    const one = { projectPath: "/project", trusted: true, confirmed: true, pluginIds: [a.id], fingerprint: a.fingerprint };
+    center.trustProject(one);
+    expect(store.get(b.id)).toMatchObject({ trusted: false, permissions: [] });
+    store.upsertScanned([{ ...a, fingerprint: "replacement" }]);
+    store.upsertScanned([a]);
+    expect(store.get(a.id)?.trusted).toBe(false);
+    center.trustProject(one);
+    store.remove(a.id);
+    store.upsertScanned([a]);
+    expect(store.get(a.id)?.trusted).toBe(false);
+  });
+
+  it("只为发生变化的单项记账，保留相邻授权时间，不保存路径，也不能通过省略目标放宽范围", () => {
+    const { store, center, a, approval } = setup();
+    center.trustProject(approval);
+    const original = center.approveDeclaredPermissions(a.id);
+    const updated = center.decidePermission(a.id, a.fingerprint, "file.read", "deny");
+    center.decidePermission(a.id, a.fingerprint, "file.read", "deny");
+    expect(updated.permissions[0].grantedAt).toBe(original.permissions[0].grantedAt);
+    const audits = store.listAudit(10, a.id).filter(e => e.action === "permission_changed");
+    expect(audits).toHaveLength(3);
+    expect(audits[0]).toMatchObject({ permission: "file.read", decision: "denied",
+      metadata: { before: "allow", after: "deny", fingerprint: "fp-a", cause: "review", scope: "plugin-version" } });
+    expect(JSON.stringify(audits)).not.toContain("sensitive-path");
+    expect(() => center.setPermissions(a.id, [{ ...original.permissions[0], manifestFingerprint: "old" }])).toThrow(/指纹/);
+    expect(() => center.setPermissions(a.id, [{ permission: "file.read", decision: "allow" }])).toThrow(/范围/);
+    expect(center.setPermissions(a.id, []).permissions).toMatchObject([{ permission: "file.read", decision: "deny" }]);
+  });
+
+  it("直接经注册服务撤销启动权限也在同一事务停用插件", () => {
+    const { store, center, a, approval } = setup();
+    center.trustProject(approval);
+    center.approveDeclaredPermissions(a.id);
+    store.setEnabled(a.id, true);
+    expect(center.decidePermission(a.id, a.fingerprint, "process.spawn", "deny").enabled).toBe(false);
+    expect(store.get(a.id)?.status).toBe("disabled");
+    expect(store.listAudit(2, a.id).map(e => e.action)).toEqual(["disabled", "permission_changed"]);
+  });
+
+  it("写审计失败时授权与现有工作区状态一起回滚", () => {
+    const { store, center, a, approval } = setup();
+    center.trustProject(approval);
+    db.exec("CREATE TRIGGER refuse_audit BEFORE INSERT ON plugin_audit_log WHEN NEW.action='permission_changed' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END");
+    expect(() => center.approveDeclaredPermissions(a.id)).toThrow(/audit unavailable/);
+    expect(store.get(a.id)?.permissions).toEqual([]);
+    db.exec("DROP TRIGGER refuse_audit");
+    center.approveDeclaredPermissions(a.id);
+    db.exec("CREATE TRIGGER refuse_audit BEFORE INSERT ON plugin_audit_log WHEN NEW.action='permission_changed' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END");
+    expect(() => center.trustProject({ projectPath: "/project", trusted: false })).toThrow(/audit unavailable/);
+    expect(store.get(a.id)?.trusted).toBe(true);
+    expect(store.get(a.id)?.permissions).toHaveLength(2);
+  });
+});

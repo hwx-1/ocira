@@ -1,4 +1,5 @@
 import { z } from "zod";
+export { looksLikeMcpImport, parseNpmImport, parseNpmPackageSpec, reviewedStdioArgs, type NpmImport } from "./npm-import.js";
 
 // 动态工具契约与专家配置共用，避免 Daemon 为了一个类型导入有并发重名的总入口。
 export {
@@ -218,7 +219,21 @@ export const PluginCompatibilityReportSchema = z.object({
 });
 export type PluginCompatibilityReport = z.infer<typeof PluginCompatibilityReportSchema>;
 
+/** Host-generated acquisition receipt. The package cannot supply its own origin. */
+const packageReceipt = {
+  packageName: z.string().min(1),
+  integrity: z.string().regex(/^sha(?:256|384|512)-[A-Za-z0-9+/]+={0,2}$/)
+};
+export const PluginPackageOriginSchema = z.discriminatedUnion("kind", [
+  z.object({ ...packageReceipt, kind: z.literal("github"), owner: z.string().min(1), repo: z.string().min(1),
+    ref: z.string().min(1), subpath: z.string().optional(), version: z.string().min(1).optional() }),
+  z.object({ ...packageReceipt, kind: z.literal("npm"), registry: z.string().url(), version: z.string().min(1) }),
+  z.object({ ...packageReceipt, kind: z.literal("zip"), version: z.string().min(1) })
+]);
+export type PluginPackageOrigin = z.infer<typeof PluginPackageOriginSchema>;
+
 export const PluginSourceRefSchema = z.object({
+  origin: PluginPackageOriginSchema.optional(),
   kind: PluginSourceKindSchema,
   /** 扫描根或包根的绝对路径；npm registry 条目可只有 packageName/url。 */
   root: z.string().optional(),

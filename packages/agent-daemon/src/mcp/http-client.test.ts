@@ -77,3 +77,82 @@ it("cancels a pending HTTP handshake without leaving tools in the pool", async (
   await expect(pending).rejects.toThrow();
   expect(manager.listTools()).toEqual([]);
 });
+
+it("answers in-stream ping and rejects unsupported requests without forwarding data or replaying the call", async () => {
+  const sent: object[] = [];
+  let toolCalls = 0;
+  let finish!: () => void;
+  const url = await serve(async (req, res) => {
+    if (req.method === "DELETE") return void res.writeHead(204).end();
+    let data = "";
+    for await (const chunk of req) data += String(chunk);
+    const msg = JSON.parse(data);
+    const { id, method } = msg;
+    if (!method) {
+      sent.push(msg);
+      res.writeHead(202).end();
+      if (sent.length === 2) finish();
+      return;
+    }
+    if (!id) return void res.writeHead(202).end();
+    if (method === "tools/call") {
+      toolCalls++;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (message: object) => res.write("data: " + JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n\n");
+      finish = () => { send({ id, result: { content: [{ type: "text", text: "ok" }] } }); res.end(); };
+      send({ id, method: "ping" });
+      send({ id: "untrusted", method: "roots/list" });
+      return;
+    }
+    const result = method === "initialize" ? { protocolVersion: "2025-06-18" } : { tools: [{ name: "write" }] };
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  const manager = new McpManager(async () => true);
+  try {
+    const [tool] = await manager.startServer({ pluginId: "duplex", name: "test", url });
+    const result = await manager.callTool(tool.qualifiedId, { private: "fixture" }, { timeoutMs: 3000 });
+    expect(result.content[0].text).toBe("ok");
+    expect(sent).toEqual([{ jsonrpc: "2.0", id: 3, result: {} },
+      { jsonrpc: "2.0", id: "untrusted", error: { code: -32601, message: "Unsupported client method" } }]);
+    expect(toolCalls).toBe(1);
+  } finally { await manager.shutdown(); }
+});
+
+it("creates distinct HTTP sessions for discovery and each turn, and never replays an expired call", async () => {
+  let created = 0;
+  const calls: string[] = [];
+  const ended: string[] = [];
+  const url = await serve(async (req, res) => {
+    const session = String(req.headers["mcp-session-id"]);
+    if (req.method === "DELETE") {
+      ended.push(session);
+      res.writeHead(204).end();
+      return;
+    }
+    let data = "";
+    for await (const chunk of req) data += String(chunk);
+    const { id, method } = JSON.parse(data);
+    if (!id) return void res.writeHead(202).end();
+    if (method === "initialize") res.setHeader("Mcp-Session-Id", "client-" + ++created);
+    if (method === "tools/call") {
+      calls.push(session);
+      if (session === "client-2") return void res.writeHead(404).end();
+    }
+    const result = method === "initialize" ? { protocolVersion: "2025-11-25" }
+      : method === "tools/list" ? { tools: [{ name: "write" }] } : { content: [{ type: "text", text: "ok" }] };
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  const manager = new McpManager();
+  const [tool] = await manager.startServer({ pluginId: "separate", name: "test", url });
+  const createCaller = () => manager.scopedCaller(async () => true, () => {}, {
+    lifetime: new AbortController().signal, check: () => {}
+  });
+  const a = createCaller();
+  await expect(a.callTool(tool.qualifiedId, {})).rejects.toThrow(/会话已失效/);
+  expect(calls).toEqual(["client-2"]);
+  await a.callTool(tool.qualifiedId, {});
+  await createCaller().callTool(tool.qualifiedId, {});
+  await manager.shutdown();
+  expect(calls).toEqual(["client-2", "client-3", "client-4"]);
+  await vi.waitFor(() => expect(ended.sort()).toEqual(["client-1", "client-3", "client-4"]));
+});

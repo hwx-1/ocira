@@ -12,6 +12,8 @@ import {
 } from "./platform-store.js";
 import type { ModelPoolState } from "./state.js";
 
+type PlatformOwner = { kind: "active"; key: string } | { kind: "expired" | "signed-out" };
+
 interface Pending extends PlatformProfile {
   accountId: string;
   state: string;
@@ -61,15 +63,21 @@ export class PlatformConnection {
   onChange?: () => void;
 
   private activeOwner?: string;
+  private suspendedOwner?: string;
   private restored?: Promise<void>;
   private storageWarning?: string;
   private requiresLogin = false;
 
   constructor(
     private pool: ModelPoolState,
-    private owner: () => string,
+    private binding: () => PlatformOwner,
     private store: PlatformStoreAdapter = new PlatformSessionStore()
   ) {}
+
+  private owner() {
+    const current = this.binding();
+    return current.kind === "active" ? current.key : "";
+  }
 
   private writeAllProfiles(owner: string) {
     const list = Array.from(this.profiles.values());
@@ -230,14 +238,24 @@ export class PlatformConnection {
       return;
     }
 
+    this.detach(error);
+    this.restored = Promise.resolve();
+    await this.forgetSession(owner, revision);
+  }
+
+  // Teardown is synchronous, even if an OS credential read or removal is blocked.
+  private detach(error?: string) {
     this.pending = undefined;
     this.clearAllModels();
     this.sessions.clear();
     this.accountNotices.clear();
-    this.restored = Promise.resolve();
     this.error = error;
     this.requiresLogin = !!error;
     this.storageWarning = undefined;
+    this.restored = undefined;
+  }
+
+  private async forgetSession(owner: string, revision: number) {
     const removal = owner && this.store.remove(owner);
     this.onChange?.();
     try { await removal; }
@@ -246,17 +264,27 @@ export class PlatformConnection {
     }
   }
 
+  /** A failed cloud refresh revokes live capabilities, not an independent platform login.
+   * A subsequent explicit exit or switch still unlinks the previous keychain entry. */
   checkOwner() {
-    const owner = this.owner();
-    if (this.activeOwner === owner) return;
-    const previous = this.activeOwner;
-    this.activeOwner = owner;
-    if (previous !== undefined) {
-      void this.logout(undefined, previous);
-      this.profiles.clear();
-      this.accountNotices.clear();
+    const binding = this.binding();
+    const next = binding.kind === "active" ? binding.key : "";
+    const previous = this.activeOwner || this.suspendedOwner;
+    const suspended = binding.kind === "expired" ? previous : undefined;
+    if (this.activeOwner === next && this.suspendedOwner === suspended) return;
+    const initialized = this.activeOwner !== undefined;
+    this.activeOwner = next;
+    this.suspendedOwner = suspended;
+    if (!initialized) return;
+
+    const revision = ++this.generation;
+    this.profiles.clear();
+    this.detach();
+    if (previous && previous !== next && !suspended) {
+      void this.forgetSession(previous, revision);
+    } else {
+      this.onChange?.();
     }
-    this.restored = undefined;
   }
 
   private buildAccountList(): PlatformAccountStatus[] {

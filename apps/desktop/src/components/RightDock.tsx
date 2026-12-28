@@ -1,10 +1,11 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowLeftFromLine, ArrowRightFromLine, ArrowUpRight, Check, FolderGit2, FolderOpen, GitCompareArrows, GitPullRequest,
+  ArrowLeft, ArrowLeftFromLine, ArrowRightFromLine, ArrowUpRight, Check, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest,
   Globe, ListTodo, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, Search, Terminal, X
 } from "lucide-react";
 import { DOCK_DEFAULT_WIDTH, DOCK_MIN_WIDTH, dockLayout, TAB_STRIP_MIN_WIDTH, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
 import { useI18n } from "../lib/i18n";
+import { bindingOf, formatKeys, subscribeShortcuts } from "../lib/shortcuts";
 import { useShell, type DockTab } from "../store/shell";
 
 interface RightDockProps {
@@ -45,13 +46,18 @@ function Badge({ count }: { count?: number }) {
 const quickTools = ["files", "changes", "terminal", "browser", "git", "worktrees"] as const;
 const english = { files: "Files", changes: "Changes", terminal: "Terminal", browser: "Browser", git: "Git", worktrees: "Worktrees" };
 
-export function DesktopToolbar({ project, title, task, files, changes }: {
-  project?: string; title: string; task: boolean; files: number; changes: number;
+export function DesktopToolbar({ project, title, branch, task, files, changes, onSearch }: {
+  project?: string; title: string; branch?: string | null; task: boolean; files: number; changes: number; onSearch?: () => void;
 }) {
   const dockOpen = useShell(s => s.dockOpen);
   const dockTab = useShell(s => s.dockTab);
   const toggleDock = useShell(s => s.toggleDock);
   const en = useI18n().lang === "en";
+  const searchKey = React.useSyncExternalStore(
+    subscribeShortcuts,
+    () => formatKeys(bindingOf("app.search")),
+    () => ""
+  );
   const details = task ? (en ? "Task details" : "任务详情") : (en ? "Tools" : "工作面板");
   const markOpener = (target: HTMLElement) => {
     if (dockOpen) return;
@@ -60,25 +66,37 @@ export function DesktopToolbar({ project, title, task, files, changes }: {
   };
   return <header className="oc-toolbar" data-tauri-drag-region data-tools-primary>
     <div className="oc-crumb" data-tauri-drag-region>
-      {project && <><FolderOpen size={16} /><span title={project}>{project}</span><span aria-hidden>›</span></>}
+      {project && <><FolderOpen size={15} /><span title={project}>{project}</span><span aria-hidden className="text-fg-faint">/</span></>}
       <strong title={title}>{title}</strong>
+      {branch && <span className="oc-branch-pill" title={branch}><GitBranch size={11} aria-hidden /><span className="truncate">{branch}</span></span>}
     </div>
-    {quickTools.map(tab => {
-      const { icon: Icon, label } = FEATURE_BY_ID[tab];
-      const name = en ? english[tab] : label;
-      const count = tab === "files" ? files : tab === "changes" ? changes : 0;
-      return <button type="button" key={tab} title={name} aria-label={name} aria-controls="right-tools-dock"
-        aria-pressed={dockOpen && dockTab === tab} className="oc-button oc-button--icon relative"
-        onClick={(e) => { markOpener(e.currentTarget); toggleDock(tab); }}>
-        <Icon size={16} />
-        {count > 0 && <span className="oc-count absolute -top-1 -right-1">{count}</span>}
-      </button>;
-    })}
-    <button type="button" className="oc-button oc-button--icon ml-3" title={details} aria-label={details}
-      aria-expanded={dockOpen} aria-controls="right-tools-dock" aria-pressed={dockOpen && (!task || dockTab === "summary")}
-      onClick={(e) => { markOpener(e.currentTarget); toggleDock(task ? "summary" : undefined); }}>
-      {dockOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
-    </button>
+    {onSearch && (
+      <button type="button" className="oc-cmd-trigger" onClick={onSearch}
+        title={en ? `Search tasks, files or commands ${searchKey}` : `搜索任务、文件或命令 ${searchKey}`}
+        aria-label={en ? "Search tasks, files or commands" : "搜索任务、文件或命令"}>
+        <Search size={13} aria-hidden className="shrink-0 text-fg-faint" />
+        <span className="min-w-0 flex-1 truncate text-left">{en ? "Search tasks, files, or bots…" : "搜索任务、文件或召唤 Bot…"}</span>
+        {searchKey && <kbd className="oc-cmd-kbd">{searchKey}</kbd>}
+      </button>
+    )}
+    <div className="oc-toolbar-actions">
+      {quickTools.map(tab => {
+        const { icon: Icon, label } = FEATURE_BY_ID[tab];
+        const name = en ? english[tab] : label;
+        const count = tab === "files" ? files : tab === "changes" ? changes : 0;
+        return <button type="button" key={tab} title={name} aria-label={name} aria-controls="right-tools-dock"
+          aria-pressed={dockOpen && dockTab === tab} className="oc-button oc-button--icon relative"
+          onClick={(e) => { markOpener(e.currentTarget); toggleDock(tab); }}>
+          <Icon size={16} />
+          {count > 0 && <span className="oc-count absolute -top-1 -right-1">{count}</span>}
+        </button>;
+      })}
+      <button type="button" className="oc-button oc-button--icon ml-3" title={details} aria-label={details}
+        aria-expanded={dockOpen} aria-controls="right-tools-dock" aria-pressed={dockOpen && (!task || dockTab === "summary")}
+        onClick={(e) => { markOpener(e.currentTarget); toggleDock(task ? "summary" : undefined); }}>
+        {dockOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+      </button>
+    </div>
   </header>;
 }
 

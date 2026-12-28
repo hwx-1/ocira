@@ -12,7 +12,10 @@ const state = vi.hoisted(() => ({
   memories: vi.fn()
 }));
 
-vi.mock("../system/thread-memory.js", () => ({ canReadTaskMemory: () => true }));
+vi.mock("../system/thread-memory.js", () => ({
+  canReadTaskMemory: () => true,
+  captureTaskRead: () => () => true
+}));
 vi.mock("../db/sqlite.js", () => ({
   daemonDb: {
     getTask: state.task,
@@ -135,6 +138,35 @@ describe("Codex 对标单主循环执行引擎", () => {
     expect(completedRecords[0].toolSummary).toContain("fs.editFile(app.ts)");
   });
 
+  it.each(["denied", "rejected"])("写入受阻时终止当前尝试并保留同一步的其他文件结果 (%s)", async status => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ocira-denied-"));
+    tempDirs.push(dir);
+    const broadcast = vi.fn();
+    const onTurnCompleted = vi.fn();
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast, onTurnCompleted, deferFinalAnswer: true,
+      getAllSystemTools: () => ({ "fs.writeAsset": {}, "fs.writeFile": {} }) as never
+    });
+    state.stream.mockImplementationOnce(params => {
+      params.onRoute?.({ endpointId: "ep1", logicalModelId: "m1", toolEventsObservable: true });
+      return { fullStream: (async function* () {
+        yield { type: "tool-call", toolCallId: "art", toolName: "fs_writeAsset", args: { filePath: "dialog.svg" } };
+        yield { type: "tool-call", toolCallId: "note", toolName: "fs_writeFile", args: { filePath: "note.md" } };
+        yield { type: "tool-result", toolCallId: "art", toolName: "fs_writeAsset", result: { status, code: "POLICY_DENIED" } };
+        await fs.writeFile(path.join(dir, "note.md"), "draft");
+        yield { type: "tool-result", toolCallId: "note", toolName: "fs_writeFile", result: { status: "applied" } };
+        yield { type: "step-finish" };
+        yield { type: "text-delta", textDelta: "已全部交付" };
+        yield { type: "finish", finishReason: "stop" };
+      })() };
+    });
+    await expect(orchestrator.executeTask("blocked", "检查弹窗方案", dir)).rejects.toThrow();
+    expect(state.stream).toHaveBeenCalledOnce();
+    expect(onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "failed" }));
+    expect(await fs.readFile(path.join(dir, "note.md"), "utf8")).toBe("draft");
+    expect(broadcast.mock.calls.some(([e]) => e.type === "task.final_answer")).toBe(false);
+  });
+
   it("模型主动调用 user.ask 时安全暂停为 waiting_input，不触发无文件改动报错", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-ask-"));
     tempDirs.push(dir);
@@ -213,7 +245,7 @@ describe("Codex 对标单主循环执行引擎", () => {
     expect(String(secondMessages.at(-1)?.content)).toContain("另外把默认值也改成 true");
   });
 
-  it("多项需求默认仍走结构化多节点规划", async () => {
+  it("默认 Auto 对齐 Codex 单回合端到端主循环不盲拆 DAG；显式 dag 或 plan 模式才调用结构化多节点规划", async () => {
     vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "");
     state.planStructured.mockResolvedValue({
       object: {
@@ -243,10 +275,16 @@ describe("Codex 对标单主循环执行引擎", () => {
       getAllSystemTools: () => ({}) as never
     });
 
-    const plan = await orchestrator.planDag("task_dag", "请处理两件事", "/tmp");
+    // 默认 Auto 走 Codex 单主循环，避免在读取代码前盲拆多节点。
+    const autoPlan = await orchestrator.planDag("task_auto", "请处理两件事", "/tmp");
+    expect(state.planStructured).not.toHaveBeenCalled();
+    expect(autoPlan.nodes).toHaveLength(1);
 
+    // 显式开启 Plan 模式（turnMode="plan"）或 MYAGENT_ORCHESTRATOR_MODE="dag" 时走结构化规划。
+    state.turn.mockReturnValue({ rawPrompt: "请处理两件事", turnMode: "plan" });
+    const planned = await orchestrator.planDag("task_dag", "请处理两件事", "/tmp");
     expect(state.planStructured).toHaveBeenCalledTimes(1);
-    expect(plan.nodes).toHaveLength(2);
+    expect(planned.nodes).toHaveLength(2);
   });
 });
 
@@ -326,7 +364,7 @@ describe("自动路由与依赖调度", () => {
     await engine.executeTask("t", "解释 pnpm 用法", "/tmp/isolated-worktree");
     expect(state.memories).toHaveBeenCalledOnce();
     expect(state.memories).toHaveBeenCalledWith(projectPath, undefined, { projectOnly: false, query: "解释 pnpm 用法" });
-    expect(state.stream.mock.calls[0][0].contextSources).toEqual([{ kind: "memory", block: expect.objectContaining({ scope: "project" }), text: expect.stringContaining("当前项目采用 pnpm"), assertActive: expect.any(Function) }]);
+    expect(state.stream.mock.calls[0][0].contextSources).toEqual([{ kind: "memory", block: expect.objectContaining({ scope: "project" }), text: expect.stringContaining("当前项目采用 pnpm"), assertActive: expect.any(Function), refresh: expect.any(Function) }]);
     expect(state.stream.mock.calls[0][0].system).not.toContain("当前项目采用 pnpm");
     expect(JSON.stringify(state.stream.mock.calls[0][0].messages)).not.toContain("当前项目采用 pnpm");
     expect(JSON.stringify(state.upsertDagNode.mock.calls)).not.toContain("当前项目采用 pnpm");
@@ -376,8 +414,8 @@ describe("自动路由与依赖调度", () => {
     expect(state.stream).toHaveBeenCalledOnce();
     const child = state.stream.mock.calls[0][0];
     expect(child.contextSources).toEqual([
-      { kind: "project-policy", text: expect.stringContaining("保留现有 API 设计"), assertActive: expect.any(Function) },
-      { kind: "memory", block: expect.objectContaining({ scope: "project" }), text: expect.stringContaining("vitest 只测试 src 目录"), assertActive: expect.any(Function) },
+      { kind: "project-policy", text: expect.stringContaining("保留现有 API 设计"), assertActive: expect.any(Function), refresh: expect.any(Function) },
+      { kind: "memory", block: expect.objectContaining({ scope: "project" }), text: expect.stringContaining("vitest 只测试 src 目录"), assertActive: expect.any(Function), refresh: expect.any(Function) },
       { kind: "project-policy", origin: "agents", text: "Rules in /tmp/isolated-worktree" }
     ]);
     expect(child.allowWrite).toBe(false);
@@ -397,6 +435,7 @@ describe("自动路由与依赖调度", () => {
   });
 
   it("只等直接依赖：A 完成便释放 C，不等无关 B；B 完成前整轮不结束", async () => {
+    vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "dag");
     const broadcast = vi.fn();
     const engine = new MultiExpertDagOrchestrator({ broadcast, getAllSystemTools: noop });
     state.planStructured.mockResolvedValue({ object: { goalSummary: "parallel", nodes: [node("A"), node("B"), node("C", ["A"])] } });

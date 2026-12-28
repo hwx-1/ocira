@@ -1,7 +1,7 @@
 import { daemonRpc, RpcError } from "./daemon-rpc";
-import { MEMORY_CONTENT_LIMIT, type ReplacementTarget, validReplacementTarget } from "./memory-manager";
+import { type ReplacementTarget, validReplacementTarget } from "./memory-manager";
 import { memoryConflictRefs, memorySources } from "./memory-evidence";
-import { formatMemorySummaryInsight, isMemorySummaryInsight, isSingleSourceInsight, MEMORY_SUMMARY_CHECKS,
+import { LEGACY_APPROVAL_LIMIT, MemoryTextSchema, formatMemorySummaryInsight, isMemorySummaryInsight, isSingleSourceInsight, MEMORY_SUMMARY_CHECKS,
   type MemoryCandidate, type MemorySummaryStatus } from "@myagent/protocol-sdk";
 export type { MemoryCandidate, MemorySummaryStatus } from "@myagent/protocol-sdk";
 
@@ -21,14 +21,15 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 const positiveInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
-export const memoryTextValid = (text: string) => Boolean(text.trim()) && text.trim().length <= MEMORY_CONTENT_LIMIT;
+export const memoryTextValid = (text: string) => MemoryTextSchema.safeParse(text).success;
 export function isMemoryMethodUnsupported(error: unknown): boolean {
   // Native transport forwards the message, not the numeric JSON-RPC code.
   return error instanceof Error && ((error instanceof RpcError && error.code === -32601) || /^(?:method not found|未知方法)(?:$|[:：])/iu.test(error.message));
 }
 
-export async function listMemoryCandidates(): Promise<MemoryCandidate[]> {
-  const result = await daemonRpc.request<unknown>("memory.candidates.list");
+export async function listMemoryCandidates(sessionId?: string): Promise<MemoryCandidate[]> {
+  const result = sessionId ? await daemonRpc.request<unknown>("memory.candidates.list", { sessionId })
+    : await daemonRpc.request<unknown>("memory.candidates.list");
   if (!Array.isArray(result)) throw new Error("Invalid memory review response");
   return result.flatMap<MemoryCandidate>((row) => {
     const { id, revision, scope, projectPath, content, sourceTaskId, sourceRound, evidence, createdAt } = object(row);
@@ -57,18 +58,24 @@ export async function listMemoryCandidates(): Promise<MemoryCandidate[]> {
   });
 }
 
-export async function decideMemoryCandidate(candidate: MemoryCandidate, decision: { content: string; replacement?: ReplacementTarget } | "reject") {
+export async function decideMemoryCandidate(candidate: MemoryCandidate, decision: { content: string; replacement?: ReplacementTarget } | "reject", sessionId?: string) {
   const params = { candidateId: candidate.id, expectedRevision: candidate.revision };
   if (decision === "reject") {
-    const result = await daemonRpc.request<{ rejected: boolean }>("memory.candidates.reject", params);
+    const result = sessionId ? await daemonRpc.request<{ rejected: boolean }>("memory.v2.review",
+      { ...params, sessionId, requestId: crypto.randomUUID(), action: "reject" })
+      : await daemonRpc.request<{ rejected: boolean }>("memory.candidates.reject", params);
     return result?.rejected === true;
   }
   const { replacement } = decision;
   if (!memoryTextValid(decision.content) || (replacement !== undefined && !validReplacementTarget(replacement))) return false;
-  const result = await daemonRpc.request<{ id: string; scope: string; projectPath: string }>("memory.candidates.approve", {
-    ...params, content: decision.content.trim(),
-    ...(replacement && { supersedesId: replacement.id, supersedesUpdatedAt: replacement.updatedAt })
-  });
+  const content = decision.content.trim();
+  const approval = { ...params, content, ...(replacement && { supersedesId: replacement.id, supersedesUpdatedAt: replacement.updatedAt }) };
+  // A V1 client can only accept an exact, complete suggestion. An edited
+  // draft must never be retried as an unedited or shortened V1 approval.
+  if (!sessionId && (content !== candidate.content || candidate.content.length > LEGACY_APPROVAL_LIMIT)) return false;
+  const result = await daemonRpc.request<{ id: string; scope: string; projectPath: string }>(
+    sessionId ? "memory.v2.review" : "memory.candidates.approve",
+    sessionId ? { ...approval, sessionId, requestId: crypto.randomUUID(), action: "approve" } : approval);
   return Boolean(result?.id) && result.id !== replacement?.id && result.scope === "project" && result.projectPath === candidate.projectPath;
 }
 

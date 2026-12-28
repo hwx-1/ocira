@@ -1,4 +1,4 @@
-import type { TaskModelChoice } from "@myagent/protocol-sdk";
+import type { TaskModelChoice, TurnCollaborationMode } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb, type TaskRow, type TaskRoundExecution } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -33,10 +33,11 @@ export async function followUpRoute(
 /** 普通、排队和 Worker 追问共用。Skill 只在本次显式选中时注入。 */
 export function buildFollowUpContext(
   task: TaskRow, newPrompt: string, round: number,
-  current?: { botPrompt?: string; skillPrompt?: string }
+  current?: { botPrompt?: string; skillPrompt?: string; mode?: TurnCollaborationMode; explicitInputReply?: boolean }
 ) {
   const { context, intent } = buildFollowUpTurn(
-    task.prompt, daemonDb.getAllTaskEvents(task.id), newPrompt, round, current?.skillPrompt, daemonDb.listTaskTranscript(task.id)
+    task.prompt, daemonDb.getAllTaskEvents(task.id), newPrompt, round, current?.skillPrompt, daemonDb.listTaskTranscript(task.id),
+    { mode: current?.mode, explicitInputReply: current?.explicitInputReply }
   );
   // 图片分析跨轮持久化：把此前轮次的视觉结论放在历史上下文之前，切到新模型/新轮次后仍可引用。
   const vision = buildVisionContext(daemonDb.listTaskVision(task.id), round);

@@ -5,7 +5,7 @@ import { type Scope, type MemoryContextCandidate, SCOPES, type RankedMemory, CON
 // Prevent fake section/activity delimiters, raw physical line breaks and bidi
 // controls in stored text from taking on syntax in the surrounding prompt.
 export function recordLine(row: MemoryContextCandidate): string {
-  const body = row.provenance?.historicalCheck ? `历史验证（不代表当前版本已通过）：${row.content}` : row.content;
+  const body = row.provenance?.historicalCheck && !row.provenance.edited ? `历史验证（不代表当前版本已通过）：${row.content}` : row.content;
   return JSON.stringify(body)
     .replace(/[<>\x60\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069\u3010\u3011]/gu,
       (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));

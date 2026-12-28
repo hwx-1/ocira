@@ -10,7 +10,8 @@ export type ManagedMemory = MemoryEntry & {
   sourceTaskId?: string | null;
   sourceSessionId?: string | null;
 };
-export type MemoryPatch = { content: string } | { pinned: boolean };
+export type MemoryPatch = { content: string; validUntil?: number | null } | { pinned: boolean }
+  | { status: "active" | "disabled" | "stale"; validUntil?: number | null };
 export type MemoryScopeFilter = "all" | ManagedMemory["scope"];
 export type MemorySourceFilter = "all" | NonNullable<ManagedMemory["source"]> | "unknown";
 export type MemoryOwners = { projects?: ReadonlyMap<string, string>; bots?: ReadonlyMap<string, string> };
@@ -23,6 +24,7 @@ export function validReplacementTarget(value: ReplacementTarget): boolean {
 
 export function replacementOptions(memories: readonly ManagedMemory[], projectPath: string, conflicts: readonly ReplacementTarget[] = []) {
   return memories.filter(row => row.scope === "project" && row.projectPath === projectPath && row.botId === null
+    && (!row.state || row.state === "active") && (row.validUntil == null || row.validUntil > Date.now())
     && row.pinned === false && row.provenance?.supersededAt == null && !row.provenance?.supersededBy && validReplacementTarget(row)
     // A stale conflict reference may not reappear as an ordinary selectable row.
     && !conflicts.some(ref => ref.id === row.id && ref.updatedAt !== row.updatedAt))

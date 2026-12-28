@@ -1,3 +1,4 @@
+import { CloudRelay } from "../system/cloud-relay.js";
 import { isDeepStrictEqual } from "node:util";
 import type { OfficialModelProtocol } from "@myagent/protocol-sdk";
 import { cloudSession } from "../system/cloud-session.js";
@@ -75,11 +76,11 @@ function restoreGeminiTurn(contents: GeminiContent[], index: number, parts: Gemi
 
 /** Keep encrypted tool continuation local to this generation. The caller owns
  * authentication: BYOK must never fetch or forward the user's relay token. */
-export function createResponsesFetch(modelId: string): typeof fetch {
+export function createResponsesFetch(modelId: string, send: typeof fetch = fetch): typeof fetch {
   const responsesReasoning = new Map<string, ResponsesItem[]>();
   const isGpt6 = /^gpt-6(?:\.\d+)?-/.test(modelId);
   return async (input, init) => {
-    if (typeof init?.body !== "string") return fetch(input, init);
+    if (typeof init?.body !== "string") return send(input, init);
     const body = JSON.parse(init.body) as Record<string, unknown> & {
       input?: ResponsesItem[];
       tools?: { type: string; strict?: boolean }[];
@@ -98,7 +99,7 @@ export function createResponsesFetch(modelId: string): typeof fetch {
         ? [...(responsesReasoning.get(item.call_id) ?? []), item]
         : [item]);
     }
-    const response = await fetch(input, { ...init, body: JSON.stringify(body) });
+    const response = await send(input, { ...init, body: JSON.stringify(body) });
     if (!body.tools?.length) return response;
     return observeReply<{ output?: ResponsesItem[]; response?: { output?: ResponsesItem[] } }>(response, body.stream === true, (data) => {
       let reasoning: ResponsesItem[] = [];
@@ -116,29 +117,33 @@ export function createResponsesFetch(modelId: string): typeof fetch {
 export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelId: string): typeof fetch {
   // Each model instance is created for one generation with all of its tool steps.
   const geminiTurns = new Map<number, GeminiPart[]>();
-  const responsesFetch = protocol === "responses" ? createResponsesFetch(modelId) : undefined;
+  const relay = new CloudRelay(cloudSession);
+  const send: typeof fetch = (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const base = relay.owner.cloudUrl;
+    if (!url.startsWith(base + "/v1/ai/")) throw new Error("云模型请求目标与当前中继不匹配");
+    return relay.request(url.slice(base.length), { ...init, redirect: "error" }, false);
+  };
+  const responsesFetch = protocol === "responses" ? createResponsesFetch(modelId, send) : undefined;
   const chatReasoning = new Map<string, string>();
   const isKimiK3 = modelId === "kimi-k3" || modelId === "kimi-k3.1-pro";
   const isDeepSeekFlash = modelId === "deepseek-v4.1-flash";
   const keepChatReasoning = isKimiK3 || isDeepSeekFlash || /^(glm-5\.3|qwen3\.7-)/.test(modelId);
 
   return async (input, init) => {
-    const token = await cloudSession.getAccessToken();
-    if (!token) throw new Error("云端账号未登录或会话已失效，请在桌面端「账号」页重新登录");
     const headers = new Headers(init?.headers);
-    headers.set("Authorization", `Bearer ${token}`);
     headers.delete("x-goog-api-key");
     const request = { ...init, headers };
     if (responsesFetch) return responsesFetch(input, request);
-    if (typeof init?.body !== "string") return fetch(input, request);
+    if (typeof init?.body !== "string") return send(input, request);
 
     if (protocol === "gemini") {
       const body = JSON.parse(init.body) as { contents?: GeminiContent[]; tools?: unknown[] | { functionDeclarations?: unknown[] } };
       const tools = Array.isArray(body.tools) ? body.tools : body.tools?.functionDeclarations;
-      if (!tools?.length || !body.contents) return fetch(input, request);
+      if (!tools?.length || !body.contents) return send(input, request);
       const index = body.contents.length;
       for (const [position, parts] of geminiTurns) restoreGeminiTurn(body.contents, position, parts);
-      const response = await fetch(input, { ...request, body: JSON.stringify(body) });
+      const response = await send(input, { ...request, body: JSON.stringify(body) });
       const stream = response.headers.get("Content-Type")?.includes("text/event-stream") ?? false;
       const parts: GeminiPart[] = [];
       return observeReply<{ candidates?: { content?: { parts?: GeminiPart[] } }[] }>(response, stream, (data) => {
@@ -147,7 +152,7 @@ export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelI
       });
     }
 
-    if (!keepChatReasoning) return fetch(input, request);
+    if (!keepChatReasoning) return send(input, request);
     const body = JSON.parse(init.body) as Record<string, unknown> & { messages?: ChatMessage[]; tools?: unknown[]; stream?: boolean };
     if (isKimiK3) {
       for (const key of ["temperature", "top_p", "n", "presence_penalty", "frequency_penalty"]) delete body[key];
@@ -158,7 +163,7 @@ export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelI
       message.reasoning_content = chatReasoning.get(id);
       if (isDeepSeekFlash) message.content ??= "";
     }
-    const response = await fetch(input, { ...request, body: JSON.stringify(body) });
+    const response = await send(input, { ...request, body: JSON.stringify(body) });
     if (!body.tools?.length) return response;
     let reasoning = "";
     const toolIds = new Set<string>();

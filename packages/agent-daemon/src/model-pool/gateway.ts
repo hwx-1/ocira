@@ -34,8 +34,9 @@ export class ModelPoolGateway {
 
   constructor(platformStore?: PlatformStoreAdapter) {
     this.platform = new PlatformConnection(this.state, () => {
-      const { cloudUrl, userId } = cloudSession.status();
-      return userId ? JSON.stringify([cloudUrl, userId]) : "";
+      const { cloudUrl, userId, state } = cloudSession.status();
+      if (state === "expired") return { kind: "expired" };
+      return userId ? { kind: "active", key: JSON.stringify([cloudUrl, userId]) } : { kind: "signed-out" };
     }, platformStore);
     bootstrapDefaultPool(this.state);
   }

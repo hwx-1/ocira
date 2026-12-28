@@ -60,6 +60,7 @@ export function createDecisionsRepository(db: Database.Database) {
     id: string;
     groupId: string;
     taskId?: string | null;
+    sourceAttemptId?: string;
     boardTaskId?: string | null;
     botId?: string | null;
     question: string;
@@ -68,13 +69,14 @@ export function createDecisionsRepository(db: Database.Database) {
     const now = Date.now();
     db
       .prepare(
-        `INSERT INTO decision_gates (id, group_id, task_id, board_task_id, bot_id, question, options, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        `INSERT INTO decision_gates (id, group_id, task_id, source_attempt_id, board_task_id, bot_id, question, options, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
       )
       .run(
         input.id,
         input.groupId,
         input.taskId ?? null,
+        input.sourceAttemptId ?? null,
         input.boardTaskId ?? null,
         input.botId ?? null,
         input.question,
@@ -122,5 +124,15 @@ export function createDecisionsRepository(db: Database.Database) {
     return getDecisionGate(input.id);
   }
 
-  return { createDecisionGate, getDecisionGate, listDecisionGates, resolveDecisionGate };
+  function groupContinuationAttempt(taskId: string, gateId?: string) {
+    const row = db.prepare(`SELECT c.attempt_id AS id FROM tasks t
+      JOIN task_checkpoints c ON c.task_id=t.id AND c.round=t.round
+      WHERE t.id=? AND (? IS NULL OR EXISTS (SELECT 1 FROM decision_gates g WHERE g.id=?
+        AND g.task_id=t.id AND g.group_id=t.group_id AND g.bot_id=t.bot_id AND g.source_attempt_id=c.attempt_id
+        AND g.status IN ('resolved','rejected')))`)
+      .get(taskId, gateId ?? null, gateId ?? null) as { id: string } | undefined;
+    return row?.id;
+  }
+
+  return { createDecisionGate, getDecisionGate, listDecisionGates, resolveDecisionGate, groupContinuationAttempt };
 }

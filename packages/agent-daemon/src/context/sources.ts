@@ -1,11 +1,11 @@
-import { fitMemoryBlocks, type MemoryBlock } from "./memory-block.js";
+import { fitMemoryBlocks, memoryAllowance, type MemoryBlock } from "./memory-block.js";
 import { ContextBudgetError, contextInputLimit, type ContextMessage } from "./types.js";
 import { estimateContextTokens, measureContextRequest } from "./measurement.js";
 
 /** Created by the host only. Never infer source, priority or permission from message markup. */
 export type ContextSource =
-  | { readonly kind: "project-policy"; readonly text: string; readonly origin?: "agents"; readonly assertActive?: () => void }
-  | { readonly kind: "memory"; readonly text: string; readonly block?: MemoryBlock; readonly assertActive?: () => void }
+  | { readonly kind: "project-policy"; readonly text: string; readonly origin?: "agents"; readonly assertActive?: () => void; readonly refresh?: () => ContextSource | undefined }
+  | { readonly kind: "memory"; readonly text: string; readonly block?: MemoryBlock; readonly assertActive?: () => void; readonly refresh?: () => ContextSource | undefined }
   | { readonly kind: "bot-skill"; readonly text: string }
   | { readonly kind: "skill"; readonly index: string; readonly pinned: boolean; readonly full?: string; readonly isActive?: () => boolean };
 
@@ -38,6 +38,18 @@ export function assertSourcesActive(sources: readonly ContextSource[] = []) {
     checked.add(source.assertActive);
     source.assertActive();
   }
+}
+
+/** Host-only closures revalidate the original records, never admitting a new
+ * version or inferring a scope from text. Project guidance stays independent. */
+export function currentContextSources(sources: readonly ContextSource[] = []): readonly ContextSource[] {
+  if (!sources.some(source => "refresh" in source && source.refresh)) return sources;
+  const result: ContextSource[] = [];
+  for (const source of sources) {
+    const live = "refresh" in source && source.refresh ? source.refresh() : source;
+    if (live) result.push(live);
+  }
+  return result;
 }
 
 /** Rules are not evidence. The same immutable policy travels through planner,
@@ -103,6 +115,16 @@ export function fitContextSources(params: {
     remaining -= charge;
     return true;
   };
+  const memory = memoryAllowance(window);
+  const admitMemory = (text: string, records: number, preview = false) => {
+    const cost = estimateContextTokens(text) + 3;
+    if (cost > memory.tokens || records > memory.records || !add(text, preview)) return false;
+    if (!preview) {
+      memory.tokens -= cost;
+      memory.records -= records;
+    }
+    return true;
+  };
   let skillHeader = params.allowIndex === false ? offlineGuide : indexGuide;
   for (let i = 0; i < sources.length && remaining > 0; i++) {
     const source = sources[i];
@@ -110,7 +132,7 @@ export function fitContextSources(params: {
       case "project-policy": break;
       case "memory": {
         if (!source.block) {
-          if (add(source.text)) { counts.contextMemoryBlocks++; counts.contextMemoryOmitted--; }
+          if (admitMemory(source.text, 1)) { counts.contextMemoryBlocks++; counts.contextMemoryOmitted--; }
           break;
         }
         // Merge only adjacent typed scopes. Never parse a prompt or merge duplicate JSON keys.
@@ -121,8 +143,8 @@ export function fitContextSources(params: {
           blocks.push(next.block);
           i++;
         }
-        const fitted = fitMemoryBlocks(blocks, text => add(text, true));
-        if (add(fitted.text)) {
+        const fitted = fitMemoryBlocks(blocks, text => admitMemory(text, 0, true), memory.records);
+        if (admitMemory(fitted.text, fitted.records)) {
           counts.contextMemoryBlocks += fitted.included;
           counts.contextMemoryOmitted -= fitted.included;
         }

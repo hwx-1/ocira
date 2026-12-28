@@ -97,6 +97,25 @@ it("routes by group identity, respects holds, and rejects invalid plans atomical
   expect(() => parse([{ ...rows[0], dependsOn: ["two"] }, rows[1]])).toThrow("循环");
 });
 
+it("links declared inputs to one producer and rejects ambiguous versions, cycles and read-only outputs", () => {
+  const bots = members.map(id => db.getBot(id)!);
+  const parse = (data: unknown) => planning.readGroupPlan(block(data), bots, bots[1]!);
+  const author = { ...rows[0], goal: "需求说明", work: "编写设计需求", deliverables: "docs/brief.md" };
+  const design = { ...rows[1], work: "绘制流程图", inputs: ["docs/brief.md"], outputs: ["assets/design.svg"], dependsOn: [] };
+  const revise = { ...author, botId: "pm", id: "revision" };
+  expect(parse([author, design])).toMatchObject([
+    { kind: "edit", deliveryContract: { outputs: ["docs/brief.md"] } },
+    { kind: "edit", dependencies: ["one"], deliveryContract: { outputs: ["assets/design.svg"] } }
+  ]);
+  expect(() => parse([author, revise, design])).toThrow("唯一");
+  expect(() => parse([author, revise, { ...design, dependsOn: ["one", "revision"] }])).toThrow("唯一");
+  expect(() => parse([{ ...author, inputs: ["assets/design.svg"] }, design])).toThrow("循环");
+  for (const kind of ["analysis", "verify"]) expect(() => parse([{ ...design, kind }])).toThrow("文件交付");
+  expect(planning.directedPlan("@dev 写入 docs/brief.md；@qa 读取 docs/brief.md 并新增 assets/design.svg", [bots[0]!, bots[2]!]))
+    .toMatchObject([{ deliveryContract: { outputs: ["docs/brief.md"] } },
+      { dependencies: ["dev"], deliveryContract: { outputs: ["assets/design.svg"] } }]);
+});
+
 it("binds one trusted local worker, gates the next on a receipt and never grants external output", async () => {
   const { hub, send, tasks, answer } = fixture("dispatch");
   const content = "@所有人 开始干活";

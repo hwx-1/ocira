@@ -8,6 +8,7 @@ import {
   type EngineSettings,
   type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
+import type { MemoryPolicyState, MemoryPolicyStore } from "../memory/storage/policy.js";
 import { daemonConfig } from "../config.js";
 
 const SETTINGS_FILE = path.join(daemonConfig.homeDir, "settings.json");
@@ -107,6 +108,8 @@ type Stamp = string | null;
 const fingerprint = (stat: fs.Stats) => [stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size].join(":");
 
 export class EngineSettingsStore {
+  private memoryPolicy?: MemoryPolicyStore;
+  private policyState?: MemoryPolicyState;
   private readonly defaults: EngineSettings;
   private overrides: EngineSettingsOverrides = {};
   private effective: EngineSettings;
@@ -122,8 +125,47 @@ export class EngineSettingsStore {
     this.reload();
   }
 
+  /** Install once the daemon has migrated SQLite. Tests and standalone
+   * configuration readers do not open the application database. */
+  bindMemoryPolicy(store: MemoryPolicyStore) {
+    this.memoryPolicy = store;
+    this.reconcileMemory();
+  }
+
+  memoryState(): MemoryPolicyState | undefined {
+    this.reload();
+    if (this.memoryPolicy) {
+      const latest = this.memoryPolicy.current();
+      if (!latest) throw new Error("无法确认长期记忆授权");
+      this.applyMemory(latest);
+    }
+    return this.policyState;
+  }
+
+  /** Observer-safe accessor. A listener must not re-enter file reconciliation. */
+  memoryProjection() {
+    return this.policyState?.projectionState;
+  }
+
+  private applyMemory(state: MemoryPolicyState) {
+    this.policyState = state;
+    const { memoryEnabled, memoryAutoGenerate, memorySemanticSearch } = state;
+    const prior = this.effective.personalization;
+    if (prior.memoryEnabled === memoryEnabled && prior.memoryAutoGenerate === memoryAutoGenerate
+        && prior.memorySemanticSearch === memorySemanticSearch) return;
+    const patch = { memoryEnabled, memoryAutoGenerate, memorySemanticSearch };
+    this.overrides = mergeOverrides(this.overrides, { personalization: patch });
+    this.effective = { ...this.effective, personalization: { ...prior, ...patch } };
+  }
+
+  private reconcileMemory() {
+    if (!this.memoryPolicy) return;
+    this.applyMemory(this.memoryPolicy.reconcile(this.effective.personalization, this.lastError !== null));
+  }
+
   private reload(): void {
     let attempted: Stamp = null;
+    const projection = this.memoryProjection();
     try {
       const stat = fs.statSync(this.filePath);
       const stamp = fingerprint(stat);
@@ -140,19 +182,27 @@ export class EngineSettingsStore {
       this.overrides = overrides;
       this.effective = effective;
       this.lastError = null;
-      if (changed) this.emit();
+      this.reconcileMemory();
+      if (changed || projection !== this.memoryProjection()) this.emit();
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.stamp === null && this.lastError === null) return;
         const changed = Object.keys(this.overrides).length > 0;
         this.stamp = null;
         this.rejectedStamp = null;
         this.overrides = {};
         if (changed) this.effective = resolveEngineSettings({}, this.defaults);
         this.lastError = null;
-        if (changed) this.emit();
+        this.reconcileMemory();
+        if (changed || projection !== this.memoryProjection()) this.emit();
       } else {
         this.rejectedStamp = attempted;
         this.lastError = err instanceof Error ? err.message : String(err);
+        if (this.memoryPolicy) {
+          const previous = this.effective.personalization;
+          this.reconcileMemory();
+          if (previous !== this.effective.personalization || projection !== this.memoryProjection()) this.emit();
+        }
       }
     }
   }
@@ -170,11 +220,31 @@ export class EngineSettingsStore {
   private write(next: EngineSettingsOverrides): EngineSettings {
     const effective = resolveEngineSettings(next, this.defaults);
     const content = compactFile(`${JSON.stringify(next, null, 2)}\n`);
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const prior = this.policyState;
+    const switches = effective.personalization;
+    const pending = prior && (prior.memoryEnabled !== switches.memoryEnabled
+      || prior.memoryAutoGenerate !== switches.memoryAutoGenerate || prior.memorySemanticSearch !== switches.memorySemanticSearch
+      || prior.projectionState !== "in_sync")
+      ? this.memoryPolicy?.begin(switches, prior.revision) : undefined;
     const tmp = `${this.filePath}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx", flush: true });
       fs.renameSync(tmp, this.filePath);
+      if (pending) {
+        this.memoryPolicy!.projected(pending.revision, "in_sync");
+        this.policyState = { ...pending, projectionState: "in_sync" };
+      }
+    } catch (error) {
+      if (pending) {
+        // Never roll a confirmed revocation back because a compatibility
+        // projection failed. Other changes in this file were not confirmed.
+        this.applyMemory({ ...pending, projectionState: "failed" });
+        this.memoryPolicy!.projected(pending.revision, "failed");
+        this.emit();
+        throw new Error("记忆设置已在本机引擎生效，旧版设置尚未同步。请核对其他设置后重试。");
+      }
+      throw error;
     } finally {
       try { fs.unlinkSync(tmp); } catch { /* 已替换或未创建 */ }
     }
@@ -184,7 +254,7 @@ export class EngineSettingsStore {
     try { this.stamp = fingerprint(fs.statSync(this.filePath)); } catch { this.stamp = null; }
     this.rejectedStamp = null;
     this.lastError = null;
-    if (changed) this.emit();
+    if (changed || prior?.projectionState !== this.memoryProjection()) this.emit();
     return this.effective;
   }
 
@@ -211,7 +281,8 @@ export class EngineSettingsStore {
     this.reload();
     return {
       settings: this.effective, overrides: this.overrides, defaults: this.defaults,
-      path: this.filePath, error: this.lastError, replaceSupported: true as const
+      path: this.filePath, error: this.lastError, replaceSupported: true as const,
+      ...(this.policyState && { memoryProjectionState: this.policyState.projectionState })
     };
   }
 

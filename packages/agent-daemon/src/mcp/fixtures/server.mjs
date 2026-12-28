@@ -6,6 +6,7 @@ const duplicate = process.argv.includes("--duplicate");
 const malformed = process.argv.includes("--malformed");
 const crash = process.argv.includes("--crash");
 const hang = process.argv.includes("--hang");
+let calls = 0;
 const tools = [
   {
     name: "echo",
@@ -36,6 +37,13 @@ rl.on("line", (line) => {
   let request;
   try { request = JSON.parse(line); } catch { return; }
   if (!request.id) return;
+  if (process.argv.includes("--ping") && request.id === 1) {
+    if (request.method === "initialize") {
+      send({ jsonrpc: "2.0", id: 1, method: "ping" });
+      return;
+    }
+    if (request.result) request.method = "initialize";
+  }
   if (request.method === "initialize") {
     if (malformed) process.stdout.write("this-is-not-json\n");
     send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1.0.0" } } });
@@ -54,7 +62,8 @@ rl.on("line", (line) => {
       return;
     }
     if (name === "echo") {
-      send({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: String(args?.text ?? "") }] } });
+      const text = process.argv.includes("--count") ? String(++calls) : String(args?.text ?? "");
+      send({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text }] } });
     } else if (name === "write_marker") {
       send({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: `write:${args?.text ?? ""}` }] } });
     } else if (name === "env_probe") {

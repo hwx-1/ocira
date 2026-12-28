@@ -1,41 +1,15 @@
-/**
- * 云端历史只读客户端。
- *
- * accessToken 与 cloudUrl 均向本机 Daemon 获取；桌面端不接触 refreshToken。
- * 这里只负责会话/任务历史查询，不包含上传、续聊或任务控制。
- */
 import type {
-  CloudConversationSummary,
-  CloudHistoryMessage,
-  CloudTaskEventPage
+  CloudConversationSummary, CloudMessagePage, DesktopCloudReply, DesktopCloudScope, DesktopHistoryQuery
 } from "@myagent/protocol-sdk";
+export type { CloudMessagePage } from "@myagent/protocol-sdk";
 import { daemonRpc } from "./daemon-rpc";
 import { isMockPreview } from "./cloud-client";
 
 /** 本地会话重命名/归档/删除后，通知云端会话列表刷新。 */
 export const CLOUD_HISTORY_REFRESH_EVENT = "myagent:cloud-history-refresh";
 
-interface CloudStatusView {
-  linked: boolean;
-  cloudUrl: string;
-  userId?: string;
-  email?: string;
-}
-
-interface CloudTokenResult {
-  accessToken?: string | null;
-  status?: CloudStatusView;
-}
-
 export interface CloudConversationPage {
   conversations: CloudConversationSummary[];
-  hasMore: boolean;
-  nextCursor: string | null;
-}
-
-export interface CloudMessagePage {
-  conversationId: string;
-  messages: CloudHistoryMessage[];
   hasMore: boolean;
   nextCursor: string | null;
 }
@@ -55,94 +29,38 @@ export class CloudAccountPendingError extends CloudHistoryError {
   }
 }
 
-async function httpFetch(url: string, init: RequestInit): Promise<Response> {
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-    return tauriFetch(url, init);
-  }
-  return window.fetch(url, init);
-}
-
-async function request<T>(
-  path: string,
-  options: { accountId?: string | null; signal?: AbortSignal } = {}
-): Promise<T> {
-  // UI 预览不请求 https://cloud.example.com 等占位地址，也不构造虚构历史。
+async function request<T>(query: DesktopHistoryQuery, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   if (isMockPreview) {
-    if (path.endsWith("/events") || path.includes("/events?")) {
-      return { events: [], hasMore: false, nextBeforeSeq: null, lastSeq: null } as T;
-    }
-    if (path.includes("/messages")) {
-      return { conversationId: "", messages: [], hasMore: false, nextCursor: null } as T;
+    if (query.kind === "events") return { count: 0, lastSeq: null } as T;
+    if (query.kind === "messages") {
+      return { conversationId: query.conversationId, messages: [], hasMore: false, nextCursor: null } as T;
     }
     return { conversations: [], hasMore: false, nextCursor: null } as T;
   }
-
-  const token = await daemonRpc.request<CloudTokenResult>("cloud.token");
-  const status = token.status;
-  if (!token.accessToken || !status?.linked) {
-    throw new CloudHistoryError("云账号未登录或会话已失效", 401);
+  const result = await daemonRpc.request<DesktopCloudReply<T>>("cloud.history", query);
+  signal?.throwIfAborted();
+  if (!result.ok) {
+    if (result.accountChanged) throw new CloudAccountPendingError();
+    throw new CloudHistoryError(result.error, result.status);
   }
-  if (options.accountId && status.userId && status.userId !== options.accountId) {
-    throw new CloudAccountPendingError();
-  }
-  if (!status.cloudUrl) throw new CloudHistoryError("本机引擎未提供云端地址");
-
-  const res = await httpFetch(status.cloudUrl.replace(/\/+$/, "") + path, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token.accessToken}` },
-    signal: options.signal
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const error = json.error && typeof json.error === "object"
-      ? (json.error as Record<string, unknown>)
-      : undefined;
-    const message = error?.message ?? json.message ?? `云端历史请求失败（HTTP ${res.status}）`;
-    throw new CloudHistoryError(String(message), res.status);
-  }
-  return json as T;
+  return result.data;
 }
 
-export async function listCloudConversations(options: {
-  cursor?: string | null;
-  accountId?: string | null;
-  signal?: AbortSignal;
-} = {}): Promise<CloudConversationPage> {
-  const query = new URLSearchParams({ limit: "30" });
-  if (options.cursor) query.set("cursor", options.cursor);
-  return request<CloudConversationPage>(`/v1/history/conversations?${query}`, options);
+type ReadOptions = DesktopCloudScope & { signal?: AbortSignal };
+
+export function listCloudConversations({ signal, ...scope }: ReadOptions & { cursor?: string | null }) {
+  return request<CloudConversationPage>({ kind: "conversations", ...scope }, signal);
 }
 
-export async function listCloudMessages(options: {
-  conversationId: string;
-  before?: string | null;
-  accountId?: string | null;
-  signal?: AbortSignal;
-}): Promise<CloudMessagePage> {
-  const query = new URLSearchParams({ limit: "100" });
-  if (options.before) query.set("before", options.before);
-  const id = encodeURIComponent(options.conversationId);
-  return request<CloudMessagePage>(`/v1/history/conversations/${id}/messages?${query}`, options);
+export function listCloudMessages({ signal, ...scope }: ReadOptions & { conversationId: string; before?: string | null }) {
+  return request<CloudMessagePage>({ kind: "messages", ...scope }, signal);
 }
 
-/** 只读取事件序号与数量；事件正文不进入桌面状态，也不参与任务还原。 */
-export async function listCloudTaskEvents(options: {
-  deviceId: string;
-  taskId: string;
-  beforeSeq?: number | null;
-  limit?: number;
-  accountId?: string | null;
-  signal?: AbortSignal;
-}): Promise<CloudTaskEventPage> {
-  const query = new URLSearchParams({ limit: String(options.limit ?? 200) });
-  if (options.beforeSeq && options.beforeSeq > 0) query.set("beforeSeq", String(options.beforeSeq));
-  const deviceId = encodeURIComponent(options.deviceId);
-  const taskId = encodeURIComponent(options.taskId);
-  return request<CloudTaskEventPage>(
-    `/v1/history/tasks/${deviceId}/${taskId}/events?${query}`,
-    options
-  );
+export function listCloudTaskEvents({ signal, ...scope }: ReadOptions & {
+  deviceId: string; taskId: string; beforeSeq?: number | null; limit?: number;
+}) {
+  return request<{ count: number; lastSeq: number | null }>({ kind: "events", ...scope }, signal);
 }
 
 export function isCloudHistoryUnavailable(error: unknown): boolean {

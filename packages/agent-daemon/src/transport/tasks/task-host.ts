@@ -83,13 +83,9 @@ export interface TaskHost {
   readonly scheduleRowsChanged: (taskId?: string, removed?: boolean) => void;
   readonly sendMailbox: (input: MailboxInput) => { messages: MailboxMessage[]; duplicated: boolean };
   readonly summaries: MemorySummaries | undefined;
-  readonly taskCollabDepth: Map<string, number>;
+  readonly dispatchQuestion: (mailId: number) => Promise<{ queued: boolean; taskId?: string }>;
   readonly taskSnapshots: SnapshotStore;
   readonly waitForWorker: (workerId: string, kind: "turn_complete" | "exit", timeoutMs: number) => Promise<"turn_complete" | "exit" | "timed_out">;
-  readonly wakeGroupBot: (
-    groupId: string, bot: BotRow, prompt: string,
-    options: { actor: string; hopDepth?: number; preferredTaskId?: string }
-  ) => { queued: boolean; taskId?: string; reason?: string };
   readonly workerCurrentInstruction: Map<string, number>;
   readonly workerStarting: Set<string>;
   readonly workerView: (row: WorkerRow) => WorkerInfo;

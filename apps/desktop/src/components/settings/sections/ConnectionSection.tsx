@@ -29,17 +29,18 @@ export function ConnectionSection() {
   const { daemon, connected, session, prefs } = useSettings();
   const remote = daemon.settings.remote;
   const accountId = session?.user.id;
-  const base = normalizeUrl(prefs.cloudRelayUrl);
-  const scope = connected ? JSON.stringify([base, accountId, remote.enabled, remote.e2eeV2]) : null;
+  const base = normalizeUrl(session?.cloudUrl ?? prefs.cloudRelayUrl);
+  const scope = connected ? JSON.stringify([base, accountId, session?.sessionId, remote.enabled, remote.e2eeV2]) : null;
   const requestStatus = useCallback(async () => {
     const status = await daemonRpc.request<RemoteStatus>("remote.status", {});
     if (!status.cloudLinked) return { ...status, pairings: [] };
     if (isMockPreview) return status;
-    const active = await daemonRpc.request<{ userId?: string; cloudUrl: string; linked: boolean }>("cloud.status");
+    const active = await daemonRpc.request<{ userId?: string; sessionId?: string; cloudUrl: string; linked: boolean }>("cloud.status");
     if (
       !accountId ||
       !active.linked ||
       active.userId !== accountId ||
+      active.sessionId !== session?.sessionId ||
       normalizeUrl(active.cloudUrl) !== base ||
       normalizeUrl(status.cloudUrl) !== base
     ) {
@@ -47,7 +48,7 @@ export function ConnectionSection() {
       return { ...status, cloudLinked: false, connected: false, pairings: [], lastError: null };
     }
     return status;
-  }, [base, accountId]);
+  }, [base, accountId, session?.sessionId]);
   const { data: status, loading, error: statusError, refresh: loadStatus } = useScopedSettingsData(scope, requestStatus);
   const operation = useRef<AccountRequestScope | null>(null);
   const lock = useRef(false);
@@ -55,7 +56,6 @@ export function ConnectionSection() {
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [confirmEnableOpen, setConfirmEnableOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [syncingCloud, setSyncingCloud] = useState(false);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
@@ -64,7 +64,6 @@ export function ConnectionSection() {
     operation.current = active;
     lock.current = false;
     setBusy(false);
-    setSyncingCloud(false);
     setMessage(null);
     setPair(null);
     setPairModalOpen(false);
@@ -126,19 +125,6 @@ export function ConnectionSection() {
   const update = (patch: unknown) => run(async (current) => {
     await daemon.update(patch);
     if (current()) setMessage({ error: false, text: en ? "Saved" : "已保存" });
-  });
-
-  const syncCloudAccount = () => run(async (current) => {
-    if (!session || !base) return;
-    setSyncingCloud(true);
-    try {
-      await daemonRpc.request("cloud.session", { cloudUrl: base, session });
-      if (!current()) return;
-      await loadStatus();
-      if (current()) setMessage({ error: false, text: en ? "Cloud account synced to this engine." : "已将当前云账号同步至本机引擎。" });
-    } finally {
-      if (current()) setSyncingCloud(false);
-    }
   });
 
   const createPairing = () => run(async (current, active) => {
@@ -264,11 +250,11 @@ export function ConnectionSection() {
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-bg px-3 py-2.5 text-xs text-amber">
                 <span>
                   {en
-                    ? "This engine is not linked to your current cloud account or relay URL yet."
-                    : "本机引擎尚未同步当前云账号或中继地址，同步后即可生成配对码。"}
+                    ? "Account details have changed. Refresh the status or sign in again before pairing."
+                    : "云账号或中继状态已变化，请刷新状态或重新登录后再配对。"}
                 </span>
-                <Button variant="primary" disabled={busy} busy={syncingCloud} onClick={() => void syncCloudAccount()}>
-                  {en ? "Sync account" : "立即同步账号"}
+                <Button variant="primary" disabled={busy} busy={loading} onClick={() => void loadStatus()}>
+                  {en ? "Check account" : "重新检查账号"}
                 </Button>
               </div>
             )}

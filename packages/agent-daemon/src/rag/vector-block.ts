@@ -40,25 +40,38 @@ export function shortlist(limit: number) {
       entries.push({ id, score });
       if (entries.length === limit * 2) trim();
     },
+    get floor() { return floor; },
     best: trim
   };
 }
 
-export function scanBlock(query: Float32Array, block: VectorBlock, size: number, offer: (id: string, score: number) => void) {
+export function scanBlock(query: Float32Array, block: VectorBlock, size: number,
+  offer: (id: string, score: number) => void, floor = -Infinity) {
   const { codes } = block;
   if (codes.length !== size * (query.length + 4)) return false;
-  let ids: string[];
-  try { ids = JSON.parse(block.ids); } catch { return false; }
-  if (!Array.isArray(ids) || ids.length !== size) return false;
+  let ids: string[] | undefined;
   const scales = new DataView(codes.buffer, codes.byteOffset, codes.byteLength);
   const values = new Int8Array(codes.buffer, codes.byteOffset, codes.byteLength);
   let offset = 0;
-  for (const id of ids) {
+  for (let row = 0; row < size; row++) {
     const scale = scales.getFloat32(offset, true);
     offset += 4;
     let dot = 0;
-    for (let i = 0; i < query.length; i++) dot += query[i] * values[offset++];
-    offer(id, dot * scale);
+    let i = 0;
+    for (; i + 3 < query.length; i += 4) {
+      dot += query[i] * values[offset] + query[i + 1] * values[offset + 1]
+        + query[i + 2] * values[offset + 2] + query[i + 3] * values[offset + 3];
+      offset += 4;
+    }
+    for (; i < query.length; i++) dot += query[i] * values[offset++];
+    const score = dot * scale;
+    // The shortlist floor only rises. Most later blocks need no ID strings.
+    if (score <= floor) continue;
+    if (!ids) {
+      try { ids = JSON.parse(block.ids); } catch { return false; }
+      if (!Array.isArray(ids) || ids.length !== size) return false;
+    }
+    offer(ids[row], score);
   }
   return true;
 }

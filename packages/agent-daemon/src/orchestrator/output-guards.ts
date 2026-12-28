@@ -121,12 +121,14 @@ export interface NoChangeDeliveryVerdict {
     | "opaque-tool-events"
     | "write-failed"
     | "no-observed-inspection"
+    | "shell-only-no-change"
+    | "unexecuted-plan"
     | "false-edit-claim"
     | "stalling-question"
     | "hollow-completion";
 }
 
-const INSPECTION_TOOL_NAMES = new Set([
+const SOURCE_INSPECTION_TOOL_NAMES = new Set([
   "fs.readFile",
   "fs.readFiles",
   "fs.listDir",
@@ -137,7 +139,6 @@ const INSPECTION_TOOL_NAMES = new Set([
   "git.fileDiff",
   "git.log",
   "git.show",
-  "pty.execCommand",
   "group.readSource",
   "group.boardStatus",
   "history.readRound",
@@ -168,8 +169,8 @@ const COORDINATION_TOOL_NAMES = new Set([
   "agent.publishTask"
 ]);
 
-function isInspectionToolName(normalized: string): boolean {
-  return INSPECTION_TOOL_NAMES.has(normalized) || normalized.startsWith("mcp.");
+function isSourceInspectionToolName(normalized: string): boolean {
+  return SOURCE_INSPECTION_TOOL_NAMES.has(normalized) || normalized.startsWith("mcp.");
 }
 
 const FALSE_EDIT_CLAIM_RE =
@@ -181,14 +182,19 @@ const STALLING_CONFIRMATION_RE =
 const HOLLOW_COMPLETION_RE =
   /^(?:已(?:经)?(?:完成|处理|解决|搞定|结束|修改|修复)(?:了)?|完成了?|搞定了?|好的|ok|done|completed|finished|all set)[。！!.~\s]*$/i;
 
+const GROUNDED_NO_CHANGE_JUSTIFICATION_RE =
+  /(?:无需修改|不需要修改|无需改动|已满足需求|已经满足|没有修改文件|只读核查|只读沙箱|权限不足|缺少权限|无法写入|被阻塞|blocked by|already (?:satisfied|implemented|fixed|up to date)|no (?:code )?changes? (?:needed|required)|\[VERIFY_PASSED\])/i;
+
+const UNEXECUTED_PLAN_RE =
+  /(?:建议(?:按以下|通过以下|先)?(?:步骤)?(?:修改|修复|重构|改造|调整|处理)|(?:修复|修改|改造|实现)方案(?:如下|建议)|下一步(?:需要|建议)(?:修改|修复|实现|写入|生成)|可以(?:通过)?(?:修改|编辑|新增)以下文件|\b(?:recommended fix|proposed changes?|suggested next steps?|plan to modify)\b)/i;
+
 /**
- * Codex 对齐的无改动交付判定（结构化 verdict，不再依赖脆性关键词白名单）：
- * 1) 只读执行域（read-only-scope）：本轮所有节点均无工作区写入能力（如只读审计专家、只读沙箱、noWrite 限制），
- *    天然不可能产生文件改动，直接放行；
- * 2) 协作挂起（coordination-yield）：已成功调用决策门/跨 Bot 协作/任务板派发工具且无失败写入，直接放行；
- * 3) 有据核查结案（grounded-inspection）：工具事件可观测、存在真实核查工具成功回执、无失败/被拒写入、
- *    未虚报已改文件、未发出敷衍空话或停滞式确认反问，即视为合法的 0 改动交付并放行；
- * 4) 写入失败或工具不可观测直接 reject（不盲目重试）；零工具/虚报/停滞反问交由调用方按安全条件决定是否单次重试。
+ * Codex 对齐的无改动交付判定（结构化 verdict）：
+ * 1) 只读执行域（read-only-scope）：本轮所有节点均无工作区写入能力，天然不要求文件改动；
+ * 2) 协作挂起（coordination-yield）：已成功调用决策门/跨 Bot 协作/任务板派发工具且无失败写入；
+ * 3) 有据核查结案（grounded-inspection）：工具事件可观测、存在源码/结构化核查回执（而非仅空转 Shell 命令）、
+ *    无失败写入、未虚报修改、未以未执行的方案/停滞反问收尾；
+ * 4) 仅运行终端命令却无改动，或输出未执行的修改方案时，交由调用方重试一次或显式拒收，绝不假完成。
  */
 export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChangeDeliveryVerdict {
   if (nodes.length === 0) return { decision: "reject", reason: "empty-nodes" };
@@ -199,7 +205,8 @@ export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChange
     return { decision: "allow", reason: "read-only-scope" };
   }
 
-  let hasObservedInspection = false;
+  let hasObservedSourceInspection = false;
+  let hasObservedShellCommand = false;
   let hasCoordinationYield = false;
   let hasFailedWrite = false;
   for (const node of nodes) {
@@ -211,8 +218,11 @@ export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChange
       if (WRITE_TOOL_NAMES.has(normalized) && entry.status !== "ok") {
         hasFailedWrite = true;
       }
-      if (isInspectionToolName(normalized) && entry.status === "ok") {
-        hasObservedInspection = true;
+      if (isSourceInspectionToolName(normalized) && entry.status === "ok") {
+        hasObservedSourceInspection = true;
+      }
+      if (normalized === "pty.execCommand" && entry.status === "ok") {
+        hasObservedShellCommand = true;
       }
       if (COORDINATION_TOOL_NAMES.has(normalized) && entry.status === "ok") {
         hasCoordinationYield = true;
@@ -235,11 +245,18 @@ export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChange
   if (FALSE_EDIT_CLAIM_RE.test(combined)) {
     return { decision: "retry", reason: "false-edit-claim" };
   }
-  if (!hasObservedInspection) {
+  if (!hasObservedSourceInspection && !hasObservedShellCommand) {
     return { decision: "retry", reason: "no-observed-inspection" };
   }
   if (STALLING_CONFIRMATION_RE.test(combined)) {
     return { decision: "retry", reason: "stalling-question" };
+  }
+  const hasJustification = GROUNDED_NO_CHANGE_JUSTIFICATION_RE.test(combined);
+  if (!hasJustification && UNEXECUTED_PLAN_RE.test(combined)) {
+    return { decision: "retry", reason: "unexecuted-plan" };
+  }
+  if (!hasObservedSourceInspection && hasObservedShellCommand && !hasJustification) {
+    return { decision: "retry", reason: "shell-only-no-change" };
   }
   return { decision: "allow", reason: "grounded-inspection" };
 }

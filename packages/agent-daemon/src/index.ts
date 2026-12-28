@@ -96,10 +96,11 @@ async function bootstrap() {
     releaseEngineLock();
   });
 
-  // The SQLite singleton runs migrations during module evaluation. Never
-  // evaluate it (including via transitive runtime imports) before taking the
-  // lock. Capture early failures without printing SQLite or command details.
-  await load("startup.database", () => import("./db/sqlite.js"));
+  // Run migrations under the profile lock, before any runtime service starts.
+  await load("startup.database", async () => {
+    const { initializeDaemonDatabase } = await import("./db/sqlite.js");
+    initializeDaemonDatabase();
+  });
   const { recoverInterruptedTaskEvents, DaemonControlHub, modelPool, remoteManager, historySync, pluginRuntime, providerRegistry, distributedQueueWorker }
     = await load("startup.runtime", () => import("./startup-runtime.js"));
 

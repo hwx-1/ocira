@@ -2,19 +2,19 @@
    and inherit user-specified colors, typefaces and zoom from applyPrefs. */
 .oc-settings {
   --settings-gutter: clamp(24px, 4.26cqi, 46px);
-  --settings-edge: #e3e7ed;
-  --settings-field: #dce1e8;
-  --settings-action: #2365e8;
-  --settings-link: #195bd9;
-  --settings-tint: #e6efff;
-  --settings-switch: #c8ced8;
-  --settings-subtle: #f3f5f8;
-  --settings-rail: #f6f7f9;
-  --settings-body: #353b47;
-  --settings-muted: #626b7b;
-  --settings-ink: #171a23;
-  --settings-canvas: #fff;
-  --settings-on-action: #fff;
+  --settings-edge: #e6e6e0;
+  --settings-field: #d4d4cc;
+  --settings-action: #e85435;
+  --settings-link: #d44628;
+  --settings-tint: #fff0ec;
+  --settings-switch: #c8c8c0;
+  --settings-subtle: #f4f4f0;
+  --settings-rail: #f8f8f5;
+  --settings-body: #323741;
+  --settings-muted: #5a606e;
+  --settings-ink: #16181d;
+  --settings-canvas: #ffffff;
+  --settings-on-action: #ffffff;
   border: none;
   border-radius: 18px;
   max-height: 100%;
@@ -25,19 +25,19 @@
   overflow-wrap: anywhere;
 }
 :root[data-theme="dark"] .oc-settings {
-  --settings-edge: #323540;
-  --settings-field: #424754;
-  --settings-action: #528afd;
-  --settings-link: #83acff;
-  --settings-tint: #243656;
-  --settings-switch: #555c68;
-  --settings-subtle: #252830;
-  --settings-rail: #14161a;
+  --settings-edge: #222632;
+  --settings-field: #313748;
+  --settings-action: #ff6a4a;
+  --settings-link: #ff856b;
+  --settings-tint: #2c1b19;
+  --settings-switch: #3c4356;
+  --settings-subtle: #1c2029;
+  --settings-rail: #111318;
   --settings-body: #d7dae3;
-  --settings-muted: #adb4c3;
-  --settings-ink: #f1f3f8;
-  --settings-canvas: #191b20;
-  --settings-on-action: #101827;
+  --settings-muted: #9ca3b4;
+  --settings-ink: #f3f4f7;
+  --settings-canvas: #15181f;
+  --settings-on-action: #ffffff;
 }
 :root .oc-settings[data-custom-colors] {
   --settings-canvas: var(--bg-main);

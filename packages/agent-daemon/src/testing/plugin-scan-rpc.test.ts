@@ -45,7 +45,7 @@ describe("pluginV2 扫描 RPC", () => {
       const daemon = await startIsolatedDaemon({ executable: process.env.OCIRA_TEST_SIDECAR, workspace: project });
       instances.push(daemon);
       const scan = await daemon.rpc<{
-        plugins: Array<{ id: string; name: string; projectPath?: string; trusted: boolean; enabled: boolean; kinds: string[] }>;
+        plugins: PluginRecordView[];
         diagnostics: unknown[];
       }>("pluginV2.scan", { projectPaths: [project] });
       const projectPlugins = scan.plugins.filter((p) => p.projectPath === project);
@@ -55,10 +55,10 @@ describe("pluginV2 扫描 RPC", () => {
 
       const skill = projectPlugins.find((p) => p.kinds.includes("skill"))!;
       expect(skill).toBeDefined();
-      await expect(daemon.rpc("pluginV2.setEnabled", { pluginId: skill.id, enabled: true })).rejects.toThrow(/信任/);
+      await expect(daemon.rpc("pluginV2.setEnabled", { pluginId: skill.id, fingerprint: skill.fingerprint, enabled: true })).rejects.toThrow(/信任/);
 
-      await daemon.rpc("pluginV2.trustProject", { projectPath: project, trusted: true, confirmed: true, pluginIds: [skill.id] });
-      const enabled = await daemon.rpc<{ enabled: boolean; trusted: boolean }>("pluginV2.setEnabled", { pluginId: skill.id, enabled: true });
+      await daemon.rpc("pluginV2.trustProject", { projectPath: project, trusted: true, confirmed: true, pluginIds: [skill.id], fingerprint: skill.fingerprint });
+      const enabled = await daemon.rpc<{ enabled: boolean; trusted: boolean }>("pluginV2.setEnabled", { pluginId: skill.id, fingerprint: skill.fingerprint, enabled: true });
       expect(enabled.enabled).toBe(true);
       expect(fs.existsSync(marker)).toBe(false);
     },
@@ -94,15 +94,15 @@ describe("pluginV2 扫描 RPC", () => {
         projectPath: project,
         trusted: true,
         confirmed: true,
-        pluginIds: [mcp!.id]
+        pluginIds: [mcp!.id], fingerprint: mcp!.fingerprint
       });
       // 已信任但尚未确认 process.spawn：不得启动子进程。
-      await expect(daemon.rpc("pluginV2.setEnabled", { pluginId: mcp!.id, enabled: true }))
+      await expect(daemon.rpc("pluginV2.setEnabled", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint, enabled: true }))
         .rejects.toThrow(/高风险权限/);
 
-      const approved = await daemon.rpc<PluginRecordView>("pluginV2.approvePermissions", { pluginId: mcp!.id });
+      const approved = await daemon.rpc<PluginRecordView>("pluginV2.approvePermissions", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint });
       expect(approved.permissions.find((p) => p.permission === "process.spawn")?.decision).toBe("allow");
-      const enabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, enabled: true });
+      const enabled = await daemon.rpc<PluginRecordView>("pluginV2.setEnabled", { pluginId: mcp!.id, fingerprint: mcp!.fingerprint, enabled: true });
       expect(enabled.enabled).toBe(true);
       expect(enabled.runtimeState?.lastError).toBeUndefined();
       expect(enabled.runtimeState?.status).toBe("running");
@@ -223,7 +223,7 @@ describe("pluginV2 扫描 RPC", () => {
       expect(fs.realpathSync(installed.scanned[0].source.root!)).toBe(fs.realpathSync(source));
       expect(fs.existsSync(marker)).toBe(false);
 
-      await daemon.rpc("pluginV2.uninstall", { pluginId: installed.scanned[0].id, deleteFiles: true });
+      await daemon.rpc("pluginV2.uninstall", { pluginId: installed.scanned[0].id, fingerprint: installed.scanned[0].fingerprint, deleteFiles: true });
       expect(fs.existsSync(path.join(source, "index.js"))).toBe(true);
       await expect(daemon.rpc("pluginV2.get", { pluginId: installed.scanned[0].id })).rejects.toThrow(/未登记/);
     },
@@ -246,7 +246,7 @@ describe("pluginV2 扫描 RPC", () => {
       const scan = await daemon.rpc<PluginListResult>("pluginV2.scan", { explicitPaths: [manifest] });
       const record = scan.plugins.find((p) => p.name === "shared-name")!;
       expect(record).toBeDefined();
-      expect(await daemon.rpc("pluginV2.uninstall", { pluginId: record.id, deleteFiles: true })).toMatchObject({ filesDeleted: true });
+      expect(await daemon.rpc("pluginV2.uninstall", { pluginId: record.id, fingerprint: record.fingerprint, deleteFiles: true })).toMatchObject({ filesDeleted: true });
       expect(fs.existsSync(installed)).toBe(false);
       expect(fs.existsSync(other)).toBe(true);
     },
@@ -328,7 +328,7 @@ describe("pluginV2 扫描 RPC", () => {
       // 用户显式选择的清单路径属于确认来源；项目扫描条目才需要工作区信任。
       expect(provider!.projectPath).toBeUndefined();
       expect(provider!.trusted).toBe(true);
-      await daemon.rpc("pluginV2.setEnabled", { pluginId: provider!.id, enabled: true });
+      await daemon.rpc("pluginV2.setEnabled", { pluginId: provider!.id, fingerprint: provider!.fingerprint, enabled: true });
       const registered = (await daemon.rpc<{ models: Array<{ logicalModelId: string }> }>("pluginV2.provider.register", {
         pluginId: provider!.id
       })).models;

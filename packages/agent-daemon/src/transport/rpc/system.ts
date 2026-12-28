@@ -1,6 +1,7 @@
 import os from "node:os";
 import { authService } from "../../auth/service.js";
 import { daemonConfig } from "../../config.js";
+import { currentMemoryOwner } from "../../system/cloud-session.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { getSandboxCapabilities } from "../../sandbox/os-sandbox.js";
@@ -26,7 +27,7 @@ export class SystemRpc {
         auth: authService.status(this.services.connections.isAuthed(ws))
       });
     },
-    "system.diagnostics": ({ reply }) => {
+    "system.diagnostics": ({ reply, stdio, remote, clientOwner }) => {
       // 设置页「构成 → 诊断」：版本、路径、当前档位与模型通道健康度（不含任何密钥）
       const settings = engineSettings.get();
       reply({
@@ -47,7 +48,7 @@ export class SystemRpc {
         counts: {
           tasks: daemonDb.listTasks(1000).length,
           archivedTasks: daemonDb.listArchivedTasks(1000).length,
-          memories: daemonDb.listMemories().length,
+          ...(stdio && !remote && currentMemoryOwner() && clientOwner() === currentMemoryOwner() && { memories: daemonDb.memory.count() }),
           plugins: daemonDb.listPlugins().length,
           projects: daemonDb.listProjects().length
         },

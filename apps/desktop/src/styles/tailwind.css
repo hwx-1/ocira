@@ -6,7 +6,9 @@
 
 /* 把现有设计变量桥接成 Tailwind token（inline：工具类直接输出 var(...)，明暗主题自动跟随） */
 @theme inline {
+  --color-canvas: var(--bg-canvas);
   --color-surface: var(--bg-main);
+  --color-elevated: var(--bg-elevated);
   --color-subtle: var(--bg-subtle);
   --color-sidebar: var(--bg-sidebar);
   --color-hover: var(--bg-hover);

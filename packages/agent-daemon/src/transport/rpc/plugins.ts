@@ -1,4 +1,4 @@
-import { missingLaunchPermissions } from "../../plugin-registry/activation.js";
+import { requireReviewedVersion } from "../../plugin-registry/permission-transitions.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { daemonConfig } from "../../config.js";
@@ -37,12 +37,14 @@ export class PluginRpc {
     this.services.events.broadcast({ type: "models.updated" });
   }
 
-  public change(id: string, update: () => void, fingerprint?: unknown) {
+  public change(id: string, update: () => void, fingerprint: unknown, operation: "review" | "disable" = "review") {
     return pluginRuntime.exclusive(async () => {
       const previous = this.pluginCenter.get(id);
       if (previous.source.sourceKey.startsWith("legacy-plugin:")) throw new Error("请通过旧版专家包入口操作");
-      if (fingerprint !== undefined && fingerprint !== previous.fingerprint) throw new Error("插件已更新，请重新核对权限");
-      daemonDb.transaction(update);
+      daemonDb.transaction(() => {
+        if (operation === "review" || fingerprint !== undefined) requireReviewedVersion(this.pluginCenter.get(id), fingerprint);
+        update();
+      });
       await pluginRuntime.reconcile(undefined, new Set([id]));
       const result = pluginRuntime.decorate(this.pluginCenter.get(id));
       this.notify(id);
@@ -138,17 +140,13 @@ export class PluginRpc {
       reply(await this.change(id, () => {
         if (params.enabled === true && params.approvePermissions === true) this.pluginCenter.approveDeclaredPermissions(id, true);
         this.pluginCenter.setEnabled(id, params.enabled === true);
-      }, params.fingerprint));
+      }, params.fingerprint, params.enabled === true ? "review" : "disable"));
     },
     "pluginV2.trustProject": async ({ params, reply }) => {
       const trust = await pluginRuntime.exclusive(async () => {
-        if (params.fingerprint !== undefined && (!Array.isArray(params.pluginIds) || params.pluginIds.length !== 1 ||
-          this.pluginCenter.get(String(params.pluginIds[0])).fingerprint !== params.fingerprint)) {
-          throw new Error("配置已变化，请重新确认来源");
-        }
         const value = daemonDb.transaction(() => this.pluginCenter.trustProject({
           projectPath: String(params.projectPath || ""), trusted: params.trusted === true,
-          confirmed: params.confirmed === true,
+          confirmed: params.confirmed === true, fingerprint: params.fingerprint, fingerprints: params.fingerprints,
           pluginIds: Array.isArray(params.pluginIds) ? params.pluginIds.map(String) : undefined
         }));
         await pluginRuntime.reconcile();
@@ -174,10 +172,8 @@ export class PluginRpc {
     "pluginV2.setPermissions": async ({ params, reply }) => {
       const id = String(params.pluginId || "");
       reply(await this.change(id, () => {
-        const record = params.permission !== undefined
-          ? this.pluginCenter.decidePermission(id, params.fingerprint, params.permission, params.decision)
-          : this.pluginCenter.setPermissions(id, params.permissions);
-        if (record.enabled && missingLaunchPermissions(record).length) this.pluginCenter.setEnabled(id, false);
+        if (params.permission === undefined) this.pluginCenter.setPermissions(id, params.permissions);
+        else this.pluginCenter.decidePermission(id, params.fingerprint, params.permission, params.decision);
       }, params.fingerprint));
     },
     "pluginV2.uninstall": async ({ params, reply }) => {
@@ -198,7 +194,7 @@ export class PluginRpc {
       reply({ restarted: true });
     },
     "pluginV2.registry.search": async ({ params, reply }) => {
-      const query = String(params.query ?? "").slice(0, 200);
+      const query = String(params.query ?? "");
       const hits = await searchNpmPlugins(query, {
         registry: params.registry ? String(params.registry) : undefined,
         size: Number(params.size ?? 20)

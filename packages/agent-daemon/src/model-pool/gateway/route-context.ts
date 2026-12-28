@@ -2,7 +2,7 @@ import { timing } from "../../context/turn-timing.js";
 import { randomUUID } from "node:crypto";
 import type { CoreMessage } from "ai";
 import { estimateContextTokens, isContextBudgetError } from "../../context/compaction.js";
-import { fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "../../context/sources.js";
+import { currentContextSources, fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "../../context/sources.js";
 import { budgetGroupHandoff, handoffWindow, type GroupHandoff } from "../../context/handoff-budget.js";
 import type { SummaryScope } from "../../context/summary-cache.js";
 import { providerRegistry } from "../../model-provider-runtime/global.js";
@@ -60,6 +60,7 @@ export function prepareCliContext(pool: ModelPoolState, ep: ProviderEndpoint, ha
   const window = routeWindow(pool, ep);
   const maxPromptBytes = !stdin ? (process.platform === "win32" ? 22_000 : 96_000) : undefined;
   try {
+    sources = currentContextSources(sources);
     const result = budgetGroupHandoff(handoff ?? { core: "" }, {
       window, opaqueCli: true, maxPromptBytes
     }, requiredSystem(system, sources), messages, []);

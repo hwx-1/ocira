@@ -14,14 +14,14 @@ import { publicTextStream } from "./text-continuation.js";
 import { StreamContinuationCapture } from "../orchestrator/stream-continuation.js";
 import type { CoreMessage } from "ai";
 
-const mocks = vi.hoisted(() => ({ userId: "owner", usage: vi.fn() }));
+const mocks = vi.hoisted(() => ({ userId: "owner", expired: false, usage: vi.fn() }));
 vi.mock("../config.js", () => ({ daemonConfig: { homeDir: "/nonexistent/ocira-test" } }));
 vi.mock("../db/sqlite.js", () => ({ daemonDb: {
   listLogicalModels: () => [], listPersistedEndpoints: () => [],
   getUsageStats: () => ({ perEndpoint: new Map() }), recordUsage: mocks.usage
 } }));
 vi.mock("../system/cloud-session.js", () => ({ cloudSession: {
-  status: () => ({ userId: mocks.userId }), getCloudUrl: () => "", getAccessToken: async () => null
+  status: () => ({ userId: mocks.userId, state: mocks.expired ? "expired" : mocks.userId ? "ready" : "signed-out" }), getCloudUrl: () => "", getAccessToken: async () => null
 } }));
 vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { taskModels: () => [], routableModels: () => [] } }));
 vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ models: { hiddenIds: [] } }) } }));
@@ -540,7 +540,7 @@ describe("Platform desktop session", () => {
 
 describe("Platform desktop persistence", () => {
   let vault: ReturnType<typeof mockStorage>;
-  beforeEach(() => { mocks.userId = "owner"; vault = mockStorage(); });
+  beforeEach(() => { mocks.userId = "owner"; mocks.expired = false; vault = mockStorage(); });
   afterEach(() => { vi.unstubAllGlobals(); vault.clean(); });
 
   it("saves an unlinked profile without networking or credentials, scopes it by account and removes it on request", async () => {
@@ -758,6 +758,65 @@ describe("Platform desktop persistence", () => {
     await next.pool.platform.restore();
     expect(vault.entries.size).toBe(0);
     expect(next.options()).toHaveLength(0);
+  });
+
+  it("detaches on cloud expiry and reloads only after the same owner authenticates", async () => {
+    const first = fixture(vault.store);
+    await first.login();
+    expect(first.options()).toHaveLength(1);
+    mocks.userId = "";
+    mocks.expired = true;
+    first.pool.platform.checkOwner();
+    await first.pool.platform.restore();
+    expect(first.options()).toEqual([]);
+    expect(first.pool.platform.status()).toMatchObject({ linked: false, accounts: [] });
+    expect(vault.entries.size).toBe(1);
+    expect(vault.secrets.delete).not.toHaveBeenCalled();
+
+    mocks.expired = false;
+    mocks.userId = "owner";
+    await Promise.all([first.pool.platform.restore(), first.pool.platform.restore()]);
+    expect(first.options()).toHaveLength(1);
+    expect(first.pool.platform.status().linked).toBe(true);
+    expect(vault.secrets.get).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["", "different"])("forgets the suspended key on explicit logout or switch to '%s'", async next => {
+    const first = fixture(vault.store);
+    await first.login();
+    mocks.userId = "";
+    mocks.expired = true;
+    first.pool.platform.checkOwner();
+    mocks.expired = false;
+    mocks.userId = next;
+    await first.pool.platform.restore();
+    await vault.store.readAll("barrier");
+    expect(first.options()).toEqual([]);
+    expect(vault.entries.size).toBe(0);
+    expect(vault.secrets.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a delayed keychain read even when the same user signs back in", async () => {
+    await fixture(vault.store).login();
+    const next = fixture(vault.store);
+    let release!: () => void;
+    vault.secrets.get.mockImplementationOnce(({ name }) => new Promise(resolve => {
+      release = () => resolve(vault.entries.get(name) ?? null);
+    }));
+    const loading = next.pool.platform.restore();
+    await Promise.resolve();
+    mocks.userId = "";
+    mocks.expired = true;
+    next.pool.platform.checkOwner();
+    mocks.userId = "owner";
+    mocks.expired = false;
+    next.pool.platform.checkOwner();
+    release();
+    await loading;
+    expect(next.http).not.toHaveBeenCalled();
+    expect(next.options()).toEqual([]);
+    await next.pool.platform.restore();
+    expect(next.options()).toHaveLength(1);
   });
 
   it("cannot revive a saved login after logout while reading the keychain", async () => {

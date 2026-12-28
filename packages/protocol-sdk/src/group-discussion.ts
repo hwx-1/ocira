@@ -106,9 +106,17 @@ export interface GroupPlanOptionsProposal {
   options: GroupPlanOption[];
 }
 
+/** Strip fenced code blocks and quoted lines before analyzing group message intent. */
+function stripQuotedAndCode(raw: string): string {
+  return raw
+    .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
+    .replace(/^[ \t]*>.*$/gm, " ")
+    .trim();
+}
+
 /** 只把查询进度的短句当作查询，避免把“实现进度查询功能”误判为查询。 */
 export function isGroupProgressQuery(content: string): boolean {
-  const text = content.replace(/[@＠][^\s，,。:：]+[，,。:：]*/g, "").trim().replace(/[？?！!。]+$/, "");
+  const text = stripQuotedAndCode(content).replace(/[@＠][^\s，,。:：]+[，,。:：]*/g, "").trim().replace(/[？?！!。]+$/, "");
   return /^(?:(?:请|帮我|麻烦|看下|看看|查一下|查看|查询|汇报|同步|说下|告诉我|现在|目前|当前|一下|这个|那个|刚才的|群里|所有|各个|你们|的|任务板|任务|项目|工作|执行|开发|整体|最新|\s)*)(?:进度|进展|状态|完成情况|执行情况|做到哪|到哪一步|怎么样了|完成了吗|做好了吗|做完了吗|还有哪些任务)(?:如何|怎么样|怎样|到哪|到哪一步|多少|是什么|呢|了|吗|啊|呀|一下|最新情况|\s)*$/u.test(text)
     || /^(?:.{1,64}(?:进度如何|进展如何|进度怎么样了?|处理得怎么样了|做到哪一步了|做完了吗|完成了吗|有进展吗)|(?:status|progress)(?: update)?)$/i.test(text);
 }
@@ -123,18 +131,20 @@ const startWork = /(?:^|[\s，,。!！：:])(?:现在|请|帮我|你|大家|一�
 const asksForAdvice = /(?:要不要|能不能|可不可以|是否(?:需要|现在|可以)?|如何|怎么)(?:开始|开工|执行|开发|实现|改造|修复|优化|派活|派发)|(?:有哪些|怎么样|是否可行|可以吗|能做吗|可行吗|要多久|行不行|有什么建议|该怎么做|如何做|怎么做|如何实现|怎么实现|了吗|吗|呢)[。！!]*$|[?？]$/u;
 
 export function isGroupDiscussionOnly(content: string): boolean {
+  // Strip quoted text / code blocks first so pasted logs or examples never forge a hold or override.
   // A file-scope constraint is not a veto on the requested change. Keep the
   // original text for execution, and preserve any other hold in the same message.
-  const text = content.trim().replace(
+  const text = stripQuotedAndCode(content).replace(
     /(?:不要|不得|禁止|别|不能|不允许)(?:修改|改动?|动)(?:任何)?(?:无关|不相关|其他|其它)的?(?:文件|代码|模块|功能|目录)/g, " "
   );
+  if (!text) return false;
   if (explicitDeferral.test(text) || holdWork.test(text) || waitForApproval.test(text) || asksForAdvice.test(text)) return true;
   return analysisFirst.test(text) && !stagedWork.test(text) && !startWork.test(text) && !userExecutionGoAhead.test(text);
 }
 
 /** A keyword inside a question, code example or quoted plan is not authorization. */
 export function isUserExecutionGoAhead(content: string): boolean {
-  const text = withoutGroupAddress(content);
+  const text = stripQuotedAndCode(withoutGroupAddress(content));
   if (!text || isGroupProgressQuery(text) || isGroupDiscussionOnly(text)) return false;
   return userExecutionGoAhead.test(text) || startWork.test(text) || (analysisFirst.test(text) && stagedWork.test(text));
 }

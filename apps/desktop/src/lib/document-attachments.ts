@@ -11,11 +11,12 @@ const DOCUMENT_TYPES: Record<string, string> = {
   txt: "text/plain",
   md: "text/markdown",
   csv: "text/csv",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 };
 export const COMPOSER_ATTACHMENT_ACCEPT = [...IMAGE_TYPES, ...Object.keys(DOCUMENT_TYPES).map((ext) => `.${ext}`)].join(",");
 export const COMPOSER_ATTACHMENT_LABEL = "添加附件";
-export const COMPOSER_ATTACHMENT_HINT = "添加图片、Word、PDF 或 PPT（也可粘贴或拖入）";
+export const COMPOSER_ATTACHMENT_HINT = "添加图片、Word、PDF、PPT 或 Excel（也可粘贴或拖入）";
 
 export type AttachmentDisplay = Pick<AttachmentInfo, "id" | "name"> & Partial<Omit<AttachmentInfo, "id" | "name">> & {
   kind?: "image" | "document" | "artifact";
@@ -33,8 +34,8 @@ export function inputAttachmentMime(file: InputFile): string {
 export function validateComposerFile(file: InputFile): string {
   const mimeType = inputAttachmentMime(file);
   if (!mimeType) {
-    if (/\.(doc|ppt)$/i.test(file.name)) throw new Error(`「${file.name}」是旧版 Office 文件，请另存为 .docx 或 .pptx 后上传。`);
-    throw new Error(`「${file.name}」格式不支持，可上传图片、DOCX、PDF、PPTX、TXT、Markdown 或 CSV。`);
+    if (/\.(doc|ppt|xls)$/i.test(file.name)) throw new Error(`「${file.name}」是旧版 Office 文件，请另存为 .docx、.pptx 或 .xlsx 后上传。`);
+    throw new Error(`「${file.name}」格式不支持，可上传图片、DOCX、PDF、PPTX、XLSX、TXT、Markdown 或 CSV。`);
   }
   if (!file.size) throw new Error(`「${file.name}」是空文件。`);
   const image = IMAGE_TYPES.has(mimeType);
@@ -49,11 +50,71 @@ export function isImageAttachment(file: Pick<ComposerAttachment, "kind" | "name"
     && (Boolean(file.mimeType?.startsWith("image/")) || Boolean(file.dataURL?.startsWith("data:image/"))));
 }
 
+export type ArtifactDisplayCategory =
+  | "document"
+  | "presentation"
+  | "spreadsheet"
+  | "data"
+  | "design"
+  | "diagram"
+  | "model3d"
+  | "cad"
+  | "schedule"
+  | "archive"
+  | "other";
+
+export type ArtifactPreviewMode = "markdown" | "svg-image" | "code" | "none";
+
 export function attachmentFormat(file: Pick<AttachmentDisplay, "name" | "mimeType">): string {
-  const ext = /\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1]?.toUpperCase();
+  const lower = file.name.trim().toLowerCase();
+  if (lower.endsWith(".tokens.json")) return "TOKENS";
+  const ext = /\.([a-z0-9]{1,12})$/i.exec(lower)?.[1]?.toUpperCase();
   if (ext) return ext;
-  return file.mimeType === "application/pdf" ? "PDF" : file.mimeType?.includes("wordprocessingml") ? "DOCX"
-    : file.mimeType?.includes("presentationml") ? "PPTX" : "文件";
+  const mime = file.mimeType ?? "";
+  if (mime === "application/pdf") return "PDF";
+  if (mime.includes("wordprocessingml")) return "DOCX";
+  if (mime.includes("presentationml")) return "PPTX";
+  if (mime.includes("spreadsheetml")) return "XLSX";
+  if (mime === "image/svg+xml") return "SVG";
+  if (mime === "model/gltf-binary") return "GLB";
+  if (mime === "model/gltf+json") return "GLTF";
+  if (mime === "model/stl") return "STL";
+  if (mime === "model/obj") return "OBJ";
+  if (mime === "image/vnd.dxf") return "DXF";
+  if (mime === "application/epub+zip") return "EPUB";
+  if (mime === "application/zip") return "ZIP";
+  return "文件";
+}
+
+const FORMAT_CATEGORIES: Record<string, ArtifactDisplayCategory> = {
+  PDF: "document", DOCX: "document", MD: "document", RTF: "document", EPUB: "document", TXT: "document",
+  PPTX: "presentation",
+  XLSX: "spreadsheet", CSV: "spreadsheet", TSV: "spreadsheet",
+  JSON: "data", YAML: "data", YML: "data", XML: "data", TOML: "data", SQL: "data", HTML: "data",
+  SVG: "design", TOKENS: "design",
+  DRAWIO: "diagram", EXCALIDRAW: "diagram", MMD: "diagram", PUML: "diagram", DOT: "diagram", MM: "diagram", XMIND: "diagram",
+  GLB: "model3d", GLTF: "model3d", OBJ: "model3d", STL: "model3d", SCAD: "model3d",
+  DXF: "cad",
+  ICS: "schedule", VCF: "schedule", SRT: "schedule", VTT: "schedule",
+  ZIP: "archive"
+};
+
+const CODE_PREVIEW_FORMATS = new Set([
+  "TOKENS", "JSON", "YAML", "YML", "XML", "TOML", "SQL", "HTML",
+  "CSV", "TSV", "TXT", "MMD", "PUML", "DOT", "SCAD", "ICS", "VCF", "SRT", "VTT"
+]);
+
+export function artifactCategory(file: Pick<AttachmentDisplay, "name" | "mimeType">): ArtifactDisplayCategory {
+  return FORMAT_CATEGORIES[attachmentFormat(file)] ?? "other";
+}
+
+export function artifactPreviewMode(file: Pick<AttachmentDisplay, "kind" | "name" | "mimeType">): ArtifactPreviewMode {
+  if (file.kind !== "artifact") return "none";
+  const fmt = attachmentFormat(file);
+  if (fmt === "MD") return "markdown";
+  if (fmt === "SVG") return "svg-image";
+  if (CODE_PREVIEW_FORMATS.has(fmt)) return "code";
+  return "none";
 }
 
 export function attachmentSize(size?: number): string {

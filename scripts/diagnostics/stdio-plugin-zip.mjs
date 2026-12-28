@@ -105,7 +105,7 @@ try {
       assert.equal(models.length, 1);
       assert.equal(models[0].actualModelName, "mock-provider-model");
     }
-    assert.equal((await engine.rpc("pluginV2.uninstall", { pluginId, deleteFiles: true })).filesDeleted, true);
+    assert.equal((await engine.rpc("pluginV2.uninstall", { pluginId, fingerprint: record.fingerprint, deleteFiles: true })).filesDeleted, true);
   }
   const projectPath = path.join(temp, "project");
   await mkdir(projectPath);
@@ -116,7 +116,7 @@ try {
   const { plugins } = await engine.rpc("pluginV2.scan", { projectPaths: [projectPath] });
   const mcp = plugins.find(p => p.name === "companion" && p.projectPath === projectPath);
   assert.ok(mcp, "MCP server missing from project scan");
-  await engine.rpc("pluginV2.trustProject", { projectPath, pluginIds: [mcp.id], confirmed: true, trusted: true });
+  await engine.rpc("pluginV2.trustProject", { projectPath, pluginIds: [mcp.id], fingerprint: mcp.fingerprint, confirmed: true, trusted: true });
   const { runtimeState } = await engine.rpc("pluginV2.setEnabled", {
     pluginId: mcp.id, fingerprint: mcp.fingerprint, enabled: true, approvePermissions: true
   });

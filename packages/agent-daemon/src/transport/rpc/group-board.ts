@@ -100,7 +100,7 @@ export class GroupBoardRpc {
       }
       reply({ tasks: created.map(task => this.boardTaskView(task)) });
     },
-    "group.board.review": ({ params, reply }) => {
+    "group.board.review": async ({ params, reply, remote, clientOwner }) => {
       const boardTaskId = String(params.boardTaskId || "");
       const existing = daemonDb.getGroupBoardTask(boardTaskId);
       if (!existing) throw new Error("任务不存在");
@@ -134,11 +134,8 @@ export class GroupBoardRpc {
             note ? `审核反馈：${note}` : "请按群主反馈复核并修订实现。",
             "修订完成后请调用 group.report 汇报进展并重新验证。"
           ].join("\n");
-          const wake = this.services.dispatch.wakeGroupBot(reviewed.groupId, targetBot, wakePrompt, {
-            actor: "user",
-            preferredTaskId: reviewed.taskId ?? undefined
-          });
-          wokenTaskId = wake.taskId ?? null;
+          wokenTaskId = await this.services.dispatch.resumeGroupTask(reviewed.groupId, targetBot, wakePrompt, reviewed.taskId,
+            { owner: remote ? undefined : clientOwner() });
         }
       }
       reply({ task: this.boardTaskView(reviewed), wokenTaskId });

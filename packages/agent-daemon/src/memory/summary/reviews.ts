@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { memorySummaryFactText, type SummaryCandidate } from "@myagent/protocol-sdk";
-import { assertNoSecretInMemory } from "../privacy.js";
+import { LegacyApprovalError, reviewedText } from "../review.js";
 import { recipeKey } from "../candidates.js";
 import type { SummaryExtract as Extract } from "./synthesis.js";
 import { unavailable, hash, type Scope, type Review, reviewSelect, args, scope, type SummaryContext } from "./contracts.js";
@@ -54,14 +54,15 @@ export function listCandidates(ctx: SummaryContext, projectPath?: string, candid
   });
 }
 
-export function decideCandidate(ctx: SummaryContext, id: string, revision: number, edited?: string, replaces?: { id: string; updatedAt: number }) {
+export function decideCandidate(ctx: SummaryContext, id: string, revision: number, edited?: string, replaces?: { id: string; updatedAt: number }, legacy = false) {
   return ctx.storage.db.transaction(() => {
     const [item] = listCandidates(ctx, undefined, id);
-    if (!item || item.revision !== revision) throw unavailable();
-    const content = edited?.trim();
-    if (edited !== undefined) {
-      if (!content || content.length > 500) throw unavailable();
-      assertNoSecretInMemory(content);
+    if (!item || item.revision !== revision) {
+      if (legacy) throw new LegacyApprovalError("stale");
+      throw unavailable();
+    }
+    const content = edited === undefined ? undefined : reviewedText(item.content, edited, legacy);
+    if (content !== undefined) {
       if (isDuplicate(ctx, getScope(ctx, item.projectPath), content)) throw new Error("该项目中已有或已移除相同记忆");
     }
     // Keep only a scoped digest to prevent re-suggesting a dismissed fact.
@@ -84,9 +85,9 @@ export function decideCandidate(ctx: SummaryContext, id: string, revision: numbe
       edited: content !== item.content,
       // A completed turn can have both a decision and a check. Only the
       // matched verified recipe can claim the reference is a tested commit.
-      sources: insight?.kind === "verification" ? item.evidence.sources
+      sources: content === item.content && insight?.kind === "verification" ? item.evidence.sources
         : item.evidence.sources.map(({ verifiedRevision: _, ...source }) => source),
-      ...(insight?.kind === "verification" && { historicalCheck: insight.check })
+      ...(content === item.content && insight?.kind === "verification" && { historicalCheck: insight.check })
     }, replaces, insight);
   }).immediate();
 }

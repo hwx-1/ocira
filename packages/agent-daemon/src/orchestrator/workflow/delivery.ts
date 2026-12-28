@@ -1,5 +1,6 @@
 import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
+import { fileIssueMessage, isFileBlock } from "../../delivery/decision.js";
 import { assessNoChangeDelivery } from "../output-guards.js";
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import type { RuntimeDagNode } from "./contracts.js";
@@ -15,6 +16,8 @@ export async function checkDelivery(
   run: PreparedWorkflow, nodes: RuntimeDagNode[], retried: boolean
 ): Promise<DeliveryDecision> {
   const { evidenceBefore, evidenceRoots, abortSignal, turn } = run;
+  const blocked = nodes.flatMap(n => n.toolLedger ?? []).find(r => r.fileIssue && isFileBlock(r.fileIssue));
+  if (blocked?.fileIssue) return { action: "reject", reason: fileIssueMessage(blocked.fileIssue) };
   if (!evidenceBefore || turn.policy.limits.noWrite || !nodes.some(n => n.canWriteWorkspace !== false)) {
     return { action: "accept" };
   }
@@ -44,9 +47,13 @@ export async function checkDelivery(
     } };
   }
   const reason = verdict.reason === "write-failed"
-    ? "写入工具执行失败或被拒绝，且未检测到本轮工作区的文件改动"
+    ? "文件操作未成功，未检测到本轮工作区的文件改动。请查看该工具的执行记录。"
     : verdict.reason === "false-edit-claim"
       ? "未检测到本轮工作区的文件改动，不能声称已完成文件修改"
-      : "未检测到本轮工作区的文件改动，不能仅凭文字标记任务完成。若原代码已满足需求，请提供检查证据并与用户确认";
+      : verdict.reason === "shell-only-no-change"
+        ? "本轮仅执行了终端命令而未产生任何工作区文件改动，未将任务标记为完成"
+        : verdict.reason === "unexecuted-plan"
+          ? "本轮仅输出了修改方案而未实际改写文件，未将任务标记为完成"
+          : "未检测到本轮工作区的文件改动，不能仅凭文字标记任务完成。若原代码已满足需求，请提供检查证据并与用户确认";
   return { action: "reject", reason };
 }

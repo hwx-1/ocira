@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import type { NamedAgentRun } from "@myagent/protocol-sdk";
@@ -6,7 +6,7 @@ import { daemonDb } from "../db/sqlite.js";
 import { NamedAgentStore, type AgentChange } from "../db/named-agent-store.js";
 import { modelPool } from "../model-pool/gateway.js";
 import { publicTextStream, replaceTextStep } from "../model-pool/text-continuation.js";
-import { cloudSession } from "../system/cloud-session.js";
+import { cloudSession, localAccountOwner } from "../system/cloud-session.js";
 import { historySync } from "../system/history-sync.js";
 import { Semaphore } from "../system/semaphore.js";
 
@@ -21,8 +21,7 @@ const target = list.extend({ runId: id });
 const retry = target.extend({ requestId: id });
 
 export function namedAgentOwner(): string {
-  const { cloudUrl, userId, linked } = cloudSession.status();
-  return linked ? createHash("sha256").update(JSON.stringify([cloudUrl, userId])).digest("hex") : "desktop";
+  return localAccountOwner();
 }
 
 interface Client {

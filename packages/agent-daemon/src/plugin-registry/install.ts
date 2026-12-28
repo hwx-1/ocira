@@ -1,8 +1,9 @@
+import { directoryIdentity } from "./package-identity.js";
 import { unpackPluginZip } from "./plugin-archive.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { isLexicalPathWithinRoot, qualifyPluginId, type PluginSourceRef } from "@myagent/protocol-sdk/plugin-kernel";
+import { isLexicalPathWithinRoot, qualifyPluginId, type PluginPackageOrigin, type PluginSourceRef } from "@myagent/protocol-sdk/plugin-kernel";
 
 /**
  * 新插件安装目录只由 Daemon 管理。旧专家包继续走 system/plugins.ts；
@@ -41,6 +42,7 @@ export function extractPluginZip(zipPath: string, destination: string): Extracte
 }
 
 export interface ImportedPluginPackage {
+  origin?: Extract<PluginPackageOrigin, { kind: "zip" }>;
   directory: string;
   manifestPath: string;
   packageName: string;
@@ -50,22 +52,12 @@ export interface ImportedPluginPackage {
 }
 
 function readPackageIdentity(directory: string): { manifestPath: string; packageName: string; version: string } {
-  for (const file of ["plugin.json", "dsh-plugin.json", "package.json"]) {
-    const manifestPath = path.join(directory, file);
-    if (!fs.existsSync(manifestPath)) continue;
-    try {
-      const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-      const packageName = String(raw.id ?? raw.name ?? "").trim();
-      const version = String(raw.version ?? "0.0.0").trim();
-      if (packageName) return { manifestPath, packageName, version };
-    } catch {
-      // 交给扫描器生成结构化清单错误；这里只负责定位入口。
-    }
-  }
-  throw new Error("导入目录缺少可识别的 plugin.json/package.json/dsh-plugin.json");
+  const { manifest, packageName, version } = directoryIdentity(directory);
+  return { manifestPath: path.join(directory, manifest), packageName, version };
 }
 
 export function directoryIntegrity(directory: string): string {
+  if (!fs.lstatSync(directory).isDirectory()) throw new Error("插件根目录必须是真实目录，不支持符号链接");
   const hash = createHash("sha256");
   const walk = (current: string) => {
     const entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -131,11 +123,15 @@ export function importLocalPlugin(options: {
     const extracted = extractPluginZip(source, path.join(tmp, "payload"));
     try {
       const identity = readPackageIdentity(extracted.root);
-      const logicalName = identity.packageName.replace(/^@/, "").replaceAll("/", "__");
+      const logicalName = path.basename(identity.manifestPath) === "SKILL.md"
+        ? "skill-" + createHash("sha256").update(identity.packageName).digest("hex").slice(0, 24)
+        : identity.packageName.replace(/^@/, "").replaceAll("/", "__");
       const target = safePluginInstallDir(options.myagentHome, logicalName);
       const manifestPath = path.join(target, path.relative(extracted.root, identity.manifestPath));
       const integrity = directoryIntegrity(extracted.root);
+      const origin = { kind: "zip" as const, packageName: identity.packageName, version: identity.version, integrity };
       fs.writeFileSync(path.join(extracted.root, ".myagent-install.json"), JSON.stringify({
+        origin,
         packageName: identity.packageName,
         version: identity.version,
         installedAt: Date.now(),
@@ -143,10 +139,10 @@ export function importLocalPlugin(options: {
         source,
         sourceType: "zip",
         scriptsExecuted: false
-      }, null, 2), { mode: 0o600 });
+      }, null, 2), { mode: 0o600, flag: "wx" });
 
       publishPluginDirectory(extracted.root, target);
-      return { directory: target, manifestPath, packageName: identity.packageName, version: identity.version, integrity, managed: true };
+      return { origin, directory: target, manifestPath, packageName: identity.packageName, version: identity.version, integrity, managed: true };
     } finally {
       extracted.cleanup();
     }

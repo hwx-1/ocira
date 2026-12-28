@@ -44,7 +44,11 @@ export class TaskRuntime {
   ownerChanged(previousOwner: string) {
     this.dag.clearCollaborators();
     for (const active of this.state.activeTasks.values()) {
-      if (active.delegationOwner === previousOwner) active.delegation?.revokeSteering();
+      if (active.delegationOwner === previousOwner) {
+        active.delegation?.revokeSteering();
+        active.localWorkspace = false;
+        active.externalOutput = false;
+      }
     }
   }
 

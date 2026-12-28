@@ -6,6 +6,7 @@ import { decideMemoryCandidate, isMemoryMethodUnsupported, listMemoryCandidates,
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./daemon-rpc", async importOriginal => ({ ...await importOriginal<object>(), daemonRpc: { request } }));
 
+const sessionId = crypto.randomUUID();
 const candidate = {
   id: "proposal", revision: 1, scope: "project" as const, projectPath: "/repo", content: "Use pnpm test.",
   sourceTaskId: "task_demo", sourceRound: 1, evidence: { kind: "verification-command" as const, check: "pnpm test" }, createdAt: 12
@@ -21,15 +22,26 @@ describe("desktop-side memory RPC", () => {
   });
   it("approves edited text with its revision and trusts only a confirmed same-project result", async () => {
     request.mockResolvedValueOnce({ id: "memory", scope: "project", projectPath: "/repo" });
-    expect(await decideMemoryCandidate(candidate, { content: "  approved edit  " })).toBe(true);
-    expect(request).toHaveBeenCalledWith("memory.candidates.approve", { candidateId: "proposal", expectedRevision: 1, content: "approved edit" });
+    expect(await decideMemoryCandidate(candidate, { content: "  approved edit  " }, sessionId)).toBe(true);
+    expect(request).toHaveBeenCalledWith("memory.v2.review", { action: "approve", sessionId, requestId: expect.any(String), candidateId: "proposal", expectedRevision: 1, content: "approved edit" });
     request.mockResolvedValueOnce({ id: "memory", scope: "project", projectPath: "/other" });
-    expect(await decideMemoryCandidate(candidate, { content: "change" })).toBe(false);
+    expect(await decideMemoryCandidate(candidate, { content: "change" }, sessionId)).toBe(false);
+  });
+  it("preserves an oversized or edited original when connected to a legacy engine", async () => {
+    const long = { ...candidate, content: "a".repeat(501) };
+    for (const content of [long.content, long.content.slice(0, 500), "new"]) {
+      expect(await decideMemoryCandidate(long, { content })).toBe(false);
+    }
+    expect(await decideMemoryCandidate(candidate, { content: "edit" })).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    request.mockResolvedValueOnce({ id: "mem_x", scope: "project", projectPath: "/repo" });
+    expect(await decideMemoryCandidate(long, { content: long.content }, sessionId)).toBe(true);
+    expect(request).toHaveBeenCalledWith("memory.v2.review", expect.objectContaining({ sessionId, content: long.content }));
   });
   it("does not overwrite a stale decision or resend an oversized draft", async () => {
     request.mockRejectedValueOnce(new Error("stale"));
     await expect(decideMemoryCandidate(candidate, "reject")).rejects.toThrow("stale");
-    expect(await decideMemoryCandidate(candidate, { content: "x".repeat(501) })).toBe(false);
+    expect(await decideMemoryCandidate(candidate, { content: "x".repeat(4001) })).toBe(false);
     expect(request.mock.calls).toEqual([["memory.candidates.reject", { candidateId: "proposal", expectedRevision: 1 }]]);
   });
   it("uses precise thread keys and ignores a reply for another conversation", async () => {
@@ -119,9 +131,9 @@ describe("bounded project insight candidates", () => {
     const [item] = await listMemoryCandidates();
     expect(item).toEqual(row);
     request.mockResolvedValueOnce({ id: "mem_test", scope: "project", projectPath: row.projectPath });
-    expect(await decideMemoryCandidate(item, { content: "  edited  " })).toBe(true);
-    expect(request.mock.calls[1]).toEqual(["memory.candidates.approve",
-      { candidateId: row.id, expectedRevision: 1, content: "edited" }]);
+    expect(await decideMemoryCandidate(item, { content: "  edited  " }, sessionId)).toBe(true);
+    expect(request.mock.calls[1]).toEqual(["memory.v2.review",
+      { action: "approve", sessionId, requestId: expect.any(String), candidateId: row.id, expectedRevision: 1, content: "edited" }]);
   });
   it("does not downgrade unknown or mismatched evidence to a generic preference", async () => {
     const row = summary(decision);
@@ -169,16 +181,16 @@ describe("single-source summaries and explicit replacement", () => {
   it("sends the selected replacement id and timestamp only in a single approval; never spills source or target text", async () => {
     const replacement = { id: "mem_a", updatedAt: 11, content: "private", projectPath: "/repo" };
     request.mockResolvedValueOnce({ id: "mem_b", scope: "project", projectPath: "/repo" });
-    expect(await decideMemoryCandidate(candidate, { content: " new ", replacement })).toBe(true);
-    expect(request.mock.calls).toEqual([["memory.candidates.approve", {
-      candidateId: candidate.id, expectedRevision: candidate.revision, content: "new", supersedesId: "mem_a", supersedesUpdatedAt: 11
+    expect(await decideMemoryCandidate(candidate, { content: " new ", replacement }, sessionId)).toBe(true);
+    expect(request.mock.calls).toEqual([["memory.v2.review", {
+      action: "approve", sessionId, requestId: expect.any(String), candidateId: candidate.id, expectedRevision: candidate.revision, content: "new", supersedesId: "mem_a", supersedesUpdatedAt: 11
     }]]);
     for (const invalid of [{ id: "", updatedAt: 17 }, { id: "mem_a", updatedAt: 0 }, { id: "x".repeat(129), updatedAt: 1 }]) {
-      expect(await decideMemoryCandidate(candidate, { content: "new", replacement: invalid })).toBe(false);
+      expect(await decideMemoryCandidate(candidate, { content: "new", replacement: invalid }, sessionId)).toBe(false);
     }
     expect(request).toHaveBeenCalledTimes(1);
     request.mockRejectedValueOnce(new Error("old engine"));
-    await expect(decideMemoryCandidate(candidate, { content: "new", replacement })).rejects.toThrow("old engine");
+    await expect(decideMemoryCandidate(candidate, { content: "new", replacement }, sessionId)).rejects.toThrow("old engine");
     expect(request).toHaveBeenCalledTimes(2);
   });
 });

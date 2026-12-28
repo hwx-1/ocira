@@ -1,6 +1,6 @@
 import React, { Component, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minimize2, ArrowLeft, ChevronDown, ChevronRight, Loader2, Menu, RefreshCw, Search, SearchX, X } from "lucide-react";
-import type { CloudSession } from "@myagent/protocol-sdk";
+import type { DesktopCloudAccount } from "@myagent/protocol-sdk";
 import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
 import { usePrefs } from "../../hooks/usePrefs";
 import { resolveTheme, themePalette } from "../../lib/prefs";
@@ -22,7 +22,7 @@ export interface SettingsShellProps {
   onOpenMigratedProject?: (path: string) => void;
   daemon: DaemonSettingsState & { saving?: boolean; ready?: boolean };
   overview: AccountOverview | null;
-  session: CloudSession | null;
+  session: DesktopCloudAccount | null;
   initialSection?: SectionId;
   routeNonce?: number;
   onSectionChange?: (section: SectionId) => void;
@@ -258,7 +258,7 @@ export function SettingsShell(props: SettingsShellProps) {
         onMouseDown={event => { if (event.currentTarget === event.target) props.onBack?.(); }}>
         <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={t("settings.title")} data-settings-shell data-full-page={fullPage}
           data-custom-colors={Boolean(palette.foreground || palette.background || palette.sidebarBackground || palette.themeContrast != null) || undefined}
-          data-custom-accent={Boolean(palette.accentColor || palette.accent !== "ink" || prefs[mode === "dark" ? "darkPalette" : "lightPalette"].accent) || undefined}
+          data-custom-accent={Boolean(palette.accentColor || palette.accent !== "coral" || prefs[mode === "dark" ? "darkPalette" : "lightPalette"].accent) || undefined}
           className="oc-dialog-surface oc-settings @container relative flex h-[min(780px,calc(100dvh-2rem))] w-[1080px] max-w-full overflow-hidden"
           onKeyDown={event => {
             if (event.defaultPrevented || event.nativeEvent.isComposing) return;

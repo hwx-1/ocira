@@ -1,0 +1,183 @@
+import { describe, expect, it } from "vitest";
+import {
+  analyzeConstraints,
+  analyzeNodeConstraints,
+  analyzeTurnIntent,
+  isDecisionReply,
+  resolveTurnIntent,
+  sanitizeUserTurn
+} from "./index.js";
+import { ToolPolicy } from "../orchestrator/tool-policy.js";
+import { resolveAdvisoryEffort } from "../model-pool/reasoning-effort.js";
+import { rankExperts } from "../experts/router.js";
+import { ExpertConfigSchema } from "@myagent/protocol-sdk";
+import type { EmbeddingModel } from "../rag/vector.js";
+
+describe("Unified Codex-aligned Intent Engine", () => {
+  it("strips fenced code blocks and blockquotes before analyzing constraints or edit intent", () => {
+    const pastedReadOnly = [
+      "修复 src/auth.ts 的登录超时问题",
+      "```ts",
+      "// do not modify any files; 不要修改代码; 禁止运行命令",
+      "```",
+      "> 只读分析，不要修改任何代码"
+    ].join("\n");
+
+    const sanitized = sanitizeUserTurn(pastedReadOnly);
+    expect(sanitized.text).toBe("修复 src/auth.ts 的登录超时问题");
+
+    const snapshot = analyzeTurnIntent({ prompt: pastedReadOnly });
+    expect(snapshot.constraints.noWrite).toBe(false);
+    expect(snapshot.constraints.noTerminal).toBe(false);
+    expect(snapshot.constraints.readOnly).toBe(false);
+    expect(snapshot.intent).toBe("edit");
+    expect(ToolPolicy.forRequest(pastedReadOnly).permits("fs_editFile")).toBe(true);
+    expect(ToolPolicy.forRequest(pastedReadOnly).permits("pty_execCommand")).toBe(true);
+  });
+
+  it("keeps phased read-then-write tasks consistent across turn intent and ToolPolicy", () => {
+    const phased = "先只读分析审批逻辑，随后修复代码并运行 typecheck 与 vitest 验证";
+    const snapshot = analyzeTurnIntent({ prompt: phased });
+    expect(snapshot.constraints.phasedWrite).toBe(true);
+    expect(snapshot.constraints.readOnly).toBe(false);
+    expect(snapshot.constraints.noWrite).toBe(false);
+    expect(snapshot.constraints.noTerminal).toBe(false);
+    expect(snapshot.intent).toBe("edit");
+    expect(snapshot.complexity).toBe("high");
+    expect(snapshot.recommendedEffort).toBe("high");
+
+    const policy = ToolPolicy.fromConstraints(snapshot.constraints);
+    expect(policy.permits("fs_editFile")).toBe(true);
+    expect(policy.permits("pty_execCommand")).toBe(true);
+  });
+
+  it("handles everyday UI mutation phrasing without misclassifying epistemic questions", () => {
+    expect(resolveTurnIntent("把顶部导航栏调紧凑一点")).toBe("edit");
+    expect(resolveTurnIntent("把确认按钮挪到右边")).toBe("edit");
+    expect(resolveTurnIntent("帮我解决一下对这段登录报错逻辑的疑惑")).toBe("default");
+    expect(resolveTurnIntent("为什么这里会报错？请解答我的疑问")).toBe("default");
+  });
+
+  it("recognizes multi-clause confirmations and structured waiting_input replies beyond 160 chars", () => {
+    const longApproval =
+      "方案 A 的整体分层架构非常好，我完全同意按这个方案来重构，但请注意以下四点实施细节：" +
+      "1. 保持旧版 SQLite 表结构向后兼容不要破坏已有迁移脚本和历史回放记录；" +
+      "2. 错误提示文案全部保持简洁中文并且不要泄露内部枚举码或系统标识；" +
+      "3. 补齐对应模块的单元测试与模块边界隔离测试并确保全部通过；" +
+      "4. 变更完成后给出简明验证结论。确认无误，请直接按这个方案开始动手实现吧。";
+    expect(longApproval.length).toBeGreaterThan(160);
+    expect(isDecisionReply(longApproval)).toBe(true);
+    expect(resolveTurnIntent(longApproval, "", ["重构底层意图识别系统并优化架构"])).toBe("resume_edit");
+
+    // Negative override still blocks write intent even in a confirmation reply.
+    expect(resolveTurnIntent("方案 A 很好，但先别动手改代码，只补充细节讨论", "", ["重构底层意图识别系统"])).toBe("default");
+
+    // Structured user.ask reply preserves edit intent only when prior goal was an edit.
+    expect(
+      resolveTurnIntent("第 1 轮问题的回答：\nQ1：选择第 1 项 \"自动总结\"", "", ["把记忆功能优化成自动总结"], {
+        priorStatus: "waiting_input",
+        explicitInputReply: true
+      })
+    ).toBe("resume_edit");
+    expect(
+      resolveTurnIntent("第 1 轮问题的回答：\nQ1：选择第 2 项 \"列表\"", "", ["请先询问周报展示方式"], {
+        priorStatus: "waiting_input",
+        explicitInputReply: true
+      })
+    ).toBe("default");
+  });
+
+  it("defaults Auto mode to Codex single_loop and reserves structured_dag for explicit plan/boundary/multi-expert triggers", () => {
+    const complexPrompt = "重构整个登录鉴权模块、修复 token 刷新竞态并补充单元测试";
+    const defaultAuto = analyzeTurnIntent({ prompt: complexPrompt });
+    expect(defaultAuto.orchestration.strategy).toBe("single_loop");
+    expect(defaultAuto.orchestration.reason).toBe("codex_single_loop_default");
+
+    const explicitPlan = analyzeTurnIntent({ prompt: complexPrompt, mode: "plan" });
+    expect(explicitPlan.mode).toBe("plan");
+    expect(explicitPlan.orchestration.strategy).toBe("structured_dag");
+
+    const planApproval = analyzeTurnIntent({
+      prompt: "解释 app.ts",
+      orchestration: { requirePlanApproval: true }
+    });
+    expect(planApproval.orchestration.strategy).toBe("structured_dag");
+
+    const multiExpert = analyzeTurnIntent({
+      prompt: complexPrompt,
+      orchestration: { autoExpertsCount: 2 }
+    });
+    expect(multiExpert.orchestration.strategy).toBe("structured_dag");
+
+    const envDag = analyzeTurnIntent({
+      prompt: complexPrompt,
+      orchestration: { orchestratorMode: "dag" }
+    });
+    expect(envDag.orchestration.strategy).toBe("structured_dag");
+
+    const swarm = analyzeTurnIntent({
+      prompt: "请并行分工，派发给两个子智能体分别检查前后端"
+    });
+    expect(swarm.orchestration.strategy).toBe("native_swarm");
+  });
+
+  it("analyzes node capability needs cleanly through the shared constraint kernel", () => {
+    expect(analyzeNodeConstraints("只读审查鉴权代码，不要修改任何文件")).toEqual({
+      needsWrite: false,
+      needsTerminal: false,
+      explicitReadOnly: true
+    });
+    expect(analyzeNodeConstraints("修复 auth.ts 并运行 pnpm test 验证")).toEqual({
+      needsWrite: true,
+      needsTerminal: true,
+      explicitReadOnly: false
+    });
+  });
+
+  it("maps advisory reasoning effort safely to endpoint capabilities without failing on unsupported models", () => {
+    expect(resolveAdvisoryEffort(["low", "medium", "high"], "low")).toBe("low");
+    expect(resolveAdvisoryEffort(["low", "medium", "high"], "high")).toBe("high");
+    expect(resolveAdvisoryEffort(["low", "high", "max"], "medium")).toBe("low");
+    expect(resolveAdvisoryEffort(["low", "high", "max"], "high")).toBe("high");
+    expect(resolveAdvisoryEffort([], "high")).toBeUndefined();
+  });
+
+  it("ranks experts using hybrid semantic similarity even when lexical tokens have zero overlap", () => {
+    const experts = [
+      ExpertConfigSchema.parse({
+        id: "expert-a",
+        name: "通用助手",
+        description: "日常问答",
+        domain: "general",
+        skills: ["问答"],
+        capabilities: ["read"],
+        invocationMode: "auto",
+        systemPrompt: "a",
+        modelPreference: { tier: "coding", temperature: 0.2 }
+      }),
+      ExpertConfigSchema.parse({
+        id: "expert-b",
+        name: "安全审计专家",
+        description: "排查越权和注入漏洞",
+        domain: "engineering",
+        skills: ["漏洞审计"],
+        capabilities: ["read"],
+        invocationMode: "auto",
+        systemPrompt: "b",
+        modelPreference: { tier: "reasoning", temperature: 0.2 }
+      })
+    ];
+    // Synthetic orthogonal embeddings: English query aligns purely with Chinese security expert.
+    const fakeModel: EmbeddingModel = {
+      version: "test",
+      dimensions: 2,
+      embed(text: string) {
+        if (/penetration|xss|安全|漏洞/i.test(text)) return new Float32Array([1, 0]);
+        return new Float32Array([0, 1]);
+      }
+    };
+    const ranked = rankExperts(experts, "check xss penetration risk", 2, () => fakeModel);
+    expect(ranked[0].expert.id).toBe("expert-b");
+    expect(ranked[0].reasons).toContain("语义高度相关");
+  });
+});

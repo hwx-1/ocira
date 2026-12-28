@@ -146,11 +146,11 @@ test("desktop chats and tasks discover dedicated stdio and trusted project HTTP 
     const url = "http://127.0.0.1:" + (relay.address() as { port: number }).port + "/mcp";
     fs.writeFileSync(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { url } } }));
     const scan = await rpc("pluginV2.scan", { projectPaths: [project] });
-    const pluginId = scan.plugins.find((p: { name: string }) => p.name === "docs").id;
-    await rpc("pluginV2.trustProject", { projectPath: project, trusted: true, confirmed: true, pluginIds: [pluginId] });
-    await expect(rpc("pluginV2.setEnabled", { pluginId, enabled: true })).rejects.toThrow(/network/);
+    const { id: pluginId, fingerprint } = scan.plugins.find((p: { name: string }) => p.name === "docs");
+    await rpc("pluginV2.trustProject", { projectPath: project, trusted: true, confirmed: true, pluginIds: [pluginId], fingerprint });
+    await expect(rpc("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true })).rejects.toThrow(/network/);
     expect(remoteCalls).toEqual([]);
-    await rpc("pluginV2.setEnabled", { pluginId, enabled: true, approvePermissions: true });
+    await rpc("pluginV2.setEnabled", { pluginId, fingerprint, enabled: true, approvePermissions: true });
     expect(await rpc("bot.mcp.list", { botId })).toMatchObject({ shared: ["docs"] });
     serverId = "plugin_" + sourceToken(pluginId);
     for (const [method, params, done] of [

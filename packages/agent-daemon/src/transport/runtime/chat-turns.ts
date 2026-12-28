@@ -9,7 +9,7 @@ import { attachmentDataURL, isImageAttachment, parseTaskAttachmentIds, requireAt
 import { attachmentTitle, buildAttachmentContext } from "../../documents/document-tools.js";
 import { planDocuments } from "../../documents/document-intent.js";
 import { memoryCaptureEnabled } from "../../system/memory-auto.js";
-import { explicitMemoryRevision } from "../../system/thread-memory.js";
+import { captureContribution, explicitMemoryRevision } from "../../system/thread-memory.js";
 import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
 import { buildChatContext } from "../context/chat-context.js";
@@ -133,7 +133,8 @@ export class ChatTurns {
       && !lastImages.length && !attached.length && !previous?.attachmentIds?.length
       && rememberUserId !== undefined && explicitRevision !== undefined
         ? { userMessageId: rememberUserId, rawUserMessage: lastText, revision: explicitRevision,
-            projectPath: input.projectPath ?? memoryProjectPath ?? undefined, botId: bot?.id }
+            canSave: captureContribution({ kind: "chat", id: sessionId }, true),
+            projectPath: memoryProjectPath ?? undefined, botId: bot?.id }
         : undefined;
     reply(receipt);
     void this.services.chatStream.runChatStream(ws, chatId, sessionId, {
@@ -148,7 +149,7 @@ export class ChatTurns {
       summaryTurn: sessionProject && this.services.connections.isStdio(ws) && rememberUserId && !bot && !summonedBot && !existing?.groupId && !input.retry && !input.skillIds?.length
         && input.messages.length === 1 && last?.role === "user" && !lastImages.length && !attached.length && Boolean(lastText)
         && engineSettings.get().personalization.memoryEnabled && this.services.connections.agentOwner(ws)
-          ? { userId: rememberUserId, owner: namedAgentOwner() } : undefined,
+          ? { userId: rememberUserId, owner: namedAgentOwner(), canSave: captureContribution({ kind: "chat", id: sessionId }) } : undefined,
       expertId: summonedBot?.expert_id ?? selectedExpert?.id,
       temperature: selectedExpert?.modelPreference.temperature,
       requestId: input.requestId,

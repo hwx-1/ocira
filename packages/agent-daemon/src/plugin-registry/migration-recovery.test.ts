@@ -374,7 +374,7 @@ describe("Task 16 旧库原地迁移真实副本演练", () => {
       "--import", "tsx",
       "--input-type=module",
       "--eval",
-      `try { await import(${JSON.stringify(sqliteUrl)}); console.log("UNEXPECTED_MIGRATION_SUCCESS"); process.exit(2); }
+      `try { (await import(${JSON.stringify(sqliteUrl)})).initializeDaemonDatabase(); console.log("UNEXPECTED_MIGRATION_SUCCESS"); process.exit(2); }
        catch (error) { console.error(String(error)); process.exit(1); }`
     ], {
       cwd: daemonRoot,

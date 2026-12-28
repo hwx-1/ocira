@@ -92,16 +92,18 @@ export function ConnectingScreen({ offline, detail, onRetry, onLoadLogs }: Conne
         </>
       ) : (
         <>
-          <div className="flex items-center gap-2 text-sm text-fg">
+          <div role="status" className="flex items-center gap-2 text-sm text-fg">
             <Loader2 size={16} className="animate-spin text-fg-muted" />
             <span>
-              {restarting
+              {detail.memoryMigration ? "正在升级本地记忆索引" : restarting
                 ? `本机引擎异常退出，正在自动重启（第 ${detail.attempt}/${detail.maxAttempts ?? 5} 次）...`
                 : "正在启动本机 Agent 引擎..."}
             </span>
           </div>
           <p className="m-0 max-w-[340px] text-xs text-fg-faint">
-            {restarting && detail.reason
+            {detail.memoryMigration
+              ? "记录较多时需要一些时间。请保持应用打开，升级完成后会自动继续。"
+              : restarting && detail.reason
               ? detail.reason
               : "正在等待引擎就绪握手，通常只需几秒钟"}
           </p>

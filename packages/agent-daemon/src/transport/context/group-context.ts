@@ -2,6 +2,7 @@ import type { CoreMessage } from "ai";
 import { groupHandoffSnapshot, groupReferenceDetails, recentGroupDialogue } from "../../system/group-handoff.js";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
 import { createTurnRetrieval } from "../../rag/turn.js";
+import { captureGlobalMemory } from "../../system/memory-access.js";
 import { buildScopedMemorySources } from "../../system/memory-context.js";
 import { loadGroupBotRole } from "../../system/bot-store.js";
 import { formatGroupSoulPrompt } from "../../system/group-soul.js";
@@ -58,7 +59,7 @@ export function buildGroupReply(
   const retrieval = createTurnRetrieval({
     audience: "project", projectPath: options.projectPath, query: options.userContent
   }, {
-    canReadMemory: () => engineSettings.get().personalization.memoryEnabled,
+    canReadMemory: captureGlobalMemory(),
     memory: buildScopedMemorySources
   });
   const role = loadGroupBotRole(freshBot, retrieval.compiled());

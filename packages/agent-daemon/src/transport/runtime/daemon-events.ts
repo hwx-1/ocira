@@ -29,6 +29,9 @@ export class DaemonEvents {
    * 鉴权启用后，事件只广播给已登录连接，防止未鉴权端窃取任务数据。
    */
   public broadcast(event: Record<string, unknown>, recordedSeq?: number) {
+    // Memory invalidations are local and ephemeral. Never journal one as a
+    // task event, even if the producer included a task ID.
+    if (String(event.type).startsWith("memory.")) return this.emit(event);
     if (event.type === "dag.node_update" && event.chunkKind === "text" &&
         typeof event.outputChunk === "string" && event.outputChunk.trim()) {
       timing()?.mark("firstTextMs");
@@ -117,6 +120,20 @@ export class DaemonEvents {
 
   /** 仅广播不持久化（群消息/成员状态等已有独立持久化通道的事件） */
   emit(event: Record<string, unknown>) {
+    if (String(event.type).startsWith("memory.")) {
+      // Only a content-free invalidation can use the shared bus. Private
+      // thread notices go directly to the authenticated caller in MemoryRpc.
+      if (event.type === "memory.updated") {
+        const { connections } = this.services;
+        for (const client of connections.clients) {
+          if (client.readyState === WebSocket.OPEN && connections.isAuthed(client)
+              && connections.isStdio(client) && !connections.remotePairingIds.has(client)) {
+            connections.sendTo(client, { type: "memory.updated" });
+          }
+        }
+      }
+      return;
+    }
     const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event });
     const seq = typeof event.seq === "number" ? event.seq : undefined;
     const type = String(event.type ?? "");

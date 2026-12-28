@@ -4,7 +4,7 @@ export type { FinalAnswerView } from "./task-answer";
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
  */
-import { TaskInputSchema, type TaskInput } from "@myagent/protocol-sdk";
+import { FileDeliverySchema, TaskInputSchema, type FileDelivery, type TaskInput } from "@myagent/protocol-sdk";
 import { mergeComputerAction } from "./computer-preview";
 import type { AttachmentDisplay } from "./document-attachments";
 import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
@@ -268,7 +268,7 @@ export type TimelineItem =
       changedFiles?: number;
       hasChanges?: boolean;
     }
-  | { kind: "finished"; status: TurnEndStatus; error?: string; receiptSummary?: string };
+  | { kind: "finished"; status: TurnEndStatus; error?: string; receiptSummary?: string; files?: FileDelivery };
 
 export interface WorktreeView {
   branch: string;
@@ -1028,15 +1028,33 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       next.finished = status;
       next.activeAttemptId = undefined;
       const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
-      next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, status, ev.finalAnswer, attemptId);
+      const checkpoint = ev.checkpoint && typeof ev.checkpoint === "object" ? ev.checkpoint as Record<string, unknown> : undefined;
+      const parsedFiles = FileDeliverySchema.safeParse(ev.files ?? checkpoint?.files);
+      const files = parsedFiles.success ? parsedFiles.data : undefined;
+      // A host error supersedes a model's proposed answer for the same attempt.
+      // Older engines also repeated the error in finalAnswer.
+      if (status === "failed" && (files || ev.error) || files?.outcome === "uncertain") {
+        if (next.finalAnswers?.[round]) {
+          next.finalAnswers = { ...next.finalAnswers };
+          delete next.finalAnswers[round];
+        }
+      } else {
+        next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, status, ev.finalAnswer, attemptId);
+      }
       // Older recordings may have a terminal event without individual expiry events.
       next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired
         ? { ...item, expired: true } : item);
       const parsed = status === "waiting_input" ? TaskInputSchema.safeParse(ev.input) : null;
       next.input = parsed?.success && (!next.computerRound || next.computerRound === parsed.data.round)
         ? parsed.data : undefined;
-      next.items.push({ kind: "finished", status, ...(typeof ev.error === "string" && { error: ev.error }),
-        ...(typeof ev.receiptSummary === "string" && { receiptSummary: ev.receiptSummary }) });
+      const legacyDraft = !files && status === "failed" && checkpoint?.delivery === "draft" &&
+        checkpoint.possibleChanges && !checkpoint.appliedFileWrites;
+      const receiptSummary = legacyDraft && typeof ev.receiptSummary === "string"
+        ? ev.receiptSummary.replace("请检查未提交的改动", "历史回执未核实是否存在文件改动")
+        : ev.receiptSummary;
+      next.items.push({ kind: "finished", status, ...(files && { files }),
+        ...(typeof ev.error === "string" && { error: ev.error }),
+        ...(typeof receiptSummary === "string" && { receiptSummary }) });
       // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」
       const settledStatus: DagNodeStatus = status === "completed" || status === "waiting_input" ? "completed" : "failed";
       for (const [id, node] of Object.entries(next.nodes)) {

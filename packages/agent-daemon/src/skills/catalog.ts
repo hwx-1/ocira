@@ -1,7 +1,8 @@
 import type { RetrievalQuery } from "../rag/hybrid.js";
 import fs from "node:fs";
 import path from "node:path";
-import matter from "gray-matter";
+import { parseMarkdownFrontmatter } from "../plugin-scanner/frontmatter.js";
+import { assertDeploymentContent } from "../plugin-registry/activation.js";
 import { orderSkills } from "./relevance.js";
 import type { ContextSource } from "../context/sources.js";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
@@ -36,7 +37,7 @@ function parseSkillFile(file: string): { name: string; description: string } {
   file = assertInsideRoot(path.dirname(file), file);
   const stat = fs.statSync(file);
   if (!stat.isFile() || stat.size > MAX_SKILL_BYTES) throw new Error("SKILL.md 超过 1MB 或不是普通文件");
-  const parsed = matter(fs.readFileSync(file, "utf8"));
+  const parsed = parseMarkdownFrontmatter(fs.readFileSync(file, "utf8"));
   const data = parsed.data as Record<string, unknown>;
   const name = String(data.name ?? path.basename(path.dirname(file))).trim();
   const description = String(data.description ?? "").trim();
@@ -47,7 +48,8 @@ function parseSkillFile(file: string): { name: string; description: string } {
 
 /** 从扫描记录定位 Skill；支持 source.root 指向包目录或 SKILL.md。 */
 export function skillFromRecord(record: PluginRecordView): SkillDefinition | undefined {
-  if (!record.enabled || !record.manifest.kinds.includes("skill")) return undefined;
+  if (!record.enabled || !record.trusted || !record.manifest.kinds.includes("skill")) return undefined;
+  assertDeploymentContent(record);
   const sourceRoot = record.source.root ?? (record.source.manifestPath ? path.dirname(record.source.manifestPath) : undefined);
   if (!sourceRoot) return undefined;
   // 多 Skill 扫描时 source.root 是 skills 根目录，metadata.skillFile/manifestPath 才是具体文件；

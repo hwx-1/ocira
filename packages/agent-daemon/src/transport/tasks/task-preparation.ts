@@ -1,4 +1,7 @@
 import { groupWorkerScope } from "../../system/group-handoff.js";
+import { assertReady, captureFiles } from "../../delivery/evidence.js";
+import { boardFor } from "../../system/task-outcomes.js";
+import { executionRequest } from "../../system/group-requests.js";
 import { buildGroupBoardPrompt } from "../../system/group-board.js";
 import { checkForTask, validateCheckTask } from "../../system/github-check.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
@@ -10,8 +13,7 @@ import type { DagEngineHooks, TaskModelSelection } from "../../orchestrator/dag-
 import { checkpointTaskGit } from "../../system/task-checkpoint.js";
 import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
 import { buildAttachmentContext, createDocumentOutput } from "../../documents/document-tools.js";
-import { planDocuments } from "../../documents/document-intent.js";
-import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
+import { analyzeTurnIntent } from "../../intent/index.js";
 import { prepareTaskExecution } from "../../system/execution-preparation.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
 import { runHooks } from "../../system/hooks.js";
@@ -37,7 +39,7 @@ interface TaskExecution {
 export class TaskPreparation {
   constructor(
     private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady">,
-    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees">
+    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals">
   ) {}
 
   /** Resolve scope and workspace after plan review, before any project hook runs. */
@@ -66,10 +68,21 @@ export class TaskPreparation {
     let { executionRoot, prompt } = input;
     const taskRecord = daemonDb.getTask(taskId);
     const execution = daemonDb.getTaskRound(taskId, round);
+    const request = taskRecord && executionRequest(taskRecord, namedAgentOwner());
+    if (request?.kind === "handoff" && !entry.localWorkspace) throw new Error("文件转交需要有效的桌面授权。");
     const rawPrompt = execution?.rawPrompt ?? taskRecord?.prompt ?? "";
-    const plan = taskRecord && !taskRecord.untrustedEvent && !taskRecord.groupId && !taskRecord.workerId && !taskRecord.parentTaskId
-      && !execution?.disableDocumentOutput && execution?.turnIntent !== "clarify" && !taskToolRestrictions(rawPrompt).noWrite
-      ? planDocuments(rawPrompt) : undefined;
+    const turnAnalysis = taskRecord ? analyzeTurnIntent({
+      prompt: rawPrompt,
+      mode: execution?.turnIntent === "clarify" ? "clarify" : execution?.turnMode,
+      orchestration: {
+        untrustedEvent: Boolean(taskRecord.untrustedEvent),
+        groupId: taskRecord.groupId,
+        workerId: taskRecord.workerId,
+        parentTaskId: taskRecord.parentTaskId,
+        disableDocumentOutput: execution?.disableDocumentOutput
+      }
+    }) : undefined;
+    const plan = turnAnalysis?.deliverables.documentPlan;
     if (plan) {
       const documents = createDocumentOutput(plan, (artifact) => {
         daemonDb.linkTaskArtifact(taskId, round, artifact.id);
@@ -81,6 +94,14 @@ export class TaskPreparation {
     const deferPreparation = Boolean(taskRecord?.requirePlanApproval);
     const prepareEnvironment = (cwd: string) => {
       controller.signal.throwIfAborted();
+      const current = daemonDb.getTask(taskId);
+      const board = current && boardFor(current);
+      entry.fileBaseline = captureFiles(cwd, board?.deliveryContract ?? execution?.deliveryContract,
+        (board?.planKind ?? execution?.groupStepKind) === "edit",
+        target => this.tasks.approvals.fileAccess(current, controller.signal, target), request?.kind === "handoff");
+      assertReady(entry.fileBaseline);
+      // A consultation has no project scripts, write authority or automatic commit.
+      if (request?.kind === "question") return;
       entry.preparationStarted = true;
       // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
       const env = runProjectEnv(cwd, taskRecord?.workspacePath);

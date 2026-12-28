@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { initializeMemory } from "../../memory/storage/schema.js";
+import { memoryMigrationProgress } from "../../system/startup-diagnostic.js";
 import { PluginRegistryStore } from "../../plugin-registry/store.js";
 import { communicationTables, historyTables } from "./communication.js";
 import { executionTables } from "./execution.js";
@@ -40,7 +41,7 @@ export function initializeSchema(db: Database.Database, homeDir: string) {
   migrateReferences(db);
   migrateModels(db);
   migrateTaskExecution(db);
-  initializeMemory(db);
+  initializeMemory(db, memoryMigrationProgress());
   migrateUsage(db);
   migrateTaskArchive(db);
   migrateChatSessions(db);

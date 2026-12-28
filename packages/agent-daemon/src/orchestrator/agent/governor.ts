@@ -1,0 +1,353 @@
+import type { CoreMessage } from "ai";
+import {
+  classifyExternalToolFailure,
+  resolveExecutionFallback,
+  type FallbackCapabilities,
+  type FallbackPlan
+} from "../fallback-policy.js";
+
+export interface ExecutionExpectation {
+  /** True when the turn expects workspace file edits or new workspace files. */
+  workspaceWrite?: boolean;
+  /** True when the turn expects a downloadable artifact via create_document. */
+  documentOutput?: boolean;
+  /** True for dedicated verification nodes (shell checks are expected, writes are not). */
+  verification?: boolean;
+}
+
+export interface FallbackRuntimeContext {
+  userRequest?: string;
+  capabilities(): FallbackCapabilities;
+  promoteGroup?(group: "computer" | "edit" | "document"): string[];
+}
+
+export interface GovernorThresholds {
+  /** Shell steps without any write/document before first convergence nudge. */
+  shellNudgeAfter?: number;
+  /** Non-mutating steps without any write/document before first convergence nudge. */
+  exploreNudgeAfter?: number;
+  /** Additional non-mutating steps after first nudge before final warning. */
+  secondNudgeGap?: number;
+  /** Additional non-mutating steps after second nudge before circuit-breaker stop. */
+  stopAfterSecondNudge?: number;
+  /** Repeated identical calls before duplicate-loop nudge. */
+  duplicateCallThreshold?: number;
+}
+
+export type GovernorDecision =
+  | { action: "continue" }
+  | { action: "fallback"; plan: FallbackPlan }
+  | { action: "nudge"; reason: "duplicate-loop" | "tool-select-churn" | "stalled-exploration" | "final-action-warning"; message: string }
+  | { action: "stop"; reason: "duplicate-loop" | "tool-select-churn" | "stalled-no-action"; message: string };
+
+interface ObservedCall {
+  toolCallId: string;
+  toolName: string;
+  args: unknown;
+}
+
+interface ObservedResult {
+  toolCallId: string;
+  toolName: string;
+  result: unknown;
+}
+
+const POLLING_TOOLS = new Set(["job.status", "job.output", "agent.waitTasks", "worker.inbox", "worker.wait"]);
+const WRITE_TOOLS = new Set(["fs.editFile", "fs.writeFile", "fs.writeAsset"]);
+const DELEGATE_TOOLS = new Set(["agent.create", "agent.publishTask", "task.spawn", "group.publishTask", "group.createTask"]);
+
+function normalizeTool(name: string): string {
+  return name.replaceAll("_", ".");
+}
+
+function canonicalize(value: unknown, depth = 0): unknown {
+  if (depth > 4 || value === null || typeof value !== "object") {
+    return typeof value === "string" ? value.trim().slice(0, 500) : value;
+  }
+  if (Array.isArray(value)) return value.slice(0, 16).map(item => canonicalize(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort().slice(0, 32)) {
+    out[key] = canonicalize((value as Record<string, unknown>)[key], depth + 1);
+  }
+  return out;
+}
+
+function fingerprint(toolName: string, args: unknown): string {
+  try {
+    return `${normalizeTool(toolName)}:${JSON.stringify(canonicalize(args))}`;
+  } catch {
+    return normalizeTool(toolName);
+  }
+}
+
+function isSuccessfulWriteResult(toolName: string, result: unknown): boolean {
+  const name = normalizeTool(toolName);
+  const obj = result && typeof result === "object" ? result as Record<string, unknown> : undefined;
+  if (obj?.isError || typeof obj?.error === "string") return false;
+  if (name === "create.document") return obj?.ok === true;
+  const status = typeof obj?.status === "string" ? obj.status : "";
+  if (["rejected", "denied", "conflict", "cancelled", "failed"].includes(status)) return false;
+  return status === "applied" || obj?.ok === true || obj?.written === true || !status;
+}
+
+function extractStepExchange(messages: readonly CoreMessage[]): { calls: ObservedCall[]; results: Map<string, ObservedResult> } {
+  const calls: ObservedCall[] = [];
+  const results = new Map<string, ObservedResult>();
+  for (const msg of messages) {
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part && typeof part === "object" && part.type === "tool-call" && "toolCallId" in part && "toolName" in part) {
+          calls.push({
+            toolCallId: String(part.toolCallId),
+            toolName: String(part.toolName),
+            args: "args" in part ? part.args : undefined
+          });
+        }
+      }
+    } else if (msg.role === "tool" && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part && typeof part === "object" && part.type === "tool-result" && "toolCallId" in part && "toolName" in part) {
+          results.set(String(part.toolCallId), {
+            toolCallId: String(part.toolCallId),
+            toolName: String(part.toolName),
+            result: "result" in part ? part.result : undefined
+          });
+        }
+      }
+    }
+  }
+  return { calls, results };
+}
+
+/**
+ * Deterministic runtime governor for an agent node invocation.
+ * Observes actual tool calls and receipts (never prose) to detect command-spinning,
+ * duplicate loops, tools_select churn, and stalled exploration on write/document tasks.
+ */
+export class AgentExecutionGovernor {
+  private readonly shellNudgeAfter: number;
+  private readonly exploreNudgeAfter: number;
+  private readonly secondNudgeGap: number;
+  private readonly stopAfterSecondNudge: number;
+  private readonly duplicateCallThreshold: number;
+
+  private callCounts = new Map<string, number>();
+  private successfulWrites = 0;
+  private successfulDocuments = 0;
+  private shellStepsWithoutAction = 0;
+  private nonMutatingSteps = 0;
+  private stepsSinceLastNudge = 0;
+  private consecutiveSelectOnlySteps = 0;
+  private consecutiveDuplicateSteps = 0;
+  private stallNudges = 0;
+  private duplicateNudged = false;
+  private selectNudged = false;
+  private handledFallbacks = new Set<string>();
+
+  constructor(
+    private readonly expectation: ExecutionExpectation = {},
+    thresholds: GovernorThresholds = {},
+    private readonly fallback?: FallbackRuntimeContext
+  ) {
+    this.shellNudgeAfter = Math.max(2, thresholds.shellNudgeAfter ?? 6);
+    this.exploreNudgeAfter = Math.max(4, thresholds.exploreNudgeAfter ?? 10);
+    this.secondNudgeGap = Math.max(2, thresholds.secondNudgeGap ?? 6);
+    this.stopAfterSecondNudge = Math.max(2, thresholds.stopAfterSecondNudge ?? 4);
+    this.duplicateCallThreshold = Math.max(2, thresholds.duplicateCallThreshold ?? 3);
+  }
+
+  reset() {
+    this.callCounts.clear();
+    this.successfulWrites = 0;
+    this.successfulDocuments = 0;
+    this.shellStepsWithoutAction = 0;
+    this.nonMutatingSteps = 0;
+    this.stepsSinceLastNudge = 0;
+    this.consecutiveSelectOnlySteps = 0;
+    this.consecutiveDuplicateSteps = 0;
+    this.stallNudges = 0;
+    this.duplicateNudged = false;
+    this.selectNudged = false;
+    this.handledFallbacks.clear();
+  }
+
+  evaluate(stepMessages: readonly CoreMessage[], availableTools: readonly string[]): GovernorDecision {
+    const { calls, results } = extractStepExchange(stepMessages);
+    if (calls.length === 0) return { action: "continue" };
+
+    // 0. Governed external-tool fallback (e.g. MCP quota exhausted -> authorized desktop app / local deliverable).
+    if (this.fallback) {
+      for (const call of calls) {
+        const receipt = results.get(call.toolCallId);
+        const failure = classifyExternalToolFailure(call.toolName, receipt?.result, this.fallback.userRequest);
+        if (!failure) continue;
+        const key = `${failure.toolName}:${failure.kind}`;
+        if (this.handledFallbacks.has(key)) continue;
+        const plan = resolveExecutionFallback(failure, this.fallback.capabilities());
+        if (!plan) continue;
+        this.handledFallbacks.add(key);
+        if ("promoteGroup" in plan && plan.promoteGroup) {
+          this.fallback.promoteGroup?.(plan.promoteGroup);
+        }
+        return { action: "fallback", plan };
+      }
+    }
+
+    let sawWrite = false;
+    let sawDocument = false;
+    let sawDelegation = false;
+    let sawAsk = false;
+    let sawShell = false;
+    let allSelect = true;
+    let allRepeated = true;
+    let repeatedToolLabel = "";
+
+    for (const call of calls) {
+      const normalized = normalizeTool(call.toolName);
+      const receipt = results.get(call.toolCallId);
+      if (normalized !== "tools.select") allSelect = false;
+      if (normalized === "pty.execCommand") sawShell = true;
+      if (normalized === "user.ask") sawAsk = true;
+      if (DELEGATE_TOOLS.has(normalized)) sawDelegation = true;
+      if (WRITE_TOOLS.has(normalized) && isSuccessfulWriteResult(call.toolName, receipt?.result)) {
+        sawWrite = true;
+        this.successfulWrites++;
+      }
+      if (normalized === "create.document" && isSuccessfulWriteResult(call.toolName, receipt?.result)) {
+        sawDocument = true;
+        this.successfulDocuments++;
+      }
+      if (POLLING_TOOLS.has(normalized)) {
+        allRepeated = false;
+      } else {
+        const key = fingerprint(call.toolName, call.args);
+        const count = (this.callCounts.get(key) ?? 0) + 1;
+        this.callCounts.set(key, count);
+        if (count < 2) {
+          allRepeated = false;
+        } else if (count >= this.duplicateCallThreshold && !repeatedToolLabel) {
+          repeatedToolLabel = call.toolName;
+        }
+      }
+    }
+
+    // 1. tools_select churn: selecting tools repeatedly without invoking any working tool.
+    if (allSelect) {
+      this.consecutiveSelectOnlySteps++;
+      if (this.consecutiveSelectOnlySteps >= 4) {
+        return {
+          action: "stop",
+          reason: "tool-select-churn",
+          message: "检测到连续多次仅切换工具而未执行实质操作。请停止调用工具，直接基于已有信息总结当前进展或说明阻塞原因。"
+        };
+      }
+      if (this.consecutiveSelectOnlySteps >= 2 && !this.selectNudged) {
+        this.selectNudged = true;
+        const usable = availableTools.filter(name => name !== "tools_select").join("、");
+        return {
+          action: "nudge",
+          reason: "tool-select-churn",
+          message: `【执行纠偏】你已连续 ${this.consecutiveSelectOnlySteps} 步只调用 tools_select，未执行实际工具。当前已加载的工具：${usable || "无"}。请立即直接调用所需工具完成修改或文件生成，不要继续重复切换工具。`
+        };
+      }
+    } else {
+      this.consecutiveSelectOnlySteps = 0;
+      this.selectNudged = false;
+    }
+
+    // 2. Exact duplicate-call spin loop detection.
+    if (allRepeated) {
+      this.consecutiveDuplicateSteps++;
+    } else {
+      this.consecutiveDuplicateSteps = 0;
+    }
+    if (repeatedToolLabel || this.consecutiveDuplicateSteps >= 2) {
+      if (this.duplicateNudged && (this.consecutiveDuplicateSteps >= 2 || repeatedToolLabel)) {
+        return {
+          action: "stop",
+          reason: "duplicate-loop",
+          message: `检测到持续重复执行相同工具调用${repeatedToolLabel ? `（${repeatedToolLabel}）` : ""}且未推进任务。请停止调用工具，立即基于已有结果输出结论或说明阻塞点。`
+        };
+      }
+      this.duplicateNudged = true;
+      return {
+        action: "nudge",
+        reason: "duplicate-loop",
+        message: `【执行纠偏】检测到重复执行相同的工具调用${repeatedToolLabel ? `（${repeatedToolLabel}）` : ""}。请停止重复查询或重复运行相同命令；直接基于已有信息落实修改/生成文件，若遇到阻塞请直接说明或调用 user_ask。`
+      };
+    }
+
+    // 3. Exploration / shell-command spinning without producing expected edits or documents.
+    if (sawWrite || sawDocument || sawDelegation || sawAsk) {
+      this.shellStepsWithoutAction = 0;
+      this.nonMutatingSteps = 0;
+      this.stepsSinceLastNudge = 0;
+      this.stallNudges = 0;
+      return { action: "continue" };
+    }
+
+    if (this.expectation.verification) return { action: "continue" };
+
+    const needsWrite = Boolean(this.expectation.workspaceWrite) && this.successfulWrites === 0;
+    const needsDocument = Boolean(this.expectation.documentOutput) && this.successfulDocuments === 0;
+    if (!needsWrite && !needsDocument) return { action: "continue" };
+
+    this.nonMutatingSteps++;
+    if (sawShell) this.shellStepsWithoutAction++;
+    if (this.stallNudges > 0) this.stepsSinceLastNudge++;
+
+    const actionTools = this.describeActionTools(availableTools, needsWrite, needsDocument);
+    const missingLabel = [
+      needsWrite ? "代码修改/写入项目文件" : "",
+      needsDocument ? "调用 create_document 生成交付文档" : ""
+    ].filter(Boolean).join("与");
+
+    if (this.stallNudges === 0 && (this.shellStepsWithoutAction >= this.shellNudgeAfter || this.nonMutatingSteps >= this.exploreNudgeAfter)) {
+      this.stallNudges = 1;
+      this.stepsSinceLastNudge = 0;
+      return {
+        action: "nudge",
+        reason: "stalled-exploration",
+        message:
+          `【执行收敛提醒】你已连续执行 ${this.nonMutatingSteps} 步只读/终端探索（其中终端命令 ${this.shellStepsWithoutAction} 步），尚未完成${missingLabel}。` +
+          `请停止继续探索性命令，立即使用可用工具落地执行（${actionTools}）；若核实后确实无需修改或遇到明确阻塞，请立即停止调用工具并给出具体证据或调用 user_ask。`
+      };
+    }
+
+    if (this.stallNudges === 1 && this.stepsSinceLastNudge >= this.secondNudgeGap) {
+      this.stallNudges = 2;
+      this.stepsSinceLastNudge = 0;
+      return {
+        action: "nudge",
+        reason: "final-action-warning",
+        message:
+          `【最后收敛提醒】仍未观察到${missingLabel}。接下来请直接调用写入/文档工具（${actionTools}），禁止继续执行重复探索命令；若无法继续，请直接汇报阻塞原因并结束本轮。`
+      };
+    }
+
+    if (this.stallNudges >= 2 && this.stepsSinceLastNudge >= this.stopAfterSecondNudge) {
+      return {
+        action: "stop",
+        reason: "stalled-no-action",
+        message:
+          `本轮已连续探索 ${this.nonMutatingSteps} 步且在两次提醒后仍未完成${missingLabel}。请停止调用工具，立即如实总结已核实的事实、尚未完成的原因及具体阻塞点（不得声称已完成修改或生成文件）。`
+      };
+    }
+
+    return { action: "continue" };
+  }
+
+  private describeActionTools(availableTools: readonly string[], needsWrite: boolean, needsDocument: boolean): string {
+    const hints: string[] = [];
+    if (needsWrite) {
+      const writers = availableTools.filter(name => ["fs_editFile", "fs_writeFile", "fs_writeAsset"].includes(name));
+      if (writers.length > 0) hints.push(`写文件工具：${writers.join("、")}`);
+      else if (availableTools.includes("tools_select")) hints.push('可先调用 tools_select({ profile: "edit" }) 加载 fs_editFile/fs_writeFile');
+    }
+    if (needsDocument) {
+      if (availableTools.includes("create_document")) hints.push("文档工具：create_document");
+      else if (availableTools.includes("tools_select")) hints.push('可先调用 tools_select({ profile: "document" }) 加载 create_document');
+    }
+    return hints.join("；") || "请检查当前授权工具";
+  }
+}

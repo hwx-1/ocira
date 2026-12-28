@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-// True desktop stdio and SQLite. Fixture provider logs input; no real model, credentials or network needed.
+// True desktop stdio, SQLite and packaged local embeddings. The generation
+// provider logs its input; no credentials or external model call is needed.
 const binary = process.argv[2];
 if (!binary) throw new Error("Usage: node scripts/diagnostics/stdio-memory-lifecycle.mjs /path/to/compiled-daemon");
 const home = await mkdtemp(path.join(os.tmpdir(), "ocira-memory-smoke-"));
@@ -80,6 +82,68 @@ function connect() {
   return { rpc, chat, stop, count: () => chats };
 }
 
+// Exercise Bun's actual SQLite iterator, native hash and transaction APIs.
+// These records belong to a separate disposable scope in this profile.
+async function verifyV2(rpc, chat) {
+  const workspace = path.join(home, "v2-project");
+  await mkdir(workspace);
+  await rpc("project.add", { path: workspace });
+  const policy = await rpc("memory.v2.policy", { op: "get" });
+  assert.equal(policy.semantic, "off");
+  const sessionId = policy.sessionId;
+  const scope = { kind: "project", projectPath: workspace };
+  const create = content => rpc("memory.v2.create", { requestId: randomUUID(), sessionId, scope, content });
+  const old = await create("桌面端默认使用 Jest 运行单元测试。");
+  const keep = await create("桌面端默认使用 Vitest 运行单元测试。");
+  const list = () => rpc("memory.v2.list", { sessionId, projectPath: workspace, limit: 1 });
+  const page = await list();
+  assert.ok(page.next);
+  assert.equal(page.conflicts, 2);
+  const task = { projectPath: workspace };
+  await chat("桌面端默认使用什么运行单元测试？", task);
+  assert.doesNotMatch(await readFile(recorded, "utf8"), /使用 (?:Jest|Vitest) 运行/);
+  const select = { sessionId, id: keep.id, expectedRevision: keep.revision };
+  const choice = await rpc("memory.v2.resolveConflict", { ...select, action: "preview" });
+  assert.equal(choice.alternatives[0].id, old.id);
+  const approved = await rpc("memory.v2.resolveConflict", {
+    ...select, action: "keep", requestId: randomUUID(), expectedGroupRevision: choice.revision
+  });
+  assert.ok(approved.revision > keep.revision);
+  await chat("桌面端默认使用什么运行单元测试？", task);
+  assert.match(await readFile(recorded, "utf8"), /使用 Vitest 运行/);
+  assert.doesNotMatch(await readFile(recorded, "utf8"), /使用 Jest 运行/);
+  const preview = () => rpc("memory.v2.clear", { sessionId, projectPath: workspace, action: "preview" });
+  const clear = expectedRevision => rpc("memory.v2.clear", {
+    action: "confirm", projectPath: workspace, sessionId, requestId: randomUUID(), expectedRevision
+  });
+  const stale = await preview();
+  const fact = "订单同步仅处理支付成功事件，退款走独立通道。";
+  const body = fact + "示例".repeat(1950);
+  const extra = await create(body);
+  const matched = await rpc("memory.v2.search", { sessionId, projectPath: workspace, query: "订单同步" });
+  assert.equal(matched.records[0].content, body);
+  assert.equal(matched.records[0].id, extra.id);
+  await assert.rejects(clear(stale.revision), /重新确认/);
+  await rpc("settings.update", { patch: { personalization: { memorySemanticSearch: true } } });
+  assert.equal((await rpc("memory.v2.policy", { op: "get" })).semantic, "local");
+  // A complete long record remains searchable but must never be sent
+  // as a prefix. Update to a shorter fact to exercise the actual wire path.
+  await chat("订单同步用哪个消费者？", task);
+  assert.doesNotMatch(await readFile(recorded, "utf8"), /订单同步仅处理支付成功事件|示例示例/);
+  const edited = await rpc("memory.v2.update", {
+    requestId: randomUUID(), sessionId, id: extra.id, expectedRevision: extra.revision, content: fact
+  });
+  assert.ok(edited.revision > extra.revision);
+  await chat("订单同步用哪个消费者？", task);
+  assert.match(await readFile(recorded, "utf8"), /订单同步仅处理支付成功事件/);
+  const fresh = await preview();
+  assert.equal(fresh.count, 3);
+  assert.deepEqual(await clear(fresh.revision), { deleted: true, recallBlocked: true });
+  assert.equal((await list()).total, 0);
+  await chat("订单同步用哪个消费者？", task);
+  assert.doesNotMatch(await readFile(recorded, "utf8"), /订单同步仅处理支付成功事件/);
+  await rpc("settings.update", { patch: { personalization: { memorySemanticSearch: false } } });
+}
 let engine = connect();
 const watchdog = setTimeout(() => {
   console.error("Memory lifecycle exceeded 60 seconds");
@@ -168,6 +232,7 @@ try {
   await chat("记住：本项目默认使用 Bun", { projectPath });
   await chat("记住：本项目默认使用 pnpm", { projectPath });
   assert.equal((await rpc("memory.list")).length, 2, "deleted and superseded text stay forgotten");
+  await verifyV2(rpc, chat);
   total += engine.count();
   await engine.stop();
   engine = connect();
@@ -180,7 +245,7 @@ try {
   assert.equal((await engine.rpc("memory.list")).length, 2, "forgetting survives daemon restart");
   total += engine.count();
   assert.equal((await readFile(requests, "utf8")).trim().split("\n").length, total, "one fixture inference per chat");
-  console.log(`PASS packaged stdio memory: scoped recall, edits/pins, restart, toggle, ignore failed/sensitive data, forget old variants, ${total} chats/${total} provider calls`);
+  console.log(`PASS packaged stdio memory: scoped recall, edits/pins, restart, toggle, sensitive guard, V2 conflict, search, clear, local embeddings, ${total} chats/${total} provider calls`);
 } finally {
   clearTimeout(watchdog);
   await engine.stop();

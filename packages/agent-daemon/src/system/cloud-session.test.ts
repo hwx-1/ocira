@@ -42,3 +42,12 @@ describe("cloud session refresh", () => {
     expect(store.status()).toMatchObject({ linked: true, userId: "bob", cloudUrl: "https://second.test" });
   });
 });
+
+it("does not treat an unreadable account binding as an explicit local sign-out", () => {
+  const file = path.join(home, "unreadable-session.json");
+  expect(new Store(file).status().state).toBe("signed-out");
+  fs.writeFileSync(file, "{");
+  const broken = new Store(file);
+  expect(broken.status().state).toBe("expired");
+  expect(broken.set("", null).state).toBe("signed-out");
+});

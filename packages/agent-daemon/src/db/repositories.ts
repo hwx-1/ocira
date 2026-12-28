@@ -25,6 +25,7 @@ import { createBotChatsRepository } from "./bots/chats.js";
 import { createBotRunsRepository } from "./bots/runs.js";
 import { createWebhooksRepository } from "./bots/webhooks.js";
 import { createGroupPlansRepository } from "./groups/plans.js";
+import { createGroupRequestsRepository } from "./groups/requests.js";
 import { createGroupsRepository } from "./groups/groups.js";
 import { createGroupChangesRepository } from "./groups/message-changes.js";
 import { createGroupMessagesRepository } from "./groups/messages.js";
@@ -68,6 +69,7 @@ export function createRepositories(db: Database.Database, memory: MemoryStore) {
   const webhooks = createWebhooksRepository(db);
   const groups = createGroupsRepository(db);
   const groupPlans = createGroupPlansRepository(db);
+  const groupRequests = createGroupRequestsRepository(db);
   const groupMessages = createGroupMessagesRepository(db);
   const groupChanges = createGroupChangesRepository(db);
   const board = createBoardRepository(db, groups, bots);
@@ -85,7 +87,7 @@ export function createRepositories(db: Database.Database, memory: MemoryStore) {
   return {
     memory, models, usage, dag, approvals, rounds, tasks, transcript, leases, events, followUps,
     auth, jobs, projects, projectConversations, attachments, plugins, messages, chats, botOwnership,
-    bots, automations, botChats, botRuns, webhooks, groups, groupPlans, groupMessages, groupChanges, board, boardRecovery,
+    bots, automations, botChats, botRuns, webhooks, groups, groupPlans, groupRequests, groupMessages, groupChanges, board, boardRecovery,
     proposals, decisions, taskEdits, workers, instructions, mailbox, workerAudit, runs, runTasks
   };
 }

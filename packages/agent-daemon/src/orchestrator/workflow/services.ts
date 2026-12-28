@@ -1,6 +1,6 @@
 import type { ContextSource } from "../../context/sources.js";
 import { daemonDb } from "../../db/sqlite.js";
-import { canReadTaskMemory } from "../../system/thread-memory.js";
+import { canReadTaskMemory, captureTaskRead } from "../../system/thread-memory.js";
 import { rankExperts, resolveExpertCandidate, hasCapability, expertRegistry } from "../../experts/loader.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { loadBotPrompt, loadGroupBotRole } from "../../system/bot-store.js";
@@ -24,6 +24,7 @@ export interface WorkflowServices {
   rankExperts: typeof rankExperts;
   resolveExpertCandidate: typeof resolveExpertCandidate;
   hasCapability: typeof hasCapability;
+  captureMemoryRead?(taskId: string): () => boolean;
   canReadMemory(taskId: string): boolean;
   readMemory: ReadMemory;
   handoff: typeof taskGroupHandoff;
@@ -38,6 +39,7 @@ export function workflowServices(overrides?: Partial<WorkflowServices>): Workflo
     settings.get().personalization?.memoryEnabled !== false && canReadTaskMemory(id));
   return {
     tasks: daemonDb, models: modelPool, experts: expertRegistry, settings: engineSettings,
+    captureMemoryRead: overrides?.canReadMemory ? undefined : captureTaskRead,
     canReadMemory, readMemory: (...args) => buildScopedMemorySources(...args),
     rankExperts: (...args) => rankExperts(...args),
     resolveExpertCandidate: (...args) => resolveExpertCandidate(...args),

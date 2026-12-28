@@ -4,6 +4,7 @@ import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
 import { distributedQueueWorker } from "../../system/distributed-queue.js";
 import { resolveTaskWorkspace } from "../../system/task-workspace.js";
+import { registerTaskProjects } from "./task-projects.js";
 import { engineSettings } from "../../system/settings.js";
 import { remoteManager } from "../../system/remote.js";
 import type { TaskRoutes } from "./rpc.js";
@@ -180,7 +181,9 @@ export class TaskQueue {
       const taskId = `task_${randomUUID().slice(0, 8)}`;
       const prompt = String(params.prompt || "").trim();
       if (!prompt) throw new Error("任务指令不能为空");
-      const { workspace, isolation, extraRoots } = resolveTaskWorkspace(taskId, params);
+      const { workspace, isolation, extraRoots, project } = resolveTaskWorkspace(taskId, params);
+      // 与 task.start 一致：主项目与附加目录登记为用户项目，重复登记幂等。
+      registerTaskProjects(project ? [workspace, ...extraRoots] : [], this.host.broadcast, daemonDb);
       const priority = Math.max(0, Math.min(10, Number(params.priority ?? 0) || 0));
       const claimMode = params.claimMode === "manual" ? "manual" : "auto";
       const expertId = params.expertId ? String(params.expertId) : undefined;

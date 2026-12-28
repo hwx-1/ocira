@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { simplifyTaskTitle, type AddPersonalModelInput, type CreateEndpointInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type UnimportLocalAgentInput, type WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { t } from "../lib/i18n";
+import type { MemoryPolicyView } from "@myagent/protocol-sdk";
+import { clearManagedMemories, createManagedMemory, loadManagedMemories, previewManagedClear,
+  removeManagedMemory, updateManagedMemory } from "../lib/memory-management-rpc";
 import type { ManagedMemory, MemoryPatch } from "../lib/memory-manager";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
 import {
@@ -45,6 +48,17 @@ export function useWorkspace(enabled: boolean) {
   const [memoriesReady, setMemoriesReady] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const memoryRead = useRef(0);
+  const memoryBoundary = useRef(0);
+  const [memoryPolicy, setMemoryPolicy] = useState<MemoryPolicyView>();
+  const [memoryScopeVersion, setMemoryScopeVersion] = useState(0);
+  const resetMemories = useCallback(() => {
+    ++memoryRead.current;
+    setMemoryScopeVersion(++memoryBoundary.current);
+    setMemories([]);
+    setMemoriesReady(false);
+    setMemoryPolicy(undefined);
+    setMemoryError(null);
+  }, []);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -246,19 +260,20 @@ export function useWorkspace(enabled: boolean) {
   const refreshMemories = useCallback(async () => {
     const version = ++memoryRead.current;
     try {
-      const list = await daemonRpc.request<ManagedMemory[]>("memory.list");
-      if (version !== memoryRead.current) return;
+      const { list, policy } = await loadManagedMemories();
+      if (version !== memoryRead.current || !enabledRef.current) return;
+      setMemoryPolicy(policy);
       setMemories(list);
       setMemoriesReady(true);
       setMemoryError(null);
     } catch (err) {
       if (version === memoryRead.current) {
-        setMemoriesReady(false);
+        resetMemories();
         setMemoryError(err instanceof Error ? err.message : String(err));
       }
       throw err;
     }
-  }, []);
+  }, [resetMemories]);
 
   const loadBasics = useCallback(async () => {
     if (!enabledRef.current) return;
@@ -332,7 +347,7 @@ export function useWorkspace(enabled: boolean) {
   }, [fetchTaskSummary]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) return resetMemories();
 
     const taskStream = createTaskStreamBatch(setDetails);
     const unsubState = daemonRpc.onState((state) => {
@@ -341,11 +356,9 @@ export function useWorkspace(enabled: boolean) {
       if (state === "open") void loadBasics();
       else {
         ++expertRead.current;
-        ++memoryRead.current;
+        resetMemories();
         ++approvalRead.current;
         setApprovalsReady(false);
-        setMemoriesReady(false);
-        setMemoryError(null);
       }
     });
 
@@ -371,7 +384,8 @@ export function useWorkspace(enabled: boolean) {
         void refreshSkills().catch(() => undefined);
         return;
       }
-      if (type === "memory.updated") {
+      if (type === "cloud.changed" || type === "memory.updated" || type === "settings.updated") {
+        if (type === "cloud.changed") resetMemories();
         void refreshMemories().catch(() => undefined);
         return;
       }
@@ -477,7 +491,7 @@ export function useWorkspace(enabled: boolean) {
       window.clearInterval(modelsTimer);
       loadingTasksRef.current.clear();
     };
-  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories, ensureDetail, patchTaskById]);
+  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories, resetMemories, ensureDetail, patchTaskById]);
 
   const startTask = useCallback(
     async (params: {
@@ -676,29 +690,31 @@ export function useWorkspace(enabled: boolean) {
 
   // ---------- 记忆管理 ----------
 
-  const addMemory = useCallback(async (content: string, scope: ManagedMemory["scope"], projectPath?: string, botId?: string) => {
-    const entry = await daemonRpc.request<ManagedMemory>("memory.add", { content, scope, projectPath, botId });
-    ++memoryRead.current;
-    setMemories(prev => [...prev.filter(item => item.id !== entry.id), entry]);
-    void refreshMemories().catch(() => undefined);
-    return entry;
-  }, [refreshMemories]);
+  const writeMemory = useCallback(async (operation: () => Promise<void>) => {
+    if (!enabledRef.current || !memoriesReady || daemonRpc.getState() !== "open"
+        || memoryBoundary.current !== memoryScopeVersion) throw new Error(t("memory.unconfirmed"));
+    try {
+      await operation();
+    } finally {
+      // A reply acknowledges a mutation, not the current contents of the list.
+      // Read back the effective state, including conflicts and the new revision.
+      if (memoryScopeVersion === memoryBoundary.current) await refreshMemories().catch(() => undefined);
+    }
+  }, [memoryScopeVersion, memoriesReady, refreshMemories]);
 
-  const updateMemory = useCallback(async (id: string, patch: MemoryPatch) => {
-    const result = await daemonRpc.request<{ updated: boolean }>("memory.update", { id, ...patch });
-    if (result?.updated !== true) throw new Error(t("memory.unconfirmed"));
-    ++memoryRead.current;
-    // Only show the accepted update. Reconcile timestamps and source with the engine.
-    setMemories(prev => prev.map(memory => memory.id === id ? { ...memory, ...patch } : memory));
-    void refreshMemories().catch(() => undefined);
-  }, [refreshMemories]);
+  const addMemory = useCallback((content: string, scope: ManagedMemory["scope"], projectPath?: string, botId?: string,
+    options?: { confirmedGlobal?: boolean; validUntil?: number | null }) =>
+    writeMemory(() => createManagedMemory(memoryPolicy, content, scope, projectPath, botId, options)), [memoryPolicy, writeMemory]);
 
-  const deleteMemory = useCallback(async (id: string) => {
-    await daemonRpc.request("memory.delete", { id });
-    ++memoryRead.current;
-    setMemories(prev => prev.filter(memory => memory.id !== id));
-    void refreshMemories().catch(() => undefined);
-  }, [refreshMemories]);
+  const updateMemory = useCallback((id: string, patch: MemoryPatch, expectedRevision: number) =>
+    writeMemory(() => updateManagedMemory(memoryPolicy, id, patch, expectedRevision)), [memoryPolicy, writeMemory]);
+
+  const deleteMemory = useCallback((id: string, expectedRevision: number) =>
+    writeMemory(() => removeManagedMemory(memoryPolicy, id, expectedRevision)), [memoryPolicy, writeMemory]);
+
+  const previewClearMemories = memoryPolicy && ((projectPath?: string) => previewManagedClear(memoryPolicy, projectPath));
+  const clearMemories = memoryPolicy && ((revision: string, projectPath?: string) =>
+    writeMemory(() => clearManagedMemories(memoryPolicy, revision, projectPath)));
 
   return {
     connState,
@@ -733,6 +749,10 @@ export function useWorkspace(enabled: boolean) {
     skills,
     memories,
     memoriesReady,
+    memoryPolicy,
+    memoryScopeVersion,
+    previewClearMemories,
+    clearMemories,
     memoryError,
     loading,
     error,

@@ -1,14 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AUTH_RPC_ERRORS, type AuthSession, type AuthStatusResult, type AuthVerifyResult, type CloudSession } from "@myagent/protocol-sdk";
+import { AUTH_RPC_ERRORS, type AuthSession, type AuthStatusResult, type AuthVerifyResult, type CloudSession, type CloudSessionStatus, type DesktopCloudAccount } from "@myagent/protocol-sdk";
 import { daemonRpc, RpcError, type ConnectionDetail, type ConnectionState } from "../lib/daemon-rpc";
 import { clearSession, DEVICE_NAME, loadSession, saveSession } from "../lib/auth-storage";
-import {
-  clearCloudSession,
-  cloudLogout,
-  loadCloudSession,
-  notifyCloudChanged,
-  saveCloudSession
-} from "../lib/cloud-client";
+import { forgetLegacyCloudCache, notifyCloudChanged } from "../lib/cloud-client";
 import { runBrowserLogin, type BrowserLoginState } from "../lib/browser-login";
 import { loadPrefs } from "../lib/prefs";
 
@@ -16,7 +10,7 @@ import { loadPrefs } from "../lib/prefs";
  * 桌面端登录状态机（Codex 式：一个云账号通三端）：
  * connecting（连接本机引擎）-> unlock（引擎已设访问密码，需本机解锁）-> login（浏览器授权登录云账号）-> authenticated
  * 本机引擎长时间未就绪则进入 offline，可手动重试。
- * 云账号会话在登录 / 重连后交给本机引擎（cloud.session），引擎据此直连云网关使用官方模型。
+ * 仅显式登录向引擎提交新凭证。启动和重连只读引擎中的账号投影。
  */
 export type AuthPhase = "connecting" | "offline" | "unlock" | "login" | "authenticated";
 
@@ -48,49 +42,42 @@ export function useDesktopAuth() {
   const [connDetail, setConnDetail] = useState<ConnectionDetail>(daemonRpc.getDetail());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [session, setSession] = useState<CloudSession | null>(loadCloudSession());
+  const [session, setSession] = useState<DesktopCloudAccount | null>(null);
   const [browserWaiting, setBrowserWaiting] = useState<BrowserLoginState | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const offlineTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bootSeq = useRef(0);
 
-  /** 把本地云账号会话交给本机引擎（null 表示退出云账号） */
-  const pushCloud = useCallback(async (seq: number) => {
-    const current = loadCloudSession();
-    const status = await daemonRpc.request<{ linked: boolean }>("cloud.session", {
-      cloudUrl: loadPrefs().cloudRelayUrl,
-      session: current
-    });
+  const loginId = useRef<string | undefined>(undefined);
+  const applyCloud = useCallback((seq: number, status: CloudSessionStatus) => {
     if (seq !== bootSeq.current) return;
-    if (!status.linked) clearCloudSession();
-    setSession(status.linked ? current : null);
-    setPhase(status.linked ? "authenticated" : "login");
+    if (!status.sessionId || (status.linked && (!status.cloudUrl || !status.user || status.userId !== status.user.id))) {
+      throw new Error("本机引擎未返回有效的云账号身份，请更新桌面端后重试");
+    }
+    forgetLegacyCloudCache();
+    const changed = loginId.current !== status.sessionId;
+    loginId.current = status.sessionId;
+    const account = status.linked && status.user
+      ? { user: status.user, cloudUrl: status.cloudUrl, sessionId: status.sessionId } : null;
+    setSession(account);
+    setPhase(account ? "authenticated" : "login");
+    setError(status.state === "expired" ? "云账号已失效，请重新登录" : null);
+    if (changed) notifyCloudChanged();
   }, []);
 
-  /**
-   * 启动引导：以本机引擎的会话为准。
-   * 引擎负责 refreshToken 旋转续期，桌面端本地缓存可能是旧 token，
-   * 若无条件回灌会把引擎已旋转的会话覆盖成失效凭证（云端判定重放后全端下线）。
-   */
   const syncCloud = useCallback(async (seq: number) => {
-    const engine = await daemonRpc.request<{ linked: boolean; userId?: string; cloudUrl?: string }>("cloud.status");
-    if (seq !== bootSeq.current) return;
-    const saved = loadCloudSession();
-    const expectedBase = loadPrefs().cloudRelayUrl.trim().replace(/\/+$/, "");
-    const engineBase = (engine.cloudUrl ?? "").trim().replace(/\/+$/, "");
-    if (engine.linked && saved && engine.userId === saved.user.id && engineBase === expectedBase) {
-      setSession(saved);
-      setPhase("authenticated");
-      return;
-    }
-    if (!engine.linked && !saved) {
-      setSession(null);
-      setPhase("login");
-      return;
-    }
-    // 引擎没有会话或与当前桌面账号/中继不一致 → 同步本地会话；本地无缓存 → 清掉引擎会话重新登录
-    await pushCloud(seq);
-  }, [pushCloud]);
+    const status = await daemonRpc.request<CloudSessionStatus>("cloud.status");
+    applyCloud(seq, status);
+  }, [applyCloud]);
+
+  const replaceCloud = useCallback(async (cloudUrl: string, next: CloudSession | null) => {
+    const seq = ++bootSeq.current;
+    if (!loginId.current) throw new Error("请等待本机引擎连接完成");
+    const status = await daemonRpc.request<CloudSessionStatus>("cloud.session", {
+      cloudUrl, session: next, expectedSessionId: loginId.current
+    });
+    applyCloud(seq, status);
+  }, [applyCloud]);
 
   const bootstrap = useCallback(async () => {
     const seq = ++bootSeq.current;
@@ -172,17 +159,17 @@ export function useDesktopAuth() {
       }
     });
 
-    // 登录 / 登出 / 会话失效（设置页、浏览器授权完成）统一广播：据此同步给本机引擎
-    const onCloudChanged = () => {
-      setSession(loadCloudSession());
-      if (daemonRpc.getState() !== "open") return;
+    // This event carries no user data. Always re-read the current identity.
+    const unsubscribeCloud = daemonRpc.onEvent(event => {
+      if (event.type !== "cloud.changed" || daemonRpc.getState() !== "open") return;
       const seq = ++bootSeq.current;
-      void pushCloud(seq).catch((err) => {
+      void syncCloud(seq).catch(err => {
         if (seq !== bootSeq.current) return;
+        setSession(null);
         setError(friendlyAuthError(err));
+        setPhase("offline");
       });
-    };
-    window.addEventListener("myagent:cloud-changed", onCloudChanged);
+    });
 
     // 订阅前可能已经连上或已失败（StrictMode 二次挂载 / 热更新）
     const current = daemonRpc.getDetail();
@@ -192,10 +179,11 @@ export function useDesktopAuth() {
 
     return () => {
       unsubscribe();
-      window.removeEventListener("myagent:cloud-changed", onCloudChanged);
+      unsubscribeCloud();
+      bootSeq.current++;
       clearOfflineTimer();
     };
-  }, [bootstrap, syncCloud, pushCloud]);
+  }, [bootstrap, syncCloud]);
 
   /** 本机引擎已设访问密码时的解锁（auth.login 签发本机会话 Token） */
   const unlock = useCallback(async (password: string) => {
@@ -216,19 +204,14 @@ export function useDesktopAuth() {
   const logout = useCallback(async () => {
     setBusy(true);
     try {
-      const current = loadCloudSession();
-      if (current) {
-        await cloudLogout(loadPrefs().cloudRelayUrl, current).catch(() => undefined);
-      }
-      await daemonRpc.request("cloud.session", { cloudUrl: loadPrefs().cloudRelayUrl, session: null }).catch(() => undefined);
+      await replaceCloud("", null);
+    } catch (err) {
+      setError(friendlyAuthError(err));
+      await bootstrap();
     } finally {
-      setSession(null);
-      setError(null);
-      setPhase("login");
-      notifyCloudChanged();
       setBusy(false);
     }
-  }, []);
+  }, [replaceCloud, bootstrap]);
 
   const retryConnect = useCallback(() => {
     setPhase("connecting");
@@ -255,11 +238,12 @@ export function useDesktopAuth() {
     setError(null);
     setBrowserError(null);
     setBrowserWaiting("starting");
+    const base = loadPrefs().cloudRelayUrl;
+    const expected = loginId.current;
     try {
-      const session = await runBrowserLogin(loadPrefs().cloudRelayUrl, provider, flow.signal, setBrowserWaiting);
-      if (flow.signal.aborted || !session) return;
-      saveCloudSession(session);
-      notifyCloudChanged();
+      const session = await runBrowserLogin(base, provider, flow.signal, setBrowserWaiting);
+      if (flow.signal.aborted || !session || expected !== loginId.current) return;
+      await replaceCloud(base, session);
     } catch (err) {
       if (!flow.signal.aborted) setBrowserError(err instanceof Error ? err.message : "登录失败，请重试");
     } finally {
@@ -268,7 +252,7 @@ export function useDesktopAuth() {
         setBrowserWaiting(null);
       }
     }
-  }, []);
+  }, [replaceCloud]);
 
   const cancelBrowserLogin = useCallback(() => {
     browserFlowRef.current?.abort();
@@ -277,13 +261,12 @@ export function useDesktopAuth() {
   }, []);
 
   /** 桌面端内邮箱 / 手机号验证码登录成功：取消未完成浏览器轮询并同步给本机引擎 */
-  const completeCodeLogin = useCallback((nextSession: CloudSession) => {
+  const completeCodeLogin = useCallback(async (nextSession: CloudSession, base: string) => {
     cancelBrowserLogin();
     setBrowserError(null);
     setError(null);
-    saveCloudSession(nextSession);
-    notifyCloudChanged();
-  }, [cancelBrowserLogin]);
+    await replaceCloud(base, nextSession);
+  }, [cancelBrowserLogin, replaceCloud]);
 
   return {
     phase,

@@ -10,7 +10,7 @@ vi.mock("../db/sqlite.js", () => ({ daemonDb: {
 } }));
 vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { taskModels: () => [], routableModels: () => [] } }));
 vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ models: { hiddenIds: [] } }) } }));
-vi.mock("../system/cloud-session.js", () => ({ cloudSession: { status: () => ({ cloudUrl: "https://relay.invalid", userId: "test" }), getCloudUrl: () => "https://relay.invalid", getAccessToken: async () => "fixture" } }));
+vi.mock("../system/cloud-session.js", () => ({ cloudSession: { status: () => ({ linked: true, cloudUrl: "https://relay.invalid", userId: "test" }), getCloudUrl: () => "https://relay.invalid", getAccessToken: async () => "fixture" } }));
 import { ModelPoolGateway, modelPool } from "./gateway.js";
 import { analyzeImages } from "./vision.js";
 vi.mock("../system/attachments.js", () => ({ attachmentDataURL: () => "data:image/png;base64,AQID" }));

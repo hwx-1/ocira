@@ -27,7 +27,8 @@ export async function executeSubagent(models: AgentModels, swarm: EphemeralAgent
     selection: modelSelection,
     tools: controls.getStepTools,
     allowWrite: controls.cliWritable,
-    limits: { maxSteps, maxSegments: maxSteps * 4 },
+    expectation: { workspaceWrite: Boolean(boardTask.writePaths?.length) },
+    limits: { maxSteps, maxSegments: Math.max(maxSteps * 2, 32) },
     followUp: {
       pending: () => swarm.hasSteerInput(boardTask.id),
       take() {

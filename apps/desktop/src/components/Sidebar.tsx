@@ -1,21 +1,21 @@
 import "../styles/compact-sidebar.css";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import "../styles/sidebar.css";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Popover } from "radix-ui";
+import { SidebarProject } from "./SidebarProject";
 import { bindingOf, formatKeys, subscribeShortcuts } from "../lib/shortcuts";
 import { OciraMark } from "./OciraMark";
 import { BotAvatar } from "./BotAvatar";
 import { BOT_AVATAR_MOTION_BUDGET } from "../lib/bot-avatar-state";
 import {
-  Archive, CheckCheck, Search, ChevronsUpDown, PanelsTopLeft, Settings2,
+  CheckCheck, Search, PanelsTopLeft, Settings2,
   Bot,
   Brain,
   ChevronDown,
   ChevronRight,
   ChevronUp,
-  CirclePlus,
   Cpu,
   CircleUserRound,
-  Folder,
-  FolderArchive,
   FolderPlus,
   GitBranch,
   LayoutGrid,
@@ -28,21 +28,22 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  ShieldAlert,
   UsersRound,
   SquarePen,
   Upload,
-  Users,
-  X
+  Users
 } from "lucide-react";
-import { displayTaskTitle, type BotInfo } from "@myagent/protocol-sdk";
+import type { BotInfo } from "@myagent/protocol-sdk";
 import type { ConnectionState } from "../lib/daemon-rpc";
 import { t, useI18n } from "../lib/i18n";
-import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
-import { sortTasksByActivity, taskActivityTime } from "../lib/task-activity";
+import type { ApprovalItem, ProjectInfo, TaskSummary } from "../lib/workspace-types";
+import { sortTasksByActivity } from "../lib/task-activity";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import type { SectionId } from "./settings/registry";
 
 interface SidebarProps {
+  navigationRef?: React.Ref<HTMLDivElement>;
   tasks: TaskSummary[];
   approvals: ApprovalItem[];
   projects: ProjectInfo[];
@@ -67,8 +68,8 @@ interface SidebarProps {
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
   onOpenSettings: (section?: SectionId) => void;
-  onAddProject: (path: string, name?: string) => Promise<unknown>;
-  onRemoveProject: (path: string) => Promise<unknown>;
+  onAddProject: (path: string, name?: string) => Promise<ProjectInfo>;
+  onRequestRemoveProject: (project: ProjectInfo) => void;
   onOpenProjectArchive?: (path: string) => void;
   compact: boolean;
   onToggleCompact: () => void;
@@ -119,7 +120,7 @@ function NavButton({
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {shortcut && <kbd className="text-[11px] text-fg-faint">{shortcut}</kbd>}
       {badge ? (
-        <span className="oc-count" title={`${badge} 项群聊决策待处理`}>
+        <span className="oc-count" title={t("nav.pendingGroups", { count: badge })}>
           {badge}
         </span>
       ) : null}
@@ -132,7 +133,7 @@ export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, unreadTaskIds, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
     onOpenChat, onOpenGroups, onNewGroup, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
-    onOpenSettings, onAddProject, onRemoveProject, onOpenProjectArchive, chatActive, groupsActive, settingsActive,
+    onOpenSettings, onAddProject, onRequestRemoveProject, onOpenProjectArchive, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   // 订阅语言切换（导航文案走 i18n）
@@ -142,6 +143,10 @@ export function Sidebar(props: SidebarProps) {
   const shortcuts = React.useSyncExternalStore(subscribeShortcuts, () =>
     ["app.newTask", "app.search", "app.sidebar"].map(bindingOf).join("|"), () => "||");
   const [newTaskKey, searchKey, sidebarKey] = shortcuts.split("|").map(key => key && formatKeys(key));
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  useEffect(() => { if (groupRail) setNavigationOpen(false); }, [groupRail]);
+  const projectList = useRef<HTMLDivElement>(null);
+  const [reveal, setReveal] = useState<ProjectInfo | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectSaving, setProjectSaving] = useState(false);
@@ -186,9 +191,28 @@ export function Sidebar(props: SidebarProps) {
     return [...map.entries()].map(([path, list]) => [path, sortTasksByActivity(list)] as const);
   }, [tasks, projects]);
 
-  const registeredPaths = useMemo(() => new Set(projects.map((p) => p.path)), [projects]);
-  /** 项目展示名可在添加弹窗里自定义；未登记路径（仅有任务）回落到目录名 */
-  const projectNames = useMemo(() => new Map(projects.map((p) => [p.path, p.name])), [projects]);
+  const registered = useMemo(() => new Map(projects.map(p => [p.path, p])), [projects]);
+  const firstHistory = groups.findIndex(([path]) => !registered.has(path));
+  const selectedPath = selectedId ? tasks.find(task => task.id === selectedId)?.workspacePath : undefined;
+  // A search result or a newly registered folder may be below a long, collapsed list.
+  const expandProject = React.useCallback((path: string) => {
+    setCollapsed(prev => {
+      if (!prev.has(path)) return prev;
+      const next = new Set(prev);
+      next.delete(path);
+      return next;
+    });
+  }, []);
+  useLayoutEffect(() => {
+    if (selectedPath) expandProject(selectedPath);
+  }, [selectedPath, selectedId, expandProject]);
+  useLayoutEffect(() => {
+    if (!reveal) return;
+    const section = Array.from(projectList.current?.querySelectorAll<HTMLElement>("[data-project-path]") ?? [])
+      .find(node => node.dataset.projectPath === reveal.path);
+    section?.querySelector("button")?.scrollIntoView({ block: "nearest" });
+    setReveal(null);
+  }, [reveal]);
 
   const approvalTaskIds = useMemo(() => new Set(approvals.map((a) => a.taskId)), [approvals]);
 
@@ -209,7 +233,9 @@ export function Sidebar(props: SidebarProps) {
   const confirmProject = async ({ path, name }: { path: string; name: string }) => {
     setProjectSaving(true);
     try {
-      await onAddProject(path, name);
+      const info = await onAddProject(path, name);
+      expandProject(info.path);
+      setReveal(info);
       setProjectDialogOpen(false);
     } finally {
       setProjectSaving(false);
@@ -239,15 +265,33 @@ export function Sidebar(props: SidebarProps) {
     return t.status === "completed" ? <CheckCheck size={13} className="text-fg-faint" /> : null;
   };
 
+  const destinations = (
+    <nav className="oc-destinations" aria-label={t("nav.menu")} onClick={event => {
+      if ((event.target as Element).closest("button")) setNavigationOpen(false);
+    }}>
+      <NavButton icon={<SquarePen size={16} />} label={t("nav.newTask")} shortcut={groupRail ? undefined : newTaskKey}
+        active={props.activePage === "tasks" && !selectedId} onClick={() => onNewThread()} />
+      <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
+      <NavButton icon={<Users size={15} />} label={t("nav.groups")} badge={groupRail ? 0 : props.pendingGroups} active={groupsActive} onClick={onOpenGroups} />
+      <NavButton icon={<UsersRound size={15} />} label={t("nav.experts")} active={props.activePage === "experts" || props.activePage === "bots"} onClick={onOpenExperts} />
+      <NavButton icon={<PanelsTopLeft size={16} />} label={t("nav.workspace")} active={props.activePage === "workspace"} onClick={props.onWorkspace} />
+      <NavButton icon={<Cpu size={15} />} label={t("nav.models")} active={props.activePage === "models"} onClick={onOpenModels} />
+      <NavButton icon={<Package size={15} />} label={t("nav.plugins")} active={props.activePage === "plugins"} onClick={onOpenPlugins} />
+      <NavButton icon={<Brain size={15} />} label={t("nav.memory")} active={props.activePage === "memory"} onClick={onOpenMemory} />
+    </nav>
+  );
+
   return (
     <aside
       className={`oc-sidebar flex h-full shrink-0 flex-col bg-sidebar px-3 pb-3 select-none ${groupRail
-        ? "gc-app-rail w-[62px]" : "w-[var(--sidebar-w)]"}`}
+        ? "gc-app-rail w-[56px]" : "w-[var(--sidebar-w)]"}`}
       // macOS 悬浮标题栏：红绿灯浮在侧栏左上角，顶部留出安全高度；空白处按住可拖动窗口
       data-titlebar-inset="sidebar"
       data-tauri-drag-region
     >
       <div className="oc-sidebar-tools" data-tauri-drag-region>
+        {!groupRail && <button type="button" className="oc-button oc-button--icon" aria-label={t("nav.newTask")}
+          title={t("nav.newTask") + " " + newTaskKey} onClick={() => onNewThread()}><SquarePen size={16} /></button>}
         <button type="button" className="oc-button oc-button--icon" aria-label={t("shortcuts.app.search")}
           title={t("shortcuts.app.search") + " " + searchKey} onClick={props.onSearch}><Search size={16} /></button>
         <button type="button" className="oc-button oc-button--icon" aria-expanded={!groupRail}
@@ -255,20 +299,28 @@ export function Sidebar(props: SidebarProps) {
           {groupRail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
         </button>
       </div>
-      {!groupRail && <button type="button" className="oc-brand" title={t("nav.profile")} onClick={() => onOpenSettings("account")}>
-        <OciraMark /><ChevronsUpDown size={15} className="ml-auto text-fg-muted" />
-      </button>}
-      <nav className="oc-destinations">
-        <NavButton icon={<SquarePen size={16} />} label={t("nav.newTask")} shortcut={groupRail ? undefined : newTaskKey}
-          active={props.activePage === "tasks" && !selectedId} onClick={() => onNewThread()} />
-        <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
-        <NavButton icon={<Users size={15} />} label={t("nav.groups")} badge={groupRail ? 0 : props.pendingGroups} active={groupsActive} onClick={onOpenGroups} />
-        <NavButton icon={<UsersRound size={15} />} label={t("nav.experts")} active={props.activePage === "experts" || props.activePage === "bots"} onClick={onOpenExperts} />
-        <NavButton icon={<PanelsTopLeft size={16} />} label={t("nav.workspace")} active={props.activePage === "workspace"} onClick={props.onWorkspace} />
-        <NavButton icon={<Cpu size={15} />} label={t("nav.models")} active={props.activePage === "models"} onClick={onOpenModels} />
-        <NavButton icon={<Package size={15} />} label={t("nav.plugins")} active={props.activePage === "plugins"} onClick={onOpenPlugins} />
-        <NavButton icon={<Brain size={15} />} label={t("nav.memory")} active={props.activePage === "memory"} onClick={onOpenMemory} />
-      </nav>
+      {groupRail ? destinations : (
+        <div className="shrink-0" ref={props.navigationRef}>
+          <Popover.Root open={navigationOpen} onOpenChange={setNavigationOpen}>
+            <Popover.Anchor asChild>
+              <div className="oc-brand-row">
+                <button type="button" className="oc-brand" title={t("nav.profile")} onClick={() => onOpenSettings("account")}>
+                  <OciraMark />
+                </button>
+                <Popover.Trigger className="oc-navigation-trigger" aria-label={t("nav.menu")} title={t("nav.menu")}>
+                  <LayoutGrid size={15} />{t("nav.menu")}<ChevronDown size={13} />
+                  {props.pendingGroups > 0 && <span className="oc-count"
+                    title={t("nav.pendingGroups", { count: props.pendingGroups })}>{props.pendingGroups}</span>}
+                </Popover.Trigger>
+              </div>
+            </Popover.Anchor>
+            <Popover.Content className="oc-popover oc-navigation-drawer" aria-label={t("nav.menu")}
+              side="bottom" align="start" sideOffset={4} collisionPadding={8}>
+              {destinations}
+            </Popover.Content>
+          </Popover.Root>
+        </div>
+      )}
 
       {groupRail ? <div className="mt-auto">
         <NavButton icon={<Bot size={16} />} label={isEn ? "Manage Bots" : "管理全部 Bots"} onClick={onOpenBots} />
@@ -278,6 +330,50 @@ export function Sidebar(props: SidebarProps) {
           <span className={`absolute right-0 bottom-0 size-2 rounded-full border border-surface ${connState === "open" ? "bg-green" : "bg-red"}`} />
         </span>} label={t("nav.profile") + " · " + (connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline"))} onClick={() => onOpenSettings("account")} />
       </div> : <>
+      {/* V2 主动作按钮：新建任务（品牌珊瑚橙） */}
+      <button
+        type="button"
+        className="oc-button oc-button--primary oc-new-task-cta mt-2.5 flex w-full items-center justify-between px-3 py-2 text-[12.5px] font-medium"
+        title={t("nav.newTask") + (newTaskKey ? " " + newTaskKey : "")}
+        onClick={() => onNewThread()}
+      >
+        <span className="flex items-center gap-2">
+          <Plus size={14} strokeWidth={2.2} aria-hidden />
+          <span>{t("nav.newTask")}</span>
+        </span>
+        {newTaskKey && <kbd className="font-code text-[10.5px] opacity-80">{newTaskKey}</kbd>}
+      </button>
+
+      {/* V2 待人工审批收件箱：高风险审批置顶可见，一键直达 */}
+      {approvals.length > 0 && (
+        <section className="oc-approval-inbox mt-2.5" aria-label={isEn ? "Pending approvals" : "待人工审批"}>
+          <div className="oc-approval-inbox-head">
+            <span className="flex items-center gap-1.5 font-semibold text-amber">
+              <ShieldAlert size={13} aria-hidden />
+              <span>{isEn ? "Pending approval" : "待人工审批"}</span>
+            </span>
+            <span className="oc-approval-inbox-badge">{approvals.length > 99 ? "99+" : approvals.length}</span>
+          </div>
+          <div className="mt-1.5 flex flex-col gap-1">
+            {approvals.slice(0, 2).map((item) => {
+              const targetTask = tasks.find((tk) => tk.id === item.taskId);
+              const preview = item.payload?.command || item.summary || targetTask?.title || targetTask?.prompt || item.taskId;
+              return (
+                <button
+                  key={item.approvalId}
+                  type="button"
+                  onClick={() => onSelect(item.taskId)}
+                  className="oc-approval-inbox-item"
+                  title={preview}
+                >
+                  <span className="min-w-0 flex-1 truncate font-code text-[11px]">{preview}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Orca 风格 Bots 分组 + 右侧「+」快捷创建菜单 */}
       <div className="oc-bot-list">
         <div className="relative mb-1 flex items-center justify-between px-2 text-xs text-fg-faint" ref={botMenuRef}>
@@ -435,127 +531,22 @@ export function Sidebar(props: SidebarProps) {
         </button>
       </div>
 
-      <div className="oc-projects min-h-0 flex-1 overflow-y-auto">
-        {groups.length === 0 && (
-          <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
-            还没有项目。点击上方 + 选择本机项目目录，或直接发文字派发第一个任务。
-          </div>
-        )}
-        {groups.map(([path, list]) => {
-          const isCollapsed = collapsed.has(path);
-          // 多根工作区：组内任务带附加目录时在组头提示数量
-          const extraCount = list.reduce((max, task) => Math.max(max, task.extraRoots?.length ?? 0), 0);
-          return (
-            <div key={path}>
-              <div className="group flex items-center">
-                <button
-                  type="button"
-                  className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-xs text-fg-muted hover:bg-hover"
-                  onClick={() => toggleGroup(path)}
-                  title={path}
-                >
-                  {isCollapsed ? <ChevronRight size={13} className="shrink-0" /> : <ChevronDown size={13} className="shrink-0" />}
-                  <Folder size={14} className="shrink-0" />
-                  <span className="min-w-0 truncate">{projectNames.get(path) || baseName(path)}</span>
-                  {extraCount > 0 && (
-                    <span
-                      className="shrink-0 rounded-full bg-hover px-1 text-[10.5px] text-fg-faint"
-                      title={`含 ${extraCount} 个附加目录`}
-                    >
-                      +{extraCount}
-                    </span>
-                  )}
-                </button>
-                {props.onProjectActivity && projectNames.has(path) && (
-                  <button type="button" className="oc-project-activity order-last flex h-6 shrink-0 items-center gap-1 rounded-md px-1 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
-                    title="查看项目私聊、群聊和任务" aria-label={`项目会话 (${projectNames.get(path) || baseName(path)})`}
-                    onClick={() => props.onProjectActivity?.(path)}>
-                    <MessageSquare size={12} />会话
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
-                  title={t("nav.newTask")}
-                  aria-label={`${t("nav.newTask")} (${projectNames.get(path) || baseName(path)})`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCollapsed((prev) => {
-                      if (!prev.has(path)) return prev;
-                      const next = new Set(prev);
-                      next.delete(path);
-                      return next;
-                    });
-                    onNewThread(path);
-                  }}
-                >
-                  <CirclePlus size={13} />
-                </button>
-                {registeredPaths.has(path) && onOpenProjectArchive && (
-                  <button type="button"
-                    className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
-                    title={t("projectArchive.title")}
-                    aria-label={t("projectArchive.openProject", { project: projectNames.get(path) || baseName(path) })}
-                    onClick={() => onOpenProjectArchive(path)}>
-                    <FolderArchive size={13} aria-hidden />
-                  </button>
-                )}
-                {registeredPaths.has(path) && (
-                  <button
-                    type="button"
-                    className="mr-1 flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
-                    title="移除项目注册（不删除文件与任务）"
-                    onClick={() => void onRemoveProject(path)}
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </div>
-              {!isCollapsed && list.length === 0 && (
-                <div className="py-0.5 pr-3 pl-8 text-xs text-fg-faint">暂无任务</div>
-              )}
-              {!isCollapsed &&
-                list.map((task) => (
-                  <div key={task.id} className="group relative flex items-center">
-                    <button
-                      type="button"
-                      className={`flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs ${
-                        onArchiveTask ? "group-hover:pr-7" : ""
-                      } ${
-                        task.id === selectedId ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
-                      }`}
-                      aria-current={task.id === selectedId ? "page" : undefined}
-                      onClick={() => onSelect(task.id)}
-                      title={
-                        task.isolation === "worktree" && task.branchName
-                          ? `${task.prompt || displayTaskTitle(task)}\n分支: ${task.branchName}`
-                          : task.prompt || displayTaskTitle(task)
-                      }
-                    >
-                      <span className="flex w-3 shrink-0 items-center justify-center">{renderStatus(task)}</span>
-                      <span className="min-w-0 flex-1 truncate">{displayTaskTitle(task)}</span>
-                      <span className="shrink-0 text-[11px] text-fg-faint group-hover:hidden">
-                        {relativeTime(taskActivityTime(task))}
-                      </span>
-                    </button>
-                    {onArchiveTask && (
-                      <button
-                        type="button"
-                        className="absolute right-1 hidden h-5 w-5 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg group-hover:flex"
-                        title={t("archived.archiveTask")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onArchiveTask(task.id);
-                        }}
-                      >
-                        <Archive size={11} />
-                      </button>
-                    )}
-                  </div>
-                ))}
-            </div>
-          );
-        })}
+      <div ref={projectList} className="oc-projects min-h-0 flex-1 overflow-y-auto">
+        {!projects.length && <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
+          {t("projectSidebar.empty")}
+        </div>}
+        {groups.map(([path, list], index) => (
+          <React.Fragment key={path}>
+            {index === firstHistory && <div className="oc-history-title">{t("projectSidebar.history")}</div>}
+            <SidebarProject path={path} project={registered.get(path)} tasks={list} selectedId={selectedId}
+              collapsed={collapsed.has(path)} onToggle={() => toggleGroup(path)}
+              onNewThread={onNewThread} onSelect={onSelect} onArchiveTask={onArchiveTask}
+              onProjectActivity={props.onProjectActivity} onOpenProjectArchive={onOpenProjectArchive}
+              onRequestRemoveProject={onRequestRemoveProject} renderStatus={renderStatus}
+              needsAttention={task => approvalTaskIds.has(task.id) || !!unreadTaskIds?.has(task.id)
+                || task.status === "running" || task.status === "queued" || task.status === "waiting_input"} />
+          </React.Fragment>
+        ))}
       </div>
 
       <div className="oc-sidebar-footer">

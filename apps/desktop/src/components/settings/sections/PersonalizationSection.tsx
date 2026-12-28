@@ -106,6 +106,17 @@ export function PersonalizationSection() {
             onChange={(memoryAutoGenerate) => void updateMemorySetting({ memoryAutoGenerate })}
           />
         </Row>
+        {memoryManager?.policy?.semantic && <Row label={t("personalization.memorySemantic")}
+          desc={t(memoryManager.policy.semantic === "unavailable"
+            ? "personalization.memorySemanticUnavailable" : memoryManager.policy.semantic === "building"
+              ? "personalization.memorySemanticBuilding" : "personalization.memorySemanticDesc")}>
+          <Switch
+            label={t("personalization.memorySemantic")}
+            checked={personalization.memorySemanticSearch}
+            disabled={!connected || daemon.loading || memorySettingSaving || !personalization.memoryEnabled}
+            onChange={(memorySemanticSearch) => void updateMemorySetting({ memorySemanticSearch })}
+          />
+        </Row>}
         {settingError && <p className="m-0 text-xs text-red" role="alert">{settingError}</p>}
         <details className="my-2 text-xs text-fg-muted">
           <summary className="cursor-pointer py-1 font-medium text-fg">{t("memory.howCapture")}</summary>

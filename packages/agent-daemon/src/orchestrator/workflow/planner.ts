@@ -1,15 +1,15 @@
-import { DEFAULT_GENERAL_EXPERT_ID, DagExecutionPlanSchema } from "@myagent/protocol-sdk";
+import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
+import { planContract, plannerResponse, planningBoundary, planningInput } from "./plan-contract.js";
 import type { RetryListener } from "../../model-pool/model-retry.js";
 import type { ContextSource } from "../../context/sources.js";
 import {
-  EXECUTION_GUIDE,
+  analyzeTurnIntent,
+  decideOrchestration,
   INTERACTIVE_CLARIFICATION_CONSTRAINT,
-  isDirectTask,
   resolveTurnIntent,
   type TaskTurnIntent
 } from "../prompt-intent.js";
 import type { TaskModelSelection } from "../agent/contracts.js";
-import { NO_DELEGATION } from "../tool-policy.js";
 import type { DagEngineHooks } from "./contracts.js";
 import type { WorkflowServices } from "./services.js";
 import { describeRoots, GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
@@ -78,33 +78,63 @@ export async function planDag(
     };
   }
 
-  // Route on the current user instruction, not injected code, memory or old turns.
-  // Reuse the existing single-owner executor; approval, tool and evidence checks
-  // remain downstream of planning, in both modes.
+  // Codex-aligned default orchestration:
+  // Route from the unified intent engine on the sanitized current user instruction.
+  // Default Auto mode runs an end-to-end single loop (with dynamic swarm spawning
+  // when needed) instead of calling a blind upfront DAG planner before reading code.
   const taskRecord = host.services.tasks.getTask(taskId);
-  const orchestratorMode = (process.env.MYAGENT_ORCHESTRATOR_MODE ?? "").trim().toLowerCase();
-  const rawPrompt = host.services.tasks.getTaskRound?.(taskId, round)?.rawPrompt ?? userPrompt;
-  const direct = (!orchestratorMode || orchestratorMode === "auto") &&
-    !taskRecord?.untrustedEvent && !taskRecord?.groupId && extraRoots.length === 0 &&
-    !userPrompt.includes("【用户通过 / 显式召唤的 Skill") &&
-    isDirectTask(rawPrompt, intent);
-  // When the user explicitly asks to delegate, the live coordinator already
-  // owns decomposition. In Auto, skip a second model-generated DAG before
-  // the same agent.create / publish sequence. Explicit DAG and approvals win.
-  const nativeDelegation = (!orchestratorMode || orchestratorMode === "auto")
-    && !taskRecord?.untrustedEvent && !taskRecord?.groupId && !taskRecord?.workerId
-    && !taskRecord?.parentTaskId && !taskRecord?.botId && !host.hooks.getRunContract?.(taskId)
-    && !userPrompt.includes("【用户通过 / 显式召唤的 Skill")
-    && !/^(?:如何|怎么|为什么|请问|how\b|why\b|what\b)/iu.test(rawPrompt.trim())
-    && !NO_DELEGATION.test(rawPrompt)
-    && /(?:并行分工|多智能体协作|(?:派发|交给|分配给|启动|创建|调用).{0,18}(?:子智能体|子\s*agent)|\b(?:delegate|spawn subagents)\b)/iu.test(rawPrompt);
-  const needsStructuredDag = Boolean(taskRecord?.requirePlanApproval) || (orchestratorMode !== "single" && !direct && !nativeDelegation);
-  if (!needsStructuredDag) {
-    const autoExperts = typeof host.services.experts.listAutoRoutableExperts === "function"
-      ? host.services.experts.listAutoRoutableExperts()
-      : host.services.experts.listExperts().filter((expert) => expert.invocationMode === "auto");
-    const topMatch = autoExperts.length > 0 ? host.services.rankExperts(autoExperts, rawPrompt, 1)[0] : undefined;
-    const selectedExpertId = !nativeDelegation && topMatch && topMatch.score > 0 ? topMatch.expert.id : DEFAULT_GENERAL_EXPERT_ID;
+  const roundRecord = host.services.tasks.getTaskRound?.(taskId, round);
+  const rawPrompt = roundRecord?.rawPrompt ?? userPrompt;
+  const autoExperts = typeof host.services.experts.listAutoRoutableExperts === "function"
+    ? host.services.experts.listAutoRoutableExperts()
+    : host.services.experts.listExperts().filter((expert) => expert.invocationMode === "auto");
+
+  const analysis = analyzeTurnIntent({
+    prompt: rawPrompt,
+    skillBlock: round === 1 ? userPrompt : "",
+    mode: roundRecord?.turnMode,
+    orchestration: {
+      orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
+      requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
+      untrustedEvent: Boolean(taskRecord?.untrustedEvent),
+      groupId: taskRecord?.groupId,
+      workerId: taskRecord?.workerId,
+      parentTaskId: taskRecord?.parentTaskId,
+      botId: taskRecord?.botId,
+      forcedExpertId,
+      hasRunContract: Boolean(host.hooks.getRunContract?.(taskId)),
+      extraRootsCount: extraRoots.length,
+      autoExpertsCount: autoExperts.length,
+      disableDocumentOutput: roundRecord?.disableDocumentOutput
+    }
+  });
+  const decision = decideOrchestration(
+    rawPrompt,
+    intent,
+    analysis.mode,
+    analysis.constraints,
+    {
+      orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
+      requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
+      untrustedEvent: Boolean(taskRecord?.untrustedEvent),
+      groupId: taskRecord?.groupId,
+      workerId: taskRecord?.workerId,
+      parentTaskId: taskRecord?.parentTaskId,
+      botId: taskRecord?.botId,
+      forcedExpertId,
+      hasRunContract: Boolean(host.hooks.getRunContract?.(taskId)),
+      extraRootsCount: extraRoots.length,
+      autoExpertsCount: autoExperts.length,
+      disableDocumentOutput: roundRecord?.disableDocumentOutput
+    },
+    round === 1 ? userPrompt : ""
+  );
+
+  if (decision.strategy !== "structured_dag") {
+    const topMatch = decision.strategy !== "native_swarm" && autoExperts.length > 0
+      ? host.services.rankExperts(autoExperts, rawPrompt, 1)[0]
+      : undefined;
+    const selectedExpertId = topMatch && topMatch.score > 0 ? topMatch.expert.id : DEFAULT_GENERAL_EXPERT_ID;
     const title = intent === "edit" ? "分析需求并完成修改与验证" : "处理当前任务";
     const goalSummary = intent === "edit" ? "核实代码现状、落实修改并运行验证" : "围绕用户目标直接分析并处理任务";
     return {
@@ -122,13 +152,8 @@ export async function planDag(
     };
   }
 
-  const autoExperts = typeof host.services.experts.listAutoRoutableExperts === "function"
-    ? host.services.experts.listAutoRoutableExperts()
-    : host.services.experts.listExperts().filter((expert) => expert.invocationMode === "auto");
-
   onStructuredPlan?.();
   const plannerDirectives = [
-    EXECUTION_GUIDE,
     "节点 id 按 step_1、step_2 顺序编号，dependsOn 引用对应编号。",
     "仅在并行拆分子任务时为互不重叠的写节点声明 writePaths（主项目相对路径）；单步节点、需要运行终端命令的节点、以及 isVerificationStep=true 的验证节点必须省略 writePaths（严禁填 []）。",
     intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
@@ -203,12 +228,12 @@ ${expertsCatalogText}
     source: modelSelection?.source,
     abortSignal,
     onRetry,
-    schema: DagExecutionPlanSchema,
+    schema: plannerResponse,
+    contract: planContract,
     ...(groupHandoff ? { groupHandoff } : {}),
-    system: [plannerSystem, groupBotPrompt].filter(Boolean).join("\n\n"),
+    system: [plannerSystem, groupBotPrompt, planningBoundary].filter(Boolean).join("\n\n"),
     contextSources: memoryContext,
-    prompt: [describeRoots(workspaceRoot, extraRoots), host.hooks.getResumeContext?.(taskId, round),
-      "用户需求: " + userPrompt].filter(Boolean).join("\n")
+    prompt: planningInput(userPrompt, describeRoots(workspaceRoot, extraRoots), host.hooks.getResumeContext?.(taskId, round))
   });
 
   return plan;

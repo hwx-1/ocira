@@ -1,3 +1,4 @@
+import { captureGlobalMemory } from "./memory-access.js";
 import { daemonDb } from "../db/sqlite.js";
 import { engineSettings } from "./settings.js";
 import type { MemoryContextVisibility } from "../memory/types.js";
@@ -16,7 +17,12 @@ export function selectMemoryContext(projectPath?: string, botId?: string, query?
 }
 
 export function buildScopedMemorySources(projectPath?: string, botId?: string, query?: string, visibility?: MemoryContextVisibility) {
-  return memorySources(selectMemory(reader, projectPath, botId, query, visibility));
+  const authorized = captureGlobalMemory();
+  if (!authorized()) return [];
+  return memorySources(selectMemory(reader, projectPath, botId, query, visibility, "route"), ids => {
+    if (!authorized()) return;
+    return daemonDb.memory.currentRows(ids);
+  });
 }
 
 /** Existing chat / Bot callers still get the familiar single JSON history block. */

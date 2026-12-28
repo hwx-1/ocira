@@ -3,6 +3,14 @@ import { nativeConnectionDetail } from "./daemon-rpc";
 import { engineDiagnosticText } from "./engine-diagnostic";
 
 describe("native engine startup diagnosis", () => {
+  it("only displays a confirmed migration while the native child is starting", () => {
+    expect(nativeConnectionDetail({ state: "starting", memoryMigration: true }))
+      .toMatchObject({ state: "connecting", memoryMigration: true });
+    expect(nativeConnectionDetail({ state: "restarting", memoryMigration: true }).memoryMigration).toBe(true);
+    expect(nativeConnectionDetail({ state: "starting", memoryMigration: "true" }).memoryMigration).toBeUndefined();
+    expect(nativeConnectionDetail({ state: "failed", memoryMigration: true }).memoryMigration).toBeUndefined();
+    expect(nativeConnectionDetail({ state: "starting", alive: true, memoryMigration: true }).memoryMigration).toBeUndefined();
+  });
   it("separates permission errors, handshake timeout and process errors without guessing from prose", () => {
     expect(engineDiagnosticText("spawn_permission")?.next).toContain("不需要关闭安全保护");
     expect(engineDiagnosticText("handshake_timeout")?.next).toContain("还没进入模型或工具阶段");

@@ -22,7 +22,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
       title: "规划任务", status: "running", chunkKind: "status", outputChunk: "正在安排执行步骤…\n"
     });
   };
-  const { intent, taskRecord, roundRecord, retrieval, guidance: initialGuidance,
+  const { intent, analysis, taskRecord, roundRecord, retrieval, guidance: initialGuidance,
     publicHandoff, groupBotPrompt, groupHandoff } = loadWorkflowContext(host, input);
   let guidance = initialGuidance;
   // A durable Run already owns the graph and the exact host-validated boundary.
@@ -133,8 +133,8 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
   const allSystemTools = host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
   const maxConcurrent = Math.max(4, host.services.settings.get().execution.maxNodesPerTask * 2);
-  const policy = ToolPolicy.forRequest(retrieval.query, roundRecord?.groupStepKind === "analysis");
-  const turn = { userPrompt, intent, policy };
+  const policy = ToolPolicy.fromConstraints(analysis.constraints, roundRecord?.groupStepKind === "analysis");
+  const turn = { userPrompt, intent, analysis, policy };
   for (const node of nodeMap.values()) {
     if (node.writePaths) node.writePaths = preflightWriteScope(workspaceRoot, node.writePaths);
   }

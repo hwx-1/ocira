@@ -7,10 +7,9 @@ import { reviewWorktree } from "../../sandbox/git-worktree.js";
 import { beginAttempt } from "../../system/task-settlement.js";
 import { decideQueuedFollowUps } from "../../system/follow-up-queue.js";
 import { captureTaskMemories } from "../../system/memory-auto.js";
-import { explicitMemoryRevision, canContributeTaskMemory } from "../../system/thread-memory.js";
+import { captureContribution, explicitMemoryRevision, canContributeTaskMemory } from "../../system/thread-memory.js";
 import { runHooks } from "../../system/hooks.js";
 import { historySync } from "../../system/history-sync.js";
-import { engineSettings } from "../../system/settings.js";
 import { checkForTask, validateCheckTask } from "../../system/github-check.js";
 import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -72,6 +71,9 @@ export class TaskLifecycle {
       ? { ...options.remember, revision: explicitRevision } : undefined;
     this.tasks.state.activeTasks.set(taskId, { controller, attemptId, started: false, delegationOwner, guidanceOwner: options?.guidanceOwner,
       collaboratorOwner, localWorkspace, externalOutput,
+      canSettleMemory: options?.summaryOwner || options?.memoryCandidate
+        ? captureContribution({ kind: "task", id: taskId }) : undefined,
+      canSaveExplicit: acceptedMemory ? captureContribution({ kind: "task", id: taskId }, true) : undefined,
       summaryOwner: options?.summaryOwner, remember: acceptedMemory, memoryCandidate: options?.memoryCandidate });
     const bypassQueue = options?.bypassQueue === true;
     const willQueue = !bypassQueue && this.tasks.state.taskSemaphore.available <= 0;
@@ -193,6 +195,7 @@ export class TaskLifecycle {
     const replaced = instructionId != null && daemonDb.getWorkerInstruction(instructionId)?.state === "overridden";
     const receipt = this.tasks.receipts.recordOutcome(task, {
       status, attemptId: active?.attemptId, instructionId, commit: active?.preparationStarted,
+      fileBaseline: active?.fileBaseline,
       error: status === "failed" ? failureReason : undefined,
       failure: status === "failed" ? active?.failure : undefined,
       transcript: active?.transcript, checks: active?.verified, checkedRevision: active?.checkedRevision,
@@ -203,26 +206,26 @@ export class TaskLifecycle {
     this.host.keepAwake.release();
     if (status !== "waiting_input") {
       const outcome = receipt?.status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
-      this.tasks.queue.completeDistributedTask(taskId, outcome, active?.transcript?.content, failureReason);
+      this.tasks.queue.completeDistributedTask(taskId, outcome, receipt?.finalAnswer, receipt?.error ?? failureReason);
     }
-    if (receipt?.status === "completed" && active?.remember) {
+    if (receipt?.status === "completed" && !receipt.unverifiable && !receipt.continueNext && active?.remember && active.canSaveExplicit?.()) {
       const { round, text: rawUserMessage, revision } = active.remember;
       this.host.completeMemoryCapture(() => captureTaskMemories({ taskId, round, rawUserMessage, revision }));
     }
     const capture = active?.memoryCandidate;
     const summaryOwner = active?.summaryOwner;
-    if (receipt?.status === "completed" && !receipt.unverifiable && !receipt.continueNext && summaryOwner) {
+    if (receipt?.status === "completed" && !receipt.unverifiable && !receipt.continueNext && summaryOwner && active.canSettleMemory?.()) {
       this.host.completeMemoryCapture(() => {
         this.host.summaries?.attest({ kind: "task", id: taskId }, summaryOwner, task.round, active.attemptId);
         return 0;
       });
     }
     if (receipt?.status === "completed" && !receipt.unverifiable && !receipt.continueNext
-        && active?.verified?.some(check => check.status === "passed") && capture) {
+        && active?.verified?.some(check => check.status === "passed") && capture && active.canSettleMemory?.()) {
       this.host.completeMemoryCapture(() => this.host.memoryCandidatesForOwner().stage({
         owner: capture.owner, taskId, round: task.round, attemptId: active.attemptId,
         projectCreatedAt: capture.projectCreatedAt,
-        canContribute: () => engineSettings.get().personalization.memoryEnabled && capture.owner === namedAgentOwner()
+        canContribute: () => !!active.canSettleMemory?.() && capture.owner === namedAgentOwner()
           && historySync.canUseTask(taskId, task.createdAt) && canContributeTaskMemory(taskId, capture.revision)
       }));
     }

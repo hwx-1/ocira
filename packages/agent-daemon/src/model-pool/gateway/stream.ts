@@ -4,6 +4,7 @@ import { engineSettings } from "../../system/settings.js";
 import { type StreamWithFallbackParams, isProviderRoute, type ModelStream } from "./types.js";
 import type { ModelPoolState } from "./state.js";
 import { resolveCandidateEndpoints, forEffort } from "./routing.js";
+import { endpointEfforts, resolveAdvisoryEffort } from "../reasoning-effort.js";
 import { fallbackStream } from "./stream-fallback.js";
 import { providerStream } from "./provider-stream.js";
 import { localStream } from "./local-stream.js";
@@ -79,7 +80,15 @@ export function streamWithFallback(pool: ModelPoolState, params: StreamWithFallb
 
   const ep = candidates[0];
   if (!isProviderRoute(ep) && ep.providerType === "local-cli") return localStream(pool, ep, params);
-  params.onRoute?.({ endpointId: ep.endpointId, logicalModelId: ep.logicalModelId, toolEventsObservable: true });
+  const effectiveEffort = params.reasoningEffort && params.reasoningEffort !== "default"
+    ? params.reasoningEffort
+    : (!isProviderRoute(ep)
+      ? resolveAdvisoryEffort(endpointEfforts(ep, pool.cloudModels.get(ep.logicalModelId)), params.advisoryReasoningEffort)
+      : undefined);
+  const resolvedParams = effectiveEffort && effectiveEffort !== params.reasoningEffort
+    ? { ...params, reasoningEffort: effectiveEffort }
+    : params;
+  resolvedParams.onRoute?.({ endpointId: ep.endpointId, logicalModelId: ep.logicalModelId, toolEventsObservable: true });
   const startTime = Date.now();
-  return isProviderRoute(ep) ? providerStream(pool, ep, params, startTime) : sdkStream(pool, ep, params, startTime, hasTools);
+  return isProviderRoute(ep) ? providerStream(pool, ep, resolvedParams, startTime) : sdkStream(pool, ep, resolvedParams, startTime, hasTools);
 }

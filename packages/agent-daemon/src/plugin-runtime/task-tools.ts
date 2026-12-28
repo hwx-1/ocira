@@ -22,9 +22,9 @@ export function resolveTaskTools(options: {
   /** Provider 等 OpenAI 兼容模型要求把点替换为下划线；旧路径保持原名。 */
   normalizeModelNames?: boolean;
   includeSkills?: boolean;
-  /** Direct legacy tool lists require a live registration in this project.
-   * Bot tasks instead apply their additional role restrictions in the session. */
-  mcpScope?: "session" | "project";
+  /** With a live session all MCP tools, including role-pinned ones, enter
+   * through its ownership and per-call approval checks. */
+  mcpScope?: "session";
   projectPath?: string;
 }): {
   tools: Record<string, CoreTool>;
@@ -38,9 +38,7 @@ export function resolveTaskTools(options: {
   );
   const skillTools = options.includeSkills === false ? {} : pluginRuntime.skillTools(options.taskId, options.projectPath);
   const dynamic = (options.expert.allowedTools ?? []).filter(name => name.includes(":"));
-  const direct = options.mcpScope === "project" && dynamic.some(name => name.startsWith("mcp:"))
-    ? new Set(pluginRuntime.registeredMcpTools(options.projectPath).map(item => item.qualifiedId)) : undefined;
-  const allowedDynamic = dynamic.filter(name => !options.mcpScope || !name.startsWith("mcp:") || direct?.has(name));
+  const allowedDynamic = dynamic.filter(name => !options.mcpScope || !name.startsWith("mcp:"));
   const dynamicTools = pluginRuntime.dynamicCoreTools(options.taskId, allowedDynamic, options.execution, options.projectPath);
   const merged = { ...scopedSystemTools, ...skillTools, ...dynamicTools };
   const tools = options.normalizeModelNames

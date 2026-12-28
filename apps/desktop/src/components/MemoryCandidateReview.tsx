@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, RefreshCw, TriangleAlert, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
-import { MEMORY_CONTENT_LIMIT, replacementOptions, type ManagedMemory, type ReplacementTarget } from "../lib/memory-manager";
+import { LEGACY_APPROVAL_LIMIT, MEMORY_TEXT_LIMIT as MEMORY_CONTENT_LIMIT } from "@myagent/protocol-sdk";
+import { replacementOptions, type ManagedMemory, type ReplacementTarget } from "../lib/memory-manager";
+import { useMemoryPages } from "../hooks/useMemoryPages";
+import { readMemoryReference } from "../lib/memory-management-rpc";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { decideMemoryCandidate, isMemoryMethodUnsupported, listMemoryCandidates, memoryTextValid,
   type MemoryCandidate } from "../lib/memory-review-rpc";
@@ -10,6 +13,8 @@ import { MemorySummaryEvidence } from "./MemorySummaryEvidence";
 import { Button, Note, Select, TextArea } from "./settings/primitives";
 
 interface Props {
+  sessionId?: string;
+  paging?: boolean;
   connected: boolean;
   projects: readonly ProjectInfo[];
   onMemorySaved: () => Promise<void>;
@@ -19,7 +24,7 @@ type Draft = { id: string; revision: number; projectPath: string; content: strin
 type Decision = "approve" | "reject";
 
 /** Pending proposals are deliberately separate from the active memory list. */
-export function MemoryCandidateReview({ connected, projects, onMemorySaved, memories }: Props) {
+export function MemoryCandidateReview({ connected, sessionId, paging, projects, onMemorySaved, memories }: Props) {
   const { t } = useI18n();
   const [candidates, setCandidates] = useState<MemoryCandidate[] | null>(null);
   const [unsupported, setUnsupported] = useState(false);
@@ -34,17 +39,21 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
     if (!connected) return;
     const version = ++readVersion.current;
     try {
-      const list = await listMemoryCandidates();
+      const list = await listMemoryCandidates(sessionId);
       if (version !== readVersion.current) return;
       setCandidates(list);
+      setDraft(old => old && list.some(row => row.id === old.id && row.revision === old.revision
+        && row.projectPath === old.projectPath) ? old : null);
       setLoadFailed(false);
       setUnsupported(false);
     } catch (err) {
       if (version !== readVersion.current) return;
+      setCandidates(null);
+      setDraft(null);
       if (isMemoryMethodUnsupported(err)) setUnsupported(true);
       else setLoadFailed(true);
     }
-  }, [connected]);
+  }, [connected, sessionId]);
 
   useEffect(() => {
     if (!connected) {
@@ -67,8 +76,35 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
   const stale = draft && (!current || current.revision !== draft.revision || current.projectPath !== draft.projectPath);
 
   const conflicts = current?.evidence.kind === "session-summary" ? current.evidence.conflicts : undefined;
-  const options = useMemo(() => current ? replacementOptions(memories, current.projectPath, conflicts) : [], [memories, current, conflicts]);
+  const choices = useMemoryPages(paging && current ? sessionId : undefined, memories, {
+    projectPath: current?.projectPath, scope: "project", pinned: false
+  });
+  // A proposed replacement may be older than the first page. Fetch its
+  // exact revision without reusing a result after a policy or account change.
+  const [lookups, setLookups] = useState<{
+    item: MemoryCandidate; generation: readonly ManagedMemory[]; rows: ManagedMemory[];
+  }>();
+  useEffect(() => {
+    if (!paging || !sessionId || !current || !conflicts?.length) return;
+    let canceled = false;
+    void Promise.allSettled(conflicts.map(ref => readMemoryReference(sessionId, current.projectPath, ref))).then(results => {
+      if (!canceled) setLookups({ item: current, generation: memories,
+        rows: results.flatMap(result => result.status === "fulfilled" ? [result.value] : []) });
+    });
+    return () => { canceled = true; };
+  }, [paging, current, conflicts, sessionId, memories]);
+  const resolved = lookups && lookups.item === current && lookups.generation === memories ? lookups.rows : undefined;
+  const loadingChoices = choices.loading || Boolean(paging && conflicts?.length && !resolved);
+  const options = useMemo(() => {
+    if (!current) return [];
+    if (!paging) return replacementOptions(memories, current.projectPath, conflicts);
+    const rows = new Map<string, ManagedMemory>();
+    for (const row of resolved ?? []) rows.set(row.id, row);
+    for (const row of choices.page?.records ?? []) rows.set(row.id, row);
+    return replacementOptions([...rows.values()], current.projectPath, conflicts);
+  }, [paging, memories, current, conflicts, resolved, choices.page]);
   const matches = options.filter(row => conflicts?.some(ref => ref.id === row.id && ref.updatedAt === row.updatedAt));
+  const legacyLimit = !sessionId && (current?.content.length ?? 0) > LEGACY_APPROVAL_LIMIT;
   const selected = options.find(row => row.id === draft?.replacement?.id && row.updatedAt === draft.replacement.updatedAt);
   // Never turn a stale replacement into an ordinary approval without confirmation.
   const invalidTarget = Boolean(draft?.replacement && !selected);
@@ -80,12 +116,12 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
 
   const decide = async (item: MemoryCandidate, action: Decision) => {
     if (!draft || item !== current || stale || !connected || loadFailed || writing.current) return;
-    if (action === "approve" && invalidTarget) return;
+    if (action === "approve" && (legacyLimit || choices.error || loadingChoices || invalidTarget)) return;
     writing.current = true;
     setBusy(action);
     setResult(null);
     try {
-      if (!await decideMemoryCandidate(item, action === "approve" ? { content: draft.content, replacement: draft.replacement } : "reject")) {
+      if (!await decideMemoryCandidate(item, action === "approve" ? { content: draft.content, replacement: draft.replacement } : "reject", sessionId)) {
         throw new Error("Unconfirmed memory decision");
       }
       // In-flight reads begun before settlement must not put a finished row back.
@@ -146,9 +182,11 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
               {summary && <MemorySummaryEvidence evidence={summary} />}
               {active ? <>
                 <Note>{t("memory.proposals.scopeWarning")}</Note>
+                {legacyLimit && <span role="alert">{t("memory.proposals.legacyLimit")}</span>}
+                {!sessionId && !legacyLimit && <Note>{t("memory.proposals.legacyReview")}</Note>}
                 <TextArea rows={summary?.insight ? 4 : 3} className="min-w-0 [overflow-wrap:anywhere]" autoFocus
                   aria-label={t("memory.proposals.edit")} aria-invalid={!memoryTextValid(draft.content)} value={draft.content}
-                  disabled={busy !== null} onChange={e => setDraft({ ...draft, content: e.target.value })} />
+                  readOnly={!sessionId} disabled={busy !== null} onChange={e => setDraft({ ...draft, content: e.target.value })} />
                 {conflicts?.length ? <div data-memory-conflicts className="grid min-w-0 grid-cols-1 gap-1.5 text-xs leading-relaxed">
                   <p className="m-0 font-medium">{t("memory.conflict.compare")}</p>
                   {matches.map(row => <div key={row.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-subtle px-2 py-1.5">
@@ -157,12 +195,17 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
                       {row === selected ? <><Check size={12} aria-hidden />{t("memory.replace.reset")}</> : t("memory.conflict.select")}
                     </Button>
                   </div>)}
-                  {matches.length < conflicts.length && <p className="m-0 text-fg-muted">{t("memory.conflict.unavailable")}</p>}
+                  {!loadingChoices && matches.length < conflicts.length && <p className="m-0 text-fg-muted">{t("memory.conflict.unavailable")}</p>}
                   <p role="status" className="m-0 text-amber">
                     {t(edited ? "memory.conflict.edited" : selected && matches.includes(selected) && conflicts.length === 1
                       ? "memory.conflict.replacing" : "memory.conflict.keep")}
                   </p>
                 </div> : null}
+                {loadingChoices && <Note>{t("common.loading")}</Note>}
+                {choices.error && <p role="alert" className="m-0 text-red">{choices.error}</p>}
+                {choices.page?.next && <Button onClick={() => void choices.more()} disabled={choices.fetchingMore || busy !== null}>
+                  {t("memory.more")}
+                </Button>}
                 {(options.length > 0 || draft.replacement) && <div className="grid min-w-0 grid-cols-1 gap-1">
                   <span className="text-fg-muted">{t("memory.replace.label")}</span>
                   <Select label={t("memory.replace.label")} value={selected?.id ?? ""} disabled={busy !== null || loadFailed}
@@ -174,7 +217,7 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
                     {!matches.includes(selected) && <p className="m-0 whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">{selected.content}</p>}
                     <span>{t("memory.replace.hint")}</span>
                   </div>}
-                  {invalidTarget && <div className="flex flex-wrap items-center gap-2 text-red" role="alert">
+                  {!loadingChoices && invalidTarget && <div className="flex flex-wrap items-center gap-2 text-red" role="alert">
                     <span>{t("memory.replace.stale")}</span>
                     <Button disabled={busy !== null} onClick={() => setDraft({ ...draft, replacement: undefined })}>
                       {t("memory.replace.reset")}
@@ -183,13 +226,13 @@ export function MemoryCandidateReview({ connected, projects, onMemorySaved, memo
                 </div>}
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <span className={memoryTextValid(draft.content) ? "mr-auto text-fg-muted" : "mr-auto text-red"}>
-                    {draft.content.trim().length}/{MEMORY_CONTENT_LIMIT}
+                    {draft.content.trim().length}/{sessionId ? MEMORY_CONTENT_LIMIT : LEGACY_APPROVAL_LIMIT}
                   </span>
                   <Button disabled={busy !== null} onClick={() => { setDraft(null); setResult(null); }}>{t("common.cancel")}</Button>
                   <Button disabled={busy !== null || loadFailed} busy={busy === "reject"} onClick={() => void decide(item, "reject")}>
                     <X size={13} aria-hidden />{t("memory.proposals.rejectAction")}
                   </Button>
-                  <Button variant="primary" disabled={busy !== null || loadFailed || invalidTarget || !memoryTextValid(draft.content)}
+                  <Button variant="primary" disabled={busy !== null || loadFailed || Boolean(choices.error) || loadingChoices || invalidTarget || legacyLimit || !memoryTextValid(draft.content)}
                     busy={busy === "approve"} onClick={() => void decide(item, "approve")}>
                     <Check size={13} aria-hidden />{t(selected ? "memory.replace.approve"
                       : hasConflicts && !edited ? "memory.conflict.saveBoth" : "memory.proposals.approveAction")}

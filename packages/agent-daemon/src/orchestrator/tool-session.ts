@@ -45,6 +45,10 @@ export function createToolSession(options: ToolSessionOptions) {
   };
   return {
     compact: Boolean(profile), canWriteWorkspace, available, getStepTools,
+    promoteGroup: (group: Parameters<NonNullable<typeof profile>["promote"]>[0]) => {
+      signal?.throwIfAborted();
+      return profile?.promote(group) ?? [];
+    },
     cliWritable: (tools: Tools = catalog) => canWriteWorkspace && options.writeScope === "workspace" &&
       cliGate() && (options.nativeTools === true || hasWriter(tools)),
     onSteering(updates: string[]) {

@@ -1,7 +1,7 @@
 import { GroupModelNames } from "./group/GroupModelNames";
 import { CopyButton } from "./thread/Markdown";
 import React, { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
-import type { CloudSession, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
+import type { DesktopCloudAccount, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useExecutionActivity } from "./visual/execution-activity";
 import { savedFolders, uniqueFolders } from "../lib/project-folders";
 import { approvalLabelKey } from "../lib/permission-presets";
@@ -12,6 +12,8 @@ import { useCollab } from "../hooks/useCollab";
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { useDesktopNotifications } from "../hooks/useDesktopNotifications";
 import { useI18n } from "../lib/i18n";
+import { useDialogPortalRef } from "../lib/dialog-focus";
+import { ProjectRemoveDialog } from "./ProjectRemoveDialog";
 import { ProjectNavigation, GroupShareContext, ProjectActivity, GroupShareDialog, type DiscussionDraft } from "./ProjectActivity";
 import { Sidebar } from "./Sidebar";
 import { PlatformNotice } from "./PlatformAccount";
@@ -46,7 +48,7 @@ import { resolveInlineSummons } from "../lib/summon-invocation";
 import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, draftMatchesReturn, loadDraft, saveDraft, taskDraftKey } from "../lib/draft-store";
-import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
+import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type ProjectInfo, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { buildGroupTaskSeed } from "../lib/group-task-open";
 import { DELEGATED_OVERLAY_EVENT, DelegatedOverlayAllowed } from "../lib/delegated-overlay";
@@ -93,7 +95,7 @@ const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
 const NO_EXTRA_ROOTS: string[] = [];
 
 interface WorkspaceProps {
-  session: CloudSession | null;
+  session: DesktopCloudAccount | null;
   busy: boolean;
   authenticated: boolean;
   onLogout: () => void;
@@ -159,6 +161,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [panel, setPanel] = useState<"experts" | "models" | "platform" | "plugins" | "memory" | "bots" | null>(null);
   const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes">("tasks");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<ProjectInfo | null>(null);
   const [activityPath, setActivityPath] = useState<string>();
   const [share, setShare] = useState<DiscussionDraft>();
   const [conversation, setConversation] = useState<{ id: string; botId: string | null }>();
@@ -166,6 +169,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [botOrigin, setBotOrigin] = useState<{ taskId: string; botId: string; sessionId: string }>();
   useEffect(() => {
     const clear = () => {
+      setRemoveTarget(null);
       setActivityPath(undefined);
       setShare(undefined);
       setConversation(undefined);
@@ -198,6 +202,9 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const setDockMaximized = useShell((state) => state.setDockMaximized);
   const shellRow = useRef<HTMLDivElement>(null);
   const sidebarFrame = useRef<HTMLDivElement>(null);
+  // Opening or dismissing navigation should leave the current page and its focus guard intact.
+  const navigationRef = useDialogPortalRef(() =>
+    shellRow.current?.querySelector<HTMLElement>('[data-page-navigation="true"]') ?? null);
   const [toolsAvailableWidth, setToolsAvailableWidth] = useState(() => typeof window === "undefined" ? 936 : window.innerWidth - (window.innerWidth <= 980 ? 216 : 244));
   useLayoutEffect(() => {
     const row = shellRow.current;
@@ -645,7 +652,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [ws, writeAttachments, promptDraftKey, attachments.length, setPrompt]);
 
   // 全局快捷键（可在设置页重绑定）：⌘, 打开设置；⌘N 新建任务；⌘⇧P 显示 / 隐藏宠物
-  const canNavigate = authenticated && !panel && !settingsOpen && !searchOpen && !migrationOpen
+  const canNavigate = authenticated && !removeTarget && !panel && !settingsOpen && !searchOpen && !migrationOpen
     && !quickCreateBotMode && !groupCreation && !delegatedOverlayOpen && !fullAccessConfirmOpen && !agentDialogOpen;
   const canUseNavigationShortcut = (event: KeyboardEvent) => canNavigate
     && !(event.target instanceof Element && event.target.closest(".monaco-editor, .xterm"))
@@ -677,7 +684,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       notifyPrefsChanged();
       return true;
     }
-  }, authenticated && !migrationOpen);
+  }, authenticated && !migrationOpen && !removeTarget);
 
   /** 文件登记在引擎中，任务只引用附件 ID；只保留缩略图字节在输入框里。 */
   const handleAttach = useCallback(async (files: File[]) => {
@@ -1067,6 +1074,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const memoryManager = {
     memories: ws.memories, projects: ws.projects, bots: collab.bots,
     connected: ws.connState === "open", ready: ws.memoriesReady, loadError: ws.memoryError,
+    policy: ws.memoryPolicy, identityVersion: ws.memoryScopeVersion, currentProject: modelProject,
+    onPreviewClear: ws.previewClearMemories, onClear: ws.clearMemories,
     onRefresh: ws.refreshMemories, onAdd: ws.addMemory, onUpdate: ws.updateMemory, onDelete: ws.deleteMemory
   };
 
@@ -1141,12 +1150,13 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     <div ref={shellRow} data-compact={compact} className="oc-desktop flex h-full min-h-0 overflow-hidden"
       onClickCapture={event => {
         // A destination can be replaced directly only when its editor isn't guarding a draft.
-        if (panel && (event.target as Element).closest(".oc-sidebar button, .oc-toolbar button") &&
+        if (panel && (event.target as Element).closest(".oc-sidebar button:not(.oc-navigation-trigger), .oc-toolbar button") &&
           shellRow.current?.querySelector('[data-page-navigation="true"]')) setPanel(null);
       }}>
       {ws.connState === "open" && panel !== "models" && panel !== "platform" && <PlatformNotice key={session?.user.id} openModels={() => setPanel("platform")} />}
       <div ref={sidebarFrame} className="flex h-full shrink-0">
       <Sidebar
+        navigationRef={navigationRef}
         compact={compact}
         onToggleCompact={toggleSidebar}
         onSearch={() => setSearchOpen(true)}
@@ -1192,7 +1202,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         onOpenMemory={() => setPanel("memory")}
         onOpenSettings={showSettings}
         onAddProject={(p, name) => ws.addProject(p, name)}
-        onRemoveProject={(p) => ws.removeProject(p)}
+        onRequestRemoveProject={setRemoveTarget}
         onOpenProjectArchive={(path) => setProjectArchive({ path })}
         chatActive={page === "chat"}
         groupsActive={page === "groups"}
@@ -1209,7 +1219,9 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       <div className="oc-stage flex min-h-0 min-w-0 flex-1 flex-col">
         <DesktopToolbar project={page === "groups" && groupName ? t("nav.groups")
           : page === "tasks" || page === "workspace" ? baseName(contextProjectPath) : undefined}
-          title={pageName} task={Boolean(dockTask)} files={fileProposals.length} changes={dockPendingApprovals.length} />
+          title={pageName} branch={page === "tasks" ? selectedTask?.branchName : null}
+          task={Boolean(dockTask)} files={fileProposals.length} changes={dockPendingApprovals.length}
+          onSearch={() => setSearchOpen(true)} />
         <div className="oc-panes flex min-h-0 min-w-0 flex-1">
       <div
         className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-0 flex-1 flex-col`}
@@ -1696,7 +1708,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           )
         }
         terminalPane={<DeferredWorkspaceView><DockTerminalPane cwd={contextProjectPath} connected={ws.connState === "open"} /></DeferredWorkspaceView>}
-        browserPane={<DeferredWorkspaceView><DockBrowserPane navigationRequest={browserRequest} overlayOpen={!authenticated || searchOpen || delegatedOverlayOpen || agentDialogOpen || (view === "tasks" && execution.mode === "board") || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} /></DeferredWorkspaceView>}
+        browserPane={<DeferredWorkspaceView><DockBrowserPane navigationRequest={browserRequest} overlayOpen={!authenticated || Boolean(removeTarget) || searchOpen || delegatedOverlayOpen || agentDialogOpen || (view === "tasks" && execution.mode === "board") || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} /></DeferredWorkspaceView>}
         gitPane={
           <DeferredWorkspaceView>
             <GitPanel
@@ -1802,6 +1814,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           setShare(undefined);
           openConversationView("groups");
         }} />}
+      {authenticated && removeTarget && <ProjectRemoveDialog project={removeTarget} projects={ws.projects} connected={ws.connState === "open"}
+        onClose={() => setRemoveTarget(null)} onConfirm={ws.removeProject} />}
       {projectArchive && <DeferredWorkspaceView onClose={() => setProjectArchive(null)}><ProjectArchiveDialog projects={ws.projects}
         initialProjectPath={projectArchive.path} connected={ws.connState === "open"}
         onClose={() => setProjectArchive(null)} /></DeferredWorkspaceView>}

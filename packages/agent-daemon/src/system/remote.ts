@@ -1,3 +1,4 @@
+import { CloudRelay } from "./cloud-relay.js";
 import { RemotePolicy } from "./remote-policy.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -256,16 +257,15 @@ class RemoteManager {
   // ---------- 中继 REST ----------
 
   private async relayFetch<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-    const token = await cloudSession.getAccessToken();
-    const base = cloudSession.getCloudUrl();
-    if (!token || !base) throw new Error("尚未登录云账号，远程操作需要云中继鉴权");
-    const res = await fetch(`${base}${path}`, {
+    const relay = new CloudRelay(cloudSession);
+    const res = await relay.request(path, {
       method: init.method ?? "GET",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      headers: { "Content-Type": "application/json" },
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       signal: AbortSignal.timeout(15_000)
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    relay.check();
     if (!res.ok) {
       const errObj = json.error as { code?: unknown; message?: string } | undefined;
       const code = typeof errObj?.code === "number" ? errObj.code : undefined;

@@ -119,7 +119,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
     const startedAt = Date.now();
     try {
       const result = await providerRegistry.generate(params.logicalModelId, {
-        system: compacted.system,
+        system: compacted.system, refreshSystem: compacted.refreshSystem,
         // Optional discussion history is sliced only for this call, never
         // removed from the authoritative transcript behind historyLength.
         messages: [...compacted.messages],

@@ -6,8 +6,9 @@ import { isWorkspaceWriteTool, workspaceWritePathDenied } from "./workspace-writ
 /** Undefined takes an exclusive writer slot. [] is a strictly read-only claim. */
 export type WriteScope = readonly string[] | undefined;
 
-function relativeName(raw: string): string {
-  if (typeof raw !== "string" || !raw || raw.length > 512 || /[\x00-\x1f\x7f:*?"<>|\[\]{}]/u.test(raw)) {
+export function relativeName(raw: string, fileOnly = false): string {
+  if (typeof raw !== "string" || !raw || raw.length > 512 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}:*?"<>|\[\]{}]/u.test(raw) ||
+      fileOnly && /[\\/]$/u.test(raw)) {
     throw new Error("写入范围必须为主项目内具体的相对文件或目录");
   }
   const name = raw.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/$/, "");
@@ -68,7 +69,9 @@ export function assertScopedPath(root: string, scope: readonly string[], raw: st
 
 const readTools = new Set([
   "fs.readFile", "fs.readFiles", "fs.listDir", "fs.searchCode", "fs.listRoots", "git.diff", "git.status",
-  "agent.reportProgress", "agent.readHandoff", "plan.update", "user.ask", "history.readRound"
+  "agent.reportProgress", "agent.readHandoff", "plan.update", "user.ask", "history.readRound",
+  // Isolated session document artifacts never touch the workspace filesystem.
+  "create.document"
 ]);
 const normalized = (name: string) => name.replaceAll("_", ".");
 
@@ -88,6 +91,18 @@ export function scopeTools(catalog: Record<string, CoreTool>, root: string, scop
   for (const [key, entry] of Object.entries(catalog)) {
     const name = normalized(key);
     if (readTools.has(name)) output[key] = entry;
+    if (name === "fs.listRoots" && entry.execute) {
+      const list = entry.execute;
+      output[key] = { ...entry, execute: async (args, context) => {
+        const result = await list(args, context);
+        if (!Array.isArray(result?.roots)) return result;
+        return { ...result, roots: result.roots.map((item: Record<string, unknown>) => ({
+          ...item, writable: false,
+          writeAccess: item.role !== "primary" || !scope.length ? "read-only"
+            : item.writeAccess === "allowed" ? "by-path" : item.writeAccess
+        })) };
+      } };
+    }
     if (!scope.length || !isWorkspaceWriteTool(name) || !entry.execute) continue;
     const execute = entry.execute;
     output[key] = {

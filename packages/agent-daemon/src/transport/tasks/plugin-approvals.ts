@@ -3,27 +3,38 @@ import { PluginPanelBridge } from "../../plugin-panels/bridge.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
+import { mcpBlocker } from "../mcp-access.js";
+import { historySync } from "../../system/history-sync.js";
+import { namedAgentOwner } from "../named-agent-runtime.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 
 export class PluginApprovals {
   constructor(
     private readonly host: Pick<TaskHost, "broadcast">,
-    private readonly tasks: Pick<TaskRuntime, "approvals">
+    private readonly tasks: Pick<TaskRuntime, "approvals" | "state">
   ) {}
 
   bind() {
     pluginRuntime.mcpApprovalHandler = async (request) => {
       if (!request.taskId) return false;
-      const task = daemonDb.getTask(request.taskId);
-      const registered = () => !!task && pluginRuntime.registeredMcpTools(task.workspacePath)
-        .some(item => item.pluginId === request.pluginId && item.name === request.toolName);
+      const taskId = request.taskId;
+      const attempt = this.tasks.state.activeTasks.get(taskId);
+      const registered = () => {
+        const task = daemonDb.getTask(taskId);
+        if (!attempt?.localWorkspace || !task || task.archivedAt || task.status !== "running" ||
+            task.botId || task.groupId || task.parentTaskId || task.untrustedEvent || mcpBlocker() ||
+            attempt.controller.signal.aborted || this.tasks.state.activeTasks.get(taskId) !== attempt ||
+            attempt.attemptId !== request.attemptId || attempt.delegationOwner !== namedAgentOwner() ||
+            task.round !== request.round || !historySync.canUseTask(taskId, task.createdAt)) return false;
+        return pluginRuntime.registeredMcpTools(task.workspacePath)
+          .some(item => item.pluginId === request.pluginId && item.name === request.toolName);
+      };
       if (!registered()) return false;
       const decision = await this.tasks.approvals.requestApproval({
         taskId: request.taskId,
-        riskLevel: request.riskLevel ?? (request.readOnly ? "medium" : "high"),
-        actionType: "mcp.tool",
-        readOnlyMcp: request.readOnly === true,
+        // A server's readOnlyHint is descriptive and cannot waive review.
+        riskLevel: "high", actionType: "mcp.tool", requireHuman: true, desktopOnly: true,
         summary: `MCP 工具请求：${request.serverName}/${request.toolName}`,
         payload: {
           filePath: `mcp://${request.serverName}/${request.toolName}`, args: request.args, pluginId: request.pluginId,

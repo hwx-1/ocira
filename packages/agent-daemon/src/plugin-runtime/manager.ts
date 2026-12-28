@@ -257,7 +257,7 @@ export class PluginRuntimeManager {
       // turn a different plugin or tool into an authorized one.
       const tool = this.dynamicTools.get(name);
       if (!tool) continue;
-      if (tool.source === "plugin") {
+      if (tool.source === "plugin" || tool.source === "mcp") {
         const record = daemonDb.pluginRegistry.get(tool.pluginId);
         if (!record?.enabled || !record.trusted || !matchesWorkspace(record, projectPath)) continue;
       }

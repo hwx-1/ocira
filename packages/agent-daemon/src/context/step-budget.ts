@@ -2,7 +2,7 @@ import { compactContext } from "./compaction.js";
 import { contextInputLimit, ContextBudgetError, isContextBudgetError, type ContextMessage } from "./types.js";
 import { measureContextRequest } from "./measurement.js";
 import { budgetGroupHandoff, handoffWindow, type GroupHandoff } from "./handoff-budget.js";
-import { assertSourcesActive, fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "./sources.js";
+import { currentContextSources, fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "./sources.js";
 import { timing } from "./turn-timing.js";
 
 /** Operates on the actual wire history of this step. No ambient text/markup is
@@ -21,7 +21,7 @@ export async function prepareContextStep<T extends ContextMessage>(
   let omittedMessages = 0;
   const inputLimit = groupHandoff ? Math.max(0, Math.floor(contextWindow * 0.8) - 64) : contextInputLimit(contextWindow);
   try {
-    const required = requiredSystem(request.system, contextSources);
+    const required = requiredSystem(request.system, currentContextSources(contextSources));
     const handoff = groupHandoff && budgetGroupHandoff(
       groupHandoff, { window: contextWindow, maxSystemChars },
       required, request.messages, request.toolsDescription
@@ -43,15 +43,20 @@ export async function prepareContextStep<T extends ContextMessage>(
       // request's historyLength boundary and could hide the current user turn.
       lastInputTokens: groupHandoff?.historyLength === undefined ? request.lastInputTokens : undefined
     });
-    assertSourcesActive(contextSources);
-    const fitted = fitContextSources({
-      sources: contextSources, system, messages: result.messages, tools: request.toolsDescription, window: contextWindow,
-      estimatedTokens: result.estimatedTokens, maxSystemChars, group: !!groupHandoff,
-      // Never advertise a read tool absent from this exact step (e.g. a final
-      // summary, planning schema, or dynamically restricted worker).
-      allowIndex: Array.isArray(request.toolsDescription)
-        && request.toolsDescription.some(tool => tool?.name === "skill_host_read")
-    });
+    // The handoff builder appends to the mandatory prefix. Keep its exact
+    // history boundary and recompute only host-provided sources after awaits.
+    const suffix = system.slice(required.length);
+    const fit = () => {
+      const live = currentContextSources(contextSources);
+      const prefix = requiredSystem(request.system, live) + suffix;
+      return fitContextSources({
+        sources: live, system: prefix, messages: result.messages, tools: request.toolsDescription, window: contextWindow,
+        estimatedTokens: prefix === system ? result.estimatedTokens : undefined, maxSystemChars, group: !!groupHandoff,
+        allowIndex: Array.isArray(request.toolsDescription)
+          && request.toolsDescription.some(tool => tool?.name === "skill_host_read")
+      });
+    };
+    const fitted = fit();
     const final = fitted.system === system ? result : {
       ...result, ...measureContextRequest(fitted.system, request.toolsDescription, result.messages)
     };
@@ -61,7 +66,8 @@ export async function prepareContextStep<T extends ContextMessage>(
     timing()?.sources(contextSources?.length ? fitted.counts : undefined);
     timing()?.context(contextWindow, final.estimatedTokens, omittedDetails, omittedMessages,
       result.compacted ? "compacted" : "fit", final.breakdown, contextInputLimit(contextWindow));
-    return { ...final, ...fitted, omittedMessages };
+    const refreshSystem = contextSources?.some(s => "refresh" in s && s.refresh) ? () => fit().system : undefined;
+    return { ...final, ...fitted, omittedMessages, refreshSystem };
   } catch (error) {
     if (isContextBudgetError(error)) {
       timing()?.sources(contextSources?.length ? sourceCounts(contextSources) : undefined);

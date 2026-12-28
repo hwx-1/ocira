@@ -3,6 +3,7 @@ import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import { GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
 import { isTransientModelLinkError } from "./failure-policy.js";
+import { isFileBlock } from "../../delivery/decision.js";
 
 export function spawnAutoFixLoop(
   host: Pick<WorkflowHost, "hooks" | "maxFixRetries" | "services">,
@@ -11,6 +12,7 @@ export function spawnAutoFixLoop(
   errorDetail: string,
   nodeMap: Map<string, RuntimeDagNode>
 ) {
+  if (failedNode.toolLedger?.some(entry => entry.fileIssue && isFileBlock(entry.fileIssue))) return;
   // 禁止对修复节点/复测节点本身再次套娃触发自动修复
   if (failedNode.id.startsWith("fix_") || failedNode.id.startsWith("reverify")) {
     return;

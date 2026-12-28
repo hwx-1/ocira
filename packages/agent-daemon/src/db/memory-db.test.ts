@@ -77,7 +77,10 @@ describe("durable scoped memory", () => {
     old.close();
     const migrated = open(name);
     try {
-      expect(migrated.listMemories()).toHaveLength(2);
+      expect(migrated.listMemories().map(row => row.id)).toEqual(["legacy"]);
+      expect(migrated.memory.count()).toBe(1);
+      expect(migrated.db.prepare("SELECT content,quarantined FROM memories WHERE id='bad'").get())
+        .toEqual({ content: "legacy bad scope", quarantined: 1 });
       expect(migrated.memoryContextCandidates(projectA, undefined, { query: "cafe\u0301" }).map(row => row.id)).toEqual(["legacy"]);
       expect(migrated.db.prepare("SELECT 1 FROM memory_search_terms WHERE memory_id = 'bad'").get()).toBeUndefined();
       expect(migrated.memoryContextCandidates(projectA)).toEqual([

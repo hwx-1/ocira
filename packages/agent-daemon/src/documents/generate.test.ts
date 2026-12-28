@@ -1,6 +1,7 @@
 import { inflateRawSync } from "node:zlib";
 import { PDFDocument } from "pdf-lib";
 import { describe, expect, it } from "vitest";
+import { extractDocument } from "./extract.js";
 import { generateDocument, type DocumentInput } from "./generate.js";
 
 const data: Omit<DocumentInput, "format"> = {
@@ -73,6 +74,53 @@ describe("local document export", () => {
     // The file has font data and a text-to-Unicode map, not a rasterized page.
     expect(document.context.enumerateIndirectObjects().map(([, object]) => object.toString()).join("\n"))
       .toMatch(/\/ToUnicode/);
+  });
+
+  it("writes valid multi-sheet Excel OOXML with numeric cells, formula neutralization, and clean round-trip extraction", async () => {
+    const bytes = await generateDocument({
+      format: "xlsx",
+      title: "竞品对比表",
+      sections: [],
+      tables: [
+        {
+          name: "框架对比",
+          headers: ["框架", "评分", "备注"],
+          rows: [
+            ["Ocira", "9.5", "原生桌面 & 工作树"],
+            ["EvilFormula", "1", "=SUM(A1:A2)"]
+          ]
+        },
+        {
+          name: "费用估算",
+          headers: ["项目", "月成本"],
+          rows: [["云网关", "120"]]
+        }
+      ]
+    });
+    expect(fileFromZip(bytes, "[Content_Types].xml")).toContain("spreadsheetml.sheet.main");
+    const sheet1 = fileFromZip(bytes, "xl/worksheets/sheet1.xml");
+    expect(sheet1).toContain('<c r="B2" s="2" t="n"><v>9.5</v></c>');
+    expect(sheet1).toContain("&apos;=SUM(A1:A2)");
+
+    const extracted = await extractDocument(bytes, "xlsx");
+    expect(extracted).toContain("[工作表: 框架对比]");
+    expect(extracted).toContain("Ocira\t9.5\t原生桌面 & 工作树");
+    expect(extracted).toContain("'=SUM(A1:A2)");
+    expect(extracted).toContain("[工作表: 费用估算]");
+    expect(extracted).toContain("云网关\t120");
+  });
+
+  it("extracts Markdown pipe tables into structured Excel sheets automatically", async () => {
+    const bytes = await generateDocument({
+      format: "xlsx",
+      title: "季度汇总",
+      sections: [{
+        heading: "指标",
+        paragraphs: ["| 指标 | Q1 | Q2 |\n| --- | --- | --- |\n| 活跃用户 | 1000 | 1800 |"]
+      }]
+    });
+    const extracted = await extractDocument(bytes, "xlsx");
+    expect(extracted).toContain("活跃用户\t1000\t1800");
   });
 
   it("fails clearly for out-of-range input or unsupported PDF characters", async () => {

@@ -1,5 +1,7 @@
 import { CLI_IDLE_MS } from "../../workers/cli-runtime.js";
-import { randomUUID } from "node:crypto";
+import { fileAuthority } from "./file-access.js";
+import { scopeTools } from "../../sandbox/write-scope.js";
+import { historySync } from "../../system/history-sync.js";
 import { tool } from "ai";
 import { z } from "zod";
 import type { SystemToolName } from "@myagent/protocol-sdk";
@@ -8,7 +10,7 @@ import { daemonDb } from "../../db/sqlite.js";
 import { createWorkspaceTools } from "../../sandbox/fs-safe.js";
 import { createTaskHistoryReader } from "../../system/task-history-reader.js";
 import { isReadOnlyTool } from "../../orchestrator/agent-loop.js";
-import { recordFileWrite, recordPossibleChanges } from "../../system/task-checkpoint.js";
+import { recordPossibleChanges } from "../../system/task-checkpoint.js";
 import { WorkspaceChecks } from "../../orchestrator/workspace-checks.js";
 import { createQueueTools } from "../../system/queue-tools.js";
 import { createGroupBoardTools } from "../../system/group-board.js";
@@ -25,7 +27,7 @@ import type { TaskHost } from "./task-host.js";
 import type { DagEngineHooks } from "../../orchestrator/dag-engine.js";
 
 /** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
-function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string) {
+function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false) {
   if (!entry || typeof entry.execute !== "function") return entry;
   const execute = entry.execute.bind(entry);
   return {
@@ -37,8 +39,8 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string, c
         throw new Error("任务已被替换，未执行此操作");
       }
       // pre-tool 钩子失败 → 阻断本次工具调用（钩子默认关闭，开启即视为用户接受这层保护）
-      const pre = runHooks("pre-tool", { taskId, cwd, toolName: name });
-      if (!pre.ok) {
+      const pre = !consultation && runHooks("pre-tool", { taskId, cwd, toolName: name });
+      if (pre && !pre.ok) {
         return { error: `pre-tool 钩子失败，已阻止调用 ${name}: ${pre.failure?.command} → ${pre.failure?.reason}` };
       }
       try {
@@ -49,8 +51,8 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string, c
       const result = checks
         ? await checks.observe(name, args[0] as Record<string, unknown>, () => execute(...args))
         : await execute(...args);
-      const post = runHooks("post-tool", { taskId, cwd, toolName: name });
-      if (!post.ok) console.error(`[Hooks] post-tool 钩子失败（任务 ${taskId} · ${name}）: ${post.failure?.reason}`);
+      const post = !consultation && runHooks("post-tool", { taskId, cwd, toolName: name });
+      if (post && !post.ok) console.error(`[Hooks] post-tool 钩子失败（任务 ${taskId} · ${name}）: ${post.failure?.reason}`);
       return result;
     }
   };
@@ -61,8 +63,7 @@ export class DagTools {
     private readonly host: Pick<TaskHost,
       | "appendGroupBoardMessage" | "askFromTask" | "broadcast" | "busyGroupBotIds"
       | "cliRuntime" | "emit" | "emitBoardUpdated" | "isGroupBoardTask" | "jobManager"
-      | "mailboxView" | "ptyRunner" | "sendMailbox" | "taskCollabDepth" | "waitForWorker"
-      | "wakeGroupBot" | "workerView"
+      | "mailboxView" | "ptyRunner" | "sendMailbox" | "dispatchQuestion" | "waitForWorker" | "workerView"
     >,
     private readonly tasks: Pick<TaskRuntime, "approvals" | "delegation" | "state">
   ) {}
@@ -85,18 +86,13 @@ export class DagTools {
         // Only expose the project originally chosen for this local task. Never infer a
         // parent repository from .git or add a read-only checkout to the shell's roots.
         const task = daemonDb.getTask(taskId);
-        const reference = !options?.delegated && task?.isolation === "worktree" && task.worktreeState === "active" &&
+        const request = task?.groupId ? daemonDb.groupRequestForTask(task.id) : undefined;
+        const reference = !request && !options?.delegated && task?.isolation === "worktree" && task.worktreeState === "active" &&
           task.worktreePath === primary && this.tasks.approvals.isTrustedLocalWorkspaceAttempt(task, abortSignal)
           ? [task.workspacePath] : [];
-        const fsTools = createWorkspaceTools({ primary, extra, reference }, taskId, async (req, newTextBytes) => {
-          const approvalId = `app_${randomUUID()}`;
-          if (req.payload.externalOutput && !canRequestExternalOutput()) return { approved: false };
-          const decision = await this.tasks.approvals.requestApproval({ ...req, approvalId }, abortSignal, "file", undefined,
-            options?.delegated ? undefined : newTextBytes);
-          if (!decision.approved || !entry) return decision;
-          // Bind the receipt to this invocation, never to model text or a later attempt.
-          return { ...decision, onApplied: () => recordFileWrite(taskId, entry.attemptId, approvalId) };
-        }, abortSignal, canRequestExternalOutput);
+        const fsTools = createWorkspaceTools({ primary, extra, reference }, taskId,
+          fileAuthority(this.tasks, taskId, entry, abortSignal, !!options?.delegated, canRequestExternalOutput),
+          abortSignal, canRequestExternalOutput);
         const round = task && daemonDb.getTaskRound(taskId, task.round);
         const localComputer = () => computerEnabled() && !options?.delegated && !!entry?.localWorkspace &&
           entry.controller.signal === abortSignal && entry.delegationOwner === namedAgentOwner() &&
@@ -214,6 +210,12 @@ export class DagTools {
             }
           })
         } as Record<string, any>;
+        if (task?.groupId) {
+          // All group task creation and cross-Bot traffic must pass through the group scheduler.
+          for (const name of ["worker.ask", "worker.message", "worker.inbox", "worker.wait", "task.spawn", "task.query"]) {
+            delete tools[name];
+          }
+        }
         if (!task?.workerId) {
           // These mailbox tools cannot address a sender or inbox outside a worker task.
           delete tools["worker.message"];
@@ -229,7 +231,8 @@ export class DagTools {
           }
         }
         return Object.fromEntries(
-          Object.entries(tools).map(([name, tool]) => [name, countToolCalls(tool, taskId, name, primary, entry?.checks, entry?.attemptId)])
+          Object.entries(scopeTools(tools, primary, request?.contract.outputs)).map(([name, tool]) =>
+            [name, countToolCalls(tool, taskId, name, primary, entry?.checks, entry?.attemptId, request?.kind === "question")])
         ) as Record<SystemToolName, any>;
       },
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
@@ -254,13 +257,21 @@ export class DagTools {
         };
         // A plan worker reports to its lead. It cannot bypass dependency gates via peer mail.
         if (daemonDb.findGroupBoardTaskByTaskId(taskId)?.planSourceId) return { ...localTools, ...handoffTools };
+        const entry = this.tasks.state.activeTasks.get(taskId);
+        if (!entry || !task.workerId) return { ...localTools, ...handoffTools };
+        const request = daemonDb.groupRequestForTask(taskId);
         const collabTools = createGroupCollabTools({
           taskId,
           groupId,
           botId: bot.id,
           botName: bot.name,
-          workerId: task.workerId ?? null,
-          hopDepth: this.host.taskCollabDepth.get(taskId) ?? 0,
+          workerId: task.workerId,
+          attemptId: entry.attemptId,
+          owner: entry.delegationOwner,
+          active: () => this.tasks.state.activeTasks.get(taskId) === entry && !entry.controller.signal.aborted &&
+            entry.delegationOwner === namedAgentOwner() && historySync.canUseTask(taskId, task.createdAt),
+          emitMessage: message => this.host.emit({ type: "group.message", groupId, message }),
+          dispatchQuestion: id => this.host.dispatchQuestion(id),
           isBotBusy: (peerId) => this.host.busyGroupBotIds(groupId).has(peerId),
           appendGroupMessage: (row) => {
             const msg = daemonDb.appendGroupMessage({ groupId, ...row });
@@ -269,40 +280,11 @@ export class DagTools {
           emitMailboxMessage: (row) => this.host.emit({ type: "mailbox.message", message: this.host.mailboxView(row) }),
           emitGateUpdated: (gate) => this.host.emit({ type: "group.gate.updated", groupId, gate }),
           emitBoardUpdated: (boardTask) => this.host.emitBoardUpdated(boardTask),
-          wakeTargetBot: ({ groupId: gid, mail, fromBot, toBot, nextHopDepth }) => {
-            const bodyClean = mail.body.replace(/^\[from_bot:[^\n]+\n/, "").trim();
-            const wakePrompt = [
-              `【群内同事协作邮件 #${mail.id}（${mail.type === "handoff" ? "子任务转交" : "协作提问"}）】`,
-              `发件人：${fromBot.name}（${fromBot.id}）`,
-              `主题：${mail.subject}`,
-              "",
-              bodyClean,
-              "",
-              `请处理以上请求后，调用 collab.replyMail({ mailId: ${mail.id}, body: "..." }) 回复 ${fromBot.name}，以便系统自动唤醒对方继续推进。`
-            ].join("\n");
-            return this.host.wakeGroupBot(gid, toBot, wakePrompt, {
-              actor: `bot:${fromBot.id}`,
-              hopDepth: nextHopDepth
-            });
-          },
-          wakeAskingBot: ({ groupId: gid, originalMail, replyMail, replierBot, askingBot }) => {
-            const bodyClean = replyMail.body.replace(/^\[from_bot:[^\n]+\n/, "").trim();
-            const wakePrompt = [
-              `【收到同事回信（原邮件 #${originalMail.id}）】`,
-              `回复人：${replierBot.name}（${replierBot.id}）`,
-              `主题：${originalMail.subject}`,
-              "",
-              bodyClean,
-              "",
-              "请结合以上回信继续推进你此前的任务。"
-            ].join("\n");
-            const res = this.host.wakeGroupBot(gid, askingBot, wakePrompt, {
-              actor: `bot:${replierBot.id}`,
-              hopDepth: this.host.taskCollabDepth.get(taskId) ?? 0
-            });
-            return { woken: res.queued, taskId: res.taskId, reason: res.reason };
-          }
         });
+        if (request) return request.kind === "question"
+          ? { ...handoffTools, "collab.replyMail": collabTools["collab.replyMail"] }
+          : handoffTools;
+        delete collabTools["collab.replyMail"];
         if (!this.host.isGroupBoardTask(taskId)) return { ...localTools, ...handoffTools, ...collabTools };
         return { ...localTools, ...handoffTools, ...collabTools, ...createGroupBoardTools({
           taskId,

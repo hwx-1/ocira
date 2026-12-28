@@ -1,5 +1,7 @@
+import { assertOriginReceipt } from "./managed-origin.js";
+import { fingerprintPlugin } from "../plugin-scanner/records.js";
 import { directoryIntegrity } from "./install.js";
-import { needsPluginLaunchGrant, validatePermissionRequests, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
+import { needsPluginLaunchGrant, validatePermissionRequests, type PluginPackageOrigin, type PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 
 const launchFields = { "process.spawn": "commands", "env.read": "envKeys", network: "hosts" } as const;
 
@@ -28,6 +30,14 @@ export function missingLaunchPermissions(record: PluginRecordView) {
   });
 }
 
+/** Bind a host-issued origin, content and complete entry point to the review.
+ * Earlier records without origin retain their original identity until upgrade. */
+export function deploymentFingerprint(sourceKey: string, content: string, mcpEntry?: string, mcpArgs?: readonly string[],
+  origin?: PluginPackageOrigin) {
+  return fingerprintPlugin({ sourceKey, content, ...(origin && { origin }), ...(mcpEntry && { mcpEntry }),
+    ...(mcpArgs?.length && { mcpArgs }) });
+}
+
 /** Verify before committing enablement and again before starting the process.
  * Disabling or revoking must never depend on a readable deployment. */
 export function assertDeploymentContent(record: PluginRecordView) {
@@ -36,6 +46,7 @@ export function assertDeploymentContent(record: PluginRecordView) {
   if (!record.source.root || directoryIntegrity(record.source.root) !== digest) {
     throw new Error("插件文件已变化，请重新安装并确认权限");
   }
+  if (record.source.origin) assertOriginReceipt(record.source.root, record.source.origin);
 }
 
 export function assertLaunchPermissions(record: PluginRecordView) {

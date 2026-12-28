@@ -2,7 +2,7 @@ import { Worker as NodeWorker } from "node:worker_threads";
 import { crc32, inflateRawSync } from "node:zlib";
 import { SaxesParser, type SaxesTagNS } from "saxes";
 
-export type DocumentFormat = "pdf" | "docx" | "pptx" | "text";
+export type DocumentFormat = "pdf" | "docx" | "pptx" | "xlsx" | "text";
 
 export const MAX_DOCUMENT_BYTES = 6 * 1024 * 1024;
 const MAX_TEXT = 60_000;
@@ -219,8 +219,102 @@ function presentationSlidePaths(archive: ReturnType<typeof openOfficeContainer>)
   return slides;
 }
 
-function extractOffice(bytes: Uint8Array, format: "docx" | "pptx"): string {
+const SPREADSHEET_NS = new Set([
+  "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+  "http://purl.oclc.org/ooxml/spreadsheetml/main"
+]);
+const WORKSHEET_PATH = /^xl\/worksheets\/sheet[1-9]\d{0,6}\.xml$/;
+
+function extractExcel(archive: ReturnType<typeof openOfficeContainer>): string {
+  const workbookXml = archive.readXml("xl/workbook.xml");
+  if (workbookXml === null) throw new Error("不是受支持的 XLSX 文件：未找到工作簿。");
+  const relsXml = archive.readXml("xl/_rels/workbook.xml.rels");
+  if (relsXml === null) throw new Error("XLSX 文件缺少工作表索引，请重新另存后重试。");
+
+  const targets = new Map<string, string>();
+  parseOfficeXml(relsXml, (tag) => {
+    if (tag.local !== "Relationship" || !PACKAGE_REL_NS.has(tag.uri)) return;
+    const { Id, Target, TargetMode, Type } = tag.attributes;
+    if (!Id?.value || !Target?.value || TargetMode?.value?.toLowerCase() === "external" ||
+        !Type?.value || ![...REL_NS].some((ns) => Type.value === ns + "/worksheet")) return;
+    const p = Target.value.startsWith("/") ? Target.value.slice(1) : "xl/" + Target.value;
+    if (WORKSHEET_PATH.test(p)) targets.set(Id.value, p);
+  });
+
+  const sheets: Array<{ name: string; path: string }> = [];
+  parseOfficeXml(workbookXml, (tag) => {
+    if (!SPREADSHEET_NS.has(tag.uri) || tag.local !== "sheet") return;
+    const name = tag.attributes.name?.value || `Sheet${sheets.length + 1}`;
+    const relId = Object.values(tag.attributes).find(a => a.local === "id" && REL_NS.has(a.uri))?.value;
+    const p = relId && targets.get(relId);
+    if (p && sheets.length < 50) sheets.push({ name, path: p });
+  });
+
+  const sharedStrings: string[] = [];
+  const sharedXml = archive.readXml("xl/sharedStrings.xml");
+  if (sharedXml) {
+    let inSi = false;
+    let inT = false;
+    let buf = "";
+    parseOfficeXml(sharedXml, (tag) => {
+      if (!SPREADSHEET_NS.has(tag.uri)) return;
+      if (tag.local === "si") { inSi = true; buf = ""; }
+      if (inSi && tag.local === "t") inT = true;
+    }, (tag) => {
+      if (!SPREADSHEET_NS.has(tag.uri)) return;
+      if (tag.local === "t") inT = false;
+      if (tag.local === "si") { inSi = false; sharedStrings.push(buf); }
+    }, (text) => { if (inT) buf += text; });
+  }
+
+  const output: string[] = [];
+  let totalLen = 0;
+  let truncated = false;
+  for (const sheet of sheets) {
+    const xml = archive.readXml(sheet.path);
+    if (!xml) continue;
+    const rows: string[] = [];
+    let currentRow: string[] = [];
+    let cellType = "";
+    let cellVal = "";
+    let inVal = false;
+    let inInlineT = false;
+    parseOfficeXml(xml, (tag) => {
+      if (!SPREADSHEET_NS.has(tag.uri)) return;
+      if (tag.local === "row") currentRow = [];
+      if (tag.local === "c") { cellType = tag.attributes.t?.value ?? ""; cellVal = ""; }
+      if (tag.local === "v") inVal = true;
+      if (tag.local === "t") inInlineT = true;
+    }, (tag) => {
+      if (!SPREADSHEET_NS.has(tag.uri)) return;
+      if (tag.local === "v") inVal = false;
+      if (tag.local === "t") inInlineT = false;
+      if (tag.local === "c") {
+        const resolved = cellType === "s" ? (sharedStrings[Number(cellVal)] ?? "") : cellVal;
+        currentRow.push(tidyText(resolved));
+      }
+      if (tag.local === "row" && currentRow.some(Boolean)) rows.push(currentRow.join("\t"));
+    }, (text) => { if (inVal || inInlineT) cellVal += text; });
+
+    if (rows.length) {
+      const block = `[工作表: ${sheet.name}]\n` + rows.join("\n");
+      const remaining = MAX_TEXT - totalLen;
+      if (block.length > remaining) {
+        if (remaining > 0) output.push(block.slice(0, remaining));
+        truncated = true;
+        break;
+      }
+      output.push(block);
+      totalLen += block.length + 2;
+    }
+  }
+  if (!output.length) throw new Error("XLSX 工作簿中没有可读取的单元格文本。");
+  return output.join("\n\n") + (truncated ? TRUNCATION_NOTE : "");
+}
+
+function extractOffice(bytes: Uint8Array, format: "docx" | "pptx" | "xlsx"): string {
   const archive = openOfficeContainer(bytes);
+  if (format === "xlsx") return extractExcel(archive);
   if (format === "docx") {
     const xml = archive.readXml("word/document.xml");
     if (xml === null) throw new Error("不是受支持的 DOCX 文件：未找到正文。");
@@ -317,7 +411,8 @@ export async function extractDocument(bytes: Uint8Array, format: DocumentFormat)
   switch (format) {
     case "pdf": return extractPdf(bytes);
     case "docx":
-    case "pptx": return extractOffice(bytes, format);
+    case "pptx":
+    case "xlsx": return extractOffice(bytes, format);
     case "text": {
       let text: string;
       try { text = readText(bytes); } catch { throw new Error("文本编码不受支持，请另存为 UTF-8 后重试。"); }

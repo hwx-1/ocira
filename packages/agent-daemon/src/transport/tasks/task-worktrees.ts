@@ -1,5 +1,7 @@
 import { RemotePolicy } from "../../system/remote-policy.js";
 import { initializeRunCandidate } from "../../system/run-candidates.js";
+import { executionRequest } from "../../system/group-requests.js";
+import { namedAgentOwner } from "../named-agent-runtime.js";
 import fs from "node:fs";
 import path from "node:path";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
@@ -23,8 +25,11 @@ export class TaskWorktrees {
 
   /** Attach an isolated checkout only once the job can run (and, for manual mode, after review). */
   materializeTaskWorktree(task: TaskRow): WorktreeInfo {
+    const request = executionRequest(task, namedAgentOwner());
+    const commits = request && request.commitSha ? [request.commitSha] :
+      task.groupId ? daemonDb.groupDependencyCommits(task.id) : undefined;
     const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id, checkForTask(task.id),
-      task.groupId ? daemonDb.groupDependencyCommits(task.id) : undefined);
+      commits);
     daemonDb.attachTaskWorktree(task.id, worktree);
     if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
     if (task.workerId) initializeRunCandidate(task, worktree);

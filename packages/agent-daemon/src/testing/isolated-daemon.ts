@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { windowsTestHome } from "./windows-environment.js";
@@ -15,9 +16,12 @@ import { WebSocket, type RawData } from "ws";
 export interface IsolatedDaemonOptions {
   workspace?: string;
   executable?: string;
+  transport?: "ws" | "stdio";
   env?: Record<string, string>;
   /** 启动超时，默认 20 秒（首次 tsx 编译可能较慢） */
   startupTimeoutMs?: number;
+  /** Real registry downloads can take longer than a local fixture. */
+  rpcTimeoutMs?: number;
 }
 
 export interface IsolatedDaemon {
@@ -91,11 +95,11 @@ export async function startIsolatedDaemon(options: IsolatedDaemonOptions = {}): 
     DAEMON_PORT: String(port),
     DAEMON_DB_PATH: path.join(home, "agent-daemon.db"),
     EXPERTS_DIR: path.join(home, "experts"),
-    MYAGENT_TRANSPORT: "ws",
     TASK_QUEUE_AUTO: "0",
     SANDBOX_MODE: "read-only",
     APP_MODE: "personal",
-    ...options.env
+    ...options.env,
+    MYAGENT_TRANSPORT: options.transport ?? "ws"
   };
 
   // Use the same loader as the stdio fixtures. The CLI starts a separate IPC
@@ -104,72 +108,62 @@ export async function startIsolatedDaemon(options: IsolatedDaemonOptions = {}): 
   const child = spawn(options.executable ?? process.execPath, options.executable ? [] : ["--import", loader, entry], {
     cwd: workspace,
     env,
-    stdio: ["ignore", "pipe", "pipe"]
-  });
-  child.stdout.on("data", () => {
-    // 保持 stdout 流动，避免管道阻塞；失败时由健康检查错误附带 stderr。
+    stdio: "pipe"
   });
 
+  const stdio = options.transport === "stdio";
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  const failAll = (error: Error) => { for (const waiter of pending.values()) waiter.reject(error); };
+  const receive = (text: string) => {
+    try {
+      const msg = JSON.parse(text) as { id?: number; result?: unknown; error?: { message?: string } };
+      if (msg.id === undefined) return;
+      const item = pending.get(msg.id);
+      if (msg.error) item?.reject(new Error(msg.error.message ?? "RPC error"));
+      else item?.resolve(msg.result);
+    } catch { /* diagnostics, never a reply */ }
+  };
+  child.on("error", failAll);
+  child.on("exit", code => failAll(new Error("隔离引擎已退出 " + code)));
+  if (stdio) {
+    child.stdin.on("error", failAll);
+    child.stderr.resume();
+    createInterface({ input: child.stdout }).on("line", receive);
+  } else {
+    child.stdout.resume();
+  }
+
+  const request = <T>(method: string, params: Record<string, unknown>, timeout: number) =>
+    new Promise<T>((resolve, reject) => {
+      const id = nextId++;
+      const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      const ws = stdio ? undefined : new WebSocket(`ws://127.0.0.1:${port}`);
+      const cleanup = () => { pending.delete(id); clearTimeout(timer); ws?.close(); };
+      const fail = (error: Error) => { cleanup(); reject(new Error(`${method}: ${error.message}`)); };
+      const timer = setTimeout(() => fail(new Error("RPC 超时")), timeout);
+      pending.set(id, { resolve: value => { cleanup(); resolve(value as T); }, reject: fail });
+      if (ws) {
+        ws.on("error", fail);
+        ws.on("open", () => ws.send(frame));
+        ws.on("message", (data: RawData) => receive(String(data)));
+        ws.on("close", () => { if (pending.has(id)) fail(new Error("连接已断开")); });
+      } else {
+        child.stdin.write(frame + "\n", error => { if (error) fail(error); });
+      }
+    });
+
   try {
-    await waitForHealth(port, child, options.startupTimeoutMs ?? 20_000);
+    const timeout = options.startupTimeoutMs ?? 20_000;
+    if (stdio) await request("auth.status", {}, timeout);
+    else await waitForHealth(port, child, timeout);
   } catch (error) {
     child.kill("SIGKILL");
     fs.rmSync(parent, { recursive: true, force: true });
     throw error;
   }
-
-  let nextId = 1;
-  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-
   const rpc = <T = unknown>(method: string, params: Record<string, unknown> = {}) =>
-    new Promise<T>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
-      const id = nextId++;
-      let buffer = "";
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        ws.close();
-        reject(new Error(`RPC 超时: ${method}`));
-      }, 10_000);
-
-      ws.on("open", () => {
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-      });
-      ws.on("message", (data: RawData) => {
-        buffer += String(data);
-        // 当前服务端每条响应为一个 JSON 文本帧；按行兼容未来分帧。
-        let newline = buffer.indexOf("\n");
-        const consume = (text: string) => {
-          try {
-            const message = JSON.parse(text) as { id?: number; result?: unknown; error?: { message?: string } };
-            if (message.id !== id) return;
-            clearTimeout(timer);
-            pending.delete(id);
-            ws.close();
-            if (message.error) reject(new Error(`${method}: ${message.error.message ?? "RPC error"}`));
-            else resolve(message.result as T);
-          } catch {
-            // 非完整 JSON，等待后续帧。
-          }
-        };
-        while (newline >= 0) {
-          consume(buffer.slice(0, newline));
-          buffer = buffer.slice(newline + 1);
-          newline = buffer.indexOf("\n");
-        }
-        if (buffer.trim().startsWith("{") && buffer.trim().endsWith("}")) {
-          const text = buffer.trim();
-          buffer = "";
-          consume(text);
-        }
-      });
-      ws.on("error", (error: Error) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        reject(error);
-      });
-      pending.set(id, { resolve: (value) => resolve(value as T), reject });
-    });
+    request<T>(method, params, options.rpcTimeoutMs ?? 10_000);
 
   const stop = async () => {
     for (const waiter of pending.values()) waiter.reject(new Error("Daemon 测试实例已停止"));

@@ -2,6 +2,8 @@ import path from "node:path";
 import os from "node:os";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { DaemonDatabase, daemonDb } from "./sqlite.js";
+import { migrateSearchIndex } from "../memory/storage/indexer.js";
+import { MemoryPolicyStore } from "../memory/storage/policy.js";
 import { MemoryStore } from "../memory/storage/store.js";
 import { rankMemoryContext } from "../memory/ranking.js";
 import { buildScopedMemorySources } from "../system/memory-context.js";
@@ -31,6 +33,11 @@ it("recalls automatic evidence older than the recent bucket through the actual t
   expect(db.memoryContextCandidates(projectPath).map(r => r.content)).not.toContain(target);
   const lexicalOnly = new MemoryStore(db.db, () => undefined);
   expect(lexicalOnly.memoryContextCandidates(projectPath, undefined, options).map(r => r.content)).not.toContain(target);
+  expect(db.memory.semanticStatus()).toBe("off");
+  expect(db.memoryContextCandidates(projectPath, undefined, options).map(r => r.content)).not.toContain(target);
+  const policy = new MemoryPolicyStore(db.db);
+  const initial = policy.reconcile({ memoryEnabled: true, memoryAutoGenerate: false, memorySemanticSearch: false });
+  policy.begin({ ...initial, memorySemanticSearch: true }, initial.revision);
   const rows = db.memoryContextCandidates(projectPath, undefined, options);
   expect(rows.find(r => r.content === target)?.similarity).toBeCloseTo(0.66335, 4);
   expect(rankMemoryContext(rows, { ...options, projectPath }).project.map(r => r.content)).toEqual([target]);
@@ -57,7 +64,12 @@ it("filters projects, Bots, archived records and secrets before vector hits can 
   db.addMemory({ id: "own", ...project, content: target });
   db.addMemory({ id: "foreign", ...project, projectPath: other, content: target });
   db.addMemory({ id: "global", scope: "global", content: target });
-  db.addMemory({ id: "secret", ...project, content: target + " password: fake-value-12345678" });
+  const content = target + " password: fake-value-12345678";
+  expect(() => db.addMemory({ id: "secret", ...project, content })).toThrow(/凭证/);
+  // Only pre-existing legacy rows may carry a value now blocked on write.
+  db.db.prepare(`INSERT INTO memories(id,scope,project_path,content,created_at,updated_at)
+    VALUES('secret','project',?,?,1,1)`).run(projectPath, content);
+  migrateSearchIndex(db.db);
   expect(stored(db, "secret")?.bytes).toBeNull();
   const hits = (projectOnly: boolean) => db.memoryContextCandidates(projectPath, "alice", { ...options, projectOnly })
     .filter(r => r.similarity !== undefined).map(r => r.id).sort();
@@ -68,12 +80,12 @@ it("filters projects, Bots, archived records and secrets before vector hits can 
   expect(stored(db, "own")?.bytes).toBeNull();
   expect(hits(true)).toEqual([]);
   expect(hits(false)).toEqual(["alice", "global"]);
-  db.memory.deleteMemoriesByBot("alice");
+  expect(db.memory.deleteMemoriesByBot("alice")).toBe(1);
   expect(stored(db, "alice")).toBeUndefined();
   expect(hits(false)).toEqual(["global"]);
 });
 
-it("maintains the index across rollback, edits, deletion, reuse of IDs and a missing model", () => {
+it("maintains the index across rollback, edits, deletion, rejected ID replays and a missing model", () => {
   const db = open();
   db.addMemory({ id: "m", ...project, content: target });
   const original = stored(db, "m")!;
@@ -86,11 +98,12 @@ it("maintains the index across rollback, edits, deletion, reuse of IDs and a mis
   db.deleteMemory("m");
   expect(stored(db, "m")).toBeUndefined();
   const fallback = new MemoryStore(db.db, () => undefined);
-  fallback.addMemory({ id: "m", ...project, content: "电脑" });
-  expect(stored(db, "m")!.bytes).toBeNull();
-  expect(fallback.memoryContextCandidates(projectPath, undefined, { query: "电脑" })[0].id).toBe("m");
+  expect(() => fallback.addMemory({ id: "m", ...project, content: "电脑" })).toThrow(/删除/);
+  fallback.addMemory({ id: "fresh", ...project, content: "电脑" });
+  expect(stored(db, "fresh")!.bytes).toBeNull();
+  expect(fallback.memoryContextCandidates(projectPath, undefined, { query: "电脑" })[0].id).toBe("fresh");
   expect(db.memoryContextCandidates(projectPath, undefined, { query: "计算机" })[0].similarity).toBeGreaterThan(0.7);
-  expect(stored(db, "m")!.bytes).not.toEqual(original.bytes);
+  expect(stored(db, "fresh")!.bytes).not.toEqual(original.bytes);
 });
 
 it("keeps the best neighbors per source, breaks ties deterministically and never revives a disputed value", () => {
@@ -134,4 +147,43 @@ it("backfills only the requested scope in batches, repairs a version change, and
   const store = new MemoryStore(reopened.db, () => ({ ...localModel()!, embed }));
   expect(store.memoryContextCandidates(projectPath, undefined, options).find(r => r.id === "target")?.similarity).toBeGreaterThan(0.66);
   expect(embed.mock.calls).toEqual([[options.query]]);
+});
+
+it("keeps old specific terms when a common action saturates the lexical and recent buckets", () => {
+  const db = open();
+  const store = new MemoryStore(db.db, () => undefined);
+  store.addMemory({ ...project, id: "font", content: "文件导出空白曾因字体缺失，补装后恢复。" });
+  for (let i = 0; i < 96; i++) {
+    store.addMemory({ ...project, id: "site-" + i, content: `车间 ${i} 缺少领用人签名时禁止提交。` });
+    store.addMemory({ ...project, id: "line-" + i, content: `产线 ${i} 吊臂验收报告不允许更换原先的责任人。` });
+  }
+  db.db.prepare("UPDATE memories SET updated_at=1 WHERE id='font'").run();
+  const read = (query: string) => store.memoryContextCandidates(projectPath, undefined, { ...options, query });
+  expect(read("缺少字体出现什么现象").map(row => row.id)).toContain("font");
+  expect(rankMemoryContext(read("更换收件地址"), { projectPath, query: "更换收件地址" }).project).toEqual([]);
+  expect(rankMemoryContext(read("吊臂验收报告"), { projectPath, query: "吊臂验收报告" }).project).not.toEqual([]);
+});
+
+it("does not let a dense cluster of almost tied templates crowd out a separate paraphrase", () => {
+  const db = open();
+  const model = {
+    version: "repetitive-topics", dimensions: 3,
+    embed(text: string) {
+      if (text.startsWith("inspection")) return Float32Array.of(.48, Math.sqrt(1 - .48 ** 2), 0);
+      if (text.startsWith("freight")) return Float32Array.of(.46, 0, Math.sqrt(1 - .46 ** 2));
+      return Float32Array.of(1, 0, 0);
+    }
+  };
+  const store = new MemoryStore(db.db, () => model);
+  for (let i = 0; i < 32; i++) store.addMemory({ ...project, id: "form-" + i, content: "inspection checklist for asset " + i });
+  const query = "delivery schedule";
+  const read = () => rankMemoryContext(store.memoryContextCandidates(projectPath, undefined, { ...options, query }),
+    { projectPath, query }).project.map(item => item.id);
+  const raw = store.memoryContextCandidates(projectPath, undefined, { ...options, query });
+  expect(raw.some(row => (row.similarity ?? 0) > .47)).toBe(true);
+  expect(read()).toEqual([]);
+  store.addMemory({ ...project, id: "specific", content: "freight arrival estimates" });
+  expect(read()).toEqual(["specific"]);
+  store.updateMemory("form-0", { pinned: true });
+  expect(read()).toEqual(["form-0", "specific"]);
 });

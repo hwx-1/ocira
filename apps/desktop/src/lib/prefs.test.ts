@@ -57,3 +57,9 @@ test("quota failure retains setting for this launch, unrelated edits preserve th
   savePrefs({ ...loadPrefs(), defaultIsolation: "worktree" });
   expect(entries.get(ISOLATION_STORAGE_KEY)).toBe("worktree");
 });
+
+test("supports V2 coral accent as default and round-trips through theme files", () => {
+  expect(DEFAULT_PREFS.accent).toBe("coral");
+  const patch = parseThemeFile({ accent: "coral", darkPalette: { accent: "coral" } });
+  expect(patch).toMatchObject({ accent: "coral", darkPalette: { accent: "coral" } });
+});

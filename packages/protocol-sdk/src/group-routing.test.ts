@@ -206,4 +206,12 @@ describe("群聊开工意图", () => {
     expect(isGroupResume("@总控，继续")).toBe(true);
     expect(isGroupProgressQuery("@总控：查看进度")).toBe(true);
   });
+  it("引用和代码块中的停顿或开工词不会污染真实群聊意图", () => {
+    const pastedHold = "@所有人 开始干活\n```ts\n// 不要修改文件，仅讨论\n```\n> 先别开工";
+    expect(isGroupDiscussionOnly(pastedHold)).toBe(false);
+    expect(isUserExecutionGoAhead(pastedHold)).toBe(true);
+    const pastedGo = "@所有人 先讨论一下\n```\n开始干活，直接开工\n```";
+    expect(isGroupDiscussionOnly(pastedGo)).toBe(true);
+    expect(isUserExecutionGoAhead(pastedGo)).toBe(false);
+  });
 });

@@ -32,6 +32,19 @@ export const taskTables = `
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_live_attempt ON task_attempts(task_id) WHERE status = 'running';
       CREATE INDEX IF NOT EXISTS idx_attempt_history ON task_attempts(task_id, round);
+      CREATE TABLE IF NOT EXISTS task_file_operations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        attempt_id TEXT NOT NULL REFERENCES task_attempts(id) ON DELETE CASCADE,
+        approval_id TEXT UNIQUE,
+        target_key TEXT NOT NULL,
+        before_version TEXT,
+        after_version TEXT,
+        transition_order INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL CHECK (state IN ('requested','approved','denied','writing','applied','conflict','failed')),
+        reason TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_attempt_file_operations ON task_file_operations(attempt_id,id);
       CREATE TABLE IF NOT EXISTS task_checkpoints (
         task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
         round INTEGER NOT NULL,

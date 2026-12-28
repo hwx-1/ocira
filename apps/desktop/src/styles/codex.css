@@ -1,31 +1,33 @@
-/* 极简无边框浅色主题（留白与轻色阶分层，替代多余线条与卡片） */
+/* Ocira Desktop V2 — Warm Alabaster (Light) & Carbon Studio (Dark) token foundation */
 :root {
-  --sidebar-base: #f6f6f4;
+  --bg-canvas: #f2f2ee;
+  --sidebar-base: #f8f8f5;
   --bg-sidebar: var(--sidebar-base);
-  --bg-hover: #eeeeec;
-  --bg-active: #e9e9e6;
-  --bg-bubble: #f3f3f1;
-  --bg-subtle: #f7f7f6;
-  --bg-thinking: #f5f6fa;
-  --bg-thinking-hover: #eceef6;
-  --text-primary: #202226;
-  --text-secondary: #696d74;
-  --text-tertiary: #85888e;
-  --text-thinking: #5c6578;
-  --text-thinking-head: #697386;
-  --thinking-accent: #6366f1;
-  --border: #e8e8e6;
-  --border-strong: #dddedc;
-  --accent: #202226;
+  --bg-elevated: #f4f4f0;
+  --bg-hover: #ecece7;
+  --bg-active: #e4e4de;
+  --bg-bubble: #f4f4f0;
+  --bg-subtle: #f5f5f2;
+  --bg-thinking: #f4f5fa;
+  --bg-thinking-hover: #ebedf6;
+  --text-primary: #16181d;
+  --text-secondary: #5a606e;
+  --text-tertiary: #8b919e;
+  --text-thinking: #555e72;
+  --text-thinking-head: #636d82;
+  --thinking-accent: #5b6ef5;
+  --border: #e6e6e0;
+  --border-strong: #d4d4cc;
+  --accent: #e85435;
   --accent-contrast: #ffffff;
-  --green: #137a59;
-  --green-bg: #eaf7f0;
+  --green: #13875e;
+  --green-bg: #e9f8f1;
   --red: #c92a2a;
   --red-bg: #fdf0f0;
-  --amber: #9a6700;
-  --amber-bg: #fdf6e3;
-  --amber-border: #ead8a6;
-  --blue: #2563eb;
+  --amber: #b87309;
+  --amber-bg: #fef6e6;
+  --amber-border: #f2d399;
+  --blue: #3b5bdb;
   /* 代码与 Markdown 语法高亮变量（浅色模式） */
   --syn-keyword: #7c3aed;
   --syn-string: #15803d;
@@ -36,16 +38,16 @@
   --syn-prop: #0369a1;
   --syn-op: #64748b;
   --syn-meta: #9333ea;
-  --syn-inline-bg: rgba(15, 23, 42, 0.06);
+  --syn-inline-bg: rgba(22, 24, 29, 0.06);
   --syn-inline-fg: #0f4c81;
-  --syn-inline-border: rgba(15, 23, 42, 0.08);
+  --syn-inline-border: rgba(22, 24, 29, 0.09);
   /* 布局尺寸：侧栏宽度。侧栏本体与贴靠它的浮层（如更新卡片）都读这一个变量，
      窄窗口的收窄值在 @media (max-width: 980px) 里改这一处即可，别在组件里重复写死像素。 */
-  --sidebar-w: 244px;
+  --sidebar-w: 248px;
   --radius-s: 8px;
   --radius-m: 12px;
-  --radius-l: 22px;
-  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --radius-l: 20px;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 * {
@@ -1736,51 +1738,58 @@ button {
   font-size: 12px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
 }
-/* ---------- 个性化：深色主题 / 强调色 / 字号 ---------- */
+/* ---------- 个性化：Carbon Studio 深色主题 / V2 品牌强调色 / 字号 ---------- */
 :root[data-theme="dark"] {
-  --sidebar-base: #121316;
-  --bg-hover: #23252b;
-  --bg-active: #2b2e36;
-  --bg-bubble: #252830;
-  --bg-subtle: #202227;
-  --bg-thinking: #1e2029;
-  --bg-thinking-hover: #252836;
-  --text-primary: #f0f2f5;
-  --text-secondary: #9ca3af;
-  --text-tertiary: #6e7685;
+  --bg-canvas: #0c0d10;
+  --sidebar-base: #111318;
+  --bg-elevated: #1c2029;
+  --bg-hover: #232836;
+  --bg-active: #2a3040;
+  --bg-bubble: #1c2029;
+  --bg-subtle: #1c2029;
+  --bg-thinking: #171b26;
+  --bg-thinking-hover: #1e2333;
+  --text-primary: #f3f4f7;
+  --text-secondary: #9ca3b4;
+  --text-tertiary: #697082;
   --text-thinking: #98a2b8;
   --text-thinking-head: #8a95ae;
-  --thinking-accent: #818cf8;
-  --border: rgba(255, 255, 255, 0.06);
-  --border-strong: rgba(255, 255, 255, 0.12);
-  --accent: #f0f2f5;
-  --accent-contrast: #111318;
-  --green: #3fb950;
-  --green-bg: #12261e;
-  --red: #f85149;
-  --red-bg: #2d1517;
-  --amber: #d29922;
-  --amber-bg: #2b2110;
-  --amber-border: #57431a;
-  --blue: #60a5fa;
-  /* 代码与 Markdown 语法高亮变量（深色模式） */
+  --thinking-accent: #6e8bff;
+  --border: #222632;
+  --border-strong: #313748;
+  --accent: #ff6a4a;
+  --accent-contrast: #ffffff;
+  --green: #22c58b;
+  --green-bg: #122822;
+  --red: #f05252;
+  --red-bg: #2b1619;
+  --amber: #f5a623;
+  --amber-bg: #2a2112;
+  --amber-border: #57401a;
+  --blue: #6e8bff;
+  /* 代码与 Markdown 语法高亮变量（Carbon Studio 深色模式） */
   --syn-keyword: #c084fc;
-  --syn-string: #86efac;
-  --syn-comment: #6b7280;
+  --syn-string: #4ade80;
+  --syn-comment: #64748b;
   --syn-number: #fbbf24;
-  --syn-type: #67e8f9;
-  --syn-fn: #93c5fd;
+  --syn-type: #2dd4bf;
+  --syn-fn: #60a5fa;
   --syn-prop: #7dd3fc;
   --syn-op: #94a3b8;
   --syn-meta: #e879f9;
   --syn-inline-bg: rgba(148, 163, 184, 0.14);
   --syn-inline-fg: #93c5fd;
-  --syn-inline-border: rgba(148, 163, 184, 0.18);
+  --syn-inline-border: rgba(148, 163, 184, 0.2);
 }
-:root[data-accent="blue"] { --accent: #0969da; --accent-contrast: #fff; }
-:root[data-accent="green"] { --accent: #1a7f37; --accent-contrast: #fff; }
-:root[data-accent="purple"] { --accent: #8250df; --accent-contrast: #fff; }
-:root[data-theme="dark"][data-accent="ink"] { --accent: #ececec; --accent-contrast: #0d0d0d; }
+:root[data-accent="coral"] { --accent: #e85435; --accent-contrast: #ffffff; }
+:root[data-theme="dark"][data-accent="coral"] { --accent: #ff6a4a; --accent-contrast: #ffffff; }
+:root[data-accent="ink"] { --accent: #16181d; --accent-contrast: #ffffff; }
+:root[data-accent="blue"] { --accent: #3b5bdb; --accent-contrast: #ffffff; }
+:root[data-theme="dark"][data-accent="blue"] { --accent: #6e8bff; --accent-contrast: #0d1221; }
+:root[data-accent="green"] { --accent: #13875e; --accent-contrast: #ffffff; }
+:root[data-theme="dark"][data-accent="green"] { --accent: #22c58b; --accent-contrast: #091d16; }
+:root[data-accent="purple"] { --accent: #8250df; --accent-contrast: #ffffff; }
+:root[data-theme="dark"][data-accent="ink"] { --accent: #f3f4f7; --accent-contrast: #0c0d10; }
 :root[data-translucent-sidebar="true"] {
   --bg-sidebar: color-mix(in srgb, var(--sidebar-base) 70%, transparent);
 }

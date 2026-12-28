@@ -1,7 +1,7 @@
 import type { GuardianApprovalReviewStatus } from "./vendor/GuardianApprovalReviewStatus.js";
 import { z } from "zod";
 import type { ComputerActionType } from "./plugin-tool-ids.js";
-import type { TaskInput } from "./task-input.js";
+import { TurnCollaborationModeSchema, type TaskInput, type TurnCollaborationMode } from "./task-input.js";
 import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
@@ -17,6 +17,20 @@ export interface TaskCheckReceipt {
   jobId?: string;
 }
 
+/** Safe projection of the attempt's file operations. Never contains paths, file contents or approvals. */
+export const FileDeliverySchema = z.object({
+  outcome: z.enum(["satisfied", "blocked", "failed", "partial", "uncertain"]),
+  reason: z.enum(["policy_denied", "user_rejected", "read_only", "permission_changed", "out_of_scope",
+    "conflict", "write_failed", "write_unknown", "missing_input", "missing_output", "check_failed",
+    "approval_expired", "review_denied"]).optional(),
+  applied: z.number().int().nonnegative(),
+  required: z.number().int().nonnegative(),
+  missing: z.number().int().nonnegative(),
+  /** Only set after observing the checkout at settlement. */
+  dirty: z.boolean().optional()
+}).refine(result => result.missing <= result.required);
+export type FileDelivery = z.infer<typeof FileDeliverySchema>;
+
 /** Task-local progress and references only. Excludes prompts, tool output, commands and permissions. */
 export interface TaskCheckpoint {
   taskId: string;
@@ -31,6 +45,7 @@ export interface TaskCheckpoint {
   possibleChanges: boolean;
   /** Host-observed workspace file writes. Missing means no proof, not no changes. */
   appliedFileWrites?: number;
+  files?: FileDelivery;
   totalChecks: number;
   passedChecks: number;
   delivery?: "task_branch" | "workspace" | "draft" | "applied";
@@ -283,6 +298,18 @@ export const RpcRequestSchema = z.object({
     "memory.candidates.list",
     "memory.candidates.approve",
     "memory.candidates.reject",
+    "memory.v2.list",
+    "memory.v2.get",
+    "memory.v2.search",
+    "memory.v2.sources",
+    "memory.v2.review",
+    "memory.v2.resolveConflict",
+    "memory.v2.policy",
+    "memory.v2.create",
+    "memory.v2.update",
+    "memory.v2.setStatus",
+    "memory.v2.delete",
+    "memory.v2.clear",
     "memory.summaries.get",
     "memory.summaries.set",
     "memory.summaries.run",
@@ -437,7 +464,8 @@ export const RpcRequestSchema = z.object({
     "settings.export",
     "cloud.session",
     "cloud.status",
-    "cloud.token",
+    "cloud.history",
+    "cloud.billing",
     "auth.status",
     "auth.setup",
     "auth.login",
@@ -473,9 +501,13 @@ export const TaskStartParamsSchema = z
     isolation: z.enum(["local", "worktree"]).optional(),
     attachmentIds: z.array(z.string()).optional(),
     /** 仅对显式开启的任务生效：DAG 生成后等待人工批准计划再执行 */
-    requirePlanApproval: z.boolean().optional()
+    requirePlanApproval: z.boolean().optional(),
+    /** 显式协作模式（对齐 Codex Collaboration Mode）：auto / plan / clarify / execute */
+    turnMode: TurnCollaborationModeSchema.optional()
   })
   .passthrough();
+
+export type { TurnCollaborationMode };
 
 /** 任务执行隔离模式：local = 直接在项目目录执行；worktree = Git worktree 隔离分支执行 */
 export type TaskIsolation = "local" | "worktree";
@@ -500,7 +532,7 @@ export interface WorktreeDiffResult {
 }
 
 export interface ModelRetryEvent {
-  phase: "request" | "stream";
+  phase: "request" | "stream" | "structure";
   attempt: number;
   limit: number;
   delayMs: number;
@@ -727,6 +759,7 @@ export type DaemonEvent = (
     }
   | {
       type: "task.finished";
+      files?: FileDelivery;
       failure?: DagFailure;
       botReminder?: boolean;
       botReminderSilent?: boolean;
@@ -1572,6 +1605,9 @@ export interface MemoryEntry {
   sourceTaskId?: string | null;
   sourceSessionId?: string | null;
   provenance?: ProjectMemoryProvenance;
+  /** Active entries omit state for compatibility with older engines. */
+  state?: "active" | "disabled" | "stale";
+  validUntil?: number;
 }
 
 /** Pending, owner-local evidence. This is not a usable memory until reviewed. */
@@ -1771,6 +1807,8 @@ export interface GroupMessageMeta {
   collabKind?: "mail" | "mail_reply" | "status";
   mailId?: number;
   mailType?: "question" | "handoff" | "status";
+  /** Plain text supplied by the requesting member. The gate owns the actual scope. */
+  requestText?: string;
   fromBotId?: string;
   toBotId?: string;
   subject?: string;

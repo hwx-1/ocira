@@ -1,4 +1,5 @@
 import { DEFAULT_GENERAL_EXPERT_ID, type DagExecutionPlan } from "@myagent/protocol-sdk";
+import { analyzeNodeConstraints } from "../../intent/constraints.js";
 import type { WorkflowHost } from "./contracts.js";
 import { GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
 
@@ -8,16 +9,11 @@ export function normalizePlanRoutes(host: Pick<WorkflowHost, "services">, plan: 
     ? host.services.experts.listAutoRoutableExperts()
     : host.services.experts.listExperts().filter((expert) => expert.invocationMode === "auto");
   const notes: string[] = [];
-  const writeIntent = /(修改|修复|实现|编写|重构|新增|写入|落地|生成.{0,8}(?:文件|代码|文档)|fix|implement|refactor|write|create|patch)/i;
-  const commandIntent = /(运行|执行.{0,6}(?:命令|脚本|测试|构建|检查)|测试|构建|类型检查|安装依赖|跑一下|run\s|test\s|build\s|typecheck|pnpm|npm|cargo)/i;
-  const readOnlyIntent = /(只读|不要修改|禁止修改|严禁修改|不得修改|无需修改|仅审查|仅分析|只输出建议|代码评审|代码审查|评审|审阅|审查|审计|不要运行|无需运行)/;
-  const explicitReadOnlyScope = /(?:不要修改|禁止修改|严禁修改|不得修改|无需修改|仅审查|仅分析|只做分析|只输出建议|不要运行|无需运行|只读节点)/;
 
   for (const node of plan.nodes) {
     const nodeInstruction = `${node.title}\n${node.instruction}`;
-    const needsWrite = writeIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
-    const needsTerminal = commandIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
-    const actionWithoutReadOnlyBan = (writeIntent.test(nodeInstruction) || commandIntent.test(nodeInstruction)) && !explicitReadOnlyScope.test(nodeInstruction);
+    const { needsWrite, needsTerminal, explicitReadOnly } = analyzeNodeConstraints(nodeInstruction);
+    const actionWithoutReadOnlyBan = (needsWrite || needsTerminal) && !explicitReadOnly;
 
     // 防御规划器误填 writePaths 导致节点被 scopeTools 剥夺编辑或终端能力（常见于结构化输出模型给验证/修复节点填 []）
     if (node.isVerificationStep && node.writePaths !== undefined) {

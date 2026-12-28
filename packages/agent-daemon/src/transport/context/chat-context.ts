@@ -1,3 +1,4 @@
+import path from "node:path";
 import { createHash } from "node:crypto";
 import type { ChatSendInput } from "@myagent/protocol-sdk";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
@@ -15,7 +16,7 @@ import { loadBotPrompt, readBotMetadata } from "../../system/bot-store.js";
 import { buildBotFirstRunRules, findBotTemplate } from "../../system/bot-templates.js";
 import { buildDirectives } from "../../system/directives.js";
 import { canSaveChatAssets } from "../../system/generated-assets.js";
-import { canReadThreadMemory } from "../../system/thread-memory.js";
+import { captureChatRead } from "../../system/thread-memory.js";
 import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
 import { BOT_CHAT_SYSTEM_PROMPT, CHAT_ASSET_RULE, CHAT_INLINE_RULE, CHAT_SYSTEM_PROMPT } from "./chat-prompts.js";
@@ -40,14 +41,21 @@ interface ChatTurn {
 export function buildChatContext(turn: ChatTurn) {
   const { input, bot, summonedBot, lastText, sessionId, existing, sessionProject, incomingProject, isFirstRunKickoff } = turn;
   const activeBot = summonedBot ?? bot;
-  const memoryProjectPath = existing?.groupId
-    ? daemonDb.getGroup(existing.groupId)?.project_path
-    : sessionProject ?? summonedBot?.project_path;
+  // appendChatTurn persists the binding only on creation. A later path
+  // hint or temporary mention must not widen an existing unbound session.
+  const binding = existing?.groupId ? daemonDb.getGroup(existing.groupId)?.project_path
+    : existing ? existing.projectPath : sessionProject;
+  const project = binding && path.isAbsolute(binding) ? daemonDb.getProject(path.resolve(binding)) : undefined;
+  const memoryProjectPath = project?.path;
+  const usesOwnBotPrompt = bot && (!summonedBot || summonedBot.id === bot.id);
+  const read = turn.remote ? () => false : captureChatRead(sessionId, turn.owner);
   const retrieval = createTurnRetrieval({
     audience: turn.remote ? "external" : existing?.groupId ? "project" : "private",
-    projectPath: memoryProjectPath ?? undefined, botId: activeBot?.id, query: lastText
+    projectPath: memoryProjectPath, botId: usesOwnBotPrompt ? bot.id : undefined, query: lastText
   }, {
-    canReadMemory: () => engineSettings.get().personalization.memoryEnabled && canReadThreadMemory({ kind: "chat", id: sessionId }),
+    canReadMemory: () => read()
+      && (!project || daemonDb.getProject(project.path)?.createdAt === project.createdAt)
+      && (!usesOwnBotPrompt || Boolean(daemonDb.getBot(bot.id)?.enabled)),
     memory: buildScopedMemorySources
   });
   const guidance: ContextSource[] = [];
@@ -60,7 +68,6 @@ export function buildChatContext(turn: ChatTurn) {
     guidance.push(...turn.projectGuidance.sources(guidanceOwner, guidanceProject, () =>
       turn.owner() === guidanceOwner && (!existing || historySync.canUseConversation(sessionId, existing.createdAt))));
   }
-  const usesOwnBotPrompt = bot && (!summonedBot || summonedBot.id === bot.id);
   const botAutomations = usesOwnBotPrompt ? daemonDb.listBotAutomations(bot.id) : [];
   const botAutomationsSummary = bot && botAutomations.length > 0
     ? `【当前 Bot 的自动化任务清单（供提案引用）】\n${botAutomations.map((a) => `- id=${a.id} | 名称=${a.name} | 类型=${a.trigger_type}${a.schedule ? ` (${a.schedule})` : ""} | 状态=${a.enabled ? "已启用" : "已暂停"}`).join("\n")}`
@@ -84,7 +91,7 @@ export function buildChatContext(turn: ChatTurn) {
     : "";
   // A temporary mention in a group inherits the same project-only scope as the bound Bot.
   const persona = activeBot && loadBotPrompt(activeBot, {
-    ...retrieval.botOptions(), contextSources: role
+    ...retrieval.botOptions(), ...(!usesOwnBotPrompt && { includeMemory: false }), contextSources: role
   });
   const mention = summonedBot && !usesOwnBotPrompt
     ? `【本轮由用户通过 @ 召唤「${summonedBot.name}」${bot ? "协同" : ""}作答】` : "";

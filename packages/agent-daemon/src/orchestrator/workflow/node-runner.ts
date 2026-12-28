@@ -49,12 +49,30 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     // All attempts share the original ceiling, including plugin hooks and verification retries.
     const runAttempt = (prompt: string, history?: typeof structuredHistory) => execute({
       taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt,
+      advisoryReasoningEffort: run.turn.analysis?.recommendedEffort,
       get allowWrite() { return controls.cliWritable(); },
       readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
       systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: controls.getStepTools(),
       getStepTools: controls.getStepTools, onSteering: controls.onSteering,
+      expectation: {
+        workspaceWrite: controls.canWriteWorkspace && (run.turn.intent === "edit" || run.turn.intent === "resume_edit")
+          && !node.isVerificationStep && !node.clarification,
+        documentOutput: controls.available("create_document") && !node.clarification,
+        verification: node.isVerificationStep
+      },
+      fallback: {
+        userRequest: run.retrieval.query,
+        capabilities: () => ({
+          canUseComputer: controls.available("computer_apps"),
+          canCreateDocument: controls.available("create_document"),
+          canWriteWorkspace: controls.canWriteWorkspace && (controls.available("fs_writeFile") || controls.available("fs_editFile")),
+          canAskUser: controls.available("user_ask")
+        }),
+        promoteGroup: (group) => controls.promoteGroup(group)
+      },
       broadcast: host.hooks.broadcast,
       consumeSteeringMessages: host.hooks.consumeSteeringMessages,
+      consumePeerReplies: host.hooks.consumePeerReplies,
       progress: (chunk, retry) => emitNodeStatus(host, taskId, node, chunk, retry)
     });
     let { fullOutput, finalText, continuedBody, finishReason } = await runAttempt(promptWithContext, structuredHistory);

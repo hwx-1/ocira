@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { RpcRequestSchema } from "@myagent/protocol-sdk";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { MemoryV2Contracts, RpcRequestSchema } from "@myagent/protocol-sdk";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { RpcContext } from "./context.js";
@@ -31,6 +33,13 @@ it("covers every SDK method except the five connection authentication calls", ()
     expect(methods.delete(method)).toBe(true);
   }
   expect(new Set(createTestRuntime().routes.keys())).toEqual(methods);
+});
+
+it("keeps Memory V2 schemas and the generated local contract aligned with actual routes", () => {
+  const registered = [...createTestRuntime().routes.keys()].filter(method => method.startsWith("memory.v2.")).sort();
+  expect(registered).toEqual(Object.keys(MemoryV2Contracts).sort());
+  const script = fileURLToPath(new URL("../../../scripts/memory-eval/rpc.mjs", import.meta.url));
+  expect(execFileSync(process.execPath, [script], { encoding: "utf8" })).toContain(registered.length + " methods, ");
 });
 
 it("persists Bot file edits in the restored directory and refreshes the inspector and prompt", async () => {

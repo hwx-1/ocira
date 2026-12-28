@@ -86,14 +86,24 @@ export class DagScheduler {
         if (this.tasks.state.activeTasks.get(taskId)?.controller.signal !== signal) return;
         return this.tasks.state.taskDocuments.get(taskId)?.finish(reply);
       },
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary, input, signal }) => {
+      fileAccess: (id, signal) => this.tasks.approvals.fileAccess(daemonDb.getTask(id), signal),
+      deferFinalAnswer: true,
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, sourceNodeId, toolSummary, input, signal }) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
         active.reported = status;
         if (status === "waiting_input" && input?.round === round) active.input = input;
         if (assistantOutput.trim() || toolSummary?.trim()) {
-          active.transcript = { content: assistantOutput.trim(), toolSummary: toolSummary?.trim() || undefined };
+          active.transcript = { content: assistantOutput.trim(), sourceNodeId, publish: true, toolSummary: toolSummary?.trim() || undefined };
         }
+      },
+      consumePeerReplies: (taskId, signal) => {
+        const active = this.tasks.state.activeTasks.get(taskId);
+        if (!active || active.controller.signal !== signal || signal.aborted ||
+            active.delegationOwner !== namedAgentOwner()) return [];
+        const task = daemonDb.getTask(taskId);
+        if (!task?.groupId || !historySync.canUseTask(taskId, task.createdAt)) return [];
+        return daemonDb.consumeGroupReplies(taskId, active.attemptId, active.delegationOwner);
       },
       consumeSteeringMessages: (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);

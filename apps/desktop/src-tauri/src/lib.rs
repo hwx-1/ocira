@@ -31,7 +31,6 @@ use window_state::{
 
 const MAX_AUTO_RESTARTS: u32 = 5;
 const MAX_LOG_LINES: usize = 120;
-const READY_PROBE_TIMEOUT_SECS: u64 = 25;
 const HEALTHY_RESET_SECS: u64 = 15;
 
 /// 本机引擎（Agent Daemon）状态。
@@ -44,6 +43,7 @@ struct EngineState {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
     alive: Mutex<bool>,
+    readiness: Mutex<engine_startup::Readiness>,
     /// 引擎生命周期代次：每次拉起或停止递增，防止旧子进程的 Terminated 误伤新实例
     generation: AtomicU64,
     /// 应用退出中：置 true 后不再自动重启
@@ -68,6 +68,7 @@ impl Default for EngineState {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             alive: Mutex::new(false),
+            readiness: Mutex::new(engine_startup::Readiness::default()),
             generation: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             restart_attempts: AtomicU32::new(0),
@@ -212,11 +213,11 @@ async fn engine_request(
 /// 启动后做一次 system.ping 握手作为真实就绪信号，替代前端盲等定时器。
 fn spawn_ready_probe(app: AppHandle, gen: u64) {
     tauri::async_runtime::spawn(async move {
-        let started = tokio::time::Instant::now();
-        let deadline = started + Duration::from_secs(READY_PROBE_TIMEOUT_SECS);
-        push_engine_log(&app, "[host] stage=host.ping phase=begin timeoutMs=25000");
+        use engine_startup::{Probe, READY_IDLE};
+        let started = Instant::now();
+        push_engine_log(&app, format!("[host] stage=host.ping phase=begin idleMs={}", READY_IDLE.as_millis()));
         let mut invalid_reply = false;
-        while tokio::time::Instant::now() < deadline {
+        loop {
             let state = app.state::<EngineState>();
             if state.generation.load(Ordering::SeqCst) != gen
                 || state.shutting_down.load(Ordering::SeqCst)
@@ -224,8 +225,16 @@ fn spawn_ready_probe(app: AppHandle, gen: u64) {
             {
                 return;
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match call_engine_rpc(&app, "system.ping", json!({}), remaining.min(Duration::from_secs(2))).await {
+            let probe = state.readiness.lock().unwrap().probe(started, Instant::now());
+            let timeout = match probe {
+                Probe::Wait => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                Probe::Timeout => break,
+                Probe::Ping(timeout) => timeout,
+            };
+            match call_engine_rpc(&app, "system.ping", json!({}), timeout).await {
                 Ok(value) if value.get("status").and_then(Value::as_str) == Some("alive") => {
                     let _guard = state.lifecycle.lock().unwrap();
                     if state.generation.load(Ordering::SeqCst) != gen
@@ -270,7 +279,7 @@ fn spawn_ready_probe(app: AppHandle, gen: u64) {
             let (msg, diagnostic) = if invalid_reply {
                 ("引擎就绪握手返回不兼容的响应", "handshake_invalid")
             } else {
-                ("引擎启动超过 25 秒仍未响应就绪握手", "handshake_timeout")
+                ("引擎连续 25 秒没有迁移进度或就绪响应", "handshake_timeout")
             };
             push_engine_log(&app, format!("[host] stage=host.ping phase=failed category={diagnostic} elapsedMs={}", started.elapsed().as_millis()));
             set_engine_phase(&app, "failed", Some(msg.to_string()), None, None, Some(diagnostic));
@@ -323,6 +332,7 @@ fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
     push_engine_log(app, "[host] stage=host.spawn phase=begin");
     let gen = {
         let state = app.state::<EngineState>();
+        *state.readiness.lock().unwrap() = engine_startup::Readiness::default();
         state.generation.fetch_add(1, Ordering::SeqCst) + 1
     };
     let attempt = app.state::<EngineState>().restart_attempts.load(Ordering::SeqCst);
@@ -392,8 +402,17 @@ fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
                 }
                 CommandEvent::Stderr(bytes) => {
                     for line in String::from_utf8_lossy(&bytes).lines() {
-                        if let Some(safe) = engine_startup::startup_log(line) {
-                            push_engine_log(&handle, format!("[engine] {safe}"));
+                        if let Some((safe, signal)) = engine_startup::startup_log(line) {
+                            let starting = matches!(state.phase.lock().unwrap().as_str(), "starting" | "restarting");
+                            let progress = matches!(signal, engine_startup::Signal::MemoryProgress(_));
+                            let changed = starting && state.readiness.lock().unwrap().observe(signal, Instant::now());
+                            if changed {
+                                let _ = handle.emit("daemon-state", engine_status(&state));
+                            }
+                            // Avoid filling the diagnostic ring with progress notifications.
+                            if !progress || changed {
+                                push_engine_log(&handle, format!("[engine] {safe}"));
+                            }
                         } else if let Some(marker) = engine_startup::lock_marker(line) {
                             lock_marker = Some(marker);
                             push_engine_log(&handle, format!("[engine] {marker}"));
@@ -535,8 +554,16 @@ fn daemon_state(state: tauri::State<'_, EngineState>) -> String {
 #[tauri::command]
 fn daemon_status(state: tauri::State<'_, EngineState>) -> Value {
     let _guard = state.lifecycle.lock().unwrap();
+    engine_status(&state)
+}
+
+fn engine_status(state: &EngineState) -> Value {
+    let phase = state.phase.lock().unwrap().clone();
+    let migrating = matches!(phase.as_str(), "starting" | "restarting")
+        && state.readiness.lock().unwrap().migrating();
     json!({
-        "state": state.phase.lock().unwrap().clone(),
+        "state": phase,
+        "memoryMigration": migrating,
         "alive": *state.alive.lock().unwrap(),
         "attempt": state.restart_attempts.load(Ordering::SeqCst),
         "maxAttempts": MAX_AUTO_RESTARTS,

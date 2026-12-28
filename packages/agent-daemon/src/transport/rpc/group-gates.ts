@@ -1,6 +1,8 @@
 import { RemotePolicy } from "../../system/remote-policy.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { decisionGateView } from "../../system/group-collab-tools.js";
+import { REQUEST_GATE_PREFIX } from "../../system/group-requests.js";
+import { namedAgentOwner } from "../named-agent-runtime.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
@@ -16,7 +18,7 @@ export class GroupGateRpc {
         .filter(row => !policy || policy.groups.gate(groupId, row)).map(decisionGateView);
       reply({ groupId, gates });
     },
-    "group.gate.resolve": ({ params, reply }) => {
+    "group.gate.resolve": async ({ params, reply, remote, clientOwner }) => {
       const gateId = String(params.gateId || "");
       const existing = daemonDb.getDecisionGate(gateId);
       if (!existing) throw new Error("决策门不存在");
@@ -28,6 +30,39 @@ export class GroupGateRpc {
       const note = typeof params.note === "string" && params.note.trim()
         ? params.note.trim().slice(0, 2000)
         : null;
+      const request = daemonDb.groupRequestForGate(gateId);
+      if (request || gateId.startsWith(REQUEST_GATE_PREFIX)) {
+        const owner = !remote && clientOwner();
+        if (!request || !owner || owner !== request.owner || owner !== namedAgentOwner() ||
+          request.sourceTaskId !== existing.taskId || request.groupId !== existing.groupId || request.state !== "proposed") {
+          throw new Error("请从原账号的桌面端处理此转交请求");
+        }
+        let wokenTaskId: string | null = null;
+        if (status === "resolved") {
+          if (params.status !== "resolved" || selectedOption !== "start") throw new Error("请明确选择启动本次文件转交");
+          const step = await this.services.dispatch.dispatchRequest(request.mailId, { gateId, owner, note });
+          wokenTaskId = step.taskId;
+        } else {
+          daemonDb.transaction(() => {
+            if (!daemonDb.closeGroupRequest(request, "cancelled") ||
+              !daemonDb.resolveDecisionGate({ id: gateId, status, note, resolvedBy: "user" })) {
+              throw new Error("该转交请求已经处理");
+            }
+            daemonDb.markMailboxHandled(request.mailId);
+          });
+        }
+        const gate = decisionGateView(daemonDb.getDecisionGate(gateId)!);
+        const message = daemonDb.appendGroupMessage({
+          groupId: gate.groupId, sender: "system", botId: request.targetBotId, kind: "gate",
+          taskId: wokenTaskId, content: (wokenTaskId ? "已启动文件转交 #" : "已取消文件转交 #") + request.mailId,
+          meta: { gateId, gateStatus: status, gateQuestion: gate.question, gateOptions: gate.options,
+            selectedOption: gate.selectedOption, mailId: request.mailId, mailType: "handoff" }
+        });
+        this.services.events.emit({ type: "group.gate.updated", groupId: gate.groupId, gate });
+        this.services.events.emit({ type: "group.message", groupId: gate.groupId, message });
+        reply({ gate, wokenTaskId });
+        return;
+      }
       const resolved = daemonDb.resolveDecisionGate({
         id: gateId,
         status,
@@ -87,11 +122,8 @@ export class GroupGateRpc {
               ? "请严格按照群主选定方案继续完成剩余改动与验证。"
               : "请根据群主的驳回说明调整方案或修订代码。"
           ].join("\n");
-          const wake = this.services.dispatch.wakeGroupBot(view.groupId, targetBot, wakePrompt, {
-            actor: "user",
-            preferredTaskId: view.taskId ?? undefined
-          });
-          wokenTaskId = wake.taskId ?? null;
+          wokenTaskId = await this.services.dispatch.resumeGroupTask(view.groupId, targetBot, wakePrompt, view.taskId,
+            { gateId: view.id, owner: remote ? undefined : clientOwner() });
         }
       }
       reply({ gate: view, wokenTaskId });

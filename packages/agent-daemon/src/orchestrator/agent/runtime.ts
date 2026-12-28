@@ -1,10 +1,18 @@
 import type { CoreMessage, CoreTool } from "ai";
 import type { ModelStream, StreamWithFallbackParams } from "../../model-pool/gateway/types.js";
 import { MAX_TOOL_ARG_TOTAL_SELF_REPAIRS } from "../../model-pool/tool-arg-repair.js";
+import { fileIssueMessage } from "../../delivery/decision.js";
 import { isIntroOnlyOutput } from "../output-guards.js";
 import { StreamContinuationCapture } from "../stream-continuation.js";
 import type { AgentLoopResult, TaskModelSelection } from "./contracts.js";
 import { AgentContinuation } from "./continuation.js";
+import {
+  AgentExecutionGovernor,
+  type ExecutionExpectation,
+  type FallbackRuntimeContext,
+  type GovernorDecision,
+  type GovernorThresholds
+} from "./governor.js";
 import { AgentStream, type StreamObserver } from "./stream.js";
 
 export interface AgentModels {
@@ -14,7 +22,7 @@ export interface AgentModels {
 type Tools = Record<string, CoreTool>;
 type Request = Pick<StreamWithFallbackParams,
   "traceId" | "expertId" | "tier" | "temperature" | "cwd" | "system" | "contextSources" |
-  "groupHandoff" | "readOnlyGroupAnalysis" | "abortSignal" | "takeSteering">;
+  "groupHandoff" | "readOnlyGroupAnalysis" | "abortSignal" | "takeSteering" | "advisoryReasoningEffort">;
 
 export interface AgentRun {
   request: Request;
@@ -24,9 +32,13 @@ export interface AgentRun {
   tools(): Tools;
   allowWrite(tools: Tools): boolean;
   limits: { maxSteps: number; maxSegments: number; summarizeAfter?: number; retryIntro?: boolean };
+  expectation?: ExecutionExpectation;
+  fallback?: FallbackRuntimeContext;
+  governorThresholds?: GovernorThresholds;
   observer: StreamObserver & Pick<StreamWithFallbackParams, "onRoute" | "onRetry" | "onCompactingChange"> & {
     repair?(attempt: number, limit: number): void;
     summarizing?(): void;
+    governed?(decision: Exclude<GovernorDecision, { action: "continue" }>): void;
   };
   question?(): string | undefined;
   followUp?: { pending(): boolean; take(): CoreMessage | undefined };
@@ -34,7 +46,7 @@ export interface AgentRun {
 
 const MAX_EXTENSIONS = 3;
 export function nodeLimits(maxSteps: number) {
-  const summarizeAfter = Math.max(maxSteps * 4, 80);
+  const summarizeAfter = Math.max(maxSteps * 2, 32);
   const maxSegments = summarizeAfter + MAX_EXTENSIONS + MAX_TOOL_ARG_TOTAL_SELF_REPAIRS + 1;
   return { maxSteps, summarizeAfter, maxSegments, retryIntro: true };
 }
@@ -53,6 +65,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
   const { abortSignal } = request;
   const messages = [...run.messages];
   const continuation = new AgentContinuation(run.selection, run.preferred);
+  const governor = new AgentExecutionGovernor(run.expectation, run.governorThresholds, run.fallback);
   const output = new AgentStream(observer);
   let continuedBody = "";
   let extensions = 0;
@@ -69,6 +82,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       // Preserve the working transcript and receipts, but deliver only the new answer.
       output.fullOutput = continuedBody = "";
       extensions = 0;
+      governor.reset();
     }
     const capture = new StreamContinuationCapture();
     const tools = closing ? {} : run.tools();
@@ -108,6 +122,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
     }
 
     abortSignal?.throwIfAborted();
+    if (result.blocked) throw new Error(fileIssueMessage(result.blocked));
     const reason = continuation.finish(capture, result.sawFinish, result.finishReason);
     const text = capture.lastText;
     const finish = (finishReason = reason, finalText = text) => ({
@@ -144,11 +159,30 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       continuedBody = "";
       messages.push(...capture.messages);
       const steering = request.takeSteering?.();
-      if (steering) messages.push({ role: "user", content: steering });
       if (limits.summarizeAfter !== undefined && ++toolRounds >= limits.summarizeAfter) {
         closing = "summary";
-        messages.push({ role: "user", content: prompts.summary });
+        const content = [steering, prompts.summary].filter(Boolean).join("\n\n");
+        messages.push({ role: "user", content });
         observer.summarizing?.();
+        continue;
+      }
+      const decision = governor.evaluate(capture.messages, Object.keys(run.tools()));
+      if (decision.action === "stop") {
+        closing = "summary";
+        const content = [steering, decision.message].filter(Boolean).join("\n\n");
+        messages.push({ role: "user", content });
+        observer.governed?.(decision);
+        observer.summarizing?.();
+      } else if (decision.action === "fallback") {
+        const content = [steering, decision.plan.modelGuidance].filter(Boolean).join("\n\n");
+        messages.push({ role: "user", content });
+        observer.governed?.(decision);
+      } else if (decision.action === "nudge") {
+        const content = [steering, decision.message].filter(Boolean).join("\n\n");
+        messages.push({ role: "user", content });
+        observer.governed?.(decision);
+      } else if (steering) {
+        messages.push({ role: "user", content: steering });
       }
       continue;
     }

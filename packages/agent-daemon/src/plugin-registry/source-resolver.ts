@@ -1,13 +1,16 @@
+import type { PluginPackageOrigin } from "@myagent/protocol-sdk/plugin-kernel";
+import { githubInstallKey } from "./managed-origin.js";
+import { directoryIdentity, packageIdentity } from "./package-identity.js";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { checkRepositoryPath, readPackageTar, writePackageFiles } from "./package-tar.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isLexicalPathWithinRoot } from "@myagent/protocol-sdk/plugin-kernel";
+import { looksLikeMcpImport, parseNpmImport, parseNpmPackageSpec } from "@myagent/protocol-sdk/plugin-kernel";
 import { downloadGitHubArchive, readGitHubRepo } from "./github-network.js";
 import { publishPluginDirectory, safePluginInstallDir } from "./install.js";
-import { resolveNpmVersion, searchNpmPlugins } from "./npm.js";
+import { registrySearchText, resolveNpmVersion, searchNpmPlugins } from "./npm.js";
 
 export const NPM_REGISTRY_MIRROR_CN = "https://registry.npmmirror.com";
 export const NPM_REGISTRY_OFFICIAL = "https://registry.npmjs.org";
@@ -28,6 +31,7 @@ export interface PluginInstallCandidate {
   date?: string;
   /** npm 安装所需字段 */
   packageName?: string;
+  mcpArgs?: string[];
   registry?: string;
   integrity?: string;
   /** GitHub 安装所需字段 */
@@ -83,8 +87,8 @@ export function parseGitHubInput(raw: string): ParsedGitHubTarget | null {
       const repo = parts[1].replace(/\.git$/i, "");
       if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(repo)) return null;
       if ((parts[2] === "tree" || parts[2] === "blob") && parts[3]) {
-        const ref = parts[3];
-        const subpath = parts.length > 4 ? parts.slice(4).join("/") : undefined;
+        const ref = decodeURIComponent(parts[3]);
+        const subpath = parts.length > 4 ? parts.slice(4).map(decodeURIComponent).join("/") : undefined;
         return { owner, repo, ref, ...(subpath ? { subpath } : {}) };
       }
       return { owner, repo };
@@ -142,14 +146,7 @@ export function parseLocalPathInput(raw: string): string | null {
   return null;
 }
 
-/** 解析类似 `pkg@1.2.3` 或 `@scope/pkg@1.2.3` 的 npm 包规格。 */
-export function parseNpmPackageSpec(raw: string): { packageName: string; version?: string } | null {
-  const input = raw.trim();
-  if (!input || /\s/.test(input)) return null;
-  const match = /^((?:@[a-zA-Z0-9._-]+\/)?[a-zA-Z0-9._-]+)(?:@([a-zA-Z0-9._+-]+))?$/.exec(input);
-  if (!match) return null;
-  return { packageName: match[1], ...(match[2] ? { version: match[2] } : {}) };
-}
+export { parseNpmPackageSpec };
 
 function readLocalPluginPreview(resolvedPath: string): PluginInstallCandidate | null {
   if (!fs.existsSync(resolvedPath)) return null;
@@ -169,29 +166,20 @@ function readLocalPluginPreview(resolvedPath: string): PluginInstallCandidate | 
   }
   if (!stat.isDirectory()) return null;
 
-  for (const manifestFile of ["plugin.json", "dsh-plugin.json", "package.json"]) {
-    const full = path.join(resolvedPath, manifestFile);
-    if (!fs.existsSync(full)) continue;
-    try {
-      const raw = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
-      const name = String(raw.name ?? raw.id ?? path.basename(resolvedPath));
-      const version = String(raw.version ?? "0.0.0");
-      const description = typeof raw.description === "string" && raw.description.trim()
-        ? raw.description.trim()
-        : `本地插件目录（${manifestFile}）：${resolvedPath}`;
-      return {
-        id: `local:folder:${resolvedPath}`,
-        name,
-        version,
-        description,
-        sourceType: "folder",
-        sourceLabel: `本地目录 (${manifestFile})`,
-        exactMatch: true,
-        sourcePath: resolvedPath
-      };
-    } catch {
-      // 清单损坏时仍展示目录条目，由安装/扫描阶段报错定位
-    }
+  try {
+    const { manifest, name, version, description } = directoryIdentity(resolvedPath);
+    return {
+      id: `local:folder:${resolvedPath}`,
+      name,
+      version,
+      description: description || `本地插件目录（${manifest}）：${resolvedPath}`,
+      sourceType: "folder",
+      sourceLabel: `本地目录 (${manifest})`,
+      exactMatch: true,
+      sourcePath: resolvedPath
+    };
+  } catch {
+    // Keep legacy multi-file expert directories discoverable.
   }
 
   const mdFiles = fs.readdirSync(resolvedPath).filter((f) => f.endsWith(".md"));
@@ -240,6 +228,10 @@ export async function resolvePluginSource(
   if (!input) {
     return { input: "", detectedKind: "empty", registry, candidates: [] };
   }
+
+  // A pasted launch config must never reach registry search as free text,
+  // including when unsupported or incomplete. Parse before any network call.
+  const launch = looksLikeMcpImport(input) ? parseNpmImport(input) : undefined;
 
   // 1. 本地路径
   const localPath = parseLocalPathInput(input);
@@ -292,7 +284,7 @@ export async function resolvePluginSource(
   }
 
   // 3. npmjs / npmmirror 包链接
-  const npmUrl = parseNpmUrlInput(input);
+  const npmUrl = launch ?? parseNpmUrlInput(input);
   if (npmUrl) {
     try {
       const meta = await resolveNpmVersion(npmUrl.packageName, npmUrl.version ?? "latest", registry, options.signal);
@@ -308,7 +300,8 @@ export async function resolvePluginSource(
             version: meta.version,
             description: meta.description || `npm 包 ${meta.name}`,
             sourceType: "npm",
-            sourceLabel: "npm 精确匹配",
+            sourceLabel: launch ? "MCP · npm" : "npm 精确匹配",
+            ...(launch?.mcpArgs && { mcpArgs: launch.mcpArgs }),
             exactMatch: true,
             packageName: meta.name,
             registry,
@@ -330,13 +323,14 @@ export async function resolvePluginSource(
 
   // 4. 插件名 / npm 包名 / 关键词搜索（并行尝试精确包名解析 + registry 搜索）
   const spec = parseNpmPackageSpec(input);
+  const query = spec?.packageName ?? registrySearchText(input);
   const candidates: PluginInstallCandidate[] = [];
   const seenNames = new Set<string>();
   const errors: string[] = [];
 
   const [exactResult, searchResult] = await Promise.allSettled([
     spec ? resolveNpmVersion(spec.packageName, spec.version ?? "latest", registry, options.signal) : Promise.resolve(null),
-    searchNpmPlugins(spec ? spec.packageName : input, { registry, size: limit, signal: options.signal })
+    searchNpmPlugins(query, { registry, size: limit, signal: options.signal })
   ]);
 
   if (exactResult.status === "fulfilled" && exactResult.value) {
@@ -390,6 +384,7 @@ export async function resolvePluginSource(
 }
 
 export interface InstalledGitHubPlugin {
+  origin: Extract<PluginPackageOrigin, { kind: "github" }>;
   packageName: string;
   version: string;
   directory: string;
@@ -412,75 +407,33 @@ export async function installGitHubPlugin(options: {
 }): Promise<InstalledGitHubPlugin> {
   const { owner, repo } = options;
   const ref = (options.ref || "HEAD").trim();
-  if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(repo)) {
+  if (![owner, repo].every(part => /^[a-zA-Z0-9._-]{1,255}$/.test(part) && part !== "." && part !== "..")) {
     throw new Error("非法 GitHub 仓库名");
   }
-  if (!/^[a-zA-Z0-9._/-]+$/.test(ref) || ref.includes("..")) {
+  if (ref.length > 1024 || !/^[a-zA-Z0-9._/-]+$/.test(ref) || ref.includes("..")) {
     throw new Error("非法 GitHub 分支/标签引用");
   }
-  if (options.subpath && (options.subpath.startsWith("/") || options.subpath.split(/[\\/]/).includes(".."))) {
-    throw new Error("非法 GitHub 子目录路径");
-  }
+  checkRepositoryPath(options.subpath);
 
-  const installKey = options.subpath
-    ? `github-${owner}-${repo}-${options.subpath.replace(/[^a-zA-Z0-9._-]/g, "-")}`
-    : `github-${owner}-${repo}`;
+  const installKey = githubInstallKey(owner, repo, options.subpath);
   const directory = safePluginInstallDir(options.myagentHome, installKey);
   const buffer = await downloadGitHubArchive(owner, repo, ref, options);
   options.signal?.throwIfAborted();
   const integrity = `sha256-${createHash("sha256").update(buffer).digest("base64")}`;
+  const { files } = await readPackageTar(buffer, {
+    source: "GitHub", budget: { entries: 0, expanded: 0 }, subpath: options.subpath
+  });
+  const { manifest, packageName, version, declaredVersion } = packageIdentity(name => files.get(name), ref);
+  const origin: InstalledGitHubPlugin["origin"] = {
+    kind: "github", owner: owner.toLowerCase(), repo: repo.toLowerCase(), packageName, ref, integrity,
+    ...(options.subpath && { subpath: options.subpath }), ...(declaredVersion && { version: declaredVersion })
+  };
+  options.signal?.throwIfAborted();
   fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
   const tmp = fs.mkdtempSync(path.join(path.dirname(directory), ".github-"));
-  const tarball = path.join(tmp, "repo.tar.gz");
-
+  const packageRoot = path.join(tmp, "package");
   try {
-    fs.writeFileSync(tarball, buffer, { mode: 0o600 });
-    let listing: string;
-    try {
-      listing = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8", stdio: "pipe" });
-    } catch (cause) {
-      throw new Error("无法读取 GitHub 压缩包，请检查下载是否完整后重试", { cause });
-    }
-    for (const entry of listing.split("\n")) {
-      const name = entry.trim();
-      if (!name) continue;
-      if (name.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(name) || name.split(/[\\/]/).includes("..")) {
-        throw new Error(`GitHub 压缩包包含不安全路径: ${name}`);
-      }
-    }
-    const extractDir = path.join(tmp, "extract");
-    fs.mkdirSync(extractDir, { mode: 0o700 });
-    try {
-      execFileSync("tar", ["-xzf", tarball, "-C", extractDir, "--no-same-owner", "--no-same-permissions"], { stdio: "pipe" });
-    } catch (cause) {
-      throw new Error("GitHub 压缩包解压失败，请检查磁盘空间和下载完整性后重试", { cause });
-    }
-
-    const topEntries = fs.readdirSync(extractDir).filter((name) => !name.startsWith("."));
-    const repoRoot = topEntries.length === 1 && fs.lstatSync(path.join(extractDir, topEntries[0])).isDirectory()
-      ? path.join(extractDir, topEntries[0])
-      : extractDir;
-
-    const packageRoot = options.subpath ? path.resolve(repoRoot, options.subpath) : repoRoot;
-    if (!isLexicalPathWithinRoot(repoRoot, packageRoot) || !fs.existsSync(packageRoot) ||
-        !fs.lstatSync(packageRoot).isDirectory() ||
-        !isLexicalPathWithinRoot(fs.realpathSync(repoRoot), fs.realpathSync(packageRoot))) {
-      throw new Error(`GitHub 仓库中不存在目标子目录: ${options.subpath}`);
-    }
-
-    const manifest = ["plugin.json", "dsh-plugin.json", "package.json"]
-      .find((name) => fs.lstatSync(path.join(packageRoot, name), { throwIfNoEntry: false })?.isFile());
-    if (!manifest) throw new Error("GitHub 插件缺少清单，请核对仓库或选择包含插件的子目录");
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(fs.readFileSync(path.join(packageRoot, manifest), "utf8"));
-    } catch (cause) {
-      throw new Error(`GitHub 插件清单 ${manifest} 不是有效的 JSON`, { cause });
-    }
-    const packageName = [parsed?.name, parsed?.id].find((v): v is string => typeof v === "string" && !!v.trim())?.trim();
-    if (!packageName) throw new Error(`GitHub 插件清单 ${manifest} 缺少 name 或 id`);
-    const version = typeof parsed.version === "string" && parsed.version.trim() || ref;
-
+    writePackageFiles(packageRoot, files, options.signal);
     fs.writeFileSync(
       path.join(packageRoot, ".myagent-install.json"),
       JSON.stringify({
@@ -488,6 +441,7 @@ export async function installGitHubPlugin(options: {
         version,
         installedAt: Date.now(),
         integrity,
+        origin,
         source: `https://github.com/${owner}/${repo}`,
         ref,
         ...(options.subpath ? { subpath: options.subpath } : {}),
@@ -498,6 +452,7 @@ export async function installGitHubPlugin(options: {
     publishPluginDirectory(packageRoot, directory);
 
     return {
+      origin,
       packageName,
       version,
       directory,

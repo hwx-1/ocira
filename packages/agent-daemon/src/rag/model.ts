@@ -23,10 +23,22 @@ export function loadBlink(file: URL | string): EmbeddingModel {
       const tokens = tokenize(text);
       if (!tokens.length) return;
       const vector = new Float32Array(dimensions);
-      // Mean pooling followed by L2 normalization cancels both the token
-      // count and the int8 table's shared scale. Accumulate in float32.
-      for (const token of tokens) {
-        const start = token * dimensions;
+      // Mean pooling followed by L2 normalization cancels the token count
+      // and shared scale. Pool eight rows per write. Even at the 8192-token
+      // cap, every int8 partial sum is an exactly representable Float32.
+      let t = 0;
+      for (; t + 8 <= tokens.length; t += 8) {
+        const a = tokens[t] * dimensions, b = tokens[t + 1] * dimensions;
+        const c = tokens[t + 2] * dimensions, d = tokens[t + 3] * dimensions;
+        const e = tokens[t + 4] * dimensions, f = tokens[t + 5] * dimensions;
+        const g = tokens[t + 6] * dimensions, h = tokens[t + 7] * dimensions;
+        for (let i = 0; i < dimensions; i++) {
+          vector[i] += weights[a + i] + weights[b + i] + weights[c + i] + weights[d + i] +
+            weights[e + i] + weights[f + i] + weights[g + i] + weights[h + i];
+        }
+      }
+      for (; t < tokens.length; t++) {
+        const start = tokens[t] * dimensions;
         for (let i = 0; i < dimensions; i++) vector[i] += weights[start + i];
       }
       return normalize(vector);

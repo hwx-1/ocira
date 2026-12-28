@@ -143,5 +143,29 @@ describe("assessNoChangeDelivery", () => {
         }
       ])
     ).toEqual({ decision: "reject", reason: "write-failed" });
+
+    expect(
+      assessNoChangeDelivery([
+        {
+          status: "completed",
+          canWriteWorkspace: true,
+          toolEventsObservable: true,
+          toolLedger: [{ toolName: "pty_execCommand", status: "ok" }],
+          output: "经过检查代码，发现了三处导致问题的根因，建议按以下步骤修复：1. 修改 A；2. 修改 B。"
+        }
+      ])
+    ).toEqual({ decision: "retry", reason: "unexecuted-plan" });
+
+    expect(
+      assessNoChangeDelivery([
+        {
+          status: "completed",
+          canWriteWorkspace: true,
+          toolEventsObservable: true,
+          toolLedger: [{ toolName: "pty_execCommand", status: "ok" }],
+          output: "已运行多条命令排查目录和日志，定位到 src/app.ts 的状态更新逻辑。"
+        }
+      ])
+    ).toEqual({ decision: "retry", reason: "shell-only-no-change" });
   });
 });

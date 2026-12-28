@@ -4,6 +4,7 @@ import { ConnectingScreen } from "./components/ConnectingScreen";
 import { LocalUnlockPage } from "./components/LocalUnlockPage";
 import { LoginPage } from "./components/LoginPage";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { CloudAccountContext } from "./lib/cloud-client";
 import { useDesktopAuth } from "./hooks/useDesktopAuth";
 import { applyPrefs, loadPrefs, watchSystemTheme } from "./lib/prefs";
 
@@ -28,7 +29,7 @@ export function App() {
   // Keep UI-only state through a transport interruption, but never through
   // logout, unlock, or an account switch. Offline and re-auth paths hide it.
   const currentOwner = auth.session?.user.id
-    ? JSON.stringify([auth.session.user.id, cloudUserIdentity(auth.session.user)])
+    ? JSON.stringify([auth.session.cloudUrl, auth.session.user.id, cloudUserIdentity(auth.session.user)])
     : null;
   const activeOwner = auth.phase === "authenticated" ? currentOwner : null;
   const [lastAuthenticated, setLastAuthenticated] = useState<typeof auth.session>(null);
@@ -39,7 +40,7 @@ export function App() {
   }, [auth.phase, auth.session]);
 
   const previousOwner = lastAuthenticated?.user.id
-    ? JSON.stringify([lastAuthenticated.user.id, cloudUserIdentity(lastAuthenticated.user)])
+    ? JSON.stringify([lastAuthenticated.cloudUrl, lastAuthenticated.user.id, cloudUserIdentity(lastAuthenticated.user)])
     : null;
   const workspaceVisible = auth.phase === "authenticated" && !!activeOwner;
   const mayKeepWorkspace = (auth.phase === "connecting" || auth.phase === "offline") &&
@@ -86,8 +87,10 @@ export function App() {
           <div className="h-full" hidden={!workspaceVisible} inert={!workspaceVisible}>
             <WorkspaceLoadBoundary key={activeOwner ?? previousOwner}>
               <Suspense fallback={<div role="status" className="grid h-full place-items-center bg-surface text-sm text-fg-muted">正在加载工作区…</div>}>
-                <Workspace session={workspaceVisible ? auth.session : lastAuthenticated} busy={auth.busy}
-                  authenticated={workspaceVisible} onLogout={auth.logout} />
+                <CloudAccountContext.Provider value={workspaceVisible ? auth.session : null}>
+                  <Workspace session={workspaceVisible ? auth.session : lastAuthenticated} busy={auth.busy}
+                    authenticated={workspaceVisible} onLogout={auth.logout} />
+                </CloudAccountContext.Provider>
               </Suspense>
             </WorkspaceLoadBoundary>
           </div>

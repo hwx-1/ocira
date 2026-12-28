@@ -36,7 +36,7 @@ interface LoginPageProps {
   browserError: string | null;
   onBrowserLogin: (provider: string) => void;
   onCancelBrowser: () => void;
-  onCodeLoginSuccess: (session: CloudSession) => void;
+  onCodeLoginSuccess: (session: CloudSession, base: string) => void | Promise<void>;
 }
 
 const PROVIDER_LABEL: Record<string, string> = { github: "GitHub", google: "Google" };
@@ -211,7 +211,7 @@ export function LoginPage({
         ticket.channel === "email"
           ? await loginWithEmailCode(base, ticket.target, code, DEVICE_NAME)
           : await loginWithPhoneCode(base, ticket.target, code, DEVICE_NAME);
-      onCodeLoginSuccess(session);
+      await onCodeLoginSuccess(session, base);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "验证失败，请检查验证码后重试");
     } finally {

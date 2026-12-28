@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { captureFiles } from "../delivery/evidence.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-settle-"));
 let db: typeof import("../db/sqlite.js").daemonDb;
@@ -62,6 +63,40 @@ function setup(id: string, gitTask = false) {
     replay: () => db.getTaskEvents({ taskId: id }).filter(r => r.event.type === "task.finished"),
     done: () => hub.tasks.lifecycle.finishTask(id, "completed") };
 }
+
+it.each(["unrelated", "ignored", "invalid", "unchanged", "verified", "denied", "missing-input"] as const)(
+  "checks the declared SVG against the pre-execution baseline and Git snapshot (%s)", async kind => {
+    const id = "svg-" + kind;
+    const { cwd, git, done, hub, replay } = setup(id, true);
+    const before = git("rev-parse", "HEAD");
+    const file = "dialog.svg";
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="2" height="2"/></svg>';
+    if (kind === "unchanged") fs.writeFileSync(path.join(cwd, file), svg);
+    if (kind === "denied") fs.unlinkSync(path.join(cwd, "draft"));
+    const task = hub.tasks.state.activeTasks.get(id)!;
+    task.fileBaseline = captureFiles(cwd, {
+      inputs: kind === "missing-input" ? ["absent.md"] : [], outputs: [file]
+    }, true, () => kind === "denied" ? "blocked" : "allowed");
+    task.transcript = { content: "设计稿已经完成" };
+    if (kind === "ignored") fs.writeFileSync(path.join(cwd, ".gitignore"), "*.svg\n");
+    if (["verified", "ignored", "invalid"].includes(kind)) {
+      fs.writeFileSync(path.join(cwd, file), kind === "invalid" ? "<html/>" : svg);
+    }
+    done();
+    const receipt = replay()[0].event;
+    if (kind === "verified") {
+      expect(receipt).toMatchObject({ status: "completed", finalAnswer: "设计稿已经完成", commitSha: git("rev-parse", "HEAD"),
+        files: { required: 1, missing: 0, outcome: "satisfied" } });
+      expect(git("show", "HEAD:dialog.svg")).toBe(svg);
+    } else {
+      expect(receipt).toMatchObject({ status: "failed", files: { required: 1, missing: 1, dirty: kind !== "denied",
+        reason: kind === "denied" ? "policy_denied" : kind === "missing-input" ? "missing_input" : "missing_output" } });
+      expect(receipt.finalAnswer).toBeUndefined();
+      expect(String(receipt.receiptSummary).includes("请检查未提交的改动")).toBe(kind !== "denied");
+      expect(git("rev-parse", "HEAD")).toBe(before);
+      expect(git("diff", "--cached", "--name-only")).toBe("");
+    }
+  });
 
 it("pins GitHub review worktrees to the verified commit, never a new checkout HEAD or another remote", async () => {
   const { createWorktree, discardWorktree } = await import("../sandbox/git-worktree.js");

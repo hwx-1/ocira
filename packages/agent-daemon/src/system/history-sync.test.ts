@@ -329,6 +329,73 @@ test("A/B 账号数据隔离、退出停止上行及同账号离线续传", asyn
   );
 });
 
+test("显式登录、重启和同账号恢复均不接管登录前的无主历史", async () => {
+  const { requests } = installFetch();
+  const cloud = fakeCloud(null);
+  const { manager, stateFile } = makeManager(cloud);
+  const prior = Date.now() - 10000;
+  daemonDb.db.prepare("INSERT INTO chat_sessions (id, title, created_at, updated_at) VALUES ('prior', 'local', ?, ?)")
+    .run(prior, prior);
+  manager.beforeCloudSessionChange();
+  cloud.setUser("user-a");
+  manager.onCloudSessionChanged();
+  daemonDb.createChatSession("current", "new");
+  await manager.syncNowAndWait();
+  assert.equal(manager.canUseConversation("prior", prior), false);
+  const restored = new HistorySyncManager({ homeDir: path.dirname(stateFile), cloud, db: daemonDb, autoStart: false });
+  await restored.syncNowAndWait();
+  assert.equal(restored.canUseConversation("prior", prior), false);
+  restored.beforeCloudSessionChange();
+  cloud.setUser(null);
+  restored.onCloudSessionChanged();
+  cloud.setUser("user-a");
+  restored.onCloudSessionChanged();
+  await restored.syncNowAndWait();
+  assert.equal(restored.canUseConversation("prior", prior), false);
+  assert.ok(requests.some(r => r.body.conversations?.some(c => c.localId === "current")));
+  assert.ok(requests.every(r => !JSON.stringify(r.body).includes("prior")));
+});
+
+test("待上传按任务实际可见行计数，隔离交错序号、撤回、审批、追问及删除", async () => {
+  const { requests } = installFetch();
+  const cloud = fakeCloud("user-a");
+  const { manager } = makeManager(cloud);
+  for (const id of ["scope-a", "scope-b"]) {
+    daemonDb.createTask({ id, prompt: id, workspacePath: "/tmp/workspace" });
+  }
+  await manager.syncNowAndWait();
+  const first = daemonDb.appendTaskEvent("scope-a", { type: "qa-first" });
+  const recalled = daemonDb.appendTaskEvent("scope-b", { type: "qa-recalled" });
+  const next = daemonDb.appendTaskEvent("scope-a", { type: "qa-next" });
+  daemonDb.db.prepare("UPDATE task_events SET recalled_at = 1 WHERE seq = ?").run(recalled);
+  assert.equal(manager.getStatus().pendingEvents, 2);
+  const offset = requests.length;
+  assert.equal((await manager.syncNowAndWait()).pendingEvents, 0);
+  const events = requests.slice(offset).flatMap(r => r.body.taskEvents?.flatMap(t => t.events.map(e => e.seq)) ?? []);
+  assert.deepEqual(events, [first, next]);
+
+  manager.recordTaskDelete("scope-a");
+  await manager.syncNowAndWait();
+  const deletedAt = requests.length;
+  daemonDb.appendTaskEvent("scope-a", { type: "late-write" });
+  daemonDb.enqueueFollowUp("scope-a", { prompt: "late", attachmentIds: [] });
+  const removed = await manager.syncNowAndWait();
+  assert.equal(removed.pendingEvents, 0);
+  assert.equal(removed.pendingTasks, 0);
+  assert.equal(requests.length, deletedAt);
+
+  manager.beforeCloudSessionChange();
+  cloud.setUser("user-b");
+  manager.onCloudSessionChanged();
+  daemonDb.appendTaskEvent("scope-b", { type: "private" });
+  daemonDb.enqueueFollowUp("scope-b", { prompt: "private", attachmentIds: [] });
+  daemonDb.createApproval({ id: "private", taskId: "scope-b", actionType: "fs.writeFile", summary: "private", payload: {} });
+  const switched = await manager.syncNowAndWait();
+  assert.equal(switched.pendingEvents, 0);
+  assert.equal(switched.pendingTasks, 0);
+  assert.equal(requests.filter(r => r.authorization === "Bearer token-user-b").length, 0);
+});
+
 test("401 保留本地数据与未确认游标，恢复后可重试", async () => {
   let deny = true;
   const { requests } = installFetch(() => (deny ? 401 : undefined));
@@ -652,4 +719,62 @@ test("legacy reconciliation bounds keep lists, repairs deleted rows and runs onl
   requests.length = 0;
   assert.equal((await restored().syncNowAndWait()).lastError, null);
   assert.equal(requests.length, 0);
+});
+
+test("quarantines damaged ownership and deletion records without reassigning or overwriting them", async () => {
+  const { requests, uploads } = installFetch();
+  const initial = makeManager();
+  const source = JSON.parse(fs.readFileSync(initial.stateFile, "utf8"));
+  const a = { activatedAt: 0, conversations: {}, tasks: {}, tombstones: { tasks: {}, conversations: {} } };
+  const withAccount = (account: object) => JSON.stringify({ ...source, accounts: { first: account } });
+  const damaged = [
+    "{", "{}", "null", JSON.stringify({ ...source, version: 2 }),
+    JSON.stringify({ ...source, owners: { conversations: {}, tasks: { a: "missing" } } }),
+    withAccount({ ...a, relay: "http://cloud.example" }),
+    withAccount({ ...a, activatedAt: "0" }),
+    withAccount({ ...a, tombstones: { tasks: {}, conversations: { c: { deletedAt: 33 } } } }),
+    withAccount({ ...a, tasks: { t: { eventSeq: 1 } } })
+  ];
+  daemonDb.createChatSession("cs_quarantined", "This must remain local");
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  for (const raw of damaged) {
+    fs.writeFileSync(initial.stateFile, raw);
+    const { manager, cloud, stateFile } = makeManager(fakeCloud(), path.dirname(initial.stateFile));
+    assert.equal(manager.syncNow().accepted, false);
+    manager.onCloudSessionChanged();
+    assert.match((await manager.syncNowAndWait()).lastError ?? "", /暂停同步/);
+    assert.equal(manager.canBindLegacyBots("user-a", true), false);
+    assert.equal(manager.canUseTask("t", Date.now()), false);
+    assert.equal(manager.canUseConversation("cs_quarantined", Date.now()), false);
+    manager.beforeCloudSessionChange();
+    cloud.setUser(null);
+    manager.onCloudSessionChanged();
+    assert.equal(manager.canUseConversation("cs_quarantined", Date.now()), false);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), raw);
+  }
+  assert.equal(requests.length + uploads.length, 0);
+  assert.equal(log.mock.calls.length, damaged.length);
+});
+
+test("history uploads exclude local memory and injection metadata even in nested event or approval fields", async () => {
+  const { requests } = installFetch();
+  const { manager } = makeManager();
+  const id = "task-memory-boundary";
+  daemonDb.createTask({ id, workspacePath: "/tmp/workspace", prompt: "regular prompt" });
+  const fields = {
+    memoryContext: "PRIVATE_MEMORY_BODY",
+    contextSources: [{ kind: "memory", text: "PRIVATE_MEMORY_RENDERED" }],
+    memory_sources: ["PRIVATE_MEMORY_SOURCE"],
+    memoryUsage: { injectedRevision: 3, id: "PRIVATE_MEMORY_ID" },
+    memoryPolicy: { owner: "PRIVATE_MEMORY_OWNER" }
+  };
+  daemonDb.appendTaskEvent(id, { type: "test.progress", data: { ...fields, stage: "public-stage" } });
+  daemonDb.appendTaskEvent(id, { type: "memory.updated", content: "PRIVATE_MEMORY_EVENT" });
+  daemonDb.createApproval({ id: "memory-boundary-approval", taskId: id, actionType: "fs.writeFile",
+    summary: "write", payload: { fields, filePath: "expected-target.txt" } });
+  const result = await manager.syncNowAndWait();
+  assert.equal(result.lastError, null);
+  const wire = JSON.stringify(requests.map(request => request.body));
+  assert.ok(wire.includes("regular prompt") && wire.includes("public-stage") && wire.includes("expected-target.txt"));
+  assert.ok(!wire.includes("PRIVATE_MEMORY_") && !wire.includes("memory.updated"));
 });

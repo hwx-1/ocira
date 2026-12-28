@@ -1,6 +1,4 @@
-import https from "node:https";
-import { Readable } from "node:stream";
-import { httpsProxyForSite } from "../system/https-proxy.js";
+import { hostFetch } from "../system/host-http.js";
 
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 export class DownloadError extends Error {}
@@ -10,34 +8,10 @@ export function deadline(ms: number, signal?: AbortSignal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-// Bun supports fetch({ proxy }); Node fetch ignores that option. Scope the Node
-// proxy to this GET and leave TLS verification and the global agent untouched.
-function nodeProxyGet(url: string, proxy: string, headers: Record<string, string>, signal: AbortSignal): Promise<Response> {
-  if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
-    throw new DownloadError("当前 Node.js 不支持 HTTPS 代理，请升级到最新的 Node.js 22 或 24 后重试");
-  }
-  const options = { keepAlive: false, proxyEnv: { HTTPS_PROXY: proxy } };
-  const agent = new https.Agent(options);
-  return new Promise((resolve, reject) => {
-    https.get(url, { agent, headers, signal }, (res) => {
-      const status = res.statusCode && res.statusCode >= 200 && res.statusCode <= 599 ? res.statusCode : 502;
-      const length = res.headers["content-length"];
-      if (status !== 200) {
-        res.destroy();
-        resolve(new Response(null, { status }));
-        return;
-      }
-      resolve(new Response(Readable.toWeb(res), { status, headers: length ? { "content-length": length } : {} }));
-    }).on("error", reject);
-  });
-}
-
 export async function registryGet(url: string, headers: Record<string, string>, signal: AbortSignal, fetchImpl?: typeof fetch) {
   signal.throwIfAborted();
-  const proxy = fetchImpl || !url.startsWith("https://") ? undefined : await httpsProxyForSite(url);
-  signal.throwIfAborted();
-  if (proxy && !process.versions.bun) return nodeProxyGet(url, proxy, headers, signal);
-  return (fetchImpl ?? fetch)(url, { headers, signal, redirect: "manual", ...(proxy ? { proxy } : {}) });
+  if (fetchImpl) return fetchImpl(url, { headers, signal, redirect: "manual" });
+  return hostFetch(url, { headers, signal, redirect: "manual" }, true);
 }
 
 export async function readArchive(response: Response, source = "GitHub") {

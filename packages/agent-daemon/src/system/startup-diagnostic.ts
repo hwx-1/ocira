@@ -21,19 +21,41 @@ interface StartupRecord {
   system?: SystemCategory;
   exitStatus?: number;
 }
+interface MemoryProgress {
+  stage: "startup.memory";
+  tool: "sqlite";
+  phase: "progress";
+  elapsedMs: number;
+  checkpoint: number;
+}
 
 let enabled = false;
 export function setStartupTracing(active: boolean) {
   enabled = active;
 }
 
-function emit(record: StartupRecord): void {
+function emit(record: StartupRecord | MemoryProgress): void {
   if (!enabled) return;
   try {
     // Synchronous and separate from JSON-RPC: early startup may exit before
     // stderr's asynchronous queue drains, and the DB may not be writable.
     fs.writeSync(2, `OCIRA_STARTUP ${JSON.stringify(record)}\n`);
   } catch { /* unavailable stderr must not affect migration or cleanup */ }
+}
+
+/** Only completed database work may renew the host's startup deadline.
+ * Never report record counts, identifiers, scope or SQL over stderr. */
+export function memoryMigrationProgress() {
+  if (!enabled) return;
+  const started = performance.now();
+  let sent = 0;
+  let checkpoint = 0;
+  return () => {
+    const elapsedMs = Math.round(performance.now() - started);
+    if (elapsedMs - sent < 1000) return;
+    sent = elapsedMs;
+    emit({ stage: "startup.memory", tool: "sqlite", phase: "progress", elapsedMs, checkpoint: ++checkpoint });
+  };
 }
 
 export class StartupFailure extends Error {

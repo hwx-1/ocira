@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BotReviewAttemptIdSchema, TaskModelChoiceSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { BotReviewAttemptIdSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -21,6 +21,7 @@ import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 import { commitTaskTurn, requireTaskTurn } from "./task-turn-target.js";
+import { registerTaskProjects } from "./task-projects.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
 
 export class TaskCommands {
@@ -63,16 +64,11 @@ export class TaskCommands {
       );
       const effectivePrompt = [summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
       // 项目外任务的专用目录不注册为用户项目。
-      for (const root of project ? [workspace, ...extraRoots] : []) {
-        if (!daemonDb.listProjects().some((p) => p.path === root)) {
-          const name = path.basename(root);
-          daemonDb.addProject(root, name);
-          this.host.broadcast({ type: "project.added", path: root, name });
-        }
-      }
+      registerTaskProjects(project ? [workspace, ...extraRoots] : [], this.host.broadcast, daemonDb);
 
+      const turnMode = params.turnMode === undefined ? undefined : TurnCollaborationModeSchema.parse(params.turnMode);
       // Idempotent commands materialize worktrees in TaskPreparation, after durable admission.
-      const requirePlanApproval = params.requirePlanApproval === true || summonedBot?.approval_mode === "manual";
+      const requirePlanApproval = params.requirePlanApproval === true || turnMode === "plan" || summonedBot?.approval_mode === "manual";
       let worktree: WorktreeInfo | null = null;
       if (isolation === "worktree" && !requirePlanApproval && !admission) {
         worktree = createWorktree(workspace, taskId);
@@ -95,7 +91,7 @@ export class TaskCommands {
           expertId,
           botId: summonedBot?.id,
           requirePlanApproval,
-          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection,
+          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, expertId, attachmentIds, modelChoice, modelSelection,
             desktopOwner: owner, disableDocumentOutput: remote }
         });
         daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
@@ -237,12 +233,13 @@ export class TaskCommands {
       }
       // A different client may have answered, cancelled or rewritten this same round during routing.
       if (input) this.tasks.followUps.requirePendingInput(taskId, params.inputReply);
+      const followUpTurnMode = !input && params.turnMode !== undefined ? TurnCollaborationModeSchema.parse(params.turnMode) : undefined;
       const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, prompt, task.round + 1, {
-        botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt
+        botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, mode: followUpTurnMode, explicitInputReply: Boolean(input)
       });
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: input ? "default" : turnIntent,
+          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode,
           expertId, attachmentIds, modelChoice, modelSelection,
           desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
           disableDocumentOutput: remote || Boolean(input && previous?.disableDocumentOutput)
@@ -319,8 +316,8 @@ export class TaskCommands {
       const expertId = previous.expertId;
       const { prompt: effectivePrompt, turnIntent } = round === 1
         ? { prompt: [skillPrompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n"),
-            turnIntent: resolveTurnIntent(prompt, skillPrompt) }
-        : buildFollowUpContext(task, prompt, round, { skillPrompt, botPrompt });
+            turnIntent: resolveTurnIntent(prompt, skillPrompt, [], { mode: previous.turnMode }) }
+        : buildFollowUpContext(task, prompt, round, { skillPrompt, botPrompt, mode: previous.turnMode });
       const edited = commitTaskTurn(params, boundary, current => {
         assertIdle(current.task);
         return daemonDb.editTaskTurn(taskId, round, boundary, {
@@ -330,6 +327,7 @@ export class TaskCommands {
           rawPrompt: prompt,
           disableDocumentOutput: remote || previous.disableDocumentOutput,
           turnIntent,
+          turnMode: previous.turnMode,
           expertId,
           attachmentIds,
           modelChoice,

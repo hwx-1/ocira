@@ -74,8 +74,5 @@ export function synthesize(ctx: SummaryContext, sources: Source[]): Extract[] {
 }
 
 export function isDuplicate(ctx: SummaryContext, p: Scope, content: string) {
-  const key = hash(content.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase());
-  return ctx.storage.db.prepare(`SELECT 1 FROM memories WHERE scope='project' AND project_path=? AND content_key=?
-    UNION ALL SELECT 1 FROM memory_tombstones WHERE scope='project' AND scope_id=? AND content_key=? LIMIT 1`)
-    .get(p.projectPath, key, p.projectPath, key);
+  return ctx.storage.memory.hasProjectContent(p.projectPath, content);
 }

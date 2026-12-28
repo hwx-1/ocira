@@ -47,12 +47,21 @@ export function createEventsRepository(
     };
   }
 
+  // seq is global, sparse after pruning and shared by all accounts. The
+  // queue length must use the same task and recall predicate as the page.
+  const visibleAfter = "recalled_at IS NULL AND task_id = ? AND seq > ?";
+  function countTaskEventsAfter(taskId: string, sinceSeq: number) {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM task_events WHERE ${visibleAfter}`)
+      .get(taskId, sinceSeq) as { n: number };
+    return Number(row.n);
+  }
+
   function getTaskEvents(params: { taskId?: string; sinceSeq?: number; limit?: number }) {
     const sinceSeq = params.sinceSeq ?? 0;
     const limit = Math.min(params.limit ?? 500, 2000);
     const rows = params.taskId
       ? db
-          .prepare("SELECT seq, task_id, event_json, created_at FROM task_events WHERE recalled_at IS NULL AND task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+          .prepare(`SELECT seq, task_id, event_json, created_at FROM task_events WHERE ${visibleAfter} ORDER BY seq ASC LIMIT ?`)
           .all(params.taskId, sinceSeq, limit)
       : db
           .prepare("SELECT seq, task_id, event_json, created_at FROM task_events WHERE recalled_at IS NULL AND seq > ? ORDER BY seq ASC LIMIT ?")
@@ -147,7 +156,7 @@ export function createEventsRepository(
   }
 
   return {
-    appendTaskEvent, lastInputEvent, getTaskEventPage, getTaskEvents, getAllTaskEvents, followUpBoundary, taskRewrittenSince,
+    appendTaskEvent, lastInputEvent, getTaskEventPage, getTaskEvents, countTaskEventsAfter, getAllTaskEvents, followUpBoundary, taskRewrittenSince,
     getTaskEventWindow, pruneTaskEvents, getMaxTaskEventSeq
   };
 }

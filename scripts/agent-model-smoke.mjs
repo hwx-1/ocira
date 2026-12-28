@@ -44,6 +44,12 @@ const reasoningItem = { type: "reasoning", id: "rs_mock", encrypted_content: "op
 
 const upstream = createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
+  if (url.pathname === "/v1/auth/me" && req.headers.authorization === "Bearer " + cloudAccessToken) {
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      id: "smoke-user", email: "smoke@example.test", emailVerified: true, displayName: "Smoke", createdAt: 1
+    }));
+    return;
+  }
   if (url.pathname === "/v1/ai/models") {
     if (req.headers.authorization !== "Bearer " + cloudAccessToken) return res.writeHead(401).end();
     const protocols = url.searchParams.get("protocols")?.split(",") ?? [];
@@ -366,6 +372,12 @@ const completed = (taskId) => until(async () => {
 }, "任务完成超时");
 
 async function exerciseVectorRecall(modelId) {
+  // This fixture must opt in just like a fresh desktop profile. First
+  // verify that an old, cross-language fact is absent with semantics off.
+  const semantic = enabled => rpc("settings.update", { patch: { personalization: {
+    memoryEnabled: true, memoryAutoGenerate: false, memorySemanticSearch: enabled
+  } } });
+  await semantic(false);
   // No overlapping terms, and too old for either recent fallback bucket.
   const add = content => rpc("memory.add", { scope: "project", projectPath: home, content });
   const target = await add("数据库备份");
@@ -378,12 +390,16 @@ async function exerciseVectorRecall(modelId) {
     vectorTrace = undefined;
     return trace;
   };
+  const disabled = await run();
+  assert.ok(disabled.some(call => call.stream) && disabled.every(call => !call.recalled), "未开启语义检索时召回了跨语言记忆");
+  await semantic(true);
   const first = await run();
   assert.ok(first.some(call => call.stream && call.recalled), "执行请求缺少跨语言向量召回的项目记忆");
   await rpc("memory.delete", { id: target.id });
   const second = await run();
   assert.ok(second.some(call => call.stream) && second.every(call => !call.recalled), "已删除的记忆仍被召回");
   for (const id of ids) await rpc("memory.delete", { id });
+  await semantic(false);
   console.log("向量检索通过，跨语言旧记忆进入执行请求，删除后不再召回");
 }
 

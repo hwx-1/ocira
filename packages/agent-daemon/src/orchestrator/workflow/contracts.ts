@@ -35,7 +35,7 @@ export interface RuntimeDagNode extends PlannedDagNode {
 /** A node receives a bounded tool catalog, never the MCP process or credentials. */
 export interface NodeToolSession {
   forNode(trace: { round: number; nodeId: string; attemptId?: string }, allowed: readonly string[] | undefined,
-    permitted: () => boolean): (() => Record<string, CoreTool>) | undefined;
+    permitted: () => boolean, direct?: readonly string[]): (() => Record<string, CoreTool>) | undefined;
 }
 
 /** 任务可访问的根目录：primary = 主目录（cwd / 工作树），extra = 附加根（各自独立 Git 仓库） */
@@ -70,6 +70,9 @@ export interface DagEngineHooks {
   getConversationMessages?: (taskId: string, round: number, currentTurnPrompt: string) => CoreMessage[] | undefined;
   /** Only finalize a successful root reply, before persisting and broadcasting its single answer. */
   finalizeDocuments?: (taskId: string, reply: string, signal?: AbortSignal) => Promise<string> | undefined;
+  /** A durable host publishes the answer in its settlement transaction, after file and Git checks. */
+  deferFinalAnswer?: boolean;
+  fileAccess?: (taskId: string, signal?: AbortSignal) => import("../../sandbox/fs-safe.js").FileAccess;
   /** 可选：每轮结束（含 waiting_input / failed）时持久化本轮助手回复与工具账本 */
   onTurnCompleted?: (params: {
     signal?: AbortSignal;
@@ -78,11 +81,13 @@ export interface DagEngineHooks {
     status: "completed" | "waiting_input" | "failed";
     /** 本轮唯一的用户可见最终答案（干净 Markdown，已剔除内部编排元信息） */
     assistantOutput: string;
+    sourceNodeId?: string;
     input?: TaskInput;
     toolSummary?: string;
   }) => void;
   /** 可选：在工具步之间拉取用户实时纠偏（steer）消息，不中断当前推理上下文 */
   consumeSteeringMessages?: (taskId: string, signal?: AbortSignal) => string[];
+  consumePeerReplies?: (taskId: string, signal?: AbortSignal) => { mailId: number; body: string }[];
   getAllSystemTools: (roots: TaskRoots, taskId: string, abortSignal?: AbortSignal, options?: { delegated?: boolean }) => Record<SystemToolName, any>;
   /** 可选：与专家能力包无关的任务级附加工具（如群任务板的认领 / 汇报），所有节点都会拿到 */
   getExtraTools?: (taskId: string) => Record<string, any>;

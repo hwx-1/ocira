@@ -18,7 +18,7 @@ it("uses one data envelope with a notice and the highest ranked record from each
   const result = fitContextSources({ ...base, maxSystemChars: expected.length + 2 });
   expect(result.system).toBe(expected);
   expect(result.counts).toMatchObject({ contextMemoryBlocks: 3, contextMemoryOmitted: 0 });
-  expect(fitContextSources(base).system).toBe(renderMemoryBlocks(blocks));
+  expect(fitContextSources({ ...base, window: 16384 }).system).toBe(renderMemoryBlocks(blocks));
   expect(measureContextRequest(result.system, [], []).estimatedTokens)
     .toBeLessThan(measureContextRequest(blocks.map(b => renderMemoryBlocks([b])).join("\n\n"), [], []).estimatedTokens);
   expect(blocks[0].records).toHaveLength(2);

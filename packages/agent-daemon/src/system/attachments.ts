@@ -4,7 +4,7 @@ import path from "node:path";
 import { MAX_TASK_ATTACHMENTS, type AttachmentInfo } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
-import type { DocumentFormat } from "../documents/generate.js";
+import { getArtifactFormat, stripKnownArtifactExtension, type ArtifactFormatId } from "../documents/formats.js";
 
 /** 允许的图片类型与体积上限（base64 解码后） */
 const ALLOWED_MIME: Record<string, string> = {
@@ -20,6 +20,7 @@ const documents = {
   ".pdf": ["pdf", "application/pdf"],
   ".docx": ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
   ".pptx": ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+  ".xlsx": ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
   ".txt": ["text", "text/plain"],
   ".md": ["text", "text/markdown"],
   ".csv": ["text", "text/csv"]
@@ -53,11 +54,11 @@ function persistAttachment(bytes: Uint8Array, name: string, mimeType: string, ex
   return { id, name, mimeType, size: bytes.length, createdAt: Date.now(), kind };
 }
 
-export function saveDocumentArtifact(bytes: Uint8Array, title: string, format: DocumentFormat): AttachmentInfo {
+export function saveDocumentArtifact(bytes: Uint8Array, title: string, format: ArtifactFormatId): AttachmentInfo {
   if (!bytes.length || bytes.length > MAX_DOCUMENT_BYTES) throw new Error("生成文件为空或超过 6 MiB 上限");
-  const extension = `.${format}` as const;
-  const stem = title.replace(/\.(?:md|docx|pptx|pdf)$/i, "");
-  return persistAttachment(bytes, `${safeName(stem, "生成文档")}${extension}`, documents[extension][1], extension, "artifact");
+  const spec = getArtifactFormat(format);
+  const stem = stripKnownArtifactExtension(title);
+  return persistAttachment(bytes, `${safeName(stem, spec.defaultTitle)}${spec.extension}`, spec.mimeType, spec.extension, "artifact");
 }
 
 export function attachmentInfo(row: AttachmentRow): AttachmentInfo {
@@ -107,7 +108,7 @@ export function saveAttachment(input: { name?: string; mimeType?: string; data: 
   const imageExt = Object.hasOwn(ALLOWED_MIME, mimeType) ? ALLOWED_MIME[mimeType] : undefined;
   const document = imageExt ? null : identifyDocument(input.name);
   if (!imageExt && !document) {
-    throw new Error("不支持的图片类型或文档格式。请选择 PDF、DOCX、PPTX、TXT、MD、CSV 或 PNG、JPEG、WebP、GIF；旧版 DOC/PPT 请先另存为 DOCX/PPTX。");
+    throw new Error("不支持的图片类型或文档格式。请选择 PDF、DOCX、PPTX、XLSX、TXT、MD、CSV 或 PNG、JPEG、WebP、GIF；旧版 DOC/PPT/XLS 请先另存为 DOCX/PPTX/XLSX。");
   }
   const label = imageExt ? "图片" : "文档";
   const max = imageExt ? MAX_BYTES : MAX_DOCUMENT_BYTES;
@@ -123,7 +124,7 @@ export function saveAttachment(input: { name?: string; mimeType?: string; data: 
   if (imageExt && !IMAGE_SIGNATURES[mimeType](buf)) throw new Error(`图片内容与声明类型 ${mimeType} 不符，或文件已损坏`);
   if (document) {
     if (document.format === "pdf" && !buf.subarray(0, 1024).includes(Buffer.from("%PDF-"))) throw new Error("文件不是有效的 PDF");
-    if ((document.format === "docx" || document.format === "pptx") &&
+    if ((document.format === "docx" || document.format === "pptx" || document.format === "xlsx") &&
         !(buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 3 && buf[3] === 4)) throw new Error("Office 文档无效、已损坏或受密码保护");
     if (document.format === "text") {
       try {

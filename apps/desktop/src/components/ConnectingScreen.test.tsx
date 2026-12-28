@@ -9,6 +9,13 @@ const markup = (detail: ConnectionDetail, offline = true) => renderToStaticMarku
 );
 
 describe("engine connection screen", () => {
+  it("explains slow memory upgrades without offering to restart a busy engine", () => {
+    const html = markup({ state: "connecting", memoryMigration: true }, false);
+    expect(html).toContain("正在升级本地记忆索引");
+    expect(html).toContain("保持应用打开");
+    expect(html).not.toContain("通常只需几秒钟");
+    expect(html).not.toContain("重试连接");
+  });
   it("shows why a permission failure is different from a stalled handshake", () => {
     const denied = markup({ state: "failed", diagnostic: "spawn_permission" });
     const timedOut = markup({ state: "failed", diagnostic: "handshake_timeout" });
