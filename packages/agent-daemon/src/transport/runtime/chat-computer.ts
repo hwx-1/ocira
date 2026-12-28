@@ -12,9 +12,12 @@ import type { RpcRoutes } from "../rpc/context.js";
 import type { DaemonConnections } from "./connections.js";
 
 interface ChatComputerTurn {
-  ws: WebSocket;
+  ws?: WebSocket;
   chatId: string;
-  sessionId: string;
+  sessionId?: string;
+  /** Group discussion turns have no chat session; access is bound to the group instead. */
+  groupId?: string;
+  projectPath?: string;
   owner?: string;
   botId?: string;
   expertId?: string;
@@ -47,8 +50,9 @@ export class ChatComputer {
   }
 
   open(turn: ChatComputerTurn) {
-    const { ws, chatId, sessionId, owner, signal, botId, request } = turn;
-    if (!owner || !this.connections.isStdio(ws) || !isComputerRequest(request) || taskToolRestrictions(request).noTerminal) return;
+    const { chatId, sessionId, groupId, projectPath, owner, signal, botId, request } = turn;
+    const ws = turn.ws ?? (owner ? [...this.connections.clients].find(client => this.connections.agentOwner(client) === owner) : undefined);
+    if (!owner || !ws || !this.connections.isStdio(ws) || !isComputerRequest(request) || taskToolRestrictions(request).noTerminal) return;
     if (!computerEnabled()) return { rule: "当前电脑操控不可用。只有用户确实要求操控电脑时才提示需使用 macOS，本地非只读模式并开启设置中的电脑操控。" };
     if (!turn.supportsTools) return { rule: "当前模型不支持电脑操控，请提示用户切换到支持工具调用的模型。" };
     const bot = botId ? daemonDb.getBot(botId) : undefined;
@@ -56,8 +60,12 @@ export class ChatComputer {
     const liveAccess = (): readonly ComputerActionType[] => {
       if (!computerEnabled() || signal.aborted || !this.connections.clients.has(ws) ||
           this.connections.agentOwner(ws) !== owner || !this.connections.isAuthed(ws)) return [];
-      const session = daemonDb.getChatSession(sessionId);
-      if (!session || session.archivedAt || session.groupId || !historySync.canUseConversation(session.id, session.createdAt)) return [];
+      if (groupId) {
+        if (!botId || daemonDb.getGroup(groupId)?.project_path !== projectPath || !daemonDb.listGroupMembers(groupId).includes(botId)) return [];
+      } else {
+        const session = sessionId ? daemonDb.getChatSession(sessionId) : undefined;
+        if (!session || session.archivedAt || session.groupId || !historySync.canUseConversation(session.id, session.createdAt)) return [];
+      }
       if (botId) {
         const current = daemonDb.getBot(botId);
         if (!current?.enabled || current.expert_id !== bot?.expert_id) return [];
@@ -69,7 +77,7 @@ export class ChatComputer {
       return COMPUTER_TOOL_NAMES.filter(name => exact.includes(name));
     };
     const allowed = liveAccess();
-    if (!allowed.length) return;
+    if (!allowed.length) return { rule: "当前专家或 Bot 的权限未包含电脑操控；需用户在专家能力中允许电脑操控（或在设置中开启并授权目标应用）后重试，不得改用命令绕过。" };
     const label = bot?.name ?? "对话";
     const tools = createComputerUseTools(chatId, async ({ summary, payload }) => {
       const approvalId = randomUUID();
