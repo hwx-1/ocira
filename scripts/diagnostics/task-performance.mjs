@@ -29,7 +29,7 @@ const mocks=new Map(Object.entries({
   'experts/loader.ts':'export const expertRegistry={ listAutoRoutableExperts:()=>[] }; export const rankExperts=()=>[], resolveExpertCandidate=()=>{}, hasCapability=()=>true;',
   'model-pool/gateway.ts':'export const modelPool=globalThis.__benchModel;',
   'system/settings.ts':'export const engineSettings={get:()=>({execution:{maxNodesPerTask:4}})};',
-  'system/thread-memory.ts':'export const canReadTaskMemory=()=>false;',
+  'system/thread-memory.ts':'export const canReadTaskMemory=()=>false, captureTaskRead=()=>()=>false;',
   'system/history-sync.ts':'export const historySync={};',
   'system/directives.ts':'export const buildDirectives=()=>"";',
   'system/bot-store.ts':`
@@ -78,6 +78,7 @@ const plannerDelay=120, visionDelay=120, executorDelay=120;
 const step=(id,dependsOn=[])=>({id,title:'node_'+id,instruction:'read fixture',expertId:'general-assistant',dependsOn,isVerificationStep:false});
 async function run(caseId,{single=false,picture=false,edit=false,dag=false,tools=0,short=false,waiting=false,interrupted=false,recovery=false,exhausted=false}) {
   if(single) process.env.MYAGENT_ORCHESTRATOR_MODE='single';
+  else if(dag) process.env.MYAGENT_ORCHESTRATOR_MODE='dag';
   else delete process.env.MYAGENT_ORCHESTRATOR_MODE;
   const track={};
   const outcomes=[], completedTools=[], deliveries=[];
@@ -159,7 +160,7 @@ async function run(caseId,{single=false,picture=false,edit=false,dag=false,tools
   else if(interrupted) await assert.rejects(execute);
   else await execute();
   mark('done');
-  assert.equal(calls,((dag||edit)&&!single?1:0)+(picture?1:0)+(dag?3:1)+tools+Number(recovery));
+  assert.equal(calls,(dag&&!single?1:0)+(picture?1:0)+(dag?3:1)+tools+Number(recovery));
   if(dag) assert.ok(track.C_start>=track.A_end && track.C_start<track.B_end);
   if(short) assert.equal(calls,1);
   assert.equal(track.retry_start!==undefined,recovery);
