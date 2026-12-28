@@ -21,6 +21,7 @@ import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 import { commitTaskTurn, requireTaskTurn } from "./task-turn-target.js";
+import { registerTaskProjects } from "./task-projects.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
 
 export class TaskCommands {
@@ -63,13 +64,7 @@ export class TaskCommands {
       );
       const effectivePrompt = [summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
       // 项目外任务的专用目录不注册为用户项目。
-      for (const root of project ? [workspace, ...extraRoots] : []) {
-        if (!daemonDb.listProjects().some((p) => p.path === root)) {
-          const name = path.basename(root);
-          daemonDb.addProject(root, name);
-          this.host.broadcast({ type: "project.added", path: root, name });
-        }
-      }
+      registerTaskProjects(project ? [workspace, ...extraRoots] : [], this.host.broadcast, daemonDb);
 
       // Idempotent commands materialize worktrees in TaskPreparation, after durable admission.
       const requirePlanApproval = params.requirePlanApproval === true || summonedBot?.approval_mode === "manual";

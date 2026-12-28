@@ -120,3 +120,17 @@ it("keeps computer input in the pending desktop review, outside replay and cloud
   runtime.approvals.invalidateTask(taskId, "stopped");
   await expect(decision).resolves.toMatchObject({ approved: false });
 });
+
+it("registers the queue's project and broadcasts project.added exactly once", async () => {
+  const { call, broadcast } = fixture();
+  const project = fs.mkdtempSync(path.join(home, "enqueue-project-"));
+  const params = { prompt: "queued", workspace: project, isolation: "local", claimMode: "manual" };
+  await call("task.enqueue", params);
+  expect(db.listProjects().filter((p) => p.path === project)).toHaveLength(1);
+  expect(broadcast.mock.calls.filter(([event]) => event.type === "project.added" && event.path === project))
+    .toHaveLength(1);
+  await call("task.enqueue", params);
+  expect(db.listProjects().filter((p) => p.path === project)).toHaveLength(1);
+  expect(broadcast.mock.calls.filter(([event]) => event.type === "project.added" && event.path === project))
+    .toHaveLength(1);
+});

@@ -6,6 +6,7 @@ import { RemoteEventRecovery } from "../../../protocol-sdk/src/event-recovery";
 import { describeEvent, eventTone, type Tone } from "../lib/format";
 import { loadPairings, removePairings, savePairing, type PairingIdentity } from "../remote/pairings";
 import { createRemoteSnapshots } from "../remote/remote-snapshots";
+import { refreshesSnapshots } from "../remote/event-refresh";
 import {
   configureNotificationHandler,
   getPushState,
@@ -292,21 +293,9 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
             && AppState.currentState !== "active" : undefined
         );
       }
-      const highFrequencyOutput =
-        type === "dag.node_update" || type === "pty.stdout" || type === "worker.output" || type === "terminal.output";
       // task.follow_ups_changed 由任务详情订阅并局部刷新，避免全量列表请求。
-      if (
-        !highFrequencyOutput &&
-        (type === "plan.review_required" ||
-          type === "plan.review_resolved" ||
-          type.startsWith("task.") ||
-          type === "bot.run.updated" ||
-          type.startsWith("approval.") ||
-          type.startsWith("worktree.") ||
-          type.startsWith("job.") ||
-          type.startsWith("plan.review_") ||
-          type === "remote.rows_changed")
-      ) {
+      // project.added / project.removed 同样需要刷新，否则新建的项目不会出现在项目列表里。
+      if (refreshesSnapshots(type)) {
         scheduleRefresh();
       }
     },
