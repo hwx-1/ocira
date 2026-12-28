@@ -7,8 +7,8 @@ import { startReplyTiming } from "../lib/reply-timing";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isBotCreatedKickoff, type AttachmentInfo, type BotTaskCreatedResult, type CloudSyncStatus, type ReasoningEffort } from "@myagent/protocol-sdk";
 import { advanceReply, type ReplyProgress } from "../lib/reply-progress";
-import { applyCommittedChat, parseCommittedChat } from "../lib/chat-finalization";
-import { createChatStream } from "../lib/chat-stream";
+import { applyCommittedChat, parseCommittedChat, snapshotReply } from "../lib/chat-finalization";
+import { createChatStream, createReplyText, type ReplyMessage } from "../lib/chat-stream";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { ChatMessageView, ChatSessionInfo } from "../lib/workspace-types";
 import { MAX_COMPOSER_ATTACHMENTS } from "../lib/document-attachments";
@@ -81,7 +81,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const modelId = modelChoices.get(modelKey) ?? "";
   const setModelId = (id: string) => setModelChoices(prev => withChoice(prev, modelKey, id));
   const [historyProject, setHistoryProject] = useState<{ sessionId: string; path: string | null } | null>(null);
-  const [messages, setMessages] = useState<ChatMessageView[]>([]);
+  const [messages, setMessages] = useState<ReplyMessage[]>([]);
   const [failedEdit, setFailedEdit] = useState<{ target: ChatTurnTarget; text: string }>();
   const restoreEdit = useCallback((change: NonNullable<ChatTurn["replacement"]>) => {
     setMessages(change.original);
@@ -420,7 +420,10 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         cancelled: event.cancelled === true || type === "chat.error" });
       settledRequest.current = turn.requestId;
       if (committed) turn.stream.cancel();
-      else turn.stream.flush();
+      else {
+        turn.stream.flush();
+        if (type === "chat.done") setMessages(prev => prev.map(snapshotReply));
+      }
       pending.current = null;
       setSending(null);
       if (type === "chat.error" && !immediateNextRef.current) setError(String(event.message ?? "对话失败"));
@@ -520,6 +523,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       return true;
     }
     const requestId = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+    const liveText = createReplyText();
     const turn: ChatTurn = {
       replacement: edit ? { original: messagesRef.current, target: edit, text: trimmed } : undefined,
       kind: "chat",
@@ -532,14 +536,14 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       stream: createChatStream((phase, delta) => {
         if (pending.current !== turn) return;
         if (phase === "chat.thinking") return;
-        const sessionId = activeIdRef.current ?? "";
-        const createdAt = Date.now();
-        setMessages((prev) => {
-          const last = prev.at(-1);
-          return last?.id === -1
-            ? [...prev.slice(0, -1), { ...last, content: last.content + delta }]
-            : [...prev, { id: -1, sessionId, role: "assistant", content: delta, createdAt, ...turn.timing.binding }];
-        });
+        const first = !liveText.getState();
+        liveText.setState(text => text + delta);
+        if (!first) return;
+        const draft: ReplyMessage = {
+          id: -1, sessionId: activeIdRef.current ?? "", role: "assistant", content: delta,
+          liveText, createdAt: Date.now(), ...turn.timing.binding
+        };
+        setMessages(prev => [...prev, draft]);
       })
     };
     pending.current = turn;
@@ -771,6 +775,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
           immediateNextRef.current = null;
           if (pending.current === turn) {
             turn.stream.flush();
+            setMessages(prev => prev.map(snapshotReply));
             pending.current = null;
             setSending(null);
           }

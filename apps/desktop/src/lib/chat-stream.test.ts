@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createChatStream } from "./chat-stream";
 
 function fixture() {
+  let now = 0;
+  vi.stubGlobal("performance", { now: () => now });
   const frames = new Map<number, () => void>();
   let id = 0;
   vi.stubGlobal("requestAnimationFrame", (cb: () => void) => {
@@ -10,7 +12,13 @@ function fixture() {
   });
   vi.stubGlobal("cancelAnimationFrame", (handle: number) => frames.delete(handle));
   const commit = vi.fn();
-  return { stream: createChatStream(commit), frames, commit };
+  const tick = (ms: number) => {
+    now += ms;
+    const callbacks = Array.from(frames.values());
+    frames.clear();
+    for (const callback of callbacks) callback();
+  };
+  return { stream: createChatStream(commit), frames, commit, tick };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -53,6 +61,51 @@ describe("普通 / Bot 对话流式合批", () => {
     stream.flush();
     createChatStream(commit).push("chat.delta", "本轮");
     expect(commit.mock.calls).toEqual([["chat.delta", "前轮"], ["chat.delta", "本轮"]]);
+    expect(frames.size).toBe(0);
+  });
+
+  it("间歇到达的多段文本平滑显示，保留组合字符并在限定时间内追平", () => {
+    const { stream, tick, frames, commit } = fixture();
+    stream.push("chat.delta", "首");
+    tick(150);
+    const cluster = "👩🏽‍💻";
+    stream.push("chat.delta", cluster.repeat(8));
+    stream.push("chat.delta", cluster.repeat(7));
+    tick(16);
+    const pieces = () => commit.mock.calls.slice(1).map(call => call[1] as string);
+    expect(pieces().join("").length).toBeGreaterThan(0);
+    expect(pieces().join("").length).toBeLessThan(cluster.length * 15);
+    for (let i = 0; i < 6; i++) tick(16);
+    expect(pieces().every(piece => piece.length % cluster.length === 0)).toBe(true);
+    expect(pieces().join("")).toBe(cluster.repeat(15));
+    expect(frames.size).toBe(0);
+  });
+
+  it("高速输入恢复后下一帧清空积压，收尾不会等待动画", () => {
+    const { stream, tick, frames, commit } = fixture();
+    stream.push("chat.delta", "首");
+    tick(120);
+    stream.push("chat.delta", "慢速间歇输出");
+    tick(16);
+    stream.push("chat.delta", "快");
+    tick(16);
+    expect(frames.size).toBe(0);
+    tick(150);
+    stream.push("chat.delta", "最后一批文字");
+    tick(16);
+    stream.flush();
+    expect(commit.mock.calls.map(call => call[1]).join("")).toBe("首慢速间歇输出快最后一批文字");
+    expect(frames.size).toBe(0);
+  });
+
+  it("减少动态效果时不拆分分批到达的回复", () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const { stream, tick, frames, commit } = fixture();
+    stream.push("chat.delta", "首");
+    tick(100);
+    stream.push("chat.delta", "整批显示");
+    tick(16);
+    expect(commit).toHaveBeenLastCalledWith("chat.delta", "整批显示");
     expect(frames.size).toBe(0);
   });
 });

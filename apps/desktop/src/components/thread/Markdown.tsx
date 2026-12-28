@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { openSmartUrl } from "../../lib/browser";
-import { highlightCode, SYNTAX_TOKEN_CLASS } from "../../lib/code-highlight";
+import { highlightCode, SYNTAX_TOKEN_CLASS, type SyntaxToken } from "../../lib/code-highlight";
 
 /**
  * 轻量 Markdown 渲染（零依赖，流式安全）：
@@ -367,8 +367,42 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
   );
 }
 
-function CodeBlock({ lang, content, open }: { lang: string; content: string; open: boolean }) {
-  const tokens = useMemo(() => highlightCode(content, lang), [content, lang]);
+// Keep every character selectable from the start. Only the decoration is
+// staged so a large fence doesn't mount thousands of spans in a single frame.
+const TOKEN_BATCH = 384;
+const TokenGroup = React.memo(function TokenGroup({ tokens }: { tokens: SyntaxToken[] }) {
+  return <>{tokens.map((tok, index) => tok.kind === "plain"
+    ? tok.text
+    : <span key={index} className={SYNTAX_TOKEN_CLASS[tok.kind]}>{tok.text}</span>)}</>;
+});
+
+function HighlightedCode({ tokens }: { tokens: SyntaxToken[] }) {
+  const groups = useMemo(() => {
+    const parts = [];
+    for (let i = 0; i < tokens.length; i += TOKEN_BATCH) {
+      const slice = tokens.slice(i, i + TOKEN_BATCH);
+      parts.push({ tokens: slice, text: slice.map(token => token.text).join("") });
+    }
+    return parts;
+  }, [tokens]);
+  const [visible, setVisible] = useState(1);
+  React.useEffect(() => {
+    if (visible >= groups.length) return;
+    const frame = requestAnimationFrame(() => setVisible(visible + 1));
+    return () => cancelAnimationFrame(frame);
+  }, [groups, visible]);
+  return <>{groups.map((group, index) => index < visible
+    ? <TokenGroup key={index} tokens={group.tokens} />
+    : group.text)}</>;
+}
+
+const CodeBlock = React.memo(function CodeBlock({ lang, content, open, streaming }: {
+  lang: string; content: string; open: boolean; streaming: boolean;
+}) {
+  // An unfinished fence grows every frame. Keep one text node until the fence
+  // closes, then tokenize once. Even an unclosed final reply gets highlighting.
+  const plain = open && streaming;
+  const tokens = useMemo(() => plain ? null : highlightCode(content, lang), [content, lang, plain]);
   return (
     <div className="group/code overflow-hidden rounded-xl border border-line/70 bg-subtle/90">
       <div className="flex h-8 items-center justify-between border-b border-line/50 bg-subtle px-3.5 pr-2 font-code text-[11px] text-fg-faint">
@@ -382,28 +416,18 @@ function CodeBlock({ lang, content, open }: { lang: string; content: string; ope
         )}
       </div>
       <pre className="m-0 overflow-x-auto px-3.5 py-2.5 font-code text-[12px] leading-[1.68] text-fg">
-        <code>
-          {tokens.map((tok, idx) =>
-            tok.kind === "plain" ? (
-              <React.Fragment key={idx}>{tok.text}</React.Fragment>
-            ) : (
-              <span key={idx} className={SYNTAX_TOKEN_CLASS[tok.kind]}>
-                {tok.text}
-              </span>
-            )
-          )}
-        </code>
+        <code>{tokens === null ? content : <HighlightedCode tokens={tokens} />}</code>
       </pre>
     </div>
   );
-}
+});
 
-function renderBlocks(blocks: Block[], keyBase: string, offset = 0): React.ReactNode[] {
+function renderBlocks(blocks: Block[], keyBase: string, offset = 0, streaming = false): React.ReactNode[] {
   return blocks.map((block, idx) => {
     const key = `${keyBase}_${offset + idx}`;
     switch (block.kind) {
       case "code":
-        return <CodeBlock key={key} lang={block.lang} content={block.content} open={block.open} />;
+        return <CodeBlock key={key} lang={block.lang} content={block.content} open={block.open} streaming={streaming} />;
       case "heading": {
         // Codex 式层级：正文 14px，H1 仅作模板兼容（答案契约从 ## 起）
         const cls =
@@ -422,7 +446,7 @@ function renderBlocks(blocks: Block[], keyBase: string, offset = 0): React.React
         // 左侧竖线式引用（Codex / GitHub 观感），不用色块包裹
         return (
           <blockquote key={key} className="m-0 border-l-2 border-line pl-3 text-fg-muted">
-            <div className="flex flex-col gap-2">{renderBlocks(parseBlocks(block.text), key)}</div>
+            <div className="flex flex-col gap-2">{renderBlocks(parseBlocks(block.text), key, 0, streaming)}</div>
           </blockquote>
         );
       case "table":
@@ -477,7 +501,7 @@ function renderBlocks(blocks: Block[], keyBase: string, offset = 0): React.React
                 ) : (
                   withBreaks(item.text, `${key}_${j}`)
                 )}
-                {item.children.length > 0 && <div className="mt-1 flex flex-col gap-1">{renderBlocks(item.children, `${key}_${j}c`)}</div>}
+                {item.children.length > 0 && <div className="mt-1 flex flex-col gap-1">{renderBlocks(item.children, `${key}_${j}c`, 0, streaming)}</div>}
               </li>
             ))}
           </ListTag>
@@ -515,7 +539,7 @@ function streamMarkdown(source: string, previous: StreamMarkdown | null): Stream
     boundaryLine = line;
     boundaryBlock = blockCount;
   });
-  const rendered = renderBlocks(blocks, "md", prefix.length);
+  const rendered = renderBlocks(blocks, "md", prefix.length, true);
   // Use original source offsets. A CRLF split across chunks never becomes a
   // cached boundary, because parseLines requires a complete following line.
   let sealedChars = 0;

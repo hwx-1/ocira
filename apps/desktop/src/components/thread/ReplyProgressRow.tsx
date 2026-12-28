@@ -1,6 +1,8 @@
 import React, { useId, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { progressIndex, type ReplyProgress, type RetryNotice } from "../../lib/reply-progress";
+import { useStore } from "zustand";
+import type { ReplyMessage } from "../../lib/chat-stream";
 import type { ChatMessageView } from "../../lib/workspace-types";
 import { formatDuration } from "./activity-model";
 import { useNow } from "./ThreadPrimitives";
@@ -62,13 +64,25 @@ export const ReplyProgressRow = React.memo(function ReplyProgressRow(props: Stat
   );
 });
 
+function LiveReply({ message, liveText, index, render }: {
+  message: ChatMessageView;
+  liveText: NonNullable<ReplyMessage["liveText"]>;
+  index: number;
+  render: (message: ChatMessageView, index: number) => React.ReactElement;
+}) {
+  const content = useStore(liveText);
+  return render({ ...message, content }, index);
+}
+
 /** The keyed row stays mounted through first text, ID reconciliation and completion. */
 export function ReplyList({ messages, progress, children }: {
-  messages: ChatMessageView[];
+  messages: ReplyMessage[];
   progress: ReplyProgress | null;
   children: (message: ChatMessageView, index: number) => React.ReactElement;
 }) {
-  const rows = messages.map(children);
+  const rows = messages.map((message, index) => message.id === -1 && message.liveText
+    ? <LiveReply key={`draft:${index}`} message={message} liveText={message.liveText} index={index} render={children} />
+    : children(message, index));
   if (progress) {
     const index = progressIndex(messages, progress);
     if (index >= 0) rows.splice(index, 0,

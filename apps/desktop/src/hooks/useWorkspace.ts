@@ -16,6 +16,7 @@ import {
 } from "../lib/workspace-types";
 
 import { readTaskDetail, type TaskEventsResult } from "../lib/task-detail-replay";
+import { createTaskStreamBatch } from "../lib/task-stream-batch";
 import { patchExternalTask } from "../lib/group-task-open";
 
 /**
@@ -333,7 +334,9 @@ export function useWorkspace(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
 
+    const taskStream = createTaskStreamBatch(setDetails);
     const unsubState = daemonRpc.onState((state) => {
+      taskStream.flush();
       setConnState(state);
       if (state === "open") void loadBasics();
       else {
@@ -400,6 +403,7 @@ export function useWorkspace(enabled: boolean) {
         void refreshTasks().catch(() => undefined);
       }
       if (type === "task.turn_edited" || type === "task.round_recalled") {
+        taskStream.flush();
         // 某一轮被覆盖：旧时间线已从事件流删除，必须从头回放，避免残留旧轮次。
         if (type === "task.round_recalled") {
           const reset = emptyDetail(false);
@@ -457,14 +461,7 @@ export function useWorkspace(enabled: boolean) {
         void ensureDetail(taskId);
       }
       loadingTasksRef.current.get(taskId)?.push(ev);
-      if (detail?.loaded) {
-        setDetails((prev) => {
-          const cur = prev[taskId];
-          if (!cur?.loaded) return prev;
-          const next = applyTaskEvent(cur, ev);
-          return next === cur ? prev : { ...prev, [taskId]: next };
-        });
-      }
+      if (detail?.loaded) taskStream.push(taskId, ev);
     });
 
     const currentState = daemonRpc.getState();
@@ -476,6 +473,7 @@ export function useWorkspace(enabled: boolean) {
     return () => {
       unsubState();
       unsubEvent();
+      taskStream.flush();
       window.clearInterval(modelsTimer);
       loadingTasksRef.current.clear();
     };

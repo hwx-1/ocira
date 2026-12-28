@@ -53,7 +53,7 @@ function PrivateThread({ sessionId, bot, disabled }: { sessionId: string; bot: B
   const scroll = React.useRef<HTMLDivElement>(null);
   const jump = useJumpToLatest({
     ref: scroll, count: chat.messages.length, resetKey: sessionId,
-    followKey: chat.messages.at(-1)?.content.length ?? 0, enabled: true
+    streaming: chat.streaming, followKey: chat.streaming, enabled: true
   });
   useEffect(() => { selectSession(sessionId); }, [selectSession, sessionId]);
 

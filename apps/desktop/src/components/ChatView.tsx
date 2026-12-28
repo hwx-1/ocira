@@ -209,7 +209,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
         : { body: finalText, assets: [] as GeneratedAssetView[] },
     [message.role, typing, finalText]
   );
-  // useChat 已按帧合并增量，不再逐字重放已收到的正文。
+  // 流式正文由 ReplyList 的当前回复单独订阅。
   const shown = assetSplit.body;
 
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {

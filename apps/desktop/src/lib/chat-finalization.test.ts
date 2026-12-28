@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { applyCommittedChat, parseCommittedChat } from "./chat-finalization";
+import { createReplyText } from "./chat-stream";
+import { applyCommittedChat, parseCommittedChat, snapshotReply } from "./chat-finalization";
 import type { ChatMessageView } from "@myagent/protocol-sdk";
 
 const row = (id: number, role: ChatMessageView["role"], content: string, sessionId = "s"): ChatMessageView =>
@@ -15,6 +16,16 @@ describe("persisted turn reconciliation", () => {
     const next = applyCommittedChat(local, saved, [], undefined);
     expect(next).toEqual([old, user, assistant]);
     expect(next[0]).toBe(old);
+  });
+
+  it("retains the full legacy draft, but prefers persisted corrections without leaking the live store", () => {
+    const liveText = createReplyText();
+    liveText.setState("全部草稿");
+    const draft = { ...row(-1, "assistant", "全"), liveText };
+    expect(snapshotReply(draft)).toEqual(row(-1, "assistant", "全部草稿"));
+    const assistant = row(3, "assistant", "修正后的回复");
+    const saved = { user: row(2, "user", "问题"), assistant };
+    expect(applyCommittedChat([draft], saved, [], undefined).at(-1)).toEqual(assistant);
   });
 
   it("preserves a persisted retried user row exactly once, even with an empty final reply", () => {

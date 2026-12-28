@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { __test as md } from "./Markdown";
+import { Markdown, __test as md } from "./Markdown";
 
 describe("streamed Markdown", () => {
   it.each(["# ", "##\t", "# \t###", ">\n> ## "])("consumes partial block marker %j", text => {
@@ -50,4 +50,12 @@ describe("incremental live formatting", () => {
     expect(html(replacement)).toBe(html(md.streamMarkdown("# 正式结果", null)));
     expect(replacement.prefix).toHaveLength(0);
   });
+});
+
+it("keeps a live fence as selectable text and highlights on close or finalization", () => {
+  const text = "```ts\nconst value = 42;";
+  const live = html(md.streamMarkdown(text, null));
+  expect(live).toContain("<code>const value = 42;</code>");
+  expect(html(md.streamMarkdown(text + "\n```", null))).toContain("--syn-keyword");
+  expect(renderToStaticMarkup(createElement(Markdown, { text }))).toContain("--syn-keyword");
 });
