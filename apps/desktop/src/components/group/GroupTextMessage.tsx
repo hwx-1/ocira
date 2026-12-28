@@ -113,7 +113,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
           <GroupDiscussionSplit
             thread={thread}
             store={store}
-            groupId={m.groupId}
+            groupId={m.threadId ?? m.groupId}
             onInspect={(botId, focus) => actions.current.inspect(botId, focus)}
             bots={botOf}
             projectPath={projectPath}

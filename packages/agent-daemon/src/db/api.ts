@@ -13,6 +13,7 @@ export type { PluginRow } from "./plugins.js";
 export type { BotAutomationRow } from "./bots/automations.js";
 export type { BotRunRow } from "./bots/runs.js";
 export type { GroupRow } from "./groups/groups.js";
+export { groupProjectPaths } from "./groups/groups.js";
 export type { GroupMessageRow } from "./groups/messages.js";
 export type { DecisionGateRow } from "./groups/decisions.js";
 export type { WorkerRow } from "./workers/workers.js";

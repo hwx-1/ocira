@@ -157,7 +157,7 @@ export function TaskSummaryPane({
           {nodes.length > 0 && <span className="font-code tabular-nums">{completedNodes} / {nodes.length}</span>}
         </div>
         {nodes.length > 0 && <div className="oc-segments" aria-hidden>
-          {nodes.map(node => <i key={node.id} data-done={node.status === "completed"} />)}
+          {nodes.map(node => <i key={node.id} data-done={node.status === "completed"} data-running={node.status === "running"} />)}
         </div>}
         {current && <span className="block truncate text-fg-muted" title={current.title}>{current.title}</span>}
       </section>}
@@ -197,9 +197,9 @@ export function TaskSummaryPane({
                   >
                     <span className="mt-0.5 shrink-0">
                       {node.status === "completed" ? (
-                        <CheckCircle2 size={14} className="text-green" />
+                        <CheckCircle2 size={14} className="text-blue" />
                       ) : node.status === "running" ? (
-                        <Loader2 size={14} className="animate-spin text-amber" />
+                        <Loader2 size={14} className="animate-spin text-blue" />
                       ) : node.status === "failed" ? (
                         <CircleX size={14} className="text-red" />
                       ) : (

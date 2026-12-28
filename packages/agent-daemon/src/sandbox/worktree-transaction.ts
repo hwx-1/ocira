@@ -84,6 +84,26 @@ function runGitRaw(
   });
 }
 
+/** Return the subset of relative paths that Git currently ignores (and would omit from commits). */
+export function findGitIgnoredPaths(cwd: string, paths: readonly string[]): string[] {
+  const normalized = [...new Set(paths.map(p => p.replaceAll("\\", "/").replace(/^\.\//, "")).filter(Boolean))];
+  if (!normalized.length) return [];
+  try {
+    const out = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+      cwd,
+      input: Buffer.from(normalized.join("\0") + "\0", "utf8"),
+      encoding: "utf8",
+      timeout: 5_000,
+      maxBuffer: 1024 * 1024,
+      stdio: ["pipe", "pipe", "ignore"]
+    });
+    const matched = new Set(out.split("\0").filter(Boolean));
+    return normalized.filter(p => matched.has(p));
+  } catch {
+    return [];
+  }
+}
+
 /** Examine the exact isolated tree that will be committed. A rename away, deletion,
  * ignored file or symlink can never count as a delivered file. */
 export function checkDeliveryTree(info: WorktreeInfo, tree: string, outputs: string[], versions?: ReadonlyMap<string, string>) {
@@ -109,7 +129,14 @@ export function checkDeliveryTree(info: WorktreeInfo, tree: string, outputs: str
     try { return validSvg(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
     catch { return false; }
   });
-  return { outside, missing: verified.filter(ok => !ok).length };
+  const missingNames = outputs.filter((name, index) => !verified[index] && !changed.has(name));
+  const ignored = missingNames.length
+    ? findGitIgnoredPaths(info.worktreePath, missingNames).filter(name => {
+        try { return fs.lstatSync(path.join(info.worktreePath, name)).isFile(); }
+        catch { return false; }
+      })
+    : [];
+  return { outside, missing: verified.filter(ok => !ok).length, ignored };
 }
 
 export function observeWorktreeDirty(info: WorktreeInfo) {

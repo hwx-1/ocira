@@ -270,12 +270,12 @@ export class DagTools {
           owner: entry.delegationOwner,
           active: () => this.tasks.state.activeTasks.get(taskId) === entry && !entry.controller.signal.aborted &&
             entry.delegationOwner === namedAgentOwner() && historySync.canUseTask(taskId, task.createdAt),
-          emitMessage: message => this.host.emit({ type: "group.message", groupId, message }),
+          emitMessage: message => this.host.emit({ type: "group.message", groupId, threadId: message.threadId, message }),
           dispatchQuestion: id => this.host.dispatchQuestion(id),
           isBotBusy: (peerId) => this.host.busyGroupBotIds(groupId).has(peerId),
           appendGroupMessage: (row) => {
-            const msg = daemonDb.appendGroupMessage({ groupId, ...row });
-            this.host.emit({ type: "group.message", groupId, message: msg });
+            const msg = daemonDb.appendGroupMessage({ groupId, threadId: task.groupThreadId, ...row });
+            this.host.emit({ type: "group.message", groupId, threadId: msg.threadId, message: msg });
           },
           emitMailboxMessage: (row) => this.host.emit({ type: "mailbox.message", message: this.host.mailboxView(row) }),
           emitGateUpdated: (gate) => this.host.emit({ type: "group.gate.updated", groupId, gate }),
@@ -291,7 +291,7 @@ export class DagTools {
           groupId,
           botId: bot.id,
           botName: bot.name,
-          appendMessage: (row) => this.host.appendGroupBoardMessage({ groupId, ...row }),
+          appendMessage: (row) => this.host.appendGroupBoardMessage({ groupId, threadId: task.groupThreadId, ...row }),
           boardUpdated: (boardTask) => this.host.emitBoardUpdated(boardTask)
         }) };
       }

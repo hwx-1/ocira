@@ -1,15 +1,24 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import { defaultGroupThreadId } from "@myagent/protocol-sdk";
 import { GROUP_BOARD_TASK_SELECT, parseGroupBoardTask, type GroupBoardTaskRaw, type GroupBoardTaskRow } from "./board-records.js";
 
 export type PlanState = "executing" | "reviewing" | "paused" | "completed" | "cancelled";
+export interface GroupPlanGuidance {
+  messageId: number;
+  content: string;
+  botIds?: string[];
+  createdAt: number;
+}
 export interface GroupPlan {
   sourceId: number;
   groupId: string;
+  threadId: string;
   coordinatorId: string;
   state: PlanState;
   reviewCount: number;
   request: string;
+  guidance: GroupPlanGuidance[];
 }
 export type GroupStepKind = "analysis" | "edit" | "verify" | "general";
 export interface PlannedWork {
@@ -22,24 +31,97 @@ export interface PlannedWork {
   dependencies: string[];
 }
 
+function parsePlanGuidance(raw?: string | null): GroupPlanGuidance[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is GroupPlanGuidance =>
+      Boolean(item && typeof item === "object" && typeof item.content === "string" && item.content.trim())
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** Plan rows own scheduling. Board items reuse the normal task/receipt transaction,
  * but never enter the unrelated open-claim pool. No authority is saved in a plan. */
 export function createGroupPlansRepository(db: Database.Database) {
-  function currentGroupPlan(groupId: string) {
-    return db.prepare(`SELECT p.source_id AS sourceId,p.group_id AS groupId,p.coordinator_id AS coordinatorId,
-      p.state,p.review_count AS reviewCount,m.content AS request FROM group_plans p JOIN group_messages m
+  function currentGroupPlan(groupId: string, threadId?: string | null): GroupPlan | undefined {
+    const scopedThreadId = threadId?.trim() || defaultGroupThreadId(groupId);
+    const row = db.prepare(`SELECT p.source_id AS sourceId,p.group_id AS groupId,
+      COALESCE(p.thread_id, m.thread_id, 'gth_' || p.group_id) AS threadId,
+      p.coordinator_id AS coordinatorId,
+      p.state,p.review_count AS reviewCount,p.guidance_json AS guidanceJson,m.content AS request FROM group_plans p JOIN group_messages m
       ON m.id=p.source_id AND m.group_id=p.group_id AND m.sender='user'
-      WHERE p.group_id=? ORDER BY p.source_id DESC LIMIT 1`).get(groupId) as GroupPlan | undefined;
+      WHERE p.group_id=? AND COALESCE(p.thread_id, m.thread_id, 'gth_' || p.group_id)=?
+      ORDER BY p.source_id DESC LIMIT 1`).get(groupId, scopedThreadId) as
+      (Omit<GroupPlan, "guidance"> & { guidanceJson?: string | null }) | undefined;
+    if (!row) return undefined;
+    const { guidanceJson, ...rest } = row;
+    return { ...rest, guidance: parsePlanGuidance(guidanceJson) };
   }
 
-  function publishGroupPlan(groupId: string, sourceId: number, coordinatorId: string, steps: PlannedWork[]) {
+  function listActiveGroupPlans(groupId: string): GroupPlan[] {
+    const rows = db.prepare(`SELECT p.source_id AS sourceId,p.group_id AS groupId,
+      COALESCE(p.thread_id, m.thread_id, 'gth_' || p.group_id) AS threadId,
+      p.coordinator_id AS coordinatorId,
+      p.state,p.review_count AS reviewCount,p.guidance_json AS guidanceJson,m.content AS request FROM group_plans p JOIN group_messages m
+      ON m.id=p.source_id AND m.group_id=p.group_id AND m.sender='user'
+      WHERE p.group_id=? AND p.state NOT IN ('completed','cancelled')
+      ORDER BY p.source_id DESC`).all(groupId) as
+      Array<Omit<GroupPlan, "guidance"> & { guidanceJson?: string | null }>;
+    return rows.map(({ guidanceJson, ...rest }) => ({ ...rest, guidance: parsePlanGuidance(guidanceJson) }));
+  }
+
+  function getGroupPlanBySource(groupId: string, sourceId: number): GroupPlan | undefined {
+    const row = db.prepare(`SELECT p.source_id AS sourceId,p.group_id AS groupId,
+      COALESCE(p.thread_id, m.thread_id, 'gth_' || p.group_id) AS threadId,
+      p.coordinator_id AS coordinatorId,
+      p.state,p.review_count AS reviewCount,p.guidance_json AS guidanceJson,m.content AS request FROM group_plans p JOIN group_messages m
+      ON m.id=p.source_id AND m.group_id=p.group_id AND m.sender='user'
+      WHERE p.group_id=? AND p.source_id=?`).get(groupId, sourceId) as
+      (Omit<GroupPlan, "guidance"> & { guidanceJson?: string | null }) | undefined;
+    if (!row) return undefined;
+    const { guidanceJson, ...rest } = row;
+    return { ...rest, guidance: parsePlanGuidance(guidanceJson) };
+  }
+
+  function appendGroupPlanGuidance(
+    sourceId: number,
+    entry: { messageId: number; content: string; botIds?: string[]; createdAt?: number }
+  ): GroupPlanGuidance[] {
+    return db.transaction(() => {
+      const row = db.prepare("SELECT guidance_json AS guidanceJson FROM group_plans WHERE source_id=? AND state NOT IN ('completed','cancelled')")
+        .get(sourceId) as { guidanceJson?: string | null } | undefined;
+      if (!row) return [];
+      const current = parsePlanGuidance(row.guidanceJson);
+      if (current.some(item => item.messageId === entry.messageId)) return current;
+      const next: GroupPlanGuidance[] = [
+        ...current,
+        {
+          messageId: entry.messageId,
+          content: entry.content.trim(),
+          ...(entry.botIds && entry.botIds.length > 0 ? { botIds: [...new Set(entry.botIds)] } : {}),
+          createdAt: entry.createdAt ?? Date.now()
+        }
+      ].slice(-24);
+      db.prepare("UPDATE group_plans SET guidance_json=? WHERE source_id=?").run(JSON.stringify(next), sourceId);
+      return next;
+    })();
+  }
+
+  function publishGroupPlan(groupId: string, sourceId: number, coordinatorId: string, steps: PlannedWork[], threadId?: string | null) {
     db.transaction(() => {
-      const prior = currentGroupPlan(groupId);
+      const msgThread = (db.prepare("SELECT thread_id AS threadId FROM group_messages WHERE group_id=? AND id=?")
+        .get(groupId, sourceId) as { threadId?: string | null } | undefined)?.threadId;
+      const scopedThreadId = threadId?.trim() || msgThread || defaultGroupThreadId(groupId);
+      const prior = currentGroupPlan(groupId, scopedThreadId);
       if (prior && !["completed", "cancelled"].includes(prior.state)) throw new Error("请先处理当前计划");
       const now = Date.now();
       const ids = new Map(steps.map(s => [s.key, "bt_" + randomUUID().slice(0, 12)]));
-      db.prepare(`INSERT INTO group_plans(source_id,group_id,coordinator_id,state,created_at)
-        VALUES(?,?,?,'executing',?)`).run(sourceId, groupId, coordinatorId, now);
+      db.prepare(`INSERT INTO group_plans(source_id,group_id,thread_id,coordinator_id,state,created_at)
+        VALUES(?,?,?,?,'executing',?)`).run(sourceId, groupId, scopedThreadId, coordinatorId, now);
       const insert = db.prepare(`INSERT INTO group_board_tasks(id,group_id,title,instruction,publisher,status,
         assignee_bot_id,plan_source,plan_dependencies,plan_kind,plan_contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       for (const step of steps) {
@@ -150,5 +232,5 @@ export function createGroupPlansRepository(db: Database.Database) {
     }))];
   }
 
-  return { groupStepReceipt, validGroupDelivery, groupDependencyCommits, currentGroupPlan, publishGroupPlan, setGroupPlanState, retryGroupStep, queueGroupStep, bindGroupStep };
+  return { groupStepReceipt, validGroupDelivery, groupDependencyCommits, currentGroupPlan, listActiveGroupPlans, getGroupPlanBySource, appendGroupPlanGuidance, publishGroupPlan, setGroupPlanState, retryGroupStep, queueGroupStep, bindGroupStep };
 }

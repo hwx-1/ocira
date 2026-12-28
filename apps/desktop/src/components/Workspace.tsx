@@ -1244,6 +1244,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
               creation={groupCreation}
               setCreation={setGroupCreation}
               projects={ws.projects}
+              onAddProject={(p, name) => ws.addProject(p, name)}
               approvals={ws.approvals}
               approvalBusy={approvalBusy}
               onResolve={(id, approved) => void handleResolve(id, approved)}

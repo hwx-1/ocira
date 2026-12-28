@@ -11,6 +11,7 @@ import {
 
 export interface DiscussionDispatchInput {
   groupId: string;
+  threadId?: string;
   projectPath: string;
   /** 触发本轮讨论的用户消息 id，也是幂等键 */
   sourceMessageId: number;
@@ -24,6 +25,7 @@ interface DispatchHost {
   busyGroupBotIds(groupId: string): Set<string>;
   dispatchGroupWork(input: {
     groupId: string;
+    threadId?: string;
     projectPath: string;
     content: string;
     mode: "task";
@@ -32,7 +34,7 @@ interface DispatchHost {
     auto: true;
     desktopOwner?: string;
   }): Promise<GroupSendResult["dispatches"]>;
-  emit(event: { type: "group.message"; groupId: string; message: GroupMessageRow }): void;
+  emit(event: { type: "group.message"; groupId: string; threadId?: string; message: GroupMessageRow }): void;
 }
 
 /** Serialize the read, launch and receipt for one group, without blocking other groups. */
@@ -68,10 +70,11 @@ export class DiscussionDispatcher {
       .filter((bot): bot is BotRow => Boolean(bot));
     if (members.length === 0) return;
 
+    const threadId = daemonDb.resolveGroupThreadId(params.groupId, params.threadId);
     // 幂等事实来自持久化群消息（daemon 重启后仍然成立），限流窗口来自内存。
     const dispatchedSourceIds = new Set<number>();
     const dispatchedGoals = new Set<string>();
-    for (const message of daemonDb.getGroupMessages(params.groupId, 500)) {
+    for (const message of daemonDb.getGroupMessages(params.groupId, 500, undefined, threadId)) {
       if (message.meta?.autoDispatchFromChat !== true) continue;
       if (typeof message.meta.sourceMessageId === "number") dispatchedSourceIds.add(message.meta.sourceMessageId);
       if (typeof message.meta.goal === "string") dispatchedGoals.add(groupGoalKey(message.meta.goal));
@@ -102,6 +105,7 @@ export class DiscussionDispatcher {
       if (decision.reason === "window-cap" && !dispatchedSourceIds.has(params.sourceMessageId)) {
         const message = daemonDb.appendGroupMessage({
           groupId: params.groupId,
+          threadId,
           sender: "system",
           botId: null,
           kind: "text",
@@ -109,7 +113,7 @@ export class DiscussionDispatcher {
           taskId: null,
           meta: { autoDispatchFromChat: true, stopped: true, sourceMessageId: params.sourceMessageId }
         });
-        this.host.emit({ type: "group.message", groupId: params.groupId, message });
+        this.host.emit({ type: "group.message", groupId: params.groupId, threadId, message });
       }
       return;
     }
@@ -119,12 +123,13 @@ export class DiscussionDispatcher {
     const launchedGoals: string[] = [];
     const prompts: string[] = [];
     for (const item of decision.items) {
-      if (daemonDb.hasNewerGroupInstruction(params.groupId, params.sourceMessageId)) return;
+      if (daemonDb.hasNewerGroupInstruction(params.groupId, params.sourceMessageId, threadId)) return;
       const target = members.find((bot) => bot.id === item.botId);
       if (!target) continue;
       const content = `【依据群聊讨论结论自动派活】\n${item.instruction}`;
       const batch = await this.host.dispatchGroupWork({
         groupId: params.groupId,
+        threadId,
         projectPath: params.projectPath,
         content,
         mode: "task",
@@ -144,6 +149,7 @@ export class DiscussionDispatcher {
     if (active.length === 0) {
       const failed = daemonDb.appendGroupMessage({
         groupId: params.groupId,
+        threadId,
         sender: "system",
         botId: null,
         kind: "text",
@@ -156,7 +162,7 @@ export class DiscussionDispatcher {
           goal: decision.plan.goal
         }
       });
-      this.host.emit({ type: "group.message", groupId: params.groupId, message: failed });
+      this.host.emit({ type: "group.message", groupId: params.groupId, threadId, message: failed });
       return;
     }
 
@@ -170,6 +176,7 @@ export class DiscussionDispatcher {
       : `【依据群聊讨论结论自动并行派活】\n${prompts.join("\n")}`;
     const message = daemonDb.appendGroupMessage({
       groupId: params.groupId,
+      threadId,
       sender: "system",
       botId: null,
       kind: "text",
@@ -188,7 +195,7 @@ export class DiscussionDispatcher {
         dispatches
       }
     });
-    this.host.emit({ type: "group.message", groupId: params.groupId, message });
+    this.host.emit({ type: "group.message", groupId: params.groupId, threadId, message });
     this.windows.set(params.groupId, {
       lastDispatchedAt: now,
       dispatchedAt: [...(state?.dispatchedAt ?? []), now]

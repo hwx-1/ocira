@@ -107,16 +107,31 @@ export class DagScheduler {
       },
       consumeSteeringMessages: (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);
-        if (!active?.steeringIds?.size || signal?.aborted || active.controller.signal !== signal ||
+        if (!active || signal?.aborted || active.controller.signal !== signal ||
             active.attemptId !== pendingAttemptId(taskId)) return [];
+        const hasFollowUps = Boolean(active.steeringIds?.size);
+        const hasGroupSteering = Boolean(active.groupSteering?.length);
+        if (!hasFollowUps && !hasGroupSteering) return [];
         const round = daemonDb.getTask(taskId)?.round ?? 1;
-        const items = daemonDb.consumeSteering(taskId, round, [...active.steeringIds]);
-        active.steeringIds.clear();
-        for (const item of items) {
-          if (declinesDocuments(item.prompt) || taskToolRestrictions(item.prompt).noWrite) this.tasks.state.taskDocuments.get(taskId)?.disable();
-          this.host.broadcast({ type: "task.follow_ups_changed", taskId, reason: "shifted", followUpId: item.followUpId });
+        const prompts: string[] = [];
+        if (active.steeringIds?.size) {
+          const items = daemonDb.consumeSteering(taskId, round, [...active.steeringIds]);
+          active.steeringIds.clear();
+          for (const item of items) {
+            if (declinesDocuments(item.prompt) || taskToolRestrictions(item.prompt).noWrite) this.tasks.state.taskDocuments.get(taskId)?.disable();
+            this.host.broadcast({ type: "task.follow_ups_changed", taskId, reason: "shifted", followUpId: item.followUpId });
+            prompts.push(item.prompt);
+          }
         }
-        return items.map((item) => item.prompt);
+        if (active.groupSteering?.length) {
+          const updates = active.groupSteering.splice(0, active.groupSteering.length);
+          for (const text of updates) {
+            daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: text });
+            if (declinesDocuments(text) || taskToolRestrictions(text).noWrite) this.tasks.state.taskDocuments.get(taskId)?.disable();
+            prompts.push(text);
+          }
+        }
+        return prompts;
       },
       prepareExecution: this.tasks.preparation.prepareExecution,
       reviewPlan: this.tasks.approvals.reviewPlan,

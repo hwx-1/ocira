@@ -52,6 +52,7 @@ export class CliTasks {
     effort?: string;
     projectPath?: string;
     groupId?: string;
+    groupThreadId?: string;
     botId?: string;
     runId?: string;
     runTaskId?: string;
@@ -96,12 +97,15 @@ export class CliTasks {
       baseRef: worktree.baseRef,
       worktreeState: "active",
       groupId: params.groupId ?? undefined,
+      groupThreadId: params.groupThreadId ?? undefined,
       botId: params.botId ?? undefined,
       workerId,
       execution: { prompt: spec, attachmentIds: [] }
     });
     if (params.keepOpen) daemonDb.setWorkerFlags(workerId, { keepOpen: true });
-    if (params.groupId && params.botId) this.host.groupTasks.set(taskId, { groupId: params.groupId, botId: params.botId });
+    if (params.groupId && params.botId) {
+      this.host.groupTasks.set(taskId, { groupId: params.groupId, threadId: params.groupThreadId, botId: params.botId });
+    }
 
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, { prompt: spec, source: params.runId ? "run" : "user" });
     daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });

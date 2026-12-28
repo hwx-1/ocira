@@ -14,19 +14,21 @@ import { snapshotGroupTurn, buildGroupReply } from "../context/group-context.js"
 import type { ChatMcpTurn } from "./chat-mcp.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
-function signalSuperseded(options: { groupId: string; replyToId: number }) {
-  return daemonDb.hasNewerGroupInstruction(options.groupId, options.replyToId);
+function signalSuperseded(options: { groupId: string; threadId?: string; replyToId: number }) {
+  return daemonDb.hasNewerGroupInstruction(options.groupId, options.replyToId, options.threadId);
 }
 
 export class GroupDiscussion {
   constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp">) {}
 
-  private readonly active = new Map<string, { groupId: string; replay: (notify: (event: unknown) => void) => void }>();
+  private readonly active = new Map<string, { groupId: string; threadId: string; replay: (notify: (event: unknown) => void) => void }>();
 
   /** Send on the ordered event channel. A late history RPC response must never
    * overwrite a newer delta, and other clients must not receive this replay. */
-  replayActive(groupId: string, notify: (event: unknown) => void) {
-    for (const item of this.active.values()) if (item.groupId === groupId) item.replay(notify);
+  replayActive(groupId: string, notify: (event: unknown) => void, threadId?: string) {
+    for (const item of this.active.values()) {
+      if (item.groupId === groupId && (!threadId || item.threadId === threadId)) item.replay(notify);
+    }
   }
 
   /**
@@ -35,6 +37,7 @@ export class GroupDiscussion {
    */
   async runGroupChatDiscussion(options: {
     groupId: string;
+    threadId?: string;
     projectPath: string;
     targets: BotRow[];
     userContent: string;
@@ -50,7 +53,9 @@ export class GroupDiscussion {
   }) {
     this.services.terminal.keepAwake.acquire();
     try {
-      const snapshot = snapshotGroupTurn(options);
+      const threadId = daemonDb.resolveGroupThreadId(options.groupId, options.threadId);
+      const scopedOptions = { ...options, threadId };
+      const snapshot = snapshotGroupTurn(scopedOptions);
       // 本轮讨论成功落库的回复：全部目标结算后据此判断「对话 → 自动派活」。
       const settledReplies: GroupDiscussionReply[] = [];
       // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
@@ -66,7 +71,7 @@ export class GroupDiscussion {
           let thinkingDurationMs: number | undefined;
 
           this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "running" });
-          const stream = { type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id,
+          const stream = { type: "group.chat_stream", groupId: options.groupId, threadId, botId: freshBot.id,
             streamId, replyToId: options.replyToId };
           this.services.events.emit({ ...stream, phase: "start" });
 
@@ -89,6 +94,7 @@ export class GroupDiscussion {
           });
           this.active.set(streamId, {
             groupId: options.groupId,
+            threadId,
             replay(notify) {
               const meta = { ...stream, modelId: routedModelId || undefined };
               notify({ ...meta, phase: "delta", ...draft.snapshot() });
@@ -116,7 +122,7 @@ export class GroupDiscussion {
           try {
             signal.throwIfAborted();
             if (options.desktopOwner) await prepareGroupModels([freshBot], signal);
-            const { system, contextSources, messages, saveAssets, groupHandoff } = buildGroupReply(options, freshBot, snapshot);
+            const { system, contextSources, messages, saveAssets, groupHandoff } = buildGroupReply(scopedOptions, freshBot, snapshot);
             const selected = modelPool.selectBotModel(freshBot.preferred_model_id, freshBot.reasoning_effort);
             await this.services.plugins.pluginRuntimeReady;
             if (!options.discussionOnly) mcp = this.services.chatMcp.open({
@@ -130,7 +136,7 @@ export class GroupDiscussion {
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
               abortSignal: signal,
               onBufferedReplay: () => idle.progress(false),
-              contextOwner: ["group", options.groupId, freshBot.id],
+              contextOwner: ["group", `${options.groupId}:${threadId}`, freshBot.id],
               groupHandoff,
               expertId: freshBot.expert_id ?? DEFAULT_GENERAL_EXPERT_ID,
               tier: freshBot.preferred_model_id ? undefined : "fast",
@@ -193,6 +199,7 @@ export class GroupDiscussion {
             }
             const msg = daemonDb.appendGroupMessage({
               groupId: options.groupId,
+              threadId,
               sender: "bot",
               botId: freshBot.id,
               kind: "text",
@@ -212,25 +219,26 @@ export class GroupDiscussion {
               modelId: routedModelId || undefined,
               message: msg
             });
-            this.services.events.emit({ type: "group.message", groupId: options.groupId, message: msg });
+            this.services.events.emit({ type: "group.message", groupId: options.groupId, threadId, message: msg });
             this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
             this.services.events.publishTiming("group", trace, "done");
             settledReplies.push({ messageId: msg.id, botId: freshBot.id, botName: freshBot.name, content: rawContent });
           } catch (err) {
             const { body: replyText, progress } = finishDraft();
-            if (!daemonDb.getGroup(options.groupId)) return;
+            if (!daemonDb.getGroup(options.groupId) || !daemonDb.getGroupThread(options.groupId, threadId)) return;
             const cause = signal.aborted ? signal.reason : err;
             const errMsg = publicDiscussionError(cause instanceof Error ? cause.message : String(cause));
             if (replyText) {
               const partial = daemonDb.appendGroupMessage({
-                groupId: options.groupId, sender: "bot", botId: freshBot.id, kind: "text",
+                groupId: options.groupId, threadId, sender: "bot", botId: freshBot.id, kind: "text",
                 content: `${stripGroupDispatchBlocks(replyText)}\n\n（回复中断，内容未完成）`, taskId: null,
                 meta: { mode: "chat", modelId: routedModelId || undefined, replyToId: options.replyToId, incomplete: true, ...progress }
               });
-              this.services.events.emit({ type: "group.message", groupId: options.groupId, message: partial });
+              this.services.events.emit({ type: "group.message", groupId: options.groupId, threadId, message: partial });
             }
             const sysMsg = daemonDb.appendGroupMessage({
               groupId: options.groupId,
+              threadId,
               sender: "system",
               botId: freshBot.id,
               kind: "text",
@@ -239,7 +247,7 @@ export class GroupDiscussion {
               meta: { error: errMsg, mode: "chat", replyToId: options.replyToId, ...progress }
             });
             this.services.events.emit({ ...stream, phase: "error", error: errMsg, message: sysMsg });
-            this.services.events.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
+            this.services.events.emit({ type: "group.message", groupId: options.groupId, threadId, message: sysMsg });
             this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
             this.services.events.publishTiming("group", trace, "error");
           } finally {
@@ -250,10 +258,11 @@ export class GroupDiscussion {
         }))
       );
       // 讨论回合全部结算后再判定一次自动派活：失败或中断的回复不会进入 settledReplies（不产生半成品派发）。
-      if (!options.discussionOnly && !options.direction && settledReplies.length > 0 && !signalSuperseded(options)) {
+      if (!options.discussionOnly && !options.direction && settledReplies.length > 0 && !signalSuperseded(scopedOptions)) {
         try {
           await this.services.autoDispatch.maybeAutoDispatchFromDiscussion({
             groupId: options.groupId,
+            threadId,
             projectPath: options.projectPath,
             sourceMessageId: options.replyToId,
             userContent: options.userContent,

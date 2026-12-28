@@ -1,5 +1,6 @@
 import { groupWorkerScope } from "../../system/group-handoff.js";
 import { assertReady, captureFiles } from "../../delivery/evidence.js";
+import { findGitIgnoredPaths } from "../../sandbox/worktree-transaction.js";
 import { boardFor } from "../../system/task-outcomes.js";
 import { executionRequest } from "../../system/group-requests.js";
 import { buildGroupBoardPrompt } from "../../system/group-board.js";
@@ -100,6 +101,12 @@ export class TaskPreparation {
         (board?.planKind ?? execution?.groupStepKind) === "edit",
         target => this.tasks.approvals.fileAccess(current, controller.signal, target), request?.kind === "handoff");
       assertReady(entry.fileBaseline);
+      if (current?.isolation === "worktree" && entry.fileBaseline?.outputs.length) {
+        const ignored = findGitIgnoredPaths(cwd, entry.fileBaseline.outputs);
+        if (ignored.length) {
+          throw new Error(`以下必交文件被仓库 .gitignore 忽略，无法进入任务分支提交与交付检查：${ignored.join("、")}。请调整 .gitignore 或将交付目标改到未被忽略的目录。`);
+        }
+      }
       // A consultation has no project scripts, write authority or automatic commit.
       if (request?.kind === "question") return;
       entry.preparationStarted = true;
@@ -162,6 +169,14 @@ export class TaskPreparation {
       });
     }
     const prepared = await prepare();
+    let launchPrompt = prepared.prompt;
+    if (entry.groupSteering?.length) {
+      const updates = entry.groupSteering.splice(0, entry.groupSteering.length);
+      for (const text of updates) {
+        daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: text });
+      }
+      launchPrompt = `${launchPrompt}\n\n【用户中途调整与补充要求（必须遵守）】\n${updates.map((u, idx) => `${idx + 1}. ${u}`).join("\n")}`;
+    }
     if (entry.guidanceOwner && taskRecord) {
       await checkpointTaskGit(taskId, round, attemptId, entry.guidanceOwner, controller.signal, () =>
         this.tasks.state.activeTasks.get(taskId) === entry && entry.guidanceOwner === namedAgentOwner()
@@ -171,7 +186,7 @@ export class TaskPreparation {
     trace.mark("preparedMs");
     return this.tasks.dag.executeTaskWithKernel(
       taskId,
-      prepared.prompt,
+      launchPrompt,
       executionRoot,
       expertId,
       modelSelection,

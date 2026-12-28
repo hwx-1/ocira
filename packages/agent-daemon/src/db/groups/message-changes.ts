@@ -3,7 +3,7 @@ import type { GroupChange } from "@myagent/protocol-sdk";
 import type { GroupMessageRow } from "./messages.js";
 
 type Raw = Omit<GroupMessageRow, "meta"> & { meta: string | null; author: string | null };
-const columns = "id, group_id AS groupId, sender, bot_id AS botId, kind, content, task_id AS taskId, meta, created_at AS createdAt, author_id AS author";
+const columns = "id, group_id AS groupId, COALESCE(thread_id, 'gth_' || group_id) AS threadId, sender, bot_id AS botId, kind, content, task_id AS taskId, meta, created_at AS createdAt, author_id AS author";
 function decode({ meta, author: _author, ...row }: Raw): GroupMessageRow {
   return { ...row, meta: meta ? JSON.parse(meta) : null };
 }

@@ -65,7 +65,7 @@ export function groupDelivery(board: ReturnType<typeof boardFor>, text?: string)
 }
 
 function persistGroup(task: TaskRow, status: TaskOutcome, error: string | undefined, notifications: TaskEvent[], text?: string) {
-  const { groupId, botId, id: taskId } = task;
+  const { groupId, groupThreadId: threadId, botId, id: taskId } = task;
   if (!groupId || !botId || !db.getGroup(groupId)) return;
   const waiting = status === "waiting_input";
   const board = boardFor(task);
@@ -74,21 +74,21 @@ function persistGroup(task: TaskRow, status: TaskOutcome, error: string | undefi
   const labels = { completed: "任务完成", failed: "任务失败", cancelled: "任务已取消", interrupted: "任务已中断", waiting_input: "等待你的回答" };
   const detail = error || (status === "failed" ? board?.error || latest?.slice(-600) : undefined);
   const content = waiting ? latest || labels[status] : detail ? labels[status] + "：" + detail.split("\n")[0].slice(0, 160) : labels[status];
-  const message = db.appendGroupMessage({ groupId, sender: "bot", botId, taskId, kind: waiting ? "progress" : "result",
+  const message = db.appendGroupMessage({ groupId, threadId, sender: "bot", botId, taskId, kind: waiting ? "progress" : "result",
     content, meta: { status, ...(result && { result }), ...(detail && { error: detail }) } });
-  notifications.push({ type: "group.member_status", groupId, botId, taskId, status }, { type: "group.message", groupId, message });
+  notifications.push({ type: "group.member_status", groupId, botId, taskId, status }, { type: "group.message", groupId, threadId: message.threadId, message });
   if (!board) return;
   if (waiting) return db.resetGroupBoardSubmission(taskId);
   const settled = db.finishGroupBoardTask(board.id, status === "interrupted" ? "failed" : status, result ?? null,
     status === "completed" ? null : detail ?? labels[status]);
   if (settled) {
     const message = db.appendGroupMessage({
-      groupId, sender: "bot", botId, taskId, kind: "board",
+      groupId, threadId, sender: "bot", botId, taskId, kind: "board",
       content: `${status === "completed" ? "完成任务" : "任务未完成"}：${settled.title}`,
       meta: { boardTaskId: settled.id, boardAction: settled.status, boardTitle: settled.title,
         result: settled.output, error: settled.error }
     });
-    notifications.push({ type: "group.message", groupId, message });
+    notifications.push({ type: "group.message", groupId, threadId: message.threadId, message });
   }
   return settled;
 }
@@ -106,11 +106,11 @@ export function persistOutcome(task: TaskRow, instructionId: number | null, stat
   for (const child of children) {
     const groupId = child.groupId;
     const message = db.appendGroupMessage({
-      groupId, sender: "system", botId: null, taskId: null, kind: "board",
+      groupId, threadId: task.groupThreadId, sender: "system", botId: null, taskId: null, kind: "board",
       content: child.error ? `${child.title}：${child.error}` : `前置任务已完成，等待认领：${child.title}`,
       meta: { boardTaskId: child.id, boardTitle: child.title, boardAction: child.status === "open" ? "published" : "failed" }
     });
-    notifications.push({ type: "group.message", groupId, message });
+    notifications.push({ type: "group.message", groupId, threadId: message.threadId, message });
   }
   const botRunId = options.continueNext ? undefined : persistBotOutcome(task.id, status, notifications, {
     result: status === "waiting_input"

@@ -244,10 +244,10 @@ export function Sidebar(props: SidebarProps) {
 
   const renderStatus = (t: TaskSummary) => {
     if (approvalTaskIds.has(t.id)) {
-      return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待审批" />;
+      return <span className="h-1.5 w-1.5 rounded-full bg-blue" title="等待审批" />;
     }
-    if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="animate-spin text-fg-faint" />;
-    if (t.status === "waiting_input") return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待你的回答" />;
+    if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="animate-spin text-blue" />;
+    if (t.status === "waiting_input") return <span className="h-1.5 w-1.5 rounded-full bg-blue" title="等待你的回答" />;
     // 任务在后台结束时提示未读圆点（失败红点 / 完成蓝点），用户点进会话后自动消失
     if (unreadTaskIds?.has(t.id)) {
       if (t.status === "failed") {
@@ -330,7 +330,7 @@ export function Sidebar(props: SidebarProps) {
           <span className={`absolute right-0 bottom-0 size-2 rounded-full border border-surface ${connState === "open" ? "bg-green" : "bg-red"}`} />
         </span>} label={t("nav.profile") + " · " + (connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline"))} onClick={() => onOpenSettings("account")} />
       </div> : <>
-      {/* V2 主动作按钮：新建任务（品牌珊瑚橙） */}
+      {/* V2 主动作按钮：新建任务（极简纯黑） */}
       <button
         type="button"
         className="oc-button oc-button--primary oc-new-task-cta mt-2.5 flex w-full items-center justify-between px-3 py-2 text-[12.5px] font-medium"
@@ -344,11 +344,11 @@ export function Sidebar(props: SidebarProps) {
         {newTaskKey && <kbd className="font-code text-[10.5px] opacity-80">{newTaskKey}</kbd>}
       </button>
 
-      {/* V2 待人工审批收件箱：高风险审批置顶可见，一键直达 */}
+      {/* V2 待人工审批收件箱：蓝色轻量提示，一键直达 */}
       {approvals.length > 0 && (
         <section className="oc-approval-inbox mt-2.5" aria-label={isEn ? "Pending approvals" : "待人工审批"}>
           <div className="oc-approval-inbox-head">
-            <span className="flex items-center gap-1.5 font-semibold text-amber">
+            <span className="flex items-center gap-1.5 font-semibold text-blue">
               <ShieldAlert size={13} aria-hidden />
               <span>{isEn ? "Pending approval" : "待人工审批"}</span>
             </span>

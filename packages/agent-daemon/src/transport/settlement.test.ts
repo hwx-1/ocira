@@ -91,6 +91,7 @@ it.each(["unrelated", "ignored", "invalid", "unchanged", "verified", "denied", "
     } else {
       expect(receipt).toMatchObject({ status: "failed", files: { required: 1, missing: 1, dirty: kind !== "denied",
         reason: kind === "denied" ? "policy_denied" : kind === "missing-input" ? "missing_input" : "missing_output" } });
+      if (kind === "ignored") expect(String(receipt.error)).toContain(".gitignore");
       expect(receipt.finalAnswer).toBeUndefined();
       expect(String(receipt.receiptSummary).includes("请检查未提交的改动")).toBe(kind !== "denied");
       expect(git("rev-parse", "HEAD")).toBe(before);

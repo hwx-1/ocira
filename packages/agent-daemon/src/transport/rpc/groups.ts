@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { resolveGroupCoordinator, type GroupInfo, type GroupMemberState } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, resolveGroupCoordinator, type GroupInfo, type GroupMemberState } from "@myagent/protocol-sdk";
 import { editGroupHandoff, readGroupHandoff } from "../../system/group-handoff.js";
-import { daemonDb, type GroupRow, type TaskRow } from "../../db/sqlite.js";
+import { daemonDb, groupProjectPaths, type GroupRow, type TaskRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { normalizeGroupSoul } from "../../system/group-soul.js";
 import { publicDiscussionError } from "../runtime/group-reply-draft.js";
@@ -25,18 +25,60 @@ export class GroupRpc {
     return task.status;
   }
 
+  private normalizeGroupProjects(params: Record<string, unknown>): string[] {
+    const rawList: string[] = [];
+    if (Array.isArray(params.projectPaths)) {
+      for (const item of params.projectPaths) {
+        if (typeof item === "string" && item.trim()) rawList.push(item.trim());
+      }
+    }
+    if (typeof params.projectPath === "string" && params.projectPath.trim()) {
+      const primary = params.projectPath.trim();
+      if (!rawList.includes(primary)) rawList.unshift(primary);
+    }
+    if (rawList.length === 0) throw new Error("请至少选择一个关联项目");
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawList) {
+      const dir = path.resolve(raw);
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+        throw new Error(`项目目录不存在或不是文件夹: ${dir}`);
+      }
+      if (!seen.has(dir)) {
+        seen.add(dir);
+        resolved.push(dir);
+      }
+    }
+    const existing = new Set(daemonDb.listProjects().map((p) => p.path));
+    for (const dir of resolved) {
+      if (!existing.has(dir)) {
+        const name = path.basename(dir) || dir;
+        daemonDb.addProject(dir, name);
+        existing.add(dir);
+        this.services.events.broadcast({ type: "project.added", path: dir, name });
+      }
+    }
+    return resolved;
+  }
+
   private groupView(row: GroupRow): GroupInfo {
     const memberIds = daemonDb.listGroupMembers(row.id);
     const members = memberIds.flatMap(id => daemonDb.getBot(id) ?? []);
+    const projectPaths = groupProjectPaths(row);
+    const defaultThreadId = defaultGroupThreadId(row.id);
+    const threads = daemonDb.listGroupThreads(row.id);
     return {
       coordinatorSetting: row.coordinator_id ?? null,
       coordinatorBotId: resolveGroupCoordinator(members, row.coordinator_id)?.id ?? null,
       id: row.id,
       name: row.name,
-      projectPath: row.project_path,
+      projectPath: projectPaths[0] ?? row.project_path,
+      projectPaths,
       isolation: row.isolation,
       groupSoul: row.group_soul ?? "",
       memberIds,
+      defaultThreadId,
+      threads,
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
@@ -46,19 +88,15 @@ export class GroupRpc {
     "group.create": ({ params, reply }) => {
       const name = String(params.name || "").trim();
       if (!name) throw new Error("群聊名称不能为空");
-      const projectPath = path.resolve(String(params.projectPath || "").trim());
-      if (!fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) throw new Error(`项目目录不存在: ${projectPath}`);
+      const projectPaths = this.normalizeGroupProjects(params);
+      const projectPath = projectPaths[0]!;
       const isolation = params.isolation === "local" ? "local" : "worktree";
-      if (!daemonDb.listProjects().some((p) => p.path === projectPath)) {
-        daemonDb.addProject(projectPath, path.basename(projectPath));
-        this.services.events.broadcast({ type: "project.added", path: projectPath, name: path.basename(projectPath) });
-      }
       const lead = z.string().max(128).nullish().parse(params.coordinatorBotId);
       if (lead && (!Array.isArray(params.memberIds) || !params.memberIds.includes(lead) || !daemonDb.getBot(lead))) {
         throw new Error("总控必须是本群成员");
       }
       const groupId = `grp_${randomUUID().slice(0, 8)}`;
-      daemonDb.createGroup({ id: groupId, name: name.slice(0, 60), projectPath, isolation });
+      daemonDb.createGroup({ id: groupId, name: name.slice(0, 60), projectPath, projectPaths, isolation });
       for (const botId of Array.isArray(params.memberIds) ? params.memberIds.map(String) : []) {
         if (daemonDb.getBot(botId)) daemonDb.addGroupMember(groupId, botId);
       }
@@ -74,6 +112,16 @@ export class GroupRpc {
       this.services.events.emit({ type: "group.updated", groupId });
       reply({ renamed: true });
     },
+    "group.updateProjects": ({ params, reply }) => {
+      const groupId = String(params.groupId || "");
+      const existing = daemonDb.getGroup(groupId);
+      if (!existing) throw new Error("群聊不存在");
+      const projectPaths = this.normalizeGroupProjects(params);
+      const projectPath = projectPaths[0]!;
+      if (!daemonDb.updateGroupProjects(groupId, projectPath, projectPaths)) throw new Error("群聊不存在");
+      this.services.events.emit({ type: "group.updated", groupId });
+      reply(this.groupView(daemonDb.getGroup(groupId)!));
+    },
     "group.delete": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
       for (const chat of this.services.chat.activeChats.values()) {
@@ -88,6 +136,42 @@ export class GroupRpc {
     "group.list": ({ remote, reply }) => {
       if (remote) return reply(new RemotePolicy().groups.list());
       reply(daemonDb.listGroups().map((g) => this.groupView(g)));
+    },
+    "group.thread.list": ({ params, reply }) => {
+      const groupId = String(params.groupId || "");
+      if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+      reply(daemonDb.listGroupThreads(groupId));
+    },
+    "group.thread.create": ({ params, reply }) => {
+      const groupId = String(params.groupId || "");
+      if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+      const title = typeof params.title === "string" ? params.title.trim().slice(0, 60) : undefined;
+      const threadId = `gth_${randomUUID().slice(0, 8)}`;
+      const thread = daemonDb.createGroupThread({ id: threadId, groupId, title });
+      this.services.events.emit({ type: "group.thread.updated", groupId, threadId: thread.id });
+      reply(thread);
+    },
+    "group.thread.rename": ({ params, reply }) => {
+      const groupId = String(params.groupId || "");
+      const threadId = String(params.threadId || "");
+      const title = String(params.title || "").trim();
+      if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+      const thread = daemonDb.renameGroupThread(groupId, threadId, title);
+      if (!thread) throw new Error("群对话不存在");
+      this.services.events.emit({ type: "group.thread.updated", groupId, threadId: thread.id });
+      reply({ renamed: true, thread });
+    },
+    "group.thread.delete": ({ params, reply }) => {
+      const groupId = String(params.groupId || "");
+      const threadId = String(params.threadId || "");
+      if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+      this.services.autoDispatch.coordinator.forget(groupId, threadId);
+      const deleted = daemonDb.deleteGroupThread(groupId, threadId);
+      if (deleted) {
+        modelPool.clearContextSummaries();
+        this.services.events.emit({ type: "group.thread.updated", groupId, threadId });
+      }
+      reply({ deleted });
     },
     "group.addMember": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
@@ -139,8 +223,9 @@ export class GroupRpc {
     "group.messages": ({ params, reply, notify, remote, clientOwner }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+      const threadId = daemonDb.resolveGroupThreadId(groupId, remote ? undefined : (typeof params.threadId === "string" ? params.threadId : undefined));
       const limit = Number(params.limit || 300);
-      const messages = daemonDb.getGroupMessages(groupId, remote ? Math.max(1, Math.min(300, limit || 200)) : limit, { owner: clientOwner() });
+      const messages = daemonDb.getGroupMessages(groupId, remote ? Math.max(1, Math.min(300, limit || 200)) : limit, { owner: clientOwner() }, threadId);
       if (remote) return reply({ groupId, messages: new RemotePolicy().groups.messages(groupId, messages) });
       // Older engines saved SDK payloads and raw thinking. Sanitize replay
       // without mutating the database or projecting unrelated task failures.
@@ -155,8 +240,8 @@ export class GroupRpc {
           }
         }
       }
-      if (!remote && params.includeActiveReplies === true) this.services.discussion.replayActive(groupId, notify);
-      reply({ groupId, messages });
+      if (!remote && params.includeActiveReplies === true) this.services.discussion.replayActive(groupId, notify, threadId);
+      reply({ groupId, threadId, messages });
     },
     "group.botChat.open": ({ params, reply }) => {
       const groupId = String(params.groupId || "");

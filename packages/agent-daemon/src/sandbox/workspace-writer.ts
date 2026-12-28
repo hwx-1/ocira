@@ -28,6 +28,7 @@ export interface WorkspaceAuthority {
   approve: ApprovalRequester;
   access: () => FileAccess;
   preflightFailure: (root: string, target: string, reason: "write_failed" | "read_only") => void;
+  isGitIgnored?: (root: string, policyPath: string) => boolean;
 }
 
 type Change =
@@ -74,6 +75,7 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
   multiRoot: boolean, signal?: AbortSignal) {
   const approve = typeof authority === "function" ? authority : authority.approve;
   const preflightFailure = typeof authority === "function" ? undefined : authority.preflightFailure;
+  const isGitIgnored = typeof authority === "function" ? undefined : authority.isGitIgnored;
   const cancelled = () => ({ status: "cancelled" as const, message: "任务已取消，写入未执行" });
   function readOnly(root: string, target: string, message: string) {
     preflightFailure?.(root, target, "read_only");
@@ -154,7 +156,17 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
         } finally { fs.closeSync(fd); }
         const after = fingerprint(root.path, policyPath);
         if (!after || after !== contentVersion(final) || (decision.onApplied && !decision.onApplied(after))) return uncertain();
-        return { status: "applied" as const, filePath, root: root.name, ...details };
+        const gitIgnored = isGitIgnored?.(root.path, policyPath.replaceAll("\\", "/")) === true;
+        return {
+          status: "applied" as const,
+          filePath,
+          root: root.name,
+          ...details,
+          ...(gitIgnored && {
+            gitIgnored: true as const,
+            warning: "该路径被仓库 .gitignore 忽略，不会随任务分支自动提交或传递到下游步骤；如需纳入分支交付，请改写到未被忽略的目录或调整 .gitignore。"
+          })
+        };
       } catch (error) {
         // After creation or truncation even an exception may leave changed bytes. Never replay.
         if (crossed) return uncertain();

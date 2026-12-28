@@ -112,8 +112,8 @@ function worktree(task: TaskRow): WorktreeInfo {
 
 type VerifiedCommit = ReturnType<typeof inspectWorktreeCommit>;
 
-function rejectFiles(intent: Intent, files: FileDelivery, stage: DagFailure["stage"]): Intent {
-  const summary = fileMessage(files);
+function rejectFiles(intent: Intent, files: FileDelivery, stage: DagFailure["stage"], detail?: string): Intent {
+  const summary = detail ?? fileMessage(files);
   return { ...intent, files, status: "failed", error: summary, evidence: undefined, continueNext: false,
     unverifiable: intent.unverifiable || files.outcome === "uncertain",
     failure: { summary, stage, nodeId: intent.failure?.nodeId ?? "delivery" } };
@@ -132,8 +132,10 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
   // that normal completion and recovery apply the same gate before releasing dependants.
   if (task.groupId && intent.status === "completed" && boardFor(task)?.planKind === "edit" &&
       (!committed?.hasChanges || committed.commitSha === task.baseRef)) {
-    intent = { ...intent, status: "failed", evidence: undefined, continueNext: false,
-      error: "本步骤要求修改文件，但未取得相对于任务基线的新提交。已停止后续派发。" };
+    const error = intent.files?.applied
+      ? "本步骤要求修改文件，虽有本地文件写入记录但未取得相对于任务基线的新提交（请检查目标路径是否被 .gitignore 忽略或已被还原）。已停止后续派发。"
+      : "本步骤要求修改文件，但未取得相对于任务基线的新提交。已停止后续派发。";
+    intent = { ...intent, status: "failed", evidence: undefined, continueNext: false, error };
   }
   const { status, error, input, evidence } = intent;
   // Never publish a model's completion claim after the actual delivery failed.
@@ -223,7 +225,7 @@ function settleWorktreeCommit(
         const { branch, parent, tree } = revision;
         const problem = verifyTree(worktree(task), tree);
         if (problem) {
-          intent = rejectFiles(intent, problem, "verification");
+          intent = rejectFiles(intent, problem.files, "verification", problem.detail);
           throw new Error(intent.error);
         }
         const operationId = willCommit

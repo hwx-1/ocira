@@ -151,7 +151,7 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
       const target = runningTool.target ? shortenTarget(runningTool.target, 54) : "";
       const elapsed = runningTool.step.startedAt ? now - runningTool.step.startedAt : 0;
       return {
-        icon: <Loader2 size={12.5} className="shrink-0 animate-spin text-fg-muted" />,
+        icon: <Loader2 size={12.5} className="shrink-0 animate-spin text-blue" />,
         fallbackIcon: <Icon size={12.5} className="shrink-0 text-fg-faint" />,
         verb: runningTool.verb,
         target,
@@ -161,7 +161,7 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
     }
     if (isTaskActive && activeNode) {
       return {
-        icon: <Loader2 size={12.5} className="shrink-0 animate-spin text-fg-muted" />,
+        icon: <Loader2 size={12.5} className="shrink-0 animate-spin text-blue" />,
         verb: "正在执行",
         target: activeNode.title,
         live: true,
@@ -170,7 +170,7 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
     }
     if (isTaskActive) {
       return {
-        icon: <Loader2 size={12.5} className="shrink-0 animate-spin text-fg-muted" />,
+        icon: <Loader2 size={12.5} className="shrink-0 animate-spin text-blue" />,
         verb: task.status === "queued" ? "排队等待执行" : "正在思考并推进任务",
         target: "",
         live: true,
@@ -197,7 +197,7 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
       };
     }
     return {
-      icon: <CircleCheck size={12.5} className="shrink-0 text-green" />,
+      icon: <CircleCheck size={12.5} className="shrink-0 text-blue" />,
       verb: "已完成",
       target: workNodes.length > 1 ? `${completedNodes}/${workNodes.length} 个步骤` : `${changedFilesCount} 个文件变更`,
       live: false,
@@ -275,11 +275,11 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
                         className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12px] transition-colors hover:bg-hover/75"
                       >
                         {effectiveStatus === "running" ? (
-                          <Loader2 size={12.5} className="shrink-0 animate-spin text-fg-muted" />
+                          <Loader2 size={12.5} className="shrink-0 animate-spin text-blue" />
                         ) : effectiveStatus === "waiting_approval" ? (
-                          <ShieldAlert size={12.5} className="shrink-0 text-amber" />
+                          <ShieldAlert size={12.5} className="shrink-0 text-blue" />
                         ) : effectiveStatus === "completed" ? (
-                          <CircleCheck size={12.5} className="shrink-0 text-green" />
+                          <CircleCheck size={12.5} className="shrink-0 text-blue" />
                         ) : effectiveStatus === "failed" ? (
                           <CircleX size={12.5} className="shrink-0 text-red" />
                         ) : (
@@ -317,7 +317,7 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
                         title={item.step.label}
                       >
                         {running ? (
-                          <Loader2 size={11.5} className="shrink-0 animate-spin text-fg-muted" />
+                          <Loader2 size={11.5} className="shrink-0 animate-spin text-blue" />
                         ) : item.step.status === "failed" ? (
                           <CircleX size={11.5} className="shrink-0 text-red" />
                         ) : (

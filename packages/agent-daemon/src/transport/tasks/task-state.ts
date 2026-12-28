@@ -27,6 +27,8 @@ export interface ActiveTask {
   externalOutput?: boolean;
   /** Only IDs live here. SQLite owns the editable pending text until consumption. */
   steeringIds?: Set<number>;
+  /** Mid-run steering messages pushed from group chat into an active worker task. */
+  groupSteering?: string[];
   botMcp?: BotMcpSession;
   delegation?: EphemeralAgentSwarm;
   transcript?: import("../../system/task-settlement.js").TurnTranscript;

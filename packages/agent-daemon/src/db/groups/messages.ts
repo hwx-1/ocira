@@ -1,10 +1,12 @@
 import type Database from "better-sqlite3";
-import { COMMAND_CONFLICT, RpcError, type GroupSendResult } from "@myagent/protocol-sdk";
+import { COMMAND_CONFLICT, RpcError, defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
 import { TASK_SELECT, type TaskRow } from "../tasks/records.js";
+import type { createGroupThreadsRepository } from "./threads.js";
 
 export interface GroupMessageRow {
   id: number;
   groupId: string;
+  threadId: string;
   sender: "user" | "bot" | "system";
   botId: string | null;
   kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
@@ -14,9 +16,19 @@ export interface GroupMessageRow {
   createdAt: number;
 }
 
-export function createGroupMessagesRepository(db: Database.Database) {
+export function createGroupMessagesRepository(
+  db: Database.Database,
+  threads?: Pick<ReturnType<typeof createGroupThreadsRepository>, "resolveGroupThreadId">
+) {
+  function resolveThread(groupId: string, threadId?: string | null): string {
+    if (threads) return threads.resolveGroupThreadId(groupId, threadId);
+    const clean = typeof threadId === "string" ? threadId.trim() : "";
+    return clean || defaultGroupThreadId(groupId);
+  }
+
   function appendGroupMessage(row: {
     groupId: string;
+    threadId?: string | null;
     requestId?: string;
     authorId?: string;
     sender: "user" | "bot" | "system";
@@ -27,13 +39,16 @@ export function createGroupMessagesRepository(db: Database.Database) {
     meta?: Record<string, unknown> | null;
   }): GroupMessageRow {
     const now = Date.now();
+    const threadId = resolveThread(row.groupId, row.threadId);
     const res = db
-      .prepare("INSERT INTO group_messages (group_id, sender, bot_id, kind, content, task_id, meta, created_at, request_id, author_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(row.groupId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now, row.requestId ?? null, row.authorId ?? null);
+      .prepare("INSERT INTO group_messages (group_id, thread_id, sender, bot_id, kind, content, task_id, meta, created_at, request_id, author_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.groupId, threadId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now, row.requestId ?? null, row.authorId ?? null);
+    db.prepare("UPDATE group_threads SET updated_at = ? WHERE id = ? AND group_id = ?").run(now, threadId, row.groupId);
     db.prepare("UPDATE groups SET updated_at = ? WHERE id = ?").run(now, row.groupId);
     return {
       id: Number(res.lastInsertRowid),
       groupId: row.groupId,
+      threadId,
       sender: row.sender,
       botId: row.botId,
       kind: row.kind,
@@ -46,21 +61,29 @@ export function createGroupMessagesRepository(db: Database.Database) {
 
   /** 收到请求先写消息占位，派发结果随后补齐。崩溃窗口内的重放也绝不再次派发。 */
   function replayGroupSend(groupId: string, requestId: string, hash: string): GroupSendResult | undefined {
-    const row = db.prepare("SELECT id, meta, send_result FROM group_messages WHERE group_id = ? AND request_id = ?")
-      .get(groupId, requestId) as { id: number; meta: string; send_result: string | null } | undefined;
+    const row = db.prepare("SELECT id, thread_id AS threadId, meta, send_result FROM group_messages WHERE group_id = ? AND request_id = ?")
+      .get(groupId, requestId) as { id: number; threadId: string | null; meta: string; send_result: string | null } | undefined;
     if (!row) return undefined;
     const meta = JSON.parse(row.meta);
     if (meta.requestHash !== hash) throw new RpcError(COMMAND_CONFLICT, "同一 requestId 不能用于不同的群消息", { requestId });
     const result = row.send_result ? JSON.parse(row.send_result) : {
-      groupId, messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: [], dispatchUnknown: true
+      groupId, threadId: row.threadId ?? defaultGroupThreadId(groupId), messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: [], dispatchUnknown: true
     };
     return { ...result, duplicated: true };
   }
 
-  function hasNewerGroupInstruction(groupId: string, source: number) {
-    return Boolean(db.prepare(`SELECT 1 FROM group_messages WHERE group_id=? AND id>? AND sender='user'
+  function getGroupMessageThreadId(groupId: string, messageId: number): string | undefined {
+    const row = db.prepare("SELECT thread_id AS threadId FROM group_messages WHERE group_id = ? AND id = ?")
+      .get(groupId, messageId) as { threadId: string | null } | undefined;
+    if (!row) return undefined;
+    return row.threadId ?? defaultGroupThreadId(groupId);
+  }
+
+  function hasNewerGroupInstruction(groupId: string, source: number, threadId?: string | null) {
+    const scopedThreadId = threadId?.trim() || getGroupMessageThreadId(groupId, source) || defaultGroupThreadId(groupId);
+    return Boolean(db.prepare(`SELECT 1 FROM group_messages WHERE group_id=? AND COALESCE(thread_id, 'gth_' || group_id)=? AND id>? AND sender='user'
       AND coalesce(json_extract(meta,'$.discussionOnly'),0)=0
-      AND coalesce(json_extract(meta,'$.intent'),'') <> 'progress' AND coalesce(json_extract(meta,'$.editState'),'') <> 'recalled' LIMIT 1`).get(groupId, source));
+      AND coalesce(json_extract(meta,'$.intent'),'') <> 'progress' AND coalesce(json_extract(meta,'$.editState'),'') <> 'recalled' LIMIT 1`).get(groupId, scopedThreadId, source));
   }
 
   function saveGroupSendResult(result: GroupSendResult) {
@@ -75,10 +98,12 @@ export function createGroupMessagesRepository(db: Database.Database) {
       AND json_extract(meta, '$.sourceMessageId') = ? LIMIT 1`).get(groupId, sourceMessageId, sourceMessageId));
   }
 
-  function getGroupMessages(groupId: string, limit = 300, viewer?: { owner?: string }): GroupMessageRow[] {
-    const rows = db.prepare(`SELECT id, group_id AS groupId, sender, bot_id AS botId, kind, content, task_id AS taskId,
-      meta, created_at AS createdAt, author_id AS author FROM group_messages WHERE group_id = ? ORDER BY id DESC LIMIT ?`)
-      .all(groupId, limit) as (Omit<GroupMessageRow, "meta"> & { meta: string | null; author: string | null })[];
+  function getGroupMessages(groupId: string, limit = 300, viewer?: { owner?: string }, threadId?: string | null): GroupMessageRow[] {
+    const scopedThreadId = resolveThread(groupId, threadId);
+    const rows = db.prepare(`SELECT id, group_id AS groupId, COALESCE(thread_id, 'gth_' || group_id) AS threadId, sender, bot_id AS botId, kind, content, task_id AS taskId,
+      meta, created_at AS createdAt, author_id AS author FROM group_messages
+      WHERE group_id = ? AND COALESCE(thread_id, 'gth_' || group_id) = ? ORDER BY id DESC LIMIT ?`)
+      .all(groupId, scopedThreadId, limit) as (Omit<GroupMessageRow, "meta"> & { meta: string | null; author: string | null })[];
     return rows.reverse().map(({ author, meta: raw, ...row }) => {
       const meta = raw ? JSON.parse(raw) as Record<string, unknown> : null;
       if (viewer && meta?.editState === "discussion" && (!author || author !== viewer.owner)) meta.editState = "readonly";
@@ -109,7 +134,7 @@ export function createGroupMessagesRepository(db: Database.Database) {
   }
 
   return {
-    appendGroupMessage, hasNewerGroupInstruction, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
+    appendGroupMessage, getGroupMessageThreadId, hasNewerGroupInstruction, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
     latestGroupTask, latestGroupDiscussions
   };
 }

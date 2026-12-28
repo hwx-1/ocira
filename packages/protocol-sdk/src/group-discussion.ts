@@ -43,6 +43,7 @@ export type GroupMessageIntent = "discussion" | "conclusion" | "progress" | "dir
 
 export interface GroupSendInput {
   groupId: string;
+  threadId?: string;
   content: string;
   mode?: "chat" | "task" | "board";
   replyToId?: number;
@@ -55,6 +56,7 @@ export interface GroupSendInput {
 
 export interface GroupSendResult {
   groupId: string;
+  threadId?: string;
   messageId: number;
   mode: "chat" | "task" | "board";
   intent: GroupMessageIntent;

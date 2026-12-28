@@ -283,7 +283,6 @@ export const en: Record<string, string> = {
   "appearance.theme.dark": "Dark",
   "appearance.palette": "Palette to customize",
   "appearance.accent": "Accent colour",
-  "appearance.accent.coral": "Coral",
   "appearance.accent.ink": "Ink",
   "appearance.accent.blue": "Blue",
   "appearance.accent.green": "Green",

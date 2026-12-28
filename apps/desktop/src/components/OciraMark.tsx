@@ -1,4 +1,4 @@
-const coral = "#ff6a4a";
+const accent = "var(--blue, #2563eb)";
 
 function timing(start: number, duration: number) {
   return { animationDelay: `${start}ms`, animationDuration: `${duration}ms` };
@@ -38,8 +38,8 @@ export function OciraMark({ animated = false }: { animated?: boolean }) {
       <path pathLength="1" style={timing(1357, 112)}
         d="M942 392.5 C943.5 416 939.5 434 939.5 460.5 C933.5 482 938 502 935.5 529
            C933.5 564.5 939.5 581 933.5 615.5" />
-      <circle cx="551.5" cy="320" r="24" fill={coral} stroke="none" style={timing(1500, 96)} />
-      <path pathLength="1" stroke={coral} strokeWidth="30" style={timing(1610, 310)}
+      <circle cx="551.5" cy="320" r="24" fill={accent} stroke="none" style={timing(1500, 96)} />
+      <path pathLength="1" stroke={accent} strokeWidth="30" style={timing(1610, 310)}
         d="M120.5 680 C156 684 192.5 691 218 693 C246 691 267 692.5 297 691.5
            C327 691.5 324 696 369 697 C399 700 411 696 442 694 C458 694 473 693 491.5 693
            C516 694 517 697 557 694 C600.5 693 603 686.5 650 686.5 C684 684.5 695 687.5 710.5 687

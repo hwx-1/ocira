@@ -1,9 +1,11 @@
 import type Database from "better-sqlite3";
+import { defaultGroupThreadId } from "@myagent/protocol-sdk";
 
 export interface GroupRow {
   id: string;
   name: string;
   project_path: string;
+  project_paths_json?: string;
   isolation: "local" | "worktree";
   group_soul?: string;
   coordinator_id?: string | null;
@@ -11,12 +13,52 @@ export interface GroupRow {
   updated_at: number;
 }
 
+/** 规范化读取群关联项目列表：保证主项目始终位于首位并去重。 */
+export function groupProjectPaths(row: Pick<GroupRow, "project_path" | "project_paths_json">): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    ordered.push(trimmed);
+  };
+  push(row.project_path);
+  if (row.project_paths_json) {
+    try {
+      const parsed: unknown = JSON.parse(row.project_paths_json);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) push(item);
+      }
+    } catch {
+      /* Fallback to primary project_path */
+    }
+  }
+  return ordered;
+}
+
 export function createGroupsRepository(db: Database.Database) {
-  function createGroup(row: { id: string; name: string; projectPath: string; isolation: "local" | "worktree" }) {
+  function createGroup(row: {
+    id: string;
+    name: string;
+    projectPath: string;
+    projectPaths?: string[];
+    isolation: "local" | "worktree";
+  }) {
     const now = Date.now();
-    db
-      .prepare("INSERT INTO groups (id, name, project_path, isolation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.name, row.projectPath, row.isolation, now, now);
+    const paths = groupProjectPaths({
+      project_path: row.projectPath,
+      project_paths_json: JSON.stringify(row.projectPaths ?? [row.projectPath])
+    });
+    db.transaction(() => {
+      db
+        .prepare("INSERT INTO groups (id, name, project_path, project_paths_json, isolation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(row.id, row.name, paths[0] ?? row.projectPath, JSON.stringify(paths), row.isolation, now, now);
+      db
+        .prepare("INSERT OR IGNORE INTO group_threads (id, group_id, title, is_default, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)")
+        .run(defaultGroupThreadId(row.id), row.id, "主对话", now, now);
+    })();
   }
 
   function getGroup(id: string): GroupRow | undefined {
@@ -30,6 +72,16 @@ export function createGroupsRepository(db: Database.Database) {
 
   function renameGroup(id: string, name: string): boolean {
     return db.prepare("UPDATE groups SET name = ?, updated_at = ? WHERE id = ?").run(name, Date.now(), id).changes > 0;
+  }
+
+  function updateGroupProjects(id: string, projectPath: string, projectPaths: string[]): boolean {
+    const paths = groupProjectPaths({
+      project_path: projectPath,
+      project_paths_json: JSON.stringify(projectPaths)
+    });
+    return db
+      .prepare("UPDATE groups SET project_path = ?, project_paths_json = ?, updated_at = ? WHERE id = ?")
+      .run(paths[0] ?? projectPath, JSON.stringify(paths), Date.now(), id).changes > 0;
   }
 
   function updateGroupSoul(id: string, groupSoul: string): boolean {
@@ -50,6 +102,7 @@ export function createGroupsRepository(db: Database.Database) {
       db.prepare("DELETE FROM group_handoffs WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_plans WHERE group_id = ?").run(id);
+      db.prepare("DELETE FROM group_threads WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
       db.prepare("DELETE FROM group_board_tasks WHERE group_id = ?").run(id);
       return db.prepare("DELETE FROM groups WHERE id = ?").run(id).changes > 0;
@@ -91,7 +144,7 @@ export function createGroupsRepository(db: Database.Database) {
   }
 
   return {
-    createGroup, getGroup, listGroups, renameGroup, updateGroupSoul, deleteGroup, addGroupMember,
+    createGroup, getGroup, listGroups, renameGroup, updateGroupProjects, updateGroupSoul, deleteGroup, addGroupMember,
     removeGroupMember, listGroupMembers, groupMembership, groupAttemptCurrent, setGroupCoordinator
   };
 }

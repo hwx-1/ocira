@@ -17,7 +17,7 @@ const followUp = task.pick({
 }).passthrough();
 const taskAccepted = z.object({ taskId: id, status: id }).passthrough();
 const group = z.object({
-  groupId: id, content: z.string(), mode: z.enum(["chat", "board", "task"]).optional(),
+  groupId: id, threadId: id.max(128).optional(), content: z.string(), mode: z.enum(["chat", "board", "task"]).optional(),
   replyToId: numberId.nullish(), targetBotIds: z.array(id.max(128)).max(50).optional(),
   skillIds: task.shape.skillIds, requestId: id.max(128).regex(/^[a-zA-Z0-9_-]+$/).optional()
 });

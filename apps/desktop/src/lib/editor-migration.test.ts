@@ -69,6 +69,6 @@ test("storage failures do not install even a session-only value or report it sav
     { key: "theme", before: null, after: "dark" },
     { key: "shortcut:editor.quickOpen", before: null, after: "Mod+J" },
   ])).toEqual(expect.arrayContaining(["theme", "shortcut:editor.quickOpen"]));
-  expect(loadPrefs().theme).toBe("system");
+  expect(loadPrefs().theme).toBe("light");
   expect(bindingOf("editor.quickOpen")).toBe("Mod+P");
 });

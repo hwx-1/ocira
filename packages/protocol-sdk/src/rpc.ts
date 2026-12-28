@@ -368,8 +368,13 @@ export const RpcRequestSchema = z.object({
     "bot.reminder.finish",
     "group.create",
     "group.rename",
+    "group.updateProjects",
     "group.delete",
     "group.list",
+    "group.thread.list",
+    "group.thread.create",
+    "group.thread.rename",
+    "group.thread.delete",
     "group.addMember",
     "group.removeMember",
     "group.send",
@@ -1096,9 +1101,15 @@ export type DaemonEvent = (
       groupId: string;
     }
   | {
+      type: "group.thread.updated";
+      groupId: string;
+      threadId?: string;
+    }
+  | {
       /** 讨论增量。summary 只包含公开摘要，thinking 仅表示推理阶段。 */
       type: "group.chat_stream";
       groupId: string;
+      threadId?: string;
       botId: string;
       streamId: string;
       replyToId: number;
@@ -1118,11 +1129,13 @@ export type DaemonEvent = (
       /** 群内新消息（用户发言 / Bot 进度 / 结果 / 审批卡片），已持久化 */
       type: "group.message";
       groupId: string;
+      threadId?: string;
       message: GroupMessageView;
     }
   | {
       type: "group.messagesChanged";
       groupId: string;
+      threadId?: string;
       messages: GroupMessageView[];
     }
   | {
@@ -1633,11 +1646,31 @@ export interface SummaryCandidate extends MemoryCandidateFields {
 }
 export type MemoryCandidate = VerificationCandidate | SummaryCandidate;
 
+/** 群聊默认主对话 ID（保证历史群消息与旧客户端向后兼容） */
+export function defaultGroupThreadId(groupId: string): string {
+  return `gth_${groupId}`;
+}
+
+/** 群内独立对话 / 话题（共享群成员、群规范、群交接与任务板；消息流、上下文与总控计划按对话隔离） */
+export interface GroupThreadInfo {
+  id: string;
+  groupId: string;
+  title: string;
+  isDefault: boolean;
+  messageCount: number;
+  lastMessagePreview?: string;
+  lastMessageAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /** 群聊房间：多个 Bot 在同一项目下并行工作 */
 export interface GroupInfo {
   id: string;
   name: string;
   projectPath: string;
+  /** 群聊关联的全部项目目录（首项为主项目 projectPath，其余为附加关联项目） */
+  projectPaths?: string[];
   /** 群内派发任务的隔离模式（worktree = 每个 Bot 独立工作树，互不踩踏） */
   isolation: TaskIsolation;
   /** 群级共享宪章（GROUP_SOUL.md）：对本群全部 Bot 生效的编码规范、分支策略与协作红线 */
@@ -1646,6 +1679,10 @@ export interface GroupInfo {
   coordinatorBotId?: string | null;
   coordinatorSetting?: string | null;
   memberIds: string[];
+  /** 默认主对话 ID */
+  defaultThreadId?: string;
+  /** 本群全部对话列表（按最近活跃排序） */
+  threads?: GroupThreadInfo[];
   createdAt: number;
   updatedAt: number;
 }
@@ -1722,6 +1759,7 @@ export interface GroupBoardTaskView {
   prerequisiteId?: string | null;
   assigneeBotId?: string | null;
   planSourceId?: number;
+  planThreadId?: string | null;
   dependencyIds?: string[];
   /** 仅讨论生成的任务有审批方案。 */
   proposal?: GroupBoardProposal;
@@ -1822,12 +1860,30 @@ export interface GroupMessageMeta {
   gateNote?: string | null;
   /** 派发熔断标记（连续 3 次启动失败触发 circuit_broken） */
   circuitBroken?: boolean;
+  /** 总控计划结构化步骤清单（供桌面端渲染卡片，旧消息回退解析正文） */
+  planSteps?: Array<{
+    id: string;
+    botId: string;
+    botName: string;
+    title: string;
+    kind?: "analysis" | "edit" | "verify" | "general";
+    dependencyIds?: string[];
+  }>;
+  coordinatorBotId?: string;
+  /** 自动派活元数据 */
+  autoDispatchFromChat?: boolean;
+  /** 中途纠偏 / 方向调整确认元数据 */
+  planSteer?: boolean;
+  groupSteer?: boolean;
+  steeredBots?: Array<{ botId: string; botName: string; taskId: string }>;
+  pendingStepsCount?: number;
 }
 
 /** 群内单条消息（group.messages / group.message） */
 export interface GroupMessageView {
   id: number;
   groupId: string;
+  threadId?: string;
   sender: "user" | "bot" | "system";
   botId: string | null;
   kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";

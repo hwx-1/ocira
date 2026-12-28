@@ -33,7 +33,7 @@ test("invalid stored preferences fall back per field rather than losing the whol
     voiceDictionary: ["word", null], voiceRecent: [{ text: "normal", at: 123 }, { text: "bad" }, null]
   });
   expect(prefs).toMatchObject({
-    theme: "system", lightPalette: {}, darkPalette: { accent: "blue" },
+    theme: "light", lightPalette: {}, darkPalette: { accent: "blue" },
     language: "en", sendShortcut: "enter", defaultWorkspace: "", defaultIsolation: "worktree", showContextUsage: false,
     voiceDictionary: ["word"], voiceRecent: [{ text: "normal", at: 123 }]
   });
@@ -58,8 +58,9 @@ test("quota failure retains setting for this launch, unrelated edits preserve th
   expect(entries.get(ISOLATION_STORAGE_KEY)).toBe("worktree");
 });
 
-test("supports V2 coral accent as default and round-trips through theme files", () => {
-  expect(DEFAULT_PREFS.accent).toBe("coral");
-  const patch = parseThemeFile({ accent: "coral", darkPalette: { accent: "coral" } });
-  expect(patch).toMatchObject({ accent: "coral", darkPalette: { accent: "coral" } });
+test("defaults to pure white light theme and crisp ink black accent", () => {
+  expect(DEFAULT_PREFS.theme).toBe("light");
+  expect(DEFAULT_PREFS.accent).toBe("ink");
+  const patch = parseThemeFile({ theme: "light", accent: "blue", lightPalette: { accent: "ink" } });
+  expect(patch).toMatchObject({ theme: "light", accent: "blue", lightPalette: { accent: "ink" } });
 });

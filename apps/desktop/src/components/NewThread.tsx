@@ -25,22 +25,19 @@ export function NewThread({ composer, onSuggest, recentTask, onResume, dockOpen 
       Keyboard,
       en ? "Keyboard navigation" : "添加键盘导航",
       en ? "Add keyboard support and regression tests." : "为关键路径补充键盘交互与边界测试。",
-      en ? "Add keyboard navigation and cover the edge cases with tests." : "为当前项目添加键盘导航，并补充边界测试。",
-      "info"
+      en ? "Add keyboard navigation and cover the edge cases with tests." : "为当前项目添加键盘导航，并补充边界测试。"
     ],
     [
       GitPullRequest,
       en ? "Review changes" : "审阅代码变更",
       en ? "Audit diffs and highlight regression risks." : "逐文件审查未提交差异与潜在回归风险。",
-      en ? "Review the current changes and flag regression risks." : "审阅当前项目的代码变更，指出可能的回归风险。",
-      "coral"
+      en ? "Review the current changes and flag regression risks." : "审阅当前项目的代码变更，指出可能的回归风险。"
     ],
     [
       UsersRound,
       en ? "Work as a team" : "多 Bot 并行协作",
       en ? "Split worktrees and assign specialist agents." : "拆分并行工作树任务并指派合适专家。",
-      en ? "Propose a parallel plan and suggest an agent for each task." : "请拆分可并行的任务，并推荐每项任务的负责智能体。",
-      "success"
+      en ? "Propose a parallel plan and suggest an agent for each task." : "请拆分可并行的任务，并推荐每项任务的负责智能体。"
     ]
   ] as const;
   return (
@@ -55,8 +52,8 @@ export function NewThread({ composer, onSuggest, recentTask, onResume, dockOpen 
         </p>
         <div className="w-full">{composer}</div>
         {prefs.showSuggestedPrompts && <div className={`oc-suggestions ${chatColumnMax(dockOpen)}`}>
-          {suggestions.map(([Icon, label, desc, prompt, tone]) =>
-            <button type="button" key={label} className="oc-button oc-recipe-card" data-tone={tone} onClick={() => onSuggest(prompt)}>
+          {suggestions.map(([Icon, label, desc, prompt]) =>
+            <button type="button" key={label} className="oc-button oc-recipe-card" onClick={() => onSuggest(prompt)}>
               <span className="oc-recipe-head">
                 <Icon size={15} aria-hidden />
                 <strong>{label}</strong>

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { contractPaths, deliveryContract } from "../delivery/contract.js";
+import { findGitIgnoredPaths } from "../sandbox/worktree-transaction.js";
 import { expertRegistry, hasCapability } from "../experts/loader.js";
 import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, groupMentions, isGroupDiscussionOnly, isGroupProgressQuery, isGroupResume,
   isUserExecutionGoAhead, mentionsAll, resolveGroupCoordinator, routeGroupTargets, withoutGroupAddress } from "@myagent/protocol-sdk";
@@ -74,8 +75,20 @@ export function checkAssignment(bot: BotRow, kind?: GroupStepKind) {
   }
 }
 
+export function assertDeliverableOutputs(steps: readonly PlannedWork[], projectPath?: string) {
+  if (!projectPath) return;
+  const outputs = steps.flatMap(step => step.deliveryContract?.outputs ?? []);
+  if (!outputs.length) return;
+  const ignored = findGitIgnoredPaths(projectPath, outputs);
+  if (ignored.length) {
+    throw new GroupAssignmentError(
+      `以下必交文件被项目 .gitignore 忽略，无法进入 Git 任务分支交付：${JSON.stringify(ignored)}。请改用未被忽略的相对路径（如 docs/ 下），或先调整 .gitignore。`
+    );
+  }
+}
+
 /** Never infer assignments by substring, drop a bad row, or execute prose. */
-export function readGroupPlan(text: string, members: BotRow[], lead: BotRow): PlannedWork[] {
+export function readGroupPlan(text: string, members: BotRow[], lead: BotRow, projectPath?: string): PlannedWork[] {
   const blocks = [...text.matchAll(/```(?:group-)?dispatch\s*\n([\s\S]*?)```/gi)];
   if (blocks.length !== 1 || extractGroupPlanOptions(text)) return [];
   const preamble = text.replace(blocks[0]![0], "").trim();
@@ -106,7 +119,9 @@ export function readGroupPlan(text: string, members: BotRow[], lead: BotRow): Pl
     return { key, kind, botId: bot.id, title: row.goal, instruction,
       ...(files && { deliveryContract: files }), dependencies: [...new Set(row.dependsOn)] };
   });
-  return linkDependencies(steps);
+  const linked = linkDependencies(steps);
+  assertDeliverableOutputs(linked, projectPath);
+  return linked;
 }
 
 /** Infer targets only from instructions addressed to this member. */
@@ -163,7 +178,7 @@ export function planningDirection(lead: BotRow, members: BotRow[], busy: Set<str
     execute ? [
       "用户已要求开工。用一句话说明选人和先后顺序，然后只输出一个紧凑的 dispatch JSON 数组代码块。不要表格，不要重复需求，不附额外状态行。每项用简短 goal 和自足的 work 说明文件、交付和验收，省略重复的可选字段。需要用户决策时只提问，不附任务。",
       "每步必须指定 kind。analysis 为只读分析和文字交付，不能改文件或运行终端。edit 必须实际新增或修改项目文件。verify 运行已有验证命令，不要求修改文件。其他任务用 general。写测试文件也属于 edit。",
-      "已知文件路径时，用 inputs 和 outputs 数组声明必需读取和必须新增或修改的项目相对文件路径。只列明确文件，不写目录、通配符或示例。输入来自其他步骤时同时声明 dependsOn。",
+      "已知文件路径时，用 inputs 和 outputs 数组声明必需读取和必须新增或修改的项目相对文件路径。只列明确文件，不写目录、通配符或示例。outputs 路径不得命中项目 .gitignore 忽略规则，否则无法进入任务分支交付。输入来自其他步骤时同时声明 dependsOn。",
       "按需选择成员，不给自己派任务。只用成员表中的精确 botId。每个 id 唯一，dependsOn 只能引用本计划任务 id。无依赖可并行，依赖代码或接口的步骤必须等上游完成；写清文件边界和验收。最多 16 项。",
       '```dispatch\n[{"id":"a","botId":"成员ID","kind":"edit","goal":"标题","work":"具体工作和验证标准","dependsOn":[]}]\n```'
     ].join("\n") : NO_DISPATCH

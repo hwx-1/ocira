@@ -1144,6 +1144,7 @@ export type {
   BotWebhookSecret,
   BotEventFilterRule,
   GroupInfo,
+  GroupThreadInfo,
   GroupMessageView,
   GroupMemberStatus,
   GroupMemberState,

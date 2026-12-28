@@ -283,7 +283,6 @@ export const zh: Record<string, string> = {
   "appearance.theme.dark": "深色",
   "appearance.palette": "编辑配色",
   "appearance.accent": "强调色",
-  "appearance.accent.coral": "珊瑚橙",
   "appearance.accent.ink": "墨黑",
   "appearance.accent.blue": "湖蓝",
   "appearance.accent.green": "松绿",

@@ -1,9 +1,12 @@
 import React, { useId, useMemo, useState } from "react";
-import { Check, GitBranch, Plus, Search, Sparkles, UserMinus, UserPlus, Users, X } from "lucide-react";
+import { Check, FolderGit2, FolderOpen, FolderPlus, GitBranch, Plus, Search, Sparkles, UserMinus, UserPlus, Users, X } from "lucide-react";
 import type { BotInfo, GroupInfo, GroupMemberStatus, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
 import { useDialogFocus } from "../lib/dialog-focus";
+import { GroupProjectsDialog, uniqueProjectPaths } from "./GroupProjectsDialog";
+
+export { GroupProjectsDialog, resolveGroupProjectPaths } from "./GroupProjectsDialog";
 
 const INPUT =
   "oc-field w-full rounded-lg px-2.5 py-1.5 text-xs text-fg";
@@ -41,6 +44,7 @@ export function GroupCreateDialog({
   initialBotId,
   initialProjectPath,
   projects,
+  onAddProject,
   onClose,
   onCreate
 }: {
@@ -48,15 +52,25 @@ export function GroupCreateDialog({
   initialBotId?: string;
   initialProjectPath?: string;
   projects: ProjectInfo[];
+  onAddProject?: (path: string, name?: string) => Promise<ProjectInfo>;
   onClose: () => void;
-  onCreate: (input: { name: string; projectPath: string; memberIds: string[] }) => Promise<void>;
+  onCreate: (input: { name: string; projectPath: string; projectPaths: string[]; memberIds: string[] }) => Promise<void>;
 }) {
   const titleId = useId();
   const nameId = useId();
-  const projectId = useId();
-  const panelRef = useDialogFocus({ onClose, initialFocus: "[name=groupName]" });
+  const projectLabelId = useId();
+  const [projectsPickerOpen, setProjectsPickerOpen] = useState(false);
+  const panelRef = useDialogFocus({
+    onClose: () => {
+      if (!projectsPickerOpen) onClose();
+    },
+    initialFocus: "[name=groupName]"
+  });
   const [name, setName] = useState("");
-  const [projectPath, setProjectPath] = useState(initialProjectPath ?? projects[0]?.path ?? "");
+  const [projectPaths, setProjectPaths] = useState<string[]>(() => {
+    const initial = initialProjectPath ?? projects[0]?.path ?? "";
+    return initial ? [initial] : [];
+  });
   const [memberIds, setMemberIds] = useState<string[]>(() => {
     const enabled = bots.filter((b) => b.enabled);
     if (initialBotId) enabled.sort((a, b) => Number(b.id === initialBotId) - Number(a.id === initialBotId));
@@ -65,6 +79,9 @@ export function GroupCreateDialog({
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const projectMap = useMemo(() => new Map(projects.map((p) => [p.path, p])), [projects]);
+  const projectPath = projectPaths[0] ?? "";
 
   const filteredBots = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -84,13 +101,18 @@ export function GroupCreateDialog({
     setMemberIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const removeProjectPath = (target: string) => {
+    setProjectPaths((prev) => prev.filter((item) => item !== target));
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !projectPath || busy) return;
+    const cleaned = uniqueProjectPaths(projectPaths);
+    if (!name.trim() || cleaned.length === 0 || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await onCreate({ name: name.trim(), projectPath, memberIds });
+      await onCreate({ name: name.trim(), projectPath: cleaned[0]!, projectPaths: cleaned, memberIds });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
@@ -98,10 +120,11 @@ export function GroupCreateDialog({
   };
 
   return (
-    <div className="oc-dialog-backdrop fixed inset-0 z-[110] flex items-center justify-center p-4" onClick={onClose}>
+    <>
+    <div className="oc-dialog-backdrop fixed inset-0 z-[110] flex items-center justify-center p-4" onClick={() => { if (!busy && !projectsPickerOpen) onClose(); }}>
       <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby={titleId}
         onClick={(e) => e.stopPropagation()}
-        className="oc-dialog-surface flex max-h-[min(640px,calc(100vh-48px))] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl">
+        className="oc-dialog-surface flex max-h-[min(660px,calc(100vh-48px))] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl">
         <form onSubmit={(e) => void submit(e)} className="flex min-h-0 flex-col">
           <header className="flex shrink-0 items-center gap-2 px-5 pt-4 pb-1">
             <Users size={16} className="text-fg-muted" />
@@ -139,7 +162,7 @@ export function GroupCreateDialog({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-3">
               <div>
                 <label htmlFor={nameId} className="mb-1 block text-[11px] font-medium text-fg-muted">群聊名称</label>
                 <input
@@ -153,16 +176,95 @@ export function GroupCreateDialog({
                   onChange={(e) => setName(e.target.value)}
                 />
               </div>
+
               <div>
-                <label htmlFor={projectId} className="mb-1 block text-[11px] font-medium text-fg-muted">关联项目</label>
-                <select id={projectId} className={INPUT} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}>
-                  {projects.length === 0 && <option value="">请先在左侧添加代码项目</option>}
-                  {projects.map((p) => (
-                    <option key={p.path} value={p.path}>
-                      {baseName(p.path)}
-                    </option>
-                  ))}
-                </select>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span id={projectLabelId} className="text-[11px] font-medium text-fg-muted">
+                    关联项目{projectPaths.length > 0 ? `（已选 ${projectPaths.length} 个）` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setProjectsPickerOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent/10 disabled:opacity-50"
+                  >
+                    <FolderPlus size={12} />
+                    <span>{projectPaths.length > 0 ? "选择 / 添加项目" : "选择或上传项目"}</span>
+                  </button>
+                </div>
+
+                {projectPaths.length === 0 ? (
+                  <button
+                    type="button"
+                    aria-labelledby={projectLabelId}
+                    disabled={busy}
+                    onClick={() => setProjectsPickerOpen(true)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-line-strong/80 bg-subtle/40 px-3 py-2.5 text-left text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <FolderGit2 size={15} className="shrink-0 text-fg-faint" />
+                      <span>点击选择已有项目，或上传新的本地项目（支持多选）</span>
+                    </span>
+                    <span className="shrink-0 rounded-md bg-active px-2 py-0.5 text-[11px] font-medium text-fg">
+                      去选择
+                    </span>
+                  </button>
+                ) : (
+                  <div
+                    role="group"
+                    aria-labelledby={projectLabelId}
+                    className="rounded-xl border border-line/80 bg-subtle/40 p-2"
+                  >
+                    <div className="flex flex-wrap gap-1.5">
+                      {projectPaths.map((p, idx) => {
+                        const label = projectMap.get(p)?.name || baseName(p) || p;
+                        const isPrimary = idx === 0;
+                        return (
+                          <span
+                            key={p}
+                            title={p}
+                            className={`inline-flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1 text-xs ${
+                              isPrimary
+                                ? "bg-accent/14 font-medium text-fg"
+                                : "bg-active/80 text-fg-muted"
+                            }`}
+                          >
+                            <FolderOpen size={12} className={`shrink-0 ${isPrimary ? "text-accent" : "text-fg-faint"}`} />
+                            <span className="max-w-[180px] truncate">{label}</span>
+                            {isPrimary && (
+                              <span className="shrink-0 rounded-full bg-accent/18 px-1.5 text-[9.5px] font-medium text-accent">
+                                主项目
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              aria-label={`移除关联项目 ${label}`}
+                              onClick={() => removeProjectPath(p)}
+                              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setProjectsPickerOpen(true)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-dashed border-line-strong/80 px-2 py-1 text-[11px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                      >
+                        <Plus size={11} />
+                        <span>管理 / 上传</span>
+                      </button>
+                    </div>
+                    {projectPaths.length > 1 && (
+                      <p className="mt-1.5 mb-0 px-0.5 text-[10.5px] text-fg-faint">
+                        首项为主项目（独立 worktree 隔离），其余 {projectPaths.length - 1} 个为附加关联项目
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -250,6 +352,21 @@ export function GroupCreateDialog({
         </form>
       </div>
     </div>
+
+    <GroupProjectsDialog
+      open={projectsPickerOpen}
+      mode="select"
+      projects={projects}
+      initialPaths={projectPaths}
+      zIndexClass="z-[120]"
+      onAddProject={onAddProject}
+      onClose={() => setProjectsPickerOpen(false)}
+      onConfirm={(nextPaths) => {
+        setProjectPaths(nextPaths);
+        setProjectsPickerOpen(false);
+      }}
+    />
+    </>
   );
 }
 

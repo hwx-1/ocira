@@ -62,3 +62,29 @@ it("replaces stale content, never uses private thinking as an outline", () => {
   queueGroupChatStream(queue, { ...ev, phase: "delta", delta: "完成" }, 6);
   expect(applyGroupChatStreamBatch(state, [...queue.values()]).g[0]).toMatchObject({ content: "更正完成", summary: "" });
 });
+
+it("isolates messages and live streams across multiple threads of the same group", () => {
+  const store = createGroupStreamStore();
+  const push = (threadId: string, streamId: string, delta: string) => {
+    const pending = new Map<string, PendingGroupChatStream>();
+    queueGroupChatStream(pending, { groupId: threadId, botId: "bot_a", streamId, phase: "delta", replyToId: 1, delta }, 10);
+    store.updateChats(prev => applyGroupChatStreamBatch(prev, [...pending.values()]));
+  };
+  push("gth_1", "s1", "主对话回复");
+  push("gth_2", "s2", "新对话回复");
+  store.accept("gth_1", [{
+    id: 10, groupId: "grp_1", threadId: "gth_1", sender: "user", botId: null,
+    kind: "text", content: "主对话消息", taskId: null, meta: { mode: "chat" }, createdAt: 100
+  }]);
+  store.accept("gth_2", [{
+    id: 11, groupId: "grp_1", threadId: "gth_2", sender: "user", botId: null,
+    kind: "text", content: "新对话消息", taskId: null, meta: { mode: "chat" }, createdAt: 101
+  }]);
+  expect(store.getState().messages.gth_1.map(m => m.content)).toEqual(["主对话消息"]);
+  expect(store.getState().messages.gth_2.map(m => m.content)).toEqual(["新对话消息"]);
+  expect(store.getState().chats.gth_1[0].content).toBe("主对话回复");
+  expect(store.getState().chats.gth_2[0].content).toBe("新对话回复");
+  store.forget("gth_2");
+  expect(store.getState().messages.gth_2).toBeUndefined();
+  expect(store.getState().messages.gth_1).toHaveLength(1);
+});

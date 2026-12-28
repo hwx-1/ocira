@@ -1,6 +1,6 @@
 .gc-app-rail {
   border-right: 1px solid var(--border);
-  background: var(--bg-canvas, var(--bg-sidebar));
+  background: var(--bg-sidebar);
   overflow-y: auto;
   padding-inline: 8px;
 }
@@ -10,7 +10,7 @@
 .gc-app-rail svg { width: 17px; height: 17px; }
 .gc-app-rail button[aria-current] {
   background: var(--oc-warm);
-  border: 1px solid color-mix(in srgb, var(--oc-coral) 34%, transparent);
-  color: var(--oc-coral);
+  border: 1px solid color-mix(in srgb, var(--blue) 28%, transparent);
+  color: var(--blue);
 }
-.gc-app-rail button[aria-current] svg { color: var(--oc-coral); }
+.gc-app-rail button[aria-current] svg { color: var(--blue); }

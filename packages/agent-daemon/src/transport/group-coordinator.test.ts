@@ -349,3 +349,74 @@ it.each([
   await hub.autoDispatch.coordinator.pump(name);
   expect(db.currentGroupPlan(name)?.state).toBe("paused");
 });
+
+it("allows mid-run direction adjustments during an active plan and propagates guidance to running and downstream steps", async () => {
+  const { hub, send, tasks, answer } = fixture("mid-run-steer");
+  await send("@all 开始实现多会话功能", "start");
+  const [one, two] = tasks();
+  expect(one).toMatchObject({ assigneeBotId: "dev", status: "claimed" });
+  expect(two).toMatchObject({ assigneeBotId: "qa", status: "waiting_dependency", taskId: null });
+
+  // Emits structured planSteps metadata on the coordinator plan system message.
+  const planMsg = db.getGroupMessages("mid-run-steer", 20).find(m => m.content.startsWith("总控计划 · "));
+  expect(planMsg?.meta?.planSteps).toEqual([
+    expect.objectContaining({ id: one!.id, botId: "dev", title: "实现模块" }),
+    expect.objectContaining({ id: two!.id, botId: "qa", title: "测试" })
+  ]);
+
+  // Mid-run adjustment while dev is still running (no need to wait for bots to finish).
+  await send("先不要改后端协议，一期只做前端本地会话", "adjust-1");
+  const activeEntry = hub.tasks.state.activeTasks.get(one!.taskId!);
+  expect(activeEntry?.groupSteering).toEqual(["先不要改后端协议，一期只做前端本地会话"]);
+  expect(db.currentGroupPlan("mid-run-steer")?.guidance).toEqual([
+    expect.objectContaining({ content: "先不要改后端协议，一期只做前端本地会话" })
+  ]);
+  const steerNotice = db.getGroupMessages("mid-run-steer", 20).find(m => m.meta?.planSteer === true);
+  expect(steerNotice?.content).toContain("dev");
+  expect(steerNotice?.content).toContain("后续 1 项待执行步骤");
+
+  // Remote client cannot steer a local active plan.
+  await send("远程覆盖方向", "remote-adjust", "");
+  expect(activeEntry?.groupSteering).toEqual(["先不要改后端协议，一期只做前端本地会话"]);
+
+  // Direct steering of a currently running bot in task mode works without spawning a duplicate worker.
+  await send("@dev 样式参考左侧导航", "direct-steer", "desktop", { mode: "task" });
+  expect(activeEntry?.groupSteering).toEqual([
+    "先不要改后端协议，一期只做前端本地会话",
+    "@dev 样式参考左侧导航"
+  ]);
+  expect(db.listWorkers({ groupId: "mid-run-steer" })).toHaveLength(1);
+
+  // Downstream step receives the mid-run direction adjustment when dispatched, and final review sees it too.
+  finish(one!.id, "done");
+  await hub.autoDispatch.coordinator.pump("mid-run-steer");
+  const qaStep = tasks()[1]!;
+  expect(qaStep.status).toBe("claimed");
+  expect(db.getTaskRound(qaStep.taskId!, 1)?.prompt).toContain("先不要改后端协议，一期只做前端本地会话");
+
+  finish(qaStep.id, "verified");
+  await hub.autoDispatch.coordinator.pump("mid-run-steer");
+  expect(answer.mock.calls.at(-1)?.[0].userContent).toContain("先不要改后端协议，一期只做前端本地会话");
+  expect(db.currentGroupPlan("mid-run-steer")?.state).toBe("completed");
+});
+
+it("steers running workers directly in non-coordinator groups while keeping questions read-only", async () => {
+  const { hub, send, answer } = fixture("no-lead-steer");
+  db.db.prepare("UPDATE groups SET coordinator_id = '' WHERE id = ?").run("no-lead-steer");
+  answer.mockClear();
+
+  // Start a direct parallel task for dev.
+  const dispatched = await send("@dev 实现配置页", "go", "desktop", { mode: "task" });
+  const taskId = dispatched.dispatches[0]!.taskId;
+  expect(taskId).toBeTruthy();
+
+  // Sending a follow-up direction in chat mode steers the running dev task immediately.
+  await send("顺便加上深色主题支持", "steer-chat");
+  expect(hub.tasks.state.activeTasks.get(taskId)?.groupSteering).toEqual(["顺便加上深色主题支持"]);
+  expect(answer).not.toHaveBeenCalled();
+
+  // Sending a question does not steer the running task; it runs read-only chat discussion instead.
+  await send("@dev 你现在改了哪些文件？", "question-chat");
+  expect(hub.tasks.state.activeTasks.get(taskId)?.groupSteering).toEqual(["顺便加上深色主题支持"]);
+  expect(answer).toHaveBeenCalledOnce();
+});

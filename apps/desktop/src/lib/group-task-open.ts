@@ -70,7 +70,7 @@ export function buildGroupTaskSeed(taskId: string, source: GroupTaskSeedSource):
       for (let i = list.length - 1; i >= 0; i--) {
         if (list[i].taskId === taskId) {
           matchedMessage = list[i];
-          if (!matchedGroupId) matchedGroupId = gid;
+          if (!matchedGroupId) matchedGroupId = list[i].groupId || gid;
           break;
         }
       }

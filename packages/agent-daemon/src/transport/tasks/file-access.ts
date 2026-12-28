@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { daemonDb } from "../../db/sqlite.js";
 import { denialReason } from "../../delivery/decision.js";
 import { openFileOperation, recordPreflightFailure } from "../../delivery/operations.js";
+import { findGitIgnoredPaths } from "../../sandbox/worktree-transaction.js";
 import type { ApprovalRequester, FileDecision, WorkspaceAuthority } from "../../sandbox/workspace-writer.js";
 import { executionRequest } from "../../system/group-requests.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
@@ -76,6 +77,11 @@ export function fileAuthority(tasks: Pick<TaskRuntime, "approvals" | "state">, b
       if (entry && tasks.state.activeTasks.get(boundId) === entry && !signal?.aborted) {
         recordPreflightFailure(boundId, entry.attemptId, root, target, reason);
       }
+    },
+    isGitIgnored(root, policyPath) {
+      const task = daemonDb.getTask(boundId);
+      if (task?.isolation !== "worktree") return false;
+      return findGitIgnoredPaths(root, [policyPath]).length > 0;
     }
   };
 }

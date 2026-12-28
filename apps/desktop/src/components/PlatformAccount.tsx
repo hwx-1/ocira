@@ -52,7 +52,7 @@ export function PlatformUsage({ quota }: { quota?: PlatformQuota }) {
       <div key={item.period} className="flex flex-wrap items-center gap-2">
         <span>{t("platform." + item.period)} {t("platform.spent", { amount: item.consumed })}</span>
         <span className="h-1.5 min-w-12 flex-1 overflow-hidden rounded-full bg-active" aria-hidden="true">
-          <span className={`block h-full rounded-full ${item.exceeded ? "bg-red" : "bg-green"}`}
+          <span className={`block h-full rounded-full ${item.exceeded ? "bg-red" : "bg-blue"}`}
             style={{ width: Math.min(100, Math.max(0, item.percent)) + "%" }} />
         </span>
         <span className={item.exceeded ? "text-red" : "text-fg"}>{item.exceeded ? t("platform.exceeded") : t("platform.left", { amount: item.remaining ?? "—" })}</span>

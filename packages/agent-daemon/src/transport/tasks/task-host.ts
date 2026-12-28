@@ -38,6 +38,7 @@ export interface InstructionInput {
 
 export interface BoardMessage {
   groupId: string;
+  threadId?: string | null;
   sender: "bot" | "system";
   botId: string | null;
   content: string;
@@ -57,7 +58,7 @@ export interface TaskHost {
   readonly emit: (event: Record<string, unknown>) => void;
   readonly emitBoardUpdated: (task: GroupBoardTaskRow) => void;
   readonly emitWorkerStatus: (workerId: string) => void;
-  readonly groupTasks: Map<string, { groupId: string; botId: string }>;
+  readonly groupTasks: Map<string, { groupId: string; threadId?: string | null; botId: string }>;
   readonly groupTaskStartedNodes: Map<string, Set<string>>;
   readonly hasOnlineClients: () => boolean;
   readonly instructWorker: (workerId: string, input: InstructionInput) => Promise<{

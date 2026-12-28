@@ -1,5 +1,6 @@
 import { listVisible } from "../visible-rows.js";
 import type Database from "better-sqlite3";
+import { defaultGroupThreadId } from "@myagent/protocol-sdk";
 import { TASK_SELECT, type TaskRow } from "./records.js";
 import { type TaskRoundExecution, saveTaskRound } from "./rounds.js";
 
@@ -26,6 +27,7 @@ export function createTasksRepository(db: Database.Database) {
     requirePlanApproval?: boolean;
     untrustedEvent?: boolean;
     groupId?: string;
+    groupThreadId?: string;
     botId?: string;
     /** 归属 worker（worker 为一等实体；缺省 = 普通任务，不受 worker 指令队列驱动） */
     workerId?: string;
@@ -33,10 +35,11 @@ export function createTasksRepository(db: Database.Database) {
   }) {
     db.transaction(() => {
       const now = Date.now();
+      const groupThreadId = record.groupId ? (record.groupThreadId ?? defaultGroupThreadId(record.groupId)) : null;
       db
         .prepare(
-          `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, bot_id, worker_id, extra_roots, title, require_plan_approval, untrusted_event, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, group_thread_id, bot_id, worker_id, extra_roots, title, require_plan_approval, untrusted_event, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -55,6 +58,7 @@ export function createTasksRepository(db: Database.Database) {
           record.expertId ?? null,
           record.attachmentIds && record.attachmentIds.length > 0 ? JSON.stringify(record.attachmentIds) : null,
           record.groupId ?? null,
+          groupThreadId,
           record.botId ?? null,
           record.workerId ?? null,
           record.extraRoots && record.extraRoots.length > 0 ? JSON.stringify(record.extraRoots) : null,

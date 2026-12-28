@@ -2,7 +2,7 @@ import type { GroupStepKind } from "./plans.js";
 import type { GroupBoardTaskProgress, GroupBoardTaskStatus } from "@myagent/protocol-sdk";
 
 export const GROUP_BOARD_TASK_SELECT =
-  "SELECT id, group_id as groupId, title, instruction, publisher, status, plan_source as planSource, plan_kind as planKind, plan_contract as planContract, plan_dependencies as planDependencies, prerequisite_id as prerequisiteId, assignee_bot_id as assigneeBotId, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
+  "SELECT id, group_id as groupId, title, instruction, publisher, status, plan_source as planSource, (SELECT COALESCE(p.thread_id, 'gth_' || p.group_id) FROM group_plans p WHERE p.source_id = CAST(group_board_tasks.plan_source AS INTEGER) AND p.group_id = group_board_tasks.group_id) as planThreadId, plan_kind as planKind, plan_contract as planContract, plan_dependencies as planDependencies, prerequisite_id as prerequisiteId, assignee_bot_id as assigneeBotId, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
 
 export interface GroupBoardTaskRow {
   id: string;
@@ -13,6 +13,7 @@ export interface GroupBoardTaskRow {
   publisher: string;
   status: GroupBoardTaskStatus;
   planSourceId?: number;
+  planThreadId?: string | null;
   planKind?: GroupStepKind;
   deliveryContract?: import("../../delivery/contract.js").DeliveryContract;
   dependencyIds?: string[];

@@ -1,6 +1,6 @@
 import type { CoreMessage } from "ai";
 import { groupHandoffSnapshot, groupReferenceDetails, recentGroupDialogue } from "../../system/group-handoff.js";
-import { daemonDb, type BotRow } from "../../db/sqlite.js";
+import { daemonDb, groupProjectPaths, type BotRow } from "../../db/sqlite.js";
 import { createTurnRetrieval } from "../../rag/turn.js";
 import { captureGlobalMemory } from "../../system/memory-access.js";
 import { buildScopedMemorySources } from "../../system/memory-context.js";
@@ -13,6 +13,7 @@ import { CHAT_ASSET_RULE, CHAT_INLINE_RULE, GROUP_CHAT_SYSTEM_PROMPT } from "./c
 
 interface GroupTurn {
   groupId: string;
+  threadId?: string;
   projectPath: string;
   replyToId: number;
   userContent: string;
@@ -27,7 +28,7 @@ export function snapshotGroupTurn(options: GroupTurn) {
   const userPrompt = [options.replyQuote, options.userContent].filter(Boolean).join("\n\n");
   const groupNames = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
   const snapshot = groupHandoffSnapshot(options.groupId, options.replyToId);
-  const dialogue = recentGroupDialogue(options.groupId, options.replyToId);
+  const dialogue = recentGroupDialogue(options.groupId, options.replyToId, 128, options.threadId);
   const groupHistory: CoreMessage[] = dialogue.messages.map((message): CoreMessage => {
     const author = message.sender === "user" ? "用户" : groupNames.get(message.botId ?? "") ?? "系统";
     const body = message.kind === "result" && typeof message.meta?.result === "string" ? message.meta.result
@@ -63,11 +64,17 @@ export function buildGroupReply(
     memory: buildScopedMemorySources
   });
   const role = loadGroupBotRole(freshBot, retrieval.compiled());
-  const groupSoulBlock = formatGroupSoulPrompt(daemonDb.getGroup(options.groupId)?.group_soul);
+  const group = daemonDb.getGroup(options.groupId);
+  const groupSoulBlock = formatGroupSoulPrompt(group?.group_soul);
+  const linkedProjects = group ? groupProjectPaths(group) : [];
+  const multiProjectHint = linkedProjects.length > 1
+    ? `【本群关联项目】主项目：${linkedProjects[0]}；附加关联项目：${linkedProjects.slice(1).join("、")}。`
+    : undefined;
   const contextSources = retrieval.assemble();
   const system = [
     role.system,
     groupSoulBlock,
+    multiProjectHint,
     options.direction ? undefined : roleDirective,
     options.skillsPrompt,
     options.direction ?? GROUP_CHAT_SYSTEM_PROMPT,

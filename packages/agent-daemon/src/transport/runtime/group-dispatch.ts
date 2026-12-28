@@ -1,5 +1,6 @@
+import fs from "node:fs";
 import type { GroupSendResult } from "@myagent/protocol-sdk";
-import { daemonDb, type BotRow } from "../../db/sqlite.js";
+import { daemonDb, groupProjectPaths, type BotRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { validateRequest } from "../../system/group-requests.js";
 import { directedFiles } from "../../system/group-plan.js";
@@ -28,6 +29,7 @@ export class GroupDispatch {
     /** Keep policy/intent parsing on the user turn. Worker briefs and receipts are model context only. */
     userRequest?: string;
     groupId: string;
+    threadId?: string;
     projectPath: string;
     content: string;
     mode: "task" | "board";
@@ -40,6 +42,7 @@ export class GroupDispatch {
     auto?: boolean;
   }): Promise<GroupSendResult["dispatches"]> {
     const { groupId, projectPath, content, mode, targets } = params;
+    const threadId = params.threadId ?? (params.sourceMessageId ? daemonDb.getGroupMessageThreadId(groupId, params.sourceMessageId) : undefined);
     const { effectivePrompt, skillPrompt } = buildGroupTaskPrompt(params);
     const dispatches: GroupSendResult["dispatches"] = [];
     for (const bot of targets) {
@@ -65,6 +68,7 @@ export class GroupDispatch {
             spec: cliSpec,
             projectPath,
             groupId,
+            groupThreadId: threadId,
             botId: bot.id,
             keepOpen: true
           });
@@ -79,6 +83,9 @@ export class GroupDispatch {
           continue;
         }
         // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
+        const extraRoots = groupProjectPaths(group)
+          .slice(1)
+          .filter((dir) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory());
         const dispatched = this.services.tasks.workers.createWorkerAndLaunch({
           // Only live desktop commands carry an owner. Autonomous board claims and mail never do.
           desktopOwner: params.desktopOwner,
@@ -87,10 +94,12 @@ export class GroupDispatch {
           deliveryContract: mode === "task" && !params.request && !params.groupStepId
             ? directedFiles(params.userRequest ?? content, bot, targets) : undefined,
           groupId,
+          groupThreadId: threadId,
           groupBeforeMessageId: params.sourceMessageId,
           groupBoardMode: mode === "board",
           botId: bot.id,
           projectPath,
+          extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
           prompt: `[${bot.name}] ${params.userRequest ?? content}`,
           effectivePrompt,
           skillPrompt,
@@ -112,6 +121,7 @@ export class GroupDispatch {
           : "未能创建任务，请检查成员配置和项目目录后重试。";
         const message = daemonDb.appendGroupMessage({
           groupId,
+          threadId,
           sender: "system",
           botId: bot.id,
           kind: "text",
@@ -119,7 +129,7 @@ export class GroupDispatch {
           taskId: null,
           meta: { error, ...(cb.broken ? { circuitBroken: true } : {}) }
         });
-        this.services.events.emit({ type: "group.message", groupId, message });
+        this.services.events.emit({ type: "group.message", groupId, threadId: message.threadId, message });
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed", error });
       }
     }
@@ -142,7 +152,7 @@ export class GroupDispatch {
         "。必须读取的输入 " + JSON.stringify(r.contract.inputs) + "。完成后由系统根据交付回执通知发起方。"
       : "请只读核对问题并直接给出答复，系统会将答复关联到原问题。禁止写文件、执行命令或转派。";
     const [step] = await this.dispatchGroupWork({
-      groupId: r.groupId, projectPath: r.project, mode: "task", targets: [target],
+      groupId: r.groupId, threadId: source.groupThreadId ?? undefined, projectPath: r.project, mode: "task", targets: [target],
       request: { mailId, owner, note: approval?.note }, desktopOwner: approval?.owner,
       sourceMessageId: r.sourceMessageId ?? undefined, auto: !approval,
       userRequest: approval ? "按已确认的范围完成文件转交 #" + mailId : "只读咨询 #" + mailId,
@@ -191,5 +201,74 @@ export class GroupDispatch {
       if (task && (task.status === "running" || task.status === "queued" || task.status === "waiting_input")) busy.add(worker.bot_id);
     }
     return busy;
+  }
+
+  /** 群内当前处于执行中或排队等待槽位的 Bot 集合（不含等待回答） */
+  runningGroupBotIds(groupId: string): Set<string> {
+    const running = new Set<string>();
+    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
+      if (!worker.bot_id || worker.released_at) continue;
+      const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
+      if (!task || task.archivedAt) continue;
+      if (task.status === "running" || task.status === "queued") running.add(worker.bot_id);
+    }
+    return running;
+  }
+
+  /**
+   * 将群聊中途追加的方向/纠偏消息实时注入到正在运行（或排队等待槽位）的群任务中。
+   * - builtin worker: 写入 activeTask.groupSteering，任务在下一个工具步或启动前自动无损吸收。
+   * - cli worker: 无法步间注入，入队到 worker 指令队列于本轮结束后接续。
+   */
+  steerRunningGroupTasks(params: {
+    groupId: string;
+    content: string;
+    botIds?: readonly string[];
+    desktopOwner?: string;
+  }): Array<{ botId: string; botName: string; taskId: string; workerId: string }> {
+    const content = params.content.trim();
+    if (!content) return [];
+    if (!params.desktopOwner || params.desktopOwner !== namedAgentOwner()) return [];
+    const allowedBots = params.botIds?.length ? new Set(params.botIds) : null;
+    const steered: Array<{ botId: string; botName: string; taskId: string; workerId: string }> = [];
+    const seenTasks = new Set<string>();
+    for (const worker of daemonDb.listWorkers({ groupId: params.groupId, limit: 200 })) {
+      if (!worker.bot_id || !worker.task_id || worker.released_at) continue;
+      if (allowedBots && !allowedBots.has(worker.bot_id)) continue;
+      if (seenTasks.has(worker.task_id)) continue;
+      const task = daemonDb.getTask(worker.task_id);
+      if (!task || task.archivedAt || (task.status !== "running" && task.status !== "queued")) continue;
+      const bot = daemonDb.getBot(worker.bot_id);
+      if (!bot) continue;
+      const active = this.services.tasks.state.activeTasks.get(task.id);
+      if (active) {
+        if (active.controller.signal.aborted || active.delegationOwner !== namedAgentOwner()) continue;
+        (active.groupSteering ??= []).push(content);
+        seenTasks.add(task.id);
+        steered.push({ botId: bot.id, botName: bot.name, taskId: task.id, workerId: worker.id });
+        if (active.started) {
+          this.services.events.emit({
+            type: "dag.node_update",
+            taskId: task.id,
+            nodeId: "group-steer",
+            expertId: task.expertId ?? "",
+            status: "running",
+            chunkKind: "status",
+            phase: `收到群聊新指示：${content.slice(0, 60)}`,
+            timestamp: Date.now()
+          });
+        }
+      } else if (worker.agent_kind === "cli") {
+        void this.services.instructions.instructWorker(worker.id, {
+          prompt: content,
+          source: "user",
+          actor: "user",
+          desktopOwner: params.desktopOwner
+        }).catch((err) => console.warn(`[Group] CLI worker ${worker.id} 中途追加指令失败:`, err));
+        seenTasks.add(task.id);
+        steered.push({ botId: bot.id, botName: bot.name, taskId: task.id, workerId: worker.id });
+      }
+    }
+    return steered;
   }
 }

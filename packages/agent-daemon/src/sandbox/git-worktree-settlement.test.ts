@@ -4,9 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { commitWorktreeChanges, createWorktree, inspectWorktreeCommit, reviewWorktree } from "./git-worktree.js";
+import { checkDeliveryTree, findGitIgnoredPaths } from "./worktree-transaction.js";
+import { GroupAssignmentError, readGroupPlan } from "../system/group-plan.js";
+import type { BotRow } from "../db/sqlite.js";
 
-const settings = vi.hoisted(() => ({ worktrees: { root: "" }, git: { branchTemplate: "task/{taskId}" } }));
+const settings = vi.hoisted(() => ({
+  worktrees: { root: "" },
+  git: { branchTemplate: "task/{taskId}" },
+  plugins: { allowAll: true, allowed: [], blocked: [] }
+}));
 vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => settings } }));
+vi.mock("../experts/loader.js", () => ({ expertRegistry: { getExpert: () => undefined }, hasCapability: () => true }));
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ocira git ")));
 const repo = path.join(root, "repo");
@@ -279,4 +287,47 @@ it("starts a dependent worker with both verified branches, stopping cleanly on c
   expect(() => createWorktree(repo, "lead-untrusted", undefined, ["HEAD"])).toThrow("无法合并");
   expect(head(repo)).toBe(before);
   expect(fs.existsSync(path.join(repo, "a.txt"))).toBe(false);
+}, 30_000);
+
+it("detects gitignored delivery outputs during planning and worktree tree verification", () => {
+  const project = path.join(root, "ignored-delivery");
+  fs.mkdirSync(path.join(project, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(project, ".gitignore"), "design/\n");
+  fs.writeFileSync(path.join(project, "docs/prd.md"), "# PRD\n");
+  git(project, "init", "-q");
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "init");
+
+  expect(findGitIgnoredPaths(project, ["design/spec.md", "docs/spec.md"])).toEqual(["design/spec.md"]);
+  expect(findGitIgnoredPaths(root, ["design/spec.md"])).toEqual([]);
+
+  const makeBot = (id: string, name: string): BotRow => ({
+    id, name, avatar: "B", expert_id: "", legacy_expert_id: null, persona: "", preferred_model_id: null,
+    agent_runner: "builtin", reasoning_effort: "default", directory: "", project_path: project,
+    enabled: 1, approval_mode: "manual", created_by: "owner", created_at: 0, updated_at: 0
+  });
+  const lead = makeBot("lead", "总控");
+  const designer = makeBot("designer", "设计师");
+  const blockedPlan = '```dispatch\n' + JSON.stringify([
+    { id: "d", botId: "designer", kind: "edit", goal: "输出设计文档", work: "编写设计规范", outputs: ["design/spec.md"], dependsOn: [] }
+  ]) + "\n```";
+  expect(() => readGroupPlan(blockedPlan, [lead, designer], lead, project)).toThrow(GroupAssignmentError);
+  expect(() => readGroupPlan(blockedPlan, [lead, designer], lead, project)).toThrow(/\.gitignore/);
+
+  const validPlan = '```dispatch\n' + JSON.stringify([
+    { id: "d", botId: "designer", kind: "edit", goal: "输出设计文档", work: "编写设计规范", outputs: ["docs/spec.md"], dependsOn: [] }
+  ]) + "\n```";
+  expect(readGroupPlan(validPlan, [lead, designer], lead, project)).toMatchObject([
+    { botId: "designer", kind: "edit", deliveryContract: { outputs: ["docs/spec.md"] } }
+  ]);
+
+  const info = createWorktree(project, "ignored-check");
+  fs.mkdirSync(path.join(info.worktreePath, "design"), { recursive: true });
+  fs.writeFileSync(path.join(info.worktreePath, "design/spec.md"), "# Spec\n");
+  const snapshot = reviewWorktree(info);
+  expect(checkDeliveryTree(info, snapshot.tree, ["design/spec.md"])).toEqual({
+    outside: false,
+    missing: 1,
+    ignored: ["design/spec.md"]
+  });
 }, 30_000);

@@ -5,17 +5,30 @@ export const groupTables = `
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         project_path TEXT NOT NULL,
+        project_paths_json TEXT NOT NULL DEFAULT '[]',
         isolation TEXT NOT NULL DEFAULT 'worktree',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS group_threads (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_threads_group ON group_threads(group_id, updated_at DESC);
+
       CREATE TABLE IF NOT EXISTS group_plans (
         source_id INTEGER PRIMARY KEY,
         group_id TEXT NOT NULL,
+        thread_id TEXT,
         coordinator_id TEXT NOT NULL,
         state TEXT NOT NULL,
         review_count INTEGER NOT NULL DEFAULT 0,
+        guidance_json TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_group_plans ON group_plans(group_id,source_id);
@@ -29,6 +42,7 @@ export const groupTables = `
       CREATE TABLE IF NOT EXISTS group_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         group_id TEXT NOT NULL,
+        thread_id TEXT,
         sender TEXT NOT NULL,
         bot_id TEXT,
         kind TEXT NOT NULL DEFAULT 'text',
@@ -57,4 +71,26 @@ export function migrateGroups(db: Database.Database) {
   if (!groupCols.some((c) => c.name === "group_soul")) {
     db.exec("ALTER TABLE groups ADD COLUMN group_soul TEXT NOT NULL DEFAULT ''");
   }
+  if (!groupCols.some((c) => c.name === "project_paths_json")) {
+    db.exec("ALTER TABLE groups ADD COLUMN project_paths_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  const planCols = db.prepare("PRAGMA table_info(group_plans)").all() as { name: string }[];
+  if (!planCols.some((c) => c.name === "guidance_json")) {
+    db.exec("ALTER TABLE group_plans ADD COLUMN guidance_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!planCols.some((c) => c.name === "thread_id")) {
+    db.exec("ALTER TABLE group_plans ADD COLUMN thread_id TEXT");
+  }
+  const msgCols = db.prepare("PRAGMA table_info(group_messages)").all() as { name: string }[];
+  if (!msgCols.some((c) => c.name === "thread_id")) {
+    db.exec("ALTER TABLE group_messages ADD COLUMN thread_id TEXT");
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_group_messages_thread ON group_messages(group_id, thread_id, id);
+    CREATE INDEX IF NOT EXISTS idx_group_plans_thread ON group_plans(group_id, thread_id, source_id);
+    INSERT OR IGNORE INTO group_threads (id, group_id, title, is_default, created_at, updated_at)
+      SELECT 'gth_' || id, id, '主对话', 1, created_at, updated_at FROM groups;
+    UPDATE group_messages SET thread_id = 'gth_' || group_id WHERE thread_id IS NULL;
+    UPDATE group_plans SET thread_id = 'gth_' || group_id WHERE thread_id IS NULL;
+  `);
 }

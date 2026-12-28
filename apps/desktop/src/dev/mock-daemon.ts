@@ -396,8 +396,9 @@ interface MockRun {
   workerId: string | null; projectPath: string | null; prompt: string; result: string | null; error: string | null;
   createdAt: number; startedAt: number | null; finishedAt: number | null; updatedAt: number;
 }
-interface MockGroup { id: string; name: string; projectPath: string; isolation: "local" | "worktree"; memberIds: string[]; createdAt: number; updatedAt: number }
-interface MockGroupMessage { id: number; groupId: string; sender: "user" | "bot" | "system"; botId: string | null; kind: "text" | "progress" | "result" | "approval" | "board"; content: string; taskId: string | null; meta: Record<string, unknown> | null; createdAt: number }
+interface MockGroup { id: string; name: string; projectPath: string; projectPaths?: string[]; isolation: "local" | "worktree"; memberIds: string[]; createdAt: number; updatedAt: number }
+interface MockGroupThread { id: string; groupId: string; title: string; isDefault: boolean; createdAt: number; updatedAt: number }
+interface MockGroupMessage { id: number; groupId: string; threadId: string; sender: "user" | "bot" | "system"; botId: string | null; kind: "text" | "progress" | "result" | "approval" | "board"; content: string; taskId: string | null; meta: Record<string, unknown> | null; createdAt: number }
 interface MockBoardTask {
   prerequisiteId?: string; assigneeBotId?: string;
   id: string; groupId: string; title: string; instruction: string; publisher: string;
@@ -426,6 +427,37 @@ const botRuns: MockRun[] = [
 const groups: MockGroup[] = [
   { id: "grp_demo01", name: "登录页攻坚群", projectPath: "/Users/dev/projects/fitness-tracker", isolation: "worktree", memberIds: ["bot_demo01", "bot_demo02"], createdAt: now - 1_800_000, updatedAt: now - 1_800_000 }
 ];
+const groupThreads: MockGroupThread[] = [
+  { id: "gth_grp_demo01", groupId: "grp_demo01", title: "主对话", isDefault: true, createdAt: now - 1_800_000, updatedAt: now - 1_800_000 }
+];
+function ensureMockDefaultThread(groupId: string): MockGroupThread {
+  const id = `gth_${groupId}`;
+  let thread = groupThreads.find((t) => t.groupId === groupId && t.id === id);
+  if (!thread) {
+    const g = groups.find((x) => x.id === groupId);
+    thread = { id, groupId, title: "主对话", isDefault: true, createdAt: g?.createdAt ?? Date.now(), updatedAt: g?.updatedAt ?? Date.now() };
+    groupThreads.push(thread);
+  }
+  return thread;
+}
+function listMockGroupThreads(groupId: string) {
+  ensureMockDefaultThread(groupId);
+  return groupThreads
+    .filter((t) => t.groupId === groupId)
+    .map((t) => {
+      const msgs = groupMessages.filter((m) => m.groupId === groupId && m.threadId === t.id);
+      const last = msgs.at(-1);
+      return {
+        ...t,
+        messageCount: msgs.length,
+        ...(last ? { lastMessagePreview: last.content.slice(0, 120), lastMessageAt: last.createdAt } : {})
+      };
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+function mockGroupView(g: MockGroup) {
+  return { ...g, defaultThreadId: `gth_${g.id}`, threads: listMockGroupThreads(g.id) };
+}
 let groupMsgSeq = 0;
 const groupMessages: MockGroupMessage[] = [];
 const handoffSheets = new Map<string, GroupHandoffView>();
@@ -445,12 +477,16 @@ function emitBoard(task: MockBoardTask) {
   }
 }
 
-function postGroupMessage(groupId: string, sender: "user" | "bot" | "system", botId: string | null, kind: MockGroupMessage["kind"], content: string, taskId: string | null, meta: Record<string, unknown> | null = null) {
-  const message: MockGroupMessage = { id: ++groupMsgSeq, groupId, sender, botId, kind, content, taskId, meta, createdAt: Date.now() };
+function postGroupMessage(groupId: string, sender: "user" | "bot" | "system", botId: string | null, kind: MockGroupMessage["kind"], content: string, taskId: string | null, meta: Record<string, unknown> | null = null, threadId?: string) {
+  const resolvedThreadId = threadId?.trim() || ensureMockDefaultThread(groupId).id;
+  const createdAt = Date.now();
+  const message: MockGroupMessage = { id: ++groupMsgSeq, groupId, threadId: resolvedThreadId, sender, botId, kind, content, taskId, meta, createdAt };
   groupMessages.push(message);
+  const t = groupThreads.find((x) => x.groupId === groupId && x.id === resolvedThreadId);
+  if (t) t.updatedAt = createdAt;
   const g = groups.find((x) => x.id === groupId);
-  if (g) g.updatedAt = Date.now();
-  const payload = eventEnvelope({ type: "group.message", groupId, message });
+  if (g) g.updatedAt = createdAt;
+  const payload = eventEnvelope({ type: "group.message", groupId, threadId: resolvedThreadId, message });
   for (const s of sockets) s.onmessage?.({ data: payload });
   return message;
 }
@@ -2468,24 +2504,109 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return run;
     }
     case "group.list":
-      return groups;
+      return groups.map(mockGroupView);
+    case "group.thread.list": {
+      const groupId = String(params.groupId ?? "");
+      if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
+      return listMockGroupThreads(groupId);
+    }
+    case "group.thread.create": {
+      const groupId = String(params.groupId ?? "");
+      if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
+      ensureMockDefaultThread(groupId);
+      const t: MockGroupThread = {
+        id: `gth_mock${Math.random().toString(36).slice(2, 8)}`,
+        groupId,
+        title: String(params.title ?? "").trim().slice(0, 60) || "新对话",
+        isDefault: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      groupThreads.push(t);
+      broadcast({ type: "group.thread.updated", groupId, threadId: t.id });
+      return { ...t, messageCount: 0 };
+    }
+    case "group.thread.rename": {
+      const groupId = String(params.groupId ?? "");
+      const threadId = String(params.threadId ?? "");
+      const title = String(params.title ?? "").trim().slice(0, 60);
+      if (!title) throw new Error("对话标题不能为空");
+      const t = groupThreads.find((x) => x.groupId === groupId && x.id === threadId);
+      if (!t) throw new Error("群对话不存在");
+      t.title = title;
+      t.updatedAt = Date.now();
+      broadcast({ type: "group.thread.updated", groupId, threadId });
+      return { renamed: true, thread: listMockGroupThreads(groupId).find((x) => x.id === threadId)! };
+    }
+    case "group.thread.delete": {
+      const groupId = String(params.groupId ?? "");
+      const threadId = String(params.threadId ?? "");
+      const idx = groupThreads.findIndex((x) => x.groupId === groupId && x.id === threadId);
+      if (idx < 0) return { deleted: false };
+      if (groupThreads[idx]!.isDefault) throw new Error("默认主对话不能删除");
+      groupThreads.splice(idx, 1);
+      for (let i = groupMessages.length - 1; i >= 0; i--) {
+        if (groupMessages[i].groupId === groupId && groupMessages[i].threadId === threadId) groupMessages.splice(i, 1);
+      }
+      broadcast({ type: "group.thread.updated", groupId, threadId });
+      return { deleted: true };
+    }
     case "group.create": {
       const name = String(params.name ?? "").trim();
       if (!name) throw new Error("群聊名称不能为空");
-      const projectPath = String(params.projectPath ?? "");
-      if (!projects.some((p) => p.path === projectPath)) throw new Error(`项目目录不存在: ${projectPath}`);
+      const rawPaths = Array.isArray(params.projectPaths)
+        ? params.projectPaths.map((item) => String(item ?? "").trim()).filter(Boolean)
+        : [];
+      const primary = String(params.projectPath ?? "").trim();
+      if (primary && !rawPaths.includes(primary)) rawPaths.unshift(primary);
+      const uniquePaths = Array.from(new Set(rawPaths));
+      if (uniquePaths.length === 0) throw new Error("请至少选择一个关联项目");
+      for (const dir of uniquePaths) {
+        if (!dir.startsWith("/")) throw new Error(`项目目录不存在或不是文件夹: ${dir}`);
+        if (!projects.some((p) => p.path === dir)) {
+          const pName = dir.split("/").pop() || dir;
+          projects.push({ path: dir, name: pName, createdAt: Date.now() });
+          broadcast({ type: "project.added", path: dir, name: pName });
+        }
+      }
       const g: MockGroup = {
         id: `grp_mock${Math.random().toString(36).slice(2, 8)}`,
         name,
-        projectPath,
+        projectPath: uniquePaths[0]!,
+        projectPaths: uniquePaths,
         isolation: params.isolation === "local" ? "local" : "worktree",
         memberIds: Array.isArray(params.memberIds) ? params.memberIds.map(String).filter((id) => bots.some((b) => b.id === id)) : [],
         createdAt: Date.now(),
         updatedAt: Date.now()
       };
       groups.push(g);
+      ensureMockDefaultThread(g.id);
       broadcast({ type: "group.updated", groupId: g.id });
-      return g;
+      return mockGroupView(g);
+    }
+    case "group.updateProjects": {
+      const g = groups.find((x) => x.id === String(params.groupId ?? ""));
+      if (!g) throw new Error("群聊不存在");
+      const rawPaths = Array.isArray(params.projectPaths)
+        ? params.projectPaths.map((item) => String(item ?? "").trim()).filter(Boolean)
+        : [];
+      const primary = String(params.projectPath ?? "").trim();
+      if (primary && !rawPaths.includes(primary)) rawPaths.unshift(primary);
+      const uniquePaths = Array.from(new Set(rawPaths));
+      if (uniquePaths.length === 0) throw new Error("请至少选择一个关联项目");
+      for (const dir of uniquePaths) {
+        if (!dir.startsWith("/")) throw new Error(`项目目录不存在或不是文件夹: ${dir}`);
+        if (!projects.some((p) => p.path === dir)) {
+          const pName = dir.split("/").pop() || dir;
+          projects.push({ path: dir, name: pName, createdAt: Date.now() });
+          broadcast({ type: "project.added", path: dir, name: pName });
+        }
+      }
+      g.projectPath = uniquePaths[0]!;
+      g.projectPaths = uniquePaths;
+      g.updatedAt = Date.now();
+      broadcast({ type: "group.updated", groupId: g.id });
+      return { ...g };
     }
     case "group.rename": {
       const g = groups.find((x) => x.id === String(params.groupId ?? ""));
@@ -2544,7 +2665,10 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "group.messages": {
       const groupId = String(params.groupId ?? "");
       if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
-      return { groupId, messages: groupMessages.filter((m) => m.groupId === groupId) };
+      const threadId = typeof params.threadId === "string" && params.threadId.trim()
+        ? params.threadId.trim()
+        : ensureMockDefaultThread(groupId).id;
+      return { groupId, threadId, messages: groupMessages.filter((m) => m.groupId === groupId && m.threadId === threadId) };
     }
     case "worker.list":
     case "run.list":
@@ -2650,7 +2774,10 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const members = g.memberIds.map((id) => bots.find((b) => b.id === id)).filter((b): b is MockBot => Boolean(b));
       if (members.length === 0) throw new Error("群内还没有机器人，请先添加成员");
       const mode = params.mode === "task" || params.mode === "board" ? params.mode : "chat";
-      const replyBotId = groupMessages.find((m) => m.groupId === groupId && m.id === params.replyToId)?.botId ?? undefined;
+      const threadId = typeof params.threadId === "string" && params.threadId.trim()
+        ? params.threadId.trim()
+        : ensureMockDefaultThread(groupId).id;
+      const replyBotId = groupMessages.find((m) => m.groupId === groupId && m.threadId === threadId && m.id === params.replyToId)?.botId ?? undefined;
       const targets = routeGroupTargets(members, content, mode, {
         replyBotId,
         boardItems: boardTasks.filter(t => t.groupId === groupId),
@@ -2659,7 +2786,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
       const userMsg = postGroupMessage(groupId, "user", null, "text", content, null, {
         mode, revision: 1, editState: mode === "chat" ? "discussion" : "protected", intent: mode === "chat" ? "discussion" : "direct"
-      });
+      }, threadId);
+      const threadObj = groupThreads.find((t) => t.groupId === groupId && t.id === threadId);
+      if (threadObj && !threadObj.isDefault && threadObj.title === "新对话") {
+        threadObj.title = content.slice(0, 32) || "新对话";
+        broadcast({ type: "group.thread.updated", groupId, threadId });
+      }
       const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
       if ((params.mode ?? "chat") === "chat") {
         // 并发讨论：每个目标 Bot 并发流式回复，最终消息用 replyToId 指回用户消息，供分屏归组
@@ -2671,19 +2803,19 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           const startedAt = Date.now();
           const summary = `从「${angle}」检查登录流程，重点关注校验时机和错误反馈。`;
           const reply = `**${bot.name} · ${angle}**\n\n- 登录页当前的输入校验只在提交时触发，建议前移到 blur。\n- 错误提示固定在字段下方，避免布局抖动。\n- 需要覆盖空密码、超长输入与接口 401 回跳。`;
-          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "start" }), 120 + i * 100);
-          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "thinking", active: true, modelId: "glm-4-flash" }), 450 + i * 100);
-          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "summary", summary }), 700 + i * 100);
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, threadId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "start" }), 120 + i * 100);
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, threadId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "thinking", active: true, modelId: "glm-4-flash" }), 450 + i * 100);
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, threadId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "summary", summary }), 700 + i * 100);
           // 输入含「模拟失败」时让第二位 Bot 失败，便于验证失败格子与自动收起
           if (content.includes("模拟失败") && i === 1) {
             setTimeout(() => {
               const error = "模型通道临时不可用，请稍后重试";
-              broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "error", error });
+              broadcast({ type: "group.chat_stream", groupId, threadId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "error", error });
               postGroupMessage(groupId, "system", bot.id, "text", `${bot.name} 回复失败：${error}`, null, {
                 error,
                 mode: "chat",
                 replyToId: userMsg.id
-              });
+              }, threadId);
               emitMemberStatus(groupId, bot.id, null, "failed");
             }, 1100 + i * 100);
             return;
@@ -2691,7 +2823,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           [0, 40, 90].map((from, ci) => {
             const to = [40, 90, undefined][ci];
             const chunk = reply.slice(from, to);
-            setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "delta", delta: chunk, modelId: "glm-4-flash" }), 800 + i * 100 + ci * 220);
+            setTimeout(() => broadcast({ type: "group.chat_stream", groupId, threadId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "delta", delta: chunk, modelId: "glm-4-flash" }), 800 + i * 100 + ci * 220);
           });
           setTimeout(() => {
             const msg = postGroupMessage(groupId, "bot", bot.id, "text", reply, null, {
@@ -2700,13 +2832,14 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
               replyToId: userMsg.id,
               replyProgress: { summary, startedAt, firstTextAt: startedAt + 800 + i * 100, finishedAt: Date.now() },
               thinkingDurationMs: 250
-            });
-            broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "done", modelId: "glm-4-flash", message: msg });
+            }, threadId);
+            broadcast({ type: "group.chat_stream", groupId, threadId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "done", modelId: "glm-4-flash", message: msg });
             emitMemberStatus(groupId, bot.id, null, "completed");
           }, 1600 + i * 120);
         });
         return {
           groupId,
+          threadId,
           messageId: userMsg.id,
           mode: "chat",
           dispatches: targets.map((bot) => ({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "running" }))
@@ -2761,7 +2894,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             emitBoard(boardTask);
           }, 2200 + i * 300);
         });
-        return { groupId, messageId: userMsg.id, mode: "board", dispatches };
+        return { groupId, threadId, messageId: userMsg.id, mode: "board", dispatches };
       }
       targets.forEach((bot, i) => {
         const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;

@@ -52,14 +52,15 @@ export class GroupGateRpc {
           });
         }
         const gate = decisionGateView(daemonDb.getDecisionGate(gateId)!);
+        const threadId = daemonDb.getTask(request.sourceTaskId)?.groupThreadId ?? undefined;
         const message = daemonDb.appendGroupMessage({
-          groupId: gate.groupId, sender: "system", botId: request.targetBotId, kind: "gate",
+          groupId: gate.groupId, threadId, sender: "system", botId: request.targetBotId, kind: "gate",
           taskId: wokenTaskId, content: (wokenTaskId ? "已启动文件转交 #" : "已取消文件转交 #") + request.mailId,
           meta: { gateId, gateStatus: status, gateQuestion: gate.question, gateOptions: gate.options,
             selectedOption: gate.selectedOption, mailId: request.mailId, mailType: "handoff" }
         });
         this.services.events.emit({ type: "group.gate.updated", groupId: gate.groupId, gate });
-        this.services.events.emit({ type: "group.message", groupId: gate.groupId, message });
+        this.services.events.emit({ type: "group.message", groupId: gate.groupId, threadId: message.threadId, message });
         reply({ gate, wokenTaskId });
         return;
       }
@@ -90,8 +91,10 @@ export class GroupGateRpc {
         : status === "rejected"
           ? `群主已驳回决策门${note ? `：${note}` : ""}`
           : "群主已取消决策门";
+      const threadId = view.taskId ? daemonDb.getTask(view.taskId)?.groupThreadId ?? undefined : undefined;
       const receiptMsg = daemonDb.appendGroupMessage({
         groupId: view.groupId,
+        threadId,
         sender: "system",
         botId: view.botId,
         kind: "gate",
@@ -107,7 +110,7 @@ export class GroupGateRpc {
           boardTaskId: view.boardTaskId ?? undefined
         }
       });
-      this.services.events.emit({ type: "group.message", groupId: view.groupId, message: receiptMsg });
+      this.services.events.emit({ type: "group.message", groupId: view.groupId, threadId: receiptMsg.threadId, message: receiptMsg });
 
       let wokenTaskId: string | null = null;
       if (status !== "cancelled" && view.botId) {

@@ -1,18 +1,18 @@
-/* Ocira Desktop V2. Values set by the user's theme stay on the document element. */
+/* Ocira Desktop V2 — Pure White theme, Black text, Blue progress & focus */
 :root {
-  --oc-coral: #e85435;
-  --oc-emphasis: #d44628;
-  --oc-warm: #fff0ec;
-  --oc-aside: color-mix(in srgb, var(--bg-sidebar) 56%, var(--bg-main));
-  --oc-lift: 0 6px 20px rgb(22 24 29 / .06), 0 1px 2px rgb(22 24 29 / .04);
+  --oc-coral: #2563eb;
+  --oc-emphasis: #1d4ed8;
+  --oc-warm: #eff6ff;
+  --oc-aside: var(--bg-sidebar);
+  --oc-lift: 0 4px 16px rgb(17 17 17 / .05), 0 1px 2px rgb(17 17 17 / .04);
   --oc-ease: cubic-bezier(.22,.78,.26,1);
 }
 :root[data-theme="dark"] {
-  --oc-coral: #ff6a4a;
-  --oc-emphasis: #ff856b;
-  --oc-warm: #2c1b19;
+  --oc-coral: #3b82f6;
+  --oc-emphasis: #60a5fa;
+  --oc-warm: #17243d;
   --oc-aside: var(--bg-sidebar);
-  --oc-lift: 0 10px 28px rgb(0 0 0 / .34), 0 1px 2px rgb(0 0 0 / .24);
+  --oc-lift: 0 8px 24px rgb(0 0 0 / .32), 0 1px 2px rgb(0 0 0 / .22);
 }
 .oc-desktop { --oc-rail: var(--sidebar-w); --oc-bar: 52px; }
 .oc-desktop[data-compact=true] { --oc-rail: 56px; }
@@ -35,15 +35,15 @@
 .oc-new-task-cta {
   border-radius: 10px;
   min-height: 34px;
-  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 28%, transparent);
+  box-shadow: 0 1px 3px rgb(17 17 17 / .12);
 }
 .oc-new-task-cta:hover:not(:disabled) {
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 36%, transparent);
+  box-shadow: 0 2px 6px rgb(17 17 17 / .16);
 }
 .oc-approval-inbox {
   border-radius: 10px;
   padding: 9px 10px;
-  background: var(--amber-bg);
+  background: var(--oc-warm);
   border: 1px solid var(--amber-border);
 }
 .oc-approval-inbox-head {
@@ -57,10 +57,10 @@
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--amber);
+  background: var(--blue);
   color: #ffffff;
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -76,7 +76,7 @@
   color: var(--text-primary);
 }
 .oc-approval-inbox-item:hover {
-  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
 }
 .oc-destinations { display: grid; gap: 3px; }
 .gc-app-rail .oc-destinations { padding-bottom: 12px; border-bottom: 1px solid var(--border); }
@@ -219,9 +219,8 @@
   color: var(--text-primary);
 }
 .oc-recipe-head strong { font-weight: 600; }
-.oc-recipe-card[data-tone="coral"] .oc-recipe-head svg { color: var(--oc-coral); }
-.oc-recipe-card[data-tone="info"] .oc-recipe-head svg { color: var(--blue); }
-.oc-recipe-card[data-tone="success"] .oc-recipe-head svg { color: var(--green); }
+.oc-recipe-head svg { color: var(--text-secondary); transition: color .14s; }
+.oc-recipe-card:hover:not(:disabled) .oc-recipe-head svg { color: var(--blue); }
 .oc-recipe-desc {
   font-size: 11.5px;
   line-height: 1.5;
@@ -246,8 +245,8 @@
 }
 .oc-composer:hover, .oc-message-box:hover { border-color: color-mix(in srgb, var(--text-tertiary) 72%, var(--border-strong)); }
 .oc-composer:focus-within, .oc-message-box:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 56%, var(--border-strong));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent), var(--oc-lift);
+  border-color: color-mix(in srgb, var(--blue) 52%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 11%, transparent), var(--oc-lift);
 }
 .oc-composer-tools { gap: 7px; margin-top: 12px; min-height: 36px; }
 .oc-composer-tools > button:last-child { width: 34px; height: 34px; margin-left: auto; border-radius: 10px; }
@@ -314,7 +313,8 @@
 .oc-progress { padding: 16px; border: 1px solid var(--border); background: var(--bg-main); border-radius: 15px; }
 .oc-segments { display: flex; gap: 3px; margin-block: 14px; height: 5px; border-radius: 3px; overflow: hidden; }
 .oc-segments i { flex: 1; border-radius: inherit; background: var(--bg-active); }
-.oc-segments i[data-done=true] { background: var(--oc-coral); }
+.oc-segments i[data-done=true] { background: var(--blue); }
+.oc-segments i[data-running=true] { background: color-mix(in srgb, var(--blue) 52%, transparent); }
 .oc-summary-changes { padding: 20px 0; border-block: 1px solid var(--border); }
 .oc-summary-changes button:last-child { min-height: 38px; background: var(--bg-main); border: 1px solid var(--border-strong); }
 #right-tools-dock { border-left: 1px solid var(--border); }
@@ -406,7 +406,7 @@
 
 .oc-login { display: grid; grid-template-columns: 46fr 54fr; }
 .oc-welcome, .oc-login-scroll { display: flex; flex-direction: column; align-items: center; min-width: 0; }
-.oc-welcome { background: #fff3df; color: #23262f; justify-content: center; position: relative; padding: 0 8% 9vh; }
+.oc-welcome { background: #f7f7f8; color: #111111; justify-content: center; position: relative; padding: 0 8% 9vh; border-right: 1px solid var(--border); }
 .oc-welcome .oc-wordmark { width: clamp(188px, 19vw, 264px); }
 .oc-welcome p { font-size: 20px; color: #696d74; margin: 26px 0 20px; }
 .oc-welcome > div { display: flex; gap: 3%; margin-top: 11vh; width: min(500px,100%); }
@@ -495,10 +495,10 @@
   align-items: center; text-align: left; width: 100%; padding: 10px 6px; }
 .oc-interval:hover { background: var(--bg-subtle); }
 .oc-track { background: repeating-linear-gradient(90deg, var(--border) 0 1px, transparent 1px 25%); padding-block: 9px; }
-.oc-track i { display: block; min-width: 1px; height: 14px; border-radius: 4px; color: #558bec;
+.oc-track i { display: block; min-width: 1px; height: 14px; border-radius: 4px; color: var(--blue);
   background: repeating-linear-gradient(90deg, currentColor 0 2px, transparent 2px 5px) center / 100% 8px no-repeat,
-    color-mix(in srgb, currentColor 16%, transparent); }
-.oc-interval:nth-child(even) i { color: #9984ed; }
+    color-mix(in srgb, currentColor 14%, transparent); }
+.oc-interval:nth-child(even) i { color: color-mix(in srgb, var(--blue) 74%, var(--bg-main)); }
 @container thread (width < 530px) {
   .oc-interval { grid-template-columns: minmax(0,1fr) 72px; gap: 4px; }
   .oc-track { grid-area: 2 / 1 / auto / -1; padding: 0; }

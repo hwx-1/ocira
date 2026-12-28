@@ -6,8 +6,8 @@ import type { DaemonRuntime } from "./daemon-runtime.js";
 export class GroupEvents {
   constructor(private readonly services: Pick<DaemonRuntime, "events" | "groups">) {}
 
-  /** 群聊派发的任务 -> 归属群与机器人（任务事件聚合进群消息流的事实来源） */
-  groupTasks = new Map<string, { groupId: string; botId: string }>();
+  /** 群聊派发的任务 -> 归属群、对话与机器人（任务事件聚合进群消息流的事实来源） */
+  groupTasks = new Map<string, { groupId: string; threadId?: string | null; botId: string }>();
   groupTaskStartedNodes = new Map<string, Set<string>>();
 
   /**
@@ -19,17 +19,17 @@ export class GroupEvents {
     if (!gt) {
       const task = daemonDb.getTask(taskId);
       if (!task?.groupId || !task.botId) return;
-      gt = { groupId: task.groupId, botId: task.botId };
+      gt = { groupId: task.groupId, threadId: task.groupThreadId, botId: task.botId };
       this.groupTasks.set(taskId, gt);
     }
-    const { groupId, botId } = gt;
+    const { groupId, threadId, botId } = gt;
     if (!daemonDb.getGroup(groupId)) {
       this.groupTasks.delete(taskId);
       return;
     }
     const post = (kind: "progress" | "result" | "approval", content: string, meta?: Record<string, unknown>) => {
-      const message = daemonDb.appendGroupMessage({ groupId, sender: "bot", botId, kind, content, taskId, meta: meta ?? null });
-      this.services.events.emit({ type: "group.message", groupId, message });
+      const message = daemonDb.appendGroupMessage({ groupId, threadId, sender: "bot", botId, kind, content, taskId, meta: meta ?? null });
+      this.services.events.emit({ type: "group.message", groupId, threadId: message.threadId, message });
     };
     const setStatus = (status: GroupMemberState) => this.services.events.emit({ type: "group.member_status", groupId, botId, taskId, status });
     const type = String(event.type);

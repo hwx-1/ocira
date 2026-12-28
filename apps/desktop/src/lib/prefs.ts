@@ -9,7 +9,7 @@ import { applyWindowChrome } from "./window-chrome";
 
 export type ThemePref = "system" | "light" | "dark";
 export type ThemeMode = Exclude<ThemePref, "system">;
-export type AccentPref = "coral" | "ink" | "blue" | "green" | "purple";
+export type AccentPref = "ink" | "blue" | "green" | "purple";
 export type FontSizePref = "s" | "m" | "l";
 export type LanguagePref = "system" | "zh" | "en";
 export type SendShortcut = "enter" | "modEnterMultiline" | "modEnter";
@@ -76,10 +76,10 @@ export interface DesktopPrefs extends ThemePalette {
 }
 
 export const DEFAULT_PREFS: DesktopPrefs = {
-  theme: "system",
+  theme: "light",
   lightPalette: {},
   darkPalette: {},
-  accent: "coral",
+  accent: "ink",
   fontSize: "m",
   accentColor: "",
   foreground: "",
@@ -167,7 +167,7 @@ function parseThemePalette(value: unknown): Partial<ThemePalette> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
   const input = value as Record<string, unknown>;
   const patch: Partial<ThemePalette> = {};
-  if (input.accent === "coral" || input.accent === "ink" || input.accent === "blue" || input.accent === "green" || input.accent === "purple") patch.accent = input.accent;
+  if (input.accent === "ink" || input.accent === "blue" || input.accent === "green" || input.accent === "purple") patch.accent = input.accent;
   for (const key of ["accentColor", "background", "sidebarBackground", "foreground"] as const) {
     const parser = key === "background" || key === "sidebarBackground" ? parseBackgroundColor : parseHexColor;
     const parsed = parser(input[key]);

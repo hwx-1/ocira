@@ -40,7 +40,7 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 
 function Badge({ count }: { count?: number }) {
   if (!count) return null;
-  return <span className="min-w-4 shrink-0 rounded-full bg-amber-bg px-1 text-center text-[10px] leading-4 font-medium text-amber">{count > 99 ? "99+" : count}</span>;
+  return <span className="min-w-4 shrink-0 rounded-full bg-blue/10 px-1 text-center text-[10px] leading-4 font-medium text-blue">{count > 99 ? "99+" : count}</span>;
 }
 
 const quickTools = ["files", "changes", "terminal", "browser", "git", "worktrees"] as const;

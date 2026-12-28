@@ -19,7 +19,7 @@ export class GroupBoardRpc {
   /** 任务板卡片落群（持久化 + 广播），Bot 认领 / 汇报工具与任务板 RPC 共用 */
   appendGroupBoardMessage(row: BoardMessage) {
     const message = daemonDb.appendGroupMessage({ ...row, kind: "board" });
-    this.services.events.emit({ type: "group.message", groupId: row.groupId, message });
+    this.services.events.emit({ type: "group.message", groupId: row.groupId, threadId: message.threadId, message });
     // 任务板自动认领的两个触发点：
     // ① 新任务发布（用户 group.board.create / Bot group.publishTask）→ 唤醒空闲 Bot 认领，任务不再滞留 open；
     // ② 条目结算（completed / failed）→ 认领者即将空闲，接续评估剩余的待认领任务。
@@ -39,7 +39,7 @@ export class GroupBoardRpc {
       instruction: row.instruction,
       publisher: row.publisher,
       status: row.status,
-      planSourceId: row.planSourceId, dependencyIds: row.dependencyIds,
+      planSourceId: row.planSourceId, planThreadId: row.planThreadId, dependencyIds: row.dependencyIds,
       prerequisiteId: row.prerequisiteId,
       assigneeBotId: row.assigneeBotId,
       claimedByBotId: row.claimedByBotId,
@@ -87,9 +87,12 @@ export class GroupBoardRpc {
       const created = daemonDb.db.transaction(() => items.map(item => daemonDb.createGroupBoardTask({
         ...item, id: `bt_${randomUUID().slice(0, 8)}`, groupId, publisher: "user"
       })))();
+      const threadId = typeof params.threadId === "string" && params.threadId.trim()
+        ? daemonDb.resolveGroupThreadId(groupId, params.threadId) : undefined;
       for (const task of created) {
         this.appendGroupBoardMessage({
           groupId,
+          threadId,
           sender: "system",
           botId: null,
           content: `发布了任务：${task.title}`,
@@ -108,8 +111,11 @@ export class GroupBoardRpc {
       const note = typeof params.note === "string" && params.note.trim() ? params.note.trim().slice(0, 2000) : null;
       const reviewed = daemonDb.reviewGroupBoardTask(boardTaskId, decision, note);
       if (!reviewed) throw new Error("当前任务状态不支持审批操作");
+      const threadId = (reviewed.taskId ? daemonDb.getTask(reviewed.taskId)?.groupThreadId : undefined)
+        ?? reviewed.planThreadId ?? undefined;
       this.appendGroupBoardMessage({
         groupId: reviewed.groupId,
+        threadId,
         sender: "system",
         botId: reviewed.claimedByBotId ?? reviewed.assigneeBotId ?? null,
         content: decision === "approved"
@@ -146,8 +152,11 @@ export class GroupBoardRpc {
       if (!existing) throw new Error("任务不存在");
       const cancelled = daemonDb.finishGroupBoardTask(boardTaskId, "cancelled", null, "用户取消");
       if (cancelled) {
+        const threadId = (cancelled.taskId ? daemonDb.getTask(cancelled.taskId)?.groupThreadId : undefined)
+          ?? cancelled.planThreadId ?? undefined;
         this.appendGroupBoardMessage({
           groupId: cancelled.groupId,
+          threadId,
           sender: "system",
           botId: null,
           content: `任务已取消：${cancelled.title}`,
@@ -155,8 +164,9 @@ export class GroupBoardRpc {
           meta: { boardTaskId: cancelled.id, boardAction: "cancelled", boardTitle: cancelled.title }
         });
         this.emitBoardUpdated(cancelled);
-        if (cancelled.planSourceId && cancelled.planSourceId === daemonDb.currentGroupPlan(existing.groupId)?.sourceId) {
-          this.services.autoDispatch.coordinator.control(existing.groupId, "cancel");
+        const plan = cancelled.planSourceId ? daemonDb.getGroupPlanBySource(existing.groupId, cancelled.planSourceId) : undefined;
+        if (plan && cancelled.planSourceId === daemonDb.currentGroupPlan(existing.groupId, plan.threadId)?.sourceId) {
+          this.services.autoDispatch.coordinator.control(existing.groupId, "cancel", plan.threadId);
         }
       }
       reply({ cancelled: Boolean(cancelled), task: cancelled ? this.boardTaskView(cancelled) : null });

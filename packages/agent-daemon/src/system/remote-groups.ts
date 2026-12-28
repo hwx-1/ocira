@@ -1,6 +1,6 @@
 import path from "node:path";
-import { groupGrants, resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
-import { daemonDb, type GroupRow } from "../db/sqlite.js";
+import { defaultGroupThreadId, groupGrants, resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
+import { daemonDb, groupProjectPaths, type GroupRow } from "../db/sqlite.js";
 import type { DecisionGateRow } from "../db/groups/decisions.js";
 import type { GroupMessageRow } from "../db/groups/messages.js";
 import type { RemotePolicy } from "./remote-policy.js";
@@ -18,7 +18,7 @@ export class RemoteGroups {
   }
 
   visible(group?: GroupRow) {
-    if (!this.grants.read || !group || this.policy.workspaceDenial(group.project_path)) return false;
+    if (!this.grants.read || !group || groupProjectPaths(group).some((p) => this.policy.workspaceDenial(p))) return false;
     return daemonDb.listGroupMembers(group.id).every(id => {
       const bot = daemonDb.getBot(id);
       return bot && (!bot.project_path || !this.policy.workspaceDenial(bot.project_path));
@@ -112,11 +112,16 @@ export class RemoteGroups {
         type !== "group.gate.updated") return;
     if (!this.visible(daemonDb.getGroup(groupId))) return;
     if (type === "group.message" && event.message) {
-      const message = this.message(groupId, event.message as GroupMessageRow);
+      const raw = event.message as GroupMessageRow;
+      if (raw.threadId && raw.threadId !== defaultGroupThreadId(groupId)) return;
+      const message = this.message(groupId, raw);
       if (message) return { type, groupId, message };
     }
     if (type === "group.messagesChanged" && Array.isArray(event.messages)) {
-      return { type, groupId, messages: this.messages(groupId, event.messages) };
+      const defaultId = defaultGroupThreadId(groupId);
+      const scoped = (event.messages as GroupMessageRow[]).filter(m => !m.threadId || m.threadId === defaultId);
+      if (!scoped.length) return;
+      return { type, groupId, messages: this.messages(groupId, scoped) };
     }
     if (type === "group.member_status" && typeof event.botId === "string" && this.member(groupId, event.botId) &&
         this.task(groupId, event.taskId as string | null)) {

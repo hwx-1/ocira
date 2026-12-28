@@ -157,6 +157,10 @@ export function migrateTaskExecution(db: Database.Database) {
         ALTER TABLE tasks ADD COLUMN bot_id TEXT;
       `);
   }
+  if (!taskCols.some((c) => c.name === "group_thread_id")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN group_thread_id TEXT");
+  }
+  db.exec("UPDATE tasks SET group_thread_id = 'gth_' || group_id WHERE group_id IS NOT NULL AND group_thread_id IS NULL");
 }
 
 export function migrateTaskArchive(db: Database.Database) {

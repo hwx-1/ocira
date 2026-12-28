@@ -12,7 +12,7 @@ export function visibleTaskTitle(db: Database.Database, id: string, title: strin
 }
 
 export const TASK_SELECT =
-  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, lease_token as leaseToken, lease_expires_at as leaseExpiresAt, lease_epoch as leaseEpoch, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt, MAX(created_at, COALESCE((SELECT created_at FROM task_transcript WHERE task_id = tasks.id AND content <> '' ORDER BY created_at DESC LIMIT 1), created_at)) as lastConversationAt FROM tasks";
+  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, lease_token as leaseToken, lease_expires_at as leaseExpiresAt, lease_epoch as leaseEpoch, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, group_thread_id as groupThreadId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt, MAX(created_at, COALESCE((SELECT created_at FROM task_transcript WHERE task_id = tasks.id AND content <> '' ORDER BY created_at DESC LIMIT 1), created_at)) as lastConversationAt FROM tasks";
 
 export interface TaskRow {
   id: string;
@@ -40,6 +40,7 @@ export interface TaskRow {
   /** 附加根 JSON 数组字符串（null = 单根） */
   extraRootsJson: string | null;
   groupId: string | null;
+  groupThreadId?: string | null;
   botId: string | null;
   /** 归属 worker（null = 普通任务） */
   workerId: string | null;

@@ -23,7 +23,9 @@ interface WorkerLaunch {
   agent?: string | null;
   botId?: string | null;
   groupId?: string | null;
+  groupThreadId?: string | null;
   projectPath: string;
+  extraRoots?: string[];
   prompt: string;
   effectivePrompt: string;
   skillPrompt?: string;
@@ -98,6 +100,7 @@ export class WorkerTasks {
         id: taskId,
         prompt: params.prompt,
         workspacePath: params.projectPath,
+        extraRoots: params.extraRoots,
         isolation,
         worktreePath: worktree.worktreePath ?? undefined,
         branchName: worktree.branch ?? undefined,
@@ -105,6 +108,7 @@ export class WorkerTasks {
         worktreeState: worktree.worktreePath ? "active" : undefined,
         expertId: params.expertId,
         groupId: params.groupId ?? undefined,
+        groupThreadId: params.groupThreadId ?? undefined,
         botId: params.botId ?? undefined,
         workerId,
         attachmentIds: params.attachmentIds,
@@ -147,7 +151,9 @@ export class WorkerTasks {
     };
     const instruction = daemonDb.transaction(prepareWorker);
     this.host.workerCurrentInstruction.set(workerId, instruction.id);
-    if (params.groupId && params.botId) this.host.groupTasks.set(taskId, { groupId: params.groupId, botId: params.botId });
+    if (params.groupId && params.botId) {
+      this.host.groupTasks.set(taskId, { groupId: params.groupId, threadId: params.groupThreadId, botId: params.botId });
+    }
     if (worktree.worktreePath) {
       this.host.broadcast({
         type: "worktree.created",
@@ -161,7 +167,7 @@ export class WorkerTasks {
     this.host.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
     // Group workers use the same model/IO backpressure as other tasks.
     const status = this.tasks.lifecycle.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath,
-      params.expertId, params.modelSelection, 1, params.attachmentIds ?? [], [], { workspaceOwner: desktopOwner });
+      params.expertId, params.modelSelection, 1, params.attachmentIds ?? [], params.extraRoots ?? [], { workspaceOwner: desktopOwner });
     this.host.emitWorkerStatus(workerId);
     return { workerId, taskId, status };
   }

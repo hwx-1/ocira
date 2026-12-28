@@ -4,6 +4,7 @@ import type { BotInfo, GroupInfo, GroupShare, GroupSendResult, ProjectActivityIt
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { baseName, relativeTime } from "../lib/workspace-types";
+import { resolveGroupProjectPaths } from "./GroupProjectsDialog";
 
 type Directory = { groups: GroupInfo[]; bots: BotInfo[]; onClose: () => void };
 type Kind = ProjectActivityItem["kind"];
@@ -109,7 +110,7 @@ export function ShareReply({ projectPath, text }: DiscussionDraft) {
 export function GroupShareDialog({ draft, groups, bots, onClose, onSent, onCreate }: Directory & {
   draft: DiscussionDraft; onSent: (groupId: string) => void; onCreate: () => void;
 }) {
-  const available = groups.filter(group => group.projectPath === draft.projectPath);
+  const available = groups.filter(group => resolveGroupProjectPaths(group).includes(draft.projectPath));
   const [groupId, select] = useState(available[0]?.id ?? "");
   const group = available.find(g => g.id === groupId);
   const [text, change] = useState(draft.text);

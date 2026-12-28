@@ -25,6 +25,7 @@ import type {
   BotWebhookSecret,
   BotWebhookStatus,
   GroupInfo,
+  GroupThreadInfo,
   GroupBoardTaskView,
   GroupMemberStatus,
   GroupMessageView,
@@ -40,7 +41,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import type { BotMemoryTopicView, BotReviewDecision, BotPackageBundle, BotSkillView, BotSyncStatus, BotTemplate, CreateBotAutomationInput, CreateBotInput, GroupSendResult, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, type BotMemoryTopicView, type BotReviewDecision, type BotPackageBundle, type BotSkillView, type BotSyncStatus, type BotTemplate, type CreateBotAutomationInput, type CreateBotInput, type GroupSendResult, type ImportBotBundleInput, type UpdateBotAutomationInput, type UpdateBotInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -103,6 +104,7 @@ export function useCollab(enabled: boolean) {
   const [botRuns, setBotRuns] = useState<BotRun[]>([]);
   const [webhookStatus, setWebhookStatus] = useState<BotWebhookStatus | null>(null);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
+  const [threads, setThreads] = useState<Record<string, GroupThreadInfo[]>>({});
   const [streams] = useState(createGroupStreamStore);
   const { updateChats: setStreamingMessages, updateTasks: setGroupTaskStreams } = streams;
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
@@ -115,6 +117,7 @@ export function useCollab(enabled: boolean) {
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   const loadedRef = useRef<Set<string>>(new Set());
+  const loadedThreadsRef = useRef<Map<string, Set<string>>>(new Map());
   /** 转录游标（事件驱动的增量拉取要读到最新值，不能依赖闭包里的 state） */
   const cursorRef = useRef<Record<string, number>>({});
   const openWorkerRef = useRef<string | null>(null);
@@ -208,12 +211,39 @@ export function useCollab(enabled: boolean) {
   const refreshGroups = useCallback(async () => {
     const list = await daemonRpc.request<GroupInfo[]>("group.list");
     setGroups(list);
+    setThreads((prev) => {
+      const next: Record<string, GroupThreadInfo[]> = {};
+      for (const g of list) {
+        if (Array.isArray(g.threads) && g.threads.length > 0) {
+          next[g.id] = g.threads;
+        } else if (prev[g.id]) {
+          next[g.id] = prev[g.id];
+        } else {
+          next[g.id] = [{
+            id: g.defaultThreadId ?? defaultGroupThreadId(g.id),
+            groupId: g.id,
+            title: "主对话",
+            isDefault: true,
+            messageCount: 0,
+            createdAt: g.createdAt,
+            updatedAt: g.updatedAt
+          }];
+        }
+      }
+      return next;
+    });
     // 群被删除后清理本地缓存
     const alive = new Set(list.map((g) => g.id));
     for (const id of [...loadedRef.current]) {
       if (!alive.has(id)) {
         loadedRef.current.delete(id);
+        const tids = loadedThreadsRef.current.get(id);
+        if (tids) {
+          for (const tid of tids) streams.forget(tid);
+          loadedThreadsRef.current.delete(id);
+        }
         streams.forget(id);
+        streams.forget(defaultGroupThreadId(id));
         setStatuses((prev) => {
           const next = { ...prev };
           delete next[id];
@@ -228,6 +258,13 @@ export function useCollab(enabled: boolean) {
     }
   }, [streams]);
 
+  const refreshGroupThreads = useCallback(async (groupId: string) => {
+    const list = await daemonRpc.request<GroupThreadInfo[]>("group.thread.list", { groupId });
+    setThreads((prev) => ({ ...prev, [groupId]: list }));
+    setGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, threads: list } : g)));
+    return list;
+  }, []);
+
   const refreshWorkers = useCallback(async (groupId?: string) => {
     const list = await daemonRpc.request<WorkerInfo[]>(
       "worker.list",
@@ -236,36 +273,57 @@ export function useCollab(enabled: boolean) {
     setWorkers(list);
   }, []);
 
-  const acceptGroupMessages = useCallback((groupId: string, incoming: GroupMessageView[]) => {
+  const acceptGroupMessages = useCallback((groupId: string, incoming: GroupMessageView[], explicitThreadId?: string) => {
     if (!incoming.length || !loadedRef.current.has(groupId)) return;
-    streams.accept(groupId, incoming);
-    const receipts = new Set(incoming.map(terminalDiscussionKey).filter((key) => key !== undefined));
-    if (!receipts.size) return;
-    const settled = settledDiscussionRef.current;
-    for (const receipt of receipts) settled.add(JSON.stringify([groupId, receipt]));
-    // Bound the reconnect buffer; only recent turns can still have frames in flight.
-    if (settled.size > 1024) settledDiscussionRef.current = new Set([...settled].slice(-1024));
-    for (const [key, queued] of pendingGroupChatRef.current) {
-      const receiptKey = discussionReceiptKey(queued.botId, queued.replyToId);
-      if (queued.groupId === groupId && receiptKey !== undefined && receipts.has(receiptKey)) {
-        pendingGroupChatRef.current.delete(key);
+    const byThread = new Map<string, GroupMessageView[]>();
+    for (const msg of incoming) {
+      const tid = msg.threadId ?? explicitThreadId ?? defaultGroupThreadId(groupId);
+      const bucket = byThread.get(tid) ?? [];
+      bucket.push(msg.threadId ? msg : { ...msg, threadId: tid });
+      byThread.set(tid, bucket);
+    }
+    const loadedSet = loadedThreadsRef.current.get(groupId);
+    for (const [tid, list] of byThread) {
+      if (loadedSet && !loadedSet.has(tid) && tid !== explicitThreadId) continue;
+      streams.accept(tid, list);
+      const receipts = new Set(list.map(terminalDiscussionKey).filter((key) => key !== undefined));
+      if (!receipts.size) continue;
+      const settled = settledDiscussionRef.current;
+      for (const receipt of receipts) settled.add(JSON.stringify([tid, receipt]));
+      // Bound the reconnect buffer; only recent turns can still have frames in flight.
+      if (settled.size > 1024) settledDiscussionRef.current = new Set([...settled].slice(-1024));
+      for (const [key, queued] of pendingGroupChatRef.current) {
+        const receiptKey = discussionReceiptKey(queued.botId, queued.replyToId);
+        if (queued.groupId === tid && receiptKey !== undefined && receipts.has(receiptKey)) {
+          pendingGroupChatRef.current.delete(key);
+        }
       }
     }
   }, [streams]);
 
-  const refreshGroupMessages = useCallback(async (groupId: string) => {
-    const result = await daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages",
-      { groupId, limit: 300, includeActiveReplies: true });
-    if (result.groupId === groupId) acceptGroupMessages(groupId, result.messages);
+  const refreshGroupMessages = useCallback(async (groupId: string, threadId?: string) => {
+    const resolvedThreadId = threadId || defaultGroupThreadId(groupId);
+    let set = loadedThreadsRef.current.get(groupId);
+    if (!set) {
+      set = new Set();
+      loadedThreadsRef.current.set(groupId, set);
+    }
+    set.add(resolvedThreadId);
+    const result = await daemonRpc.request<{ groupId: string; threadId?: string; messages: GroupMessageView[] }>("group.messages",
+      { groupId, threadId: resolvedThreadId, limit: 300, includeActiveReplies: true });
+    const actualThreadId = result.threadId ?? resolvedThreadId;
+    set.add(actualThreadId);
+    if (result.groupId === groupId) acceptGroupMessages(groupId, result.messages, actualThreadId);
     return result.messages;
   }, [acceptGroupMessages]);
 
   /** Opening starts live collection before the history RPC completes; neither response can erase the other. */
-  const openGroup = useCallback(async (groupId: string) => {
+  const openGroup = useCallback(async (groupId: string, threadId?: string) => {
     loadedRef.current.add(groupId);
     const requestedAt = Date.now();
     await Promise.all([
-      refreshGroupMessages(groupId),
+      refreshGroupThreads(groupId).catch(() => undefined),
+      refreshGroupMessages(groupId, threadId),
       daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId }).then((members) => {
         if (loadedRef.current.has(groupId)) setStatuses((prev) => ({
           ...prev, [groupId]: reconcileGroupMembers(prev[groupId], members, requestedAt)
@@ -280,7 +338,15 @@ export function useCollab(enabled: boolean) {
         }));
       }).catch(() => undefined)
     ]);
-  }, [refreshGroupMessages]);
+  }, [refreshGroupMessages, refreshGroupThreads]);
+
+  const openGroupThread = useCallback(async (groupId: string, threadId: string) => {
+    if (!loadedRef.current.has(groupId)) {
+      await openGroup(groupId, threadId);
+      return;
+    }
+    await refreshGroupMessages(groupId, threadId);
+  }, [openGroup, refreshGroupMessages]);
 
   const refreshStatuses = useCallback(async (groupId: string) => {
     const requestedAt = Date.now();
@@ -518,14 +584,51 @@ export function useCollab(enabled: boolean) {
       void refreshGroups().catch(() => undefined);
       void refreshWorkers().catch(() => undefined);
       void refreshRuns().catch(() => undefined);
-      for (const id of loadedRef.current) void openGroup(id).catch(() => undefined);
+      for (const id of loadedRef.current) {
+        const tids = loadedThreadsRef.current.get(id);
+        const firstTid = tids ? [...tids][0] : undefined;
+        void openGroup(id, firstTid).catch(() => undefined);
+        if (tids && tids.size > 1) {
+          for (const tid of [...tids].slice(1)) void refreshGroupMessages(id, tid).catch(() => undefined);
+        }
+      }
     };
     const unsubState = daemonRpc.onState((state) => {
       if (state === "open") syncOnOpen();
     });
     // Both final frames and group.message can carry the same persisted message ID.
-    const acceptMessage = (groupId: string, message?: GroupMessageView) => {
-      if (message?.groupId === groupId && Number.isSafeInteger(message.id)) acceptGroupMessages(groupId, [message]);
+    const acceptMessage = (groupId: string, message?: GroupMessageView, eventThreadId?: string) => {
+      if (message?.groupId === groupId && Number.isSafeInteger(message.id)) {
+        const tid = message.threadId ?? eventThreadId ?? defaultGroupThreadId(groupId);
+        acceptGroupMessages(groupId, [message], tid);
+        // 实时刷新左侧对话预览与最近活跃时间，避免多余 RPC 往返
+        if (message.kind === "text" || message.kind === "result" || message.kind === "gate" || message.kind === "collab") {
+          const previewText = (message.kind === "result" && typeof message.meta?.result === "string"
+            ? message.meta.result : message.content).replace(/\s+/g, " ").trim().slice(0, 120);
+          setThreads((prev) => {
+            const list = prev[groupId];
+            if (!list) return prev;
+            const exists = list.some((t) => t.id === tid);
+            if (!exists) return prev;
+            return {
+              ...prev,
+              [groupId]: list
+                .map((t) =>
+                  t.id === tid
+                    ? {
+                        ...t,
+                        updatedAt: Math.max(t.updatedAt, message.createdAt),
+                        lastMessageAt: Math.max(t.lastMessageAt ?? 0, message.createdAt),
+                        ...(previewText ? { lastMessagePreview: previewText } : {}),
+                        messageCount: t.messageCount + 1
+                      }
+                    : t
+                )
+                .sort((a, b) => b.updatedAt - a.updatedAt)
+            };
+          });
+        }
+      }
     };
     const unsubEvent = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
@@ -565,23 +668,29 @@ export function useCollab(enabled: boolean) {
         if (loadedRef.current.has(groupId)) void refreshStatuses(groupId).catch(() => undefined);
         return;
       }
+      if (type === "group.thread.updated") {
+        const groupId = String(ev.groupId ?? "");
+        if (groupId) void refreshGroupThreads(groupId).catch(() => undefined);
+        return;
+      }
       if (type === "group.chat_stream") {
         const groupId = String(ev.groupId ?? "");
+        const threadId = (typeof ev.threadId === "string" && ev.threadId) || defaultGroupThreadId(groupId);
         const botId = String(ev.botId ?? "");
         const streamId = String(ev.streamId ?? "");
         const phase = String(ev.phase ?? "");
         const modelId = typeof ev.modelId === "string" && ev.modelId ? ev.modelId : undefined;
         const replyToId = typeof ev.replyToId === "number" ? ev.replyToId : undefined;
         if (!groupId || !streamId) return;
-        if (phase === "done" || phase === "error") acceptMessage(groupId, ev.message as GroupMessageView | undefined);
+        if (phase === "done" || phase === "error") acceptMessage(groupId, ev.message as GroupMessageView | undefined, threadId);
         const receipt = discussionReceiptKey(botId, replyToId);
         if (phase !== "done" && phase !== "error" && receipt !== undefined &&
-          settledDiscussionRef.current.has(JSON.stringify([groupId, receipt]))) return;
+          settledDiscussionRef.current.has(JSON.stringify([threadId, receipt]))) return;
         const delta = typeof ev.delta === "string" ? ev.delta : undefined;
         queueGroupChatStream(
           pendingGroupChatRef.current,
           {
-            groupId,
+            groupId: threadId,
             streamId,
             botId,
             phase,
@@ -596,7 +705,7 @@ export function useCollab(enabled: boolean) {
           Date.now()
         );
         // 首段正文直接显示；高频增量才合批，其余阶段变化不再逐字追赶。
-        scheduleGroupStreamFlush(shouldFlushDiscussion(startedReplies, groupId, streamId, phase, delta));
+        scheduleGroupStreamFlush(shouldFlushDiscussion(startedReplies, threadId, streamId, phase, delta));
         return;
       }
       if (type === "dag.plan_created") {
@@ -685,8 +794,9 @@ export function useCollab(enabled: boolean) {
       }
       if (type === "group.messagesChanged") {
         const groupId = String(ev.groupId ?? "");
+        const threadId = typeof ev.threadId === "string" && ev.threadId ? ev.threadId : undefined;
         if (groupId && Array.isArray(ev.messages)) {
-          acceptGroupMessages(groupId, (ev.messages as GroupMessageView[]).filter(m => m.groupId === groupId));
+          acceptGroupMessages(groupId, (ev.messages as GroupMessageView[]).filter(m => m.groupId === groupId), threadId);
           void refreshStatuses(groupId).catch(() => undefined);
           void refreshGroups().catch(() => undefined);
         }
@@ -694,8 +804,9 @@ export function useCollab(enabled: boolean) {
       }
       if (type === "group.message") {
         const groupId = String(ev.groupId ?? "");
+        const threadId = typeof ev.threadId === "string" && ev.threadId ? ev.threadId : undefined;
         const msg = ev.message as GroupMessageView | undefined;
-        acceptMessage(groupId, msg);
+        acceptMessage(groupId, msg, threadId);
         // 兜底同步：结果消息落群时，若对应成员状态仍停留在 running/queued，立即收敛为终态，避免底部「正在处理请求…」残留。
         if (msg && msg.kind === "result" && msg.botId && msg.taskId) {
           const terminal = typeof msg.meta?.status === "string" ? (msg.meta.status as GroupMemberStatus["status"]) : "completed";
@@ -799,7 +910,7 @@ export function useCollab(enabled: boolean) {
         streamFlushTimerRef.current = null;
       }
     };
-  }, [enabled, streams, setStreamingMessages, setGroupTaskStreams, refreshBots, refreshBotSync, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
+  }, [enabled, streams, setStreamingMessages, setGroupTaskStreams, refreshBots, refreshBotSync, refreshAutomations, refreshBotRuns, refreshGroups, refreshGroupThreads, refreshGroupMessages, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
 
   // ---------- 机器人 ----------
 
@@ -899,9 +1010,72 @@ export function useCollab(enabled: boolean) {
 
   // ---------- 群聊 ----------
 
-  const createGroup = useCallback(async (params: { name: string; projectPath: string; isolation?: "local" | "worktree"; memberIds?: string[] }) => {
+  const createGroup = useCallback(async (params: {
+    name: string;
+    projectPath: string;
+    projectPaths?: string[];
+    isolation?: "local" | "worktree";
+    memberIds?: string[];
+  }) => {
     const group = await daemonRpc.request<GroupInfo>("group.create", params);
     setGroups((prev) => [...prev.filter((g) => g.id !== group.id), group]);
+    if (Array.isArray(group.threads) && group.threads.length > 0) {
+      setThreads((prev) => ({ ...prev, [group.id]: group.threads! }));
+    }
+    return group;
+  }, []);
+
+  const createGroupThread = useCallback(async (groupId: string, title?: string) => {
+    const thread = await daemonRpc.request<GroupThreadInfo>("group.thread.create", { groupId, ...(title ? { title } : {}) });
+    let set = loadedThreadsRef.current.get(groupId);
+    if (!set) {
+      set = new Set();
+      loadedThreadsRef.current.set(groupId, set);
+    }
+    set.add(thread.id);
+    setThreads((prev) => {
+      const existing = prev[groupId] ?? [];
+      return {
+        ...prev,
+        [groupId]: [thread, ...existing.filter((t) => t.id !== thread.id)]
+      };
+    });
+    return thread;
+  }, []);
+
+  const renameGroupThread = useCallback(async (groupId: string, threadId: string, title: string) => {
+    const res = await daemonRpc.request<{ renamed: boolean; thread: GroupThreadInfo }>("group.thread.rename", {
+      groupId,
+      threadId,
+      title
+    });
+    setThreads((prev) => ({
+      ...prev,
+      [groupId]: (prev[groupId] ?? []).map((t) => (t.id === threadId ? res.thread : t))
+    }));
+    return res.thread;
+  }, []);
+
+  const deleteGroupThread = useCallback(async (groupId: string, threadId: string) => {
+    const res = await daemonRpc.request<{ deleted: boolean }>("group.thread.delete", { groupId, threadId });
+    if (res.deleted) {
+      loadedThreadsRef.current.get(groupId)?.delete(threadId);
+      streams.forget(threadId);
+      setThreads((prev) => ({
+        ...prev,
+        [groupId]: (prev[groupId] ?? []).filter((t) => t.id !== threadId)
+      }));
+    }
+    return res.deleted;
+  }, [streams]);
+
+  const updateGroupProjects = useCallback(async (groupId: string, projectPaths: string[]) => {
+    const group = await daemonRpc.request<GroupInfo>("group.updateProjects", {
+      groupId,
+      projectPath: projectPaths[0],
+      projectPaths
+    });
+    setGroups((prev) => prev.map((g) => (g.id === groupId ? group : g)));
     return group;
   }, []);
 
@@ -913,8 +1087,19 @@ export function useCollab(enabled: boolean) {
   const deleteGroup = useCallback(async (groupId: string) => {
     await daemonRpc.request("group.delete", { groupId });
     loadedRef.current.delete(groupId);
+    const tids = loadedThreadsRef.current.get(groupId);
+    if (tids) {
+      for (const tid of tids) streams.forget(tid);
+      loadedThreadsRef.current.delete(groupId);
+    }
     setGroups((prev) => prev.filter((g) => g.id !== groupId));
+    setThreads((prev) => {
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
     streams.forget(groupId);
+    streams.forget(defaultGroupThreadId(groupId));
     setStatuses((prev) => {
       const next = { ...prev };
       delete next[groupId];
@@ -940,6 +1125,7 @@ export function useCollab(enabled: boolean) {
       groupId: string,
       content: string,
       options?: {
+        threadId?: string;
         mode?: "chat" | "task" | "board";
         replyToId?: number;
         skillIds?: string[];
@@ -950,6 +1136,7 @@ export function useCollab(enabled: boolean) {
     ) => {
       const result = await daemonRpc.request<GroupSendResult>("group.send", {
         groupId,
+        ...(options?.threadId ? { threadId: options.threadId } : {}),
         content,
         mode: options?.mode ?? "task",
         requestId: options?.requestId ?? globalThis.crypto.randomUUID(),
@@ -959,8 +1146,9 @@ export function useCollab(enabled: boolean) {
       });
       // A confirmed send is not a failure just because a UI refresh is still pending.
       // Recover a missed push event without sending the work a second time.
-      const received = streams.getState().messages[groupId]?.some(m => m.id === result.messageId);
-      if (!received || result.duplicated || result.dispatchUnknown) void refreshGroupMessages(groupId).catch(() => undefined);
+      const resolvedThreadId = result.threadId ?? options?.threadId ?? defaultGroupThreadId(groupId);
+      const received = streams.getState().messages[resolvedThreadId]?.some(m => m.id === result.messageId);
+      if (!received || result.duplicated || result.dispatchUnknown) void refreshGroupMessages(groupId, resolvedThreadId).catch(() => undefined);
       return result;
     },
     [refreshGroupMessages, streams]
@@ -968,8 +1156,16 @@ export function useCollab(enabled: boolean) {
 
   /** 任务板：发布（可一次多条）/ 取消 / 删除；Bot 侧认领与汇报由 daemon 工具写入 */
   const createBoardTasks = useCallback(
-    async (groupId: string, tasks: { title: string; instruction: string; prerequisiteId?: string; assigneeBotId?: string }[]) => {
-      const result = await daemonRpc.request<{ tasks: GroupBoardTaskView[] }>("group.board.create", { groupId, tasks });
+    async (
+      groupId: string,
+      tasks: { title: string; instruction: string; prerequisiteId?: string; assigneeBotId?: string }[],
+      threadId?: string
+    ) => {
+      const result = await daemonRpc.request<{ tasks: GroupBoardTaskView[] }>("group.board.create", {
+        groupId,
+        ...(threadId ? { threadId } : {}),
+        tasks
+      });
       await refreshBoard(groupId);
       return result.tasks;
     },
@@ -1074,6 +1270,7 @@ export function useCollab(enabled: boolean) {
     retryBotRun,
     reviewBotRun,
     groups,
+    threads,
     streams,
     statuses,
     boardTasks,
@@ -1083,8 +1280,10 @@ export function useCollab(enabled: boolean) {
     workerDetail,
     refreshBots,
     refreshGroups,
+    refreshGroupThreads,
     refreshWorkers,
     openGroup,
+    openGroupThread,
     refreshStatuses,
     refreshBoard,
     openWorker,
@@ -1110,6 +1309,10 @@ export function useCollab(enabled: boolean) {
     updateBot,
     deleteBot,
     createGroup,
+    createGroupThread,
+    renameGroupThread,
+    deleteGroupThread,
+    updateGroupProjects,
     renameGroup,
     deleteGroup,
     addMember,

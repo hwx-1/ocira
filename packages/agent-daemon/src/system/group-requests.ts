@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import type { GroupRequest, RequestKind } from "../db/groups/requests.js";
 import type { DeliveryContract } from "../delivery/contract.js";
+import { findGitIgnoredPaths } from "../sandbox/worktree-transaction.js";
 import { sensitiveMemoryReason } from "../memory/privacy.js";
 import { groupWorkerScope, publicGroupSource } from "./group-handoff.js";
 import type { TaskEvent, TaskOutcome } from "./task-outcomes.js";
@@ -43,6 +44,12 @@ export function createGroupRequest(actor: RequestActor, targetBotId: string, kin
     if (!target?.enabled || target.id === actor.botId || !targetMembership ||
       (target.agent_runner ?? "builtin") !== "builtin") throw new Error("请选择群内已启用的受管成员");
     if (kind === "handoff" && !contract.outputs.length) throw new Error("转交文件工作需要明确的 outputs 相对文件路径。仅咨询请使用 question。");
+    if (kind === "handoff") {
+      const ignored = findGitIgnoredPaths(task.workspacePath, contract.outputs);
+      if (ignored.length) {
+        throw new Error(`以下转交目标被项目 .gitignore 忽略，无法通过任务分支交付：${JSON.stringify(ignored)}。请改用未被忽略的相对路径。`);
+      }
+    }
     if (kind === "question" && contract.outputs.length) throw new Error("只读咨询不能要求文件交付");
     if (sensitiveMemoryReason(JSON.stringify([subject, body, contract]))) throw new Error("协作请求包含疑似凭据");
     const requestKey = createHash("sha256").update(JSON.stringify([actor.attemptId, target.id, kind, subject, body, contract])).digest("hex");
@@ -58,7 +65,7 @@ export function createGroupRequest(actor: RequestActor, targetBotId: string, kin
       sourceAttemptId: actor.attemptId, targetBotId, targetMembership, contract
     });
     const message = db.appendGroupMessage({
-      groupId: actor.groupId, sender: "bot", botId: actor.botId, taskId: task.id, kind: "collab",
+      groupId: actor.groupId, threadId: task.groupThreadId, sender: "bot", botId: actor.botId, taskId: task.id, kind: "collab",
       content: (kind === "handoff" ? "建议转交给 " : "只读咨询 ") + target.name + " · " + subject + "\n" + body.slice(0, 600),
       meta: { collabKind: "mail", mailId: mail.id, mailType: kind, fromBotId: actor.botId, toBotId: target.id, subject }
     });
@@ -132,7 +139,8 @@ function saveReply(r: GroupRequest, body: string) {
   const reply = db.appendMailboxMessage({ workerId: r.targetWorkerId, to: "bot:" + r.sourceBotId,
     type: "reply", subject: "回复 " + mail.subject, body, replyTo: r.mailId, requestId: "reply_" + r.mailId });
   if (!db.recordGroupReply(r.mailId, r.targetTaskId, reply.id)) throw new Error("协作回复已处理");
-  const message = db.appendGroupMessage({ groupId: r.groupId, sender: "bot", botId: r.targetBotId,
+  const threadId = db.getTask(r.targetTaskId)?.groupThreadId ?? db.getTask(r.sourceTaskId)?.groupThreadId;
+  const message = db.appendGroupMessage({ groupId: r.groupId, threadId, sender: "bot", botId: r.targetBotId,
     taskId: r.targetTaskId, kind: "collab", content: "回复 #" + r.mailId + " · " + body.slice(0, 600),
     meta: { collabKind: "mail_reply", mailId: reply.id, replyToMailId: r.mailId,
       fromBotId: r.targetBotId, toBotId: r.sourceBotId, subject: mail.subject } });
@@ -156,8 +164,9 @@ export function settleGroupRequests(task: TaskRow, attemptId: string, status: Ta
   finalAnswer: string | undefined, events: TaskEvent[], continuing: boolean) {
   if (!task.groupId || !task.botId) return;
   const groupId = task.groupId;
+  const threadId = task.groupThreadId;
   const publish = (message: ReturnType<typeof db.appendGroupMessage>) =>
-    events.push({ type: "group.message", groupId, message });
+    events.push({ type: "group.message", groupId, threadId: message.threadId, message });
   for (const r of db.pendingGroupRequests(attemptId)) {
     const sha = !continuing && status === "completed" && r.kind === "handoff" && db.groupRequestCommit(r);
     const target = db.getBot(r.targetBotId);
@@ -165,7 +174,7 @@ export function settleGroupRequests(task: TaskRow, attemptId: string, status: Ta
     if (!sha || !target?.enabled || !sameMembers(r) || !mail || mail.state !== "pending") {
       db.closeGroupRequest(r, "blocked");
       db.markMailboxHandled(r.mailId);
-      publish(db.appendGroupMessage({ groupId, sender: "system", kind: "collab", botId: null, taskId: task.id,
+      publish(db.appendGroupMessage({ groupId, threadId, sender: "system", kind: "collab", botId: null, taskId: task.id,
         content: "协作请求 #" + r.mailId + " 未启动，请核对来源任务的交付版本和接收成员。" }));
       continue;
     }
@@ -178,7 +187,7 @@ export function settleGroupRequests(task: TaskRow, attemptId: string, status: Ta
     const gate = db.createDecisionGate({ id: gateId, groupId, taskId: task.id, botId: r.sourceBotId, sourceAttemptId: attemptId,
       question, options: [{ key: "start", label: "按上述范围启动" }] });
     events.push({ type: "group.gate.updated", groupId, gate });
-    publish(db.appendGroupMessage({ groupId, sender: "system", kind: "gate", botId: r.sourceBotId,
+    publish(db.appendGroupMessage({ groupId, threadId, sender: "system", kind: "gate", botId: r.sourceBotId,
       taskId: task.id, content: question, meta: { gateId, gateQuestion: question,
         gateOptions: gate.options, gateStatus: "pending", mailId: r.mailId, mailType: "handoff", requestText: mail.body } }));
   }

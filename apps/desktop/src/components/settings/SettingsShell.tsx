@@ -258,7 +258,7 @@ export function SettingsShell(props: SettingsShellProps) {
         onMouseDown={event => { if (event.currentTarget === event.target) props.onBack?.(); }}>
         <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={t("settings.title")} data-settings-shell data-full-page={fullPage}
           data-custom-colors={Boolean(palette.foreground || palette.background || palette.sidebarBackground || palette.themeContrast != null) || undefined}
-          data-custom-accent={Boolean(palette.accentColor || palette.accent !== "coral" || prefs[mode === "dark" ? "darkPalette" : "lightPalette"].accent) || undefined}
+          data-custom-accent={Boolean(palette.accentColor || palette.accent !== "ink" || prefs[mode === "dark" ? "darkPalette" : "lightPalette"].accent) || undefined}
           className="oc-dialog-surface oc-settings @container relative flex h-[min(780px,calc(100dvh-2rem))] w-[1080px] max-w-full overflow-hidden"
           onKeyDown={event => {
             if (event.defaultPrevented || event.nativeEvent.isComposing) return;

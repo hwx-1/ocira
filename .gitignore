@@ -30,8 +30,13 @@ release/
 # TS incremental build cache
 *.tsbuildinfo
 
-# 本地设计稿与预览图（体积大，不入库）
-design/
+# 本地大体积设计稿与插件目录不入库；设计规范 Markdown 与轻量 SVG 允许随任务分支交付
+design/**
+!design/**/
+!design/**/*.md
+!design/**/*.svg
+design/ocira-v2-figma-plugin/
+design/ocira-v2-figma-plugin/**
 
 # Trae 会话产物（规格、计划文档、分享包）
 .trae-html-share-packages/

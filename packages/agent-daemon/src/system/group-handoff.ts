@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
-  GroupHandoffEditSchema, HANDOFF_ENTRY_LIMIT, HANDOFF_SHEET_LIMIT,
+  GroupHandoffEditSchema, HANDOFF_ENTRY_LIMIT, HANDOFF_SHEET_LIMIT, defaultGroupThreadId,
   type GroupHandoffEntry, type GroupHandoffSource, type GroupHandoffView
 } from "@myagent/protocol-sdk";
 import { daemonDb, type GroupMessageRow, type TaskRow } from "../db/sqlite.js";
@@ -10,7 +10,7 @@ import { formatGroupSoulPrompt } from "./group-soul.js";
 import { assertNoSecretInMemory, sensitiveMemoryReason } from "../memory/privacy.js";
 
 const beforeEnd = Number.MAX_SAFE_INTEGER;
-const columns = `m.id,m.group_id AS groupId,m.sender,m.bot_id AS botId,m.kind,m.content,
+const columns = `m.id,m.group_id AS groupId,COALESCE(m.thread_id, 'gth_' || m.group_id) AS threadId,m.sender,m.bot_id AS botId,m.kind,m.content,
   m.task_id AS taskId,m.created_at AS createdAt,m.meta`;
 // Public source rows only. A task result is usable only when author, task and group
 // match. Never fall back to a global message lookup, private chat or task transcript.
@@ -25,9 +25,13 @@ function decode(row: Raw): GroupMessageRow {
   return { ...row, meta: row.meta ? JSON.parse(row.meta) : null };
 }
 
-export function publicGroupSource(groupId: string, messageId: number) {
-  const row = daemonDb.db.prepare(`SELECT ${columns} FROM group_messages m
-    WHERE m.group_id=? AND m.id=? AND ${publicRow}`).get(groupId, messageId) as Raw | undefined;
+export function publicGroupSource(groupId: string, messageId: number, threadId?: string) {
+  const row = threadId
+    ? daemonDb.db.prepare(`SELECT ${columns} FROM group_messages m
+        WHERE m.group_id=? AND m.id=? AND COALESCE(m.thread_id, 'gth_' || m.group_id)=? AND ${publicRow}`)
+        .get(groupId, messageId, threadId) as Raw | undefined
+    : daemonDb.db.prepare(`SELECT ${columns} FROM group_messages m
+        WHERE m.group_id=? AND m.id=? AND ${publicRow}`).get(groupId, messageId) as Raw | undefined;
   return row && decode(row);
 }
 
@@ -104,11 +108,15 @@ export function editGroupHandoff(raw: unknown): GroupHandoffView {
   })();
 }
 
-/** Rebuild only bounded, relevant public rows. Keep the first user request on
- * long discussions; mark omitted rows rather than silently claiming a full log. */
-export function recentGroupDialogue(groupId: string, before = beforeEnd, limit = 128) {
+/** Rebuild only bounded, relevant public rows within one conversation thread.
+ * Keep the first user request on long discussions; mark omitted rows rather than silently claiming a full log. */
+export function recentGroupDialogue(groupId: string, before = beforeEnd, limit = 128, threadId?: string) {
+  const scopedThreadId = threadId?.trim()
+    || (before < beforeEnd ? daemonDb.getGroupMessageThreadId(groupId, before) : undefined)
+    || defaultGroupThreadId(groupId);
   const tail = daemonDb.db.prepare(`SELECT ${columns} FROM group_messages m WHERE m.group_id=?
-    AND m.id<? AND ${publicRow} ORDER BY m.id DESC LIMIT ?`).all(groupId, before, limit + 1) as Raw[];
+    AND COALESCE(m.thread_id, 'gth_' || m.group_id)=?
+    AND m.id<? AND ${publicRow} ORDER BY m.id DESC LIMIT ?`).all(groupId, scopedThreadId, before, limit + 1) as Raw[];
   const gap = tail.length > limit;
   const messages = tail.slice(0, limit).reverse().map(decode);
   if (gap) {
@@ -117,7 +125,8 @@ export function recentGroupDialogue(groupId: string, before = beforeEnd, limit =
     const boundary = messages[0]!.id;
     messages.splice(0, start === -1 ? messages.length : start);
     const first = daemonDb.db.prepare(`SELECT ${columns} FROM group_messages m WHERE m.group_id=?
-      AND m.id<? AND m.sender='user' AND ${publicRow} ORDER BY m.id LIMIT 1`).get(groupId, boundary) as Raw | undefined;
+      AND COALESCE(m.thread_id, 'gth_' || m.group_id)=?
+      AND m.id<? AND m.sender='user' AND ${publicRow} ORDER BY m.id LIMIT 1`).get(groupId, scopedThreadId, boundary) as Raw | undefined;
     if (first) messages.unshift(decode(first));
   }
   return { messages, gap };
@@ -173,7 +182,7 @@ export function taskGroupHandoff(task: TaskRow | undefined, before?: number) {
   const group = groupWorkerScope(task);
   if (!group || !task) return;
   const snapshot = groupHandoffSnapshot(group.id, before);
-  const { messages, gap } = recentGroupDialogue(group.id, before, 24);
+  const { messages, gap } = recentGroupDialogue(group.id, before, 24, task.groupThreadId ?? undefined);
   const history = messages.reverse().flatMap(m => {
     if (m.kind === "result") return []; // recent, separately labeled task receipts are already provided
     const record = source(m);

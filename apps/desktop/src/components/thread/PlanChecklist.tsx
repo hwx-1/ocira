@@ -76,13 +76,13 @@ export function PlanChecklist({
     <span className={`flex h-1 ${widthClass} overflow-hidden rounded-full bg-active`}>
       {done > 0 && (
         <span
-          className="block h-full bg-green transition-[width] duration-500"
+          className="block h-full bg-blue transition-[width] duration-500"
           style={{ width: `${donePct}%` }}
         />
       )}
       {failed > 0 && (
         <span
-          className="block h-full bg-red transition-[width] duration-500"
+          className="block h-full bg-fg-muted transition-[width] duration-500"
           style={{ width: `${failedPct}%` }}
         />
       )}
@@ -249,11 +249,11 @@ function StatusGlyph({
       </span>
     );
   }
-  if (waitingApproval) return <ShieldAlert size={13.5} className="shrink-0 text-amber" />;
+  if (waitingApproval) return <ShieldAlert size={13.5} className="shrink-0 text-blue" />;
   if (failed) return <CircleX size={13.5} className="shrink-0 text-red" />;
   if (allDone) {
     return (
-      <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-green text-white">
+      <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-blue text-white">
         <Check size={10} strokeWidth={3} />
       </span>
     );
@@ -265,14 +265,14 @@ function StepBox({ status }: { status: NodeState["status"] }) {
   switch (status) {
     case "completed":
       return (
-        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-green text-white">
+        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-blue text-white">
           <Check size={10} strokeWidth={3} />
         </span>
       );
     case "failed":
       return <CircleX size={14} className="shrink-0 text-red" />;
     case "waiting_approval":
-      return <ShieldAlert size={14} className="shrink-0 text-amber" />;
+      return <ShieldAlert size={14} className="shrink-0 text-blue" />;
     case "running":
       return (
         <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full bg-thinking-accent/15">

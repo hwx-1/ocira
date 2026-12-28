@@ -626,4 +626,34 @@ describe("createWorkspaceTools 只读参考根（工作树的源仓库）", () =
     const read = await tools["fs.readFile"].execute!({ filePath: "task.ts" } as never, {} as never) as { content: string };
     expect(read.content).toContain("task = 1");
   });
+
+  it("写入被 .gitignore 忽略的文件时在结果中明确附带警告", async () => {
+    const tools = createWorkspaceTools(
+      { primary: worktree, extra: [] },
+      "task_ignored_warn",
+      {
+        approve: async () => ({ approved: true }),
+        access: () => "allowed",
+        preflightFailure: () => {},
+        isGitIgnored: (_root, rel) => rel.startsWith("design/")
+      }
+    );
+    const ignored = await tools["fs.writeFile"].execute!(
+      { filePath: "design/spec.md", newContent: "# spec\n", reason: "写设计稿" } as never,
+      {} as never
+    );
+    expect(ignored).toMatchObject({
+      status: "applied",
+      gitIgnored: true,
+      warning: expect.stringContaining(".gitignore")
+    });
+
+    const tracked = await tools["fs.writeFile"].execute!(
+      { filePath: "docs/spec.md", newContent: "# spec\n", reason: "写文档" } as never,
+      {} as never
+    ) as Record<string, unknown>;
+    expect(tracked.status).toBe("applied");
+    expect(tracked.gitIgnored).toBeUndefined();
+    expect(tracked.warning).toBeUndefined();
+  });
 });

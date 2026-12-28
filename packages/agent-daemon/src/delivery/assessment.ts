@@ -27,12 +27,20 @@ export function assessAttemptFiles(task: TaskRow, attemptId: string, baseline?: 
     result = { ...result, outcome: result.applied ? "partial" : "blocked", reason: "permission_changed" };
   }
 
-  function verifyTree(info: WorktreeInfo, tree: string): FileDelivery | undefined {
+  function verifyTree(info: WorktreeInfo, tree: string): { files: FileDelivery; detail?: string } | undefined {
     if (!result || !baseline?.outputs.length) return;
-    const { missing, outside } = checkDeliveryTree(info, tree, baseline.outputs, versions);
+    const { missing, outside, ignored } = checkDeliveryTree(info, tree, baseline.outputs, versions);
     if (!missing && !outside) return;
-    return { ...result, missing, reason: outside ? "out_of_scope" : "missing_output",
-      outcome: missing < baseline.outputs.length ? "partial" : "failed" };
+    const files: FileDelivery = {
+      ...result,
+      missing,
+      reason: outside ? "out_of_scope" : "missing_output",
+      outcome: missing < baseline.outputs.length ? "partial" : "failed"
+    };
+    const detail = !outside && ignored.length
+      ? `文件已写入工作树，但被项目 .gitignore 忽略（${ignored.join("、")}），无法提交到任务分支并通过交付检查。请调整 .gitignore 或将交付目标改到未被忽略的目录。`
+      : undefined;
+    return { files, detail };
   }
   return { result, verifyTree };
 }
