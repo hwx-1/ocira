@@ -163,7 +163,7 @@ try {
   await menu.getByText("/tmp/task_demo_approval", { exact: true }).waitFor();
   assert.equal(await menu.getByText("/Users/dev/projects/fitness-tracker", { exact: true }).count(), 0);
   await page.keyboard.press("Escape");
-  await page.getByText("Bot 自动任务等待人工确认：修改界面样式", { exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Bot 自动任务等待人工确认：修改界面样式", exact: true }).waitFor();
   await page.getByText("src/index.css", { exact: true }).first().waitFor();
   await page.getByText("只批准此处显示的操作，不更改沙箱设置，也不自动允许后续请求。", { exact: true }).first().waitFor();
   // A global change leaves old requests pending. Only a live desktop request offers to resume.
@@ -180,7 +180,12 @@ try {
     await botConversations.click();
   }
   for (const view of [/^群聊$/, /^对话$/, /^前端审查官/]) {
-    await page.getByRole("button", { name: view }).first().click();
+    const target = page.getByRole("button", { name: view }).first();
+    if (!(await target.isVisible())) {
+      const nav = page.getByRole("button", { name: "导航", exact: true });
+      if (await nav.isVisible()) await nav.click();
+    }
+    await target.click();
     await trigger.click();
     await fullMode.waitFor();
     assert.doesNotMatch(await fullMode.textContent(), resumeHint, String(view));

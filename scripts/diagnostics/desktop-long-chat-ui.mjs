@@ -12,7 +12,11 @@ try {
   page.setDefaultTimeout(30_000);
   await page.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
   await page.goto(origin + "/mock.html?perf=1", { waitUntil: "domcontentloaded" });
-  const openChat = () => page.getByRole("button", { name: "对话", exact: true }).first().click();
+  const openChat = async () => {
+    const button = page.getByRole("button", { name: "对话", exact: true }).first();
+    if (!(await button.isVisible())) await page.getByRole("button", { name: "导航", exact: true }).click();
+    await button.click();
+  };
   await openChat();
   const composer = page.getByRole("textbox", { name: "输入消息或粘贴截图…" });
   const end = page.getByText("流式正文已经完整保存。", { exact: true });
@@ -45,7 +49,7 @@ try {
   });
   await composer.waitFor({ state: "hidden" });
   assert.equal(await end.count(), 0);
-  await page.getByRole("button", { name: "对话", exact: true }).first().waitFor();
+  await page.getByRole("button", { name: "导航", exact: true }).waitFor();
   console.log("PASS exact long output after reconnect without carrying active workspace to a different account");
 } finally {
   await browser.close();
