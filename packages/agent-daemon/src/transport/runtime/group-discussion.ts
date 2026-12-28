@@ -19,7 +19,7 @@ function signalSuperseded(options: { groupId: string; replyToId: number }) {
 }
 
 export class GroupDiscussion {
-  constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp" | "chatComputer">) {}
 
   private readonly active = new Map<string, { groupId: string; replay: (notify: (event: unknown) => void) => void }>();
 
@@ -111,6 +111,7 @@ export class GroupDiscussion {
             return { body, progress };
           };
           let mcp: ChatMcpTurn | undefined;
+          let computer: ReturnType<DaemonRuntime["chatComputer"]["open"]>;
           const idle = watchGroupReply(options.deadlineMs);
           const signal = options.signal ? AbortSignal.any([options.signal, idle.signal]) : idle.signal;
           try {
@@ -124,7 +125,13 @@ export class GroupDiscussion {
               projectPath: options.projectPath, botId: freshBot.id, system, request: options.userContent,
               supportsTools: modelPool.supportsChatTools(selected), progress: () => idle.progress(false)
             });
-            const instructions = [system, mcp?.rule].filter(Boolean).join("\n\n");
+            if (!options.discussionOnly) computer = this.services.chatComputer.open({
+              chatId: streamId, owner: options.desktopOwner, groupId: options.groupId, projectPath: options.projectPath,
+              signal, botId: freshBot.id, expertId: freshBot.expert_id ?? undefined, request: options.userContent,
+              supportsTools: modelPool.supportsChatTools(selected), modelSelection: selected
+            });
+            const tools = { ...computer?.tools, ...mcp?.tools };
+            const instructions = [system, mcp?.rule, computer?.rule].filter(Boolean).join("\n\n");
             trace.mark("preparedMs");
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
@@ -136,7 +143,8 @@ export class GroupDiscussion {
               tier: freshBot.preferred_model_id ? undefined : "fast",
               ...selected,
               ...(routedEndpointId ? { endpointId: routedEndpointId, logicalModelId: routedModelId, preferredModelId: routedModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
-              system: instructions, contextSources, tools: mcp?.tools, maxSteps: mcp?.tools ? 12 : undefined,
+              system: instructions, contextSources, tools: Object.keys(tools).length ? tools : undefined,
+              maxSteps: computer?.tools ? 24 : mcp?.tools ? 12 : undefined,
               messages: continuationMessages,
               onRetry: ({ attempt, delayMs }) => {
                 thinkingStartedAt = null;

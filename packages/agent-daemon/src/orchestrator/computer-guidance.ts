@@ -4,6 +4,8 @@ export function isComputerRequest(text: string) {
   return /电脑操控|电脑操作|操控电脑|控制电脑|授权应用|操作(?:我的)?(?:电脑|桌面)|截[图屏]|屏幕快照|查看.{0,8}屏幕/u.test(text)
     || /鼠标|双击|右键|拖拽|拖动|滚动|快捷键|组合键|点击|点按|按下|悬停|(?:在|向).{0,25}(?:中|里|窗口|文本框|备忘录)输入/u.test(text)
     || /(?:打开|启动|切换到?|激活|切到|改用|继续在).{0,24}(?:窗口|应用|软件|桌面端|桌面应用|客户端|访达|备忘录|计算器|文本编辑|浏览器|Chrome|Safari|Finder|TextEdit|Figma|Sketch|Notion|Excel|Word|PowerPoint|Keynote|Photoshop)/iu.test(text)
+    || /(?:桌面端|桌面应用|桌面版|客户端|本地应用|本机).{0,16}(?:Figma|Sketch|Notion|Photoshop|Keynote|Excel|Word|PowerPoint)/iu.test(text)
+    || /(?:用|使用|通过|借助|在)\s*(?:桌面端|桌面应用|桌面版|客户端)(?:的)?\s*(?:Figma|Sketch|Notion|Photoshop|Keynote|Excel|Word|PowerPoint|备忘录|文本编辑)/iu.test(text)
     || /\b(?:computer[ _-]?use|screenshot|click|mouse|cursor position|drag|scroll|hotkey|hover|press (?:cmd|ctrl|shift|return|enter|tab)|type .{1,40} into|open (?:the )?(?:app|desktop|finder|chrome|safari|calculator|textedit|figma|sketch|notion|excel|word|powerpoint))\b/iu.test(text)
     || /computer[._](?:apps|activate|screenshot|cursor|move|click|drag|type|keys|scroll|wait)/iu.test(text);
 }
