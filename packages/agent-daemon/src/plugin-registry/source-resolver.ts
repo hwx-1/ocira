@@ -88,7 +88,11 @@ export function parseGitHubInput(raw: string): ParsedGitHubTarget | null {
       if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(repo)) return null;
       if ((parts[2] === "tree" || parts[2] === "blob") && parts[3]) {
         const ref = decodeURIComponent(parts[3]);
-        const subpath = parts.length > 4 ? parts.slice(4).map(decodeURIComponent).join("/") : undefined;
+        const rest = parts.slice(4).map(decodeURIComponent);
+        if (parts[2] === "blob" && rest.length > 0 && ["SKILL.md", "plugin.json", "dsh-plugin.json", "package.json"].includes(rest[rest.length - 1])) {
+          rest.pop();
+        }
+        const subpath = rest.length > 0 ? rest.join("/") : undefined;
         return { owner, repo, ref, ...(subpath ? { subpath } : {}) };
       }
       return { owner, repo };

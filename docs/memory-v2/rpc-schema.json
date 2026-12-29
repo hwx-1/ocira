@@ -71,6 +71,16 @@
     {
       "properties": {
         "method": {
+          "const": "memory.v2.indexStatus"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.indexStatus.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
           "const": "memory.v2.list"
         },
         "params": {
@@ -85,6 +95,16 @@
         },
         "params": {
           "$ref": "#/definitions/memory.v2.policy.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.rebuildIndex"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.rebuildIndex.request"
         }
       }
     },
@@ -147,6 +167,26 @@
           "$ref": "#/definitions/memory.v2.update.request"
         }
       }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.usage"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.usage.request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "memory.v2.usageClear"
+        },
+        "params": {
+          "$ref": "#/definitions/memory.v2.usageClear.request"
+        }
+      }
     }
   ],
   "definitions": {
@@ -203,6 +243,17 @@
           "enum": [
             "manual",
             "automatic"
+          ]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "general",
+            "preference",
+            "fact",
+            "decision",
+            "troubleshooting",
+            "workflow"
           ]
         },
         "pinned": {
@@ -274,6 +325,9 @@
         },
         "source": {
           "$ref": "#/definitions/memory.v2.list.request/properties/source"
+        },
+        "category": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/category"
         },
         "pinned": {
           "$ref": "#/definitions/memory.v2.list.request/properties/pinned"
@@ -509,6 +563,23 @@
           "type": "integer",
           "minimum": -9007199254740991,
           "maximum": 9007199254740991
+        },
+        "category": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/category"
+        },
+        "importance": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "accessCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lastAccessedAt": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -643,6 +714,18 @@
             "building",
             "unavailable"
           ]
+        },
+        "usageAudit": {
+          "type": "boolean",
+          "const": true
+        },
+        "indexControl": {
+          "type": "boolean",
+          "const": true
+        },
+        "autoPipeline": {
+          "type": "boolean",
+          "const": true
         }
       },
       "required": [
@@ -738,6 +821,12 @@
               "type": "null"
             }
           ]
+        },
+        "category": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/category"
+        },
+        "importance": {
+          "$ref": "#/definitions/memory.v2.get.response/properties/importance"
         }
       },
       "required": [
@@ -787,6 +876,12 @@
         },
         "validUntil": {
           "$ref": "#/definitions/memory.v2.create.request/properties/validUntil"
+        },
+        "category": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/category"
+        },
+        "importance": {
+          "$ref": "#/definitions/memory.v2.get.response/properties/importance"
         }
       },
       "required": [
@@ -1214,6 +1309,288 @@
           "$ref": "#/definitions/memory.v2.setStatus.response"
         }
       ]
+    },
+    "memory.v2.usage.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "threadKind": {
+          "type": "string",
+          "enum": [
+            "chat",
+            "task"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "memoryId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "recalled",
+            "tool_read",
+            "auto_saved",
+            "auto_updated",
+            "tool_saved",
+            "tool_forgotten"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.usage.response": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+              },
+              "memoryId": {
+                "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+              },
+              "memoryRevision": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "threadKind": {
+                "type": "string",
+                "enum": [
+                  "chat",
+                  "task"
+                ]
+              },
+              "threadId": {
+                "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+              },
+              "turnId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "action": {
+                "$ref": "#/definitions/memory.v2.usage.request/properties/action"
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "global",
+                  "project",
+                  "bot"
+                ]
+              },
+              "category": {
+                "$ref": "#/definitions/memory.v2.list.request/properties/category"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              "score": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10000
+              },
+              "preview": {
+                "type": "string",
+                "maxLength": 240
+              },
+              "createdAt": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "id",
+              "memoryId",
+              "memoryRevision",
+              "threadKind",
+              "threadId",
+              "action",
+              "scope",
+              "category",
+              "createdAt"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "entries",
+        "total"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.usageClear.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "requestId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "threadKind": {
+          "type": "string",
+          "enum": [
+            "chat",
+            "task"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/after/properties/id"
+        }
+      },
+      "required": [
+        "sessionId",
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.usageClear.response": {
+      "type": "object",
+      "properties": {
+        "cleared": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "cleared"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.indexStatus.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.indexStatus.response": {
+      "type": "object",
+      "properties": {
+        "lexicalVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalActive": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lexicalIndexed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pendingLexical": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "semanticMode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "local",
+            "building",
+            "unavailable"
+          ]
+        },
+        "semanticIndexed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "modelVersion": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "lexicalVersion",
+        "totalActive",
+        "lexicalIndexed",
+        "pendingLexical",
+        "semanticMode",
+        "semanticIndexed",
+        "modelVersion"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.rebuildIndex.request": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "requestId": {
+          "$ref": "#/definitions/memory.v2.list.request/properties/sessionId"
+        },
+        "includeVectors": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId",
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "memory.v2.rebuildIndex.response": {
+      "type": "object",
+      "properties": {
+        "rebuilt": {
+          "type": "boolean",
+          "const": true
+        },
+        "lexicalIndexed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "semanticQueued": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "rebuilt",
+        "lexicalIndexed",
+        "semanticQueued"
+      ],
+      "additionalProperties": false
     }
   }
 }

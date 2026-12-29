@@ -31,8 +31,14 @@ run("xcrun", ["swiftc", "-frontend", "-parse", "ios/ocira/AppDelegate.swift", "i
 const { modules } = JSON.parse(run(process.execPath, [
   require.resolve("expo-modules-autolinking/bin/expo-modules-autolinking"), "resolve", "--platform", "apple", "--json"
 ]));
-for (const name of ["camera", "image-picker", "document-picker", "glass-effect", "haptics", "secure-store",
+for (const name of ["camera", "image-picker", "document-picker", "haptics", "secure-store",
   "notifications", "speech-recognition", "splash-screen"]) {
   assert.ok(modules.some(m => m.packageName === "expo-" + name && m.pods?.length), "Missing iOS module expo-" + name);
+}
+const { dependencies } = JSON.parse(run(process.execPath, [
+  require.resolve("expo-modules-autolinking/bin/expo-modules-autolinking"), "react-native-config", "--platform", "ios", "--json"
+]));
+for (const name of ["react-native-keyboard-controller", "react-native-reanimated"]) {
+  assert.ok(dependencies[name]?.platforms?.ios?.podspecPath, "Missing native iOS dependency " + name);
 }
 console.log("iOS project, icon, permissions, Swift syntax and Expo module resolution verified.");

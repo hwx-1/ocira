@@ -55,8 +55,8 @@ execSync("pnpm --filter @myagent/protocol-sdk build && pnpm --filter @myagent/da
 });
 
 const entry = "../../packages/agent-daemon/src/index.ts";
-// Bun 1.3 needs worker scripts as explicit embedded entrypoints for single-file builds.
-const pdfWorkerEntry = "../../packages/agent-daemon/src/documents/extract-pdf-worker.ts";
+// Bun keeps the path of each extra entry relative to the compiler cwd.
+const workerEntries = ["documents/extract-pdf-worker.ts", "sandbox/runtime/search-worker.ts"];
 
 function compileOne(triple) {
   const bunTarget = BUN_TARGETS[triple];
@@ -81,7 +81,9 @@ function compileOne(triple) {
       JSON.stringify(fs.readFileSync(adapter, "utf8")) + ";");
     const boot = path.join(staging, "boot.ts");
     fs.writeFileSync(boot, 'import "./adapter.ts"; import ' + JSON.stringify(path.resolve(entry)) + ';');
-    execFileSync("bun", ["build", boot, pdfWorkerEntry, "--compile", "--target=" + bunTarget, "--outfile", outputFile], { stdio: "inherit" });
+    execFileSync("bun", ["build", boot, ...workerEntries, "--compile", "--target=" + bunTarget, "--outfile", outputFile], {
+      cwd: path.dirname(path.resolve(entry)), stdio: "inherit"
+    });
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
@@ -92,7 +94,8 @@ function compileOne(triple) {
     execFileSync("lipo", [outputFile, "-verify_arch", arch], { stdio: "inherit" });
     // Bun can leave the signature of its *unmodified* Intel runtime on the compiled
     // executable. macOS silently rejects Keychain access for such invalid clients.
-    // Sign the actual bytes before bundling. A Developer ID bundle build may re-sign later.
+    // This intermediate signature is for development. The release bundler must
+    // re-sign the final agent-daemon and app with the same persistent identity.
     execFileSync("/usr/bin/codesign", [
       "--force", "--sign", "-", "--timestamp=none", "--identifier", "com.myagent.desktop.agent-daemon", outputFile
     ], { stdio: "inherit" });

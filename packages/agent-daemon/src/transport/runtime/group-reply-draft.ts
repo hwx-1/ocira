@@ -84,7 +84,8 @@ export class GroupReplyDraft {
   private text = "";
   private firstTextAt?: number;
 
-  constructor(private readonly emit: (frame: PublicFrame) => void) {}
+  constructor(private readonly emit: (frame: PublicFrame) => void,
+    private readonly present: (text: string) => string = text => text) {}
 
   /** Only the prefix already emitted. The coalescing timer will send the tail. */
   snapshot() {
@@ -105,7 +106,8 @@ export class GroupReplyDraft {
   private flush(final = false) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    const { body, summary } = splitAnswer(this.text, final);
+    const { body: raw, summary } = splitAnswer(this.text, final);
+    const body = this.present(raw);
     if (body === this.published && summary === this.summary) return;
     const replace = !body.startsWith(this.published);
     const delta = replace ? body : body.slice(this.published.length);
@@ -122,10 +124,19 @@ export class GroupReplyDraft {
 
   finish() {
     this.flush(true);
-    return { body: this.published.trim(), summary: this.summary || undefined, firstTextAt: this.firstTextAt };
+    return { body: splitAnswer(this.text, true).body.trim(), summary: this.summary || undefined, firstTextAt: this.firstTextAt };
   }
 }
 
+/** The private control line is withheld even if a token or reconnect splits its prefix. */
+export function publicReviewText(raw: string) {
+  const body = raw.split(/(?:^|\n)[ \t]*REVIEW:/i, 1)[0] ?? "";
+  const last = body.slice(body.lastIndexOf("\n") + 1).trimStart();
+  const visible = last && "REVIEW:".startsWith(last.toUpperCase()) ? body.slice(0, body.lastIndexOf("\n") + 1) : body;
+  // Wait for a printable character before publishing a trailing line break. A
+  // terminal control line must not produce a replace frame for unchanged text.
+  return visible.replace(/^(?:【(?:总控|验收阶段)】\s*)+/u, "").trimEnd();
+}
 
 /** Validation exceptions can embed entire private provider frames. */
 export function publicDiscussionError(reason: string) {

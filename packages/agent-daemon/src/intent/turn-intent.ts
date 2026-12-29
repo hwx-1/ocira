@@ -38,6 +38,7 @@ export interface TurnIntentInput {
   /** Optional orchestration context for deciding single_loop vs native_swarm vs structured_dag. */
   orchestration?: {
     orchestratorMode?: string;
+    autoWorkflow?: boolean;
     requirePlanApproval?: boolean;
     untrustedEvent?: boolean;
     groupId?: string | null;
@@ -92,7 +93,7 @@ const EDIT_SCOPE_RE = /(代码|源码|程序|项目|工程|仓库|功能|组件|
 /** Explicit delegation phrasing (a task merely mentioning "Agent" or "AGENTS.md" is NOT delegation). */
 export const EXPLICIT_DELEGATION_RE = /(?:并行分工|并行派发|派发子任务|多智能体协作|(?:派发|交给|分配给|启动|创建|调用|使用|安排|让|请|用).{0,18}(?:子智能体|子\s*agent|智能体团队)|(?:子智能体|子\s*agent).{0,12}(?:分工|并行|协作)|\b(?:delegate|spawn subagents?|parallel agents?)\b)/iu;
 
-const COMPLEX_SIGNALS_RE = /[\n；;、]|\b(?:multiple|all|entire|restructure|migrate|deploy|release|commit|push|agent[s]?|parallel|plan|audit|refactor|architecture)\b|(?:两件|多[个项步端]|全部|所有|整个|全[局面]|整体|先.+再|然后|以及|同时|分别|并[且行发]|协[同作]|分工|规划|计划|重构|迁移|部署|发布|提交|推送|审计|安全|鉴权|权限|删除|底层)/iu;
+const COMPLEX_SIGNALS_RE = /[\n；;、]|\b(?:multiple|all|entire|restructure|migrate|deploy|release(?!\s+(?:date|time)s?\b)|commit|push|agent[s]?|parallel|plan|audit|refactor|architecture)\b|(?:两件|多[个项步端]|全部|所有|整个|全[局面]|整体|先.+再|然后|以及|同时|分别|并[且行发]|协[同作]|分工|规划|计划|重构|迁移|部署|发布(?!日期|时间)|提交|推送|审计|安全|鉴权|权限|删除|底层)/iu;
 
 const SIMPLE_QA_LEAD_RE = /^(?:解释|说明|分析一下|查看|查找|找出|列出|概括|总结|翻译|怎么|为什么|如何|什么是|请问|what\b|why\b|how\b|explain\b|show\b|list\b|find\b|summari[sz]e\b|describe\b|translate\b)/iu;
 
@@ -190,12 +191,26 @@ export function isDirectTask(input: string, intent: TaskTurnIntent): boolean {
     && SIMPLE_QA_LEAD_RE.test(sentence);
 }
 
+/** Match the user's action, not a product name in an explanation or a quote. */
+function wantsDesktopWorkflow(text: string, intent: TaskTurnIntent, direct: boolean): boolean {
+  if (!text) return false;
+  const combined = /(?:然后|之后|并且|并|再|[，,])\s*(?:请|帮我)?(?:调用|连接|配置|执行|排查|生成|搭建|整理|核对|对比|验证|运行|检查|导出|实现|修改)/u.test(text);
+  if (combined) return true;
+  if (direct) return false;
+  if (intent === "edit") return true;
+  if (/(?:是什么|什么意思|有什么用|怎么用|如何使用|怎么配置|如何配置|有何区别|有什么区别)[呢吗\s?？。!！]*$/u.test(text)
+    || /^(?:我想了解|我想知道|请问|请解释|请说明|解释一下|简述|介绍一下|what\b|how\b|why\b|explain\b)/iu.test(text)) return false;
+  return COMPLEX_SIGNALS_RE.test(text) || text.length > 220 ||
+    /调用|连接|配置|执行|排查|生成|搭建|整理|核对|对比|验证|运行|检查|工作流|\b(?:workflow|run|check|verify|generate|compare|connect|test|invoke|call)\b/iu.test(text);
+}
+
 /**
  * Codex-aligned orchestration router:
  * - Default Auto mode runs a single end-to-end agent loop (`single_loop`) so the model
  *   reads real files before deciding edits or spawning subagents (no upfront blind DAG).
  * - Explicit delegation requests route to `native_swarm` (root coordinator with swarm tools).
- * - Upfront `structured_dag` is reserved for explicit Plan Mode (`plan` / `requirePlanApproval`),
+ * - Desktop workflow turns request an actionable graph without an extra approval gate.
+ * - Upfront `structured_dag` is also used for explicit Plan Mode (`plan` / `requirePlanApproval`),
  *   security/multi-root/group boundaries (`untrustedEvent`, `groupId`, `extraRoots`),
  *   opted-in multi-expert routing (`autoExpertsCount > 0`), or explicit `MYAGENT_ORCHESTRATOR_MODE=dag`.
  */
@@ -217,14 +232,19 @@ export function decideOrchestration(
   if (intent === "clarify" || intent === "resume_edit") {
     return { strategy: "single_loop", explicitDelegation: false, directEligible, reason: `intent:${intent}` };
   }
-  if (ctx.forcedExpertId) {
-    return { strategy: "single_loop", explicitDelegation, directEligible, reason: "forced_expert" };
-  }
   if (ctx.hasRunContract) {
     return { strategy: "single_loop", explicitDelegation: false, directEligible: false, reason: "run_contract" };
   }
 
   const envMode = (ctx.orchestratorMode ?? "").trim().toLowerCase();
+  // Use the current request only. A pasted log or an earlier long task must not
+  // turn a quick question into another workflow. Keep native delegation intact.
+  const workflow = ctx.autoWorkflow && envMode !== "single" && (!ctx.workerId || !!ctx.botId) && !ctx.parentTaskId
+    && !ctx.groupId && !ctx.untrustedEvent && !sanitized.isInlineEdit && !explicitDelegation
+    && !constraints.questionOnly && wantsDesktopWorkflow(text, intent, directEligible);
+  if (ctx.forcedExpertId && !workflow) {
+    return { strategy: "single_loop", explicitDelegation, directEligible, reason: "forced_expert" };
+  }
   if (ctx.requirePlanApproval || mode === "plan") {
     return { strategy: "structured_dag", explicitDelegation, directEligible, reason: "explicit_plan_mode" };
   }
@@ -259,6 +279,7 @@ export function decideOrchestration(
   if ((ctx.autoExpertsCount ?? 0) > 0 && !directEligible) {
     return { strategy: "structured_dag", explicitDelegation, directEligible, reason: "auto_experts_multi_route" };
   }
+  if (workflow) return { strategy: "structured_dag", explicitDelegation, directEligible, reason: "desktop_workflow" };
   return { strategy: "single_loop", explicitDelegation, directEligible, reason: "codex_single_loop_default" };
 }
 

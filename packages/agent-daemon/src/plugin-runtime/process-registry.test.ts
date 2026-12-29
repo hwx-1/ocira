@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import { PluginTaskCapabilities, type PluginPermission } from "@myagent/protocol-sdk/plugin-kernel";
 import { PluginRegistryStore } from "../plugin-registry/store.js";
-import { HostCapabilities } from "./host-capabilities.js";
+import { delegatedComputerUse, HostCapabilities } from "./host-capabilities.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -279,7 +279,13 @@ describe("任务能力 IPC", () => {
       expect(execute).not.toHaveBeenCalled();
       expect(await call("worktree.write", { path: "a", content: "ok" })).toMatchObject({ filePath: "a", newContent: "ok" });
       expect(await call("remote.invoke", { tool: "mcp_demo_echo", args: { text: "ok" } })).toEqual({ text: "ok" });
+      execute.mockImplementationOnce(async input => {
+        await Promise.resolve();
+        expect(delegatedComputerUse.getStore()).toBe(true);
+        return input;
+      });
       expect(await call("computer.use", { tool: "computer_apps" })).toEqual({});
+      expect(delegatedComputerUse.getStore()).toBeUndefined();
       expect(execute).toHaveBeenCalledTimes(3);
     } finally { db.close(); }
   });

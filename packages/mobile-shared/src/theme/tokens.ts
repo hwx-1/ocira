@@ -6,6 +6,7 @@ export type ThemeMode = "light" | "dark";
 
 export interface Theme {
   mode: ThemeMode;
+  monochrome?: boolean;
   bg: string;
   bgSidebar: string;
   bgSubtle: string;
@@ -177,7 +178,7 @@ export type ShadowLevel = "none" | "card" | "floating";
 
 /** 阴影：浅色用极淡冷调投影做层级，深色增强浮层悬浮边界 */
 export function shadow(level: ShadowLevel, theme: Theme): ViewStyle {
-  if (level === "none") return {};
+  if (theme.monochrome || level === "none") return {};
   const dark = theme.mode === "dark";
   if (level === "card") {
     return {

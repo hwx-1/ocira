@@ -84,6 +84,41 @@ it("cancels a queued attempt once, rejects its pending approval and returns the 
   expect(broadcast.mock.calls.filter(([event]) => event.type === "task.finished")).toHaveLength(1);
 });
 
+it.each(["resume", "cancel", "cancel-in-queue"])("yields the task slot and sleep inhibitor at a workflow stop (%s)", async action => {
+  const { runtime, keepAwake, call } = fixture();
+  const { namedAgentOwner } = await import("../named-agent-runtime.js");
+  const taskId = "workflow-park-" + action;
+  const owner = namedAgentOwner();
+  db.createTask({ id: taskId, prompt: "local", workspacePath: home, status: "queued",
+    execution: { prompt: "local", attachmentIds: [], desktopOwner: owner, autoWorkflow: true } });
+  const semaphore = runtime.state.taskSemaphore;
+  semaphore.setLimit(1);
+  vi.spyOn(runtime.queue, "pumpQueue").mockImplementation(() => {});
+  let resume!: () => void;
+  vi.spyOn(runtime.preparation, "run").mockImplementation(async ({ entry }) => {
+    await entry.workflowIdle!(() => new Promise<void>(resolve => { resume = resolve; }));
+    return "completed";
+  });
+  runtime.lifecycle.launchTask(taskId, "local", home, undefined, undefined, 1, [], [], { workspaceOwner: owner });
+  await vi.waitFor(() => expect(resume).toBeTypeOf("function"));
+  expect(semaphore.available).toBe(1);
+  expect(keepAwake.release).toHaveBeenCalledTimes(1);
+  if (action === "cancel-in-queue") {
+    await semaphore.acquire();
+    resume();
+    await vi.waitFor(() => expect(semaphore.queueLength).toBe(1));
+  }
+  if (action !== "resume") expect(await call("task.cancel", { taskId })).toMatchObject({ cancelled: true });
+  resume();
+  await vi.waitFor(() => expect(runtime.state.activeTasks.has(taskId)).toBe(false));
+  expect(semaphore.queueLength).toBe(0);
+  if (action === "cancel-in-queue") semaphore.release();
+  expect(semaphore.available).toBe(1);
+  expect(keepAwake.acquire).toHaveBeenCalledTimes(action === "resume" ? 2 : 1);
+  expect(keepAwake.release).toHaveBeenCalledTimes(action === "resume" ? 2 : 1);
+  expect(db.getTask(taskId)?.status).toBe(action === "resume" ? "completed" : "cancelled");
+});
+
 it("keeps desktop-only approval and delegation checks on the authenticated connection", async () => {
   const { runtime, call } = fixture();
   const taskId = "desktop-only";

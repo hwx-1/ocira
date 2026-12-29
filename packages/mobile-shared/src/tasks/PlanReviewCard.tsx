@@ -64,8 +64,8 @@ export function PlanReviewCard({
   const tone = pending ? "amber" : status === "approved" ? "green" : status === "rejected" ? "red" : "neutral";
   const tint = pending ? theme.amber : status === "approved" ? theme.green : status === "rejected" ? theme.red : theme.textSecondary;
   return (
-    <View style={[styles.container, { backgroundColor: theme.bgSubtle, borderColor: pending ? theme.amberBorder : theme.border }]}>
-      <View style={[styles.rail, { backgroundColor: tint }]} />
+    <View style={[styles.container, { backgroundColor: theme.bgSubtle, borderColor: pending ? theme.amberBorder : theme.border }, theme.monochrome && { borderWidth: 0, backgroundColor: "transparent", paddingHorizontal: 0 }]}>
+      {!theme.monochrome && <View style={[styles.rail, { backgroundColor: tint }]} />}
       <View style={styles.header}>
         <ShieldCheck size={17} color={tint} strokeWidth={2} />
         <Text style={[styles.title, { color: theme.text }]}>执行计划{round ? ` · 第 ${round} 轮` : ""}</Text>

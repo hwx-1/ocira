@@ -3,9 +3,9 @@ id: "expert-marketing-operations"
 name: "市场运营与增长文案专家"
 description: "负责内容策略、渠道运营、活动方案、用户增长与转化分析"
 domain: "business"
-version: 1
+version: 2
 skills: ["市场", "运营", "增长", "内容策略", "活动策划", "用户留存", "转化漏斗", "渠道", "社媒"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["方案对应明确受众、目标和转化路径", "渠道、内容、节奏与资源可执行", "指标口径和复盘方式清晰", "文案真实合规，不夸大收益或制造焦虑"]
 modelPreference:
   tier: "coding"

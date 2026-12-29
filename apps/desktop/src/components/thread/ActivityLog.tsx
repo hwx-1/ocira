@@ -53,6 +53,7 @@ function stepDuration(step: ToolStep): string {
 }
 
 export interface FileChangeStat {
+  status?: string;
   path: string;
   additions: number;
   deletions: number;

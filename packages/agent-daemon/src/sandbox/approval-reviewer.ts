@@ -1,3 +1,4 @@
+import { resolveEffectiveNetworkMode } from "./protected-subpaths.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { EngineSettings } from "@myagent/protocol-sdk";
@@ -21,7 +22,7 @@ export function reviewLocalApproval(settings: EngineSettings, request: LocalRevi
       settings.sandbox.mode !== "workspace-write" || !request.trustedDesktop || request.requiresHuman ||
       request.externalOutput) return false;
   if (request.actionType === "pty.execCommand") {
-    return !settings.sandbox.allowNetwork && request.confinedTerminal === true && isGuardianInspectionCommand(request.command);
+    return resolveEffectiveNetworkMode(settings.sandbox) === "off" && request.confinedTerminal === true && isGuardianInspectionCommand(request.command);
   }
   if (request.actionType !== "fs.writeFile") return false;
   const file = request.target?.split(path.sep).join("/");

@@ -61,11 +61,11 @@ export function sdkStream(pool: ModelPoolState, ep: ProviderEndpoint, params: St
     : params.tools;
   const toolsDescription = describeTools(params.tools);
   const contextWindow = routeWindow(pool, ep);
-  const startSdkStream = (messages: CoreMessage[], system: string) => streamText({
+  const startSdkStream = (messages: CoreMessage[], system: string, omittedMessages: number) => streamText({
     // A DAG already supplies separate SDK steps. For autonomous SDK loops
     // (e.g. document tools) also budget each subsequent wire prompt.
     model: params.contextManagedSteps || !hasTools || params.maxSteps === 1
-      ? model : budgetSdkContinuations(model, system),
+      ? model : budgetSdkContinuations(model, system, omittedMessages),
     maxRetries: 0,
     system,
     messages,
@@ -141,8 +141,13 @@ export function sdkStream(pool: ModelPoolState, ep: ProviderEndpoint, params: St
       return result.text;
     }
   };
-  const budgetSdkContinuations = (base: LanguageModelV1, initialSystem: string) => {
+  const budgetSdkContinuations = (base: LanguageModelV1, initialSystem: string, omittedMessages: number) => {
     let first = true;
+    // streamText keeps its own transcript starting at the initially admitted
+    // slice. Later middleware omissions affect only that one wire request.
+    const handoff = params.groupHandoff;
+    const groupHandoff = handoff?.historyLength === undefined ? handoff
+      : { ...handoff, historyLength: handoff.historyLength - omittedMessages };
     return wrapLanguageModel({ model: base, middleware: {
       async transformParams({ params: wire }) {
         // The first admission happened above the SDK and before streamText.
@@ -152,7 +157,7 @@ export function sdkStream(pool: ModelPoolState, ep: ProviderEndpoint, params: St
         const body = wire.prompt[0]?.role === "system" && wire.prompt[0].content === initialSystem
           ? wire.prompt.slice(1) : wire.prompt;
         const next = await prepareContextStep({
-          ...contextPolicy, messages: body,
+          ...contextPolicy, groupHandoff, messages: body,
           toolsDescription: wire.mode.type === "regular" ? wire.mode.tools : toolsDescription
         });
         admission = next;
@@ -182,7 +187,7 @@ export function sdkStream(pool: ModelPoolState, ep: ProviderEndpoint, params: St
       else adopt();
     }
     admission = value;
-    return startSdkStream(value.messages, value.system);
+    return startSdkStream(value.messages, value.system, value.omittedMessages);
   });
   // Both branches are lazy consumers of the same stream; callers consume one.
   prepared.catch(() => undefined);

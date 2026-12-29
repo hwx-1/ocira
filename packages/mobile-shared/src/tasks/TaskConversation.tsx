@@ -313,7 +313,7 @@ function TurnSection({
             accessibilityHint={processOpen ? "收起执行过程" : "查看执行过程"}
             onPress={() => setManualProcessOpen(!processOpen)}
             scaleTo={pressScale.subtle}
-            style={[styles.processHeader, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
+            style={[styles.processHeader, theme.monochrome ? { borderWidth: 0, paddingHorizontal: 0, minHeight: 44 } : { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
           >
             {isRunning ? (
               <ActivityIndicator size="small" color={theme.thinkingAccent} style={styles.spinner} />

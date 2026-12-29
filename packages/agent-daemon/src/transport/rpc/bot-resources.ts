@@ -2,7 +2,21 @@ import {
   appendBotMemory, deleteBotMemoryTopic, deleteBotSkill, listBotMemoryTopics, listBotSkills,
   readBotFile, readBotMemoryTopic, saveBotFile, saveBotMemoryTopic, saveBotSkill
 } from "../../system/bot-store.js";
-import { deleteBotMcpServer, listBotMcpServers, saveBotMcpServer } from "../../system/bot-mcp.js";
+import {
+  deleteBotMcpServer,
+  deleteUserMcpServer,
+  listBotMcpServers,
+  listRunnableUserMcpServers,
+  listUserMcpServers,
+  saveBotMcpServer,
+  saveUserMcpServer
+} from "../../system/bot-mcp.js";
+import {
+  clearMcpAuth,
+  getMcpAuthStatus,
+  mcpAuthKey,
+  saveMcpStaticCredentials
+} from "../../mcp/oauth-store.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { mcpBlocker, mcpAccess, mcpSources } from "../mcp-access.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -35,11 +49,25 @@ export class BotResourcesRpc {
       const access = mcpAccess([bot.expert_id]);
       const blocker = mcpBlocker() ?? (access.allowed?.length === 0 ? "expert"
         : !modelPool.supportsChatTools(selection) ? "model" : undefined);
-      const shared = clientOwner() ? mcpSources(bot.id, bot.project_path ?? undefined, () => true).shared.tools()
+      const botServers = listBotMcpServers(bot);
+      const botNames = new Set(botServers.map(item => item.name.toLowerCase()));
+      const sharedPluginNames = clientOwner() ? mcpSources(bot.id, bot.project_path ?? undefined, () => true).shared.tools()
         .filter(tool => (!access.allowed || access.allowed.includes(tool.qualifiedId)) &&
-          (!access.readOnly || tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint)) : [];
-      reply({ botId: bot.id, servers: listBotMcpServers(bot), blocker,
-        readOnly: access.readOnly, shared: [...new Set(shared.map(tool => tool.serverName))] });
+          (!access.readOnly || tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint))
+        .map(tool => tool.serverName) : [];
+      const sharedUserNames = clientOwner() && access.allowed?.length !== 0
+        ? listRunnableUserMcpServers()
+          .filter(item => !botNames.has(item.name.toLowerCase()))
+          .map(item => item.name)
+        : [];
+      const auth = Object.fromEntries(
+        botServers.map(srv => {
+          const key = srv.transport === "http" && srv.url ? mcpAuthKey({ url: srv.url }) : mcpAuthKey({ serverId: srv.id });
+          return [srv.id, getMcpAuthStatus(key)];
+        })
+      );
+      reply({ botId: bot.id, servers: botServers, auth, blocker,
+        readOnly: access.readOnly, shared: [...new Set([...sharedPluginNames, ...sharedUserNames])] });
     },
     "bot.mcp.save": ({ params, reply }) => {
       const bot = this.services.bots.requireBot(String(params.botId || ""));
@@ -59,9 +87,98 @@ export class BotResourcesRpc {
     },
     "bot.mcp.delete": ({ params, reply }) => {
       const bot = this.services.bots.requireBot(String(params.botId || ""));
-      const deleted = deleteBotMcpServer(bot, String(params.id || ""));
-      if (deleted) this.services.events.emit({ type: "bot.updated", botId: bot.id });
+      const id = String(params.id || "");
+      const deleted = deleteBotMcpServer(bot, id);
+      if (deleted) {
+        try { clearMcpAuth(mcpAuthKey({ serverId: id }), "credentials"); } catch { /* ignore */ }
+        this.services.events.emit({ type: "bot.updated", botId: bot.id });
+      }
       reply({ deleted });
+    },
+    "user.mcp.list": ({ reply }) => {
+      const servers = listUserMcpServers();
+      const auth = Object.fromEntries(
+        servers.map(srv => {
+          const key = srv.transport === "http" && srv.url ? mcpAuthKey({ url: srv.url }) : mcpAuthKey({ serverId: srv.id });
+          return [srv.id, getMcpAuthStatus(key)];
+        })
+      );
+      reply({ servers, auth, blocker: mcpBlocker() });
+    },
+    "user.mcp.save": ({ params, reply }) => {
+      const server = saveUserMcpServer({
+        id: typeof params.id === "string" ? params.id : undefined,
+        name: String(params.name ?? ""),
+        transport: params.transport === "http" ? "http" : "stdio",
+        command: typeof params.command === "string" ? params.command : null,
+        args: Array.isArray(params.args) ? params.args.map((a) => String(a)) : undefined,
+        url: typeof params.url === "string" ? params.url : null,
+        enabled: params.enabled !== false,
+        description: typeof params.description === "string" ? params.description : undefined
+      });
+      this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply(server);
+    },
+    "user.mcp.delete": ({ params, reply }) => {
+      const id = String(params.id || "");
+      const deleted = deleteUserMcpServer(id);
+      if (deleted) {
+        try { clearMcpAuth(mcpAuthKey({ serverId: id }), "credentials"); } catch { /* ignore */ }
+        this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      }
+      reply({ deleted });
+    },
+    "mcp.auth.status": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined
+      });
+      reply({ key, status: getMcpAuthStatus(key) });
+    },
+    "mcp.auth.save": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined
+      });
+      const rawEnv =
+        params.env && typeof params.env === "object" && !Array.isArray(params.env)
+          ? Object.fromEntries(
+              Object.entries(params.env as Record<string, unknown>).map(([k, v]) => [
+                k,
+                v === null || v === undefined ? null : String(v)
+              ])
+            )
+          : undefined;
+      const status = saveMcpStaticCredentials(key, {
+        ...(params.bearerToken !== undefined
+          ? { bearerToken: params.bearerToken === null ? null : String(params.bearerToken) }
+          : {}),
+        ...(params.clientId !== undefined
+          ? { clientId: params.clientId === null ? null : String(params.clientId) }
+          : {}),
+        ...(params.clientSecret !== undefined
+          ? { clientSecret: params.clientSecret === null ? null : String(params.clientSecret) }
+          : {}),
+        ...(rawEnv ? { env: rawEnv } : {})
+      });
+      this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply({ key, status });
+    },
+    "mcp.auth.clear": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined
+      });
+      const scope =
+        params.scope === "oauth" || params.scope === "credentials" ? params.scope : "all";
+      const cleared = clearMcpAuth(key, scope);
+      if (cleared) {
+        this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      }
+      reply({ cleared, status: getMcpAuthStatus(key) });
     },
     "bot.memory.topics": ({ params, reply }) => {
       const bot = this.services.bots.requireBot(String(params.botId || ""));

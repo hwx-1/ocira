@@ -10,12 +10,13 @@ import { Appear, PressableScale } from "../components/ui";
 
 const ios = Platform.OS === "ios";
 
-export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ groups, expanded, onToggle, approvals, readOnly, onTask }: {
+export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ groups, expanded, onToggle, searching, approvals, readOnly, onTask }: {
   groups: ReadonlyArray<TaskProjectGroup<T>>;
   expanded: ReadonlyMap<string, boolean>;
   onToggle: (key: string, next: boolean) => void;
   approvals?: PendingApproval[];
   readOnly?: boolean;
+  searching?: boolean;
   onTask: (task: T) => void;
 }) {
   const { theme } = useTheme();
@@ -26,10 +27,16 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
     if (firstKey !== undefined && !groups.some((group) => group.key === initialKey)) setInitialKey(firstKey);
   }, [firstKey, groups, initialKey]);
 
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { title } of groups) {
+    if (names.has(title)) duplicates.add(title);
+    names.add(title);
+  }
   return (
     <View style={styles.groups}>
       {groups.map((group) => {
-        const open = expanded.get(group.key) ?? group.key === (initialKey ?? firstKey);
+        const open = expanded.get(group.key) ?? (!!searching || group.key === (initialKey ?? firstKey));
         const Chevron = open ? ChevronDown : ChevronRight;
         const deviceName = group.deviceName || (readOnly ? "未知设备" : undefined);
         const titleMeta = [
@@ -38,7 +45,7 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
         ].filter(Boolean).join(" · ");
 
         return (
-          <View key={group.key} style={ios ? [styles.card, { backgroundColor: theme.bgElevated }] : styles.groupBlock}>
+          <View key={group.key} style={styles.groupBlock}>
             <PressableScale
               accessibilityLabel={[`项目：${group.title}`, titleMeta, `${group.tasks.length} 条已加载任务`, taskRecencyLabel(group.latest, true)].filter(Boolean).join("，")}
               accessibilityState={{ expanded: open }}
@@ -47,31 +54,32 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
                 styles.header,
                 {
                   borderBottomColor: theme.border,
-                  backgroundColor: pressed ? theme.bgHover : ios ? theme.bgElevated : theme.bgSubtle,
-                  ...(ios && { borderRadius: 0, paddingVertical: 13, borderBottomWidth: open ? StyleSheet.hairlineWidth : 0 })
+                  backgroundColor: pressed ? theme.bgHover : ios ? theme.bg : theme.bgSubtle,
+                  ...(ios && { borderRadius: 0, paddingVertical: 8, paddingHorizontal: 0, minHeight: 44 })
                 }
               ]}
               scaleTo={0.99}
             >
-              <Folder size={21} fill={ios ? theme.accentSoft : "none"} color={theme.accent} strokeWidth={1.9} />
+              {!ios && <Folder size={21} color={theme.accent} strokeWidth={1.9} />}
               <View style={styles.details}>
                 <View style={styles.titleRow}>
                   <Text numberOfLines={1} style={[styles.name, { color: theme.text }]}>{group.title}</Text>
                   <Text style={[styles.count, { color: theme.textTertiary }]}>{group.tasks.length}</Text>
                 </View>
-                {titleMeta ? (
+                {titleMeta && (!ios || duplicates.has(group.title)) ? (
                   <Text numberOfLines={1} ellipsizeMode="middle" style={[styles.pathMeta, { color: theme.textTertiary }]}>
                     {titleMeta}
                   </Text>
                 ) : null}
               </View>
+              {ios && deviceName && !duplicates.has(group.title) && <Text style={[typeScale.caption, { color: theme.textTertiary, maxWidth: "40%" }]} numberOfLines={1}>{deviceName}</Text>}
               {!ios && <Text style={[styles.recency, { color: theme.textTertiary }]} numberOfLines={1}>
                 {taskRecencyLabel(group.latest)}
               </Text>}
               <Chevron size={17} color={theme.textSecondary} />
             </PressableScale>
             {open ? (
-              <Rows style={ios ? styles.inset : styles.tasks}>
+              <Rows style={ios ? undefined : styles.tasks}>
                 {group.tasks.map((task, idx) => (
                   <TaskRow
                     key={task.id}
@@ -94,8 +102,6 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
 
 const styles = StyleSheet.create({
   groups: { gap: spacing.m },
-  inset: { paddingHorizontal: 14 },
-  card: { borderRadius: 21, borderCurve: "continuous", overflow: "hidden" },
   groupBlock: { gap: 0 },
   header: {
     minHeight: 42,

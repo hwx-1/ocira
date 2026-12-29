@@ -410,6 +410,13 @@ export function ConnectionSection() {
                   onChange={(allowGroupDispatch) => void update({ remote: { allowGroupDispatch } })}
                 />
               </Row>
+              <Row label={t("connection.remoteAllowGroupManagement")} desc={t("connection.remoteAllowGroupManagementDesc")}>
+                <Switch
+                  checked={remote.allowGroupManagement === true}
+                  disabled={!connected || busy || daemon.loading || !remote.allowGroupRead || !remote.allowGroupDispatch || !remote.allowDispatch}
+                  onChange={(allowGroupManagement) => void update({ remote: { allowGroupManagement } })}
+                />
+              </Row>
               <Row label={t("connection.remoteAllowGroupDecisions")} desc={t("connection.remoteAllowGroupDecisionsDesc")}>
                 <Switch
                   checked={remote.allowGroupDecisions === true}

@@ -29,6 +29,9 @@
     }
   },
   "plugins": {
+    "shell": {
+      "open": "(?:(?:mailto:|tel:|https?://)\\w+.+|x-apple\\.systempreferences:com\\.apple\\.preference\\.security\\?Privacy_(?:Accessibility|ScreenCapture))"
+    },
     "updater": {
       "endpoints": [
         "https://github.com/hwx-1/ocira/releases/latest/download/latest.json"

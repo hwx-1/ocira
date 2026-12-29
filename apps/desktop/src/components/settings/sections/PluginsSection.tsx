@@ -1,8 +1,8 @@
 import React, { useRef, useState } from "react";
-import { t, useI18n } from "../../../lib/i18n";
+import { useI18n } from "../../../lib/i18n";
 import { pluginCenterText as pluginText } from "./plugin-center-i18n";
 import { useSettings } from "../context";
-import { Card, Note, Row, SectionDescription, Switch } from "../primitives";
+import { Card, Note, Row, Switch } from "../primitives";
 import { PluginCenter } from "./PluginCenter";
 
 /** The switch gates legacy expert routing, not all plugin runtimes or permissions. */
@@ -23,15 +23,14 @@ export function PluginsSection() {
   };
   return (
     <div>
-      <SectionDescription desc={t("plugins.desc")} />
-      <Card>
+      <PluginCenter />
+      <Card className="oc-extension-route">
         <Row label={pluginText("plugins.legacyRouting")} desc={pluginText("plugins.legacyRoutingDesc")}>
           <Switch checked={daemon.settings.plugins.allowAll} label={pluginText("plugins.legacyRouting")}
             disabled={!connected || saving} onChange={(allowAll) => void update(allowAll)} />
         </Row>
         {error && <div role="alert"><Note tone="err">{error}</Note></div>}
       </Card>
-      <PluginCenter />
     </div>
   );
 }

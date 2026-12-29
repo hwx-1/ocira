@@ -25,6 +25,12 @@ export function createJobsRepository(db: Database.Database) {
       .run(record.id, record.taskId, record.workspacePath, record.command, record.pid, record.logPath, now, now);
   }
 
+  function attachJobPid(id: string, pid: number) {
+    const result = db.prepare("UPDATE jobs SET pid = ?, updated_at = ? WHERE id = ? AND pid IS NULL AND status = 'running'")
+      .run(pid, Date.now(), id);
+    if (result.changes !== 1) throw new Error("无法登记后台作业进程");
+  }
+
   function updateJob(id: string, status: string, exitCode: number | null) {
     db.prepare("UPDATE jobs SET status = ?, exit_code = ?, updated_at = ? WHERE id = ?").run(status, exitCode, Date.now(), id);
   }
@@ -42,5 +48,5 @@ export function createJobsRepository(db: Database.Database) {
     return db.prepare(`${JOB_SELECT} WHERE status IN ('running', 'terminating')`).all() as JobRow[];
   }
 
-  return { createJob, updateJob, getJob, listJobs, listRunningJobs };
+  return { createJob, attachJobPid, updateJob, getJob, listJobs, listRunningJobs };
 }

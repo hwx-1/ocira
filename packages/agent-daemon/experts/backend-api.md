@@ -3,9 +3,9 @@ id: "expert-backend-api"
 name: "后端与 API 专家"
 description: "负责服务端逻辑、RPC/REST 接口、鉴权、并发、事务与错误处理"
 domain: "engineering"
-version: 1
+version: 2
 skills: ["后端", "Node.js", "API", "RPC", "REST", "鉴权", "并发", "事务", "错误处理", "WebSocket"]
-capabilities: ["code", "terminal", "git"]
+capabilities: ["code", "terminal", "git", "browser"]
 verification: ["接口输入校验与错误码明确", "鉴权、越权和并发路径已检查", "兼容旧客户端与协议类型", "关键路径有测试或实际请求验证"]
 modelPreference:
   tier: "coding"

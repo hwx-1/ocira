@@ -69,3 +69,40 @@
   .oc-decision-panel [role="status"] { flex-basis: 100%; order: -1; }
   .oc-decision-panel button:last-child { margin-left: auto; }
 }
+/* The owner is already in the task header. Group and chat views still identify the sender. */
+.oc-task .oc-decision[data-single-action][data-collapsed=false] [data-decision-owner] {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+}
+.oc-task .oc-decision[data-single-action] [data-decision-toggle] { margin-inline-start: auto; }
+.oc-decision[data-single-action] .oc-decision-header { color: var(--amber); flex-shrink: 0; }
+.oc-decision[data-single-action] .oc-decision-body { padding-block: 3px; }
+.oc-decision[data-single-action] .oc-decision-footer { flex-shrink: 0; row-gap: 6px; padding-inline: 4px; }
+.oc-decision-footer > [role=radiogroup] { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin-inline-end: 8px; }
+.oc-decision-footer .oc-decision-option { padding: 6px 9px; gap: 7px; font-size: 12.5px; border-radius: 9px; }
+.oc-decision-footer .oc-decision-check {
+  width: 15px; height: 15px; border-radius: 50%; background: transparent;
+  font-size: 0; box-shadow: 0 0 0 1px var(--border-strong) inset;
+}
+.oc-decision-footer [data-selected=true] .oc-decision-check { box-shadow: none; }
+.oc-decision-footer .oc-decision-check svg { display: none; }
+.oc-decision-footer [data-selected=true] .oc-decision-check::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--bg-main); }
+.oc-decision-footer > textarea { order: -1; flex-basis: 100%; max-height: 50px; }
+.oc-decision-footer > button:last-child { margin-inline-start: auto; }
+@container (max-width: 610px) {
+  .oc-decision[data-single-action] .oc-decision-footer > [role=status] { flex-basis: 100%; padding-inline-start: 0; }
+}
+@container (max-width: 332px) {
+  .oc-decision-footer > [role=radiogroup] { margin-inline-end: 0; }
+  .oc-decision-footer .oc-decision-option { padding-inline: 5px; gap: 5px; }
+  .oc-decision[data-single-action] .oc-decision-footer > button:last-child { padding-inline: 9px; }
+}
+@container (max-width: 280px) {
+  .oc-decision[data-single-action] .oc-decision-footer > button:last-child { padding-inline: 7px; }
+  .oc-decision-footer .oc-decision-option { padding-inline: 4px; gap: 4px; }
+  .oc-decision-footer > button:last-child > .lucide-arrow-right { display: none; }
+  .oc-decision-footer > textarea { max-height: 42px; }
+}
+@media (forced-colors: active) {
+  .oc-decision-footer .oc-decision-check { outline: 1px solid CanvasText; }
+  .oc-decision-footer [data-selected=true] .oc-decision-check::before { background: Highlight; }
+}

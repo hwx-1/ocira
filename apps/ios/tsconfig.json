@@ -3,6 +3,8 @@
   "compilerOptions": {
     "strict": true,
     "paths": {
+      "react": ["./node_modules/@types/react/index"],
+      "react/*": ["./node_modules/@types/react/*"],
       "@/*": ["./src/*", "../../packages/mobile-shared/src/*"],
       "@shared/*": ["../../packages/mobile-shared/*"]
     }

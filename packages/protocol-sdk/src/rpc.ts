@@ -5,6 +5,8 @@ import { TurnCollaborationModeSchema, type TaskInput, type TurnCollaborationMode
 import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
+import type { GroupCommandKind } from "./group-command.js";
+import type { GroupPlanSnapshot, GroupPlanState, GroupReviewVerdict } from "./group-plan.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 import { SandboxModeSchema } from "./settings.js";
 
@@ -102,6 +104,61 @@ export const DelegatedTaskSteerParamsSchema = DelegatedTaskStopParamsSchema.exte
 export type DelegatedTaskSteerParams = z.infer<typeof DelegatedTaskSteerParamsSchema>;
 export type DelegatedTaskSteerResult = { status: "queued" | "duplicate" | "not_active" | "queue_full" };
 
+/** A revision can only change an instruction. Execution identity, dependencies,
+ * write scope and approvals belong to the live host. */
+export const WorkflowRevisionParamsSchema = z.object({
+  taskId: z.string().min(1).max(160).regex(/^\S+$/u),
+  attemptId: BotReviewAttemptIdSchema,
+  round: z.number().int().positive().safe(),
+  nodeId: z.string().min(1).max(160).regex(/^[a-zA-Z0-9_-]+$/u),
+  expectedRevision: z.number().int().nonnegative().safe(),
+  instruction: z.string().trim().min(1).max(4000)
+}).strict();
+export type WorkflowRevisionParams = z.infer<typeof WorkflowRevisionParamsSchema>;
+export interface WorkflowRevision {
+  revision: number;
+  instruction: string;
+  state: "queued" | "applied" | "missed";
+}
+
+const WorkflowTargetSchema = WorkflowRevisionParamsSchema.pick({
+  taskId: true, attemptId: true, round: true
+}).extend({ expectedVersion: z.number().int().nonnegative().safe() });
+
+/** Controls are bound to a live attempt. Older windows cannot resume a newer pause
+ * or retry a step that has already been tried again, even with the same text. */
+export const WorkflowControlParamsSchema = z.discriminatedUnion("action", [
+  WorkflowTargetSchema.extend({ action: z.literal("pause") }).strict(),
+  WorkflowTargetSchema.extend({ action: z.literal("resume") }).strict(),
+  WorkflowTargetSchema.extend({ action: z.literal("finish") }).strict(),
+  WorkflowTargetSchema.extend({
+    action: z.literal("retry"),
+    nodeId: WorkflowRevisionParamsSchema.shape.nodeId,
+    expectedRevision: WorkflowRevisionParamsSchema.shape.expectedRevision,
+    instruction: WorkflowRevisionParamsSchema.shape.instruction.optional()
+  }).strict()
+]);
+export type WorkflowControlParams = z.infer<typeof WorkflowControlParamsSchema>;
+export const WorkflowSuggestionParamsSchema = WorkflowTargetSchema.extend({
+  nodeId: WorkflowRevisionParamsSchema.shape.nodeId,
+  expectedRevision: WorkflowRevisionParamsSchema.shape.expectedRevision
+}).strict();
+export type WorkflowSuggestionParams = z.infer<typeof WorkflowSuggestionParamsSchema>;
+/** Plain text for review. A suggestion carries no authority to revise or retry. */
+export const WorkflowSuggestionSchema = z.object({ guidance: z.string().trim().min(1).max(600) }).strict();
+export type WorkflowSuggestion = z.infer<typeof WorkflowSuggestionSchema>;
+export interface WorkflowControlState {
+  version: number;
+  paused: boolean;
+  retryable: string[];
+  closed?: boolean;
+}
+export interface WorkflowRetry {
+  nodeId: string;
+  attempt: number;
+  change?: WorkflowRevision;
+}
+
 export interface DelegatedTaskEvent {
   seq: number;
   createdAt: number;
@@ -142,6 +199,9 @@ export const RpcRequestSchema = z.object({
     "task.delegation.read",
     "task.delegation.stop",
     "task.delegation.steer",
+    "task.workflow.revise",
+    "task.workflow.control",
+    "task.workflow.suggest",
     "task.reviewBotResult",
     "task.artifacts",
     "task.followUp",
@@ -311,6 +371,10 @@ export const RpcRequestSchema = z.object({
     "memory.v2.setStatus",
     "memory.v2.delete",
     "memory.v2.clear",
+    "memory.v2.usage",
+    "memory.v2.usageClear",
+    "memory.v2.indexStatus",
+    "memory.v2.rebuildIndex",
     "memory.summaries.get",
     "memory.summaries.set",
     "memory.summaries.run",
@@ -333,6 +397,13 @@ export const RpcRequestSchema = z.object({
     "bot.mcp.delete",
     "bot.mcp.resolve",
     "bot.mcp.inspect",
+    "user.mcp.list",
+    "user.mcp.save",
+    "user.mcp.delete",
+    "user.mcp.inspect",
+    "mcp.auth.status",
+    "mcp.auth.save",
+    "mcp.auth.clear",
     "bot.chats.list",
     "bot.chats.create",
     "bot.connectors.list",
@@ -508,6 +579,8 @@ export const TaskStartParamsSchema = z
     attachmentIds: z.array(z.string()).optional(),
     /** 仅对显式开启的任务生效：DAG 生成后等待人工批准计划再执行 */
     requirePlanApproval: z.boolean().optional(),
+    /** Generate actionable steps without requiring a separate plan approval. */
+    autoWorkflow: z.boolean().optional(),
     /** 显式协作模式（对齐 Codex Collaboration Mode）：auto / plan / clarify / execute */
     turnMode: TurnCollaborationModeSchema.optional(),
     /** 单任务权限档位（可选）：只能在桌面端当前全局档位基础上收紧，不能提升。 */
@@ -553,6 +626,30 @@ export type DaemonEvent = (
       type: "dag.plan_created";
       taskId: string;
       plan: DagExecutionPlan;
+      source?: "agent" | "direct" | "fallback";
+    }
+  | {
+      type: "dag.workflow_ready";
+      taskId: string;
+      attemptId: string;
+      round: number;
+      control?: WorkflowControlState;
+    }
+  | {
+      type: "dag.workflow_state";
+      taskId: string;
+      attemptId: string;
+      round: number;
+      control: WorkflowControlState;
+      retry?: WorkflowRetry;
+    }
+  | {
+      type: "dag.node_revised";
+      taskId: string;
+      attemptId: string;
+      nodeId: string;
+      round: number;
+      change: WorkflowRevision;
     }
   | {
       type: "dag.node_update";
@@ -563,6 +660,10 @@ export type DaemonEvent = (
       status: DagNodeStatus;
       failure?: DagFailure;
       skipped?: boolean;
+      recovery?: { kind: "repair" | "retest"; forNode: string; dependsOn: string[]; instruction?: string };
+      phase?: string;
+      toolCallId?: string;
+      toolStatus?: "completed" | "failed";
       outputChunk?: string;
       chunkKind?: "text" | "status";
       timestamp?: number;
@@ -964,6 +1065,8 @@ export type DaemonEvent = (
   | {
       type: "pty.stdout";
       taskId: string;
+      sandboxId?: string;
+      toolCallId?: string;
       chunk: string;
     }
   | {
@@ -1150,6 +1253,7 @@ export type DaemonEvent = (
       /** 群成员实时状态（驱动成员状态 pill，不持久化） */
       type: "group.member_status";
       groupId: string;
+      threadId?: string;
       botId: string;
       taskId: string | null;
       status: GroupMemberState;
@@ -1629,6 +1733,10 @@ export interface MemoryEntry {
   /** Active entries omit state for compatibility with older engines. */
   state?: "active" | "disabled" | "stale";
   validUntil?: number;
+  category?: import("./memory.js").MemoryCategory;
+  importance?: number;
+  accessCount?: number;
+  lastAccessedAt?: number;
 }
 
 /** Pending, owner-local evidence. This is not a usable memory until reviewed. */
@@ -1734,6 +1842,7 @@ export type GroupMemberState =
   | "interrupted";
 
 export interface GroupMemberStatus {
+  threadId?: string;
   botId: string;
   taskId: string | null;
   status: GroupMemberState;
@@ -1789,7 +1898,16 @@ export interface GroupMessageMeta {
   editState?: import("./message-changes.js").GroupEditState;
   editedAt?: number;
   sourceMessageId?: number;
-  planState?: "executing" | "reviewing" | "paused" | "completed" | "cancelled";
+  reviewBlocked?: boolean;
+  planState?: GroupPlanState;
+  planSnapshot?: GroupPlanSnapshot;
+  planCommand?: GroupCommandKind;
+  /** 查询当时的任务板快照。展示名、标题和状态无需从回复正文反推。 */
+  planProgress?: {
+    summary: string;
+    steps: Array<{ id: string; botId?: string; botName: string; title: string; status: GroupBoardTaskStatus }>;
+  };
+  reviewVerdict?: GroupReviewVerdict;
   status?: string;
   result?: string;
   runId?: string;
@@ -1889,6 +2007,14 @@ export interface GroupMessageMeta {
   pendingStepsCount?: number;
 }
 
+/** A history window can omit every plan transition. Include the thread's current projection independently. */
+export interface GroupMessagesResult {
+  groupId: string;
+  threadId?: string;
+  messages: GroupMessageView[];
+  plan?: GroupPlanSnapshot;
+}
+
 /** 群内单条消息（group.messages / group.message） */
 export interface GroupMessageView {
   id: number;
@@ -1920,6 +2046,7 @@ export interface WorkerInfo {
   /** persona / 模型来源（群聊派发时为群成员机器人） */
   botId: string | null;
   groupId: string | null;
+  groupThreadId?: string;
   projectPath: string;
   /** 执行记录（轮次载体）；worker 与 task 1:1，轮次记在 task_rounds */
   taskId: string | null;

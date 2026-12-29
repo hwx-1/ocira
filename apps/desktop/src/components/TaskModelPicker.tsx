@@ -35,7 +35,7 @@ export function TaskModelPicker({ title, label, modelId, models, taskModels, has
   const icon = selected ? <TaskModelIcon model={selected} size={14} /> :
     modelId ? <ModelIcon name={displayLabel} size={14} /> : <Sparkles size={14} />;
   return (
-    <Picker icon={icon} label={displayLabel} alignRight menuClassName="min-w-[258px]" title={title}>
+    <Picker variant="model" icon={icon} label={displayLabel} alignRight menuClassName="min-w-[258px]" title={title}>
       {(close) => {
         const select = (id: string) => { onChange(id); close(); };
         const grouped = taskModels !== null ? groupTaskModels(taskModels) : [];
@@ -47,7 +47,7 @@ export function TaskModelPicker({ title, label, modelId, models, taskModels, has
               <MenuItem key={model.id} primary={splitLegacyPlatformDisplay(model.displayName).model} icon={<ModelIcon name={model.displayName} />}
                 selected={model.id === modelId} onClick={() => select(model.id)} />
             )) : grouped.map(({ key, label: group, iconId, entries }) => (
-              <div role="group" aria-label={group} key={key} className="mt-1.5 border-t border-line/50 pt-1.5 first:mt-1">
+              <div role="group" aria-label={group} key={key} className="mt-2 pt-1 first:mt-1">
                 <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[10.5px] font-medium text-fg-faint">
                   {iconId && <ProviderBrandIcon id={iconId} size={11} />}
                   <span className="truncate">{group}</span>

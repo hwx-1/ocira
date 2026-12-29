@@ -1,6 +1,8 @@
 import React, { useContext, useEffect, useState } from "react";
 import { Bot, CheckCircle2, ChevronDown, ChevronRight, Hand, Loader2, Network, PanelRightOpen, Send, Trash2, XCircle } from "lucide-react";
 import { DelegatedTaskDrawer } from "./DelegatedTaskDrawer";
+import { TaskProgress } from "./Controls";
+import { reportedPercent } from "../lib/group-work";
 import { DelegatedOverlayAllowed } from "../lib/delegated-overlay";
 import { useI18n } from "../lib/i18n";
 import type { EphemeralSwarmView, TaskDetail } from "../lib/workspace-types";
@@ -152,6 +154,11 @@ export function EphemeralSwarmCard({ swarm, detail, defaultOpen, taskId }: {
               <div className="space-y-2">
                 {swarm.tasks.map((task) => {
                   const latest = task.progress.at(-1);
+                  const phase = task.status === "running" || task.status === "completed" || task.status === "failed"
+                    ? task.status : "idle";
+                  const reported = reportedPercent(latest?.percent);
+                  const percent = phase === "completed" ? 100 : phase === "idle" || (phase === "failed" && reported === 100)
+                    ? undefined : reported;
                   return (
                     <div key={task.id} data-board-status={task.status} className="rounded-lg bg-surface/80 px-3 py-2 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
@@ -160,7 +167,7 @@ export function EphemeralSwarmCard({ swarm, detail, defaultOpen, taskId }: {
                         ) : task.status === "failed" || task.status === "cancelled" ? (
                           <XCircle size={13} className="shrink-0 text-red" />
                         ) : (
-                          <Loader2 size={13} className={`shrink-0 text-amber ${task.status === "open" ? "" : "animate-spin"}`} />
+                          <Loader2 size={13} className={`shrink-0 ${phase === "running" ? "text-[var(--oc-running)] motion-safe:animate-spin" : "text-fg-muted"}`} />
                         )}
                         <span className="font-medium text-fg">{task.title}</span>
                         <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] text-fg-muted">{phaseLabel[task.status]}</span>
@@ -170,7 +177,7 @@ export function EphemeralSwarmCard({ swarm, detail, defaultOpen, taskId }: {
                           </span>
                         )}
                         <div className="ml-auto flex items-center gap-1.5">
-                          {latest?.percent !== undefined && <span className="font-code text-[11px] text-fg-faint">{latest.percent}%</span>}
+                          {percent != null && <span className="font-code text-[11px] text-fg-muted">{percent}%</span>}
                           {taskId && overlayAllowed && <button type="button" className="oc-button oc-button--icon oc-button--compact"
                             aria-label={zh ? `打开子任务记录：${task.title}` : `Open delegated task: ${task.title}`}
                             title={zh ? "打开子任务记录" : "Open delegated task"}
@@ -187,16 +194,9 @@ export function EphemeralSwarmCard({ swarm, detail, defaultOpen, taskId }: {
                           依赖：{task.dependsOn.map((id) => taskTitle.get(id) ?? id).join("、")}
                         </div>
                       )}
-                      {(task.status === "completed" || latest?.percent !== undefined) && (
-                        <progress
-                          aria-label={`${task.title}的执行进度`}
-                          max={100}
-                          value={task.status === "completed" ? 100 : latest?.percent}
-                          className="mt-2 h-1.5 w-full accent-accent"
-                        />
-                      )}
+                      <TaskProgress label={zh ? `${task.title}的执行进度` : `Progress for ${task.title}`} state={phase} value={percent} />
                       {task.progress.length > 0 && (
-                        <ul className="mt-1.5 space-y-1 border-l-2 border-line pl-2.5 text-[11.5px] text-fg-muted">
+                        <ul className="mt-2 space-y-1 text-[11.5px] text-fg-muted">
                           {task.progress.map((item, idx) => (
                             <li key={idx} className="leading-[1.5]">
                               <span className="font-medium text-fg">[{item.phase}]</span> {item.summary}

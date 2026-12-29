@@ -1,7 +1,11 @@
 import { CLI_IDLE_MS } from "../../workers/cli-runtime.js";
+import { browserRequest, singleBrowserSource } from "../../intent/browser.js";
 import { fileAuthority } from "./file-access.js";
+import { sandboxResourcesCurrent, sandboxSignal } from "../../sandbox/runtime/instance-pool.js";
+import { SandboxToolRuntime } from "../../sandbox/runtime/workspace-tools.js";
 import { scopeTools } from "../../sandbox/write-scope.js";
 import { historySync } from "../../system/history-sync.js";
+import { captureTaskRead } from "../../system/thread-memory.js";
 import { tool } from "ai";
 import { z } from "zod";
 import type { SystemToolName } from "@myagent/protocol-sdk";
@@ -17,31 +21,40 @@ import { createGroupBoardTools } from "../../system/group-board.js";
 import { createGroupCollabTools } from "../../system/group-collab-tools.js";
 import { runHooks } from "../../system/hooks.js";
 import { fullAccessAutoApproval } from "../../sandbox/policy.js";
+import { delegatedComputerUse } from "../../plugin-runtime/host-capabilities.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
 import { computerEnabled, createComputerUseTools } from "../../sandbox/computer-use.js";
-import { createBrowserTools } from "../../sandbox/browser.js";
+import { browserBlocker, createBrowserTools } from "../../sandbox/browser.js";
+import { expertBrowserTools } from "../runtime/chat-browser.js";
+import { pendingAttemptId } from "../../system/task-settlement.js";
 import { engineSettings } from "../../system/settings.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 import type { DagEngineHooks } from "../../orchestrator/dag-engine.js";
 
 /** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
-function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false) {
+function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false, taskSignal?: AbortSignal) {
   if (!entry || typeof entry.execute !== "function") return entry;
   const execute = entry.execute.bind(entry);
   return {
     ...entry,
     execute: async (...args: unknown[]) => {
+      const signal = sandboxSignal(taskId, taskSignal);
       // Persist uncertainty *before* entering an adapter. The process may exit
       // before the stream reports the call, let alone the node's final state.
       if (attemptId && !isReadOnlyTool(name) && !recordPossibleChanges(taskId, attemptId)) {
         throw new Error("任务已被替换，未执行此操作");
       }
       // pre-tool 钩子失败 → 阻断本次工具调用（钩子默认关闭，开启即视为用户接受这层保护）
-      const pre = !consultation && runHooks("pre-tool", { taskId, cwd, toolName: name });
+      const pre = !consultation && engineSettings.get().hooks.enabled &&
+        await runHooks("pre-tool", { taskId, cwd, toolName: name, signal });
+      signal?.throwIfAborted();
       if (pre && !pre.ok) {
         return { error: `pre-tool 钩子失败，已阻止调用 ${name}: ${pre.failure?.command} → ${pre.failure?.reason}` };
+      }
+      if (pre && !sandboxResourcesCurrent(taskId)) {
+        return { status: "rejected", code: "PERMISSIONS_CHANGED", error: "执行钩子期间任务、目录或权限已变化，工具未启动" };
       }
       try {
         daemonDb.recordToolCall(taskId, name);
@@ -51,7 +64,9 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string, c
       const result = checks
         ? await checks.observe(name, args[0] as Record<string, unknown>, () => execute(...args))
         : await execute(...args);
-      const post = !consultation && runHooks("post-tool", { taskId, cwd, toolName: name });
+      // A hook added or edited while a read was running has no reservation.
+      const post = !consultation && !signal?.aborted && engineSettings.get().hooks.enabled &&
+        sandboxResourcesCurrent(taskId) && await runHooks("post-tool", { taskId, cwd, toolName: name, signal });
       if (post && !post.ok) console.error(`[Hooks] post-tool 钩子失败（任务 ${taskId} · ${name}）: ${post.failure?.reason}`);
       return result;
     }
@@ -59,10 +74,12 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string, c
 }
 
 export class DagTools {
+  readonly sandboxes = new SandboxToolRuntime();
+
   constructor(
     private readonly host: Pick<TaskHost,
       | "appendGroupBoardMessage" | "askFromTask" | "broadcast" | "busyGroupBotIds"
-      | "cliRuntime" | "emit" | "emitBoardUpdated" | "isGroupBoardTask" | "jobManager"
+      | "cliRuntime" | "createMemoryTools" | "desktopBrowser" | "emit" | "emitBoardUpdated" | "isGroupBoardTask" | "jobManager"
       | "mailboxView" | "ptyRunner" | "sendMailbox" | "dispatchQuestion" | "waitForWorker" | "workerView"
     >,
     private readonly tasks: Pick<TaskRuntime, "approvals" | "delegation" | "state">
@@ -94,6 +111,32 @@ export class DagTools {
           fileAuthority(this.tasks, taskId, entry, abortSignal, !!options?.delegated, canRequestExternalOutput),
           abortSignal, canRequestExternalOutput);
         const round = task && daemonDb.getTaskRound(taskId, task.round);
+        const desktop = entry?.localWorkspace && entry.controller.signal === abortSignal && !options?.delegated &&
+          !request && !task?.untrustedEvent && !task?.parentTaskId && !browserBlocker()
+          ? this.host.desktopBrowser(entry.delegationOwner, taskId) : undefined;
+        const initialBot = task?.botId ? daemonDb.getBot(task.botId) : undefined;
+        const prompt = round?.rawPrompt ?? task?.prompt ?? "";
+        const web = desktop && browserRequest(prompt);
+        const browser = desktop && entry && task ? createBrowserTools({
+          lookup: web?.lookup && !web.address,
+          primarySource: web?.primarySource,
+          sourceUrl: singleBrowserSource(prompt, web),
+          abortSignal, openUrl: desktop.openUrl,
+          live: name => {
+            const current = daemonDb.getTask(taskId);
+            if (!entry.localWorkspace || !desktop.active() || entry.delegationOwner !== namedAgentOwner() ||
+                this.tasks.state.activeTasks.get(taskId) !== entry || pendingAttemptId(taskId) !== entry.attemptId ||
+                !current || current.archivedAt || current.status !== "running" || current.round !== task.round ||
+                !historySync.canUseTask(taskId, current.createdAt) ||
+                current.groupId && !daemonDb.groupAttemptCurrent(taskId, entry.attemptId)) return false;
+            if (task.botId) {
+              const bot = daemonDb.getBot(task.botId);
+              if (!bot?.enabled || !initialBot || bot.expert_id !== initialBot.expert_id ||
+                  bot.project_path !== initialBot.project_path || !expertBrowserTools(bot.expert_id).includes(name)) return false;
+            }
+            return expertBrowserTools(round?.expertId ?? task.expertId).includes(name);
+          }
+        }) : undefined;
         const localComputer = () => computerEnabled() && !options?.delegated && !!entry?.localWorkspace &&
           entry.controller.signal === abortSignal && entry.delegationOwner === namedAgentOwner() &&
           this.tasks.state.activeTasks.get(taskId) === entry && !task?.workerId && !task?.parentTaskId &&
@@ -102,19 +145,18 @@ export class DagTools {
           ...fsTools,
           "pty.execCommand": this.host.ptyRunner.createExecTool(primary, taskId, this.host.jobManager, abortSignal, extra, !options?.delegated),
           ...(!options?.delegated && this.host.jobManager.createTools(primary, taskId)),
-          // 电脑操控（设置页「电脑操控」）：开关关闭 / 未授权应用 / 未审批都会在工具内部拒绝；动作实时广播供桌面小窗可视化展示
-          ...(localComputer() && createComputerUseTools(taskId, req => this.tasks.approvals.requestApproval(req, abortSignal),
+          // Only the built-in adapter can attest local origin. Remote control uses a separate RPC.
+          ...(localComputer() && createComputerUseTools(taskId, req => this.tasks.approvals.requestApproval(req, abortSignal, "computer"),
             abortSignal, round?.modelSelection, ev => {
               // Only the live desktop receives image data. Replay stores the action status.
               if (ev.screenshotDataUrl) this.host.emit({ ...ev });
               else this.host.broadcast({ ...ev });
-            }, localComputer)),
-          // 浏览器工具（设置页「浏览器」）：遵守启用开关与域名黑白名单
-          ...createBrowserTools({
-            taskId,
-            openUrl: (url, tid) => this.host.broadcast({ type: "browser.open_url", url, taskId: tid }),
-            abortSignal
-          }),
+            }, {
+              live: localComputer,
+              trustedLocal: () => !delegatedComputerUse.getStore() &&
+                this.tasks.approvals.isTrustedLocalWorkspaceAttempt(daemonDb.getTask(taskId), abortSignal)
+            })),
+          ...browser,
           ...createQueueTools(
             {
               spawn: (p) => this.tasks.delegation.spawnSubTask(p),
@@ -230,9 +272,16 @@ export class DagTools {
             entry.checksForMemoryOnly = !requireWorkspaceChecks;
           }
         }
+        const owner = {
+          taskId, roots: { primary, extra, reference }, signal: abortSignal, round: entry?.controller.signal,
+          current: () => this.tasks.state.activeTasks.get(taskId) === entry && !entry?.controller.signal.aborted
+        };
         return Object.fromEntries(
-          Object.entries(scopeTools(tools, primary, request?.contract.outputs)).map(([name, tool]) =>
-            [name, countToolCalls(tool, taskId, name, primary, entry?.checks, entry?.attemptId, request?.kind === "question")])
+          Object.entries(scopeTools(tools, primary, request?.contract.outputs)).map(([name, tool]) => {
+            const observed = countToolCalls(tool, taskId, name, primary, entry?.checks, entry?.attemptId,
+              request?.kind === "question", abortSignal);
+            return [name, this.sandboxes.bind(owner, name, observed)];
+          })
         ) as Record<SystemToolName, any>;
       },
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
@@ -243,7 +292,21 @@ export class DagTools {
         if (!task?.groupId || !task.botId) {
           const active = task && this.tasks.state.activeTasks.get(taskId);
           const history = task && active && createTaskHistoryReader(task, active.attemptId, active.controller.signal);
-          return history ? { ...localTools, "history.readRound": history } : localTools;
+          const memoryBundle = task && active && !task.untrustedEvent && !task.archivedAt && this.host.createMemoryTools
+            ? this.host.createMemoryTools({
+              projectPath: task.workspacePath,
+              botId: task.botId ?? undefined,
+              projectOnly: Boolean(task.parentTaskId || task.workerId || task.groupId),
+              tracking: { threadKind: "task", threadId: task.id, turnId: String(task.round) },
+              canRead: captureTaskRead(task.id),
+              canSave: active.canSaveExplicit
+            })
+            : undefined;
+          return {
+            ...localTools,
+            ...memoryBundle?.tools,
+            ...(history ? { "history.readRound": history } : {})
+          };
         }
         const bot = daemonDb.getBot(task.botId);
         const groupId = task.groupId;

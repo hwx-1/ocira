@@ -1,4 +1,5 @@
 import { daemonConfig } from "../../config.js";
+import { keepDelegatedFollowUp } from "../../context/message-provenance.js";
 import type { AgentLoopInput, AgentLoopResult } from "./contracts.js";
 import { retryStatus } from "./progress.js";
 import { nodeReporter } from "./node-reporter.js";
@@ -10,18 +11,27 @@ export type { AgentModels } from "./runtime.js";
 export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Promise<AgentLoopResult> {
   const { taskId, node, expert, signal, progress, structuredHistory } = input;
   const maxSteps = daemonConfig.taskNodeMaxSteps;
+  const revision = () => {
+    if (node.requestedUserInput || signal?.aborted) return;
+    const instruction = input.revision?.take();
+    if (!instruction) return;
+    return "【本机用户修改了当前步骤】仅替换本步骤后续执行指令。保留已完成的结果，不重复执行结果不明的操作，不扩大权限或写入范围。\n" + instruction;
+  };
   return runAgent(models, {
     request: {
       traceId: taskId, expertId: expert.id, tier: expert.modelPreference.tier,
       temperature: expert.modelPreference.temperature, cwd: input.workspaceRoot,
       readOnlyGroupAnalysis: input.readOnlyGroupAnalysis, abortSignal: signal,
+      beforeStep: input.beforeStep,
       advisoryReasoningEffort: input.advisoryReasoningEffort,
       system: input.systemPrompt, contextSources: input.contextSources, groupHandoff: input.groupHandoff,
       takeSteering() {
         if (node.requestedUserInput || signal?.aborted) return;
+        const edit = revision();
         const updates = input.consumeSteeringMessages?.(taskId, signal) ?? [];
         const text = updates.map(s => s.trim()).filter(Boolean).join("\n");
         if (!text) {
+          if (edit) return edit;
           const replies = input.consumePeerReplies?.(taskId, signal);
           if (!replies?.length) return;
           progress("\n[收到同事回信] 已关联原任务。\n");
@@ -29,7 +39,7 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
         }
         input.onSteering?.(updates);
         progress("\n🧭 [收到实时引导] 已将用户新指示注入当前执行上下文。\n");
-        return "【用户实时纠偏指令】请在保留已完成工作的前提下立即调整后续步骤：\n" + text;
+        return [edit, "【用户实时纠偏指令】请在保留已完成工作的前提下立即调整后续步骤：\n" + text].filter(Boolean).join("\n\n");
       }
     },
     messages: structuredHistory?.length ? structuredHistory : [{ role: "user", content: input.prompt }],
@@ -39,6 +49,15 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
     expectation: input.expectation,
     fallback: input.fallback,
     question: () => node.requestedUserInput ? node.askedQuestionsText : undefined,
+    // Also cover a change that arrived during the last, text-only response.
+    followUp: input.revision && {
+      kind: "revise",
+      pending: input.revision.pending,
+      take() {
+        const content = revision();
+        if (content) return keepDelegatedFollowUp({ role: "user" as const, content });
+      }
+    },
     limits: nodeLimits(maxSteps),
     observer: {
       ...nodeReporter(input),

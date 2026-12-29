@@ -21,12 +21,19 @@ export function dependencyState(
 
 export function nodeActivity(item: VisualNodeItem, nodes: VisualOverview["nodeMap"]) {
   if (item.status === "unconfirmed") return "未收到节点的终态事件";
-  const dependency = dependencyState(item.node.dependsOn ?? [], id => nodes[id]);
+  const retry = item.node.recoveredBy && nodes[item.node.recoveredBy];
+  if (retry && retry.status === "completed") return "已修复并复测通过";
+  if (retry && (retry.status === "pending" || retry.status === "running")) return "已安排修复与复测";
+  const dependency = dependencyState(item.node.dependsOn ?? [], id => {
+    const replacement = nodes[id]?.node.recoveredBy;
+    return nodes[replacement ?? id];
+  });
   if ((item.status === "pending" || item.status === "failed") && dependency.kind === "blocked") {
     return `前置未交付：${dependency.title}`;
   }
   if (item.status === "pending") return dependency.kind === "waiting" ? `等待前置：${dependency.title}` : "等待调度";
   if (item.status === "waiting_approval") return "等待审批";
+  if (item.status === "failed" && item.node.failureSummary) return item.node.failureSummary;
   if (item.node.contextCompacting && item.status === "running") return "整理上下文";
   if (item.node.modelRetry && item.status === "running") return "模型请求正在重试";
   return item.latestPhase || (item.status === "completed" ? "已完成" : item.status === "failed" ? "执行失败" : "正在执行");
@@ -37,9 +44,9 @@ export function executionAttention(task: TaskSummary, overview: VisualOverview, 
   const nodes = overview.nodes.filter(node => node.round === round);
   const handoffs = board.filter(item => (item.round ?? 1) === round);
   const closed = CLOSED.has(task.status);
-  const failed = nodes.find(node => node.status === "failed");
+  const failed = nodes.find(node => node.status === "failed" && !node.node.recoveredBy && !node.node.skipped);
   const blocker = !closed ? nodes.find(node => node.status === "pending"
-    && dependencyState(node.node.dependsOn ?? [], id => overview.nodeMap[id]).kind === "blocked") : undefined;
+    && dependencyState(node.node.dependsOn ?? [], id => overview.nodeMap[overview.nodeMap[id]?.node.recoveredBy ?? id]).kind === "blocked") : undefined;
   const workerFailure = handoffs.find(item => item.status === "failed" || item.status === "cancelled");
   const running = task.status === "running" ? nodes.find(node => node.status === "running") : undefined;
   const activeHandoff = task.status === "running" && (handoffs.find(item => item.status === "running")

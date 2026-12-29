@@ -51,9 +51,22 @@ it("replays exactly the corrected transcript, matches receipts and carries usage
 
 it("stops on an orphan receipt even when a follow-up is queued", async () => {
   const { models, run, observer } = fixture([result, text("looks complete"), finish]);
-  run.followUp = { pending: () => true, take: () => undefined };
+  run.followUp = { kind: "append", pending: () => true, take: () => undefined };
   expect((await runAgent(models, run)).finishReason).toBe("interrupted");
   expect(observer.result).toHaveBeenCalledWith("c", undefined);
+});
+
+it.each(["append", "revise"] as const)("gates a late tool proposal according to the %s instruction", async kind => {
+  const { models, run, requests } = fixture([text("done"), finish]);
+  let changed = false;
+  run.followUp = { kind, pending: () => changed, take: () => undefined };
+  run.request.beforeStep = async at => { if (at === "tool") changed = true; };
+  await runAgent(models, run);
+  const tools = requests[0].getStepTools!();
+  const receipt = await tools.fs_readFile.execute!({}, { toolCallId: "read", messages: [] });
+  expect(changed).toBe(true);
+  if (kind === "revise") expect(receipt).toMatchObject({ error: expect.stringContaining("本次调用未执行") });
+  else expect(receipt).toBe("ok");
 });
 
 it("closes both tool routes and CLI writes in a forced summary", async () => {
@@ -83,6 +96,7 @@ it("rejects a repeated empty call and never replays partial text or an unpaired 
 it("does not apply text-only recovery to a queued follow-up", async () => {
   const { models, run, requests } = fixture([emptyCall], [text("first"), finish], [text("next"), finish]);
   run.followUp = {
+    kind: "revise",
     pending: () => requests.length === 2,
     take: () => requests.length === 2 ? { role: "user", content: "follow-up" } : undefined
   };
@@ -104,6 +118,7 @@ it("never recovers an empty tool finish from an opaque provider", async () => {
 it("keeps the earlier exchange but delivers only the answer to a pending follow-up", async () => {
   const { models, run, requests, observer } = fixture([text("initial"), finish], [text("updated"), finish]);
   run.followUp = {
+    kind: "append",
     pending: () => requests.length === 1,
     take: () => requests.length === 1 ? { role: "user", content: "recheck" } : undefined
   };

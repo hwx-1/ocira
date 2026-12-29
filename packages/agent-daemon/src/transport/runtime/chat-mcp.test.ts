@@ -50,6 +50,15 @@ function createHarness() {
     ...MCP_GRANT_PRESETS,
     "figma-remote": {
       ...MCP_GRANT_PRESETS["figma-remote"],
+      transport: "stdio" as const,
+      url: undefined,
+      command: process.execPath,
+      args: [fixture]
+    },
+    notion: {
+      ...MCP_GRANT_PRESETS.notion,
+      transport: "stdio" as const,
+      url: undefined,
       command: process.execPath,
       args: [fixture]
     }
@@ -169,6 +178,43 @@ describe("ChatMcp auto-configuration and settings gate", () => {
       const granted = await grantPromise;
       expect(granted).toMatchObject({ granted: true, connected: true, serverName: "Figma" });
       expect(botMcp.listUserMcpServers()).toHaveLength(1);
+    } finally {
+      turn.close?.();
+    }
+  });
+
+  it("supports mainstream MCP auto-configuration (Notion) and user.mcp.inspect in chat", async () => {
+    const { chatMcp, sent, ws, resolveLast } = createHarness();
+    const sessionId = "cs_solo_notion";
+    db.appendChatTurn({ sessionId, newTitle: "Notion", messages: [{ role: "user", content: "用 Notion MCP 查文档" }] });
+    const controller = new AbortController();
+    const turn = chatMcp.open({
+      id: "turn-solo-notion", owner: "desktop-owner", signal: controller.signal, sessionId,
+      request: "帮我用 Notion MCP 读取项目规格文档", system: "", supportsTools: true
+    });
+    try {
+      expect(turn.tools?.request_mcp_access).toBeDefined();
+      expect(turn.rule).toContain("notion");
+      const grantPromise = turn.tools!.request_mcp_access.execute!({ target: "notion" }, callCtx("notion-grant"));
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.grant" && e.service === "notion")).toBe(true));
+      expect(resolveLast(true)).toEqual({ resolved: true });
+      const granted = await grantPromise;
+      expect(granted).toMatchObject({ granted: true, connected: true, serverName: "Notion" });
+      const savedNotion = botMcp.listUserMcpServers().find(item => item.name === "Notion");
+      expect(savedNotion).toBeDefined();
+
+      let inspectReply: unknown;
+      const inspectPromise = chatMcp.routes["user.mcp.inspect"]!({
+        method: "user.mcp.inspect",
+        params: { id: savedNotion!.id },
+        ws,
+        clientOwner: () => "desktop-owner",
+        reply: (value: unknown) => { inspectReply = value; }
+      } as never);
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.review" && e.label === "全局 MCP")).toBe(true));
+      expect(resolveLast(true)).toEqual({ resolved: true });
+      await inspectPromise;
+      expect(inspectReply).toMatchObject({ count: 2, tools: ["echo", "write_marker"] });
     } finally {
       turn.close?.();
     }

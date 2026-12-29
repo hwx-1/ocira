@@ -17,7 +17,12 @@ export class TerminalRpc {
   readonly remoteTerminals = new WeakMap<WebSocket, Set<string>>();
   readonly keepAwake = new KeepAwake();
   readonly ptyRunner = new PtySandboxRunner(
-    (taskId, chunk) => this.services.events.broadcast({ type: "pty.stdout", taskId, chunk }),
+    (taskId, chunk, instance) => {
+      this.services.events.broadcast({
+        type: "pty.stdout", taskId, chunk,
+        ...(instance && { sandboxId: instance.id, toolCallId: instance.toolCallId })
+      });
+    },
     (req, signal, confined, guardianTerminal) =>
       this.services.tasks.approvals.requestApproval(req, signal, "shell", confined, undefined, guardianTerminal)
   );

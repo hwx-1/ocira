@@ -1,3 +1,4 @@
+import { ChoiceCheck } from "./Controls";
 import { PromptTextarea } from "./PromptTextarea";
 import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
@@ -640,9 +641,8 @@ export function Composer(props: ComposerProps) {
         />
       </div>
     <div
-      className={`oc-composer relative oc-field ${
-        dragOver ? "ring-1 ring-accent" : ""
-      }`}
+      className="oc-composer relative oc-field"
+      data-dragging={dragOver || undefined}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {
           e.preventDefault();
@@ -835,12 +835,8 @@ export function Composer(props: ComposerProps) {
       )}
       {rootSelection && !disabled && (
         <label className="mt-1 flex items-start gap-2 px-1 text-[11.5px] text-amber">
-          <input
-            type="checkbox"
-            className="mt-0.5 shrink-0"
-            checked={confirmedRoots === rootSelection}
-            onChange={(event) => setConfirmedRoots(event.target.checked ? rootSelection : null)}
-          />
+          <ChoiceCheck checked={confirmedRoots === rootSelection}
+            onChange={isChecked => setConfirmedRoots(isChecked ? rootSelection : null)} />
           <span className="break-all">{t("composer.extraRootRisk")} · {extraRoots.join(" · ")}</span>
         </label>
       )}

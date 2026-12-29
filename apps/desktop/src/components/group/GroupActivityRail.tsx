@@ -9,13 +9,15 @@ import type { useGroupChanges } from "../../hooks/useGroupChanges";
 import { BotAvatar } from "../BotAvatar";
 import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
 
-export function GroupActivityRail({ rows, coordinatorId, projectPath, tasks, plan, messages, changes,
+export function GroupActivityRail({ rows, coordinatorId, projectPath, tasks, plan, reviewBlocked, decisionNeeded, messages, changes,
   onBoard, onMembers, onInspect, onChanges, onDecision, decisionLabel }: {
   rows: ReturnType<typeof deriveTeamProgress<BotInfo>>;
   coordinatorId?: string | null;
   projectPath: string;
   tasks: GroupBoardTaskView[];
   plan: GroupBoardTaskView[];
+  reviewBlocked?: boolean;
+  decisionNeeded?: boolean;
   messages: GroupMessageView[];
   changes: ReturnType<typeof useGroupChanges>["activeSummary"];
   onBoard: () => void;
@@ -37,7 +39,9 @@ export function GroupActivityRail({ rows, coordinatorId, projectPath, tasks, pla
       <button type="button" className="gc-section-heading" onClick={onBoard}>
         团队进度 <ChevronRight size={15} />
       </button>
-      {current.length > 0 ? <>
+      {reviewBlocked ? <button type="button" className="text-xs text-fg-muted hover:text-fg" onClick={onBoard}>
+        {decisionNeeded ? "待决定" : "验收未通过"}
+      </button> : current.length > 0 ? <>
         <div className="flex items-center justify-between gap-1 text-xs">
           <span>{plan.length ? "当前计划" : "全部任务"}</span>
           <span className="text-accent tabular-nums">{done} / {current.length} 已完成</span>
@@ -68,7 +72,7 @@ export function GroupActivityRail({ rows, coordinatorId, projectPath, tasks, pla
           onClick={() => onInspect(bot.id, worker?.id)}>
           <BotAvatar avatar={bot.avatar} size="md" state={botVisualStateFromRuntime(replying && !active ? "running" : status)} />
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium">{bot.name}{bot.id === coordinatorId && <small>总控</small>}</span>
+            <span className="block truncate font-medium">{bot.name}{bot.id === coordinatorId && bot.name.trim() !== "总控" && <small>总控</small>}</span>
             <span className="mt-1 block truncate text-xs text-fg-muted">{active && steps > 0 && done + "/" + steps + " · "}{detail}</span>
           </span>
           <small data-status={replying && !active ? "running" : status}>{label}</small>

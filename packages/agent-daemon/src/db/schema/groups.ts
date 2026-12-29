@@ -1,3 +1,4 @@
+import { backfillGroupPlanHistory, migrateGroupDeliveryVersion } from "./group-plan-history.js";
 import type Database from "better-sqlite3";
 
 export const groupTables = `
@@ -28,6 +29,10 @@ export const groupTables = `
         coordinator_id TEXT NOT NULL,
         state TEXT NOT NULL,
         review_count INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        last_message_id INTEGER,
+        pause_reason TEXT,
+        review_json TEXT,
         guidance_json TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL
       );
@@ -81,16 +86,25 @@ export function migrateGroups(db: Database.Database) {
   if (!planCols.some((c) => c.name === "thread_id")) {
     db.exec("ALTER TABLE group_plans ADD COLUMN thread_id TEXT");
   }
+  const upgradePlans = !planCols.some(c => c.name === "version");
+  for (const [name, type] of [
+    ["version", "INTEGER NOT NULL DEFAULT 1"], ["last_message_id", "INTEGER"], ["pause_reason", "TEXT"], ["review_json", "TEXT"]
+  ]) {
+    if (!planCols.some(c => c.name === name)) db.exec("ALTER TABLE group_plans ADD COLUMN " + name + " " + type);
+  }
   const msgCols = db.prepare("PRAGMA table_info(group_messages)").all() as { name: string }[];
   if (!msgCols.some((c) => c.name === "thread_id")) {
     db.exec("ALTER TABLE group_messages ADD COLUMN thread_id TEXT");
   }
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_group_messages_thread ON group_messages(group_id, thread_id, id);
+    CREATE INDEX IF NOT EXISTS idx_group_board_plan_steps ON group_board_tasks(group_id,plan_source,created_at) WHERE plan_source IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_group_plans_thread ON group_plans(group_id, thread_id, source_id);
     INSERT OR IGNORE INTO group_threads (id, group_id, title, is_default, created_at, updated_at)
       SELECT 'gth_' || id, id, '主对话', 1, created_at, updated_at FROM groups;
     UPDATE group_messages SET thread_id = 'gth_' || group_id WHERE thread_id IS NULL;
     UPDATE group_plans SET thread_id = 'gth_' || group_id WHERE thread_id IS NULL;
   `);
+  migrateGroupDeliveryVersion(db);
+  if (upgradePlans) backfillGroupPlanHistory(db);
 }

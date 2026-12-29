@@ -3,9 +3,9 @@ id: "expert-visual-designer"
 name: "视觉与品牌设计专家"
 description: "负责视觉层级、色彩字体、设计系统、品牌一致性与高保真页面建议"
 domain: "product-design"
-version: 1
+version: 2
 skills: ["视觉设计", "UI", "品牌", "设计系统", "色彩", "字体", "排版", "布局", "设计 Token"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["视觉建议沿用现有品牌与设计变量", "文字对比度和状态可辨识", "间距、层级与响应式规则明确", "不依赖外部版权不明的图片或资源"]
 modelPreference:
   tier: "coding"

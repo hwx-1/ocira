@@ -28,7 +28,11 @@ const inputs = {
     { ...write, ...candidate, action: "approve", content },
     { ...write, ...candidate, action: "reject" }
   ],
-  "memory.v2.policy": [{ op: "get" }, { sessionId, op: "get" }]
+  "memory.v2.policy": [{ op: "get" }, { sessionId, op: "get" }],
+  "memory.v2.usage": [{ sessionId }, { sessionId, threadKind: "chat", threadId: "cs_1", limit: 20 }],
+  "memory.v2.usageClear": [write, { ...write, threadKind: "task", threadId: "task_1" }],
+  "memory.v2.indexStatus": [{ sessionId }],
+  "memory.v2.rebuildIndex": [write, { ...write, includeVectors: true }]
 } satisfies Record<keyof typeof api, object[]>;
 
 describe("local Memory V2 contracts", () => {
@@ -58,6 +62,9 @@ describe("local Memory V2 contracts", () => {
       expect(create.safeParse({ ...write, scope, content }).success).toBe(false);
     }
     expect(api["memory.v2.update"].request.safeParse(existing).success).toBe(false);
+    expect(api["memory.v2.update"].request.safeParse({ ...existing, category: "decision", importance: 0.9 }).success).toBe(true);
+    expect(api["memory.v2.usage"].request.safeParse({ sessionId, threadKind: "chat" }).success).toBe(false);
+    expect(api["memory.v2.usageClear"].request.safeParse({ ...write, threadId: "t1" }).success).toBe(false);
     expect(api["memory.v2.delete"].response.safeParse({ deleted: true, recallBlocked: false }).success).toBe(false);
     expect(api["memory.v2.clear"].response.safeParse({ count: 1, revision: digest, deleted: true }).success).toBe(false);
   });

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { effectiveApprovalPolicy, type EngineSettings } from "@myagent/protocol-sdk";
+import { COMPUTER_TOOL_NAMES, effectiveApprovalPolicy, type EngineSettings } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 
 type Segment = readonly string[];
@@ -92,6 +92,7 @@ export type ApprovalOutcome =
   | { decision: "allow"; reason: string; policy: "local-auto" | "workspace-auto" | "by-risk" }
   | { decision: "deny" | "ask"; reason: string };
 
+/** The action name alone is never proof of a local desktop caller. */
 export function isForcedManualApproval(actionType: string): boolean {
   return actionType.startsWith("computer.") || actionType === "plan.review" || actionType === "terminal.complete";
 }
@@ -119,7 +120,7 @@ export function decideApproval(params: {
   readOnlyMcp?: boolean;
   requireHuman?: boolean;
   /** Out-of-band trusted host provenance; never inferred from a plugin action name. */
-  localOrigin?: "shell" | "file";
+  localOrigin?: "shell" | "file" | "computer";
   /** Captured separately by the trusted terminal adapter for this launch. */
   shellConfined?: boolean;
   externalOutput?: boolean;
@@ -133,6 +134,10 @@ export function decideApproval(params: {
     : { decision: "ask", reason };
   if (sandbox.mode === "read-only" && params.actionType === "fs.writeFile") {
     return { decision: "deny", reason: READ_ONLY_WRITE_DENIED };
+  }
+  if (!params.requireHuman && params.localOrigin === "computer" && settings.computerUse.enabled &&
+      COMPUTER_TOOL_NAMES.some(name => name === params.actionType) && fullAccessAutoApproval(settings)) {
+    return { decision: "allow", reason: "完全访问：已授权的本机应用操作免逐项确认", policy: "local-auto" };
   }
   if (params.requireHuman || isForcedManualApproval(params.actionType)) {
     return { decision: "ask", reason: "该操作或自动任务要求人工审批" };

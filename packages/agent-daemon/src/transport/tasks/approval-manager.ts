@@ -1,6 +1,7 @@
+import { readOnlyGroupFiles } from "../../group-plan/state.js";
 import { RemotePolicy } from "../../system/remote-policy.js";
 import { randomUUID } from "node:crypto";
-import type { EngineSettings } from "@myagent/protocol-sdk";
+import { stricterSandboxMode, type EngineSettings } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -11,6 +12,8 @@ import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { pendingAttemptId } from "../../system/task-settlement.js";
 import { notifyDesktop } from "../../system/notify.js";
 import { decideApproval, fullAccessAutoApproval } from "../../sandbox/policy.js";
+import { sandboxResourcesCurrent, sandboxSignal, waitForSandboxApproval } from "../../sandbox/runtime/instance-pool.js";
+import { taskSandbox } from "../../context/task-sandbox.js";
 import { sameTerminalProfile } from "../../sandbox/terminal-isolation.js";
 import type { ComputerActionType } from "../../sandbox/computer-use.js";
 import { historySync } from "../../system/history-sync.js";
@@ -32,6 +35,7 @@ interface PendingApproval {
   /** Only a live built-in tool can supply this proof. Never reconstructed from persisted payloads. */
   canResumeLocally?: () => boolean;
   terminalProfile?: EngineSettings["sandbox"];
+  taskMode?: EngineSettings["sandbox"]["mode"];
   taskId: string;
   planRound?: number;
   localOnly?: boolean;
@@ -77,7 +81,7 @@ export class ApprovalManager {
 
   /**
    * 本机可信工作区任务：包括普通桌面任务，以及本机发起、未携带不可信事件且未强制人工审批的群聊 / Bot 交互任务。
-   * 仅用于工作区/worktree 内的权限预设（只读 / 工作区可写 / 完全访问）；越界外部输出仍只允许 isDesktopAttempt。
+   * 用于工作区权限预设和本机电脑操控。越界外部输出仍只允许 isDesktopAttempt。
    */
   isTrustedLocalWorkspaceAttempt(task: TaskRow | undefined, signal?: AbortSignal, allowDelegated = false): boolean {
     if (this.isDesktopAttempt(task, signal, allowDelegated)) return true;
@@ -100,7 +104,7 @@ export class ApprovalManager {
     if (settings.sandbox.mode === "read-only") return "read-only";
     if (!task || signal?.aborted || task.archivedAt || task.status !== "running") return "blocked";
     const round = daemonDb.getTaskRound(task.id, task.round);
-    if (round?.groupStepKind === "analysis" || taskToolRestrictions(round?.rawPrompt ?? "").noWrite) return "read-only";
+    if (readOnlyGroupFiles(round?.groupStepKind) || taskToolRestrictions(round?.rawPrompt ?? "").noWrite) return "read-only";
     if (task.groupId && !daemonDb.groupAttemptCurrent(task.id, this.tasks.state.activeTasks.get(task.id)?.attemptId ?? "")) return "blocked";
     let request;
     try { request = executionRequest(task, namedAgentOwner()); } catch { return "blocked"; }
@@ -129,8 +133,9 @@ export class ApprovalManager {
     readOnlyMcp?: boolean;
     requireHuman?: boolean;
     desktopOnly?: boolean;
-  }, signal?: AbortSignal, localOrigin?: "shell" | "file", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
-    if (signal?.aborted) return Promise.resolve({ approved: false });
+  }, signal?: AbortSignal, localOrigin?: "shell" | "file" | "computer", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
+    const cancellation = sandboxSignal(params.taskId, signal);
+    if (cancellation?.aborted) return Promise.resolve({ approved: false });
     const approvalId = params.approvalId ?? `app_${randomUUID().slice(0, 8)}`;
     const computerPayload = params.desktopOnly && params.actionType.startsWith("computer.") ? params.payload : undefined;
     const storedPayload = computerPayload ? { frontApp: computerPayload.frontApp, source: "agent" } : params.payload;
@@ -146,13 +151,13 @@ export class ApprovalManager {
     const task = daemonDb.getTask(params.taskId);
     const localOnly = localOrigin === "file" && params.actionType === "fs.writeFile" && params.payload.externalOutput === true;
     const trustedDesktop = this.isDesktopAttempt(task, signal, !localOnly);
-    const trustedLocalWorkspace = localOnly ? trustedDesktop : this.isTrustedLocalWorkspaceAttempt(task, signal, true);
+    const trustedLocalWorkspace = localOnly ? trustedDesktop : this.isTrustedLocalWorkspaceAttempt(task, signal, localOrigin !== "computer");
     const request = {
       actionType: params.actionType,
       command: params.payload.command,
       filePath: params.payload.policyPath,
       readOnlyMcp: params.readOnlyMcp,
-      localOrigin: trustedLocalWorkspace ? localOrigin : undefined,
+      localOrigin: trustedLocalWorkspace && (localOrigin !== "computer" || computerPayload) ? localOrigin : undefined,
       shellConfined: localOrigin === "shell" && shellConfined,
       externalOutput: localOnly,
       requireHuman: params.requireHuman || botRequiresManualApproval(task)
@@ -192,8 +197,8 @@ export class ApprovalManager {
         // or user prompt; it never enters the interactive approval queue.
         recordReview({ type: "approval.review_started", reviewStatus: "inProgress" }, () => {});
         const deadline = AbortSignal.timeout(12_000);
-        const reviewSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-        const verdict = await reviewWithGuardian({
+        const reviewSignal = cancellation ? AbortSignal.any([cancellation, deadline]) : deadline;
+        const verdict = await waitForSandboxApproval(params.taskId, reviewWithGuardian({
           userRequest: round.rawPrompt,
           ...(terminalReview ? { command: params.payload.command ?? "" } : {
             path: params.payload.policyPath ?? "", patch: params.payload.unifiedDiff ?? ""
@@ -202,9 +207,10 @@ export class ApprovalManager {
           traceId: approvalId, expertId: "system-guardian-review", endpointId: model.endpointId,
           actualModelName: model.actualModelName, source: "official", strict: true, exactEndpoint: true,
           schema: guardianDecision, system: input.system, prompt: input.prompt, abortSignal: input.signal
-        })).object);
+        })).object));
         const current = daemonDb.getTask(params.taskId);
-        const invalidated = signal?.aborted || this.tasks.state.activeTasks.get(params.taskId) !== reviewAttempt ||
+        const invalidated = cancellation?.aborted || !sandboxResourcesCurrent(params.taskId) ||
+          this.tasks.state.activeTasks.get(params.taskId) !== reviewAttempt ||
           !current || current.status !== "running" || current.round !== task.round || current.archivedAt;
         if (invalidated || verdict !== "allowed" || engineSettings.get() !== reviewSettings) {
           const reviewStatus = invalidated ? "aborted" : deadline.aborted ? "timedOut"
@@ -255,7 +261,10 @@ export class ApprovalManager {
     const { stored, update } = recordApprovalChange(params.taskId, events, create);
     const decision = new Promise<ApprovalDecision>((resolve) => {
       const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, computerPayload, localOnly: localOnly || params.desktopOnly };
-      if (localShell) pending.terminalProfile = reviewSettings.sandbox;
+      if (localOrigin === "shell" && params.actionType === "pty.execCommand") {
+        pending.terminalProfile = reviewSettings.sandbox;
+        pending.taskMode = taskSandbox.current();
+      }
       if (resumable) {
         pending.canResumeLocally = () => {
           const current = daemonDb.getTask(params.taskId);
@@ -286,11 +295,17 @@ export class ApprovalManager {
     if (!update && engineSettings.get().notifications.onApprovalNeeded && !this.host.hasOnlineClients()) {
       notifyDesktop("MyAgent 等待审批", params.summary);
     }
-    if (!signal) return decision;
+    if (!cancellation) return waitForSandboxApproval(params.taskId, decision);
     const onAbort = () => this.invalidateApproval(approvalId, "execution-cancelled");
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) onAbort();
-    return decision.finally(() => signal.removeEventListener("abort", onAbort));
+    cancellation.addEventListener("abort", onAbort, { once: true });
+    if (cancellation.aborted) onAbort();
+    const resolved = await waitForSandboxApproval(params.taskId,
+      decision.finally(() => cancellation.removeEventListener("abort", onAbort)));
+    if (resolved.approved && (cancellation.aborted || !sandboxResourcesCurrent(params.taskId) ||
+        this.tasks.state.activeTasks.get(params.taskId) !== reviewAttempt)) {
+      return { approved: false, blockedByPolicy: true, denialCode: "PERMISSIONS_CHANGED", feedback: "任务、目录或授权上下文已变化" };
+    }
+    return resolved;
   }
 
   /** A failed database write must not allow a stale prompt to be accepted, or escape a PTY/timeout callback. */
@@ -369,7 +384,9 @@ export class ApprovalManager {
     // The terminal adapter will not launch a command reviewed under a different
     // sandbox or network boundary. Withdraw that obsolete request without running it.
     for (const [approvalId, pending] of this.pendingApprovals) {
-      if (pending.terminalProfile && !sameTerminalProfile(pending.terminalProfile, settings.sandbox)) {
+      if (!pending.terminalProfile) continue;
+      const mode = stricterSandboxMode(settings.sandbox.mode, pending.taskMode);
+      if (!sameTerminalProfile(pending.terminalProfile, { ...settings.sandbox, mode })) {
         this.invalidateApproval(approvalId, TERMINAL_PROFILE_CHANGED);
       }
     }

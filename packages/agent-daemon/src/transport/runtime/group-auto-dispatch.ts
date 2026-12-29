@@ -32,13 +32,10 @@ export class GroupAutoDispatch {
    */
   boardClaimingBotIds(groupId: string): Set<string> {
     const claiming = new Set<string>();
-    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
-      if (!worker.bot_id || !worker.task_id) continue;
-      const task = daemonDb.getTask(worker.task_id);
-      if (!task || (task.status !== "running" && task.status !== "queued")) continue;
-      if (!this.services.board.isGroupBoardTask(worker.task_id)) continue;
-      if (daemonDb.findGroupBoardTaskByTaskId(worker.task_id)) continue;
-      claiming.add(worker.bot_id);
+    for (const worker of daemonDb.listActiveGroupWorkers(groupId)) {
+      if (worker.status === "waiting_input" || !this.services.board.isGroupBoardTask(worker.taskId)) continue;
+      if (daemonDb.findGroupBoardTaskByTaskId(worker.taskId)) continue;
+      claiming.add(worker.botId);
     }
     return claiming;
   }

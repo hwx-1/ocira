@@ -1,9 +1,14 @@
 import type { ContextSource } from "../context/sources.js";
+import type { MemoryRecallTracking } from "../memory/pipeline/recall.js";
 import { compileRetrieval, type RetrievalQuery } from "./hybrid.js";
 
 type Sources = readonly ContextSource[];
 export type ReadMemory = (
-  project: string | undefined, bot: string | undefined, query: string, options: { projectOnly: boolean }
+  project: string | undefined,
+  bot: string | undefined,
+  query: string,
+  options: { projectOnly: boolean },
+  tracking?: MemoryRecallTracking
 ) => Sources;
 
 interface TurnRequest {
@@ -11,6 +16,7 @@ interface TurnRequest {
   projectPath?: string;
   botId?: string;
   query: string;
+  tracking?: MemoryRecallTracking;
 }
 interface Readers {
   canReadMemory(): boolean;
@@ -21,7 +27,7 @@ interface Readers {
 /** One authorized retrieval per turn. The database owns indexed lookup. File and
  * catalog readers share a compiled query. No cache survives a turn or a claim. */
 export function createTurnRetrieval(request: TurnRequest, readers: Readers) {
-  const { audience, projectPath, query } = request;
+  const { audience, projectPath, query, tracking } = request;
   const privateTurn = audience === "private";
   const trusted = audience !== "external";
   const canRead = () => trusted && readers.canReadMemory();
@@ -40,7 +46,11 @@ export function createTurnRetrieval(request: TurnRequest, readers: Readers) {
     });
   }
   const memory = (privateTurn || projectPath) && canRead()
-    ? protect(readers.memory(projectPath, privateTurn ? request.botId : undefined, query, { projectOnly: !privateTurn }))
+    ? protect(
+      tracking
+        ? readers.memory(projectPath, privateTurn ? request.botId : undefined, query, { projectOnly: !privateTurn }, tracking)
+        : readers.memory(projectPath, privateTurn ? request.botId : undefined, query, { projectOnly: !privateTurn })
+    )
     : [];
   let catalog: Sources | undefined;
   let search: RetrievalQuery | undefined;

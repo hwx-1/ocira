@@ -57,7 +57,9 @@ export default function PairScreen() {
   const router = useRouter();
   const { theme } = useTheme();
   const { api } = useSession();
-  const { addPairing } = useRemote();
+  const [paired, setPaired] = useState<string>();
+  const [cameraError, setCameraError] = useState(false);
+  const { addPairing, active, peerOnline } = useRemote();
   const [permission, requestPermission, refreshPermission] = useCameraPermissions();
   const [manual, setManual] = useState(false);
   const [link, setLink] = useState("");
@@ -123,7 +125,10 @@ export default function PairScreen() {
       await addPairing(record);
       setLink("");
       setManual(false);
-      if (screenActive.current) exit();
+      if (screenActive.current) {
+        if (theme.monochrome) setPaired(record.hostName);
+        else exit();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "配对失败，请重试");
     } finally {
@@ -139,7 +144,8 @@ export default function PairScreen() {
     try {
       const result = permission?.granted ? permission : await requestPermission();
       if (!result.granted) {
-        setError("没有相机权限。可以改用配对链接，或在系统设置中允许使用相机。");
+        if (theme.monochrome) setCameraError(true);
+        else setError("没有相机权限。可以改用配对链接，或在系统设置中允许使用相机。");
         return;
       }
       if (!screenActive.current || AppState.currentState === "background") return;
@@ -170,6 +176,19 @@ export default function PairScreen() {
       if (generation === pasteGeneration.current) setError("无法读取剪贴板。请长按输入框，手动粘贴链接。");
     }
   };
+
+  if (paired) return <Screen bottomInset>
+    <TopBar title="完成配对" onBack={exit} />
+    <Appear style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 16 }}>
+      <ConnectionArt width={172} />
+      <Text style={[typeScale.title, { color: theme.text }]}>{active?.hostName === paired && peerOnline ? "已连接 " : "已配对 "}{paired}</Text>
+      <Text style={[typeScale.callout, { color: theme.textSecondary }]}>电脑在线时会自动同步群聊和任务。</Text>
+    </Appear>
+    <View style={{ paddingHorizontal: 20, paddingBottom: 10 }}>
+      <Button label="查看群聊" size="lg" onPress={() => router.replace("/(tabs)/groups")} />
+      <Button label="完成" variant="ghost" onPress={exit} />
+    </View>
+  </Screen>;
 
   return (
     <Screen bottomInset>
@@ -230,6 +249,13 @@ export default function PairScreen() {
           </View>
         </View>
       </ScrollView>
+      <Sheet art="privacy" centered title="无法使用相机" visible={cameraError} onClose={() => setCameraError(false)}>
+        <ScrollView contentContainerStyle={{ gap: 10, paddingHorizontal: 20, paddingBottom: 16 }}>
+          <Text style={[typeScale.body, { color: theme.textSecondary }]}>请在系统设置中允许相机访问，或使用电脑上的一次性配对链接。</Text>
+          <Button label="打开系统设置" onPress={() => { setCameraError(false); void Linking.openSettings().catch(() => setError("请前往系统设置，允许 Ocira 使用相机。")); }} />
+          <Button label="取消" variant="ghost" onPress={() => setCameraError(false)} />
+        </ScrollView>
+      </Sheet>
       <Sheet art="device"
         visible={manual}
         dismissible={!busy}

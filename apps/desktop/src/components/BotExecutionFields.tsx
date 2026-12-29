@@ -1,13 +1,9 @@
+import { ChoiceField } from "./Controls";
 import React from "react";
-import { ChevronDown } from "lucide-react";
 import type { BotApprovalMode, ExpertConfig } from "@myagent/protocol-sdk";
 
 const LABEL = "mb-1.5 block text-[11.5px] font-medium text-fg-muted";
-const FIELD = "h-9 w-full min-w-0 appearance-none truncate rounded-xl border border-transparent bg-subtle pl-3 pr-8 text-[12.5px] text-fg outline-none hover:bg-hover focus:border-line-strong disabled:opacity-60";
-
-function SelectArrow() {
-  return <ChevronDown aria-hidden size={13} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-fg-faint" />;
-}
+const FIELD = "oc-field h-9 w-full min-w-0 truncate rounded-xl text-[12.5px]";
 
 export function BotExpertField({
   experts, expertId, legacyExpertId, onChange, isEn, disabled
@@ -31,21 +27,13 @@ export function BotExpertField({
       <label className="block">
         <span className={LABEL}>{isEn ? "Role template (optional)" : "绑定角色模板（可选）"}</span>
         <span className="relative block">
-          <select
-            className={FIELD}
-            value={expertId ?? ""}
-            disabled={disabled || (!expertId && !available.length)}
-            onChange={(event) => onChange(event.target.value || null)}
-          >
-            <option value="">{isEn ? "No template" : "不绑定模板"}</option>
-            {unavailable && (
-              <option disabled value={expertId}>
-                {bound?.name ?? expertId} · {bound ? disabledLabel : missingLabel}
-              </option>
-            )}
-            {available.map((expert) => <option key={expert.id} value={expert.id}>{expert.name}</option>)}
-          </select>
-          <SelectArrow />
+          <ChoiceField className={FIELD} value={expertId ?? ""} disabled={disabled || (!expertId && !available.length)}
+            options={[
+              ["", isEn ? "No template" : "不绑定模板"],
+              ...(unavailable ? [[expertId ?? "", `${bound?.name ?? expertId} · ${bound ? disabledLabel : missingLabel}`, true] as const] : []),
+              ...available.map(expert => [expert.id, expert.name] as const)
+            ]}
+            onChange={choiceValue => onChange(choiceValue || null)} />
         </span>
       </label>
       <p className="text-[11px] leading-4 text-fg-muted">
@@ -87,11 +75,12 @@ export function BotApprovalField({ value, onChange, isEn }: {
     <label className="block min-w-0">
       <span className={LABEL}>{isEn ? "Tool approvals" : "工具审批"}</span>
       <span className="relative block">
-        <select className={FIELD} value={value} onChange={(event) => onChange(event.target.value === "policy" ? "policy" : "manual")}>
-          <option value="manual">{isEn ? "Manual (recommended)" : "人工审批（推荐）"}</option>
-          <option value="policy">{isEn ? "Follow global policy" : "沿用全局审批策略"}</option>
-        </select>
-        <SelectArrow />
+        <ChoiceField className={FIELD} value={value}
+          options={[
+            ["manual", isEn ? "Manual (recommended)" : "人工审批（推荐）"],
+            ["policy", isEn ? "Follow global policy" : "沿用全局审批策略"]
+          ]}
+          onChange={choiceValue => onChange(choiceValue === "policy" ? "policy" : "manual")} />
       </span>
     </label>
   );

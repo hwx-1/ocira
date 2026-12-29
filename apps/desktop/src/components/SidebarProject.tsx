@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { DropdownMenu } from "radix-ui";
 import {
   Archive, ChevronDown, ChevronRight, Ellipsis, Folder, FolderArchive, FolderMinus,
@@ -42,7 +42,6 @@ function ProjectMenu({ project, onProjectActivity, onOpenProjectArchive, onReque
         {onOpenProjectArchive && <DropdownMenu.Item onSelect={() => { next.current = () => onOpenProjectArchive(project.path); }}>
           <FolderArchive size={15} />{t("projectArchive.title")}
         </DropdownMenu.Item>}
-        {(onProjectActivity || onOpenProjectArchive) && <DropdownMenu.Separator className="my-1 h-px bg-line" />}
         <DropdownMenu.Item className="text-red" onSelect={() => { next.current = () => onRequestRemoveProject(project); }}>
           <FolderMinus size={15} />{t("projectSidebar.remove")}
         </DropdownMenu.Item>
@@ -57,19 +56,21 @@ interface SidebarProjectProps extends Omit<ProjectActions, "project"> {
   tasks: TaskSummary[];
   selectedId: string | null;
   collapsed: boolean;
+  collapsedStatus?: ReactNode;
   onToggle: () => void;
   onNewThread: (path: string) => void;
   onSelect: (id: string) => void;
   onArchiveTask?: (id: string) => void;
   renderStatus: (task: TaskSummary) => ReactNode;
+  feedback: (task: TaskSummary) => ReactNode;
   needsAttention: (task: TaskSummary) => boolean;
 }
 
 const RECENT_COUNT = 5;
 
-export function SidebarProject({ path, project, tasks, selectedId, collapsed, onToggle, onNewThread,
-  onSelect, onArchiveTask, renderStatus, needsAttention, ...actions }: SidebarProjectProps) {
-  const { t, lang } = useI18n();
+export function SidebarProject({ path, project, tasks, selectedId, collapsed, collapsedStatus, onToggle, onNewThread,
+  onSelect, onArchiveTask, renderStatus, feedback, needsAttention, ...actions }: SidebarProjectProps) {
+  const { t } = useI18n();
   const heading = useId();
   const contents = useId();
   const [showAll, setShowAll] = useState(false);
@@ -92,6 +93,7 @@ export function SidebarProject({ path, project, tasks, selectedId, collapsed, on
           {collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
         </span>
         <span id={heading} className="truncate">{name}</span>
+        {collapsedStatus}
         {extraCount > 0 && <span className="shrink-0 text-[11px] text-fg-faint"
           title={t("projectSidebar.folders", { count: extraCount })}>+{extraCount}</span>}
       </button>
@@ -109,26 +111,8 @@ export function SidebarProject({ path, project, tasks, selectedId, collapsed, on
     <div id={contents} hidden={collapsed}>
       {!collapsed && (!tasks.length
         ? <div className="oc-project-empty">{t("projectSidebar.emptyProject")}</div>
-        : rows.map(task => {
-          const active = task.id === selectedId;
-          const label = displayTaskTitle(task);
-          const title = task.prompt || label;
-          return <div key={task.id} className="oc-project-thread">
-            <button ref={active ? selected : undefined} type="button" className="oc-project-select"
-              aria-current={active ? "page" : undefined} onClick={() => onSelect(task.id)}
-              title={task.isolation === "worktree" && task.branchName
-                ? title + "\n" + (lang === "en" ? "Branch: " : "分支: ") + task.branchName : title}>
-              <span className="oc-thread-marker">{renderStatus(task)}</span>
-              <span className="min-w-0 flex-1 truncate">{label}</span>
-              <span className="oc-thread-time">{relativeTime(taskActivityTime(task))}</span>
-            </button>
-            {onArchiveTask && <button type="button" className="oc-project-icon oc-thread-archive"
-              title={t("archived.archiveTask")} aria-label={t("archived.archiveTask") + " (" + label + ")"}
-              onClick={() => onArchiveTask(task.id)}>
-              <Archive size={14} />
-            </button>}
-          </div>;
-        }))}
+        : rows.map(task => <SidebarThread key={task.id} task={task} active={task.id === selectedId}
+          selected={selected} onSelect={onSelect} onArchiveTask={onArchiveTask} renderStatus={renderStatus} feedback={feedback} />))}
       {!collapsed && recent.length < tasks.length && (
         <button type="button" className="oc-project-more" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
           {showAll ? t("projectSidebar.less") : t("projectSidebar.more", { count: tasks.length - recent.length })}
@@ -136,4 +120,28 @@ export function SidebarProject({ path, project, tasks, selectedId, collapsed, on
       )}
     </div>
   </section>;
+}
+
+export function SidebarThread({ task, active, selected, onSelect, onArchiveTask, renderStatus, feedback }:
+  Pick<SidebarProjectProps, "onSelect" | "onArchiveTask" | "renderStatus" | "feedback"> &
+  { task: TaskSummary; active: boolean; selected: Ref<HTMLButtonElement> }) {
+  const { t, lang } = useI18n();
+  const label = displayTaskTitle(task);
+  const title = task.prompt || label;
+  const state = feedback(task);
+  return <div className="oc-project-thread">
+    <button ref={active ? selected : undefined} type="button" className="oc-project-select"
+      aria-current={active ? "page" : undefined} onClick={() => onSelect(task.id)}
+      title={task.isolation === "worktree" && task.branchName
+        ? title + "\n" + (lang === "en" ? "Branch: " : "分支: ") + task.branchName : title}>
+      <span className="oc-thread-marker">{renderStatus(task)}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {state ?? <span className="oc-thread-time">{relativeTime(taskActivityTime(task))}</span>}
+    </button>
+    {onArchiveTask && <button type="button" className="oc-project-icon oc-thread-archive"
+      title={t("archived.archiveTask")} aria-label={t("archived.archiveTask") + " (" + label + ")"}
+      onClick={() => onArchiveTask(task.id)}>
+      <Archive size={14} />
+    </button>}
+  </div>;
 }

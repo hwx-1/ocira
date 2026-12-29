@@ -1,0 +1,95 @@
+import React, { useState } from "react";
+import { FolderOpen, PackageOpen } from "lucide-react";
+import type { BotMcpServerConfig, MainstreamMcpEntry } from "@myagent/protocol-sdk";
+import { useI18n } from "../../../lib/i18n";
+import { pickFolder, pickPluginZip } from "../../../lib/folder-picker";
+import { ChoiceCheck } from "../../Controls";
+import { Button, TextInput } from "../primitives";
+import { pluginCenterText as t } from "./plugin-center-i18n";
+import { installLocalPlugin, installedRecord } from "./plugin-actions";
+import { McpMarketSection, McpPresetSetup } from "./McpMarket";
+import { NpmInstallForm } from "./NpmInstallForm";
+import { PluginResolve } from "./PluginResolve";
+
+export function PluginInstall(
+  props: React.ComponentProps<typeof PluginResolve> & {
+    configuredMcpIds?: ReadonlySet<string>;
+    userMcpByPreset?: ReadonlyMap<string, BotMcpServerConfig>;
+    mcpBlocker?: string;
+    onUserMcpSaved?: (server: BotMcpServerConfig) => void;
+  }
+) {
+  const { busy, run, request, installed, configuredMcpIds, userMcpByPreset, mcpBlocker, onUserMcpSaved } = props;
+  const en = useI18n().lang === "en";
+  const [method, setMethod] = useState("mcp");
+  const [selectedPreset, setSelectedPreset] = useState<MainstreamMcpEntry | null>(null);
+  const [path, setPath] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [error, setError] = useState("");
+  const localKind = /\.zip$/iu.test(path.trim()) ? "zip" : "folder";
+  const updatePath = (next: string) => { setPath(next); setConfirmed(false); setError(""); };
+  const pick = async (picker: typeof pickFolder | typeof pickPluginZip) => {
+    try { const next = await picker(); if (next) updatePath(next); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+  };
+  const install = () => run(async () => {
+    const result = await installLocalPlugin({ sourceType: localKind, sourcePath: path, confirmed }, request);
+    const item = installedRecord(result);
+    installed(item.id, item.name);
+  });
+  const options = [
+    ["mcp", en ? "Popular MCP" : "主流 MCP"],
+    ["resolve", en ? "Search & link" : "搜索与链接"],
+    ["local", en ? "Local" : "本地文件"],
+    ["npm", "npm"]
+  ];
+  return <div className="oc-extension-install">
+    <div role="group" aria-label={en ? "Install from" : "安装方式"} className="oc-extension-filter">
+      {options.map(([id, name]) => <button key={id} type="button" aria-pressed={method === id} disabled={busy}
+        onClick={() => { setConfirmed(false); setSelectedPreset(null); setMethod(id); }}>{name}</button>)}
+    </div>
+    {method === "mcp" && (
+      selectedPreset ? (
+        <McpPresetSetup
+          entry={selectedPreset}
+          existing={userMcpByPreset?.get(selectedPreset.id)}
+          busy={busy}
+          blocker={mcpBlocker}
+          run={run}
+          request={request}
+          onBack={() => setSelectedPreset(null)}
+          onSaved={(server) => { onUserMcpSaved?.(server); }}
+          onInstalledNpm={(id, label) => installed(id, label)}
+        />
+      ) : (
+        <McpMarketSection
+          compact
+          showSearch
+          configuredIds={configuredMcpIds ?? new Set()}
+          onSelect={(entry) => setSelectedPreset(entry)}
+        />
+      )
+    )}
+    {method === "resolve" && <PluginResolve {...props} />}
+    <div hidden={method !== "local"}>
+      <TextInput aria-label={t("plugins.install.localPath")} value={path} disabled={busy}
+        onChange={e => updatePath(e.target.value)} placeholder={t("plugins.install.localPath")} />
+      <div className="my-3 flex flex-wrap gap-2">
+        <Button disabled={busy} onClick={() => void pick(pickFolder)}><FolderOpen size={14} />{t("plugins.install.pickFolder")}</Button>
+        <Button disabled={busy} onClick={() => void pick(pickPluginZip)}><PackageOpen size={14} />{t("plugins.install.pickZip")}</Button>
+      </div>
+      {error && <div className="my-2 text-xs text-red" role="alert">{error}</div>}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+        <label className="flex items-center gap-2 text-xs">
+          <ChoiceCheck checked={confirmed} disabled={busy || !path.trim()} onChange={setConfirmed} />
+          {t("plugins.install.confirmSource")}
+        </label>
+        <Button variant="primary" disabled={busy || !path.trim() || !confirmed}
+          onClick={() => void install()}>{t(`plugins.install.${localKind}`)}</Button>
+      </div>
+    </div>
+    <div hidden={method !== "npm"}>
+      <NpmInstallForm key={method} busy={busy} run={run} request={request} installed={installed} />
+    </div>
+  </div>;
+}

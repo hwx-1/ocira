@@ -29,6 +29,7 @@ export function memoryPage(db: Database.Database, owner: string, input: Input, p
   if (input.scope) add("memories.scope=?", input.scope);
   if (input.pinned !== undefined) add("memories.pinned=?", Number(input.pinned));
   if (input.source) add("memories.source=?", input.source);
+  if (input.category) add("memories.category=?", input.category);
   if (input.conflicted !== undefined) add(MEMORY_CONFLICT + (input.conflicted ? " IS NOT NULL" : " IS NULL"));
   const limit = input.limit ?? 30;
   let exact: number | undefined;

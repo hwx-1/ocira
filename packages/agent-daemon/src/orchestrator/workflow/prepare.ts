@@ -9,13 +9,16 @@ import type { RuntimeDagNode, WorkflowInput, WorkflowHost } from "./contracts.js
 import { throwIfAborted } from "./failure-policy.js";
 import { normalizePlanRoutes } from "./plan-routing.js";
 import { loadWorkflowContext } from "./turn-context.js";
+import { suggestionSource } from "./suggestion.js";
 
 export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, nid: (id: string) => string, onPreparing?: () => void) {
   const { taskId, userPrompt, forcedExpertId, modelSelection, abortSignal, round, beforeTools } = input;
   let { workspaceRoot, extraRoots } = input;
   throwIfAborted(abortSignal);
   let structured = false;
-  const onStructuredPlan = () => {
+  let fallback = false;
+  const onStructuredPlan = (useDirect = false) => {
+    if (useDirect) { fallback = true; return; }
     structured = true;
     host.hooks.broadcast({
       type: "dag.node_update", taskId, nodeId: nid("planner"), expertId: "system-orchestrator",
@@ -56,6 +59,8 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   host.hooks.broadcast({
     type: "dag.plan_created",
     taskId,
+    source: fallback ? "fallback" : structured ? "agent" : "direct",
+    timestamp: Date.now(),
     plan
   });
 
@@ -67,7 +72,8 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     expertId: "system-orchestrator",
     title: round > 1 ? `主控调度器（第 ${round} 轮续跑）` : "主控调度器",
     status: "completed",
-    outputChunk: `📋 [计划生成完毕] ${plan.goalSummary} (共 ${plan.nodes.length} 个协同节点)\n`
+    outputChunk: fallback ? "计划格式无效，已改为单个 Agent 直接执行，按实际工具调用展示进度。\n"
+      : `📋 [计划生成完毕] ${plan.goalSummary} (共 ${plan.nodes.length} 个协同节点)\n`
       + (routeNotes.length > 0 ? `🧭 [路由纠正] ${routeNotes.join("；")}\n` : "")
   });
 
@@ -150,9 +156,15 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const collaborators = eligible ? host.collaborators.begin(taskId, JSON.stringify([
     owner, taskRecord.createdAt, workspaceRoot, extraRoots, forcedExpertId, modelSelection, turn.policy.limits
   ]), round, () => !abortSignal?.aborted && host.hooks.getCollaboratorOwner?.(taskId, abortSignal) === owner) : undefined;
+  const generated = structured && !fallback;
   return {
-    taskId, round, abortSignal, workspaceRoot, extraRoots, userPrompt, forcedExpertId, modelSelection,
+    taskId, round, abortSignal, workspaceRoot, extraRoots, userPrompt, forcedExpertId, modelSelection, generated,
+    edits: !contract && intent !== "clarify" && !taskRecord?.requirePlanApproval
+      ? host.hooks.registerWorkflow?.(taskId, abortSignal, round, nodeMap, {
+          generated, suggest: suggestionSource(host.services.models, taskId, modelSelection)
+        }) : undefined,
     nodeMap, allSystemTools, turn, executionContextPrefix, retrieval, roundRecord, guidance, groupHandoff, groupBotPrompt,
+    coordinatedStep: Boolean(roundRecord?.groupStepKind && !roundRecord.groupRequestId),
     hasWriters, hasDeclarations, evidenceRoots, evidenceBefore, nid, delegationAttemptId,
     delegation: {
       collaborators, maxConcurrent, publicHandoff, guidance,

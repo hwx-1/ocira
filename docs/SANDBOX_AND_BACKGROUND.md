@@ -1,7 +1,81 @@
 # 沙箱与后台运行实现说明
 
-> 2026-12-07 落地。覆盖：macOS Seatbelt OS 级沙箱、daemon 服务化（launchd）、断线续传、审批超时与相关安全修复。
-> 当前桌面权限和审批行为另见 [桌面权限说明](desktop-permissions.md)；下文保留各阶段历史记录。
+> 当前桌面权限和审批行为见 [桌面权限说明](desktop-permissions.md)。下文保留早期实现记录，运行行为以本节为准。
+
+## 多实例执行
+
+在「设置 → 通用 → 任务执行」选择并发预设。慢、标准、快分别允许每个任务同时运行 **2、4、8** 个独立的沙箱工具。自定义配置沿用 `execution.maxNodesPerTask`。引擎的总上限取可用 CPU 并行度（约束在 8 到 16 之间）与 `maxConcurrentTasks × maxNodesPerTask` 的较小值。提高上限后立即调度排队请求，降低上限时不打断已启动的命令。
+
+在「设置 → 审批与模型 → 配置与诊断 → 运行诊断」查看当前占用、上限、排队、待审批数量和进程启动以来的峰值。
+
+同一轮可以发出多条 `fs.readFile`、`fs.readFiles`、`fs.listDir`、`fs.listRoots`、`fs.searchCode`、`git.status`、`git.diff` 或只读 `pty.execCommand`。例如并行读取配置、查找入口、查询 Git 状态，再根据结果修改文件。需要写缓存、安装依赖或构建的命令保留原档位。
+
+| 模块 | 运行约定 |
+| --- | --- |
+| `sandbox/runtime/instance-pool.ts` | 每个守护进程共享一个实例池。每次调用单独分配身份，终端各自启动新进程。优先调度占用较少的任务。相同或嵌套路径的读写冲突按提交顺序处理。排队和待审批合计达到 256 时，新调用返回 `SANDBOX_BUSY`。 |
+| `sandbox/runtime/workspace-tools.ts` | 在排队后复核任务和目录。批量读取按文件逐个判断冲突，工作区写入按目标路径互斥。写入范围未知的命令占用整个授权工作区，完全访问的可写命令独占。启用工具钩子后保守调度。 |
+| `sandbox/runtime/tool-batch.ts` | 第三方 Provider 只并发提交连续的、由宿主标记的只读调用。每次最多提交 16 条未完成的调用，有空位就继续提交。写入、审批交互、插件或未知工具前后按顺序等待。AI SDK 同时发起的调用也经过同一实例池。 |
+| `sandbox/runtime/workspace-reader.ts`、`text-page.ts` | 异步执行 Git、遍历和分段读取。非 Git 目录的普通关键词直接匹配，正则匹配使用独立、可中止的工作线程。 |
+| `transport/tasks/approval-manager.ts` | 人工或 Guardian 审批期间释放执行名额。同一任务中有冲突的后续操作继续等待。获批后重新申请名额并核对任务和目录。 |
+| `transport/tasks/task-preparation.ts` | 整轮退出先撤销排队请求、结束并等待前台工具，再运行结束钩子。已登记的独立后台作业由作业管理器继续跟踪。 |
+
+终端的 `readOnly: true` 要求操作系统强制只读，仍按审批策略判断。工作区可写档位下，已识别的简单查询命令也自动收紧到只读。工具实例共享已授权的工作目录，多个实例不会为同一文件自动创建不同副本。需要隔离改动时沿用任务工作树。
+
+两个任务使用同一 Git 仓库的不同工作树时，可分别在自己的工作树中并行构建。只读源仓库只供文件和 Git 工具选择。若两条可写命令共享一个额外可写目录，调度器会让它们依次执行。
+
+终端进程可读取 `OCIRA_SANDBOX_INSTANCE_ID`。前台 `pty.stdout` 附带 `sandboxId` 和 `toolCallId`，实时展示和历史回放按实例合并。模型收到的结果按原始请求顺序配对。单条命令失败不会取消同批的其他命令。
+
+## 当前终端运行流程
+
+前台命令、后台作业、项目初始化和任务钩子都由 `packages/agent-daemon/src/sandbox/` 下的同一组模块管理。审批决定命令是否获准执行，操作系统后端决定进程能访问什么。受限档位缺少所需的隔离能力时，启动前直接拒绝命令。
+
+| 阶段 | 入口 | 约束 |
+| --- | --- | --- |
+| 能力检查 | `terminal-isolation.ts`、`os-sandbox.ts` | 宿主能力上报和命令执行共用后端选择。显式的 `networkMode` 优先，旧配置沿用 `allowNetwork`。 |
+| 授权 | `pty-runner.ts`、`../transport/tasks/approval-manager.ts` | 审批前记录策略和各根目录的真实路径、设备号、文件编号。授权范围变更或原目录被替换后需要重新发起。 |
+| 会话 | `terminal-session.ts` | 在异步准备后复核取消信号和当前权限。代理、启动器和描述符清理覆盖启动失败、拒绝、正常退出及中止。 |
+| 启动 | `terminal-launch.ts`、`env-policy.ts` | 按后端组装参数和环境，校验实际返回的隔离标识。Linux 需要 Seccomp 时，所有入口都传递 fd 3。 |
+| 执行 | `terminal-process.ts`、`configured-command.ts` | 前台与脚本异步运行。取消和超时会请求终止，并等待进程退出。结果最多保留开头 8,000 和结尾 16,000 个字符，前台继续推送实时输出。 |
+| 后台 | `background-jobs.ts` | 进程启动并登记 PID 后才返回作业编号。作业单独持有代理直到退出。重启后只能跟踪遗留 PID，不能凭旧 PID 发送停止信号。 |
+
+任务钩子在本轮权限上下文内执行。任务取消后不再启动新的结束钩子。已启动的独立后台作业仍由作业管理器负责，普通前台取消不会替代 `job.kill`。
+
+### 网络与临时目录
+
+- `full-access` 关闭系统沙箱。以下网络策略适用于 `read-only` 和 `workspace-write`。
+- `full` 允许直接联网。`off` 要求后端提供断网隔离，并清除继承的代理配置。
+- `restricted` 要求系统能将出站连接限制到本次命令的鉴权代理。当前由 macOS Seatbelt 提供。域名黑名单优先，空白名单拒绝所有目标。Linux 和 Windows 目前会拒绝启动这种命令。
+- macOS 工作区可写模式默认还允许系统临时目录。需要排除时分别设置 `excludeTmpdirEnvVar` 和 `excludeSlashTmp`。没有项目的任务仅获准使用自己的 `MYAGENT_HOME/workspaces/<taskId>` 项目目录，其他引擎数据继续受保护。
+
+### 本地回归
+
+在仓库根目录使用与原生依赖匹配的 Node.js 22 运行下列检查。操作系统专属测试需要对应的宿主，Linux 和 Windows 的验收条件见 `.github/workflows/verify-native-sandboxes.yml`。
+
+```sh
+pnpm --filter @myagent/daemon exec tsc --noEmit
+pnpm --filter @myagent/daemon exec vitest run src/sandbox src/transport/task-sandbox.test.ts src/transport/sandbox-multicall.test.ts src/transport/sandbox-stdio.test.ts src/transport/task-resume-stdio.test.ts src/model-provider-runtime/task-runner.test.ts src/system/settings.test.ts
+pnpm --filter @myagent/daemon exec vitest run --dir src --maxWorkers=3
+```
+
+在 macOS 上还可以直接验证本机构建的 ARM64 守护进程。测试启动独立进程和本地流式模型接口，检查同轮多工具、历史回放、动态调节并发，以及取消一个项目后另一个项目的审批和写入。测试目录使用独立的临时配置与数据库。
+
+```sh
+OCIRA_TEST_SIDECAR="$PWD/apps/desktop/src-tauri/binaries/agent-daemon-aarch64-apple-darwin" \
+  pnpm --filter @myagent/daemon exec vitest run src/transport/sandbox-stdio.test.ts
+```
+
+### 多开压测
+
+在支持只读和断网隔离的宿主上运行。脚本在临时目录中创建独立数据库、项目和配置，固定模型请求，实际执行审批、操作系统沙箱、命令和事件落库。每组在同一目录读取 8 个不同的文件，先预热，再按 1、4、8 个并发名额各跑三次。脚本逐条核对输出、调用编号、实例编号、并发峰值和资源回收，打印三轮中位数。结果不含在线推理延迟。
+
+```sh
+pnpm --filter @myagent/daemon sandbox:bench
+pnpm --filter @myagent/daemon sandbox:bench --no-delay
+```
+
+默认在 macOS 和 Linux 上每条命令先等待 120 毫秒，模拟相互独立的 I/O。传 `--no-delay` 只执行文件读取。Windows 使用 `Get-Content`，没有附加等待。
+
+## 历史实现记录
 
 ## 一、沙箱体系（两层防护）
 

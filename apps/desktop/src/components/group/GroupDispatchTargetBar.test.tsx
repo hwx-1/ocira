@@ -13,6 +13,13 @@ const render = (selected: string[], mode: "chat" | "task" = "task", disabled = f
 );
 
 describe("群聊成员多选条", () => {
+  it("有总控时默认由总控安排，不提示派给首位成员", () => {
+    const html = renderToStaticMarkup(<GroupDispatchTargetBar members={members} selected={[]} mode="task"
+      coordinatorId="b" disabled={false} onToggle={noop} onToggleAll={noop} />);
+    expect(html).toContain("由总控安排分工和验收");
+    expect(html).not.toContain("首位成员");
+  });
+
   it("只列出启用成员，选中项带 aria-pressed 与勾选标记", () => {
     const markup = render(["b"], "task");
     expect(markup).toContain("选择 Beta");

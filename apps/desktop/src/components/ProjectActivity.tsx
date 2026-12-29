@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Bot, ListChecks, MessageSquare, Users, X } from "lucide-react";
 import type { BotInfo, GroupInfo, GroupShare, GroupSendResult, ProjectActivityItem, ProjectActivityPage } from "@myagent/protocol-sdk";
@@ -144,10 +145,12 @@ export function GroupShareDialog({ draft, groups, bots, onClose, onSent, onCreat
     <div ref={dialog} className={surface} role="dialog" aria-modal="true" aria-label="带到群聊">
       <h2 className="truncate text-[15px] font-semibold" title={draft.projectPath}>{baseName(draft.projectPath)} · 带到群聊</h2>
       {available.length ? <>
-        <select className="oc-field rounded-lg p-2" value={groupId} aria-label="目标群聊" disabled={busy} onChange={e => select(e.target.value)}>
-          {!group && <option value="">请选择群聊</option>}
-          {available.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
-        </select>
+        <ChoiceField className="oc-field rounded-lg p-2" value={groupId} aria-label="目标群聊" disabled={busy}
+          options={[
+            ...(!group ? [["", "请选择群聊"] as const] : []),
+            ...available.map(g => [g.id, g.name] as const)
+          ]}
+          onChange={select} />
         <div className="max-h-20 overflow-auto break-words text-fg-muted">群成员 · {members?.map(m => m || "不可用成员").join("、") || "暂无成员"}</div>
         <textarea aria-label="将发送的文字" rows={9} className="oc-field min-h-20 resize-y rounded-lg p-3 leading-relaxed"
           disabled={busy} value={text} onChange={e => change(e.target.value)} />

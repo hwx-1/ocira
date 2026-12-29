@@ -1,5 +1,6 @@
+import { keyboardOverlap } from "./keyboard-frame";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Dimensions, Keyboard, Platform, useWindowDimensions } from "react-native";
+import { type KeyboardEvent, Keyboard, Platform, useWindowDimensions } from "react-native";
 import { resolveSheetKeyboardLayout, type SheetKeyboardLayout } from "./sheet-keyboard";
 
 /**
@@ -15,7 +16,7 @@ export function useSheetKeyboardLayout({
   insetsBottom: number;
   insetsTop?: number;
 }): SheetKeyboardLayout {
-  const { height: windowHeight } = useWindowDimensions();
+  const { height: windowHeight, width } = useWindowDimensions();
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const baselineRef = useRef(windowHeight);
 
@@ -31,29 +32,27 @@ export function useSheetKeyboardLayout({
       setKeyboardHeight(0);
       return;
     }
-    const screenHeight = Dimensions.get("screen").height;
-    const readHeight = (height: number, screenY?: number) => {
-      const raw = Math.max(0, Math.round(height));
-      if (raw === 0) return 0;
-      if (Platform.OS === "ios" && typeof screenY === "number") {
-        // 键盘被交互式下滑时 screenY 会移到屏幕外，用重叠高度更准确
-        return Math.max(0, Math.round(screenHeight - screenY));
-      }
-      return raw;
-    };
-
+    const readHeight = (height: number) => Math.max(0, Math.round(height));
     // 面板打开时键盘可能已经弹起（例如从一个带输入框的抽屉切过来），先按当前键盘状态对齐
     const metrics = Keyboard.metrics();
-    if (metrics) setKeyboardHeight(readHeight(metrics.height ?? 0, metrics.screenY));
-
     if (Platform.OS === "ios") {
-      // keyboardWillChangeFrame 覆盖弹出、切换键盘类型与收起
-      const sub = Keyboard.addListener("keyboardWillChangeFrame", (event) => {
-        setKeyboardHeight(readHeight(event.endCoordinates?.height ?? 0, event.endCoordinates?.screenY));
-      });
-      return () => sub.remove();
+      const update = (event: KeyboardEvent, next: number) => {
+        if (event.duration > 0) Keyboard.scheduleLayoutAnimation?.(event);
+        setKeyboardHeight(next);
+      };
+      const change = (event: KeyboardEvent) => update(event, keyboardOverlap(windowHeight, width, 0, event.endCoordinates));
+      const hide = (event: KeyboardEvent) => update(event, 0);
+      setKeyboardHeight(keyboardOverlap(windowHeight, width, 0, metrics ?? undefined));
+      const subscriptions = [
+        Keyboard.addListener("keyboardWillShow", change),
+        Keyboard.addListener("keyboardWillChangeFrame", change),
+        Keyboard.addListener("keyboardDidShow", change),
+        Keyboard.addListener("keyboardWillHide", hide),
+        Keyboard.addListener("keyboardDidHide", hide)
+      ];
+      return () => subscriptions.forEach(sub => sub.remove());
     }
-
+    if (metrics) setKeyboardHeight(readHeight(metrics.height ?? 0));
     const onShow = Keyboard.addListener("keyboardDidShow", (event) => {
       setKeyboardHeight(readHeight(event.endCoordinates?.height ?? 0));
     });
@@ -62,7 +61,7 @@ export function useSheetKeyboardLayout({
       onShow.remove();
       onHide.remove();
     };
-  }, [enabled]);
+  }, [enabled, width, windowHeight]);
 
   return useMemo(
     () =>

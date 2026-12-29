@@ -1,0 +1,243 @@
+.oc-flow-canvas, .oc-flow-mini-stage {
+  background-color: var(--flow-map);
+  background-image: radial-gradient(circle, var(--flow-dot) 1px, transparent 1.1px);
+  background-size: 20px 20px;
+}
+.oc-flow-canvas, .oc-flow-viewport {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.oc-flow-origin, .oc-flow-controls, .oc-flow-controls > *, .oc-flow-controls button,
+.oc-flow-branch, .oc-flow-state, .oc-flow-meta, .oc-flow-who {
+  display: flex;
+  align-items: center;
+}
+.oc-flow-origin {
+  position: absolute;
+  z-index: 4;
+  inset: 18px auto auto 24px;
+  max-width: calc(100% - 48px);
+  height: 36px;
+  gap: 8px;
+  padding: 0 12px;
+  font-size: 13px;
+  background: var(--flow-paper);
+  border: 1px solid var(--flow-border);
+  border-radius: 9px;
+  white-space: nowrap;
+}
+.oc-flow-origin > svg { color: var(--flow-blue); }
+.oc-flow-origin > span:first-of-type { margin-right: 1px; overflow: hidden; text-overflow: ellipsis; }
+.oc-flow-origin > :last-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 0 0 9px;
+  height: 15px;
+  font-size: 12px;
+  border-left: 1px solid var(--flow-border);
+  color: var(--flow-sec);
+}
+.oc-flow-origin > button:hover { color: var(--flow-blue); }
+.oc-flow-viewport {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--flow-edge) transparent;
+  user-select: none;
+  cursor: grab;
+}
+.oc-flow-viewport:active { cursor: grabbing; }
+.oc-flow-root .oc-flow-viewport:focus-visible { outline-offset: -2px; }
+.oc-flow-canvas .oc-flow-space {
+  display: grid;
+  place-items: center;
+  position: relative;
+  overflow: hidden;
+  min-height: 100%;
+  min-width: 100%;
+}
+.oc-flow-scale { position: relative; }
+.oc-flow-graph { position: absolute; inset: 0 auto auto 0; transform-origin: left top; }
+.oc-flow-branch {
+  position: absolute;
+  gap: 8px;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 14px 20px;
+  border-radius: 20px;
+  border: 1px solid var(--flow-pool-line);
+  background: var(--flow-pool);
+  font-size: 13px;
+  color: var(--flow-pool-label);
+  line-height: 18px;
+}
+.oc-flow-branch svg { margin-top: 1px; }
+.oc-flow-branch span:last-child { margin-left: auto; }
+.oc-flow-wires {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: visible;
+  pointer-events: none;
+  fill: none;
+  stroke: var(--flow-connected);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.oc-flow-wires g[data-state=pending] { stroke: var(--flow-wire); }
+.oc-flow-wires g[data-state=pending] path:first-child, .oc-flow-wires g[data-repair=true] path:first-child { stroke-dasharray: 4 5; }
+.oc-flow-wires g[data-state=failed] { stroke: var(--red); }
+.oc-flow-wires g[data-related=false] { opacity: .76; }
+.oc-flow-wires circle { fill: var(--flow-paper); }
+.oc-flow-step {
+  position: absolute;
+  border-radius: 14px;
+  background: var(--flow-paper);
+  box-shadow: inset 0 0 0 1px var(--flow-edge), var(--flow-shadow);
+  transition: box-shadow .16s;
+}
+.oc-flow-step[data-state=running] { box-shadow: inset 0 0 0 1px var(--flow-pool-line), var(--flow-shadow); }
+.oc-flow-step[data-state=waiting_approval] { box-shadow: inset 0 0 0 1.5px var(--amber), var(--flow-shadow); }
+.oc-flow-step[data-selected=true], .oc-flow-step:hover {
+  box-shadow: inset 0 0 0 1.6px var(--flow-on), 0 4px 10px rgb(35 102 209 / 9%);
+}
+.oc-flow-step[data-state=failed] {
+  box-shadow: inset 0 0 0 1.5px var(--red), 0 4px 10px rgb(185 48 44 / 8%);
+}
+.oc-flow-content {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  text-align: left;
+  padding: 13px 16px 12px;
+  font-size: 13px;
+  border-radius: inherit;
+}
+.oc-flow-state { gap: 8px; width: 100%; height: 24px; font-size: 12px; }
+.oc-flow-state .oc-flow-glyph { margin-left: -1px; }
+.oc-flow-index { color: var(--flow-sec); font: 12px var(--flow-mono); }
+.oc-flow-state .oc-flow-status { margin-left: auto; gap: 4px; height: 20px; }
+.oc-flow-state .oc-flow-status svg { height: 13px; width: 13px; }
+.oc-flow-updated { font-size: 11px; color: var(--flow-blue); }
+.oc-flow-title, .oc-flow-activity, .oc-flow-who span, .oc-flow-focus strong, .oc-flow-focus p, .oc-flow-log-row > span {
+  display: block;
+  overflow: hidden;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oc-flow-title { margin: 8px 0 3px; line-height: 23px; font-size: 16px; font-weight: 600; }
+.oc-flow-step:is([data-state=pending],[data-state=unconfirmed]) .oc-flow-title { color: var(--flow-sec); }
+.oc-flow-activity { color: var(--flow-muted); line-height: 20px; }
+.oc-flow-step[data-state=running] .oc-flow-activity { color: var(--flow-blue); }
+.oc-flow-step[data-state=failed] .oc-flow-activity { color: var(--red); }
+.oc-flow-meta {
+  justify-content: space-between;
+  border-top: 1px solid color-mix(in srgb, var(--flow-border) 68%, transparent);
+  width: 100%;
+  gap: 6px;
+  height: 28px;
+  padding-top: 9px;
+  margin-top: auto;
+  font-size: 12px;
+  color: var(--flow-sec);
+}
+.oc-flow-meta time { font-variant-numeric: tabular-nums; }
+.oc-flow-who { gap: 6px; }
+.oc-flow-pencil {
+  display: inline-grid;
+  place-items: center;
+  position: absolute;
+  width: 30px;
+  height: 26px;
+  right: 11px;
+  bottom: 8px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--flow-blue);
+  background: var(--flow-selected);
+  box-shadow: -12px 0 0 0 var(--flow-paper);
+  opacity: 0;
+}
+.oc-flow-step:hover .oc-flow-pencil, .oc-flow-pencil:focus-visible { opacity: 1; }
+.oc-flow-step[data-state=failed] .oc-flow-pencil { color: var(--red); background: var(--red-bg); }
+.oc-flow-controls {
+  position: absolute;
+  inset: auto auto 22px 24px;
+  gap: 10px;
+  z-index: 4;
+}
+.oc-flow-controls > *, .oc-flow-map {
+  display: flex;
+  height: 38px;
+  padding: 0 2px;
+  border-radius: 10px;
+  border: 1px solid var(--flow-border);
+  background: var(--flow-paper);
+  box-shadow: var(--flow-shadow);
+}
+.oc-flow-controls button {
+  gap: 8px;
+  justify-content: center;
+  font-weight: 500;
+  min-width: 36px;
+  font-size: 13px;
+}
+.oc-flow-controls > div button { height: 32px; border-radius: 7px; color: var(--flow-sec); }
+.oc-flow-controls > div button:nth-child(2) { width: 52px; font-variant-numeric: tabular-nums; }
+.oc-flow-controls > div button:last-child { margin-left: 10px; margin-right: 6px; position: relative; }
+.oc-flow-controls > div button:last-child::before {
+  content: "";
+  position: absolute;
+  width: 1px;
+  height: 16px;
+  background: var(--flow-border);
+  left: -5px;
+}
+.oc-flow-controls > button { padding-inline: 17px; }
+.oc-flow-controls button:enabled:hover { background: var(--bg-hover); }
+.oc-flow-map {
+  position: absolute;
+  right: 24px;
+  bottom: 20px;
+  width: 138px;
+  height: 72px;
+  padding: 0;
+  z-index: 4;
+  cursor: crosshair;
+  touch-action: none;
+}
+.oc-flow-map svg { position: absolute; width: calc(100% - 18px); height: calc(100% - 24px); left: 9px; top: 12px; }
+.oc-flow-map path { stroke: var(--flow-wire); stroke-width: 1; fill: none; vector-effect: non-scaling-stroke; }
+.oc-flow-map rect { fill: #ccd6e4; }
+.oc-flow-map rect[data-state=completed] { fill: var(--flow-connected); }
+.oc-flow-map rect[data-state=running] { fill: var(--flow-on); }
+.oc-flow-map rect[data-state=failed] { fill: var(--red); }
+.oc-flow-map i {
+  position: absolute;
+  border: 1px solid var(--flow-pool-line);
+  border-radius: 6px;
+  transform: scale(.91, .84);
+  pointer-events: none;
+}
+.oc-flow-workspace[data-drawer=true] :is(.oc-flow-map, .oc-flow-controls > button) { display: none; }
+@container flow-main (max-width: 560px) {
+  .oc-flow-map { display: none; }
+  .oc-flow-origin { inset: 12px auto auto 12px; height: 32px; font-size: 12px; }
+  .oc-flow-controls { inset: auto auto 12px 12px; }
+  .oc-flow-controls > button { padding-inline: 10px; }
+}
+@container flow-main (max-height: 580px) {
+  .oc-flow-map { height: 50px; bottom: 12px; }
+  .oc-flow-controls { bottom: 12px; }
+}
+.oc-flow-canvas[data-compact=true] .oc-flow-origin {
+  inset: auto 16px 9px auto;
+  max-width: calc(100% - 370px);
+}
+.oc-flow-canvas[data-compact=true] .oc-flow-controls { left: 16px; bottom: 8px; }
+.oc-flow-canvas[data-compact=true] .oc-flow-map { display: none; }

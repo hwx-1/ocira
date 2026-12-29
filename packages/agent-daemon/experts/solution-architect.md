@@ -3,9 +3,9 @@ id: "expert-solution-architect"
 name: "系统架构专家"
 description: "负责复杂系统设计、模块边界、技术选型、迁移方案与可靠性评审"
 domain: "engineering"
-version: 1
+version: 2
 skills: ["架构", "系统设计", "技术选型", "模块边界", "迁移", "可扩展性", "可靠性", "DDD"]
-capabilities: ["read", "git", "code"]
+capabilities: ["read", "git", "code", "browser"]
 verification: ["方案基于现有代码与真实约束", "列出关键权衡、失败模式和回滚路径", "明确分阶段实施与验收标准", "避免脱离现状的过度设计"]
 modelPreference:
   tier: "reasoning"

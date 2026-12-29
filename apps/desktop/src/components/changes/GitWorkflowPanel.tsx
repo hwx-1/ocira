@@ -1,3 +1,4 @@
+import { ChoiceCheck } from "../Controls";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, GitCommitHorizontal, Loader2, Send, Sparkles, Upload } from "lucide-react";
 import type { GitStatusResult, PrStatusResult } from "@myagent/protocol-sdk";
@@ -126,7 +127,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
               AI 生成提交信息
             </button>
             <label className="flex items-center gap-1 text-[11px] text-fg-faint" title="关闭后只提交已暂存内容">
-              <input type="checkbox" checked={commitAll} onChange={(event) => setCommitAll(event.target.checked)} />
+              <ChoiceCheck checked={commitAll} onChange={setCommitAll} />
               提交全部变更
             </label>
             <div className="flex-1" />

@@ -19,8 +19,10 @@ export function Routes() {
       <Stack.Screen name="pair" />
       <Stack.Screen name="computer" />
       <Stack.Screen name="memories" />
+      <Stack.Screen name="group-create" />
       <Stack.Screen name="group/[id]" />
       <Stack.Screen name="task/[id]" />
+      <Stack.Screen name="changes/[id]" />
       <Stack.Screen name="terminal/[id]" />
       <Stack.Screen name="cloud-task/[deviceId]/[taskId]" />
     </Stack.Protected>

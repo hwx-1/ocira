@@ -8,7 +8,6 @@ import { beginAttempt } from "../../system/task-settlement.js";
 import { decideQueuedFollowUps } from "../../system/follow-up-queue.js";
 import { captureTaskMemories } from "../../system/memory-auto.js";
 import { captureContribution, explicitMemoryRevision, canContributeTaskMemory } from "../../system/thread-memory.js";
-import { runHooks } from "../../system/hooks.js";
 import { historySync } from "../../system/history-sync.js";
 import { checkForTask, validateCheckTask } from "../../system/github-check.js";
 import type { TaskRoutes } from "./rpc.js";
@@ -30,7 +29,7 @@ export class TaskLifecycle {
     private readonly host: Pick<TaskHost,
       | "broadcast" | "completeMemoryCapture" | "jobManager"
       | "keepAwake" | "memoryCandidatesForOwner" | "publishTiming"
-      | "summaries" | "workerCurrentInstruction"
+      | "scheduleAutoCapture" | "summaries" | "workerCurrentInstruction"
     >,
     private readonly tasks: Pick<TaskRuntime,
       | "approvals" | "followUps" | "preparation" | "queue" | "receipts" | "state" | "worktrees" | "workers"
@@ -82,7 +81,7 @@ export class TaskLifecycle {
       this.host.broadcast({ type: "task.queued", taskId, position: this.tasks.state.taskSemaphore.queueLength + 1 });
     }
 
-    // 排队/运行期间都防止系统空闲休眠；finishTask 统一释放
+    // 排队和执行期间持有防休眠引用，工作流完全停下等待用户时暂时归还。
     this.host.keepAwake.acquire();
     const acquireSlot = bypassQueue ? Promise.resolve() : this.tasks.state.taskSemaphore.acquire();
     // 任务执行与 WS 连接完全脱钩：客户端断开不影响 DAG 推进
@@ -98,6 +97,22 @@ export class TaskLifecycle {
       }
       trace.mark("queueMs");
       entry.started = true;
+      let ownsSlot = !bypassQueue;
+      // Waiting for a human after a branch failure must not starve unrelated tasks.
+      // Keep the attempt and its approval context, rejoin the same FIFO on resume.
+      if (ownsSlot && entry.localWorkspace) entry.workflowIdle = async wait => {
+        ownsSlot = false;
+        entry.workflowParked = true;
+        this.host.keepAwake.release();
+        this.tasks.state.taskSemaphore.release();
+        this.tasks.queue.pumpQueue();
+        await wait();
+        await this.tasks.state.taskSemaphore.acquire(controller.signal);
+        ownsSlot = true;
+        controller.signal.throwIfAborted();
+        entry.workflowParked = false;
+        this.host.keepAwake.acquire();
+      };
       daemonDb.updateTaskStatus(taskId, "running");
       this.host.broadcast({ type: "task.started", taskId, round, attemptId: entry.attemptId });
 
@@ -112,18 +127,9 @@ export class TaskLifecycle {
             : reported === "completed" && entry.reported !== "failed" ? "completed" as const : "failed" as const;
           if (status === "completed" && entry.checks?.size) {
             const task = daemonDb.getTask(taskId)!;
-            let postFailed = false;
-            if (entry.preparationStarted) {
-              entry.postRan = true;
-              const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
-              if (!post.ok) {
-                if (!entry.checksForMemoryOnly) throw new Error("任务结束钩子失败，未通过验收");
-                postFailed = true;
-                console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
-              }
-            }
+            if (entry.postFailed && !entry.checksForMemoryOnly) throw new Error("任务结束钩子失败，未通过验收");
             if (task.worktreeState === "active") entry.checkedRevision = reviewWorktree(this.tasks.worktrees.worktreeInfoOf(task));
-            const checks = postFailed ? [] : await entry.checks.verify().catch(error => {
+            const checks = entry.postFailed ? [] : await entry.checks.verify().catch(error => {
               if (!entry.checksForMemoryOnly) throw error;
               return [];
             });
@@ -160,7 +166,7 @@ export class TaskLifecycle {
             this.tasks.state.activeTasks.delete(taskId);
             this.tasks.state.taskDocuments.delete(taskId);
           }
-          if (!bypassQueue) {
+          if (ownsSlot) {
             this.tasks.state.taskSemaphore.release();
             // 槽位空出后立即尝试派发共享队列中的积压任务
             this.tasks.queue.pumpQueue();
@@ -179,14 +185,9 @@ export class TaskLifecycle {
   }
 
   finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input", failureReason?: string) {
-    // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
     const active = this.tasks.state.activeTasks.get(taskId);
     if (!task || (task.status !== "running" && task.status !== "queued")) return;
-    if (active?.preparationStarted && !active.postRan && (task.isolation !== "worktree" || task.worktreePath)) {
-      const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
-      if (!post.ok) console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
-    }
     const decision = decideQueuedFollowUps({
       roundStarted: active?.started === true,
       queuedCount: daemonDb.countQueuedFollowUps(taskId)
@@ -203,14 +204,30 @@ export class TaskLifecycle {
       discardQueued: decision.discardQueued,
       continueNext: (decision.continueNext && status !== "waiting_input") || replaced
     });
-    this.host.keepAwake.release();
+    if (!active?.workflowParked) this.host.keepAwake.release();
     if (status !== "waiting_input") {
       const outcome = receipt?.status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       this.tasks.queue.completeDistributedTask(taskId, outcome, receipt?.finalAnswer, receipt?.error ?? failureReason);
     }
     if (receipt?.status === "completed" && !receipt.unverifiable && !receipt.continueNext && active?.remember && active.canSaveExplicit?.()) {
       const { round, text: rawUserMessage, revision } = active.remember;
-      this.host.completeMemoryCapture(() => captureTaskMemories({ taskId, round, rawUserMessage, revision }));
+      let explicitSaved = 0;
+      this.host.completeMemoryCapture(() => {
+        explicitSaved = captureTaskMemories({ taskId, round, rawUserMessage, revision });
+        return explicitSaved;
+      });
+      if (explicitSaved === 0) {
+        this.host.scheduleAutoCapture?.({
+          threadKind: "task",
+          threadId: taskId,
+          turnId: String(round),
+          userMessage: rawUserMessage,
+          assistantReply: receipt.finalAnswer,
+          projectPath: task.workspacePath,
+          botId: task.botId ?? undefined,
+          canSave: active.canSaveExplicit
+        });
+      }
     }
     const capture = active?.memoryCandidate;
     const summaryOwner = active?.summaryOwner;

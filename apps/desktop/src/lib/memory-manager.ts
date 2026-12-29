@@ -1,3 +1,4 @@
+import type { MemoryCategory } from "@myagent/protocol-sdk";
 import type { MemoryEntry } from "./workspace-types";
 import { projectEvidence } from "./memory-evidence";
 
@@ -9,11 +10,18 @@ export type ManagedMemory = MemoryEntry & {
   pinned?: boolean;
   sourceTaskId?: string | null;
   sourceSessionId?: string | null;
+  category?: MemoryCategory;
+  importance?: number;
+  accessCount?: number;
+  lastAccessedAt?: number;
 };
-export type MemoryPatch = { content: string; validUntil?: number | null } | { pinned: boolean }
+export type MemoryPatch =
+  | { content: string; validUntil?: number | null; category?: MemoryCategory; importance?: number }
+  | { pinned: boolean }
   | { status: "active" | "disabled" | "stale"; validUntil?: number | null };
 export type MemoryScopeFilter = "all" | ManagedMemory["scope"];
 export type MemorySourceFilter = "all" | NonNullable<ManagedMemory["source"]> | "unknown";
+export type MemoryCategoryFilter = "all" | MemoryCategory;
 export type MemoryOwners = { projects?: ReadonlyMap<string, string>; bots?: ReadonlyMap<string, string> };
 
 export type ReplacementTarget = Pick<ManagedMemory, "id" | "updatedAt">;
@@ -50,7 +58,13 @@ export function memorySource(memory: ManagedMemory): Exclude<MemorySourceFilter,
 
 export function filterMemories(
   memories: readonly ManagedMemory[],
-  { query, scope, source, pinned }: { query: string; scope: MemoryScopeFilter; source: MemorySourceFilter; pinned: boolean },
+  { query, scope, source, pinned, category }: {
+    query: string;
+    scope: MemoryScopeFilter;
+    source: MemorySourceFilter;
+    pinned: boolean;
+    category?: MemoryCategoryFilter;
+  },
   owners: MemoryOwners
 ) {
   const normalize = (text: string) => text.normalize("NFKC").toLocaleLowerCase();
@@ -58,6 +72,7 @@ export function filterMemories(
   return memories.filter(memory => {
     if (scope !== "all" && scope !== memory.scope) return false;
     if (source !== "all" && source !== memorySource(memory)) return false;
+    if (category && category !== "all" && (memory.category ?? "general") !== category) return false;
     if (pinned && memory.pinned !== true) return false;
     if (!terms.length) return true;
     const provenance = memory.scope === "project" ? projectEvidence(memory.provenance) : undefined;

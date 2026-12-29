@@ -54,10 +54,11 @@ describe("runtime settings", () => {
     const html = renderToStaticMarkup(<SettingsProvider value={value}><GeneralSection /></SettingsProvider>);
     expect(html).toContain("本机引擎未连接");
     expect(html).toContain("自定义");
-    expect(html).toMatch(/<select[^>]*aria-label="同时运行的任务"[^>]*disabled=""[^>]*>/);
-    expect(html).toContain('<option value="2" selected="">2</option>');
-    expect(html).toMatch(/<select[^>]*aria-label="语言"[^>]*>/);
-    expect(html).not.toMatch(/<select[^>]*aria-label="语言"[^>]*disabled=""[^>]*>/);
+    expect(html).toMatch(/<button(?=[^>]*aria-label="同时运行的任务")[^>]* disabled=""[^>]*>/);
+    expect(html).toMatch(/<button(?=[^>]*aria-label="同时运行的任务")(?=[^>]*aria-haspopup="menu")[^>]*><span>2<\/span>/);
+    expect(html).not.toContain("<select");
+    expect(html).toMatch(/<button[^>]*aria-label="语言"[^>]*>/);
+    expect(html).not.toMatch(/<button(?=[^>]*aria-label="语言")[^>]* disabled=""[^>]*>/);
   });
   it("blocks editing default fallbacks after an unsuccessful first settings read", () => {
     const noop = vi.fn();
@@ -68,7 +69,7 @@ describe("runtime settings", () => {
     const html = renderToStaticMarkup(<SettingsProvider value={value}><GeneralSection /></SettingsProvider>);
     expect(html).toContain("引擎设置尚未读取");
     expect(html).toContain("刷新");
-    expect(html).toMatch(/<select[^>]*aria-label="同时运行的任务"[^>]*disabled=""[^>]*>/);
+    expect(html).toMatch(/<button(?=[^>]*aria-label="同时运行的任务")[^>]* disabled=""[^>]*>/);
   });
 
   it("keeps review and pairing controls distinct and never offers to downgrade v2-only devices", () => {

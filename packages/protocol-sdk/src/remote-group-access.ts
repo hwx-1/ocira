@@ -3,6 +3,7 @@
 export const groupCapabilities = {
   read: "remote.groups.read.v1",
   send: "remote.groups.send.v1",
+  manage: "remote.groups.manage.v1",
   decide: "remote.groups.decide.v1"
 } as const;
 

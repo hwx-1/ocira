@@ -106,6 +106,22 @@ try {
   await page.locator("#dock-pane-browser").waitFor();
   assert(!requests.some(url => /TerminalPane/.test(url)));
   assert.deepEqual(await terminals(), []);
+  // Exercise the same one-shot navigation used by browser.open from the daemon.
+  const preview = origin + "/browser-panel-fixture";
+  await page.route(preview, route => route.fulfill({ contentType: "text/html", body: "<h1>Browser panel fixture</h1>" }));
+  await show(false);
+  await page.evaluate(url => window.dispatchEvent(new CustomEvent("myagent:open-browser", { detail: { url } })), preview);
+  const iframe = page.locator('iframe[title="browser-preview"]');
+  await iframe.contentFrame().getByText("Browser panel fixture").waitFor();
+  await show(false);
+  await show(true);
+  assert.equal(await iframe.getAttribute("src"), preview);
+  await page.getByRole("button", { name: "关闭 浏览器", exact: true }).click();
+  await iframe.waitFor({ state: "detached" });
+  await select("browser");
+  await page.locator("#dock-pane-browser").getByPlaceholder("搜索或输入网址").waitFor();
+  assert.equal(await iframe.count(), 0, "Closing the browser tab must discard a previous navigation");
+  console.log("PASS browser request opens the dock and does not replay on a fresh tab");
   console.log("PASS task header, keyboard actions, split pane bounds, dock navigation, focus return");
 
   await select("terminal");

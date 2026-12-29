@@ -1,3 +1,4 @@
+import { ChoiceCheck, ChoiceField } from "./Controls";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
@@ -271,22 +272,17 @@ export function BotSandboxDrawer({
       {botWorkers.length > 0 && (
         <div className="flex items-center gap-1.5 px-3.5 py-1.5 text-[11px] text-fg-muted">
           <GitBranch size={11} className="shrink-0 text-fg-faint" />
-          <select
-            aria-label="选择 Bot 工作轮次"
+          <ChoiceField aria-label="选择 Bot 工作轮次"
             className="oc-field min-w-0 flex-1 rounded-lg px-2 py-1 text-[11px] text-fg"
             value={worker?.id ?? ""}
-            onChange={(e) => {
-              setSelectedWorkerId(e.target.value);
+            options={[
+              ...(!worker ? [["", "原任务不可用，请选择轮次"] as const] : []),
+              ...botWorkers.map(w => [w.id, `第 ${w.round} 轮 · ${STATE_LABEL[w.state]} (${w.branchName || w.id})`] as const)
+            ]}
+            onChange={choiceValue => {
+              setSelectedWorkerId(choiceValue);
               setDiff(null);
-            }}
-          >
-            {!worker && <option value="">原任务不可用，请选择轮次</option>}
-            {botWorkers.map((w) => (
-              <option key={w.id} value={w.id}>
-                第 {w.round} 轮 · {STATE_LABEL[w.state]} ({w.branchName || w.id})
-              </option>
-            ))}
-          </select>
+            }} />
           {worker?.taskId && (
             <button
               type="button"
@@ -740,12 +736,7 @@ export function BotSandboxDrawer({
                   />
                   <div className="mt-2 flex items-center gap-2">
                     <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted">
-                      <input
-                        type="checkbox"
-                        checked={overrideMode}
-                        onChange={(e) => setOverrideMode(e.target.checked)}
-                        disabled={isReleased}
-                      />
+                      <ChoiceCheck checked={overrideMode} onChange={setOverrideMode} disabled={isReleased} />
                       覆盖正在排队/执行的指令
                     </label>
                     <button

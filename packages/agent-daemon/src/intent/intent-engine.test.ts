@@ -14,6 +14,21 @@ import { ExpertConfigSchema } from "@myagent/protocol-sdk";
 import type { EmbeddingModel } from "../rag/vector.js";
 
 describe("Unified Codex-aligned Intent Engine", () => {
+  it("keeps a text-only workflow and its revisions inside the user's no-tool constraint", () => {
+    const prompt = "分别核对两场人数，然后生成报告。不要调用工具、联网或读写文件。";
+    const turn = analyzeTurnIntent({ prompt, orchestration: { autoWorkflow: true } });
+    expect(turn.orchestration.strategy).toBe("structured_dag");
+    expect(turn.constraints).toMatchObject({ noTools: true, browser: { intent: "none", blocked: true } });
+    const step = ToolPolicy.fromConstraints(turn.constraints).forStep();
+    step.restrict(["接下来可以恢复读取"]);
+    for (const name of ["fs_readFile", "git_status", "browser_search", "pty_execCommand", "tools_select", "agent_create"]) {
+      expect(step.permits(name)).toBe(false);
+    }
+    expect(ToolPolicy.forRequest("Do not use any tools. Just add the two numbers.").permits("fs_readFile")).toBe(false);
+    expect(ToolPolicy.forRequest("不要调用工具 A，先读取清单").permits("fs_readFile")).toBe(true);
+    expect(ToolPolicy.forRequest("分析这段引用\n> 不要使用工具。").permits("fs_readFile")).toBe(true);
+  });
+
   it("strips fenced code blocks and blockquotes before analyzing constraints or edit intent", () => {
     const pastedReadOnly = [
       "修复 src/auth.ts 的登录超时问题",
@@ -87,7 +102,32 @@ describe("Unified Codex-aligned Intent Engine", () => {
     ).toBe("default");
   });
 
-  it("defaults Auto mode to Codex single_loop and reserves structured_dag for explicit plan/boundary/multi-expert triggers", () => {
+  it("plans desktop actions while preserving direct questions, clarification replies and other execution boundaries", () => {
+    const orchestration = { autoWorkflow: true };
+    const prompt = "调用figma mcp";
+    for (const request of [prompt, "核对图层与样式，然后导出页面", "重构执行视图并补上测试", "帮我查看图层，整理成工作流"]) {
+      expect(analyzeTurnIntent({ prompt: request, orchestration }).orchestration)
+        .toMatchObject({ strategy: "structured_dag", reason: "desktop_workflow" });
+    }
+    const bot = { botId: "bot", workerId: "worker", forcedExpertId: "expert-frontend-engineer" };
+    expect(analyzeTurnIntent({ prompt, orchestration: { ...orchestration, ...bot } }).orchestration.reason).toBe("desktop_workflow");
+    for (const scope of [
+      { autoWorkflow: false }, { orchestratorMode: "single" }, { hasRunContract: true },
+      { ...bot, groupId: "group" }, { untrustedEvent: true }, { workerId: "automation" }, { parentTaskId: "parent" },
+      { requirePlanApproval: true }, { extraRootsCount: 2 }
+    ]) {
+      expect(analyzeTurnIntent({ prompt, orchestration: { ...orchestration, ...scope } }).orchestration.reason)
+        .not.toBe("desktop_workflow");
+    }
+    for (const question of ["你好", "MCP 是什么？", "Figma MCP 怎么用", "我想了解 Figma MCP 的配置",
+      "如何配置 Figma MCP？只解释，不执行。", "解释这个日志\n> 调用 figma mcp"]) {
+      expect(analyzeTurnIntent({ prompt: question, orchestration }).orchestration.strategy).toBe("single_loop");
+    }
+    expect(analyzeTurnIntent({ prompt: "选第一项，继续", previousInputs: ["重构执行视图代码并完成测试"],
+      explicitInputReply: true, priorStatus: "waiting_input", orchestration }).orchestration.reason).toBe("intent:resume_edit");
+  });
+
+  it("defaults non-desktop Auto mode to single_loop and reserves structured_dag for explicit plan or boundary triggers", () => {
     const complexPrompt = "重构整个登录鉴权模块、修复 token 刷新竞态并补充单元测试";
     const defaultAuto = analyzeTurnIntent({ prompt: complexPrompt });
     expect(defaultAuto.orchestration.strategy).toBe("single_loop");

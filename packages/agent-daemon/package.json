@@ -7,6 +7,7 @@
   "scripts": {
     "experts:catalog": "node scripts/generate-expert-catalog.mjs",
     "rag:prepare": "node scripts/prepare-rag-model.mjs",
+    "sandbox:bench": "node --import tsx scripts/benchmark-sandbox.mjs",
     "rag:bench": "node scripts/prepare-rag-model.mjs && node --import tsx scripts/benchmark-rag.mjs",
     "rag:live": "node scripts/prepare-rag-model.mjs && node --import tsx scripts/live-rag.mjs",
     "predev": "node scripts/generate-expert-catalog.mjs && node scripts/prepare-rag-model.mjs",
@@ -38,6 +39,7 @@
     "docx": "9.16.2",
     "gray-matter": "^4.0.3",
     "node-pty": "^1.0.0",
+    "parse5": "8.1.1",
     "pdf-lib": "1.17.1",
     "pptxgenjs": "4.0.1",
     "saxes": "6.0.0",

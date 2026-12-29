@@ -35,6 +35,15 @@ export interface HandoffRoute {
 const omission = "【上下文范围】较早的群消息未全部载入；缺少依据时请核对原文，不要猜测。";
 const append = (system: string, block: string) => !block ? system : !system ? block : system + "\n\n" + block;
 
+// The SDK wraps public text in typed parts on the second and later tool steps.
+// Never allow an image, reasoning block or tool call into the optional prefix.
+function publicText(message: ContextMessage) {
+  if ((message.role !== "user" && message.role !== "assistant") || message.toolCallId || message.toolCalls?.length) return false;
+  const { content } = message;
+  return typeof content === "string" || Array.isArray(content) && content.length > 0 &&
+    content.every(part => part?.type === "text" && typeof part.text === "string");
+}
+
 /** Slice only the request's optional history and independently framed supplementary
  * records. A route must take the entire pinned core, or decline before any RPC.
  * All candidates are rebuilt from the same immutable logical request. */
@@ -88,7 +97,7 @@ export function budgetGroupHandoff<T extends ContextMessage>(
     let wire = transport;
     do {
       const m = messages[--i];
-      if ((m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string") {
+      if (!publicText(m)) {
         throw new HandoffBudgetError("群聊交接只允许将公开文本列为可选历史。");
       }
       next += size(m);

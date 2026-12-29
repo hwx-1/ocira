@@ -248,7 +248,7 @@ export class CliRpcClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(RpcError.transport(method + " 超时", requestId));
-      }, method === "bot.mcp.inspect" ? 245_000 : 120_000);
+      }, method === "bot.mcp.inspect" || method === "user.mcp.inspect" ? 245_000 : 120_000);
       this.pending.set(id, {
         resolve: value => { clearTimeout(timer); resolve(value as T); },
         reject: error => { clearTimeout(timer); reject(RpcError.from(error, requestId)); }

@@ -121,13 +121,14 @@ export function ComputerUseSection() {
   const runScreenshotTest = async () => {
     setTakingShot(true);
     setMessage(null);
+    setShot(null);
     try {
       setShot(await daemonRpc.request<RemoteScreenshotResult>("computer.testScreenshot", {}));
-      void loadPermissions();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setTakingShot(false);
+      void loadPermissions();
     }
   };
 

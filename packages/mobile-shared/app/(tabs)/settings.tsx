@@ -7,18 +7,18 @@ import { useEffect, useRef, useState } from "react";
 import { AppState, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Bell,
-  Laptop,
+  Laptop, Search, Lock, Monitor, Wifi, UsersRound, ShieldCheck, Send,
   LogOut,
   Trash2
 } from "lucide-react-native";
 import { SettingsOverview } from "@/account/SettingsOverview";
 import { Scan } from "@/components/OciraIcons";
 import type { ChatBillingOverview } from "@/lib/types";
-import { ListRow, PageHeader } from "@/components/ChatChrome";
+import { CircleButton, ListRow, PageHeader } from "@/components/ChatChrome";
 import { Banner, Button, Field, Screen, Sheet, StatusDot } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
 import { userAccountLabel } from "@/account/login-flow";
-import { openPushSettings, readPushPermission, type PushPermission } from "@/notifications/push";
+import { notifyLocal, openPushSettings, readPushPermission, type PushPermission } from "@/notifications/push";
 import { useChat } from "@/state/chat";
 import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
@@ -29,6 +29,7 @@ import { radius, spacing, typeScale } from "@/theme/tokens";
 const GATEWAY_UNLOCK_TAPS = 7;
 
 const TITLES = {
+  search: "搜索设置", device: "设备详情", access: "当前连接权限", disconnect: "断开连接？", permission: "允许通知", groupAlerts: "群聊通知",
   profile: "修改昵称",
   usage: "用量与套餐",
   devices: "已配对设备",
@@ -42,6 +43,7 @@ const TITLES = {
 
 type Panel = keyof typeof TITLES;
 const PANEL_ART = {
+  search: "account", device: "device", access: "privacy", disconnect: "warning", permission: "alert", groupAlerts: "team",
   profile: "edit", usage: "usage", devices: "device", forget: "warning", notifications: "alert",
   account: "account", clear: "warning", logout: "warning", gateway: "privacy"
 } as const;
@@ -53,7 +55,7 @@ export default function ProfileScreen() {
   const { session, logout, api } = useSession();
   const { open: openChat, refresh: refreshChats } = useChat();
   const {
-    pairings, active, state, peerOnline, protocol, connect, disconnect, forget, pushState, enablePush
+    pairings, active, state, peerOnline, protocol, capabilities, connect, disconnect, forget, pushState, enablePush
   } = useRemote();
 
   // Single modal owns all transient actions; confirmation replaces sheet contents instead of stacking.
@@ -63,6 +65,7 @@ export default function ProfileScreen() {
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [draft, setDraft] = useState("");
+  const [testResult, setTestResult] = useState("");
   const [forgetId, setForgetId] = useState("");
   const versionTaps = useRef({ count: 0, lastTap: 0 });
   const [permission, setPermission] = useState<PushPermission>(pushState.permission);
@@ -118,6 +121,7 @@ export default function ProfileScreen() {
     if (next) setNotice(null);
     setUsage(null);
     setPanel(next);
+    setTestResult("");
     setDraft(next === "profile" ? user?.displayName ?? "" : next === "gateway" ? api.getServerUrl() : "");
   };
 
@@ -153,6 +157,14 @@ export default function ProfileScreen() {
             throw new Error(requireHttpsGateway ? "请输入有效的 HTTPS 服务器地址" : "请输入有效的 HTTP 或 HTTPS 服务器地址");
           }
           break;
+        case "permission":
+          await openPushSettings(permission);
+          setPanel("notifications");
+          return;
+        case "disconnect":
+          if (device?.pairingId === active?.pairingId) disconnect();
+          setPanel("devices");
+          return;
         case "forget":
           if (!device) throw new Error("这台设备已不在配对列表中");
           await forget(device.pairingId);
@@ -187,7 +199,15 @@ export default function ProfileScreen() {
     }
   };
 
-  const confirmation = panel === "forget"
+  const currentDevice = !!device && device.pairingId === active?.pairingId;
+  const parent: Partial<Record<Panel, Panel>> = {
+    forget: theme.monochrome ? "device" : "devices", disconnect: "device", access: "device", device: "devices",
+    groupAlerts: "notifications", permission: "notifications", clear: "account", logout: "account"
+  };
+  const previous = panel ? parent[panel] : undefined;
+  const confirmation = panel === "disconnect" ? { action: "断开连接", message: "保留这台电脑的配对记录，稍后可以重新连接。" }
+    : panel === "permission" ? { action: "打开系统设置", message: "请在系统设置中允许 Ocira 发送通知，以便及时处理审批。" }
+    : panel === "forget"
     ? { action: "确认移除", message: `移除「${device?.hostName ?? "此设备"}」后，本机的配对凭证会删除。再次连接需要重新配对。` }
     : panel === "clear"
       ? { action: "永久清空", message: "所有云端会话、消息和长期记忆都将永久删除。此操作无法撤销。" }
@@ -199,7 +219,7 @@ export default function ProfileScreen() {
 
   return (
     <Screen>
-      <PageHeader title="设置" onMenu={openDrawer} />
+      <PageHeader title="设置" onMenu={openDrawer} right={theme.monochrome && <CircleButton icon={Search} label="搜索设置" onPress={() => show("search")} />} />
       <SettingsOverview displayName={displayName} accountLabel={accountLabel} version={version}
         notice={notice} dismissNotice={() => setNotice(null)} tapVersion={tapVersion} show={show}
         host={active?.hostName} deviceStatus={deviceStatus} pushSummary={pushSummary}
@@ -207,25 +227,58 @@ export default function ProfileScreen() {
         openDevices={() => hasDevices ? show("devices") : router.push("/pair")}
         openMemories={() => router.push("/memories")} />
 
-      <Sheet art={panel ? PANEL_ART[panel] : "account"} centered={!!confirmation}
+      <Sheet art={panel ? PANEL_ART[panel] : "account"} centered={!!confirmation} page={panel === "device" || panel === "search"}
         visible={panel !== null} onDismiss={deviceExit.onDismiss}
-        onBack={confirmation ? () => show(panel === "forget" ? "devices" : "account") : undefined}
+        onBack={previous ? () => show(previous) : undefined}
         dismissible={!saving}
         onClose={() => show(null)}
-        title={panel ? TITLES[panel] : ""}
+        title={panel === "device" && device ? device.hostName : panel ? TITLES[panel] : ""}
       >
         <ScrollView key={panel} contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+          {panel === "search" && <>
+            <Field placeholder="搜索设置" icon={Search} value={draft} onChangeText={setDraft} autoFocus clearButtonMode="while-editing" />
+            {([
+              ["修改昵称", () => show("profile")], ["外观 · 跟随系统、白色、黑色", () => show(null)],
+              ["桌面连接", () => hasDevices ? show("devices") : pair()], ["推送通知", () => show("notifications")],
+              ["群聊通知", () => show("groupAlerts")], ["用量与套餐", () => show("usage")],
+              ["记忆管理", () => deviceExit.leave(() => router.push("/memories"))], ["账号与数据", () => show("account")],
+              ["退出登录", () => show("logout")]
+            ] as const).filter(([label]) => label.includes(draft.trim())).map(([title, onPress]) =>
+              <ListRow key={title} title={title} onPress={onPress} chevron hideBorder={false} />)}
+          </>}
+          {panel === "device" && device && <>
+            <ListRow title="设备类型" icon={Laptop} time={device.platform} hideBorder={false} />
+            <ListRow title="当前状态" icon={Wifi} time={currentDevice ? connectionLabel : "未连接"} hideBorder={false} />
+            <ListRow title="配对时间" icon={Lock} time={formatRelativeTime(device.pairedAt)} hideBorder={false} />
+            {currentDevice && online ? <>
+              <ListRow title="群聊权限" icon={UsersRound} chevron hideBorder={false} onPress={() => show("access")}
+                time={capabilities.includes("remote.groups.send.v1") ? "可发送" : capabilities.includes("remote.groups.read.v1") ? "只读" : "未开放"} />
+              <ListRow title="电脑屏幕" icon={Monitor} chevron onPress={() => deviceExit.leave(() => router.push("/computer"))} />
+              <Button label="断开连接" variant="secondary" onPress={() => show("disconnect")} />
+            </> : <Button label={currentDevice && connecting ? "连接中" : "连接设备"} disabled={currentDevice && connecting}
+              onPress={() => connect(device)} />}
+            <Button label="移除设备" variant="danger" onPress={() => show("forget")} />
+          </>}
+          {panel === "access" && <>
+            {[["查看群聊","read"],["发送消息","send"],["处理决策","decide"],["管理群聊和计划","manage"]].map(([label,key]) =>
+              <ListRow key={key} title={label} hideBorder={false} time={!currentDevice || !online ? "未连接" : capabilities.includes("remote.groups." + key + ".v1") ? "已允许" : "未开放"} />)}
+            <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>权限由电脑上的连接设置管理。修改后请重新连接。</Text>
+          </>}
+          {panel === "groupAlerts" && <>
+            <Text style={[typeScale.body, { color: theme.textSecondary }]}>打开群资料中的「群通知」，可为每个群选择全部消息、仅提及我或静音。</Text>
+            <Button label="选择群聊" onPress={() => deviceExit.leave(() => router.push("/(tabs)/groups"))} />
+          </>}
           {panel === "usage" && (usage ? (
             <View>
-              <View style={[styles.balance, { backgroundColor: theme.mode === "dark" ? "#373581" : "#514BDB" }]}>
+              <View style={[styles.balance, { backgroundColor: theme.monochrome ? theme.bgSubtle : theme.mode === "dark" ? "#373581" : "#514BDB" }]}>
                 <View style={styles.profileCopy}>
-                  <Text style={[typeScale.footnote, { color: "#EEEDFF" }]}>剩余积分</Text>
-                  <Text style={[typeScale.largeTitle, { color: "#FFF" }]}>{usage.balance.toLocaleString()}</Text>
+                  <Text style={[typeScale.footnote, { color: theme.monochrome ? theme.textSecondary : "#EEEDFF" }]}>剩余积分</Text>
+                  <Text style={[typeScale.largeTitle, { color: theme.monochrome ? theme.text : "#FFF" }]}>{usage.balance.toLocaleString()}</Text>
                 </View>
                 <View style={styles.planName}>
-                  <Text style={[typeScale.footnote, { color: "#EEEDFF" }]}>当前套餐</Text>
-                  <Text style={[typeScale.headline, { color: "#FFDC78" }]}>{usage.plan.name}</Text>
+                  <Text style={[typeScale.footnote, { color: theme.monochrome ? theme.textSecondary : "#EEEDFF" }]}>当前套餐</Text>
+                  <Text style={[typeScale.headline, { color: theme.monochrome ? theme.text : "#FFDC78" }]}>{usage.plan.name}</Text>
                 </View>
               </View>
               <ListRow title="近 30 天请求" time={usage.usage30d.requests.toLocaleString() + " 次"} hideBorder={false} />
@@ -315,6 +368,18 @@ export default function ProfileScreen() {
               {permission === "granted" && pushState.remoteMessage ? (
                 <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>{pushState.remoteMessage}</Text>
               ) : null}
+              {theme.monochrome && <>
+                <ListRow title="系统通知权限" icon={ShieldCheck} time={pushSummary} chevron onPress={() => {
+                  if (permission === "denied") show("permission"); else void submit();
+                }} />
+                <ListRow title="测试通知" icon={Send} onPress={async () => {
+                  if (permission !== "granted") { if (permission === "undetermined") void submit(); else show("permission"); return; }
+                  const ok = await notifyLocal("Ocira", "通知已开启，可以接收任务和审批提醒。");
+                  setTestResult(ok ? "测试通知已发送" : "通知发送失败，请检查系统设置");
+                }} />
+                {!!testResult && <Text accessibilityLiveRegion="polite" style={[typeScale.footnote, { color: theme.textSecondary }]}>{testResult}</Text>}
+                <ListRow title="群聊通知" icon={UsersRound} chevron onPress={() => show("groupAlerts")} />
+              </>}
               {!active && permission !== "denied" && permission !== "channel-blocked" ? (
                 <Button
                   label={pairings.length ? "选择桌面端" : "配对桌面端"}
@@ -342,6 +407,9 @@ export default function ProfileScreen() {
             <>
               {pairings.map((pairing) => {
                 const isActive = pairing.pairingId === active?.pairingId;
+                if (theme.monochrome) return <ListRow key={pairing.pairingId} title={pairing.hostName}
+                  subtitle={pairing.platform + " · " + (isActive ? connectionLabel : formatRelativeTime(pairing.pairedAt))}
+                  icon={Laptop} chevron hideBorder={false} onPress={() => { setForgetId(pairing.pairingId); show("device"); }} />;
                 return (
                   <View
                     key={pairing.pairingId}
@@ -400,8 +468,8 @@ export default function ProfileScreen() {
           {confirmation ? (
             <>
               <Text style={[typeScale.callout, { textAlign: "center", lineHeight: 22, color: theme.textSecondary }]}>{confirmation.message}</Text>
-              <Button label={confirmation.action} variant="danger" loading={saving} onPress={() => void submit()} />
-              <Button label="取消" disabled={saving} variant="ghost" onPress={() => show(panel === "forget" ? "devices" : "account")} />
+              <Button label={confirmation.action} variant={panel === "permission" ? "primary" : "danger"} loading={saving} onPress={() => void submit()} />
+              <Button label="取消" disabled={saving} variant="ghost" onPress={() => show(previous ?? null)} />
             </>
           ) : null}
         </ScrollView>

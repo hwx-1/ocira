@@ -4,6 +4,7 @@ import { createTwoFilesPatch } from "diff";
 import type { FileIssue } from "../delivery/decision.js";
 import { engineSettings } from "../system/settings.js";
 import type { ApprovalDecision } from "./approvals.js";
+import { sandboxSignal } from "./runtime/instance-pool.js";
 import { withFileLock } from "./file-locks.js";
 import { contentVersion, fingerprint } from "./file-version.js";
 import type { ResolvedPath } from "./fs-safe.js";
@@ -72,7 +73,7 @@ function prepare(target: ResolvedPath, change: Change) {
 /** A single mutation boundary for edits, complete files and binary assets.
  * Wait for the reviewer outside the lock. Recheck identity, content and grant inside it. */
 export function workspaceWriter(taskId: string, authority: ApprovalRequester | WorkspaceAuthority,
-  multiRoot: boolean, signal?: AbortSignal) {
+  multiRoot: boolean, taskSignal?: AbortSignal) {
   const approve = typeof authority === "function" ? authority : authority.approve;
   const preflightFailure = typeof authority === "function" ? undefined : authority.preflightFailure;
   const isGitIgnored = typeof authority === "function" ? undefined : authority.isGitIgnored;
@@ -87,6 +88,7 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
   }
 
   async function write(target: ResolvedPath, filePath: string, reason: string, change: Change) {
+    const signal = sandboxSignal(taskId, taskSignal);
     const { root, fullPath } = target;
     if (signal?.aborted) return cancelled();
     if (root.role === "reference") return readOnly(root.path, path.relative(root.path, fullPath), "只读参考根禁止写入，请在任务工作树内修改");

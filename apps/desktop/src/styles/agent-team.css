@@ -50,7 +50,7 @@
 :is(.team-window, .team-dialog) .oc-button--icon { width: 34px; }
 :is(.team-window, .team-dialog) .oc-button:not(.oc-button--icon, .oc-button--primary, .oc-button--subtle, .oc-button--danger) { border-color: var(--team-edge); }
 :is(.team-window, .team-dialog) .oc-field:not([aria-invalid=true]) { border: 1px solid var(--team-edge); background-color: var(--bg-main); border-radius: 9px; }
-:is(.team-window, .team-dialog) :is(input, select).oc-field { min-height: 38px; font-size: 13px; }
+:is(.team-window, .team-dialog) :is(input, .oc-choice).oc-field { min-height: 38px; font-size: 13px; }
 :is(.team-window, .team-dialog) textarea.oc-field { font-size: 13px; line-height: 1.65; }
 .team-rail { background: var(--team-rail); border-right: 1px solid var(--team-rule); min-height: 0; flex-shrink: 0; flex-direction: column; }
 @media (min-width: 670px) {
@@ -59,7 +59,7 @@
 .team-search { display: flex; flex: none; align-items: center; gap: 8px; margin: 18px 16px 12px; }
 .team-search label { display: flex; align-items: center; flex: 1; gap: 8px; height: 36px; padding-inline: 11px; color: var(--text-secondary); }
 .team-search label.oc-field:focus-within { outline: 1px solid var(--oc-focus); outline-offset: 0; }
-:is(.team-window, .team-dialog) :is(input,textarea,select).oc-field:focus-visible {
+:is(.team-window, .team-dialog) :is(input,textarea,.oc-choice).oc-field:focus-visible {
   outline-width: 1px;
   outline-offset: 0;
 }
@@ -120,7 +120,7 @@
 .team-settings-nav { flex: 1; min-height: 0; overflow: auto; }
 .team-settings-nav .team-row { min-height: 42px; margin-bottom: 4px; }
 .team-execution { display: grid; gap: 20px; }
-.team-execution select, .team-model-fields > button {
+.team-execution .oc-choice, .team-model-fields > button {
   border: 1px solid var(--team-edge);
   background: var(--bg-main);
   border-radius: 9px;

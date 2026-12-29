@@ -1,9 +1,14 @@
+import { DateField } from "./DateField";
+import { ChoiceCheck } from "./Controls";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pencil, Pin, PinOff, Plus, RefreshCw, Search, Trash2, TriangleAlert } from "lucide-react";
-import { MEMORY_SUMMARY_LABELS, MEMORY_TEXT_LIMIT, type MemoryClearPreview, type MemoryConflictPreview, type MemoryPolicyView } from "@myagent/protocol-sdk";
+import { Bookmark, Bot, CircleHelp, Ellipsis, Folder, Globe, Pencil, Pin, PinOff, Plus, RefreshCw, Search, SearchX, Settings2, SlidersHorizontal, Trash2, TriangleAlert } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
+import { useDialogPortalRef } from "../lib/dialog-focus";
+import "../styles/memory.css";
+import { MEMORY_CATEGORIES, MEMORY_SUMMARY_LABELS, MEMORY_TEXT_LIMIT, type MemoryCategory, type MemoryClearPreview, type MemoryConflictPreview, type MemoryPolicyView } from "@myagent/protocol-sdk";
 import {
   activeConflict, filterMemories, MEMORY_CONTENT_LIMIT, memoryOwner, memorySource,
-  type ManagedMemory, type MemoryPatch, type MemoryScopeFilter, type MemorySourceFilter
+  type ManagedMemory, type MemoryCategoryFilter, type MemoryPatch, type MemoryScopeFilter, type MemorySourceFilter
 } from "../lib/memory-manager";
 import type { BotInfo, ProjectInfo } from "../lib/workspace-types";
 import { keepMemory, previewConflict } from "../lib/memory-management-rpc";
@@ -16,6 +21,7 @@ import { projectEvidence } from "../lib/memory-evidence";
 import { MemoryEvidenceDetails } from "./MemoryEvidenceDetails";
 import { MemoryCandidateReview } from "./MemoryCandidateReview";
 import { MemorySummarySettings } from "./MemorySummarySettings";
+import { MemoryActivityPanel } from "./MemoryActivityPanel";
 
 export interface MemoryManagerProps {
   memories: readonly ManagedMemory[];
@@ -31,14 +37,33 @@ export interface MemoryManagerProps {
   onClear?: (revision: string, projectPath?: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onAdd: (content: string, scope: ManagedMemory["scope"], projectPath?: string, botId?: string,
-    options?: { confirmedGlobal?: boolean; validUntil?: number | null }) => Promise<unknown>;
+    options?: { confirmedGlobal?: boolean; validUntil?: number | null; category?: MemoryCategory; importance?: number }) => Promise<unknown>;
   onUpdate: (id: string, patch: MemoryPatch, expectedRevision: number) => Promise<unknown>;
   onDelete: (id: string, expectedRevision: number) => Promise<unknown>;
   allowClear?: boolean;
+  onOpenSettings?: () => void;
 }
 
 const PAGE_SIZE = 30;
 const ICON_BUTTON = "oc-button oc-button--icon size-7 shrink-0 disabled:opacity-50";
+
+function MemoryStatusMenu({ disabled, label, onToggle, onRetire }: {
+  disabled: boolean; label: string; onToggle: () => void; onRetire?: () => void;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const portal = useDialogPortalRef(() => trigger.current);
+  const { lang, t } = useI18n();
+  return <DropdownMenu.Root modal={false}>
+    <DropdownMenu.Trigger ref={trigger} disabled={disabled} className={ICON_BUTTON}
+      aria-label={lang === "en" ? "Memory actions" : "更多记忆操作"}><Ellipsis size={15} /></DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content ref={portal} className="oc-project-menu oc-popover oc-memory-menu" align="end" sideOffset={4}>
+        <DropdownMenu.Item onSelect={onToggle}>{label}</DropdownMenu.Item>
+        {onRetire && <DropdownMenu.Item onSelect={onRetire}>{t("memory.markStale")}</DropdownMenu.Item>}
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>;
+}
 
 export function MemoryManager(props: MemoryManagerProps) {
   // A different principal or disconnected transport must discard all drafts,
@@ -56,19 +81,22 @@ function expiryField(value?: number) {
 
 function ExpiryInput({ value, onChange, disabled }: { value: string; onChange: (value: string) => void; disabled: boolean }) {
   const { t } = useI18n();
-  return <label className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-fg-muted">
+  return <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-fg-muted">
     {t("memory.validUntil")}
-    <input className="oc-field min-w-0 max-w-full px-2 py-1 text-xs" type="datetime-local" value={value}
-      disabled={disabled} onChange={event => onChange(event.target.value)} />
-  </label>;
+    <DateField label={t("memory.validUntil")} value={value} disabled={disabled} onChange={onChange} />
+  </div>;
 }
 
 function MemorySession({ memories: initial, projects, bots, connected, ready, loadError, onRefresh, onAdd, onUpdate, onDelete,
-  allowClear, onPreviewClear, onClear, policy, currentProject }: MemoryManagerProps) {
+  allowClear, onPreviewClear, onClear, policy, currentProject, onOpenSettings }: MemoryManagerProps) {
   const { lang, t } = useI18n();
+  const [section, setSection] = useState<"saved" | "guidance" | "summary" | "activity">("saved");
+  const [showFilters, setShowFilters] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<MemoryScopeFilter>("all");
   const [source, setSource] = useState<MemorySourceFilter>("all");
+  const [category, setCategory] = useState<MemoryCategoryFilter>("all");
   const [pinned, setPinned] = useState(false);
   const [conflictsOnly, setConflictsOnly] = useState(false);
   const [projectFilter, setProjectFilter] = useState("");
@@ -77,6 +105,7 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
     query, pinned: pinned || undefined, conflicted: conflictsOnly || undefined,
     scope: scope === "all" ? undefined : scope,
     source: source === "all" || source === "unknown" ? undefined : source,
+    category: category === "all" ? undefined : category,
     projectPath: scope === "project" && projectFilter || undefined
   });
   const memories = pages.page?.records ?? initial;
@@ -85,9 +114,9 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [add, setAdd] = useState<{
     content: string; scope: ManagedMemory["scope"]; projectPath: string; botId: string;
-    confirmedGlobal: boolean; expiry: string;
+    confirmedGlobal: boolean; expiry: string; category: MemoryCategory;
   } | null>(null);
-  const [edit, setEdit] = useState<{ id: string; content: string; updatedAt: number; expiry: string } | null>(null);
+  const [edit, setEdit] = useState<{ id: string; content: string; updatedAt: number; expiry: string; category: MemoryCategory } | null>(null);
   const [deleting, setDeleting] = useState<ManagedMemory | null>(null);
   const [decision, setDecision] = useState<{
     target: ManagedMemory; group: MemoryConflictPreview; generation: readonly ManagedMemory[];
@@ -123,8 +152,8 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
     if (pages.page?.conflicts === 0) setConflictsOnly(false);
   }, [pages.page]);
   const showConflicts = conflictsOnly && conflictCount > 0;
-  const filtered = useMemo(() => paging ? memories : filterMemories(showConflicts ? conflicts : memories, { query, scope, source, pinned }, owners),
-    [paging, memories, conflicts, showConflicts, query, scope, source, pinned, owners]);
+  const filtered = useMemo(() => paging ? memories : filterMemories(showConflicts ? conflicts : memories, { query, scope, source, pinned, category }, owners),
+    [paging, memories, conflicts, showConflicts, query, scope, source, pinned, category, owners]);
   const canDelete = listReady && busy === null;
   const canMutate = canDelete && policy?.memoryEnabled !== false;
   const currentPath = projects.find(project => project.path === currentProject)?.path;
@@ -142,9 +171,10 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
   const valid = (content: string) => lengthOf(content) > 0 && lengthOf(content) <= contentLimit;
   const scopeLabel = (value: ManagedMemory["scope"]) => t(`personalization.scope.${value}`);
   const sourceLabel = (value: Exclude<MemorySourceFilter, "all">) => t(`memory.source.${value}`);
+  const categoryLabel = (value: MemoryCategory) => t(`memory.category.${value}`);
   const goFirst = () => setLimit(PAGE_SIZE);
   const resetFilters = (onlyConflicts: boolean) => {
-    setQuery(""); setScope("all"); setProjectFilter(""); setSource("all"); setPinned(false); setConflictsOnly(onlyConflicts); goFirst();
+    setQuery(""); setScope("all"); setProjectFilter(""); setSource("all"); setCategory("all"); setPinned(false); setConflictsOnly(onlyConflicts); goFirst();
   };
 
   async function perform(key: string, action: () => Promise<void>) {
@@ -167,7 +197,7 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
     setEdit(null);
     setDeleting(null);
     setAdd({ content: "", scope: currentPath || projects.length ? "project" : "global",
-      projectPath: currentPath ?? "", botId: "", confirmedGlobal: false, expiry: "" });
+      projectPath: currentPath ?? "", botId: "", confirmedGlobal: false, expiry: "", category: "general" });
   }
 
   async function prepareClear(projectPath?: string) {
@@ -211,18 +241,66 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
     });
   }
 
+  const enabled = connected && ready && !loadError && policy?.memoryEnabled !== false;
+  const summaryAvailable = enabled && projects.length > 0;
+  const activityAvailable = Boolean(connected && policy?.usageAudit);
+  const selected = section === "summary" && !summaryAvailable
+    ? "saved"
+    : section === "activity" && !activityAvailable
+      ? "saved"
+      : section;
+  const filtersActive = scope !== "all" || source !== "all" || category !== "all" || pinned || showConflicts;
+  const empty = listReady && !total && !query && !filtersActive;
+  const en = lang === "en";
+  const actions = <div className="oc-memory-tools">
+    <button type="button" title={t("common.refresh")} aria-label={t("common.refresh")}
+      className={ICON_BUTTON} onClick={() => void perform("refresh", onRefresh)} disabled={!connected || busy !== null}>
+      <RefreshCw size={15} className={busy === "refresh" ? "animate-spin" : undefined} />
+    </button>
+    <button type="button" className={ICON_BUTTON} aria-label={en ? "Memory usage" : "记忆如何使用"} title={en ? "Memory usage" : "记忆如何使用"}
+      aria-expanded={showHelp} onClick={() => setShowHelp(open => !open)}><CircleHelp size={16} /></button>
+    {onOpenSettings && <button type="button" className={ICON_BUTTON} aria-label={t("memory.settingsLink")} title={t("memory.settingsLink")}
+      disabled={!!add || !!edit} onClick={onOpenSettings}><Settings2 size={16} /></button>}
+  </div>;
+  const create = !add && <Button variant="primary" disabled={!canMutate || !!edit} onClick={showAdd}>
+    <Plus size={14} aria-hidden />{t("memory.add")}
+  </Button>;
   return (
-    <section aria-label={t("personalization.memories")} className="flex min-w-0 flex-col gap-2" data-memory-manager data-editing={Boolean(add || edit)}>
-      <ProjectGuidanceControls projects={projects} connected={connected} />
-      <p className="m-0 text-xs leading-relaxed text-fg-muted">{t("memory.scopeHelp")}</p>
+    <section aria-label={t("personalization.memories")} className="oc-memory" data-memory-manager data-editing={Boolean(add || edit)}>
+      {onOpenSettings && <header className="oc-library-heading">
+        <h2 data-memory-heading tabIndex={-1}>{t("personalization.memories")}</h2>
+        {actions}
+        {selected === "saved" && !empty && create}
+      </header>}
+      <div className="oc-memory-categories">
+        <nav className="oc-library-tabs" aria-label={en ? "Memory views" : "记忆分类"}>
+          <button type="button" aria-pressed={selected === "saved"} onClick={() => setSection("saved")}>
+            {en ? "Saved" : "已保存"}{listReady && total > 0 && <span>{total}</span>}
+          </button>
+          {connected && <button type="button" aria-pressed={selected === "guidance"} onClick={() => setSection("guidance")}
+            title={t("guidance.title")}>{en ? "Project instructions" : "项目约定"}</button>}
+          {summaryAvailable && <button type="button" aria-pressed={selected === "summary"} onClick={() => setSection("summary")}
+            title={t("memory.summary.title")}>{en ? "Summaries" : "后台总结"}</button>}
+          {activityAvailable && <button type="button" aria-pressed={selected === "activity"} onClick={() => setSection("activity")}
+            title={t("memory.activity.title")}>{t("memory.activity.tab")}</button>}
+        </nav>
+        {!onOpenSettings && <>{actions}{!empty && selected === "saved" && create}</>}
+      </div>
+      {showHelp && <div className="oc-memory-hint">
+        <p>{t("memory.scopeHelp")}</p>
+        {hasPin && <p>{t("memory.pinHelp")}</p>}
+      </div>}
+      {selected === "guidance" && <ProjectGuidanceControls projects={projects} connected={connected} expanded />}
+      {selected === "summary" && <MemorySummarySettings projects={projects} expanded />}
+      {selected === "activity" && policy && <MemoryActivityPanel policy={policy} connected={connected} />}
+      <div className="oc-memory-saved" hidden={selected !== "saved"}>
       {policy?.projectionState && policy.projectionState !== "in_sync" && <Note>
         {t(policy.memoryEnabled ? "memory.projectionOn" : "memory.projectionOff")}
       </Note>}
       {policy?.memoryEnabled === false && <Note>{t("memory.paused")}</Note>}
-      {connected && ready && !loadError && policy?.memoryEnabled !== false && <>
+      {enabled && <>
         <MemoryCandidateReview connected={connected} sessionId={policy?.sessionId} projects={projects}
           onMemorySaved={onRefresh} memories={initial} paging={paging} />
-        {projects.length > 0 && <MemorySummarySettings projects={projects} />}
       </>}
       {!connected && <Note>{t("memory.offline")}</Note>}
       {conflictCount > 0 && <div data-memory-conflict-notice className="flex flex-wrap items-start gap-2 rounded-lg bg-amber-bg px-2.5 py-2 text-xs leading-relaxed">
@@ -235,14 +313,20 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
           {t(showConflicts ? "memory.conflict.showAll" : "memory.conflict.filter")}
         </Button>
       </div>}
-      <div className="flex flex-wrap gap-1.5">
-        <label className="oc-field flex min-w-40 flex-1 items-center gap-2 px-2.5">
+      {!empty && <div className="oc-memory-search">
+        <label className="oc-search-field">
           <Search size={14} className="shrink-0 text-fg-faint" aria-hidden />
           <input type="search" maxLength={paging ? 512 : undefined} aria-label={t(paging ? "memory.searchPaged" : "memory.search")}
-            placeholder={t(paging ? "memory.searchPaged" : "memory.search")}
+            placeholder={en ? "Search memories" : "搜索记忆"}
             className="oc-field-inner min-w-0 flex-1 py-1.5 text-xs text-fg" value={query}
             onChange={event => { setQuery(event.target.value); goFirst(); }} />
         </label>
+        <button type="button" className="oc-button oc-memory-filter" aria-expanded={showFilters}
+          data-filtered={filtersActive} onClick={() => setShowFilters(open => !open)}>
+          <SlidersHorizontal size={14} />{en ? "Filter" : "筛选"}
+        </button>
+      </div>}
+      {!empty && (showFilters || filtersActive) && <div className="oc-memory-filters">
         <Select label={t("memory.scopeFilter")} value={scope} onChange={value => { setScope(value as MemoryScopeFilter); goFirst(); }}
           options={[["all", t("memory.allScopes")], ["global", scopeLabel("global")], ["project", scopeLabel("project")], ["bot", scopeLabel("bot")]]} />
         {paging && scope === "project" && <Select label={t("memory.project")} value={projectFilter}
@@ -250,25 +334,21 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
           options={[["", t("memory.allProjects")], ...projects.map(project => [project.path, project.name || project.path] as [string, string])]} />}
         <Select label={t("memory.sourceFilter")} value={source} onChange={value => { setSource(value as MemorySourceFilter); goFirst(); }}
           options={[["all", t("memory.allSources")], ["manual", sourceLabel("manual")], ["automatic", sourceLabel("automatic")], ...(paging ? [] : [["unknown", sourceLabel("unknown")] as [string, string]])]} />
+        <Select label={t("memory.categoryFilter")} value={category} onChange={value => { setCategory(value as MemoryCategoryFilter); goFirst(); }}
+          options={[["all", t("memory.allCategories")], ...MEMORY_CATEGORIES.map(cat => [cat, categoryLabel(cat)] as [string, string])]} />
         {hasPin && <label className="flex items-center gap-1.5 px-1 text-xs text-fg-muted">
-          <input type="checkbox" checked={pinned} onChange={event => { setPinned(event.target.checked); goFirst(); }} />
+          <ChoiceCheck checked={pinned} onChange={next => { setPinned(next); goFirst(); }} />
           {t("memory.pinnedOnly")}
         </label>}
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-[3ch] flex-1 text-xs tabular-nums text-fg-muted" aria-live="polite">
-          {listReady ? t("memory.count", { matches: pages.page?.matches ?? filtered.length, total })
-            : connected && !message ? t("common.loading") : ""}
-        </span>
-        <Button onClick={() => void perform("refresh", onRefresh)} disabled={!connected || busy !== null} busy={busy === "refresh"}>
-          {busy !== "refresh" && <RefreshCw size={13} aria-hidden />}
-          {t("common.refresh")}
-        </Button>
-        {!add && <Button variant="primary" disabled={!canMutate} onClick={showAdd}>
-          <Plus size={13} aria-hidden />{t("memory.add")}
-        </Button>}
-      </div>
-      {add && <div className="grid gap-2 rounded-xl bg-subtle p-2.5" aria-label={t("memory.add")}>
+        {filtersActive && <button type="button" className="oc-button oc-button--compact"
+          onClick={() => resetFilters(false)}>{en ? "Reset" : "重置"}</button>}
+      </div>}
+      <span className="sr-only" aria-live="polite">
+        {listReady ? t("memory.count", { matches: pages.page?.matches ?? filtered.length, total }) : ""}
+      </span>
+      {!listReady && connected && !message && <div className="py-6 text-center text-xs text-fg-muted" role="status">{t("common.loading")}</div>}
+      {add && <div className="oc-memory-draft" aria-label={t("memory.add")}>
+        <strong>{t("memory.add")}</strong>
         <TextArea aria-label={t("memory.content")} rows={3} value={add.content} placeholder={t("memory.placeholder")}
           autoFocus disabled={!canMutate} onChange={event => setAdd({ ...add, content: event.target.value })} />
         <div className="flex flex-wrap items-center gap-2">
@@ -281,6 +361,9 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
           {add.scope === "bot" && <Select label={t("memory.bot")} value={add.botId} disabled={!canMutate}
             onChange={botId => setAdd({ ...add, botId })}
             options={[["", t("memory.chooseBot")], ...bots.map(bot => [bot.id, bot.name] as [string, string])]} />}
+          {policy && <Select label={t("memory.categoryFilter")} value={add.category} disabled={!canMutate}
+            onChange={value => setAdd({ ...add, category: value as MemoryCategory })}
+            options={MEMORY_CATEGORIES.map(cat => [cat, categoryLabel(cat)] as [string, string])} />}
           <span className={`ml-auto text-xs tabular-nums ${lengthOf(add.content) > contentLimit ? "text-red" : "text-fg-muted"}`}>
             {lengthOf(add.content)}/{contentLimit}
           </span>
@@ -291,14 +374,16 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
             onClick={() => void perform("add", async () => {
               await onAdd(add.content.trim(), add.scope, add.scope === "project" ? add.projectPath : undefined,
                 add.scope === "bot" ? add.botId : undefined, { confirmedGlobal: add.confirmedGlobal,
-                  validUntil: add.expiry ? new Date(add.expiry).getTime() : undefined });
+                  validUntil: add.expiry ? new Date(add.expiry).getTime() : undefined,
+                  ...(add.category !== "general" ? { category: add.category } : {}) });
               setAdd(null); resetFilters(false);
               setStatus(t("memory.saved"));
             })}>{t("common.save")}</Button>
         </div>
+        {!showHelp && <Note>{t("memory.scopeHelp")}</Note>}
         {add.scope === "global" && <label className="flex items-center gap-2 text-xs text-fg">
-          <input type="checkbox" checked={add.confirmedGlobal} disabled={!canMutate}
-            onChange={event => setAdd({ ...add, confirmedGlobal: event.target.checked })} />
+          <ChoiceCheck checked={add.confirmedGlobal} disabled={!canMutate}
+            onChange={confirmedGlobal => setAdd({ ...add, confirmedGlobal })} />
           {t("memory.globalConfirm")}
         </label>}
         {policy && <ExpiryInput value={add.expiry} onChange={expiry => setAdd({ ...add, expiry })} disabled={!canMutate} />}
@@ -306,7 +391,12 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
       </div>}
       {message && <p className="m-0 break-words text-xs text-red" role="alert">{message}</p>}
       {status && <p className="m-0 text-xs text-green" role="status">{status}</p>}
-      {listReady && filtered.length === 0 && <Note>{t(total === 0 ? "memory.empty" : "memory.noResults")}</Note>}
+      {listReady && !add && filtered.length === 0 && <div className="oc-memory-empty">
+        <span aria-hidden>{empty ? <Bookmark size={26} /> : <SearchX size={26} />}</span>
+        <h3>{t(empty ? "memory.empty" : "memory.noResults")}</h3>
+        {empty && <p>{en ? "Save preferences and project context for future conversations." : "保存常用偏好或项目背景，供后续对话使用。"}</p>}
+        {empty ? create : <Button onClick={() => resetFilters(false)}>{en ? "Clear filters" : "清空筛选"}</Button>}
+      </div>}
       <ul className="m-0 list-none p-0">
         {listReady && filtered.slice(0, paging ? filtered.length : limit).map(memory => {
           const evidence = connected && ready && !loadError && memory.scope === "project" && memory.projectPath && memory.botId === null
@@ -321,14 +411,22 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
           const owner = memoryOwner(memory, owners);
           const origin = memory.sourceTaskId ? t("memory.sourceTask", { id: memory.sourceTaskId })
             : memory.sourceSessionId ? t("memory.sourceSession", { id: memory.sourceSessionId }) : "";
+          const ScopeIcon = memory.scope === "project" ? Folder : memory.scope === "bot" ? Bot : Globe;
           const pinLabel = t(memory.pinned ? "memory.unpin" : "memory.pin");
           return (
             <li key={memory.id} data-memory-scope={memory.scope} data-memory-source={memorySource(memory)}
-              className="grid min-w-0 grid-cols-1 gap-1 rounded-lg px-2.5 py-2.5 hover:bg-subtle">
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
-                <span className="font-semibold">{scopeLabel(memory.scope)}</span>
+              className="oc-memory-row" data-editing={editing} data-inactive={inactive || superseded}>
+              <span className="oc-memory-symbol"><ScopeIcon size={17} aria-hidden /></span>
+              <div className="oc-memory-meta">
+                <span>{scopeLabel(memory.scope)}</span>
                 {owner && <span className="max-w-[18rem] truncate" title={memory.projectPath ?? owner}>{owner}</span>}
-                <span className="rounded-md bg-active px-1.5 py-0.5">{sourceLabel(memorySource(memory))}</span>
+                <span>{sourceLabel(memorySource(memory))}</span>
+                {memory.category && memory.category !== "general" && (
+                  <span className="rounded-md bg-subtle px-1.5 py-0.5">{categoryLabel(memory.category)}</span>
+                )}
+                {typeof memory.accessCount === "number" && memory.accessCount > 0 && (
+                  <span className="tabular-nums">{t("memory.accessCount", { count: memory.accessCount })}</span>
+                )}
                 {topic && <span data-memory-conflict className="rounded-md bg-amber-bg px-1.5 py-0.5 font-medium text-amber">
                   {t("memory.conflict.paused", { topic: lang === "en" ? MEMORY_SUMMARY_LABELS[topic] ?? topic : topic })}
                 </span>}
@@ -338,25 +436,15 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
                   {t(expired || memory.state === "stale" ? "memory.stale" : "memory.disabled")}
                 </span>}
                 {memory.validUntil != null && <span>{t("memory.expires", { date: new Date(memory.validUntil).toLocaleString(lang) })}</span>}
-                {memory.pinned === true && <span className="flex items-center gap-1 text-blue"><Pin size={10} aria-hidden />{t("memory.pinned")}</span>}
-                <span className="flex-1" />
+                {memory.pinned === true && <span className="inline-flex items-center gap-1 text-amber">
+                  <Pin size={11} aria-hidden />{t("memory.pinned")}</span>}
+              </div>
+              <div className="oc-memory-row-tools">
                 {topic && policy?.resolveConflict && !editing && !inactive &&
                   <Button disabled={!canMutate} onClick={() => void perform(memory.id, async () => {
                     const group = await previewConflict(policy, memory);
                     setDecision({ target: memory, group, generation: initial });
                   })}>{t("memory.conflict.choose")}</Button>}
-                {policy && !superseded && !editing && <>
-                  <button type="button" className="oc-button oc-button--subtle text-xs" disabled={!canMutate}
-                    onClick={() => void perform(memory.id, async () => {
-                      await onUpdate(memory.id, { status: inactive ? "active" : "disabled", ...(expired && { validUntil: null }) }, memory.updatedAt);
-                      setStatus(t("memory.saved"));
-                    })}>{t(expired ? "memory.renew" : inactive ? "memory.resume" : "memory.disable")}</button>
-                  {!inactive && <button type="button" className="oc-button oc-button--subtle text-xs" disabled={!canMutate}
-                    onClick={() => void perform(memory.id, async () => {
-                      await onUpdate(memory.id, { status: "stale" }, memory.updatedAt);
-                      setStatus(t("memory.saved"));
-                    })}>{t("memory.markStale")}</button>}
-                </>}
                 {!superseded && !editing && typeof memory.pinned === "boolean" && <button type="button" title={pinLabel} aria-label={pinLabel}
                   aria-pressed={memory.pinned} className={ICON_BUTTON} disabled={!canMutate}
                   onClick={() => void perform(memory.id, async () => {
@@ -366,18 +454,33 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
                 {!superseded && !editing && <button type="button" title={t("memory.edit")} aria-label={t("memory.edit")}
                   className={ICON_BUTTON} disabled={!canMutate}
                   onClick={() => { setAdd(null); setDeleting(null); setEdit({ id: memory.id, content: memory.content,
-                    updatedAt: memory.updatedAt, expiry: expiryField(memory.validUntil) }); }}>
+                    updatedAt: memory.updatedAt, expiry: expiryField(memory.validUntil), category: memory.category ?? "general" }); }}>
                   <Pencil size={13} />
                 </button>}
+                {policy && !superseded && !editing && <MemoryStatusMenu disabled={!canMutate}
+                  label={t(expired ? "memory.renew" : inactive ? "memory.resume" : "memory.disable")}
+                  onToggle={() => void perform(memory.id, async () => {
+                    await onUpdate(memory.id, { status: inactive ? "active" : "disabled", ...(expired && { validUntil: null }) }, memory.updatedAt);
+                    setStatus(t("memory.saved"));
+                  })}
+                  onRetire={inactive ? undefined : () => void perform(memory.id, async () => {
+                    await onUpdate(memory.id, { status: "stale" }, memory.updatedAt);
+                    setStatus(t("memory.saved"));
+                  })} />}
                 <button type="button" title={t("memory.delete")} aria-label={t("memory.delete")}
                   className={ICON_BUTTON} disabled={!canDelete}
                   onClick={() => { setError(null); setDeleting(memory); }}><Trash2 size={13} /></button>
               </div>
               {editing ? (
-                <>
+                <div className="oc-memory-edit">
                   <TextArea aria-label={t("memory.edit")} rows={3} value={edit.content} autoFocus disabled={!canMutate}
                     onChange={event => setEdit({ ...edit, content: event.target.value })} />
-                  {policy && <ExpiryInput value={edit.expiry} onChange={expiry => setEdit({ ...edit, expiry })} disabled={!canMutate} />}
+                  {policy && <div className="flex flex-wrap items-center gap-2">
+                    <Select label={t("memory.categoryFilter")} value={edit.category} disabled={!canMutate}
+                      onChange={value => setEdit({ ...edit, category: value as MemoryCategory })}
+                      options={MEMORY_CATEGORIES.map(cat => [cat, categoryLabel(cat)] as [string, string])} />
+                    <ExpiryInput value={edit.expiry} onChange={expiry => setEdit({ ...edit, expiry })} disabled={!canMutate} />
+                  </div>}
                   {editChanged && <Note>{t("memory.recordChanged")}</Note>}
                   {topic && <Note>{t("memory.conflict.edited")}</Note>}
                   <div className="flex items-center justify-end gap-2">
@@ -385,17 +488,22 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
                       {lengthOf(edit.content)}/{contentLimit}
                     </span>
                     <Button disabled={busy === memory.id} onClick={() => setEdit(null)}>{t("common.cancel")}</Button>
-                    <Button variant="primary" busy={busy === memory.id} disabled={!canMutate || !valid(edit.content) || editChanged || (!expiryChanged && edit.content.trim() === memory.content)}
+                    <Button variant="primary" busy={busy === memory.id} disabled={!canMutate || !valid(edit.content) || editChanged
+                      || (!expiryChanged && edit.category === (memory.category ?? "general") && edit.content.trim() === memory.content)}
                       onClick={() => void perform(memory.id, async () => {
-                        await onUpdate(memory.id, { content: edit.content.trim(), ...(expiryChanged &&
-                          { validUntil: edit.expiry ? new Date(edit.expiry).getTime() : null }) }, edit.updatedAt);
+                        await onUpdate(memory.id, {
+                          content: edit.content.trim(),
+                          ...(expiryChanged && { validUntil: edit.expiry ? new Date(edit.expiry).getTime() : null }),
+                          ...(edit.category !== (memory.category ?? "general") ? { category: edit.category } : {})
+                        }, edit.updatedAt);
                         setEdit(null); setStatus(t("memory.saved"));
                       })}>{t("common.save")}</Button>
                   </div>
-                </>
-              ) : <p className="m-0 whitespace-pre-wrap text-[13px] leading-relaxed text-fg [overflow-wrap:anywhere]">{memory.content}</p>}
+                </div>
+              ) : <p className="oc-memory-content">{memory.content}</p>}
               {evidence && <MemoryEvidenceDetails evidence={evidence} />}
-              {!evidence?.sources && origin && <span className="break-all text-[10.5px] text-fg-muted">{origin}</span>}
+              {!evidence?.sources && origin && <details className="oc-memory-source"><summary>{en ? "Source" : "查看来源"}</summary>
+                <span className="break-all">{origin}</span></details>}
             </li>
           );
         })}
@@ -457,7 +565,6 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
       {pages.page?.next && <Button disabled={pages.fetchingMore} busy={pages.fetchingMore}
         onClick={() => void pages.more()}>{t("memory.more")}</Button>}
       {!paging && limit < filtered.length && <Button onClick={() => setLimit(limit + PAGE_SIZE)}>{t("memory.more")}</Button>}
-      {hasPin && <Note>{t("memory.pinHelp")}</Note>}
       {allowClear && listReady && total > 0 && <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
         {policy && currentPath && (paging || clearRows(currentPath).length > 0) && <Button variant="danger"
           onClick={() => void prepareClear(currentPath)} disabled={!canDelete}>
@@ -482,6 +589,7 @@ function MemorySession({ memories: initial, projects, bots, connected, ready, lo
         onCancel={() => setClearTarget(null)}
         onConfirm={() => void clearAll()}
       />
+      </div>
     </section>
   );
 }

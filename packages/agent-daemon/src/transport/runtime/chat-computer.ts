@@ -79,7 +79,8 @@ export class ChatComputer {
     const allowed = liveAccess();
     if (!allowed.length) return { rule: "当前专家或 Bot 的权限未包含电脑操控；需用户在专家能力中允许电脑操控（或在设置中开启并授权目标应用）后重试，不得改用命令绕过。" };
     const label = bot?.name ?? "对话";
-    const tools = createComputerUseTools(chatId, async ({ summary, payload }) => {
+    const tools = createComputerUseTools(chatId, async ({ summary, payload, requireHuman }) => {
+      if (!requireHuman) return { approved: true, autoLocal: true };
       const approvalId = randomUUID();
       const approved = await new Promise<boolean>(resolve => {
         const finish = (approved: boolean) => {
@@ -100,8 +101,11 @@ export class ChatComputer {
     }, signal, turn.modelSelection, event => {
       if (event.status === "awaiting_approval" || event.screenshotDataUrl) return;
       this.connections.sendTo(ws, { type: "computer.progress", chatId, label, toolName: event.actionType,
-        phase: event.status === "running" ? "started" : event.status });
-    }, name => liveAccess().includes(name));
+        phase: event.status === "running" ? "started" : event.status, failureCode: event.failureCode });
+    }, {
+      live: name => liveAccess().includes(name),
+      trustedLocal: () => this.connections.isStdio(ws) && this.connections.agentOwner(ws) === owner
+    });
     return { rule: COMPUTER_GUIDANCE, tools: Object.fromEntries(allowed.map(name => [name, tools[name]])) };
   }
 }

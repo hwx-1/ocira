@@ -41,7 +41,7 @@ interface TaskExecution {
 export class TaskPreparation {
   constructor(
     private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady">,
-    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals">
+    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals" | "tools">
   ) {}
 
   /** Resolve scope and workspace after plan review, before any project hook runs. */
@@ -66,7 +66,26 @@ export class TaskPreparation {
 
   async run(input: TaskExecution): Promise<unknown> {
     // 单任务权限档位：本轮未指定的轮次沿用最近一轮，只能收紧全局设置。
-    return taskSandbox.run(this.sandboxModeOf(input.taskId, input.round), () => this.execute(input));
+    return taskSandbox.run(this.sandboxModeOf(input.taskId, input.round), async () => {
+      const { taskId, entry } = input;
+      const signal = entry.controller.signal;
+      try {
+        return await this.execute(input);
+      } finally {
+        // A model stream can end before its executors. Revoke queued and
+        // in-flight calls before post hooks, verification or worktree release.
+        await this.tasks.tools.sandboxes.closeRound(signal);
+        // Stay inside this round's AsyncLocalStorage until its last shell exits.
+        // The lifecycle will verify changes only after this hook settles.
+        if (entry.preparationStarted && !signal.aborted && this.tasks.state.activeTasks.get(taskId) === entry) {
+          const task = daemonDb.getTask(taskId);
+          if (task?.status === "running" && (task.isolation !== "worktree" || task.worktreePath)) {
+            const post = await runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath, signal });
+            entry.postFailed = !post.ok;
+          }
+        }
+      }
+    });
   }
 
   private sandboxModeOf(taskId: string, round: number) {
@@ -107,7 +126,7 @@ export class TaskPreparation {
       prompt = `${prompt}\n\n${documents.rule}`;
     }
     const deferPreparation = Boolean(taskRecord?.requirePlanApproval);
-    const prepareEnvironment = (cwd: string) => {
+    const prepareEnvironment = async (cwd: string) => {
       controller.signal.throwIfAborted();
       const current = daemonDb.getTask(taskId);
       const board = current && boardFor(current);
@@ -125,12 +144,14 @@ export class TaskPreparation {
       if (request?.kind === "question") return;
       entry.preparationStarted = true;
       // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
-      const env = runProjectEnv(cwd, taskRecord?.workspacePath);
+      const env = await runProjectEnv(cwd, taskRecord?.workspacePath, controller.signal);
+      controller.signal.throwIfAborted();
       if (!env.ok) {
         throw new Error(`项目初始化脚本失败（${env.projectPath}）：${env.reason}\n${env.output}`.trim());
       }
       // pre-task 钩子（设置页「钩子」）：失败即阻断本轮
-      const pre = runHooks("pre-task", { taskId, cwd });
+      const pre = await runHooks("pre-task", { taskId, cwd, signal: controller.signal });
+      controller.signal.throwIfAborted();
       if (!pre.ok) {
         throw new Error(`pre-task 钩子失败：${pre.failure?.command} → ${pre.failure?.reason}\n${pre.output}`.trim());
       }

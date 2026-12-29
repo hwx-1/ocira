@@ -1,11 +1,17 @@
 import {
-  MemoryGetSchema, MemoryListSchema, MemoryManagedRecordSchema, MemoryPageSchema, MemorySearchSchema,
-  MemorySourcesSchema, MemorySourcesResultSchema
+  MemoryGetSchema, MemoryIndexStatusQuerySchema, MemoryIndexStatusSchema,
+  MemoryListSchema, MemoryManagedRecordSchema, MemoryPageSchema,
+  MemoryRebuildIndexResultSchema, MemoryRebuildIndexSchema, MemorySearchSchema,
+  MemorySourcesSchema, MemorySourcesResultSchema,
+  MemoryUsageClearResultSchema, MemoryUsageClearSchema, MemoryUsageQuerySchema, MemoryUsageResultSchema
 } from "@myagent/protocol-sdk";
 import { memoryPage } from "../../memory/storage/browse.js";
 import { projectMemoryView } from "../../system/memory-projection.js";
 import { cloudSession } from "../../system/cloud-session.js";
 import { addManualMemory, manageMemory, memoryMutationMethods } from "../../memory/management.js";
+import { MemoryPipelineService, type AutoCaptureTurnInput } from "../../memory/pipeline/index.js";
+import { createMemoryTools, type CreateMemoryToolsOptions } from "../../memory/tools.js";
+import { relatedTopicIndex } from "../../system/bot/memory-recall.js";
 import path from "node:path";
 import { z } from "zod";
 import { MemoryRequestIdSchema, MemoryPolicyQuerySchema, MemoryPolicyViewSchema, MemoryTextSchema, LegacyMemoryApprovalSchema, MemoryCandidateTargetSchema, MemoryReviewSchema, MemoryReviewResultSchema,
@@ -32,7 +38,36 @@ export class MemoryRpc {
   constructor(private readonly services: Pick<DaemonRuntime, "chat" | "connections" | "events" | "tasks">) {}
 
   private memoryCandidates?: MemoryCandidateStore;
+  private pipelineInstance?: MemoryPipelineService;
   summaries?: MemorySummaries;
+
+  get pipeline(): MemoryPipelineService {
+    return this.pipelineInstance ??= new MemoryPipelineService({
+      store: daemonDb.memory,
+      isMemoryEnabled: () => engineSettings.memoryState()?.memoryEnabled ?? engineSettings.get().personalization.memoryEnabled,
+      isRegisteredProject: (resolvedPath) => Boolean(daemonDb.getProject(resolvedPath)),
+      isEnabledBot: (botId) => Boolean(daemonDb.getBot(botId)?.enabled),
+      readBotTopics: (botId, query) => {
+        const bot = daemonDb.getBot(botId);
+        if (!bot?.enabled || !bot.directory) return [];
+        return relatedTopicIndex(bot.directory, query, false);
+      },
+      onUpdated: () => this.services.events.emit({ type: "memory.updated" })
+    });
+  }
+
+  scheduleAutoCapture(input: AutoCaptureTurnInput) {
+    try {
+      void this.pipeline.scheduleAutoCapture(input);
+    } catch {
+      console.warn("[Memory] Unable to schedule background memory extraction");
+    }
+  }
+
+  createTools(options: CreateMemoryToolsOptions) {
+    return createMemoryTools(this.pipeline, options);
+  }
+
   memoryCandidatesForOwner() {
     return this.memoryCandidates ??= new MemoryCandidateStore(daemonDb, (id, createdAt) => historySync.canUseTask(id, createdAt));
   }
@@ -77,7 +112,36 @@ export class MemoryRpc {
       if (!state) throw new Error("暂时无法确认记忆设置");
       reply(MemoryPolicyViewSchema.parse({ paging: true, resolveConflict: true, semantic: daemonDb.memory.semanticStatus(), sessionId: session,
         memoryEnabled: state.memoryEnabled,
-        memoryAutoGenerate: state.memoryAutoGenerate, projectionState: state.projectionState, revision: state.revision }));
+        memoryAutoGenerate: state.memoryAutoGenerate, projectionState: state.projectionState, revision: state.revision,
+        usageAudit: true, indexControl: true, autoPipeline: true }));
+    },
+    "memory.v2.usage": ({ params, reply }) => {
+      const input = MemoryUsageQuerySchema.parse(params);
+      validateSession(input.sessionId);
+      const { sessionId: _, ...filter } = input;
+      reply(MemoryUsageResultSchema.parse(daemonDb.memory.queryUsage(filter)));
+    },
+    "memory.v2.usageClear": ({ params, reply }) => {
+      const input = MemoryUsageClearSchema.parse(params);
+      validateSession(input.sessionId);
+      const result = daemonDb.memory.clearUsage(
+        input.threadKind && input.threadId ? { threadKind: input.threadKind, threadId: input.threadId } : undefined
+      );
+      reply(MemoryUsageClearResultSchema.parse(result));
+      if (result.cleared > 0) this.services.events.emit({ type: "memory.updated" });
+    },
+    "memory.v2.indexStatus": ({ params, reply }) => {
+      const input = MemoryIndexStatusQuerySchema.parse(params);
+      validateSession(input.sessionId);
+      reply(MemoryIndexStatusSchema.parse(daemonDb.memory.indexStatus()));
+    },
+    "memory.v2.rebuildIndex": ({ params, reply }) => {
+      const input = MemoryRebuildIndexSchema.parse(params);
+      validateSession(input.sessionId);
+      if (!engineSettings.memoryState()?.memoryEnabled) throw new Error("长期记忆已关闭");
+      const result = daemonDb.memory.rebuildIndex(input.includeVectors === true);
+      reply(MemoryRebuildIndexResultSchema.parse(result));
+      this.services.events.emit({ type: "memory.updated" });
     },
     ...routeGroup(["memory.v2.list", "memory.v2.search"], ({ method, params, reply }) => {
       const input = (method === "memory.v2.search" ? MemorySearchSchema : MemoryListSchema).parse(params);

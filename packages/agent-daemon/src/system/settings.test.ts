@@ -153,3 +153,13 @@ describe("engine settings persistence", () => {
     expect(merged.browser.allowDownloads).toBe(true);
   });
 });
+
+it("persists optional sandbox networkMode, validates the value and supports resetting it", () => {
+  const file = path.join(home, "sandbox-network.json");
+  const store = new Store(file);
+  store.update({ sandbox: { networkMode: "restricted", allowedDomains: ["fixture.example"] } });
+  expect(new Store(file).get().sandbox).toMatchObject({ networkMode: "restricted", allowedDomains: ["fixture.example"] });
+  expect(() => store.update({ sandbox: { networkMode: "invalid" } })).toThrow();
+  expect(() => store.update({ sandbox: { networkmode: "off" } })).toThrow();
+  expect(store.update({ sandbox: { networkMode: null } }).sandbox.networkMode).toBeUndefined();
+});

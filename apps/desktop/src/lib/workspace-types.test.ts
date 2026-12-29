@@ -2,6 +2,18 @@ import { describe, expect, it } from "vitest";
 import { applyTaskEvent, emptyDetail, getFinalAnswer, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
+  it("separates interleaved sandbox output and keeps older untagged streams readable", () => {
+    let detail = emptyDetail(true);
+    for (const [sandboxId, chunk] of [["a", "A1"], ["b", "B1"], ["a", "A2"], ["b", "B2"], ["", "old"], ["", "!"]]) {
+      detail = applyTaskEvent(detail, { type: "pty.stdout", chunk, ...(sandboxId && { sandboxId, toolCallId: "call-" + sandboxId }) });
+    }
+    expect(detail.items).toMatchObject([
+      { kind: "terminal", sandboxId: "a", toolCallId: "call-a", text: "A1A2" },
+      { kind: "terminal", sandboxId: "b", toolCallId: "call-b", text: "B1B2" },
+      { kind: "terminal", text: "old!" }
+    ]);
+  });
+
   it("uses one authoritative failure and does not present an unverified dirty tree as fact", () => {
     const proposal = applyTaskEvent(emptyDetail(true), { type: "task.final_answer", round: 1, finalAnswer: "已完成修改" });
     const failure = { type: "task.finished", status: "failed", error: "写入未获授权", round: 1,

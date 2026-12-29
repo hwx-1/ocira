@@ -61,6 +61,7 @@ export class WorkerRpc {
       agent: row.agent,
       botId: row.bot_id,
       groupId: row.group_id,
+      ...(task?.groupThreadId && { groupThreadId: task.groupThreadId }),
       projectPath: row.project_path,
       taskId: row.task_id,
       runId: row.run_id,

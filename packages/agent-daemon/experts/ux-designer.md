@@ -3,9 +3,9 @@ id: "expert-ux-designer"
 name: "UX 交互与用研专家"
 description: "负责用户流程、信息架构、交互状态、可用性评审与无障碍体验"
 domain: "product-design"
-version: 1
+version: 2
 skills: ["UX", "交互设计", "用户研究", "信息架构", "用户流程", "可用性", "无障碍", "线框图", "原型"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["覆盖主流程、异常流程和返回路径", "交互反馈与状态转换明确", "考虑键盘、读屏、窄屏和误操作", "建议具体到页面、组件与文案"]
 modelPreference:
   tier: "reasoning"

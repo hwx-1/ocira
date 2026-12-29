@@ -1,3 +1,4 @@
+import { ChoiceField } from "../Controls";
 import React, { useState } from "react";
 import { BookText, Check, Loader2, X } from "lucide-react";
 
@@ -72,14 +73,15 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, members, c
         <div className="flex flex-col gap-2 p-4">
           <label className="flex items-center gap-3 text-xs font-medium text-fg">
             群总控
-            <select className="oc-field min-w-0 flex-1 rounded-lg px-2 py-1.5" value={coordinator}
-              disabled={saving} onChange={event => setCoordinator(event.target.value)}>
-              <option value="__auto__">自动识别唯一的总控成员</option>
-              <option value="">不设总控</option>
-              {coordinator && coordinator !== "__auto__" && !members.some(b => b.id === coordinator) &&
-                <option disabled value={coordinator}>原总控已离群</option>}
-              {members.map(b => <option key={b.id} value={b.id} disabled={!b.enabled}>{b.name}{b.enabled ? "" : "（已暂停）"}</option>)}
-            </select>
+            <ChoiceField className="oc-field min-w-0 flex-1 rounded-lg px-2 py-1.5" value={coordinator}
+              disabled={saving}
+              options={[
+                ["__auto__", "自动识别唯一的总控成员"],
+                ["", "不设总控"],
+                ...(coordinator && coordinator !== "__auto__" && !members.some(b => b.id === coordinator) ? [[coordinator, "原总控已离群", true] as const] : []),
+                ...members.map(b => [b.id, `${b.name}${b.enabled ? "" : "（已暂停）"}`, !b.enabled] as const)
+              ]}
+              onChange={setCoordinator} />
           </label>
           <p className="m-0 mb-2 text-[11.5px] text-fg-muted">
             @所有人 开工时由总控先选人、按依赖派活并验收。点名成员可直接交办。

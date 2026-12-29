@@ -25,7 +25,11 @@ describe("editor migration dialogs", () => {
     expect(first).toContain("直接开始");
     expect(first).toContain("请在 Ocira 桌面端使用本机迁移");
     expect(first).toContain("扫描所选来源");
-    for (const label of ["VS Code", "Cursor", "Codex"]) expect(first).toMatch(new RegExp('aria-label="' + label + '"[^>]*?/>'));
+    for (const label of ["VS Code", "Cursor", "Codex"]) {
+      const source = first.match(new RegExp('<button[^>]*aria-label="' + label + '"[^>]*>'))?.[0];
+      expect(source).toContain('role="checkbox"');
+      expect(source).toContain('aria-checked="false"');
+    }
     expect(first).not.toContain("导入结果");
     expect(render(<MigrationModal {...props} open={false} />)).toBe("");
     const panel = render(<MigrationPanel connected />);

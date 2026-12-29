@@ -50,10 +50,11 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
   return (
     <Popover.Root open={ready && open} onOpenChange={setOpen}>
       <Popover.Trigger ref={trigger} type="button" disabled={!ready || disabled}
-        data-execution-permissions aria-label={ready ? t("composer.permission.trigger", { mode: label, policy }) : label}
+        data-execution-permissions data-access={ready ? mode : undefined}
+        aria-label={ready ? t("composer.permission.trigger", { mode: label, policy }) : label}
         title={ready ? `${t("general.mode")}: ${label} · ${t("configuration.policy")}: ${policy}` : label}
         className={`flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full px-2 text-xs disabled:opacity-50 ${
-          ready && mode === "full-access" ? "text-amber hover:bg-amber-bg" : "text-fg-muted hover:bg-hover"
+          ready && mode === "full-access" ? "text-amber" : "text-fg-muted hover:bg-hover"
         }`}>
         {ready && mode === "full-access" ? <ShieldAlert size={13} aria-hidden /> : <ShieldCheck size={13} aria-hidden />}
         <span className="truncate">{labelText}</span>

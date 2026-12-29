@@ -347,6 +347,9 @@ describe("agent-visual-model", () => {
     // 自动修复 / 复测节点会把轮次标记包在中间
     expect(nodeRoundOf("fix_r2_step_1ab12")).toBe(2);
     expect(nodeRoundOf("reverifyr2_step_1_ab12")).toBe(2);
+    expect(nodeRoundOf("layer2_style")).toBe(1);
+    expect(nodeRoundOf("fix_layer2_style012a")).toBe(1);
+    expect(nodeRoundOf("fix_reverifyr3_check012a")).toBe(3);
   });
 
   it("builds group visual agent cards from actual dispatches, workers and live progress", () => {

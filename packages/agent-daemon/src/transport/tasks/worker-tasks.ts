@@ -1,3 +1,4 @@
+import type { GroupStepClaim } from "../../group-plan/state.js";
 import { randomUUID } from "node:crypto";
 import type { TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonDb, type WorkerInstructionRow, type WorkerRow } from "../../db/sqlite.js";
@@ -16,9 +17,11 @@ interface WorkerLaunch {
   request?: { mailId: number; owner: string; note?: string | null };
   deliveryContract?: DeliveryContract;
   desktopOwner?: string;
+  /** Only set by a user dispatch from the local desktop Bot conversation. */
+  autoWorkflow?: boolean;
   groupBeforeMessageId?: number;
   groupBoardMode?: boolean;
-  groupStepId?: string;
+  groupStep?: GroupStepClaim;
   agentKind?: "builtin" | "cli";
   agent?: string | null;
   botId?: string | null;
@@ -58,6 +61,8 @@ export class WorkerTasks {
     const workerId = `worker_${randomUUID().slice(0, 8)}`;
     const taskId = `task_${randomUUID().slice(0, 8)}`;
     const desktopOwner = params.botRunId || params.runId || params.hasUntrustedEvent ? undefined : params.desktopOwner;
+    const autoWorkflow = Boolean(params.autoWorkflow && desktopOwner && params.botId && !params.groupId &&
+      !params.request && !params.groupStep && !params.requirePlanApproval && !params.runTaskId && !params.agentKind);
     const isolation = params.isolation ?? "worktree";
     // 默认每个 worker 独立 worktree；仅 Bot 明确选择 local 时直接在原项目执行。
     const worktree = isolation === "worktree" && !params.groupId && !params.runId && !params.botRunId && params.requirePlanApproval !== true
@@ -88,9 +93,9 @@ export class WorkerTasks {
         branchName: worktree.branch,
         baseRef: worktree.baseRef
       });
-      const step = params.groupStepId ? daemonDb.getGroupBoardTask(params.groupStepId) : undefined;
+      const step = params.groupStep ? daemonDb.getGroupBoardTask(params.groupStep.id) : undefined;
       const request = params.request && daemonDb.getGroupRequest(params.request.mailId);
-      if (params.request && (!request || params.groupStepId || params.groupBoardMode ||
+      if (params.request && (!request || params.groupStep || params.groupBoardMode ||
         (request.kind === "question" ? !!desktopOwner : request.owner !== desktopOwner))) throw new Error("无效的协作派发");
       const groupStepKind = request ? request.kind === "question" ? "analysis" : "edit" : step?.planKind;
       const userIntent = resolveTurnIntent(params.prompt, params.skillPrompt);
@@ -116,6 +121,7 @@ export class WorkerTasks {
         untrustedEvent: params.hasUntrustedEvent === true,
         execution: {
           desktopOwner,
+          autoWorkflow,
           prompt: params.effectivePrompt,
           rawPrompt: params.prompt,
           ...(params.groupId ? { groupBeforeMessageId: params.groupBeforeMessageId, groupBoardMode: params.groupBoardMode === true } : {}),
@@ -130,7 +136,7 @@ export class WorkerTasks {
           modelSelection: params.modelSelection
         }
       });
-      if (params.groupStepId) daemonDb.bindGroupStep(params.groupStepId, params.groupId!, params.botId!, taskId);
+      if (params.groupStep) daemonDb.bindGroupStep(params.groupStep, params.groupId!, params.botId!, taskId);
       if (params.request) bindRequest(params.request.mailId, taskId, workerId, params.request.owner, params.request.note);
       if (params.gitHubRunId) linkCheckTask(params.gitHubRunId, taskId);
       if (params.runTaskId && daemonDb.getRunTask(params.runTaskId)?.contract_json) {
@@ -142,6 +148,7 @@ export class WorkerTasks {
       if (params.keepOpen) daemonDb.setWorkerFlags(workerId, { keepOpen: true });
       const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, {
         prompt: params.prompt,
+        desktopOwner: autoWorkflow ? desktopOwner : undefined,
         source: params.runId ? "run" : "user",
         expertId: params.expertId ?? null,
         attachmentIds: params.attachmentIds ?? []
@@ -184,8 +191,11 @@ export class WorkerTasks {
     );
     const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, instruction.prompt, task.round + 1);
     const desktopOwner = instruction.source === "user" ? instruction.desktop_owner ?? undefined : undefined;
+    const origin = desktopOwner && task.botId && !task.groupId && !worker.run_id && !task.untrustedEvent
+      ? daemonDb.getTaskRound(task.id, 1) : undefined;
     const round = daemonDb.queueTaskFollowUp(task.id, task.round, {
       desktopOwner,
+      autoWorkflow: origin?.autoWorkflow === true && origin.desktopOwner === desktopOwner,
       prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent,
       expertId: instruction.expert_id ?? undefined,
       attachmentIds,

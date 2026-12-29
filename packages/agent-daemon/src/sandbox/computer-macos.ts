@@ -81,6 +81,13 @@ function target() {
 export const macTarget = (): MacTarget => run(inspect + "JSON.stringify(target())");
 export const macCursor = (): Point => run(inspect + "JSON.stringify($.CGEventGetLocation($.CGEventCreate(null)))");
 export const macAccessibility = (): boolean => run(inspect + "JSON.stringify($.AXIsProcessTrusted())");
+// JXA does not expose this CoreGraphics function without an explicit binding.
+// Query the responsible app's current grant without recording a frame or prompting.
+export const macScreenRecording = (): boolean => run(`
+  ObjC.import("CoreGraphics");
+  ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]);
+  JSON.stringify($.CGPreflightScreenCaptureAccess());
+`);
 
 export function activateMacApp(bundleId: string, expectedPid?: number): MacTarget {
   // An approval may have brought Ocira to the foreground. Re-focus only the

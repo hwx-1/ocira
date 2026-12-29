@@ -104,3 +104,23 @@ describe("group-changes 集中变更聚合", () => {
     expect(selected.map((w) => w.id)).toEqual(["w_act", "w_rel"]);
   });
 });
+
+it("uses Git status rather than hunk shape and includes files omitted from the preview", () => {
+  const snapshot = buildWorkerDiffSnapshot(makeWorker({}), "阿蓝", {
+    taskId: "task_1", branch: "test", changedFiles: 4, state: "active", diffStat: "",
+    diff: ["diff --git a/added.ts b/added.ts", "@@ -0,0 +1,2 @@", "+x", "+y"].join("\n"),
+    files: [
+      { path: "added.ts", status: " M", additions: 2 },
+      { path: "new.ts", status: "??", additions: 10 },
+      { path: "icon.png", status: "R100" },
+      { path: "obsolete.ts", status: "D", deletions: 6 }
+    ]
+  });
+  const result = aggregateGroupChanges([snapshot]);
+  expect(result.totalAdditions).toBe(12);
+  expect(result.totalDeletions).toBe(6);
+  expect(Object.fromEntries(result.files.map(file => [file.path, file.status]))).toEqual({
+    "added.ts": "M", "new.ts": "?", "icon.png": "R", "obsolete.ts": "D"
+  });
+  expect(result.files.find(f => f.path === "new.ts")?.touches[0].file.incomplete).toBe(true);
+});

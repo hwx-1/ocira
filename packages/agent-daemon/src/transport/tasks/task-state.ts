@@ -31,6 +31,9 @@ export interface ActiveTask {
   groupSteering?: string[];
   botMcp?: BotMcpSession;
   delegation?: EphemeralAgentSwarm;
+  workflow?: import("../../orchestrator/workflow/revisions.js").WorkflowEdits;
+  workflowIdle?: (wait: () => Promise<void>) => Promise<void>;
+  workflowParked?: boolean;
   transcript?: import("../../system/task-settlement.js").TurnTranscript;
   failure?: DagFailure;
   reported?: "completed" | "waiting_input" | "failed";
@@ -38,7 +41,7 @@ export interface ActiveTask {
   verified?: TaskCheckReceipt[];
   checkedRevision?: WorktreeRevision;
   checksForMemoryOnly?: boolean;
-  postRan?: boolean;
+  postFailed?: boolean;
 }
 
 export class TaskState {

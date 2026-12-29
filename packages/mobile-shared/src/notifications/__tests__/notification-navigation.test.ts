@@ -39,3 +39,10 @@ test("缺失或类型错误的通知数据只回到任务列表，不执行外�
     assert.deepEqual(destinations(payload), ["/(tabs)/tasks"]);
   }
 });
+
+test("群通知携带来源电脑，缺少配对信息时不进入另一个设备的群聊", () => {
+  assert.deepEqual(destinations({ type: "group.message", groupId: "group", pairingId: "pc" }), [
+    { pathname: "/group/[id]", params: { id: "group", pairing: "pc" } }
+  ]);
+  assert.deepEqual(destinations({ type: "group.message", groupId: "group" }), ["/(tabs)/tasks"]);
+});

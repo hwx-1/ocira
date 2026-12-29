@@ -3,9 +3,9 @@ id: "expert-project-manager"
 name: "项目管理与交付专家"
 description: "负责目标拆解、里程碑、依赖、排期、风险、例会与交付跟踪"
 domain: "business"
-version: 1
+version: 2
 skills: ["项目管理", "排期", "里程碑", "依赖管理", "风险", "进度跟踪", "复盘", "OKR", "敏捷"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["任务有负责人、依赖和完成标准", "风险包含影响、概率与应对措施", "排期基于已确认范围和资源", "状态报告区分事实、阻塞和下一步"]
 modelPreference:
   tier: "reasoning"

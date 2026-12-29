@@ -1,3 +1,4 @@
+import { useConfirmAction } from "../components/ConfirmAction";
 import { activeAgent, mergeAgentRun, retryableAgent } from "../lib/named-agent";
 import type { ChatTurnTarget, NamedAgentRun } from "@myagent/protocol-sdk";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
@@ -76,6 +77,7 @@ function sameImages(a?: string[], b?: string[]) {
 export function useChat(enabled: boolean, botId?: string, options?: { fixedSession?: boolean; owner?: string; project?: string }) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const confirmAction = useConfirmAction(JSON.stringify([options?.owner, botId, enabled, activeId]));
   const [modelChoices, setModelChoices] = useModelPreferences(options?.owner, "chat");
   const modelKey = activeId ? "chat:" + activeId : projectModelKey(options?.project ?? "");
   const modelId = modelChoices.get(modelKey) ?? "";
@@ -622,6 +624,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       const res = await daemonRpc.request<BotTaskCreatedResult>("bot.task.create", {
         botId,
         prompt,
+        autoWorkflow: true,
         projectPath,
         attachmentIds: attachmentIds?.length ? attachmentIds : undefined,
         sessionId: activeIdRef.current ?? undefined,
@@ -803,7 +806,9 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const recallMessage = useCallback(async (messageId: number) => {
     const target = targetFor(messageId);
     const count = messagesRef.current.filter(row => row.id >= messageId && row.role === "user").length;
-    if (!window.confirm(`撤回${count > 1 ? "本轮及后续 " + (count - 1) + " 轮" : "本轮"}提问与回答？已执行的操作会保留。`)) return false;
+    if (!await confirmAction({ title: `撤回${count > 1 ? "本轮及后续 " + (count - 1) + " 轮" : "本轮"}提问与回答？`,
+      description: "已执行的操作会保留。", confirmLabel: "撤回", tone: "danger" })) return false;
+    if (activeIdRef.current !== target.sessionId || targetFor(messageId).expectedLastId !== target.expectedLastId) return false;
     historyVersion.current++;
     await daemonRpc.request("chat.recallMessage", target);
     if (activeIdRef.current !== target.sessionId) return false;
@@ -812,7 +817,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     setMessages(rows => rows.filter(row => row.id < messageId || row.id > target.expectedLastId));
     void refreshSessions().catch(() => undefined);
     return true;
-  }, [targetFor, refreshSessions]);
+  }, [confirmAction, targetFor, refreshSessions]);
 
   const editMessage = useCallback(async (
     messageId: number, newText: string, images: string[] = [], preferredModelId?: string,
@@ -824,9 +829,12 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       throw new Error(t("projectArchive.chatProjectMismatch"));
     }
     const later = messagesRef.current.filter(row => row.id > messageId && row.role === "user").length;
-    if (later && !window.confirm(`重新生成成功后将替换本轮和后续 ${later} 轮对话。已执行的操作会保留。继续吗？`)) return false;
+    if (later && !await confirmAction({ title: "重新生成回答？",
+      description: `生成成功后将替换本轮和后续 ${later} 轮对话。已执行的操作会保留。`,
+      confirmLabel: "重新生成", tone: "warn" })) return false;
+    if (activeIdRef.current !== target.sessionId || targetFor(messageId).expectedLastId !== target.expectedLastId) return false;
     return send(newText, images, preferredModelId, expertId, { ...options, projectPath: undefined, replacement: target });
-  }, [send, targetFor]);
+  }, [confirmAction, send, targetFor]);
 
   const changeSession = useCallback(async (method: string, sessionId: string, title?: string) => {
     if (pending.current) return;

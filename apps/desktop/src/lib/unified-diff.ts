@@ -266,7 +266,16 @@ export interface DiffLineAnnotation {
 const SANDBOX_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
 function normalizeDiffFilePath(raw: string): string {
-  return raw.trim().replace(/^"|"$/g, "").replace(/^[ab]\//, "");
+  const value = raw.trim();
+  if (!value.startsWith('"') || !value.endsWith('"')) return value.replace(/^[ab]\//, "");
+  // Git quotes non-ASCII path bytes in octal. Decode only quoted paths so a literal
+  // backslash in a filename can never turn into part of another file's path.
+  const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t", b: "\b", a: "\x07", f: "\f", v: "\v" };
+  return value.slice(1, -1).replace(/^[ab]\//, "").replace(/(?:\\[0-3][0-7]{2})+|\\./g, encoded => {
+    if (encoded.length === 2) return escapes[encoded[1]] ?? encoded[1];
+    const bytes = Uint8Array.from(encoded.slice(1).split("\\"), oct => parseInt(oct, 8));
+    return new TextDecoder().decode(bytes);
+  });
 }
 
 /** 按文件分组解析 unified diff，供群聊沙箱抽屉展示可折叠文件卡片与行级批注。 */
@@ -289,13 +298,13 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
 
   for (const line of rawLines) {
     if (line.startsWith("diff --git ")) {
-      const match = /^diff --git (?:"?a\/(.+?)"?|\/dev\/null) (?:"?b\/(.+?)"?|\/dev\/null)$/.exec(line);
-      const nextPath = match?.[2] || match?.[1] || line.slice("diff --git ".length);
+      const match = /^diff --git ("?a\/.+?"?|\/dev\/null) ("?b\/.+"?|\/dev\/null)$/.exec(line);
+      const nextPath = match ? (match[2] === "/dev/null" ? match[1] : match[2]) : line.slice("diff --git ".length);
       current = { path: normalizeDiffFilePath(nextPath), additions: 0, deletions: 0, lines: [] };
       files.push(current);
       continue;
     }
-    if (line.startsWith("+++ ")) {
+    if (line.startsWith("+++ ") && !current?.lines.length) {
       const target = line.slice(4).trim();
       if (target && target !== "/dev/null") {
         if (!current) ensureFile(target);
@@ -303,7 +312,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       }
       continue;
     }
-    if (line.startsWith("--- ") || line.startsWith("index ") || line.startsWith("new file mode") || line.startsWith("deleted file mode")) {
+    if ((line.startsWith("--- ") && !current?.lines.length) || line.startsWith("index ") || line.startsWith("new file mode") || line.startsWith("deleted file mode")) {
       continue;
     }
 

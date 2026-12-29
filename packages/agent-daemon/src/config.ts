@@ -29,7 +29,7 @@ export const daemonConfig = {
     ? ":memory:" : preferLegacyLocal("./agent-daemon.db", path.join(homeDir, "agent-daemon.db"))),
   expertsDir: process.env.EXPERTS_DIR || preferLegacyLocal("./experts", path.join(homeDir, "experts")),
 
-  /** OS 级沙箱档位（macOS Seatbelt 生效；其他平台自动回退到策略层审批防护） */
+  /** OS 级沙箱档位。受限终端缺少所需的系统隔离能力时拒绝启动。 */
   sandboxMode: VALID_SANDBOX_MODES.includes(rawSandboxMode) ? rawSandboxMode : "workspace-write",
   /** workspace-write / read-only 档位下是否放行网络（安装依赖、构建需要联网时保持 true） */
   sandboxAllowNetwork: process.env.SANDBOX_ALLOW_NETWORK !== "0",

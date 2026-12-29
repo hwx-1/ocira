@@ -147,6 +147,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
     return approvals.filter((approval) => !displayed.has(approval.approvalId));
   }, [approvals, timeline.items]);
   const task = detail?.task;
+  const simple = theme.monochrome;
   const title = task?.title?.trim() || task?.prompt || "云端任务";
   // 云端只存字符串状态；与本地 TaskStatus 同名取值，直接按同一套文案映射。
   const status = (task?.status ?? "") as TaskStatus;
@@ -155,9 +156,9 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
 
   return (
     <Screen bottomInset>
-      <TopBar title="云端任务详情" onBack={goBack} />
+      <TopBar title={simple ? "云端记录" : "云端任务详情"} subtitle={simple ? "只读" : undefined} onBack={goBack} />
       <ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[styles.content, simple && { paddingHorizontal: 21, paddingTop: 12, gap: 19 }]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
@@ -175,6 +176,13 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
           </Text>
         ) : (
           <>
+            {simple ? <View style={{ gap: 10 }}>
+              <Text accessibilityRole="header" style={[typeScale.title, { color: theme.text }]} selectable>{title}</Text>
+              <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>{[
+                taskStatusLabel(status), task.workspaceName || basename(taskProjectPath(task.workspacePath)),
+                task.deviceName || "未知设备", task.round && "第 " + task.round + " 轮", formatRelativeTime(task.updatedAt)
+              ].filter(Boolean).join(" · ")}</Text>
+            </View> : <>
             <DetailBanner art="cloud" title={title}
               detail={`${task.workspaceName || basename(taskProjectPath(task.workspacePath)) || "未归类项目"} · 第 ${task.round ?? 0} 轮 · ${formatRelativeTime(task.updatedAt)}`} />
             <View style={styles.metaRow}>
@@ -183,12 +191,14 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
               <Pill label="云端只读" tone="blue" />
             </View>
             <Text style={[styles.meta, { color: theme.textSecondary }]}>这是上次同步的记录。打开实时任务可追问、审批或停止执行。</Text>
-            <View style={[styles.promptBlock, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}>
+            </>}
+            {(!simple || task.prompt.trim() !== title) && <View style={[styles.promptBlock, { borderColor: theme.border, backgroundColor: simple ? theme.bg : theme.bgElevated },
+              simple && { borderWidth: 0, borderRadius: 0, borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: 0, paddingBottom: 0 }]}>
               <Text style={[styles.sectionLabel, { color: theme.textTertiary }]}>原始指令</Text>
               <Text style={[styles.prompt, { color: theme.text }]} selectable>
                 {task.prompt}
               </Text>
-            </View>
+            </View>}
 
             {detail && detail.followUps.length > 0 ? (
               <View style={styles.section}>
@@ -209,7 +219,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
 
             <View style={styles.section}>
               <View style={styles.sectionHeading}>
-                <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>执行事件</Text>
+                <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>{simple ? "执行记录" : "执行事件"}</Text>
                 {history.next !== null && !history.error ? (
                   <Button
                     label={history.busy ? "加载中…" : "加载更早事件"}

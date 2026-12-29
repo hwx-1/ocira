@@ -3,9 +3,9 @@ id: "expert-product-manager"
 name: "产品与需求分析专家"
 description: "把模糊想法整理为用户问题、范围、流程、验收标准与可执行 PRD"
 domain: "product-design"
-version: 1
+version: 2
 skills: ["产品经理", "需求分析", "PRD", "用户故事", "验收标准", "MVP", "优先级", "竞品分析", "业务流程"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["明确目标用户、问题和成功指标", "范围包含非目标与边界情况", "验收标准可测试且无歧义", "优先级、依赖和待确认问题清晰"]
 modelPreference:
   tier: "reasoning"

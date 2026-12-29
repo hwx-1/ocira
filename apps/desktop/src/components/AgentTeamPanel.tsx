@@ -209,7 +209,7 @@ export function AgentTeamPanel(props: Props) {
       onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-labelledby={headingId} data-agent-team ref={dialog} inert={Boolean(editor)}
         data-page-navigation={!editor} data-overview={!showingDetail} className="oc-dialog-surface team-window">
-        <header className="team-bar">
+        <header data-tauri-drag-region className="team-bar">
           <div className="team-title"><UsersRound size={21} aria-hidden /><h2 id={headingId}>{t("nav.experts")}</h2></div>
           <TeamNavigation members={bots.length} roles={props.experts.length} onSwitch={() => setTemplates({})} />
           <div className="team-actions">

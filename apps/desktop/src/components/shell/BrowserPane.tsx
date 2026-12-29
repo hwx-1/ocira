@@ -1,3 +1,4 @@
+import { ChoiceCheck } from "../Controls";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -749,11 +750,7 @@ export function BrowserPane({ paneId, url, navigationRequest, visible }: Browser
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-fg-faint">
             {options.annotationScreenshot === "ask" ? (
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-fg-muted">
-                <input
-                  type="checkbox"
-                  checked={annotateIncludeShot}
-                  onChange={(e) => setAnnotateIncludeShot(e.target.checked)}
-                />
+                <ChoiceCheck checked={annotateIncludeShot} onChange={setAnnotateIncludeShot} />
                 <Camera size={11} />
                 <span>{t("browser.annotateIncludeShot")}</span>
               </label>

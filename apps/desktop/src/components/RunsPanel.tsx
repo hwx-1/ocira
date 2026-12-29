@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Plus, RefreshCw, RotateCw, Workflow } from "lucide-react";
 import type { CollabApi } from "../hooks/useCollab";
@@ -134,14 +135,12 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
             value={objective}
             onChange={(e) => setObjective(e.target.value)}
           />
-          <select className={INPUT} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}>
-            {projects.length === 0 && <option value="">先添加项目</option>}
-            {projects.map((p) => (
-              <option key={p.path} value={p.path}>
-                {baseName(p.path)}
-              </option>
-            ))}
-          </select>
+          <ChoiceField className={INPUT} value={projectPath}
+            options={[
+              ...(projects.length === 0 ? [["", "先添加项目"] as const] : []),
+              ...projects.map(p => [p.path, baseName(p.path)] as const)
+            ]}
+            onChange={setProjectPath} />
           <button
             type="button"
             className={PRIMARY_BTN}

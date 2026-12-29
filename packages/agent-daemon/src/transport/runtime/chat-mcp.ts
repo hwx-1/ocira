@@ -8,10 +8,11 @@ import { saveBotMcpServer, saveUserMcpServer } from "../../system/bot-mcp.js";
 import { BotMcpSession, type McpGrantHandler } from "../../mcp/bot-session.js";
 import { mcpGuidance } from "../../mcp/guidance.js";
 import {
-  hasFigmaMcp,
+  detectRequestedMcpPresets,
   MCP_GRANT_PRESETS,
   mcpPresetDetail,
   mcpPresetSaveInput,
+  mentionsAnyMcpIntent,
   type McpGrantPreset,
   type McpGrantPresetConfig
 } from "../../mcp/presets.js";
@@ -39,8 +40,9 @@ interface Turn {
 type Pending = { ws: WebSocket; owner: string; finish: (approved: boolean) => void };
 
 export interface ChatMcpOptions {
-  presets?: Record<McpGrantPreset, McpGrantPresetConfig>;
+  presets?: Partial<Record<McpGrantPreset, McpGrantPresetConfig>>;
   onBotUpdated?: (botId: string) => void;
+  onUserMcpUpdated?: () => void;
 }
 
 export interface ChatMcpTurn {
@@ -55,10 +57,12 @@ export class ChatMcp {
   private readonly pending = new Map<string, Pending>();
   private readonly presets: Record<McpGrantPreset, McpGrantPresetConfig>;
   private readonly onBotUpdated?: (botId: string) => void;
+  private readonly onUserMcpUpdated?: () => void;
 
   constructor(private readonly connections: DaemonConnections, options: ChatMcpOptions = {}) {
-    this.presets = options.presets ?? MCP_GRANT_PRESETS;
+    this.presets = options.presets ? { ...MCP_GRANT_PRESETS, ...options.presets } : MCP_GRANT_PRESETS;
     this.onBotUpdated = options.onBotUpdated;
+    this.onUserMcpUpdated = options.onUserMcpUpdated;
   }
 
   readonly routes: RpcRoutes = {
@@ -82,12 +86,52 @@ export class ChatMcp {
           const { summary, command } = mcpReview(request);
           return !!command && live() && this.review(ws, owner, bot.name, summary, command, signal);
         },
+        openBrowser: info => {
+          this.connections.sendTo(ws, { type: "mcp.oauth.open", serverName: info.serverName, url: info.url, endpoint: info.endpoint });
+        },
+        onOAuthFinished: info => {
+          this.connections.sendTo(ws, { type: "mcp.oauth.closed", serverName: info.serverName, endpoint: info.endpoint });
+          this.onUserMcpUpdated?.();
+        },
         emit: () => {}, record: () => {}
       });
       try {
         const serverId = String(params.id);
         const connect = session.forNode({}, access.allowed, live, { readOnly: access.readOnly, inspect: true })?.().bot_mcp_connect;
         if (!connect?.execute) throw new Error("未找到当前专家可用的 MCP 服务");
+        const result = await connect.execute({ serverId }, { toolCallId: "inspect", messages: [], abortSignal: signal });
+        if (result.error) throw new Error(result.error);
+        reply({ count: result.total, tools: result.loaded });
+      } finally {
+        session.close();
+      }
+    },
+    "user.mcp.inspect": async ({ params, ws, clientOwner, reply }) => {
+      const owner = clientOwner();
+      if (!owner) throw new Error("仅支持本机桌面端");
+      if (mcpBlocker()) throw new Error("请先允许 MCP 审批和连接");
+      const signal = AbortSignal.timeout(240_000);
+      const live = () => !signal.aborted && !mcpBlocker() && this.connections.clients.has(ws) && clientOwner() === owner;
+      const session = new BotMcpSession({
+        botId: "", taskId: randomUUID(), signal, cwd: process.cwd(),
+        servers: mcpSources(undefined, undefined, live).servers,
+        approve: async request => {
+          const { summary, command } = mcpReview(request);
+          return !!command && live() && this.review(ws, owner, "全局 MCP", summary, command, signal);
+        },
+        openBrowser: info => {
+          this.connections.sendTo(ws, { type: "mcp.oauth.open", serverName: info.serverName, url: info.url, endpoint: info.endpoint });
+        },
+        onOAuthFinished: info => {
+          this.connections.sendTo(ws, { type: "mcp.oauth.closed", serverName: info.serverName, endpoint: info.endpoint });
+          this.onUserMcpUpdated?.();
+        },
+        emit: () => {}, record: () => {}
+      });
+      try {
+        const serverId = String(params.id);
+        const connect = session.forNode({}, undefined, live, { inspect: true })?.().bot_mcp_connect;
+        if (!connect?.execute) throw new Error("未找到可用的全局 MCP 服务");
         const result = await connect.execute({ serverId }, { toolCallId: "inspect", messages: [], abortSignal: signal });
         if (result.error) throw new Error(result.error);
         reply({ count: result.total, tools: result.loaded });
@@ -164,12 +208,12 @@ export class ChatMcp {
 
     const block = mcpBlocker();
     if (block || taskToolRestrictions(turn.request).noTerminal) {
-      return /mcp|figma/i.test(contextText)
+      return mentionsAnyMcpIntent(contextText)
         ? this.settingsGate(turn, ws, owner, label, signal, mcpBlockerReason(block))
         : unavailable();
     }
     if (access.allowed?.length === 0) {
-      return /mcp|figma/i.test(contextText)
+      return mentionsAnyMcpIntent(contextText)
         ? this.settingsGate(turn, ws, owner, label, signal,
             "当前专家的工具权限未包含 MCP（或专家已停用）；用户需在专家的能力/工具权限中允许 MCP，或为该 Bot 更换专家。")
         : unavailable();
@@ -181,7 +225,8 @@ export class ChatMcp {
       (!access.allowed || access.allowed.includes(item.qualifiedId)) &&
       (!access.readOnly || item.annotations?.readOnlyHint === true && item.annotations?.destructiveHint !== true));
     const visibleServer = configuredServers.length > 0 || visibleShared.length > 0;
-    const canGrant = !hasFigmaMcp(configuredServers, visibleShared) && /figma/i.test(contextText);
+    const requestedPresets = detectRequestedMcpPresets(contextText, configuredServers, visibleShared);
+    const canGrant = requestedPresets.length > 0;
 
     if (!visibleServer && !canGrant) return unavailable();
 
@@ -189,6 +234,7 @@ export class ChatMcp {
       grantSignal.throwIfAborted();
       if (!live()) return { granted: false, message: "会话或权限已变化，无法申请授权。" };
       const preset = this.presets[target];
+      if (!preset) return { granted: false, message: "不支持该 MCP 预设。" };
       const detail = mcpPresetDetail(preset);
       turn.progress?.();
       const approved = await this.review(ws, owner, label, preset.summary, detail, grantSignal, "mcp.grant", { service: target });
@@ -203,7 +249,11 @@ export class ChatMcp {
             this.onBotUpdated?.(botId);
             return record;
           })()
-        : saveUserMcpServer(mcpPresetSaveInput(preset));
+        : (() => {
+            const record = saveUserMcpServer(mcpPresetSaveInput(preset));
+            this.onUserMcpUpdated?.();
+            return record;
+          })();
       if (!saved) return { granted: false, message: "Bot 已停用或不存在，未能保存服务。" };
       return { granted: true, serverId: saved.id, serverName: saved.name };
     } : undefined;
@@ -219,6 +269,15 @@ export class ChatMcp {
         turn.progress?.();
         return result && live();
       },
+      openBrowser: info => {
+        turn.progress?.();
+        this.connections.sendTo(ws, { type: "mcp.oauth.open", serverName: info.serverName, url: info.url, endpoint: info.endpoint });
+      },
+      onOAuthFinished: info => {
+        turn.progress?.();
+        this.connections.sendTo(ws, { type: "mcp.oauth.closed", serverName: info.serverName, endpoint: info.endpoint });
+        this.onUserMcpUpdated?.();
+      },
       record: () => {}, // Chat turns have no task statistics row.
       emit: event => {
         turn.progress?.();
@@ -227,7 +286,7 @@ export class ChatMcp {
       }
     });
     const tools = session.forNode({ nodeId: turn.id }, access.allowed, live, {
-      fixed: true, readOnly: access.readOnly, grant
+      fixed: true, readOnly: access.readOnly, grant, grantTargets: requestedPresets
     })?.();
     if (!tools) {
       session.close();
@@ -235,7 +294,7 @@ export class ChatMcp {
     }
     return {
       tools,
-      rule: mcpGuidance(visibleServer, contextText, undefined, { canGrant }),
+      rule: mcpGuidance(visibleServer, contextText, undefined, { canGrant, grantTargets: requestedPresets }),
       close: session.close
     };
   }

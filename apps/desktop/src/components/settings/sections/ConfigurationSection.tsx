@@ -22,6 +22,7 @@ interface Diagnostics {
   settingsError: string | null;
   sandbox: { mode: string; allowNetwork: boolean };
   sandboxCapabilities?: { backend: string; confined: boolean; networkIsolation: boolean; detail: string };
+  sandboxPool?: { total: number; perTask: number; active: number; waiting: number; approving: number; peak: number };
   distributedQueue?: { enabled: boolean; running: boolean; activeLeases: unknown[] };
   approvalPolicy: string;
   counts: { tasks: number; archivedTasks: number; memories: number; plugins: number; projects: number };
@@ -317,6 +318,7 @@ export function ConfigurationSection() {
                 ["configuration.diag.version", `${diagnostics.daemonVersion} · ${diagnostics.appVersion}`],
                 ["configuration.diag.platform", `${diagnostics.platform} · Node ${diagnostics.node}`],
                 ["configuration.diag.sandbox", `${diagnostics.sandbox.mode} · ${diagnostics.approvalPolicy}${diagnostics.sandboxCapabilities ? ` · ${diagnostics.sandboxCapabilities.backend} (${diagnostics.sandboxCapabilities.detail})` : ""}`],
+                ...(diagnostics.sandboxPool ? [["configuration.diag.instances", t("configuration.diag.instanceStats", diagnostics.sandboxPool)]] : []),
                 ["configuration.diag.home", diagnostics.homeDir],
                 ["configuration.diag.db", diagnostics.dbPath],
                 ["configuration.diag.counts", Object.values(diagnostics.counts).join(" / ")]

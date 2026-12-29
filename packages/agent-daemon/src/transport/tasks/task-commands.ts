@@ -93,7 +93,7 @@ export class TaskCommands {
           botId: summonedBot?.id,
           requirePlanApproval,
           execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, sandboxMode, expertId, attachmentIds, modelChoice, modelSelection,
-            desktopOwner: owner, disableDocumentOutput: remote }
+            desktopOwner: owner, disableDocumentOutput: remote, autoWorkflow: stdio && !remote && params.autoWorkflow === true }
         });
         daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
         admission?.accept({ taskId, status: "queued", round: 1 });
@@ -122,6 +122,7 @@ export class TaskCommands {
     },
     "task.followUp": async ({ params, connection, admission: online, remote, stdio, clientOwner, reply }) => {
       const admission = online ?? admissions.get(connection);
+      const autoWorkflow = stdio && !remote && params.autoWorkflow === true;
       const taskId = String(params.taskId || "");
       const followUpAttachmentIds = parseTaskAttachmentIds(params.attachmentIds);
       if (remote && requireAttachments(followUpAttachmentIds).some((row) => !isImageAttachment(row))) {
@@ -194,8 +195,8 @@ export class TaskCommands {
         const queued = daemonDb.transaction(() => {
           const queued = daemonDb.enqueueFollowUp(taskId, {
             prompt, expertId, attachmentIds, modelChoice: choice,
-            context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || remote || override || requestedSandboxMode
-              ? { guidanceOwner, desktopOwner, skillIds, summonedBotId: summonedBot?.id, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: remote, modelSelection: override, sandboxMode: requestedSandboxMode } : undefined
+            context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || remote || override || requestedSandboxMode || autoWorkflow
+              ? { guidanceOwner, desktopOwner, skillIds, summonedBotId: summonedBot?.id, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: remote, modelSelection: override, sandboxMode: requestedSandboxMode, autoWorkflow } : undefined
           });
           admission?.accept({ taskId, queued: true, followUpId: queued.id });
           return queued;
@@ -242,6 +243,7 @@ export class TaskCommands {
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
           prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode,
+          autoWorkflow,
           sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
           expertId, attachmentIds, modelChoice, modelSelection,
           desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
@@ -282,7 +284,7 @@ export class TaskCommands {
         taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
       });
     },
-    "task.editTurn": async ({ params, remote, clientOwner, reply }) => {
+    "task.editTurn": async ({ params, stdio, remote, clientOwner, reply }) => {
       const { task, taskId, round, boundary, previous } = requireTaskTurn(params);
       const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
       if (!prompt) throw new Error("编辑内容不能为空");
@@ -331,6 +333,7 @@ export class TaskCommands {
           disableDocumentOutput: remote || previous.disableDocumentOutput,
           turnIntent,
           turnMode: previous.turnMode,
+          autoWorkflow: stdio && !remote && previous.autoWorkflow,
           sandboxMode: previous.sandboxMode,
           expertId,
           attachmentIds,

@@ -1,3 +1,4 @@
+import { ChoiceCheck, ChoiceField } from "../Controls";
 import React, { useMemo, useState } from "react";
 import { ArrowLeft, Check, Loader2, Search } from "lucide-react";
 import type {
@@ -325,11 +326,10 @@ export function ModelFormPane({
 
         <label className={`grid min-w-0 gap-1 text-xs text-fg-muted ${activating ? "col-span-full" : ""}`}>
           {t("models.form.protocol")}
-          <select
-            className={INPUT_CLASS}
-            value={draft.providerType}
-            onChange={(e) => {
-              const nextType = e.target.value as "openai-compatible" | "anthropic" | "google";
+          <ChoiceField className={INPUT_CLASS} value={draft.providerType}
+            options={PROTOCOLS.map(p => [p.id, p.label] as const)}
+            onChange={choiceValue => {
+              const nextType = choiceValue as "openai-compatible" | "anthropic" | "google";
               setSelectedPresetId("custom");
               setWindowText("");
               setRemoteModels(null);
@@ -338,14 +338,7 @@ export function ModelFormPane({
                 providerType: nextType,
                 apiKey: original ? "" : prev.apiKey
               }));
-            }}
-          >
-            {PROTOCOLS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
+            }} />
         </label>
 
         <label className="col-span-full grid min-w-0 gap-1 text-xs text-fg-muted">
@@ -514,13 +507,8 @@ export function ModelFormPane({
                   {t("models.form.visionHint")}
                 </span>
               </span>
-              <input
-                type="checkbox"
-                aria-label={t("models.form.vision")}
-                className="h-4 w-4 shrink-0 accent-accent"
-                checked={draft.vision}
-                onChange={(e) => setDraft({ ...draft, vision: e.target.checked })}
-              />
+              <ChoiceCheck aria-label={t("models.form.vision")} checked={draft.vision}
+                onChange={isChecked => setDraft({ ...draft, vision: isChecked })} />
             </label>
           </>
         )}

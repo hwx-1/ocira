@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupAccess, groupCommand, filterGroups, insertGroupMention, mergeGroupHistory } from "../group-chat";
+import { groupAccess, groupCommand, groupNotice, inGroupThread, filterGroups, insertGroupMention, mergeGroupHistory } from "../group-chat";
 import type { MobileGroupInfo } from "../../lib/types";
 
 const alpha: MobileGroupInfo = {
@@ -52,4 +52,27 @@ test("丢失回执重试沿用同一编号，换群、换模式、编辑或已�
     assert.notEqual(groupCommand({ ...intent, ...change }, first, next).requestId, first.requestId);
   }
   assert.notEqual(groupCommand(intent, undefined, next).requestId, first.requestId);
+});
+
+test("群内两条对话独立保存幂等编号和执行状态，默认记录只进主对话", () => {
+  const main = { id: "main", isDefault: true }, other = { id: "mobile", isDefault: false };
+  const send = { groupId: "g", content: "请继续", mode: "chat" as const };
+  const first = groupCommand(send, undefined, () => "main-id");
+  const intent = { ...send, threadId: other.id };
+  const second = groupCommand(intent, first, () => "thread-id");
+  assert.equal(second.requestId, "thread-id");
+  assert.equal(groupCommand(intent, second, () => "unused"), second);
+  assert.equal(inGroupThread({}, main), true);
+  assert.equal(inGroupThread({}, other), false);
+ assert.equal(inGroupThread({ threadId: main.id }, other), false);
+  assert.equal(inGroupThread({ threadId: other.id }, other), true);
+});
+
+test("只读消息也能提醒，已撤回的消息和用户自己的消息不提醒", () => {
+  const message = { sender: "bot", content: "@所有人 请确认", meta: { editState: "readonly" } };
+  assert.equal(groupNotice(message)?.mention, true);
+  assert.equal(groupNotice({ ...message, content: "需要你检查一下" })?.mention, false);
+  assert.equal(groupNotice({ ...message, sender: "user" }), undefined);
+  assert.equal(groupNotice({ ...message, meta: { editState: "recalled" } }), undefined);
+  assert.equal(groupNotice({ ...message, content: "邮箱 foo@me.com" })?.mention, false);
 });

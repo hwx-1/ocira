@@ -37,8 +37,8 @@ const QUICK_KEYS = [
 
 type ClickGesture = "left" | "double" | "right";
 type DurationOption = "5" | "15" | "30";
-type Panel = "authorization" | "keyboard";
-type FrameRate = 1 | 2;
+type Panel = "authorization" | "keyboard" | "send" | "end" | "fps";
+type FrameRate = 1 | 2 | 3;
 
 function formatRemaining(expiresAt?: number): string {
   if (!expiresAt) return "";
@@ -56,6 +56,7 @@ export default function ComputerScreenPage() {
   const [remainingText, setRemainingText] = useState("");
   const [selectedMode, setSelectedMode] = useState<RemoteComputerSessionMode>("view");
   const [selectedDuration, setSelectedDuration] = useState<DurationOption>("15");
+  const [keyIntent, setKeyIntent] = useState<{ method: string; params: Record<string, string>; label: string }>();
   const [fps, setFps] = useState<FrameRate>(2);
   const [gesture, setGesture] = useState<ClickGesture>("left");
   const [zoom, setZoom] = useState<1 | 1.5 | 2>(1);
@@ -96,6 +97,7 @@ export default function ComputerScreenPage() {
     liveId.current = undefined;
     setSession({ active: false });
     setPanel(null);
+    setKeyIntent(undefined);
     setShot(null);
     setText("");
     setStreamWarning(null);
@@ -253,8 +255,7 @@ export default function ComputerScreenPage() {
     if (start) setShot(null);
   });
 
-  const toggleFps = () => void run("调整帧率", async (current) => {
-    const next = fps === 2 ? 1 : 2;
+  const changeFps = (next: FrameRate) => void run("调整帧率", async (current) => {
     if (session.active && session.streaming) {
       const info = await setStream(true, next);
       if (!current() || liveId.current !== session.sessionId) return;
@@ -302,6 +303,11 @@ export default function ComputerScreenPage() {
     act("computer.remoteClick", { ...point, button, clicks }, label);
   };
 
+  const keyAction = (method: string, params: Record<string, string>, label: string) => {
+    if (!theme.monochrome) { act(method, params, label); return; }
+    setKeyIntent({ method, params, label });
+    setPanel("send");
+  };
   const screenshot = () => act("computer.remoteScreenshot", {}, "截图");
   const waitingForDesktop = Boolean(busy) && !session.active;
   const offline = !active ? "还没有选择桌面端" : !peerOnline ? "桌面端离线" : !supported ? "当前桌面端不支持远程画面" : null;
@@ -332,7 +338,7 @@ export default function ComputerScreenPage() {
         ) : null}
 
         {ready && session.active ? (
-          <View style={[styles.hudCard, { backgroundColor: theme.accentSoft, borderColor: theme.border }]}>
+          <View style={[styles.hudCard, { backgroundColor: theme.accentSoft, borderColor: theme.border }, theme.monochrome && { borderWidth: 0, backgroundColor: theme.bg, padding: 0 }]}>
             <View style={styles.status}>
               <StatusDot color={session.streaming && !streamWarning ? theme.green : theme.amber} pulse={Boolean(session.streaming && !streamWarning)} />
               <Text style={[styles.statusText, { color: theme.text }]}>
@@ -343,13 +349,13 @@ export default function ComputerScreenPage() {
                   <Text style={[styles.timerText, { color: theme.accent }]}>{remainingText}</Text>
                 </View>
               ) : null}
-              <Button icon={Power} label="结束" size="sm" variant="danger" onPress={stopSession} disabled={Boolean(busy)} />
+              <Button icon={Power} label="结束" size="sm" variant="danger" onPress={() => theme.monochrome ? setPanel("end") : stopSession()} disabled={Boolean(busy)} />
             </View>
             <View style={styles.row}>
               <Button label={session.streaming ? "暂停画面" : "继续画面"} size="sm" variant="secondary"
                 icon={session.streaming ? Pause : Play} onPress={toggleStream} disabled={Boolean(busy)} />
               <Button label={`${fps} fps`} size="sm" accessibilityLabel={`帧率每秒 ${fps} 帧，切换帧率`}
-                variant="secondary" onPress={toggleFps} disabled={Boolean(busy)} />
+                variant="secondary" onPress={() => theme.monochrome ? setPanel("fps") : changeFps(fps === 2 ? 1 : 2)} disabled={Boolean(busy)} />
             </View>
           </View>
         ) : null}
@@ -480,7 +486,23 @@ export default function ComputerScreenPage() {
         </ScrollView>
       </Sheet>
 
-      <Sheet art="terminal" visible={panel === "keyboard" && Boolean(canControl)} title="输入到电脑" onClose={() => setPanel(null)}>
+      <Sheet art="terminal" centered={panel === "send" || panel === "end"}
+        visible={((panel === "keyboard" || panel === "send") && Boolean(canControl)) || ((panel === "end" || panel === "fps") && session.active)}
+        title={panel === "send" ? "发送到电脑？" : panel === "end" ? "结束连接？" : panel === "fps" ? "画面设置" : "输入到电脑"}
+        onClose={() => { setPanel(null); setKeyIntent(undefined); }}>
+        {panel === "fps" ? <ScrollView contentContainerStyle={styles.sheetBody}>
+          {([1, 2, 3] as const).map(rate => <Button key={rate} label={rate + " fps" + (rate === fps ? "  ✓" : "")} variant={rate === fps ? "secondary" : "ghost"}
+            onPress={() => { setPanel(null); changeFps(rate); }} />)}
+          <Button label="结束连接" variant="danger" onPress={() => setPanel("end")} />
+        </ScrollView> : panel === "end" ? <ScrollView contentContainerStyle={styles.sheetBody}>
+          <Text style={[typeScale.body, { color: theme.textSecondary }]}>将停止画面共享，并结束本次远程会话。</Text>
+          <Button label="结束连接" variant="danger" onPress={() => { setPanel(null); stopSession(); }} />
+          <Button label="取消" variant="ghost" onPress={() => setPanel(null)} />
+        </ScrollView> : panel === "send" && keyIntent ? <ScrollView contentContainerStyle={styles.sheetBody}>
+          <Text style={[typeScale.body, { color: theme.textSecondary }]}>将向「{active?.hostName}」发送{keyIntent.label}。请确认当前窗口和输入位置。</Text>
+          <Button label="发送请求" onPress={() => { act(keyIntent.method, keyIntent.params, keyIntent.label); setKeyIntent(undefined); setPanel("keyboard"); }} disabled={Boolean(busy)} />
+          <Button label="取消" variant="ghost" onPress={() => { setPanel("keyboard"); setKeyIntent(undefined); }} />
+        </ScrollView> :
         <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
           <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>
             {session.active ? "将直接发送到电脑上当前聚焦的位置。" : "每次操作都需要桌面端确认。"}
@@ -490,14 +512,14 @@ export default function ComputerScreenPage() {
           <Field label="文本" value={text} editable={!busy} autoCorrect={false} autoCapitalize="none"
             placeholder="输入要发送的内容" onChangeText={setText} autoFocus />
           <Button label="发送文本" disabled={!text || Boolean(busy)} loading={busy === "输入文本"}
-            onPress={() => act("computer.remoteType", { text }, "输入文本")} />
+            onPress={() => keyAction("computer.remoteType", { text }, "输入文本")} />
           <View style={styles.keys}>
             {QUICK_KEYS.map((key) => (
               <Button key={key.value} label={key.label} variant="secondary" disabled={Boolean(busy)}
-                onPress={() => act("computer.remoteKeys", { keys: key.value }, `按键 ${key.label}`)} />
+                onPress={() => keyAction("computer.remoteKeys", { keys: key.value }, `按键 ${key.label}`)} />
             ))}
           </View>
-        </ScrollView>
+        </ScrollView>}
       </Sheet>
     </Screen>
   );

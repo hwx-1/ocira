@@ -836,6 +836,26 @@ describe("Platform desktop persistence", () => {
     expect(next.pool.platform.status().linked).toBe(false);
   });
 
+  it("shares a single Keychain retry after a denied read and retains the saved account", async () => {
+    await fixture(vault.store).login();
+    const next = fixture(vault.store);
+    const before = [...vault.entries];
+    vault.secrets.get.mockRejectedValueOnce(new Error("locked"));
+    await Promise.all([next.pool.platform.restore(), next.pool.platform.restore()]);
+    expect(next.pool.platform.status().storageWarning).toContain("重试");
+    expect(next.pool.platform.status().storageWarning).not.toContain("移除旧配置");
+    await next.pool.platform.restore();
+    expect(vault.secrets.get).toHaveBeenCalledTimes(1);
+    const statuses = await Promise.all([next.pool.platform.refresh(), next.pool.platform.refresh()]);
+    expect(vault.secrets.get).toHaveBeenCalledTimes(2);
+    for (const status of statuses) {
+      expect(status.linked).toBe(true);
+      expect(status.storageWarning).toBeUndefined();
+    }
+    expect([...vault.entries]).toEqual(before);
+    expect(vault.secrets.delete).not.toHaveBeenCalled();
+  });
+
   it("warns about unavailable storage without leaking secrets and revokes the local reference even if deletion fails", async () => {
     vault.secrets.set.mockRejectedValue(new Error("sample-private-token"));
     const first = fixture(vault.store);

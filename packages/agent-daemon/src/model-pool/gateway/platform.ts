@@ -52,6 +52,14 @@ function emptyProfile(): PlatformProfile {
   return { apiOrigin: "", webOrigin: "", authMethod: "lark", platformName: "" };
 }
 
+const storageWarnings = {
+  read: process.platform === "darwin"
+    ? "无法读取已保存的平台登录。请解锁钥匙串后重试。确认是 Ocira 的 agent-daemon 请求访问时，可选「始终允许」以保留授权。"
+    : "无法读取已保存的平台登录。请允许 Ocira 访问系统凭据后重试。",
+  save: "未能保存平台登录，请检查系统凭据存储。当前会话仍可使用。",
+  remove: "无法完全清除已保存的登录，请检查系统凭据存储。"
+};
+
 /** The engine owns the credentials. The renderer only receives public status and the live catalog. */
 export class PlatformConnection {
   private pending?: Pending;
@@ -65,7 +73,10 @@ export class PlatformConnection {
   private activeOwner?: string;
   private suspendedOwner?: string;
   private restored?: Promise<void>;
-  private storageWarning?: string;
+  private storageFailure?: keyof typeof storageWarnings;
+  private get storageWarning() {
+    return this.storageFailure && storageWarnings[this.storageFailure];
+  }
   private requiresLogin = false;
 
   constructor(
@@ -115,10 +126,10 @@ export class PlatformConnection {
       }
       if (revision !== this.generation) return;
       this.writeAllProfiles(owner);
-      if (revision === this.generation) this.storageWarning = undefined;
+      if (revision === this.generation) this.storageFailure = undefined;
     } catch {
       if (revision === this.generation) {
-        this.storageWarning = "未能保存平台登录，请检查系统凭据存储。当前会话仍可使用。";
+        this.storageFailure = "save";
       }
     }
   }
@@ -155,7 +166,7 @@ export class PlatformConnection {
       }
     } catch {
       if (revision === this.generation && owner === this.owner()) {
-        this.storageWarning = "无法读取已保存的平台登录。请允许 Ocira 访问系统凭据后重试，或移除旧配置再重新连接。";
+        this.storageFailure = "read";
       }
       return;
     }
@@ -172,7 +183,7 @@ export class PlatformConnection {
         generation: 0
       });
     }
-    this.storageWarning = undefined;
+    this.storageFailure = undefined;
     await Promise.all(savedList.map((s) => this.refreshAccount(s.id)));
   }
 
@@ -231,7 +242,7 @@ export class PlatformConnection {
           await op;
         } catch {
           if (revision === this.generation) {
-            this.storageWarning = "无法完全清除已保存的登录，请检查系统凭据存储。";
+            this.storageFailure = "remove";
           }
         }
       }
@@ -251,7 +262,7 @@ export class PlatformConnection {
     this.accountNotices.clear();
     this.error = error;
     this.requiresLogin = !!error;
-    this.storageWarning = undefined;
+    this.storageFailure = undefined;
     this.restored = undefined;
   }
 
@@ -260,7 +271,7 @@ export class PlatformConnection {
     this.onChange?.();
     try { await removal; }
     catch {
-      if (revision === this.generation) this.storageWarning = "无法完全清除已保存的登录，请检查系统凭据存储。";
+      if (revision === this.generation) this.storageFailure = "remove";
     }
   }
 
@@ -572,9 +583,14 @@ export class PlatformConnection {
   async refresh(requested?: string, accountId?: string): Promise<PlatformStatus> {
     this.checkOwner();
     if (!this.sessions.size) {
-      if (this.storageWarning) {
+      // Only explicit refresh can retry a denied read. Consume the failure
+      // before yielding so concurrent requests share restore()'s promise.
+      if (this.storageFailure === "read" && !this.pending && this.activeOwner) {
+        this.storageFailure = undefined;
         this.restored = undefined;
         await this.restore();
+      } else {
+        await this.restored;
       }
       return this.status();
     }

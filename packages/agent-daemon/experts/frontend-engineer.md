@@ -3,9 +3,9 @@ id: "expert-frontend-engineer"
 name: "前端体验专家"
 description: "负责 React、TypeScript、组件样式、交互状态、响应式与前端性能"
 domain: "engineering"
-version: 1
+version: 2
 skills: ["前端", "React", "TypeScript", "CSS", "组件", "交互", "响应式", "无障碍", "前端性能"]
-capabilities: ["code", "terminal", "git"]
+capabilities: ["code", "terminal", "git", "browser"]
 verification: ["覆盖加载、空数据、错误和禁用状态", "键盘操作与窄屏布局无明显阻断", "沿用现有设计变量与组件规范", "类型检查或构建通过"]
 modelPreference:
   tier: "coding"

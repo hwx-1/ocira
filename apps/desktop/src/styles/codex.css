@@ -1,14 +1,14 @@
-/* Ocira Desktop V2 — Pure White theme, Orica ink text, brand blue only on the logo */
+/* Ocira Desktop V2 — Pure White theme, Orica ink text, warm orange wordmark */
 :root {
   /* Orica brand palette */
   --oc-brand-ink: #1b1e22;      /* 27, 30, 34 — text / icons / focus */
-  --oc-brand-blue: #1d6bf5;     /* logo accent only */
-  --oc-green: #e6f4e7;          /* 230, 244, 231 — diff deletion surface */
-  --oc-red: #b9302c;            /* 185, 48, 44 — diff addition foreground */
-  --diff-add-bg: #fbeceb;
-  --diff-add-fg: var(--oc-red);
-  --diff-del-bg: var(--oc-green);
-  --diff-del-fg: #1f6b3b;
+  --oc-brand-orange: #ff6a4a;   /* original wordmark dot and underline */
+  --oc-green: #e6f4e7;          /* 230, 244, 231 — diff addition surface */
+  --oc-red: #b9302c;            /* 185, 48, 44 — diff deletion foreground */
+  --diff-add-bg: var(--green-bg);
+  --diff-add-fg: var(--green);
+  --diff-del-bg: var(--red-bg);
+  --diff-del-fg: var(--red);
   --bg-canvas: #ffffff;
   --sidebar-base: #f7f7f8;
   --bg-sidebar: var(--sidebar-base);
@@ -21,7 +21,7 @@
   --bg-thinking-hover: #eff0f2;
   --text-primary: var(--oc-brand-ink);
   --text-secondary: #525866;
-  --text-tertiary: #8a909e;
+  --text-tertiary: #6b7280;
   --text-thinking: #525866;
   --text-thinking-head: var(--oc-brand-ink);
   --thinking-accent: var(--oc-brand-ink);
@@ -33,9 +33,12 @@
   --green-bg: var(--oc-green);
   --red: var(--oc-red);
   --red-bg: #fbeceb;
-  --amber: var(--oc-brand-ink);
-  --amber-bg: #f2f3f5;
-  --amber-border: #e3e5e8;
+  --oc-running: #6644b3;
+  --oc-running-bg: #f1ecfd;
+  --oc-full-access: #a94f08;
+  --amber: #915509;
+  --amber-bg: #fff3db;
+  --amber-border: #f4ddaf;
   --blue: var(--oc-brand-ink);
   /* 代码与 Markdown 语法高亮变量（浅色模式） */
   --syn-keyword: #1d4ed8;
@@ -1757,15 +1760,11 @@ button {
   --bg-active: #2a2e36;
   --bg-bubble: #1e2026;
   --bg-subtle: #1b1d22;
-  --diff-add-bg: #2a1719;
-  --diff-add-fg: #f08a86;
-  --diff-del-bg: #13281d;
-  --diff-del-fg: #86d9a3;
   --bg-thinking: #1b1d22;
   --bg-thinking-hover: #22252b;
   --text-primary: #f3f4f6;
   --text-secondary: #9ca3af;
-  --text-tertiary: #6b7280;
+  --text-tertiary: #969dab;
   --text-thinking: #94a3b8;
   --text-thinking-head: #f3f4f6;
   --thinking-accent: #f3f4f6;
@@ -1777,9 +1776,12 @@ button {
   --green-bg: #13281d;
   --red: #f08a86;
   --red-bg: #2a1719;
-  --amber: #e5e7eb;
-  --amber-bg: #22252b;
-  --amber-border: #343844;
+  --oc-running: #c2abff;
+  --oc-running-bg: #2c2244;
+  --oc-full-access: #ffb568;
+  --amber: #f3bf71;
+  --amber-bg: #352812;
+  --amber-border: #594020;
   --blue: #1d6bf5;
   /* 代码与 Markdown 语法高亮变量（深色模式） */
   --syn-keyword: #93c5fd;

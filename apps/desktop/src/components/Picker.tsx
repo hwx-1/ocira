@@ -8,7 +8,7 @@ interface PickerProps {
   /** 追加给弹层的工具类（如模型菜单需要更宽的最小宽度） */
   menuClassName?: string;
   /** chip = 带边框的上下文胶囊（输入框上方的上下文行）；缺省为工具条里的无边框胶囊 */
-  variant?: "chip";
+  variant?: "chip" | "model";
   disabled?: boolean;
   /** 警示态：如「完全访问」使用琥珀色，提示权限已放开 */
   warning?: boolean;
@@ -42,6 +42,7 @@ export function Picker({ icon, label, alignRight, menuClassName, variant, disabl
     }}>
       <button
         ref={triggerRef}
+        data-picker={variant}
         type="button"
         title={title}
         aria-expanded={open}

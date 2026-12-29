@@ -35,6 +35,8 @@ function AccountMemories({ owner }: { owner: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [target, setTarget] = useState<Deletion | null>(null);
+  const [detail, setDetail] = useState<ChatMemoryItem | null>(null);
+  const [stopLearning, setStopLearning] = useState<"all" | "auto" | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const pending = useRef(false);
@@ -93,6 +95,8 @@ function AccountMemories({ owner }: { owner: string }) {
   const dismiss = () => {
     if (pending.current) return;
     setConfirming(false);
+    setDetail(null);
+    setStopLearning(null);
     setDeleteError(null);
   };
 
@@ -150,7 +154,7 @@ function AccountMemories({ owner }: { owner: string }) {
               <>
                 <DetailBanner art="memory" title={enabled ? "云端记忆已开启" : "云端记忆已关闭"}
                   detail="手机与网页共享偏好。桌面端的本地记忆单独保存。" />
-                <View style={[styles.prefCard, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+                <View style={[styles.prefCard, { backgroundColor: theme.bgElevated, borderColor: theme.border }, theme.monochrome && { borderWidth: 0, paddingHorizontal: 0, backgroundColor: theme.bg }]}>
                   <View style={[styles.switchRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }]}>
                     <View style={styles.flex}>
                       <Text style={[styles.switchLabel, { color: theme.text }]}>使用云端记忆</Text>
@@ -159,7 +163,7 @@ function AccountMemories({ owner }: { owner: string }) {
                       </Text>
                     </View>
                     <Toggle accessibilityLabel="使用云端记忆" value={enabled} disabled={blocked}
-                      onValueChange={(next) => void toggle(next, false)} />
+                      onValueChange={next => theme.monochrome && !next ? setStopLearning("all") : void toggle(next, false)} />
                   </View>
                   <View style={styles.switchRow}>
                     <View style={styles.flex}>
@@ -169,7 +173,7 @@ function AccountMemories({ owner }: { owner: string }) {
                       </Text>
                     </View>
                     <Toggle accessibilityLabel="自动记忆" value={automatic} disabled={blocked || !enabled}
-                      onValueChange={(next) => void toggle(true, next)} />
+                      onValueChange={next => theme.monochrome && !next ? setStopLearning("auto") : void toggle(true, next)} />
                   </View>
                 </View>
                 {memories.length > 0 ? (
@@ -192,12 +196,12 @@ function AccountMemories({ owner }: { owner: string }) {
           </View>
         }
         renderItem={({ item, index }) => (
-          <View style={[styles.memoryRow, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+          <View style={[styles.memoryRow, { backgroundColor: theme.bgElevated, borderColor: theme.border }, theme.monochrome && { borderWidth: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderRadius: 0, paddingHorizontal: 0, backgroundColor: theme.bg }]}>
             <Notes size={19} color={theme.accent} />
-            <View style={styles.flex}>
-              <Text selectable style={[typeScale.body, { color: theme.text }]}>{item.content}</Text>
+            <PressableScale containerStyle={styles.flex} onPress={() => setDetail(item)} disabled={blocked}>
+              <Text style={[typeScale.body, { color: theme.text }]} numberOfLines={theme.monochrome ? 2 : undefined}>{item.content}</Text>
               <Text style={[styles.memoryMeta, { color: theme.textTertiary }]}>{formatRelativeTime(item.createdAt)}</Text>
-            </View>
+            </PressableScale>
             <PressableScale
               accessibilityLabel={`删除第 ${index + 1} 条记忆`}
               disabled={blocked}
@@ -217,8 +221,17 @@ function AccountMemories({ owner }: { owner: string }) {
           )
         }
       />
-      <Sheet art="warning" centered visible={confirming} dismissible={!busy} onClose={dismiss} title={clearAll ? "清空全部记忆？" : "删除这条记忆？"}>
+      <Sheet art={detail ? "memory" : "warning"} centered={!detail} visible={!!detail || !!stopLearning || confirming} dismissible={!busy} onClose={dismiss} title={detail ? "记忆详情" : stopLearning ? stopLearning === "auto" ? "关闭自动记忆？" : "关闭云端记忆？" : clearAll ? "清空全部记忆？" : "删除这条记忆？"}>
         <ScrollView contentContainerStyle={styles.sheet}>
+          {detail ? <>
+            <Text selectable style={[typeScale.body, { color: theme.text }]}>{detail.content}</Text>
+            <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>{formatRelativeTime(detail.createdAt)}</Text>
+            <Button label="删除这条记忆" variant="danger" onPress={() => { confirm({ kind: "one", memory: detail }); setDetail(null); }} />
+          </> : stopLearning ? <>
+            <Text style={[typeScale.body, { color: theme.textSecondary }]}>停止从新对话中自动记录偏好，已有记忆会保留。</Text>
+            <Button label="确认关闭" variant="danger" onPress={() => { void toggle(stopLearning === "auto", false); setStopLearning(null); }} />
+            <Button label="取消" variant="ghost" onPress={dismiss} />
+          </> : <>
           {target?.kind === "one" ? <Text style={[typeScale.body, { color: theme.text }]}>{target.memory.content}</Text> : null}
           <Text style={[typeScale.callout, { color: theme.textSecondary }]}>
             {clearAll ? "所有已保存的记忆都将永久删除，" : "这条记忆将永久删除，"}对话历史不受影响。保留内容指纹以防止相同内容被自动记回。
@@ -234,6 +247,7 @@ function AccountMemories({ owner }: { owner: string }) {
               style={styles.flex}
             />
           </View>
+          </>}
         </ScrollView>
       </Sheet>
     </Screen>

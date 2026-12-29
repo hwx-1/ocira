@@ -15,6 +15,7 @@ export function GroupDispatchTargetBar({
   members,
   selected,
   mode = "chat",
+  coordinatorId,
   disabled,
   onToggle,
   onToggleAll
@@ -22,6 +23,7 @@ export function GroupDispatchTargetBar({
   members: GroupDispatchCandidate[];
   selected: string[];
   mode?: GroupComposerMode;
+  coordinatorId?: string;
   disabled?: boolean;
   onToggle: (botId: string) => void;
   onToggleAll: () => void;
@@ -69,7 +71,11 @@ export function GroupDispatchTargetBar({
           </button>
         );
       })}
-      <span className="w-full text-[10.5px] text-fg-faint">{describeDispatchTargets(current, members, mode)}</span>
+      <span className="w-full text-[10.5px] text-fg-faint">
+        {coordinatorId && (!current.length || current.includes(coordinatorId))
+          ? (mode === "task" ? "由总控安排分工和验收" : "由总控回应")
+          : describeDispatchTargets(current, members, mode)}
+      </span>
     </div>
   );
 }

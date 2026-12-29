@@ -3,9 +3,9 @@ id: "expert-business-analyst"
 name: "商业与市场分析专家"
 description: "负责商业模式、竞品、市场空间、定价、单位经济与决策分析"
 domain: "business"
-version: 1
+version: 2
 skills: ["商业分析", "市场分析", "竞品分析", "商业模式", "定价", "单位经济", "SWOT", "GTM", "融资"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["区分事实、估算与假设并注明来源", "市场规模和财务测算口径可复核", "比较方案包含成本、风险与适用条件", "结论直接支持具体商业决策"]
 modelPreference:
   tier: "reasoning"

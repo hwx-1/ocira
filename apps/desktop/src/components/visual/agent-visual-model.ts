@@ -1,5 +1,6 @@
+import { reportedPercent } from "../../lib/group-work";
 import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
-import { currentGroupTaskRound, isTerminalState } from "../../lib/group-batch";
+import { currentGroupTaskRound } from "../../lib/group-batch";
 import { groupTaskOutcome, isActiveGroupTask, terminalDiscussionKey } from "../../lib/group-recovery";
 import {
   isSystemNodeId,
@@ -72,9 +73,9 @@ export function getAgentAccent(agentId: string): AgentAccent {
 
 /**
  * 续跑轮次的节点 ID 形如 r2_step_1；自动修复 / 复测节点会把轮次标记包在中间
- * （fix_r2_step_1ab12、reverifyr2_step_1_ab12），因此在整串里查找；无标记视为第 1 轮。
+ * （fix_r2_step_1ab12、reverifyr2_step_1_ab12）。模型自己的 layer2_style 等 ID 不代表新轮次。
  */
-const ROUND_NODE_RE = /r(\d+)_/;
+const ROUND_NODE_RE = /^(?:fix_|reverify)*r(\d+)_/;
 
 /** 解析节点所属的对话轮次（首轮 = 1，每次跟进 +1） */
 export function nodeRoundOf(nodeId: string): number {
@@ -250,7 +251,13 @@ export function buildTaskVisualOverview(
   const dependentsMap = new Map<string, string[]>();
 
   for (const n of orderedNodes) {
-    const deps = (n.dependsOn ?? []).filter((d) => validIds.has(d) && d !== n.nodeId);
+    // The scheduler substitutes the retest for a failed dependency. A repair
+    // has a trigger edge from the failure, not a requirement that it succeeded.
+    const parents = n.repairOf ? [n.repairOf] : (n.dependsOn ?? []).map(id => {
+      const retry = detail?.nodes[id]?.recoveredBy;
+      return retry && validIds.has(retry) ? retry : id;
+    });
+    const deps = parents.filter((d) => validIds.has(d) && d !== n.nodeId);
     rawDeps.set(n.nodeId, deps);
     dependentsMap.set(n.nodeId, []);
   }
@@ -336,7 +343,7 @@ export function buildTaskVisualOverview(
         isVerificationStep: Boolean(n.isVerificationStep),
         progressPct: effectiveStatus === "unconfirmed" ? 0 : estimateNodeProgress(n),
         latestPhase: n.phases[n.phases.length - 1] ?? "",
-        phaseCount: n.phases.length,
+        phaseCount: n.steps?.filter(step => step.kind === "tool").length || n.phases.length,
         hasOutput: Boolean(n.output.trim()),
         hasThinking: Boolean(n.thinking.trim())
       };
@@ -707,14 +714,8 @@ export function buildGroupVisualAgents(
     const status: GroupMemberState = !taskId ? "idle"
       : st?.taskId === taskId ? st.status
       : outcome ?? workerStatus ?? dispatchStatus;
-    const progressPct =
-      isTerminalState(status)
-        ? 100
-        : status === "awaiting_approval"
-          ? 70
-          : status === "running"
-            ? Math.min(90, 25 + progressMsgs.length * 15)
-            : status === "queued" ? 10 : 0;
+    const progressPct = status === "completed" ? 100
+      : status === "running" && board?.taskId === taskId ? reportedPercent(board?.progress?.at(-1)?.percent) ?? 0 : 0;
 
     return {
       botId,

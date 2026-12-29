@@ -92,7 +92,8 @@ export class DaemonRuntime {
     this.chatTurns = new ChatTurns(this);
     this.chatComputer = new ChatComputer(connections);
     this.chatMcp = new ChatMcp(connections, {
-      onBotUpdated: (botId) => this.events.emit({ type: "bot.updated", botId })
+      onBotUpdated: (botId) => this.events.emit({ type: "bot.updated", botId }),
+      onUserMcpUpdated: () => this.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" })
     });
     this.chatStream = new ChatStream(this);
     this.projects = new ProjectRpc(this);

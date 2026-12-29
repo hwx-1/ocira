@@ -1,4 +1,4 @@
-const accent = "var(--blue, #2563eb)";
+const accent = "var(--oc-brand-orange, #ff6a4a)";
 
 function timing(start: number, duration: number) {
   return { animationDelay: `${start}ms`, animationDuration: `${duration}ms` };

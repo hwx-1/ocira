@@ -1,0 +1,171 @@
+/* Standalone and Settings use the same catalogue and detail presentation. */
+.oc-extension-window {
+  width: min(980px, 94vw); height: min(860px, 92vh); overflow-y: auto;
+  padding: 38px var(--page-gutter, 24px) 64px; overscroll-behavior: contain;
+}
+.oc-extension-catalog {
+  width: 100%; max-width: 892px; margin-inline: auto; container: catalog / inline-size;
+  color: var(--text-primary); display: flex; flex-direction: column; min-width: 0;
+}
+.oc-extension-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+.oc-extension-heading h2 { font-size: 26px; font-weight: 600; margin-right: auto; }
+.oc-extension-heading .oc-button { min-height: 36px; border-radius: 10px; }
+.oc-extension-heading .oc-button[data-plugin-add] { padding-inline: 16px; }
+.oc-extension-heading .oc-button--icon { width: 34px; padding: 0; }
+.oc-extension-heading .oc-button:not(.oc-button--icon):has(> svg:only-child) { padding-inline: 10px; }
+.oc-extension-search {
+  background: var(--bg-subtle); border-radius: 11px; color: var(--text-tertiary);
+  height: 42px; padding-inline: 14px 9px; gap: 12px; display: flex; align-items: center; min-width: 0;
+}
+.oc-extension-search:focus-within { background: var(--bg-bubble); }
+.oc-extension-search [data-plugin-search] {
+  color: var(--text-primary); flex: 1; min-width: 0; border: 0; outline: 0;
+  background: transparent; font-size: 13.5px; height: 100%; padding: 0; box-shadow: none;
+}
+.oc-extension-search [data-plugin-search]::placeholder { color: var(--text-tertiary); text-overflow: ellipsis; }
+.oc-extension-filter { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 14px 0 20px; }
+.oc-extension-filter button {
+  display: inline-flex; align-items: center; gap: 7px; min-height: 33px; border-radius: 9px;
+  padding: 6px 13px; color: var(--text-secondary); font-size: 13px; line-height: 20px;
+}
+.oc-extension-filter button span { font-size: 12px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.oc-extension-filter button:hover { background: var(--bg-subtle); }
+.oc-extension-filter button[aria-pressed="true"] { color: var(--text-primary); background: var(--bg-active); font-weight: 500; }
+.oc-extension-filter button[data-attention="true"], .oc-extension-filter button[data-attention="true"] span { color: var(--amber); }
+.oc-extension-filter button[data-attention="true"][aria-pressed="true"] { background: var(--amber-bg); }
+.oc-extension-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px 24px; list-style: none; padding: 0; }
+.oc-extension-grid > li { display: flex; min-width: 0; align-items: flex-start; border-radius: 13px; }
+.oc-extension-grid > li:has(.oc-extension-open:is(:hover, :focus-visible)) { background: var(--bg-subtle); }
+.oc-extension-grid > li > .settings-switch { margin: 13px 11px 0 0; }
+.oc-extension-open { display: flex; min-width: 0; flex: 1; gap: 14px; text-align: left; align-items: center; padding: 14px 10px; border-radius: inherit; }
+.oc-extension-icon { display: grid; place-items: center; width: 42px; height: 42px; background: var(--bg-hover); border-radius: 12px; flex: none; }
+.oc-extension-icon[data-shape="circle"] { border-radius: 9999px; background: var(--bg-main); box-shadow: inset 0 0 0 1px var(--border); }
+:root[data-theme="dark"] .oc-extension-icon[data-shape="circle"] { background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.oc-extension-icon[data-tone=purple] { color: var(--oc-running); background: var(--oc-running-bg); }
+.oc-extension-icon[data-tone=blue] { color: var(--syn-keyword); background: color-mix(in srgb, currentColor 9%, var(--bg-main)); }
+.oc-extension-icon[data-tone=green] { color: var(--green); background: var(--green-bg); }
+.oc-extension-icon[data-tone=amber] { color: var(--amber); background: var(--amber-bg); }
+.oc-extension-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 5px; }
+.oc-extension-copy > :not(.oc-extension-meta), .oc-extension-meta > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.oc-extension-copy strong { font-size: 14.5px; font-weight: 600; line-height: 21px; }
+.oc-extension-copy > span { font-size: 13px; line-height: 20px; color: var(--text-secondary); }
+.oc-extension-copy .oc-extension-meta { display: flex; gap: 14px; color: var(--text-tertiary); font-size: 12px; line-height: 19px; }
+.oc-extension-status { display: inline-flex; gap: 6px; align-items: center; flex: none; font-size: 12px; color: var(--text-secondary); }
+.oc-extension-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.oc-extension-status[data-tone="running"] { color: var(--oc-running); }
+.oc-extension-status[data-tone="ready"] { color: var(--green); }
+.oc-extension-status[data-tone="pending"] { color: var(--amber); }
+.oc-extension-status[data-tone="error"] { color: var(--red); }
+.oc-extension-forward { flex: none; color: var(--text-tertiary); opacity: 0; margin-right: 8px; }
+.oc-extension-open:is(:hover, :focus-visible) .oc-extension-forward { opacity: 1; }
+.oc-extension-route { margin-top: 28px; background: var(--bg-subtle); border-radius: 14px; padding: 6px 18px; }
+.oc-extension-notice { font-size: 13px; margin-block: 8px; overflow-wrap: anywhere; }
+.oc-extension-empty { display: grid; justify-items: center; gap: 14px; padding: clamp(44px,10vh,122px) 0; font-size: 14px; color: var(--text-secondary); }
+
+.oc-extension-backdrop { position: fixed; inset: 0; z-index: 190; display: grid; place-items: center; padding: 14px; }
+.oc-extension-detail {
+  display: flex; flex-direction: column; color: var(--text-primary); background: var(--bg-main);
+  width: min(536px,100vw - 28px); max-height: min(780px,100vh - 44px); border-radius: 20px; overflow: hidden;
+}
+.oc-extension-detail > header { display: flex; align-items: center; gap: 12px; padding: 22px 24px 14px; }
+.oc-extension-detail h3 { flex: 1; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; outline: none; }
+.oc-extension-content { padding: 2px 26px 26px; font-size: 13.5px; overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.oc-extension-summary { display: flex; align-items: center; gap: 12px; color: var(--text-tertiary); font-size: 13px; }
+.oc-extension-summary .settings-switch { margin-left: auto; }
+.oc-extension-desc { line-height: 22px; margin: 12px 0 17px; }
+.oc-extension-content .settings-fold { margin: 2px 0; }
+.oc-extension-install { container: plugin-installer / inline-size; }
+.oc-extension-install .oc-extension-filter { margin: 0 0 16px; }
+@container plugin-installer (max-width: 395px) {
+  .oc-extension-install > .oc-extension-filter { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 4px; }
+  .oc-extension-install > .oc-extension-filter button { justify-content: center; padding-inline: 4px; }
+  .oc-extension-install .oc-mcp-subfilter button { padding-inline: 8px; }
+}
+.oc-extension-resolve input { width: 100%; padding: 11px 32px 11px 13px; background: var(--bg-subtle); border-radius: 10px; font-size: 13.5px; }
+.oc-resolved-plugin { display: flex; gap: 12px; text-align: left; align-items: center; border-radius: 10px; padding: 11px 14px; width: 100%; }
+.oc-resolved-plugin:hover { background: var(--bg-subtle); }
+.oc-resolved-plugin[aria-pressed=true] { background: var(--bg-hover); }
+.oc-resolved-plugin small { font-size: 12px; color: var(--text-secondary); font-weight: 400; }
+
+/* Mainstream MCP Market inside Plugin Center & Install Dialog (Orica palette) */
+.oc-mcp-market { margin-top: 22px; display: flex; flex-direction: column; gap: 12px; }
+.oc-mcp-market-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.oc-mcp-market-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary); display: inline-flex; align-items: center; gap: 8px; }
+.oc-mcp-market-head h3::before { content: ""; width: 7px; height: 7px; border-radius: 9999px; background: var(--oc-brand-orange, #ff6a4a); }
+.oc-mcp-market-head span { font-size: 12px; color: var(--text-tertiary); }
+.oc-mcp-subfilter { display: flex; gap: 6px; flex-wrap: wrap; }
+.oc-mcp-subfilter button {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 29px; border-radius: 9999px;
+  padding: 4px 12px; font-size: 12px; color: var(--text-secondary); background: var(--bg-subtle);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.oc-mcp-subfilter button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.oc-mcp-subfilter button[aria-pressed="true"] { background: var(--accent); color: var(--accent-contrast); font-weight: 500; }
+/* The installer is portalled outside the catalogue, so size columns from the grid itself. */
+.oc-mcp-market-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 336px), 1fr));
+  gap: 4px 24px; list-style: none; padding: 0; margin: 0;
+}
+.oc-mcp-market-grid > li { min-width: 0; }
+.oc-mcp-market-card {
+  display: flex; align-items: center; gap: 14px; width: 100%; min-width: 0; height: 100%; text-align: left;
+  padding: 12px 10px; border-radius: 13px; background: transparent;
+  transition: background-color 120ms ease;
+}
+.oc-mcp-market-card:is(:hover, :focus-visible) { background: var(--bg-subtle); }
+.oc-mcp-market-title .oc-mcp-badge { margin-left: auto; }
+.oc-extension-install .oc-mcp-market-card { padding-inline: 5px; }
+.oc-mcp-market-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 3px; }
+.oc-mcp-market-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.oc-mcp-market-title strong { font-size: 13.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.oc-mcp-market-desc { font-size: 12px; line-height: 18px; color: var(--text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.oc-mcp-market-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 2px; font-size: 11px; color: var(--text-tertiary); }
+.oc-mcp-badge {
+  display: inline-flex; align-items: center; gap: 4px; border-radius: 9999px;
+  padding: 1.5px 8px; font-size: 11px; font-weight: 500; line-height: 16px;
+  background: var(--bg-hover); color: var(--text-secondary);
+}
+.oc-mcp-badge[data-tone="oauth"] { background: var(--oc-running-bg); color: var(--oc-running); }
+.oc-mcp-badge[data-tone="free"] { background: var(--green-bg); color: var(--green); }
+.oc-mcp-badge[data-tone="local"] { background: var(--bg-active); color: var(--text-primary); }
+.oc-mcp-badge[data-tone="cred"] { background: var(--amber-bg); color: var(--amber); }
+.oc-mcp-badge[data-tone="connected"] { background: var(--green-bg); color: var(--green); }
+.oc-mcp-market-card .oc-mcp-badge { flex: none; white-space: nowrap; background: none; padding-inline: 0; }
+.oc-mcp-pill-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.oc-mcp-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 4px;
+  border-radius: 9999px; background: var(--bg-subtle); color: var(--text-secondary);
+  font-size: 11.5px; box-shadow: inset 0 0 0 1px var(--border);
+}
+.oc-mcp-preset-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; max-height: 210px; overflow-y: auto; padding: 2px; }
+.oc-mcp-preset-item {
+  display: flex; align-items: center; gap: 9px; min-width: 0; text-align: left;
+  padding: 7px 9px; border-radius: 11px; background: var(--bg-subtle);
+  box-shadow: inset 0 0 0 1px transparent; transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+.oc-mcp-preset-item:hover { background: var(--bg-hover); }
+.oc-mcp-preset-item[aria-pressed="true"] { background: var(--bg-active); box-shadow: inset 0 0 0 1px var(--oc-focus); }
+@media (max-width: 540px) {
+  .oc-mcp-preset-list { grid-template-columns: minmax(0, 1fr); }
+}
+@container settings-content (min-width: 516px) {
+  .oc-extension-catalog { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; }
+  .oc-extension-catalog > * { grid-column: 1/-1; }
+  .oc-extension-heading { grid-column: 2; grid-row: 1; margin: 0; }
+  .oc-extension-search { grid-column: 1; grid-row: 1; }
+}
+@container catalog (max-width: 688px) {
+  .oc-extension-grid { grid-template-columns: minmax(0,1fr); gap: 0; }
+  .oc-extension-filter { gap: 4px; }
+  .oc-extension-filter button { padding-inline: 10px; }
+  .oc-extension-window .oc-extension-heading { margin-bottom: 16px; }
+  .oc-extension-open { padding-inline: 4px; }
+}
+@container catalog (max-width: 424px) {
+  .oc-extension-heading { gap: 5px; }
+  .oc-extension-heading h2 { font-size: 21px; }
+  .oc-extension-heading .oc-button { padding-inline: 7px; font-size: 12px; }
+  .oc-extension-heading .oc-button[data-plugin-add] { padding-inline: 11px; }
+  .oc-extension-icon { width: 34px; height: 34px; }
+  .oc-extension-open { gap: 9px; }
+}

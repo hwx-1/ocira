@@ -92,8 +92,16 @@ function parseIpv4(ip: string): [number, number, number, number] | null {
 /** 判定 IPv4/IPv6 地址是否属于私网、回环、链路本地、CGNAT 或未指定地址（SSRF 防护） */
 export function isPrivateOrLocalIp(rawIp: string): boolean {
   let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip.startsWith("::ffff:")) {
-    ip = ip.slice(7);
+  // Canonicalize compressed, expanded and IPv4-mapped spellings before checking.
+  if (net.isIPv6(ip)) {
+    if (ip.includes("%")) return true;
+    ip = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+    const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(ip);
+    if (mapped) {
+      const hi = parseInt(mapped[1], 16);
+      const lo = parseInt(mapped[2], 16);
+      ip = [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+    }
   }
   const v4 = parseIpv4(ip);
   if (v4) {
@@ -109,7 +117,7 @@ export function isPrivateOrLocalIp(rawIp: string): boolean {
     return false;
   }
   // IPv6
-  if (ip === "::" || ip === "::1") return true;
+  if (!net.isIPv6(ip) || ip.startsWith("::")) return true;
   if (ip.startsWith("fc") || ip.startsWith("fd")) return true; // fc00::/7 ULA
   if (/^fe[89ab]/i.test(ip)) return true; // fe80::/10 link-local
   if (ip.startsWith("ff")) return true; // multicast
@@ -119,6 +127,8 @@ export function isPrivateOrLocalIp(rawIp: string): boolean {
 export class SandboxNetworkProxy {
   private server: Server | null = null;
   private port = 0;
+  private starting?: Promise<{ port: number; proxyUrl: string }>;
+  private readonly sockets = new Set<Duplex>();
   private readonly authToken = randomBytes(18).toString("base64url");
   private readonly audit: NetworkProxyAuditEntry[] = [];
   private readonly expectedHeader: string;
@@ -195,7 +205,7 @@ export class SandboxNetworkProxy {
       }
     }
 
-    if (ips.length === 0) {
+    if (ips.length === 0 || ips.some(ip => !net.isIP(ip))) {
       this.recordAudit({ method, host: hostname, port, allowed: false, reason: "无可用解析地址" });
       return { allowed: false, status: 502, reason: "无可用解析地址" };
     }
@@ -213,14 +223,23 @@ export class SandboxNetworkProxy {
     return { allowed: true, targetIp: ips[0] };
   }
 
-  public async start(): Promise<{ port: number; proxyUrl: string }> {
-    if (this.server) return { port: this.port, proxyUrl: this.proxyUrl };
+  private track(socket: Duplex) {
+    this.sockets.add(socket);
+    socket.once("close", () => this.sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+  }
 
+  public start(): Promise<{ port: number; proxyUrl: string }> {
+    return this.starting ??= this.listen();
+  }
+
+  private async listen() {
     const server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
+      this.handleHttpRequest(req, res).catch(() => res.destroy());
     });
-    server.on("connect", (req, clientSocket, head) => {
-      void this.handleConnect(req, clientSocket, head);
+    server.on("connection", socket => this.track(socket));
+    server.on("connect", (req, socket, head) => {
+      this.handleConnect(req, socket, head).catch(() => socket.destroy());
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -241,12 +260,18 @@ export class SandboxNetworkProxy {
   }
 
   public async stop(): Promise<void> {
-    if (!this.server) return;
+    if (this.starting) await this.starting.catch(() => undefined);
     const current = this.server;
+    this.starting = undefined;
     this.server = null;
     this.port = 0;
-    await new Promise<void>((resolve) => {
+    if (!current) return;
+    // server.close() alone does not close upgraded CONNECT tunnels or
+    // incomplete requests. No session socket may outlive the command.
+    await new Promise<void>(resolve => {
       current.close(() => resolve());
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
     });
   }
 
@@ -264,13 +289,15 @@ export class SandboxNetworkProxy {
       res.end("Invalid proxy request URL");
       return;
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    // TLS must use CONNECT. Never forward a plaintext request to a TLS port.
+    if (parsed.protocol !== "http:") {
       res.writeHead(403);
       res.end("Unsupported protocol");
       return;
     }
-    const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+    const port = parsed.port ? Number(parsed.port) : 80;
     const verdict = await this.resolveAndAuthorize(req.method ?? "GET", parsed.hostname, port);
+    if (req.socket.destroyed || res.destroyed) return;
     if (!verdict.allowed) {
       res.writeHead(verdict.status, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(`[SandboxNetworkProxy] ${verdict.reason}`);
@@ -284,7 +311,7 @@ export class SandboxNetworkProxy {
 
     const upstream = http.request(
       {
-        host: verdict.targetIp,
+        host: verdict.targetIp, agent: false,
         port,
         method: req.method,
         path: `${parsed.pathname}${parsed.search}`,
@@ -292,10 +319,17 @@ export class SandboxNetworkProxy {
       },
       (upRes) => {
         res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        upRes.on("error", () => res.destroy());
         upRes.pipe(res);
       }
     );
+    res.once("close", () => upstream.destroy());
+    upstream.once("socket", socket => {
+      if (req.socket.destroyed) socket.destroy();
+      else this.track(socket);
+    });
     upstream.on("error", (err) => {
+      if (res.destroyed) return;
       if (!res.headersSent) res.writeHead(502);
       res.end(`[SandboxNetworkProxy] 上游连接失败: ${err.message}`);
     });
@@ -314,6 +348,7 @@ export class SandboxNetworkProxy {
     const port = colon > 0 ? Number(rawTarget.slice(colon + 1)) : 443;
 
     const verdict = await this.resolveAndAuthorize("CONNECT", hostname, port);
+    if (clientSocket.destroyed) return;
     if (!verdict.allowed) {
       clientSocket.write(`HTTP/1.1 ${verdict.status} Forbidden\r\nContent-Type: text/plain\r\n\r\n[SandboxNetworkProxy] ${verdict.reason}`);
       clientSocket.destroy();
@@ -332,6 +367,8 @@ export class SandboxNetworkProxy {
       } catch { /* ignore */ }
       clientSocket.destroy();
     });
-    clientSocket.on("error", () => upstream.destroy());
+    this.track(upstream);
+    clientSocket.once("close", () => upstream.destroy());
+    upstream.once("close", () => clientSocket.destroy());
   }
 }

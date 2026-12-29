@@ -1,64 +1,227 @@
-/* Positioned inside the conversation viewport, never over the composer or window controls. */
 .oc-execution-activity {
-  position: absolute;
-  z-index: 30;
-  inset: 10px 12px auto auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  max-width: calc(100% - 24px);
-  max-height: calc(100% - 20px);
-  width: 296px;
   overflow: hidden;
-  color: var(--text-primary);
-  background: var(--bg-main);
-  border-radius: 16px;
-  box-shadow: var(--oc-pop-shadow);
-  animation: oc-activity-in 180ms ease-out;
+  color: var(--flow-ink);
+  background: var(--flow-paper);
+  animation: oc-activity-in .18s ease-out;
 }
-.oc-execution-activity[data-display="activity"] {
-  max-height: min(184px, max(84px, 44%), calc(100% - 20px));
+.oc-execution-activity[data-display=board] {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  isolation: isolate;
+  outline: none;
 }
-/* Top padding scrolls away naturally; scroll-padding also keeps focused controls visible. */
-:has(> .oc-execution-activity[data-display="activity"]) > .overflow-y-auto {
-  padding-block-start: var(--oc-activity-inset, 20px);
-  scroll-padding-block-start: var(--oc-activity-inset, 20px);
+/* Keep approval and other-task notices clear of the inspector header. */
+body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
+  right: auto;
+  left: 18px;
+  top: 136px;
 }
-.oc-execution-activity[data-display="board"] {
-  width: 486px;
-  height: min(490px, max(320px, 72%));
-}
-.oc-execution-activity[data-maximized="true"] {
-  inset: 8px;
-  width: auto;
-  height: auto;
-  max-height: none;
-  max-width: none;
-  z-index: 40;
-}
-.oc-execution-inspect {
-  display: flex;
-  flex-shrink: 0;
+.oc-flow-titlebar {
+  display: grid;
   align-items: center;
-  margin: 5px 7px 7px;
-  padding: 0 8px;
-  min-height: 28px;
-  border-radius: 9px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  background: var(--bg-subtle);
+  grid-template-columns: minmax(160px, 1fr) minmax(0, auto) minmax(160px, 1fr);
+  flex: none;
+  height: 54px;
+  padding-inline: 24px;
+  border-bottom: 1px solid var(--flow-border);
+  color: var(--flow-sec);
+  user-select: none;
 }
-.oc-execution-inspect:hover { color: var(--text-primary); background: var(--bg-hover); }
-:has(> [data-computer-preview]:is([data-mode="normal"], [data-mode="expanded"])) > .oc-execution-activity[data-display="activity"] .oc-execution-steps {
+.oc-flow-titlebar > div, .oc-flow-titlebar > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.oc-flow-titlebar > div { gap: 12px; font-size: 14px; overflow: hidden; max-width: 54vw; }
+.oc-flow-titlebar > div > * { pointer-events: none; }
+.oc-flow-titlebar strong, .oc-flow-titlebar span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-weight: 500; }
+.oc-flow-titlebar span { flex: none; max-width: 32%; }
+.oc-flow-titlebar strong { color: var(--flow-ink); }
+.oc-flow-titlebar > button { height: 32px; border-radius: 8px; padding: 0 11px; white-space: nowrap; }
+.oc-flow-titlebar > button:first-child { justify-self: start; margin-left: -8px; position: relative; }
+.oc-flow-titlebar > button:last-child { justify-self: end; background: var(--bg-subtle); padding-inline: 16px; }
+.oc-flow-titlebar > button:hover { background: var(--bg-hover); color: var(--flow-ink); }
+:root[data-titlebar-overlay=true] .oc-flow-titlebar > button:first-child { margin-left: calc(76px / var(--ui-zoom, 1)); }
+:root[data-titlebar-overlay=true] .oc-flow-titlebar > button:first-child::before {
+  position: absolute;
+  content: "";
+  left: -6px;
+  height: 20px;
+  width: 1px;
+  background: var(--flow-border);
+}
+@media (max-width: 670px) {
+  .oc-flow-titlebar { padding: 0 12px; grid-template-columns: 1fr auto; }
+  .oc-flow-titlebar > div { display: none; }
+}
+/* The card is in the conversation viewport. Reserve its space instead of
+ * covering approvals, the last message, the composer or window controls. */
+.oc-execution-activity[data-display=activity] {
+  z-index: 30;
+  width: 490px;
+  max-width: calc(100% - 24px);
+  flex: none;
+  border-radius: 20px;
+  border: 1px solid var(--flow-border);
+  box-shadow: 0 9px 30px rgb(27 30 34 / 10%), 0 2px 5px rgb(27 30 34 / 5%);
+}
+.oc-execution-activity[data-layout=side] {
+  position: absolute;
+  right: clamp(18px, 5%, 120px);
+  bottom: clamp(16px, 5%, 54px);
+}
+:has(> .oc-execution-activity[data-layout=side]) > .overflow-y-auto {
+  margin-right: calc(506px + clamp(18px, 5%, 120px));
+}
+:has(> .oc-execution-activity:is([data-layout=stack],[data-layout=slim])) {
+  flex-direction: column;
+}
+.oc-execution-activity:is([data-layout=stack],[data-layout=slim]) {
+  position: relative;
+  order: -1;
+  align-self: flex-end;
+  margin: 10px 12px;
+  max-height: 46%;
+  border-radius: 14px;
+}
+.oc-flow-mini-head, .oc-flow-mini-progress, .oc-flow-mini-progress > span, .oc-flow-mini-caption,
+.oc-flow-mini-bottom, .oc-flow-mini-graph, .oc-flow-mini-graph button > span:first-child, .oc-flow-mini-stage li {
+  display: flex;
+  align-items: center;
+}
+.oc-flow-mini-head {
+  height: 52px;
+  flex: none;
+  padding: 0 12px 0 19px;
+  gap: 8px;
+  border-bottom: 1px solid var(--flow-border);
+}
+.oc-flow-mini-head h2 { flex: none; font-weight: 600; font-size: 15px; }
+.oc-flow-mini-head > span, .oc-flow-mini-caption > span, .oc-flow-mini-graph b, .oc-flow-mini-phase, .oc-flow-mini-stage li span {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.oc-flow-mini-head > span { margin-left: 20px; margin-right: auto; color: var(--flow-muted); font-size: 12px; }
+.oc-flow-mini-head button + button { margin-left: -6px; }
+.oc-flow-mini-progress { height: 52px; padding: 0 19px; justify-content: space-between; flex: none; }
+.oc-flow-mini-progress .oc-flow-progress { gap: 10px; font-size: 12px; }
+.oc-flow-mini-progress .oc-flow-bars i { width: 9px; }
+.oc-flow-mini-progress > span { color: var(--flow-muted); font-size: 12px; gap: 6px; }
+.oc-flow-mini-stage { padding: 16px; min-height: 0; overflow: hidden; }
+.oc-flow-mini-plan {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--flow-paper);
+  font-size: 13px;
+  color: var(--flow-sec);
+}
+.oc-flow-mini-plan strong, .oc-flow-mini-plan > span { display: flex; align-items: center; gap: 8px; }
+.oc-flow-mini-plan strong { font-size: 15px; font-weight: 600; color: var(--flow-ink); }
+.oc-flow-mini-plan p { margin: 8px 0 14px; }
+.oc-flow-mini-plan svg, .oc-flow-mini-plan > span { color: var(--flow-blue); }
+.oc-flow-mini-caption[data-tone="attention"] { color: var(--red); }
+.oc-flow-mini-caption[data-tone="completed"] { color: var(--green); }
+.oc-flow-mini-graph {
+  width: 100%;
+  height: 159px;
+  padding: 12px;
+  justify-content: center;
+  border-radius: 14px;
+  font-size: 13px;
+}
+.oc-flow-mini-graph[data-parallel=true] { background: var(--flow-pool); box-shadow: inset 0 0 0 1px var(--flow-pool-line); }
+.oc-flow-mini-graph[data-parallel=false] { height: 86px; }
+.oc-flow-mini-graph > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.oc-flow-mini-graph > div:first-child:not(:last-child) { flex: .68; }
+.oc-flow-mini-graph > svg { fill: none; stroke: var(--flow-on); stroke-width: 1.2; }
+.oc-flow-mini-graph g[data-state=pending] { stroke: var(--flow-wire); stroke-dasharray: 4 4; }
+.oc-flow-mini-graph g[data-state=failed] { stroke: var(--red); }
+.oc-flow-mini-graph button {
+  height: 61px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 11px;
+  border: 1px solid var(--flow-border);
+  border-radius: 10px;
+  background: var(--flow-paper);
+  line-height: 20px;
+  text-align: left;
+}
+.oc-flow-mini-graph button[data-state=running], .oc-flow-mini-graph button:hover { border-color: var(--flow-on); }
+.oc-flow-mini-graph button[data-state=failed] { border-color: var(--red); }
+.oc-flow-mini-graph button > span:first-child { width: 100%; gap: 7px; }
+.oc-flow-mini-graph .oc-flow-glyph { width: 14px; height: 15px; background: transparent; color: inherit; }
+.oc-flow-mini-graph b { font-weight: 500; }
+.oc-flow-mini-graph .oc-flow-status { font-size: 11px; gap: 5px; }
+.oc-flow-mini-graph .oc-flow-status svg { width: 13px; height: 13px; }
+.oc-flow-mini-graph .oc-flow-status[aria-label] { margin-left: auto; }
+.oc-flow-mini-phase { font-size: 12px; color: var(--flow-blue); max-width: 100%; }
+.oc-flow-mini-stage ol { list-style: none; margin: 0; padding: 6px 14px; background: var(--flow-paper); border-radius: 12px; }
+.oc-flow-mini-stage li { justify-content: space-between; height: 42px; gap: 12px; font-size: 13px; }
+.oc-flow-mini-stage li + li { border-top: 1px solid var(--flow-border); }
+.oc-flow-mini-stage li small { color: var(--flow-sec); flex: none; font-size: 12px; }
+.oc-flow-mini-stage li[data-state=running] small { color: var(--flow-blue); }
+.oc-flow-mini-stage li[data-state=failed] small { color: var(--red); }
+.oc-flow-mini-caption {
+  min-height: 53px;
+  gap: 8px;
+  margin: 0 19px;
+  color: var(--flow-sec);
+  border-bottom: 1px solid var(--flow-border);
+}
+.oc-flow-mini-bottom { flex: none; height: 66px; justify-content: space-between; padding: 0 19px; }
+.oc-flow-mini-bottom .oc-flow-link { color: var(--flow-sec); }
+.oc-flow-mini-bottom .oc-flow-btn { height: 36px; }
+.oc-execution-activity[data-layout=stack] .oc-flow-mini-stage,
+.oc-execution-activity[data-layout=slim] :is(.oc-flow-mini-stage, .oc-flow-mini-caption, .oc-flow-mini-bottom),
+:has(> [data-computer-preview]:is([data-mode=normal], [data-mode=expanded])) > .oc-execution-activity[data-display=activity] .oc-flow-mini-stage {
   display: none;
+}
+.oc-execution-activity[data-layout=stack] .oc-flow-mini-caption { min-height: 36px; }
+.oc-execution-activity[data-layout=stack] .oc-flow-mini-bottom { height: 54px; }
+.oc-execution-activity:not([data-layout=side]) :is(.oc-flow-mini-head,.oc-flow-mini-progress) { height: 42px; }
+.oc-execution-activity[data-layout=slim] .oc-flow-mini-head { border-bottom: none; }
+.oc-flow-dock { container: flow-dock / inline-size; margin-inline: -10px; }
+.oc-execution-activity[data-layout=dock] {
+  width: 100%;
+  max-width: 100%;
+  margin-inline: auto;
+  border-radius: 14px;
+  box-shadow: 0 2px 5px rgb(27 30 34 / 4%);
+}
+@container flow-dock (max-width: 450px) {
+  .oc-flow-mini-head { padding-inline: 12px 6px; gap: 6px; }
+  .oc-flow-mini-head h2 { font-size: 13px; }
+  .oc-flow-mini-head > span { margin-left: 4px; }
+  .oc-flow-mini-progress { padding-inline: 12px; }
+  .oc-flow-mini-progress .oc-flow-progress { gap: 6px; }
+  .oc-flow-mini-progress .oc-flow-bars i { width: 6px; }
+  .oc-flow-mini-stage { padding: 10px; }
+  .oc-flow-mini-graph { padding: 8px; }
+  .oc-flow-mini-graph > div:first-child:not(:last-child) { flex: 1; }
+  .oc-flow-mini-graph > svg { width: 24px; }
+  .oc-flow-mini-graph button { padding: 7px 8px; font-size: 12px; }
+  .oc-flow-mini-graph button > span:first-child { gap: 4px; }
+  .oc-flow-mini-caption { min-height: 42px; margin-inline: 12px; }
+  .oc-flow-mini-bottom { padding-inline: 12px; height: 56px; }
+  .oc-flow-mini-bottom .oc-flow-btn { height: 32px; padding-inline: 10px; }
+  .oc-flow-mini-bottom .oc-flow-link { font-size: 12px; }
+}
+@container flow-dock (max-width: 300px) {
+  .oc-flow-mini-progress > span, .oc-flow-mini-graph .oc-flow-glyph,
+  .oc-flow-mini-bottom > .oc-flow-link { display: none; }
+  .oc-flow-mini-bottom .oc-flow-btn { flex: 1; }
 }
 @keyframes oc-activity-in {
   from { opacity: 0; transform: translateY(-3px); }
   to { opacity: 1; transform: translateY(0); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .oc-execution-activity, .oc-execution-activity * { animation: none !important; transition: none !important; }
 }
 @media (forced-colors: active) {
   .oc-execution-activity { outline: 1px solid CanvasText; }

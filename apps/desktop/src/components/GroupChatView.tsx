@@ -1,5 +1,7 @@
+import { useConfirmAction } from "./ConfirmAction";
 import { useGroupModelName } from "./group/GroupModelNames";
 import "../styles/group-chat.css";
+import "../styles/group-work.css";
 import { DropdownMenu } from "radix-ui";
 import { OpenProjectActivity } from "./ProjectActivity";
 import { GroupNavigation, GroupTabs, type GroupView } from "./group/GroupNavigation";
@@ -9,6 +11,7 @@ import { GroupComposerActions } from "./group/GroupComposerActions";
 import { PromptTextarea } from "./PromptTextarea";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { groupPrediction } from "../lib/prompt-prediction";
+import { groupAnswer, groupPlanDisplay } from "../lib/group-presentation";
 import { DecisionCard } from "./visual/DecisionCard";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -54,6 +57,7 @@ import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useGroupScroll } from "../hooks/useGroupScroll";
+import { useElementWidth } from "../hooks/useElementWidth";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { GroupDiscussionDetail } from "./group/GroupDiscussionDetail";
@@ -69,7 +73,7 @@ import { useGroupChanges } from "../hooks/useGroupChanges";
 import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
 import { GroupSoulDialog } from "./group/GroupSoulDialog";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
-import { deriveTeamProgress } from "../lib/group-team-progress";
+import { runningThreadMembers, deriveTeamProgress } from "../lib/group-team-progress";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupTextMessage, type MessageActions } from "./group/GroupTextMessage";
@@ -244,7 +248,7 @@ function GroupStreamingMessageCard({
 }) {
   const modelName = useGroupModelName();
   const item = useGroupReply(store, groupId, initial.streamId) ?? initial;
-  const shown = hideDispatchBlocks(item.content);
+  const shown = /REVIEW:/i.test(item.content) ? groupAnswer(item.content).body : hideDispatchBlocks(item.content);
   return (
     <div className="gc-bot-message group flex w-full items-start gap-3">
       <button
@@ -310,6 +314,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     }
     catch { return false; }
   });
+  const [workFocus, setWorkFocus] = useState<{ groupId: string; botId?: string; boardId?: string }>();
   const [groupView, setGroupView] = useState<GroupView>("messages");
   // 统一输入区：默认讨论，讨论结论由 daemon 自动派活；「立即开工」开关可跳过讨论直接并行派活。
   const [sendMode, setSendMode] = useState<"chat" | "task">("chat");
@@ -334,12 +339,29 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
-  const [listCollapsed, setListCollapsed] = useState<boolean>(() => {
+  const [listCollapsedPreference, setListCollapsed] = useState<boolean>(() => {
     const saved = loadGroupListCollapsed();
     if (typeof window !== "undefined" && window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) return true;
     return saved ?? false;
   });
+  // A browser can shrink the group area without changing the window width.
+  // The list becomes an overlay at this container breakpoint. Open it only
+  // on demand, keeping the user's normal layout intact when the dock closes.
+  const groupRoot = useRef<HTMLDivElement>(null);
+  const groupWidth = useElementWidth(groupRoot);
+  const dockOverlay = !!dockOpen && groupWidth <= 700;
+  const [overlayListOpen, setOverlayListOpen] = useState(false);
+  const [workListPreference, setWorkListPreference] = useState<boolean | null>(loadGroupListCollapsed);
+  const readingWork = mode === "chat" && groupView !== "messages";
+  const listCollapsed = dockOverlay ? !overlayListOpen :
+    listCollapsedPreference || (readingWork && workListPreference == null);
+  useEffect(() => { if (!dockOverlay) setOverlayListOpen(false); }, [dockOverlay]);
+  const dismissGroupList = () => {
+    if (dockOverlay) setOverlayListOpen(false);
+    else if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) setListCollapsed(true);
+  };
 
+  const confirmAction = useConfirmAction(activeId);
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const activeThreads = useMemo(() => {
     if (!activeId) return [];
@@ -456,12 +478,17 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     () => boardTasks.filter(t => !t.planThreadId || t.planThreadId === resolvedThreadId),
     [boardTasks, resolvedThreadId]
   );
-  const planId = threadBoardTasks.reduce((id, t) => Math.max(id, t.planSourceId ?? 0), 0);
+  const savedPlan = useStore(collab.streams, state => resolvedThreadId ? state.plans[resolvedThreadId] : undefined);
+  const currentPlan = savedPlan?.groupId === activeId ? savedPlan : undefined;
+  const planId = threadBoardTasks.reduce((id, t) => Math.max(id, t.planSourceId ?? 0), currentPlan?.sourceId ?? 0);
+  const continuation = currentPlan?.sourceId === planId ? currentPlan.continuation : undefined;
+  const decisionNeeded = continuation === "decide";
   const plan = planId ? threadBoardTasks.filter(t => t.planSourceId === planId) : [];
-  const planState = planId && [...messages].reverse().find(m =>
-    m.meta?.sourceMessageId === planId && m.meta?.planState)?.meta?.planState;
+  const { state: planState, blocked: reviewBlocked, hiddenNotices } = useMemo(
+    () => groupPlanDisplay(messages, planId, coordinator?.id, currentPlan), [messages, planId, coordinator?.id, currentPlan]
+  );
   const canStopPlan = Boolean(
-    plan.length > 0 &&
+    (plan.length > 0 || currentPlan) &&
     coordinator &&
     planState !== "paused" &&
     planState !== "completed" &&
@@ -503,21 +530,9 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   );
 
   const runningBots = useMemo(
-    () =>
-      statuses
-        .filter((s) => {
-          if (s.status !== "running" && s.status !== "queued") return false;
-          if (s.taskId) {
-            const worker = groupWorkers.find((w) => w.taskId === s.taskId);
-            if (worker && (worker.state === "completed" || worker.state === "failed" || worker.state === "cancelled" || worker.state === "released")) {
-              return false;
-            }
-          }
-          return true;
-        })
-        .map((s) => botOf.get(s.botId))
-        .filter((b): b is BotInfo => Boolean(b)),
-    [statuses, groupWorkers, botOf]
+    () => runningThreadMembers(statuses, groupWorkers, resolvedThreadId)
+      .map(id => botOf.get(id)).filter((b): b is BotInfo => Boolean(b)),
+    [statuses, groupWorkers, resolvedThreadId, botOf]
   );
 
   const activeWorkers = useMemo(
@@ -540,7 +555,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const query = window.matchMedia(`(max-width: ${GROUP_LIST_AUTO_COLLAPSE_PX - 1}px)`);
-    const onChange = (event: MediaQueryListEvent) => setListCollapsed(event.matches);
+    const onChange = (event: MediaQueryListEvent) => setListCollapsed(event.matches || Boolean(loadGroupListCollapsed()));
     query.addEventListener("change", onChange);
     return () => query.removeEventListener("change", onChange);
   }, []);
@@ -663,7 +678,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     setActiveId(groupId);
     setActiveThreadId(threadId);
     setGroupView("messages");
-    if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) setListCollapsed(true);
+    dismissGroupList();
   };
 
   const handleCreateThread = async (groupId: string) => {
@@ -678,7 +693,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
       setActiveThreadId(created.id);
       setGroupView("messages");
       setSendMode("chat");
-      if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) setListCollapsed(true);
+      dismissGroupList();
       requestAnimationFrame(() => textareaRef.current?.focus());
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
@@ -774,11 +789,14 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   };
 
   const toggleGroupList = () => {
-    setListCollapsed((prev) => {
-      const next = !prev;
-      saveGroupListCollapsed(next);
-      return next;
-    });
+    if (dockOverlay) {
+      setOverlayListOpen(open => !open);
+      return;
+    }
+    const next = !listCollapsed;
+    setListCollapsed(next);
+    setWorkListPreference(next);
+    saveGroupListCollapsed(next);
   };
 
   const commitRename = async () => {
@@ -910,7 +928,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
       // A receipt can arrive after switching rooms. Never clear another room or a newer draft.
       const sameDraft = loadDraft(groupDraftKey) === draftAtSend;
       if (sameDraft) clearDraft(groupDraftKey);
-      if (sendMode !== "chat" || result.mode !== "chat") void collab.refreshWorkers().catch(() => undefined);
+      if (sendMode !== "chat" || result.mode !== "chat" || result.intent === "direct") void collab.refreshWorkers().catch(() => undefined);
       if (shownGroupRef.current !== activeId || shownThreadRef.current !== threadAtSend) return;
       if (sameDraft) {
         setTextState("");
@@ -994,13 +1012,14 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const visibleMessages = useMemo(
     () =>
       discussionTimeline(messages.filter((m) => {
+        if (hiddenNotices.has(m.id)) return false;
         if (m.taskId && batchedTaskIds.has(m.taskId) && (m.kind === "progress" || m.kind === "result")) {
           return false;
         }
         if (!showProgress && m.kind === "progress") return false;
         return true;
       }), streamingList, discussion),
-    [messages, showProgress, batchedTaskIds, streamingList, discussion]
+    [messages, showProgress, batchedTaskIds, streamingList, discussion, hiddenNotices]
   );
 
   useEffect(() => {
@@ -1146,7 +1165,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     }
     if (m.kind === "text" && m.sender === "system") {
       if (isGroupPlanMessage(m)) {
-        const msgPlanState = m.meta?.sourceMessageId && m.meta.sourceMessageId === planId ? planState : undefined;
+        const msgPlanState = m.meta?.sourceMessageId === planId ? (decisionNeeded ? "decide" : reviewBlocked ? "blocked" : planState) : undefined;
         return (
           <GroupPlanCard
             key={m.id}
@@ -1352,6 +1371,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   };
 
   const changeView = (view: GroupView) => {
+    setWorkFocus(undefined);
     setGroupView(view);
     if (view === "changes") void groupChanges.refresh();
   };
@@ -1373,7 +1393,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
 
   const activityRail = active && mode === "chat" && groupView === "messages" ? (
     <GroupActivityRail key={active.id} rows={teamRows}
-      coordinatorId={coordinator?.id} projectPath={active.projectPath} tasks={boardTasks} plan={plan}
+      coordinatorId={coordinator?.id} projectPath={active.projectPath} tasks={boardTasks} plan={plan} reviewBlocked={reviewBlocked} decisionNeeded={decisionNeeded}
       messages={messages} changes={groupChanges.activeSummary} onInspect={openMember}
       onMembers={() => setMembersOpen(true)} onBoard={() => changeView("board")}
       onChanges={() => changeView("changes")} onDecision={openDecision} decisionLabel={pendingGate ? pendingGate.question : undefined}
@@ -1381,7 +1401,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   ) : null;
 
   return (
-    <div data-group-layout={desktopLayout ? "desktop" : "chat"} className="gc-root relative flex min-h-0 min-w-0 flex-1 bg-surface">
+    <div ref={groupRoot} data-group-layout={desktopLayout ? "desktop" : "chat"} data-read-work={readingWork} className="gc-root relative flex min-h-0 min-w-0 flex-1 bg-surface">
       <GroupNavigation activity={desktopLayout && !listCollapsed ? activityRail : null} collab={collab} bots={botOf}
         activeId={activeId} activeThreadId={resolvedThreadId} mode={mode}
         collapsed={listCollapsed} onToggle={toggleGroupList}
@@ -1395,7 +1415,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
           setLocate(undefined);
           setActiveId(id);
           setGroupView("messages");
-          if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) setListCollapsed(true);
+          dismissGroupList();
         }}
         onSelectThread={handleSelectThread}
         onCreateThread={(gid) => void handleCreateThread(gid)}
@@ -1618,8 +1638,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       <DropdownMenu.CheckboxItem checked={showProgress} onCheckedChange={value => setShowProgress(value === true)}>
                         <Check size={15} className={showProgress ? "" : "invisible"} />显示进度消息
                       </DropdownMenu.CheckboxItem>
-                      <DropdownMenu.Item className="text-red" disabled={disabled} onSelect={() => {
-                          if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息、群交接和群内单聊会删除，Bot 与历史任务会保留。`)) return;
+                      <DropdownMenu.Item className="text-red" disabled={disabled} onSelect={async () => {
+                          if (!await confirmAction({ title: `删除群聊「${active.name}」？`,
+                            description: "将删除群消息、群交接和群内单聊。Bot 与历史任务会保留。",
+                            confirmLabel: "删除群聊", tone: "danger" })) return;
                           const deletingId = active.id;
                           void collab.deleteGroup(deletingId)
                             .then(() => setActiveId((current) => current === deletingId ? null : current))
@@ -1657,6 +1679,14 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                 />
               ) : groupView === "visual" ? (
                 <GroupVisualBoard
+                  key={active.id}
+                  streams={groupTaskStreams}
+                  approvalTaskIds={pendingApprovalTaskIds}
+                  focusBotId={workFocus?.groupId === active.id ? workFocus.botId : undefined}
+                  onOpenAssignment={boardId => {
+                    setWorkFocus({ groupId: active.id, boardId });
+                    setGroupView("board");
+                  }}
                   group={active}
                   bots={collab.bots}
                   statuses={statuses}
@@ -1674,6 +1704,14 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                 />
               ) : groupView === "board" ? (
                 <GroupBoardPanel
+                  streams={groupTaskStreams}
+                  approvalTaskIds={pendingApprovalTaskIds}
+                  statuses={statuses}
+                  focusBoardId={workFocus?.groupId === active.id ? workFocus.boardId : undefined}
+                  onOpenMember={botId => {
+                    setWorkFocus({ groupId: active.id, botId });
+                    setGroupView("visual");
+                  }}
                   key={active.id}
                   tasks={boardTasks}
                   bots={activeBots}
@@ -1741,7 +1779,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                         {activeThread && !activeThread.isDefault
                           ? "本对话上下文与计划独立，自动共享本群成员、群规范与群交接。"
                           : coordinator
-                            ? "发送「@所有人 开始干活」并描述需求。总控会选人、安排顺序并验收结果。"
+                            ? "说出要做的事，总控会分工并验收。讨论后发「开始」即可开工。"
                             : "输入 @ 指定成员，或开启「立即开工」直接派活。可在群规范中设置总控。"}
                       </p>
                     </div>
@@ -1875,26 +1913,26 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                 )}
 
                 <div className="gc-composer">
-                  {(coordinator || activeWorkers.length > 0 || runningBots.length > 0) && (
-                    <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 text-[11.5px] text-fg-muted">
+                  {(coordinator || runningBots.length > 0) && (
+                    <div className="mb-2 flex items-center gap-2 border-b border-line/60 pb-2 text-[11.5px] text-fg-muted">
                       {coordinator && (
-                        <button type="button" className="truncate hover:text-fg" onClick={() => setSoulDialogOpen(true)} disabled={disabled}>
-                          总控 · {coordinator.name}{!coordinator.enabled && "（已暂停）"}
+                        <button type="button" className="truncate hover:text-fg" title="群总控与群规范" onClick={() => setSoulDialogOpen(true)} disabled={disabled}>
+                          {coordinator.name.trim() === "总控" ? "总控" : "总控 · " + coordinator.name}{!coordinator.enabled && "（已暂停）"}
                         </button>
                       )}
-                      {(activeWorkers.length > 0 || runningBots.length > 0) && (
-                        <span className="inline-flex items-center gap-1.5 text-accent">
+                      {(runningBots.length > 0) && (
+                        <span className="inline-flex shrink-0 items-center gap-1.5 text-accent" title="发送消息可调整执行中的任务">
                           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                          <span>{activeWorkers.length || runningBots.length} 位成员执行中 · 发送消息可实时调整方向</span>
+                          <span>{runningBots.length} 人执行中</span>
                         </span>
                       )}
-                      {plan.length > 0 && (
+                      {(plan.length > 0 || currentPlan) && (
                         <button type="button" className="ml-auto truncate tabular-nums hover:text-fg"
                           onClick={() => setGroupView("board")} title="查看任务顺序与交付记录。在群内发送「暂停计划」「继续」或「取消计划」可控制后续派发。">
-                          {planState === "paused" ? "已暂停" : planState === "completed" ? "验收通过" :
-                            planState === "reviewing" ? "验收中" : planState === "cancelled" ? "已取消" : "任务板"}
-                          {" · "}{plan.filter(t => t.status === "completed").length}/{plan.length} 已完成
-                          {plan.some(t => t.status === "waiting_dependency") && " · 有任务等待前置交付"}
+                          {decisionNeeded ? "待决定" : reviewBlocked ? "验收未通过" : planState === "completed" ? "验收通过" :
+                            planState === "reviewing" ? "验收中" : planState === "cancelled" ? "已取消" :
+                            !plan.length ? planState === "paused" ? "已暂停" : "执行中" :
+                            `${planState === "paused" ? "已暂停" : "任务板"} · ${plan.filter(t => t.status === "completed").length}/${plan.length}`}
                         </button>
                       )}
                     </div>
@@ -1911,7 +1949,8 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                     <GroupDispatchTargetBar
                       members={dispatchMembers}
                       selected={dispatchTargets}
-                      mode={sendMode}
+                      mode={autoMode.mode}
+                      coordinatorId={coordinator?.id}
                       disabled={disabled || sending || stoppingPlan}
                       onToggle={(botId) =>
                         setDispatchTargets((prev) => toggleDispatchTarget(prev, botId, dispatchMembers))
@@ -1934,23 +1973,28 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
 
                   <PromptTextarea
                     fieldRef={textareaRef}
-                    prediction={!sending && !stoppingPlan && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
-                      !skillTrigger && !turnSkillIds.length && !streamingList.length && !activeWorkers.length &&
+                    prediction={!reviewBlocked && !sending && !stoppingPlan && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
+                      !skillTrigger && !turnSkillIds.length && !streamingList.length && !runningBots.length &&
                       !statuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
                         ? groupPrediction(active.id, messages.at(-1)) : null}
                     onAccept={(prompt) => { setText(prompt); setCursorPos(prompt.length); }}
                     rows={2}
                     className="max-h-[min(24vh,200px)] w-full resize-none oc-field-inner px-1 py-0.5 text-[14px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
                     placeholder={
-                      activeWorkers.length > 0 || runningBots.length > 0
+                      runningBots.length > 0
                         ? (sendMode === "task"
                             ? "向运行中的成员追加新指令，或 @ 空闲成员并行开工…"
                             : "成员执行中，随时发送消息实时纠偏或调整后续方向…")
-                        : sendMode === "task"
-                          ? "描述任务，@ 指定执行成员…"
-                          : coordinator
-                            ? "输入消息，@所有人 由总控分工，/ 调用技能"
-                            : "输入消息，@ 提及成员，/ 调用技能"
+                        : reviewBlocked
+                          ? decisionNeeded ? "请说明你的选择，例如「选 A，开始」…"
+                            : !autoDispatchEnabled ? "开启自动派活后可继续处理剩余问题…"
+                            : continuation === "verify" ? "发送「开始」只复测未通过项…"
+                            : "发送「开始」处理剩余问题…"
+                          : sendMode === "task"
+                            ? "描述任务，@ 指定执行成员…"
+                            : coordinator
+                              ? "输入需求，或用 @ 指定成员…"
+                              : "输入消息，@ 提及成员，/ 调用技能"
                     }
                     value={text}
                     disabled={disabled}

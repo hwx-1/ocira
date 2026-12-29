@@ -1,3 +1,4 @@
+import { groupNotice } from "../groups/group-chat";
 import { mobileDeviceName } from "../remote/device-name";
 import Constants from "expo-constants";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -277,6 +278,19 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         setLogs((prev) => [line, ...prev].slice(0, LOG_LIMIT));
       }
       const type = event.type;
+      if (Platform.OS === "ios" && !replay && type === "group.message" && AppState.currentState !== "active") {
+        const stream = streamRef.current;
+        const notice = groupNotice(event.message);
+        const id = typeof event.groupId === "string" ? event.groupId : "";
+        if (id && stream.pairingId && notice) {
+          void prefs.get<number>("group-notify:" + stream.pairingId + ":" + id, 2).then(mode => {
+            if (mode !== 0 && !(mode === 1 && notice.mention)) return;
+            void notifyLocal("Ocira 群聊", notice.text,
+              { type, groupId: id, pairingId: stream.pairingId },
+              () => streamRef.current === stream && !!clientRef.current?.connected && AppState.currentState !== "active");
+          });
+        }
+      }
       // 手机在线但 app 在后台：宿主不会推（避免重复），这里自己弹本地通知
       if (!replay && (event.botReminder !== true || (event.botReminderSilent === false && type !== "plan.review_required"))
           && (type === "approval.required" || type === "plan.review_required" || type === "task.finished") && AppState.currentState !== "active") {

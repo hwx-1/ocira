@@ -24,6 +24,8 @@ export interface TaskRoundExecution {
   turnIntent?: TaskTurnIntent;
   /** Explicit Codex-aligned collaboration mode requested for this round. */
   turnMode?: TurnCollaborationMode;
+  /** Desktop execution view requests an agent-authored workflow for this turn. */
+  autoWorkflow?: boolean;
   /** 单任务权限档位：只能在全局档位上收紧，运行时取两者中更严格的一档。 */
   sandboxMode?: SandboxMode;
   expertId?: string;

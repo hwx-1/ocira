@@ -38,7 +38,7 @@
 .gc-find button { width: 22px; height: 22px; }
 .gc-nav .gc-find { margin: 0 5px; }
 .gc-mode { display: flex; gap: 2px; border-radius: 10px; background: var(--bg-active); margin: 14px 5px 8px; padding: 3px; }
-.gc-mode button, .gc-tabs button, .gc-actions > button, .gc-send-group > button {
+.gc-mode button, .gc-tabs button, .gc-actions-tools > button, .gc-send-group > button {
   display: inline-flex; justify-content: center; align-items: center; gap: 6px;
   font-size: 13px; color: var(--gc-quiet); white-space: nowrap;
 }
@@ -177,14 +177,16 @@ button.gc-section-heading:hover, .gc-member:hover { color: var(--accent); }
   background: var(--bg-main); box-shadow: 0 3px 13px #11265612, 0 1px 3px #11265605;
 }
 .gc-composer:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--gc-line)); box-shadow: 0 3px 16px #254cc818; }
-.gc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-top: 10px; }
-.gc-actions > button { height: 33px; border-radius: 9px; padding: 0 7px; font-size: 12px; }
-.gc-actions > button:hover, .gc-actions .gc-pick[aria-expanded=true] { background: var(--bg-hover); }
+.gc-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.gc-actions-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; flex: 1 1 auto; min-width: 0; }
+.gc-actions-tools > button { height: 33px; border-radius: 9px; padding: 0 7px; font-size: 12px; }
+.gc-actions-tools > button:hover, .gc-actions .gc-pick[aria-expanded=true] { background: var(--bg-hover); }
 .gc-actions .gc-send-mode { color: var(--accent); background: var(--gc-wash); }
 .gc-actions .gc-send-mode[aria-pressed=true] { background: var(--amber-bg); color: var(--amber); }
 .gc-actions .gc-auto i { margin: 0; color: var(--text-tertiary); }
 .gc-actions .gc-auto[aria-pressed=true] i { color: var(--green); }
-.gc-actions .gc-send-group { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: 5px; }
+/* Stable space for stop + send even when the stop control is unmounted. */
+.gc-actions .gc-send-group { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; width: 82px; flex: 0 0 82px; }
 .gc-actions :is(.gc-send, .gc-stop) { height: 38px; width: 38px; padding: 0; border-radius: 9px; flex: none; }
 .gc-actions .gc-stop {
   background: var(--bg-active); color: var(--text-primary); border: 1px solid var(--gc-line);
@@ -243,15 +245,33 @@ button.gc-section-heading:hover, .gc-member:hover { color: var(--accent); }
   .gc-review-split { flex-direction: column; }
   .gc-review-split > aside { width: 100%; max-height: 30%; }
 }
+@container conversation (max-width: 630px) {
+  .gc-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+  .gc-actions-tools { grid-column: 1 / -1; }
+  .gc-actions .gc-send-group { grid-column: 2; }
+  .gc-actions [data-execution-permissions] { justify-self: start; max-width: 100%; }
+}
 @container conversation (max-width: 490px) {
-  .gc-tools { max-width: 210px; }
+  .gc-identity { display: contents; }
+  .gc-identity > div { grid-column: 1 / -1; grid-row: 2; }
+  .gc-tools { grid-column: 2; grid-row: 1; }
+  .gc-new-thread-btn { padding-inline: 7px; }
+  .gc-new-thread-btn span { display: none; }
   .gc-tools .gc-icon { width: 26px; }
+  .gc-tabs { grid-row: 3; }
   .gc-tabs button { font-size: 12px; gap: 3px; }
   .gc-composer { padding: 9px; }
-  .gc-actions > button { padding-inline: 5px; }
-  .gc-actions { gap: 1px; }
-  .gc-actions .gc-send-group { margin-left: auto; }
+  .gc-actions-tools > button { padding-inline: 5px; }
+  .gc-actions-tools { gap: 1px; }
   .gc-tabs svg { display: none; }
+}
+@container conversation (max-width: 300px) {
+  .gc-header { grid-template-columns: minmax(0,1fr); gap: 2px; }
+  .gc-identity > div { flex-wrap: wrap; }
+  .gc-identity > div > span[aria-hidden] { display: none; }
+  .gc-tools { grid-row: 3; grid-column: 1; justify-content: space-between; }
+  .gc-tabs { grid-row: 4; height: 33px; }
+  .gc-actions [data-execution-permissions] span { display: none; }
 }
 @keyframes gc-in { from { opacity: 0; translate: 0 5px; } }
 @keyframes gc-drawer { from { opacity: 0; translate: 26px 0; } }
@@ -260,7 +280,7 @@ button.gc-section-heading:hover, .gc-member:hover { color: var(--accent); }
   .gc-nav, .gc-meter span { transition: width 240ms var(--gc-ease); }
   .gc-tabs i { transition: transform 240ms var(--gc-ease); }
   .gc-composer { transition: border-color 150ms, box-shadow 180ms; }
-  .gc-root :is(.gc-icon,.gc-group,.gc-member,.gc-actions > button,.gc-send-group > button) { transition: background-color 145ms, border-color 145ms, color 145ms, scale 145ms; }
+  .gc-root :is(.gc-icon,.gc-group,.gc-member,.gc-actions-tools > button,.gc-send-group > button) { transition: background-color 145ms, border-color 145ms, color 145ms, scale 145ms; }
   .gc-actions button:active:not(:disabled) { scale: .94; }
   .gc-root .oc-popover, .gc-settings, .gc-search-popover { animation: gc-in 145ms ease-out; }
   .gc-bot-message, .gc-user-message, .gc-agent, .gc-lanes article, .gc-review, .gc-root .oc-decision { animation: gc-in 180ms var(--gc-ease); }

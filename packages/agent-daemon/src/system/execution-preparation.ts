@@ -7,7 +7,7 @@ export interface ExecutionPreparationHooks {
   prompt: string;
   defer: boolean;
   executionRoot: string;
-  prepareEnvironment: (cwd: string) => void;
+  prepareEnvironment: (cwd: string) => void | Promise<void>;
   analyzeImages: () => Promise<string>;
   syncPlugins: () => Promise<void>;
 }
@@ -19,7 +19,7 @@ export interface PreparedTaskExecution {
 
 export async function prepareTaskExecution(hooks: ExecutionPreparationHooks): Promise<PreparedTaskExecution> {
   const prepare = async (cwd: string): Promise<{ promptPrefix?: string } | undefined> => {
-    hooks.prepareEnvironment(cwd);
+    await hooks.prepareEnvironment(cwd);
     const visionPrefix = await hooks.analyzeImages();
     await hooks.syncPlugins();
     return visionPrefix ? { promptPrefix: visionPrefix } : undefined;

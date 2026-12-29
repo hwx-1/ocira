@@ -1,4 +1,4 @@
-import type { ProjectMemoryProvenance } from "@myagent/protocol-sdk";
+import type { MemoryCategory, ProjectMemoryProvenance } from "@myagent/protocol-sdk";
 
 export type Scope = "global" | "project" | "bot";
 export interface MemoryContextCandidate {
@@ -12,6 +12,10 @@ export interface MemoryContextCandidate {
   updatedAt: number;
   state?: "active" | "disabled" | "stale";
   validUntil?: number;
+  category?: MemoryCategory;
+  importance?: number;
+  accessCount?: number;
+  lastAccessedAt?: number;
   /** Query-local cosine similarity. Never serialized into prompts or memory records. */
   similarity?: number;
   topicSimilarity?: number;

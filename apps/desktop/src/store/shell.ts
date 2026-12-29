@@ -109,6 +109,7 @@ interface ShellState {
   /** 右侧工作面板：与中央对话并排，所有功能标签在右侧多开与切换，不覆盖对话区 */
   dockOpen: boolean;
   syncInitialSummary: (show: boolean) => void;
+  hideTaskSummary: () => void;
   dockTabs: DockTab[];
   dockTab: DockTab | null;
   dockWidth: number;
@@ -253,6 +254,10 @@ export const useShell = create<ShellState>((set, get) => ({
     } else if (!show && state.dockTab === "summary" && state.dockTabs.length === 1 && !state.dockMaximized) {
       set({ dockWidth: DOCK_DEFAULT_WIDTH, dockOpen: false, dockTabs: [], dockTab: null });
     }
+  },
+  hideTaskSummary() {
+    // The task-only tab can be restored when a task is opened again.
+    if (get().dockTab === "summary") set({ dockOpen: false, dockMaximized: false });
   },
   setDockOpen(open) {
     // 关闭最大化面板时同时还原布局，避免下次打开仍然只剩右侧工作区

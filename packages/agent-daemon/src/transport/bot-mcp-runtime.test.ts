@@ -211,6 +211,8 @@ describe("private desktop Bot MCP", () => {
       ...MCP_GRANT_PRESETS,
       "figma-remote": {
         ...MCP_GRANT_PRESETS["figma-remote"],
+        transport: "stdio" as const,
+        url: undefined,
         command: process.execPath,
         args: [fixture]
       }

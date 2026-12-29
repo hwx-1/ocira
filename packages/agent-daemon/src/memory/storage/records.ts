@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import path from "node:path";
-import { MemoryTextSchema, type ProjectMemoryProvenance } from "@myagent/protocol-sdk";
+import { MemoryTextSchema, type MemoryCategory, type ProjectMemoryProvenance } from "@myagent/protocol-sdk";
 
 export const ELIGIBLE_MEMORY = "quarantined=0 AND memory_state='active' AND (valid_until IS NULL OR valid_until>unixepoch('subsec')*1000)";
 export const ACTIVE_MEMORY = ELIGIBLE_MEMORY + " AND NOT EXISTS (SELECT 1 FROM project_memory_provenance e WHERE e.memory_id=memories.id AND e.superseded_at IS NOT NULL)";
@@ -25,6 +25,7 @@ const memoryProjection = `
   SELECT memories.id, memories.scope, project_path AS projectPath, bot_id AS botId, content,
     created_at AS createdAt, updated_at AS updatedAt, source, pinned, memory_state AS state, valid_until AS validUntil,
     source_task_id AS sourceTaskId, source_session_id AS sourceSessionId,
+    category, importance, access_count AS accessCount, last_accessed_at AS lastAccessedAt,
     (SELECT evidence FROM project_memory_provenance WHERE memory_id=memories.id) AS evidenceJson,
     (SELECT superseded_at FROM project_memory_provenance WHERE memory_id=memories.id) AS supersededAt,
     (SELECT superseded_by FROM project_memory_provenance WHERE memory_id=memories.id) AS supersededBy,
@@ -54,13 +55,30 @@ export interface MemoryRow {
   provenance?: ProjectMemoryProvenance;
   state?: "active" | "disabled" | "stale";
   validUntil?: number;
+  category?: MemoryCategory;
+  importance?: number;
+  accessCount?: number;
+  lastAccessedAt?: number;
 }
 
-export type StoredMemoryRow = Omit<MemoryRow, "pinned"> & { pinned: number; evidenceJson: string | null; supersededAt: number | null; supersededBy: string | null; conflictTopic: string | null };
+export type StoredMemoryRow = Omit<MemoryRow, "pinned" | "category" | "importance" | "accessCount" | "lastAccessedAt"> & {
+  pinned: number;
+  category?: MemoryCategory | null;
+  importance?: number | null;
+  accessCount?: number | null;
+  lastAccessedAt?: number | null;
+  evidenceJson: string | null;
+  supersededAt: number | null;
+  supersededBy: string | null;
+  conflictTopic: string | null;
+};
 export type MemoryScopeInput = Pick<MemoryRow, "scope"> & Partial<Pick<MemoryRow, "projectPath" | "botId">>;
 export type MemoryIdentity = Pick<MemoryRow, "scope" | "projectPath" | "botId"> & { scopeId: string; ownerId: string };
 
-export function parseMemoryRow({ evidenceJson, supersededAt, supersededBy, conflictTopic, state, validUntil, ...row }: StoredMemoryRow): MemoryRow {
+export function parseMemoryRow({
+  evidenceJson, supersededAt, supersededBy, conflictTopic, state, validUntil,
+  category, importance, accessCount, lastAccessedAt, ...row
+}: StoredMemoryRow): MemoryRow {
   let provenance: ProjectMemoryProvenance = {};
   if (evidenceJson && row.scope === "project") {
     try {
@@ -71,8 +89,17 @@ export function parseMemoryRow({ evidenceJson, supersededAt, supersededBy, confl
   if (supersededAt !== null) Object.assign(provenance, { supersededAt, supersededBy });
   if (conflictTopic) provenance.conflict = { topic: conflictTopic, state: "unresolved" };
   const effective = validUntil != null && validUntil <= Date.now() ? "stale" : state;
-  return { ...row, ...(effective && effective !== "active" && { state: effective }), ...(validUntil != null && { validUntil }),
-    pinned: row.pinned === 1, ...(Object.keys(provenance).length ? { provenance } : {}) };
+  return {
+    ...row,
+    ...(effective && effective !== "active" && { state: effective }),
+    ...(validUntil != null && { validUntil }),
+    ...(category && category !== "general" && { category }),
+    ...(typeof importance === "number" && Number.isFinite(importance) && importance !== 0.5 && { importance }),
+    ...(typeof accessCount === "number" && accessCount > 0 && { accessCount }),
+    ...(lastAccessedAt != null && { lastAccessedAt }),
+    pinned: row.pinned === 1,
+    ...(Object.keys(provenance).length ? { provenance } : {})
+  };
 }
 
 // Preserve old device-local partition keys. Account keys cannot collide with

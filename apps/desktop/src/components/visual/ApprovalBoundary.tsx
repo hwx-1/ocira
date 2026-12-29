@@ -1,3 +1,4 @@
+import { FileTypeIcon } from "../../lib/file-icons";
 import { useI18n } from "../../lib/i18n";
 import type { ApprovalItem } from "../../lib/workspace-types";
 
@@ -18,19 +19,24 @@ export function ApprovalBoundary({ approval }: { approval: ApprovalItem }) {
         {t("permission.approval.externalOutput")}
         {typeof outputBytes === "number" && <span className="block font-code">{outputBytes.toLocaleString()} B</span>}
       </div>}
-      {rootPath && !externalOutput && <div>
-        <dt className="font-medium text-fg">{t("permission.approval.root")}</dt>
+      {rootPath && !externalOutput && <div className="flex min-w-0 items-start gap-2">
+        <dt className="shrink-0 font-medium text-fg">{t("permission.approval.root")}</dt>
         <dd className="m-0 break-all font-code" dir="auto">{rootPath}</dd>
       </div>}
-      {filePath && <div>
-        <dt className="font-medium text-fg">{t("permission.approval.target")}</dt>
+      {filePath && <div className="flex min-w-0 items-start gap-2">
+        <dt className="mt-px shrink-0">
+          <FileTypeIcon name={filePath} size={15} />
+          <span className="sr-only">{t("permission.approval.target")}</span>
+        </dt>
         <dd className="m-0 break-all font-code" dir="auto">{filePath}</dd>
       </div>}
     </dl>
   );
 }
 
-export function ApprovalOnceNote() {
-  const { t } = useI18n();
-  return <span className="text-[11px] leading-relaxed text-fg-muted">{t("permission.approval.onceScope")}</span>;
+export function ApprovalOnceNote({ compact = false }: { compact?: boolean }) {
+  const { t, lang } = useI18n();
+  return <span className="text-[11px] leading-relaxed text-fg-muted">
+    {compact ? (lang === "en" ? "Once only. Sandbox settings stay unchanged." : "仅本次有效，不更改沙箱设置。") : t("permission.approval.onceScope")}
+  </span>;
 }

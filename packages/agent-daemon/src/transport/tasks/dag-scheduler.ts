@@ -17,10 +17,11 @@ import { resolveTaskTools } from "../../plugin-runtime/task-tools.js";
 import { historySync } from "../../system/history-sync.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
+import { registerWorkflow } from "./task-workflow.js";
 
 export class DagScheduler {
   constructor(
-    private readonly host: Pick<TaskHost, "broadcast">,
+    private readonly host: Pick<TaskHost, "broadcast" | "openMcpOAuth" | "closeMcpOAuth">,
     private readonly tasks: Pick<TaskRuntime, "approvals" | "context" | "preparation" | "queue" | "state" | "tools">
   ) {}
 
@@ -52,6 +53,7 @@ export class DagScheduler {
         if (active && signal === active.controller.signal) recordNodeProgress(taskId, active.attemptId, nodes);
       },
       ...this.tasks.context.hooks(),
+      registerWorkflow: registerWorkflow(this.tasks.state, this.host),
       getCollaboratorOwner: (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         const owner = active?.collaboratorOwner;
@@ -63,7 +65,11 @@ export class DagScheduler {
         taskId, signal, () => this.tasks.state.activeTasks.get(taskId),
         (request, abort) => this.tasks.approvals.requestApproval(request, abort),
         event => this.host.broadcast({ type: "plugin.tool", ...event }), expertId,
-        { onBotUpdated: (botId) => this.host.broadcast({ type: "bot.updated", botId }) }
+        {
+          onBotUpdated: (botId) => this.host.broadcast({ type: "bot.updated", botId }),
+          openBrowser: this.host.openMcpOAuth ? (owner, info) => this.host.openMcpOAuth!(owner, info) : undefined,
+          onOAuthFinished: this.host.closeMcpOAuth ? (owner, info) => this.host.closeMcpOAuth!(owner, info) : undefined
+        }
       ),
       getDelegationAttempt: (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);

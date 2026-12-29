@@ -1,3 +1,4 @@
+import { gitStatusLabel } from "./git-status";
 import { parseUnifiedDiff, type ParsedDiffFile } from "./unified-diff";
 import type { WorkerInfo } from "./workspace-types";
 
@@ -15,8 +16,13 @@ export interface GroupWorkerDiffPayload {
     status?: string;
     additions?: number;
     deletions?: number;
+    conflict?: boolean;
+    truncated?: boolean;
   }>;
 }
+
+type ChangeStatus = Exclude<ReturnType<typeof gitStatusLabel>, "U"> | "?";
+type ChangeFile = ParsedDiffFile & { status?: ChangeStatus; incomplete?: boolean };
 
 export interface GroupWorkerDiffSnapshot {
   worker: WorkerInfo;
@@ -29,7 +35,7 @@ export interface GroupWorkerDiffSnapshot {
   additions: number;
   deletions: number;
   diffStat: string;
-  parsedFiles: ParsedDiffFile[];
+  parsedFiles: ChangeFile[];
 }
 
 export interface GroupAggregatedFileTouch {
@@ -43,12 +49,12 @@ export interface GroupAggregatedFileTouch {
   workerState: WorkerInfo["state"];
   additions: number;
   deletions: number;
-  file: ParsedDiffFile;
+  file: ChangeFile;
 }
 
 export interface GroupAggregatedFile {
   path: string;
-  status: "M" | "A" | "D";
+  status: ChangeStatus;
   totalAdditions: number;
   totalDeletions: number;
   /** 同一文件被多个待应用（active）沙箱同时修改时标记潜在冲突 */
@@ -65,10 +71,8 @@ export interface GroupChangesSummary {
   files: GroupAggregatedFile[];
 }
 
-function inferFileStatus(file: ParsedDiffFile, rawStatus?: string): "M" | "A" | "D" {
-  const s = (rawStatus ?? "").trim().toUpperCase();
-  if (s.startsWith("A") || s === "?") return "A";
-  if (s.startsWith("D")) return "D";
+function inferFileStatus(file: ChangeFile): ChangeStatus {
+  if (file.status) return file.status;
   const bodyLines = file.lines.filter((l) => l.kind !== "meta");
   if (file.deletions === 0 && file.additions > 0 && bodyLines.every((l) => l.kind === "add")) {
     return "A";
@@ -84,7 +88,27 @@ export function buildWorkerDiffSnapshot(
   botName: string,
   payload: GroupWorkerDiffPayload
 ): GroupWorkerDiffSnapshot {
-  const parsedFiles = payload.diff ? parseUnifiedDiff(payload.diff) : [];
+  // The patch is size-limited. Keep Git's file list even for binary or omitted hunks.
+  const parsedFiles: ChangeFile[] = payload.diff ? parseUnifiedDiff(payload.diff) : [];
+  const byPath = new Map(parsedFiles.map(file => [file.path, file]));
+  for (const meta of payload.files ?? []) {
+    if (!meta.path) continue;
+    const file: ChangeFile = byPath.get(meta.path) ?? { path: meta.path, lines: [], additions: 0, deletions: 0 };
+    if (!byPath.has(meta.path)) {
+      parsedFiles.push(file);
+      byPath.set(meta.path, file);
+    }
+    if (meta.conflict) file.status = "!";
+    else if (meta.status?.trim()) {
+      const status = gitStatusLabel(meta.status);
+      file.status = status === "U" ? "?" : status;
+    }
+    if (meta.truncated || (meta.additions ?? 0) > file.additions || (meta.deletions ?? 0) > file.deletions) {
+      file.incomplete = true;
+      file.additions = Math.max(file.additions, meta.additions ?? 0);
+      file.deletions = Math.max(file.deletions, meta.deletions ?? 0);
+    }
+  }
   let additions = 0;
   let deletions = 0;
   if (parsedFiles.length > 0) {
@@ -159,6 +183,10 @@ export function aggregateGroupChanges(
       };
       const existing = byPath.get(file.path);
       if (existing) {
+        // Different sandboxes can add and remove the same path.
+        if (existing.status !== inferFileStatus(file)) {
+          existing.status = file.status === "!" || existing.status === "!" ? "!" : "M";
+        }
         existing.touches.push(touch);
         existing.totalAdditions += file.additions;
         existing.totalDeletions += file.deletions;

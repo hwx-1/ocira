@@ -2,7 +2,9 @@ import { directoryIdentity } from "./package-identity.js";
 import { unpackPluginZip } from "./plugin-archive.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { isLexicalPathWithinRoot, qualifyPluginId, type PluginPackageOrigin, type PluginSourceRef } from "@myagent/protocol-sdk/plugin-kernel";
 
 /**
@@ -98,6 +100,22 @@ export function publishPluginDirectory(staged: string, target: string): void {
   }
 }
 
+function resolveLocalSourcePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("导入来源不能为空");
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      throw new Error(`无效的本地文件链接: ${trimmed}`);
+    }
+  }
+  if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
 /**
  * 导入用户显式选择的本地包。zip 复制/解压到受管目录；folder 只读取原目录，
  * 不复制、不执行脚本，卸载时由调用方保证 managed=false 不删除源文件夹。
@@ -107,7 +125,7 @@ export function importLocalPlugin(options: {
   sourcePath: string;
   sourceType: "folder" | "zip";
 }): ImportedPluginPackage {
-  const source = path.resolve(options.sourcePath);
+  const source = resolveLocalSourcePath(options.sourcePath);
   if (!fs.existsSync(source)) throw new Error(`导入来源不存在: ${source}`);
   if (options.sourceType === "folder") {
     if (!fs.statSync(source).isDirectory()) throw new Error("folder 导入需要目录");

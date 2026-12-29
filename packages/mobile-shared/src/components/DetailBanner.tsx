@@ -9,6 +9,10 @@ export function DetailBanner({ art, title, detail, dark = false }: {
   art: Spot; title: string; detail: string; dark?: boolean;
 }) {
   const { theme } = useTheme();
+  if (theme.monochrome) return <View style={{ gap: 5, paddingVertical: 8 }}>
+    <Text accessibilityRole="header" style={[typeScale.title, { color: theme.text }]}>{title}</Text>
+    <Text style={[typeScale.callout, { color: theme.textSecondary }]}>{detail}</Text>
+  </View>;
   return <Appear offset={8} style={[styles.wrap, { backgroundColor: dark ? theme.terminalHeader : theme.accentSoft }]}>
     <View style={styles.copy}>
       <Text accessibilityRole="header" style={[typeScale.headline, { color: dark ? theme.terminalText : theme.text }]}>{title}</Text>

@@ -22,12 +22,38 @@
 
 表中的路径相对于 `orchestrator/`。调度器通过回调执行节点，每次节点结束后重新读取依赖图。新增的复验节点通过 `recoveredBy` 接管原验证节点的下游依赖。
 
+## 桌面工作流
+
+桌面在发起和追问时传入 `autoWorkflow`。守护进程按轮次保存该意图，`intent/turn-intent.ts` 根据本轮原始请求决定是否需要拆解。简单问答沿用单次执行，显式委派沿用子 Agent 协作。需要拆解时，模型生成步骤、指令和直接依赖。引擎先校验结构和权限，再发出 `dag.plan_created`。桌面按此事件绘制流程图，不从操作日志猜测步骤。
+
+| 操作 | 执行边界 |
+| --- | --- |
+| 修改步骤 | `transport/tasks/task-workflow.ts` 校验本机身份、活动轮次、执行尝试和指令版本。`orchestrator/workflow/revisions.ts` 立即更新待执行步骤，运行中则等到模型或工具调用边界。已开始的工具继续执行。 |
+| 暂停和恢复 | `orchestrator/workflow/control.ts` 管理版本号和暂停状态。全部执行者停下后，`transport/tasks/task-lifecycle.ts` 归还并发名额与防休眠引用，恢复时重新排队。 |
+| 处理失败 | `scheduler.ts` 继续运行独立分支。建议只返回待审阅的文字。重试沿用原步骤和写入范围，旧凭据仅用于追溯。结束重试会跳过依赖未满足的步骤。 |
+| 回放和切换轮次 | 桌面 `apps/desktop/src/lib/workflow-state.ts` 按同一规则处理实时事件和 SQLite 回放。历史轮次只读，已落库的执行标识不能授权新的操作。 |
+
+用 `src/transport/task-workflow-stdio.test.ts` 验证从本机 RPC 到模型适配、调度和事件回放的完整路径。测试在临时目录启动引擎，模型响应由本地 HTTP 服务提供。设置 `OCIRA_TEST_SIDECAR` 可以复测打包后的引擎。
+
 ## 群聊总控
 
-- `transport/rpc/group-send.ts` 先按 `requestId` 去重。`system/group-plan.ts` 区分讨论、开工与进度查询。有总控的群收到 `@所有人` 开工指令时，首轮只请求总控，多选成员限定可分工范围。
-- `transport/runtime/group-coordinator.ts` 负责校验完整计划、派发、暂停和验收。`db/groups/plans.ts` 持久化步骤与依赖。执行授权只在当前进程中有效，重启后由本机用户发送“继续”恢复。
-- `system/task-settlement.ts` 记录交付。下游读取上游提交，`sandbox/git-worktree.ts` 只合并互相独立的前置提交。验收按执行尝试和提交号关联 `worktree.committed` 事件，使用 Git 变更统计判断代码交付。CLI 的内部命令不一定进入引擎工具日志。
-- 入口测试见 `transport/group-coordinator.test.ts`、`transport/runtime/group-reply-draft.test.ts` 和 `sandbox/git-worktree-settlement.test.ts`。
+群聊中的一个对话对应一条独立的计划执行链。计划用群 ID、对话 ID 和首条需求消息 ID 标识，版本号随状态转换递增。
+
+| 环节 | 负责模块 | 约束 |
+| --- | --- | --- |
+| 识别指令 | `protocol-sdk/src/group-command.ts`、`transport/rpc/group-send.ts` | 桌面端和引擎共享指令语义。按 `requestId` 去重，执行授权以引擎核对的本机身份和设置为准。 |
+| 选择下一步 | `group-plan/continuation.ts`、`group-plan/state.ts` | 区分新目标、恢复、重试、重新验收、返工、等待决定和检查记录。已完成的计划不能重新开工。 |
+| 分工 | `transport/runtime/group-coordinator.ts`、`group-planning.ts`、`system/group-plan.ts` | 需要新分工时才询问总控。成员、文件交付、依赖图必须整体验证通过。 |
+| 复用交付 | `group-plan/review.ts`、`group-plan/schedule.ts`、`db/groups/plan-deliveries.ts` | 验收项只引用原计划的步骤 ID。按原负责人合并修复，复测依赖本轮修复的全部分支。仅缺验证时直接复测。 |
+| 成员占用和中途调整 | `db/workers/workers.ts`、`transport/runtime/group-dispatch.ts` | 调度直接查询存活任务。同群的不同对话可以并行派发，计划之间共用同一个成员时依次执行。补充指令只进入对应对话，等待输入的任务仍占用成员。 |
+| 派发与验收 | `transport/runtime/group-plan-runner.ts`、`db/groups/plans.ts` | 触发执行前检查授权，创建任务时核对计划版本。验收回复、结论、任务板变化与通知在同一事务中落库，提交后才广播。 |
+| 恢复与显示 | `db/schema/group-plan-history.ts`、`transport/rpc/groups.ts`、`apps/desktop/src/lib/group-stream-store.ts` | 旧记录升级时只接受原总控对对应验收消息的回复。客户端按计划来源和版本合并快照，延迟返回的历史不能覆盖实时进度。 |
+
+“开始”和“继续”都能接续已明确的验收项。未通过验收时，`protocol-sdk/src/group-plan.ts` 解析末行的 `REVIEW: BLOCKED` 及结构化指令。`work` 指向需要修复或复测的原步骤，`decide` 要求用户给出具体选择，`plan` 触发一次受约束的重新分工。旧版纯文本结论只在写入或升级时经 `group-plan/legacy-review.ts` 归类。恢复时直接读取计划记录。群消息仅展示正文，执行授权只保留在当前进程内。进度查询直接汇总任务板，客户端使用查询时的结构化快照，展开步骤无需重新询问总控。
+
+下游按执行尝试和提交号读取 `worktree.committed` 事件。`sandbox/git-worktree.ts` 合并互相独立的前置提交。新版分析和验证步骤在提交前检查 Git 基线和待提交内容，不能交付文件改动。旧版允许验证步骤交付修正，迁移保留当时已绑定且完成的执行尝试所用的交付规则。旧计划的新执行尝试同样遵守新版规则。重启会暂停未完成的计划，保留交付和未解决事项，收到本机指令后才能继续。
+
+状态、迁移、并发和真实引擎回归分别见 `group-plan/state.test.ts`、`db/groups/plan-lifecycle.test.ts`、`transport/group-coordinator.test.ts` 和 `transport/group-plan-stdio.test.ts`。最后一项测试使用本地模型替身及真实 Git 工作树，操作区检查见 `scripts/diagnostics/desktop-group-composer-ui.mjs`。
 
 ## 插件进程与宿主调用
 

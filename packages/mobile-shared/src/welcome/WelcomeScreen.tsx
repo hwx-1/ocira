@@ -17,7 +17,7 @@ export function WelcomeScreen({ time, reduced, onReady }: {
   const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const width = Math.max(1, Math.min(460, viewportWidth - 52 - insets.left - insets.right, viewportHeight - 52));
-  const colors = theme.mode === "dark" ? BRUSH_DARK : BRUSH_LIGHT;
+  const colors = theme.monochrome ? [theme.text, theme.textSecondary] : theme.mode === "dark" ? BRUSH_DARK : BRUSH_LIGHT;
 
   const offset = (length: number, start: number, duration: number) => time.interpolate({
     inputRange: [start, start + duration],

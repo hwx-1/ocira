@@ -50,6 +50,17 @@ describe("插件来源智能识别（URL / 包名 / 本地路径）", () => {
       ref: "main",
       subpath: "packages/demo-plugin"
     });
+    expect(parseGitHubInput("https://github.com/anthropics/skills/blob/main/skills/brand-guidelines/SKILL.md")).toEqual({
+      owner: "anthropics",
+      repo: "skills",
+      ref: "main",
+      subpath: "skills/brand-guidelines"
+    });
+    expect(parseGitHubInput("https://github.com/org/demo/blob/main/plugin.json")).toEqual({
+      owner: "org",
+      repo: "demo",
+      ref: "main"
+    });
     expect(parseGitHubInput("github:owner/repo#v1.2.0")).toEqual({
       owner: "owner",
       repo: "repo",

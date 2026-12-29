@@ -1,3 +1,4 @@
+import { planSnapshot } from "../../group-plan/state.js";
 import { RemotePolicy } from "../../system/remote-policy.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -85,7 +86,7 @@ export class GroupRpc {
   }
 
   readonly routes: RpcRoutes = {
-    "group.create": ({ params, reply }) => {
+    "group.create": ({ params, reply, remote }) => {
       const name = String(params.name || "").trim();
       if (!name) throw new Error("群聊名称不能为空");
       const projectPaths = this.normalizeGroupProjects(params);
@@ -102,6 +103,7 @@ export class GroupRpc {
       }
       if (lead != null) daemonDb.setGroupCoordinator(groupId, lead);
       this.services.events.emit({ type: "group.updated", groupId });
+      if (remote) return reply({ id: groupId });
       reply(this.groupView(daemonDb.getGroup(groupId)!));
     },
     "group.rename": ({ params, reply }) => {
@@ -133,14 +135,16 @@ export class GroupRpc {
       if (ok) this.services.events.emit({ type: "group.updated", groupId });
       reply({ deleted: ok });
     },
-    "group.list": ({ remote, reply }) => {
-      if (remote) return reply(new RemotePolicy().groups.list());
+    "group.list": ({ params, remote, reply }) => {
+      if (remote) return reply(new RemotePolicy().groups.list(params?.overview === true));
       reply(daemonDb.listGroups().map((g) => this.groupView(g)));
     },
-    "group.thread.list": ({ params, reply }) => {
+    "group.thread.list": ({ params, reply, remote }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
-      reply(daemonDb.listGroupThreads(groupId));
+      const threads = daemonDb.listGroupThreads(groupId);
+      // Desktop previews may include non-public task text.
+      reply(remote ? threads.map(({ id, title, isDefault, updatedAt }) => ({ id, title, isDefault, updatedAt })) : threads);
     },
     "group.thread.create": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
@@ -223,10 +227,16 @@ export class GroupRpc {
     "group.messages": ({ params, reply, notify, remote, clientOwner }) => {
       const groupId = String(params.groupId || "");
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
-      const threadId = daemonDb.resolveGroupThreadId(groupId, remote ? undefined : (typeof params.threadId === "string" ? params.threadId : undefined));
+      const threadId = daemonDb.resolveGroupThreadId(groupId, typeof params.threadId === "string" ? params.threadId : undefined);
       const limit = Number(params.limit || 300);
       const messages = daemonDb.getGroupMessages(groupId, remote ? Math.max(1, Math.min(300, limit || 200)) : limit, { owner: clientOwner() }, threadId);
-      if (remote) return reply({ groupId, messages: new RemotePolicy().groups.messages(groupId, messages) });
+      if (remote) {
+        const access = new RemotePolicy().groups;
+        const plan = access.canManage ? daemonDb.currentGroupPlan(groupId, threadId) : undefined;
+        return reply({ groupId, messages: access.messages(groupId, messages),
+          ...(access.canManage && { threadId, planState: plan?.state ?? null,
+            steps: plan ? access.planSteps(groupId, plan.sourceId) : [] }) });
+      }
       // Older engines saved SDK payloads and raw thinking. Sanitize replay
       // without mutating the database or projecting unrelated task failures.
       for (const m of messages) {
@@ -241,7 +251,8 @@ export class GroupRpc {
         }
       }
       if (!remote && params.includeActiveReplies === true) this.services.discussion.replayActive(groupId, notify, threadId);
-      reply({ groupId, threadId, messages });
+      const plan = daemonDb.currentGroupPlan(groupId, threadId);
+      reply({ groupId, threadId, messages, ...(plan && { plan: planSnapshot(plan) }) });
     },
     "group.botChat.open": ({ params, reply }) => {
       const groupId = String(params.groupId || "");
@@ -267,7 +278,8 @@ export class GroupRpc {
             !["running", "queued", "waiting_input"].includes(task.status)))) {
           return { botId, taskId: null, status: last.failed ? "failed" : "completed", updatedAt: last.updatedAt };
         }
-        return { botId, taskId: task?.id ?? null, status: this.groupMemberStateOf(task), updatedAt: task?.updatedAt ?? 0 };
+        return { botId, taskId: task?.id ?? null, status: this.groupMemberStateOf(task), updatedAt: task?.updatedAt ?? 0,
+          ...((!remote || policy?.groups.canManage) && task?.groupThreadId && { threadId: task.groupThreadId }) };
       });
       reply(members);
     }

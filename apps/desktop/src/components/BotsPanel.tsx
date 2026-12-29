@@ -1,3 +1,5 @@
+import { useConfirmAction } from "./ConfirmAction";
+import { ChoiceCheck, ChoiceField } from "./Controls";
 import React from "react";
 import { TeamDialog, TeamPopover } from "./TeamNavigation";
 import { BotMcpSettings } from "./BotMcpSettings";
@@ -281,6 +283,7 @@ export function BotsPanel({
   const dialogRef = useDialogFocus({ onClose: () => { if (!busy) onClose(); }, initialFocus: ".team-bar h2" });
   const [secret, setSecret] = React.useState<{ automationId: string; url: string; key: string } | null>(null);
 
+  const confirmAction = useConfirmAction(selectedId);
   const selected = bots.find((b) => b.id === selectedId) ?? null;
   // Drafts stay in this dialog, including when a failed save is followed by a Bot switch.
   const [drafts, setDrafts] = React.useState<Record<string, FileEdits>>({});
@@ -543,7 +546,7 @@ export function BotsPanel({
                     <div className="mt-3 flex items-center gap-2 text-xs text-amber">
                       <span>{t(issue)}</span>
                       {issue === "unbound" && <button className={BTN} onClick={async () => {
-                        if (!window.confirm(t("bindConfirm", { name: selected.name }))) return;
+                        if (!await confirmAction({ title: t("bind"), description: t("bindConfirm", { name: selected.name }), confirmLabel: t("bind"), tone: "primary" })) return;
                         try { await collab.bindBotAccount(selected.id); }
                         catch (err) { setError(messageOf(err)); }
                       }}>{t("bind")}</button>}
@@ -641,7 +644,7 @@ export function BotsPanel({
                             } catch (err) { setError(messageOf(err)); }
                           } : undefined}
                           onRotate={automation.triggerType === "webhook" ? async () => {
-                            if (!window.confirm(t("rotateConfirm"))) return;
+                            if (!await confirmAction({ title: t("rotateWebhook"), description: t("rotateConfirm"), confirmLabel: en ? "Rotate" : "轮换", tone: "danger" })) return;
                             try {
                               const result = await collab.rotateWebhook(automation.id);
                               setSecret({ automationId: automation.id, url: result.webhookUrl, key: result.signingKey });
@@ -662,7 +665,7 @@ export function BotsPanel({
                             } catch (err) { setError(messageOf(err)); }
                           }}
                           onDelete={async () => {
-                            if (!window.confirm(t("deleteAutomationConfirm", { name: automation.name }))) return;
+                            if (!await confirmAction({ title: en ? "Delete automation?" : "删除自动化？", description: t("deleteAutomationConfirm", { name: automation.name }), confirmLabel: t("delete"), tone: "danger" })) return;
                             try { await collab.deleteAutomation(automation.id); }
                             catch (err) { setError(messageOf(err)); }
                           }}
@@ -981,14 +984,16 @@ export function BotHome({
                     aria-label={isEn ? "Topic name" : "主题文件名"}
                     placeholder={isEn ? "Topic slug, e.g. release-checklist" : "主题文件名（如 release-checklist）"}
                     value={newTopicName} onChange={e => setNewTopicName(e.target.value)} />
-                ) : <select aria-label={isEn ? "Topic memory" : "主题记忆"} className="oc-field min-w-0 flex-1 font-code"
-                  value={activeTopic ?? ""} disabled={!topics.length} onChange={e => {
-                    const next = topics.find(topic => topic.topic === e.target.value);
+                ) : <ChoiceField aria-label={isEn ? "Topic memory" : "主题记忆"} className="oc-field min-w-0 flex-1 font-code"
+                  value={activeTopic ?? ""} disabled={!topics.length}
+                  options={[
+                    ...(!activeTopic ? [["", isEn ? "Select a topic" : "选择主题", true] as const] : []),
+                    ...topics.map(topic => [topic.topic, `memory/${topic.topic}.md`] as const)
+                  ]}
+                  onChange={choiceValue => {
+                    const next = topics.find(topic => topic.topic === choiceValue);
                     if (next) openTopic(next);
-                  }}>
-                  {!activeTopic && <option value="" disabled>{isEn ? "Select a topic" : "选择主题"}</option>}
-                  {topics.map(topic => <option key={topic.topic} value={topic.topic}>memory/{topic.topic}.md</option>)}
-                </select>}
+                  }} />}
                 <button type="button" className={BTN} disabled={activeTopic === "__new__"} onClick={startNewTopic}>
                   <Plus size={13} />{isEn ? "New topic" : "新建主题"}
                 </button>
@@ -1161,7 +1166,9 @@ export function BotHome({
             </TeamPopover>
           <label className="min-w-0 flex-1"><span className={LABEL}>{t("name")}</span><input className={INPUT} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
           </div>
-          <label className="min-w-0"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={draft.projectPath} onChange={(e) => setDraft({ ...draft, projectPath: e.target.value })}><option value="">{t("selectLater")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
+          <label className="min-w-0"><span className={LABEL}>{t("defaultProject")}</span><ChoiceField className={INPUT} value={draft.projectPath}
+            options={[["", t("selectLater")], ...projects.map(p => [p.path, p.name] as const)]}
+            onChange={choiceValue => setDraft({ ...draft, projectPath: choiceValue })} /></label>
         </div>
         <div className="team-model-fields">
           <span className="text-[13px] font-medium">{t("model")}</span>
@@ -1426,16 +1433,20 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
         </fieldset>
         <div className="grid grid-cols-2 gap-3">
           <label className="col-span-2"><span className={LABEL}>{t("automationDestination")}</span>
-            <select className={INPUT} disabled={useChecks} value={groupId} onChange={(event) => setGroupId(event.target.value)}>
-              <option value="">{t("botChatDestination")}</option>
-              {groupId && !group && <option value={groupId}>{t("missingGroup")}</option>}
-              {eligibleGroups.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-            </select>
+            <ChoiceField className={INPUT} disabled={useChecks} value={groupId}
+              options={[
+                ["", t("botChatDestination")],
+                ...(groupId && !group ? [[groupId, t("missingGroup")] as const] : []),
+                ...eligibleGroups.map(entry => [entry.id, entry.name] as const)
+              ]}
+              onChange={setGroupId} />
           </label>
           {groupId ? (
             <label className="col-span-2"><span className={LABEL}>{t("project")}</span><input className={INPUT} value={group?.projectPath ?? ""} readOnly /></label>
           ) : (
-            <label className="col-span-2"><span className={LABEL}>{t("project")}</span><select className={INPUT} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}><option value="">{t("useBotDefault")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
+            <label className="col-span-2"><span className={LABEL}>{t("project")}</span><ChoiceField className={INPUT} value={projectPath}
+              options={[["", t("useBotDefault")], ...projects.map(p => [p.path, p.name] as const)]}
+              onChange={setProjectPath} /></label>
           )}
         </div>
 
@@ -1450,11 +1461,11 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
         {triggerType === "webhook" && (
           <div className="space-y-3 rounded-lg bg-active/50 p-3">
             <label className="flex items-center gap-2 text-xs font-medium text-fg">
-              <input type="checkbox" checked={useChecks} disabled={!!target}
-                onChange={e => {
-                  setNative(e.target.checked);
+              <ChoiceCheck checked={useChecks} disabled={!!target}
+                onChange={isChecked => {
+                  setNative(isChecked);
                   setFilterError(null);
-                  if (!e.target.checked) return;
+                  if (!isChecked) return;
                   setEnabled(false);
                   setGroupId("");
                   setIsolation("worktree");
@@ -1508,7 +1519,7 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
                 <label className="block"><span className={LABEL}>{t("eventFilter")}</span><input className={INPUT} value={events} onChange={(e) => setEvents(e.target.value)} placeholder="issues, pull_request" /></label>
                 <label className="block"><span className={LABEL}>{t("fieldConditions")}</span><textarea className={`${INPUT} min-h-[92px] font-code text-xs`} value={rules} onChange={(e) => setRules(e.target.value)} /></label>
                 <p className="text-xs leading-5 text-fg-faint">{t("filterExample")}</p>
-                <label className="flex items-center gap-2 text-xs text-fg-muted"><input type="checkbox" checked={requireSignature} onChange={(e) => setRequireSignature(e.target.checked)} /> {t("requireSignature")}</label>
+                <label className="flex items-center gap-2 text-xs text-fg-muted"><ChoiceCheck checked={requireSignature} onChange={setRequireSignature} /> {t("requireSignature")}</label>
               </>
             )}
             {filterError && <p className="text-xs text-red">{filterError}</p>}
@@ -1516,8 +1527,11 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
         )}
 
         <div className="grid grid-cols-2 gap-3">
-          <label><span className={LABEL}>{t("executionIsolation")}</span><select className={INPUT} value={groupId ? "worktree" : isolation} disabled={Boolean(groupId) || useChecks} onChange={(e) => setIsolation(e.target.value as "worktree" | "local")}><option value="worktree">{t("worktreeRecommended")}</option><option value="local">{t("localExecution")}</option></select></label>
-          <label className="flex items-center gap-2 pt-5 text-xs text-fg-muted"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t("enableAfterSave")}</label>
+          <label><span className={LABEL}>{t("executionIsolation")}</span><ChoiceField className={INPUT} value={groupId ? "worktree" : isolation}
+            disabled={Boolean(groupId) || useChecks}
+            options={[["worktree", t("worktreeRecommended")], ["local", t("localExecution")]]}
+            onChange={choiceValue => setIsolation(choiceValue as "worktree" | "local")} /></label>
+          <label className="flex items-center gap-2 pt-5 text-xs text-fg-muted"><ChoiceCheck checked={enabled} onChange={setEnabled} /> {t("enableAfterSave")}</label>
         </div>
       </div>
       <div className="mt-4 flex justify-end gap-2">
@@ -1583,10 +1597,12 @@ export function RunHistory({ runs, automations = [], onOpenTask, onCancel, onRet
           <h3 className="text-xl!">{t("runs")} <small className="text-sm font-normal text-fg-muted">{runs.length}</small></h3>
           <p className="m-0 mt-1 text-xs text-fg-muted">{lang === "en" ? "Track progress, approvals and results." : "查看执行进度，处理审批和复核结果。"}</p>
         </div>
-        <select className="oc-field" aria-label={lang === "en" ? "Run status" : "运行状态"} value={filter} onChange={event => setFilter(event.target.value)}>
-          <option value="all">{lang === "en" ? "All statuses" : "全部状态"}</option>
-          {botRunBuckets.map(bucket => <option value={bucket} key={bucket}>{botBucketLabel(lang, bucket)}</option>)}
-        </select>
+        <ChoiceField className="oc-field" aria-label={lang === "en" ? "Run status" : "运行状态"} value={filter}
+          options={[
+            ["all", lang === "en" ? "All statuses" : "全部状态"],
+            ...botRunBuckets.map(bucket => [bucket, botBucketLabel(lang, bucket)] as const)
+          ]}
+          onChange={setFilter} />
       </div>
       {filter !== "all" && !runs.some(run => botRunBucket(run) === filter) && <p className="text-fg-muted">{t("noRuns")}</p>}
       {botRunBuckets.map(bucket => {

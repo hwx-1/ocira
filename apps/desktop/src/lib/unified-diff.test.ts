@@ -48,3 +48,15 @@ describe("unified-diff 解析与行级批注构造", () => {
     expect(prompt).toContain("这里应做空值兜底");
   });
 });
+
+it("decodes quoted Git paths without treating hunk content as file headers", () => {
+  const quoted = "src/\\346\\265\\213\\350\\257\\225.ts";
+  const files = parseUnifiedDiff([
+    'diff --git "a/' + quoted + '" "b/' + quoted + '"',
+    '--- "a/' + quoted + '"',
+    '+++ "b/' + quoted + '"',
+    "@@ -3 +3 @@",
+    "--- title", "+++ title"
+  ].join("\n"));
+  expect(files).toMatchObject([{ path: "src/测试.ts", additions: 1, deletions: 1 }]);
+});

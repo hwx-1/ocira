@@ -15,6 +15,7 @@ import { assertNoSecretInMemory } from "../memory/privacy.js";
 import { resolveBotDirectory } from "./bot-directory.js";
 
 export const MAX_MCP_SERVERS_PER_BOT = 16;
+export const MAX_USER_MCP_SERVERS = 64;
 
 function mcpFilePath(bot: Pick<BotRow, "id" | "directory">): string {
   const dir = resolveBotDirectory(bot);
@@ -116,7 +117,11 @@ function validateServerInput(input: SaveBotMcpServerInput): {
   return { name, transport, command, args, url: null, enabled, description };
 }
 
-function saveMcpServerToFile(file: string, input: SaveBotMcpServerInput): BotMcpServerConfig {
+function saveMcpServerToFile(
+  file: string,
+  input: SaveBotMcpServerInput,
+  maxServers = MAX_MCP_SERVERS_PER_BOT
+): BotMcpServerConfig {
   const list = readRawList(file);
   const validated = validateServerInput(input);
   const now = Date.now();
@@ -124,8 +129,12 @@ function saveMcpServerToFile(file: string, input: SaveBotMcpServerInput): BotMcp
     ? list.findIndex((item) => item.id === input.id)
     : list.findIndex((item) => item.name.toLowerCase() === validated.name.toLowerCase());
 
-  if (existingIdx === -1 && list.length >= MAX_MCP_SERVERS_PER_BOT) {
-    throw new Error(`单个 Bot 最多配置 ${MAX_MCP_SERVERS_PER_BOT} 个专属 MCP 工具`);
+  if (existingIdx === -1 && list.length >= maxServers) {
+    throw new Error(
+      maxServers === MAX_USER_MCP_SERVERS
+        ? `全局最多配置 ${maxServers} 个 MCP 服务`
+        : `单个 Bot 最多配置 ${maxServers} 个专属 MCP 工具`
+    );
   }
 
   const record: BotMcpServerConfig =
@@ -149,8 +158,12 @@ function saveMcpServerToFile(file: string, input: SaveBotMcpServerInput): BotMcp
   return record;
 }
 
-function filterRunnableMcpServers(list: BotMcpServerConfig[], botId: string): BotMcpServerConfig[] {
-  return list.slice(0, MAX_MCP_SERVERS_PER_BOT).flatMap(item => {
+function filterRunnableMcpServers(
+  list: BotMcpServerConfig[],
+  botId: string,
+  maxServers = MAX_MCP_SERVERS_PER_BOT
+): BotMcpServerConfig[] {
+  return list.slice(0, maxServers).flatMap(item => {
     if (item.enabled !== true || !["stdio", "http"].includes(item.transport) || !/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.id)) return [];
     try {
       const config = validateServerInput({ ...item, botId });
@@ -192,11 +205,20 @@ export function listUserMcpServers(): BotMcpServerConfig[] {
 }
 
 export function saveUserMcpServer(input: Omit<SaveBotMcpServerInput, "botId"> & { botId?: string }): BotMcpServerConfig {
-  return saveMcpServerToFile(userMcpFilePath(), { ...input, botId: input.botId ?? "" });
+  return saveMcpServerToFile(userMcpFilePath(), { ...input, botId: input.botId ?? "" }, MAX_USER_MCP_SERVERS);
+}
+
+export function deleteUserMcpServer(id: string): boolean {
+  const file = userMcpFilePath();
+  const list = readRawList(file);
+  const next = list.filter((item) => item.id !== id);
+  if (next.length === list.length) return false;
+  atomicWriteJson(file, next);
+  return true;
 }
 
 export function listRunnableUserMcpServers(): BotMcpServerConfig[] {
-  return filterRunnableMcpServers(listUserMcpServers(), "");
+  return filterRunnableMcpServers(listUserMcpServers(), "", MAX_USER_MCP_SERVERS);
 }
 
 export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): string {

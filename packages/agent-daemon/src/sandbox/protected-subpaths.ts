@@ -81,7 +81,7 @@ export function isPathInside(root: string, target: string): boolean {
 export function resolveGitDirPointer(gitPath: string): string | null {
   try {
     const stat = fs.lstatSync(gitPath);
-    if (!stat.isFile()) return null;
+    if (!stat.isFile() || stat.size > 4096) return null;
     const content = fs.readFileSync(gitPath, "utf8").trim();
     const match = /^gitdir:\s*(.+)$/m.exec(content);
     if (!match?.[1]) return null;
@@ -91,6 +91,11 @@ export function resolveGitDirPointer(gitPath: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Only a direct child of the engine-created workspaces directory qualifies. */
+export function isManagedWorkspace(engineHome: string, root: string): boolean {
+  return path.dirname(root) === path.join(engineHome, "workspaces");
 }
 
 export interface ProtectedSubpathsResult {

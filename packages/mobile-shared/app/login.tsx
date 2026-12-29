@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, AppState, Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useSheetExit } from "@/navigation/useSheetExit";
 import { openBrowserAsync } from "expo-web-browser";
 import { Globe } from "lucide-react-native";
 import { GitHubIcon, GoogleIcon } from "@/components/BrandIcons";
@@ -82,6 +83,8 @@ export default function LoginScreen() {
   const locked = useRef(false);
   const [serverUrl, setServerUrl] = useState(() => api.getServerUrl());
   const [serverDraft, setServerDraft] = useState("");
+  const [provider, setProvider] = useState<OAuthProvider>();
+  const [expired, setExpired] = useState(false);
   const [providers, setProviders] = useState<OAuthProvider[]>([]);
   const activeChannel: Channel = panel === "phone" ? "phone" : panel === "email" ? "email" : channel;
   const cooldown = useCooldown(
@@ -113,7 +116,11 @@ export default function LoginScreen() {
       await task();
     } catch (err) {
       const message = err instanceof Error ? err.message : "操作失败，请重试";
-      if (message !== "已取消授权") setError(message);
+      if (theme.monochrome && action === "verify" && /过期|失效|expired/i.test(message)) {
+        Keyboard.dismiss();
+        setExpired(true);
+        setCode("");
+      } else if (message !== "已取消授权") setError(message);
     } finally {
       locked.current = false;
       setPending(null);
@@ -128,6 +135,7 @@ export default function LoginScreen() {
     else if (nextChannel) setChannel(nextChannel);
     setCode("");
     setError(null);
+    setExpired(false);
     setPanel(next);
     setVisible(true);
   };
@@ -138,6 +146,8 @@ export default function LoginScreen() {
     setError(null);
     setCode("");
   };
+
+  const oauthExit = useSheetExit(() => setProvider(undefined));
 
   const requestEmailCode = () => {
     const target = loginEmail(email);
@@ -270,11 +280,11 @@ export default function LoginScreen() {
           <View style={styles.consent}>
             <Text style={[styles.legal, { color: theme.textSecondary }]}>继续即表示同意</Text>
             <PressableScale accessibilityRole="link" disabled={busy} onPress={() => showPolicy("terms")} style={styles.link}>
-              <Text style={[styles.legal, { color: theme.accent, fontWeight: "600" }]}>服务条款</Text>
+              <Text style={[styles.legal, { color: theme.accent, fontWeight: "600" }, theme.monochrome && styles.legalLink]}>服务条款</Text>
             </PressableScale>
             <Text style={[styles.legal, { color: theme.textSecondary }]}>和</Text>
             <PressableScale accessibilityRole="link" disabled={busy} onPress={() => showPolicy("privacy")} style={styles.link}>
-              <Text style={[styles.legal, { color: theme.accent, fontWeight: "600" }]}>隐私政策</Text>
+              <Text style={[styles.legal, { color: theme.accent, fontWeight: "600" }, theme.monochrome && styles.legalLink]}>隐私政策</Text>
             </PressableScale>
           </View>
         </View>
@@ -309,7 +319,7 @@ export default function LoginScreen() {
                     accessibilityLabel={`使用 ${name} 登录`}
                     accessibilityState={{ busy: pending === id, disabled: busy }}
                     disabled={busy}
-                    onPress={() => void run(id, () => loginWithProvider(id))}
+                    onPress={() => theme.monochrome ? setProvider(id) : void run(id, () => loginWithProvider(id))}
                     containerStyle={styles.providerContainer}
                     style={[
                       styles.provider,
@@ -335,10 +345,21 @@ export default function LoginScreen() {
         </View>
       </LoginLanding>
 
-      <Sheet art={panel === "code" ? "key" : panel === "server" ? "privacy" : panel === "phone" ? "phone" : "mail"} visible={visible} dismissible={!busy} onClose={() => { if (!locked.current) close(); }} title={title}>
+      <Sheet art="privacy" centered title="继续登录 Ocira？" visible={!!provider} onClose={() => setProvider(undefined)} onDismiss={oauthExit.onDismiss}>
+        <ScrollView contentContainerStyle={styles.sheet}>
+          <Text style={[styles.detail, { color: theme.textSecondary }]}>将在系统浏览器中打开 {configured.find(item => item.id === provider)?.name} 授权页面。完成后会返回 Ocira。</Text>
+          <Button label="继续" onPress={() => { if (provider) oauthExit.leave(() => void run(provider, () => loginWithProvider(provider))); }} />
+          <Button label="取消" variant="ghost" onPress={() => setProvider(undefined)} />
+        </ScrollView>
+      </Sheet>
+      <Sheet centered={expired} art={panel === "code" ? "key" : panel === "server" ? "privacy" : panel === "phone" ? "phone" : "mail"} visible={visible} dismissible={!busy} onClose={() => { if (!locked.current) close(); }} title={expired ? "验证码已失效" : title}>
         <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={styles.sheet}>
           <Appear key={`${panel}-${channel}`} offset={4} style={styles.step}>
-            {panel === "code" ? (
+            {expired ? <>
+              <Text style={[styles.detail, { color: theme.textSecondary }]}>请重新获取验证码，再完成登录。</Text>
+              <Button label={cooldown > 0 ? cooldown + " 秒后重发" : "重新获取验证码"} disabled={cooldown > 0 || busy} onPress={() => { setExpired(false); requestActiveCode(); }} />
+              <Button label="更换账号" variant="ghost" onPress={() => open(channel)} />
+            </> : panel === "code" ? (
               <>
                 <Text accessibilityLiveRegion="polite" style={[styles.detail, { color: theme.textSecondary }]}>
                   验证码已发至 {codeTargetDisplay}
@@ -517,6 +538,7 @@ const styles = StyleSheet.create({
   serverUrl: { ...typeScale.footnote, flexShrink: 1 },
   consent: { flexDirection: "row", justifyContent: "center", flexWrap: "wrap", alignItems: "center" },
   link: { minHeight: 44, paddingHorizontal: spacing.xs, justifyContent: "center" },
+  legalLink: { textDecorationLine: "underline" },
   legal: { ...typeScale.caption, fontWeight: "400" },
   sheet: { paddingHorizontal: spacing.l, paddingVertical: spacing.m, alignItems: "center" },
   step: { width: "100%", maxWidth: 460, gap: spacing.l },

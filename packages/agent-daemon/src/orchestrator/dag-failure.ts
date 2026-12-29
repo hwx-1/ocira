@@ -1,10 +1,19 @@
 import { BUILTIN_SYSTEM_TOOL_NAMES, type DagFailure } from "@myagent/protocol-sdk";
 
 import type { RuntimeDagNode } from "./workflow/contracts.js";
+import { describeNodeOutputProblem, type NodeOutputProblem } from "./output-guards.js";
+
+const publicFailures = new Set([
+  ...(["empty", "intro-only", "step-limit", "length", "content-filter", "interrupted"] as NodeOutputProblem[])
+    .map(describeNodeOutputProblem),
+  "仍有未成功完成的下发任务", "任务已取消"
+]);
 
 // Return fixed descriptions so that structured failures never echo upstream payloads.
 export function summarizeDagError(err: unknown): string {
   const text = String(err).slice(0, 8000);
+  if (publicFailures.has(text)) return text;
+  if (/\b404\b|\bENOENT\b/.test(text)) return "未找到请求的地址或文件，请核对路径与配置";
   if (/NoSuchToolError|unavailable tool/i.test(text)) {
     const requested = /unavailable tool ['"]([^'"]+)['"]/i.exec(text)?.[1];
     const known = BUILTIN_SYSTEM_TOOL_NAMES.some(name => name === requested || name.replaceAll(".", "_") === requested);

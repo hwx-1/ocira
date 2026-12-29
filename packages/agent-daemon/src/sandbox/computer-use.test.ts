@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { COMPUTER_TOOL_NAMES, DEFAULT_ENGINE_SETTINGS, expandExpertCapabilities, type ComputerActionType } from "@myagent/protocol-sdk";
-import { createComputerUseTools, type ComputerActivityEvent } from "./computer-use.js";
-import { activateMacApp, macCursor, macTarget, sendMacInput, parseMacKeys } from "./computer-macos.js";
+import { createComputerUseTools, detectComputerPermissions, testComputerScreenshot, type ComputerActivityEvent } from "./computer-use.js";
+import { activateMacApp, macCursor, macScreenRecording, macTarget, sendMacInput, parseMacKeys } from "./computer-macos.js";
 import { analyzeImages } from "../model-pool/vision.js";
 import { engineSettings } from "../system/settings.js";
 import { sanitizeModelToolNames } from "../model-pool/tool-names.js";
@@ -14,7 +14,8 @@ import { decideApproval } from "./policy.js";
 
 vi.mock("./computer-macos.js", async importOriginal => ({
   ...await importOriginal<typeof import("./computer-macos.js")>(),
-  macTarget: vi.fn(), activateMacApp: vi.fn(), sendMacInput: vi.fn(), macCursor: vi.fn()
+  macTarget: vi.fn(), activateMacApp: vi.fn(), sendMacInput: vi.fn(), macCursor: vi.fn(),
+  macScreenRecording: vi.fn(), macAccessibility: vi.fn(() => true)
 }));
 vi.mock("../model-pool/vision.js", () => ({ analyzeImages: vi.fn() }));
 vi.mock("node:child_process", async importOriginal => ({
@@ -44,8 +45,9 @@ const events: ComputerActivityEvent[] = [];
 let controller: AbortController;
 let settings = structuredClone(DEFAULT_ENGINE_SETTINGS);
 const grant = { approved: true, humanReviewed: true } as const;
-function build() {
-  return createComputerUseTools("task", approval, controller.signal, model, event => events.push(event));
+function build(trustedLocal = () => true) {
+  return createComputerUseTools("task", approval, controller.signal, model, event => events.push(event),
+    { live: () => true, trustedLocal });
 }
 const invoke = (name: ComputerActionType, args: object = {}) => build()[name].execute!(args, call);
 
@@ -57,6 +59,7 @@ beforeEach(() => {
   settings.computerUse = { enabled: true, allowAnyApp: false, allowedApps: [app.bundleId], screenshotMaxEdge: 1280 };
   vi.spyOn(engineSettings, "get").mockImplementation(() => settings);
   vi.mocked(macTarget).mockReturnValue(app);
+  vi.mocked(macScreenRecording).mockReturnValue(true);
   vi.mocked(macCursor).mockReturnValue({ x: 101, y: 200 });
   vi.mocked(activateMacApp).mockReturnValue(app);
   approval.mockResolvedValue(grant);
@@ -87,7 +90,13 @@ test("one catalog covers general, precise expert, selector and compact routing w
   expect(approval).not.toHaveBeenCalled();
 });
 
-test("all commands require an independent high-risk local decision, and return the observed results", async () => {
+test.each(["manual", "local-auto", "never"] as const)("all commands respect the local approval preset: %s", async policy => {
+  const auto = policy !== "manual";
+  if (auto) {
+    settings.sandbox.mode = "full-access";
+    settings.approval.policy = policy;
+    approval.mockResolvedValue({ approved: true, autoLocal: true });
+  }
   const point = { x: 200, y: 110 };
   const cases = {
     "computer.apps": {}, "computer.activate": { bundleId: app.bundleId }, "computer.screenshot": {},
@@ -101,11 +110,11 @@ test("all commands require an independent high-risk local decision, and return t
     const result = await invoke(name, cases[name]);
     expect(result).not.toHaveProperty("error");
     expect(approval).toHaveBeenLastCalledWith(expect.objectContaining({
-      taskId: "task", actionType: name, riskLevel: "high", desktopOnly: true, requireHuman: true,
+      taskId: "task", actionType: name, riskLevel: "high", desktopOnly: true, requireHuman: !auto,
       payload: expect.objectContaining(cases[name])
     }));
     expect(events.filter(e => e.actionType === name).map(e => e.status)).toEqual(
-      name === "computer.screenshot" ? ["awaiting_approval", "running", "running", "completed"] : ["awaiting_approval", "running", "completed"]
+      [...(auto ? [] : ["awaiting_approval"]), "running", ...(name === "computer.screenshot" ? ["running"] : []), "completed"]
     );
     if (name === "computer.apps") expect(JSON.stringify(result)).not.toMatch(/other|private|path/);
     if (name === "computer.screenshot") {
@@ -124,6 +133,53 @@ test("all commands require an independent high-risk local decision, and return t
   expect(sendMacInput).toHaveBeenCalledWith(app, { kind: "keys", code: 35, flags: (1 << 20) | (1 << 17) });
   expect(JSON.stringify(events)).not.toMatch(/秘密|cmd\+shift/);
   expect(events.filter(e => e.screenshotDataUrl)).toHaveLength(1);
+});
+
+test("only a live trusted local call may consume an automatic decision", async () => {
+  settings.sandbox.mode = "full-access";
+  settings.approval.policy = "local-auto";
+  approval.mockResolvedValue({ approved: true, autoLocal: true });
+  const input = { text: "private" };
+  expect(await build(() => false)["computer.type"].execute!(input, call)).toHaveProperty("isError", true);
+  expect(approval).toHaveBeenLastCalledWith(expect.objectContaining({ requireHuman: true }));
+  approval.mockImplementationOnce(async () => {
+    settings.approval.policy = "always";
+    return { approved: true, autoLocal: true };
+  });
+  expect(await invoke("computer.type", input)).toHaveProperty("isError", true);
+  expect(await invoke("computer.type", input)).toHaveProperty("isError", true);
+  settings.approval.policy = "local-auto";
+  settings.computerUse.allowedApps = [];
+  expect(await invoke("computer.type", input)).toHaveProperty("isError", true);
+  expect(approval).toHaveBeenCalledTimes(3);
+  expect(sendMacInput).not.toHaveBeenCalled();
+});
+
+test("a revoked screen grant stops capture before a prompt, a preview or a model call", async () => {
+  vi.mocked(macScreenRecording).mockReturnValue(false);
+  expect(detectComputerPermissions().screenRecording).toMatchObject({ ok: false, reason: expect.stringContaining("重新授权") });
+  expect(() => testComputerScreenshot()).toThrow("重新授权");
+  expect(await invoke("computer.screenshot")).toMatchObject({ isError: true, error: expect.stringContaining("屏幕录制") });
+  expect(events).toEqual([expect.objectContaining({ status: "failed", failureCode: "screen_recording" })]);
+  expect(approval).not.toHaveBeenCalled();
+  expect(analyzeImages).not.toHaveBeenCalled();
+});
+
+test("focus drift after activation never redirects capture or typing, even with any-app access", async () => {
+  settings.sandbox.mode = "full-access";
+  settings.approval.policy = "never";
+  settings.computerUse.allowAnyApp = true;
+  approval.mockResolvedValue({ approved: true, autoLocal: true });
+  const tools = build();
+  await tools["computer.activate"].execute!({ bundleId: app.bundleId }, call);
+  vi.mocked(macTarget).mockReturnValue({ ...app, bundleId: "com.myagent.desktop", pid: 48 });
+  expect(await tools["computer.screenshot"].execute!({}, call)).toHaveProperty("isError", true);
+  expect(await tools["computer.type"].execute!({ text: "secret" }, call)).toHaveProperty("isError", true);
+  expect(events.slice(-2).map(e => e.failureCode)).toEqual(["target_changed", "target_changed"]);
+  expect(activateMacApp).toHaveBeenCalledTimes(1);
+  expect(analyzeImages).not.toHaveBeenCalled();
+  expect(sendMacInput).not.toHaveBeenCalled();
+  expect(JSON.stringify(events)).not.toContain("secret");
 });
 
 test("reading and scrolling use the pointer before the approval dialog moves it", async () => {
@@ -182,7 +238,7 @@ test("vision failure cleans up temporary files and never turns a failed observat
   expect(await invoke("computer.screenshot")).toEqual({ isError: true, error: "视觉模型不可用" });
   const image = vi.mocked(analyzeImages).mock.calls[0][0][0];
   expect(fs.existsSync(image.filePath)).toBe(false);
-  expect(events.at(-1)).toMatchObject({ status: "failed" });
+  expect(events.at(-1)).toMatchObject({ status: "failed", failureCode: "vision_failed" });
   expect(events.at(-1)).not.toHaveProperty("screenshotDataUrl");
 });
 

@@ -147,6 +147,11 @@ export function fitContextSources(params: {
         if (admitMemory(fitted.text, fitted.records)) {
           counts.contextMemoryBlocks += fitted.included;
           counts.contextMemoryOmitted -= fitted.included;
+          for (const { block, meta } of fitted.admitted) {
+            if (meta.length && block.onInjected) {
+              try { block.onInjected(meta); } catch { /* telemetry never fails a request */ }
+            }
+          }
         }
         break;
       }

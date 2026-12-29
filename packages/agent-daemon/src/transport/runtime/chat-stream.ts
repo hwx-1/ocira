@@ -8,11 +8,13 @@ import { createDocumentOutput } from "../../documents/document-tools.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../../system/generated-assets.js";
 import { continueTextStream, publicTextStream, replaceTextStep } from "../../model-pool/text-continuation.js";
 import { captureChatMemories } from "../../system/memory-auto.js";
+import { isMemoryToolRequest } from "../../memory/tools.js";
 import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
 import { chatPolicy, chatDocumentRule, type ChatStreamContext } from "../context/chat-context.js";
 import { buildChatMessages } from "../context/chat-history.js";
 import type { ChatMcpTurn } from "./chat-mcp.js";
+import { chatBrowser } from "./chat-browser.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
 export class ChatStream {
@@ -28,10 +30,14 @@ export class ChatStream {
     sessionId: string,
     options: ChatStreamContext & {
       bot?: BotRow;
+      browserOwner?: string;
       mcpOwner?: string;
       committedUserId?: number;
       replacement?: { target: ChatTurnTarget; owner?: string; user: {role: "user"; content: string; images: string[]; attachmentIds: string[]} };
       memoryCapture?: Omit<Parameters<typeof captureChatMemories>[0], "sessionId" | "assistantMessageId"> & { canSave(): boolean };
+      memoryReadGuard?: () => boolean;
+      memoryProjectPath?: string;
+      memoryProjectOnly?: boolean;
       summaryTurn?: { userId: number; owner: string; canSave(): boolean };
       expertId?: string;
       temperature?: number;
@@ -102,18 +108,43 @@ export class ChatStream {
       const { messages, hasImages } = await buildChatMessages(history, this.services.connections.remotePairingIds.has(ws));
 
       await this.services.plugins.pluginRuntimeReady;
+      const supportsTools = modelPool.supportsChatTools(options.modelSelection);
+      const browser = chatBrowser(this.services.connections, {
+        ws, owner: options.browserOwner, sessionId, signal: controller.signal, supportsTools,
+        botId: options.activeBotId, expertId: options.expertId, request: savedUser?.content ?? ""
+      });
       mcp = this.services.chatMcp.open({
         id: chatId, sessionId, signal: controller.signal, owner: options.mcpOwner,
         botId: options.activeBotId, expertId: options.expertId, projectPath: options.projectPath,
-        request: savedUser?.content ?? "", system: currentSystem, supportsTools: modelPool.supportsChatTools(options.modelSelection)
+        request: savedUser?.content ?? "", system: currentSystem, supportsTools
       });
       const computer = this.services.chatComputer.open({
         ws, chatId, sessionId, signal: controller.signal, owner: options.mcpOwner,
         botId: options.activeBotId, expertId: options.expertId, request: savedUser?.content ?? "",
-        modelSelection: options.modelSelection, supportsTools: modelPool.supportsChatTools(options.modelSelection)
+        modelSelection: options.modelSelection, supportsTools
       });
-      const tools = { ...computer?.tools, ...mcp.tools, ...(offerDocumentTool && documents ? { create_document: documents.tool } : {}) };
-      const system = [currentSystem, documentRule, mcp.rule, computer?.rule].filter(Boolean).join("\n\n");
+      const memoryTools = !this.services.connections.remotePairingIds.has(ws)
+        && this.services.connections.isStdio(ws)
+        && options.memoryReadGuard
+        && supportsTools
+        && isMemoryToolRequest(savedUser?.content ?? "")
+        ? this.services.memory.createTools({
+          projectPath: options.memoryProjectPath,
+          botId: options.bot?.id,
+          projectOnly: options.memoryProjectOnly,
+          tracking: { threadKind: "chat", threadId: sessionId, turnId: chatId },
+          canRead: options.memoryReadGuard,
+          canSave: options.memoryCapture?.canSave
+        })
+        : undefined;
+      const tools = {
+        ...browser?.tools,
+        ...computer?.tools,
+        ...mcp.tools,
+        ...memoryTools?.tools,
+        ...(offerDocumentTool && documents ? { create_document: documents.tool } : {})
+      };
+      const system = [currentSystem, documentRule, mcp.rule, computer?.rule, browser?.rule, memoryTools?.rule].filter(Boolean).join("\n\n");
       trace?.mark("preparedMs");
       const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
         traceId: chatId,
@@ -124,7 +155,7 @@ export class ChatStream {
         temperature: options.temperature,
         contextSources: options.contextSources,
         system, tools: Object.keys(tools).length ? tools : undefined,
-        maxSteps: computer?.tools ? 24 : mcp?.tools ? 12 : offerDocumentTool ? 5 : undefined,
+        maxSteps: computer?.tools ? 24 : mcp?.tools || browser?.tools ? 12 : memoryTools?.tools ? 6 : offerDocumentTool ? 5 : undefined,
         messages: continuationMessages,
         abortSignal: controller.signal,
         onCompactingChange: (active) => this.services.connections.sendTo(ws, { type: "chat.compaction", ...ids, active }),
@@ -215,7 +246,25 @@ export class ChatStream {
       const assistantMessageId = messageId;
       const memoryCapture = options.memoryCapture;
       if (replyComplete && assistantMessageId !== undefined && !controller.signal.aborted && !artifacts.length && memoryCapture?.canSave()) {
-        this.services.memory.completeMemoryCapture(() => captureChatMemories({ sessionId, assistantMessageId, ...memoryCapture }));
+        let explicitSaved = 0;
+        this.services.memory.completeMemoryCapture(() => {
+          explicitSaved = captureChatMemories({ sessionId, assistantMessageId, ...memoryCapture });
+          return explicitSaved;
+        });
+        // Run asynchronous automated extraction & consolidation for natural
+        // preferences, project conventions, decisions, and troubleshooting lessons.
+        if (explicitSaved === 0 && assistantText.trim()) {
+          this.services.memory.scheduleAutoCapture({
+            threadKind: "chat",
+            threadId: sessionId,
+            turnId: String(memoryCapture.userMessageId),
+            userMessage: memoryCapture.rawUserMessage,
+            assistantReply: assistantText,
+            projectPath: memoryCapture.projectPath,
+            botId: memoryCapture.botId,
+            canSave: memoryCapture.canSave
+          });
+        }
       }
       const summary = options.summaryTurn;
       if (replyComplete && summary?.canSave() && assistantMessageId && !controller.signal.aborted && !artifacts.length && assistantText.trim()) {

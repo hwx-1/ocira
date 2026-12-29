@@ -7,6 +7,9 @@ export const COMPUTER_TOOL_NAMES = [
 ] as const;
 export type ComputerActionType = typeof COMPUTER_TOOL_NAMES[number];
 
+export const BROWSER_TOOL_NAMES = ["browser.open", "browser.fetch", "browser.search"] as const;
+export type BrowserToolName = typeof BROWSER_TOOL_NAMES[number];
+
 export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "fs.readFile",
   "fs.readFiles",
@@ -37,8 +40,7 @@ export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "agent.waitTasks",
   "agent.destroy",
   ...COMPUTER_TOOL_NAMES,
-  "browser.open",
-  "browser.fetch"
+  ...BROWSER_TOOL_NAMES
 ] as const;
 
 export const BuiltinSystemToolNameSchema = z.enum(BUILTIN_SYSTEM_TOOL_NAMES);

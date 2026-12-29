@@ -9,6 +9,8 @@ import type { ToolLedgerEntry } from "../dependency-handoff.js";
 import type { TaskTurnIntent } from "../prompt-intent.js";
 import type { AgentLoopInput, AgentLoopResult, TaskModelSelection } from "../agent/contracts.js";
 import type { WorkflowServices } from "./services.js";
+import type { WorkflowEdits } from "./revisions.js";
+import type { SuggestionSource } from "./suggestion.js";
 import type { planDag, PlanArguments } from "./planner.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
@@ -19,8 +21,13 @@ export interface RuntimeDagNode extends PlannedDagNode {
   error?: string;
   connectionError?: ModelConnectionError;
   retryCount: number;
+  manualRetries?: number;
+  previousError?: string;
+  previousLedger?: ToolLedgerEntry[];
   recoveredBy?: string;
   recoveryStage?: "repair" | "retest";
+  /** Diagnostic data is never part of a public, editable instruction. */
+  repairDiagnostic?: string;
   skipped?: boolean;
   clarification?: boolean;
   requestedUserInput?: boolean;
@@ -60,6 +67,8 @@ export interface DagEngineHooks {
   getDelegationAttempt?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;
   delegationMaySteer?: (taskId: string, signal: AbortSignal | undefined) => boolean;
   registerDelegation?: (taskId: string, signal: AbortSignal | undefined, swarm: EphemeralAgentSwarm) => (() => void) | undefined;
+  registerWorkflow?: (taskId: string, signal: AbortSignal | undefined, round: number,
+    nodes: ReadonlyMap<string, RuntimeDagNode>, options: { generated: boolean; suggest: SuggestionSource }) => WorkflowEdits | undefined;
   getRunContract?: (taskId: string) => ProtectedRun | undefined;
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;
   /** Same host-only continuation as the executing root. Never used for routing or authorisation. */

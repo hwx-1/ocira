@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deriveTeamProgress, summarizeTeam } from "./group-team-progress";
+import { deriveTeamProgress, runningThreadMembers, summarizeTeam } from "./group-team-progress";
 import type { GroupMemberStatus, WorkerInfo } from "./workspace-types";
 import type { GroupChatStreamItem, GroupTaskStreamItem } from "../hooks/useCollab";
 
@@ -44,4 +44,17 @@ describe("群聊全员进度", () => {
     ], [], { running: taskStream });
     expect(row).toMatchObject({ label: "执行中", phase: "运行回归", done: 1, steps: 2, worker: { id: "active-worker" } });
   });
+});
+
+it("counts only steerable workers in this conversation, once per member", () => {
+  const workers = [
+    { ...worker("wa", "design", "ta", "running"), groupThreadId: "a" },
+    { ...worker("wb", "build", "tb", "running"), groupThreadId: "b" },
+    { ...worker("wc", "docs", "tc", "completed"), groupThreadId: "a" }
+  ];
+  const statuses = [state("design", "running", "ta"), state("build", "running", "tb"),
+    state("docs", "running", "tc"), state("chat", "running"), { ...state("review", "queued", "td"), threadId: "b" }];
+  expect(runningThreadMembers(statuses, workers, "a")).toEqual(["design"]);
+  expect(runningThreadMembers(statuses, workers, "b")).toEqual(["build", "review"]);
+  expect(runningThreadMembers(statuses, workers, "other")).toEqual([]);
 });

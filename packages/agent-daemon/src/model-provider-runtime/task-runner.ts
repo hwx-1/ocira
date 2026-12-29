@@ -1,6 +1,7 @@
 import type { CoreTool } from "ai";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { daemonDb } from "../db/sqlite.js";
+import { executeToolBatch } from "../sandbox/runtime/tool-batch.js";
 import { providerRegistry } from "./global.js";
 import { skillInScope } from "../skills/catalog.js";
 import { ContextSummaryError } from "../context/compaction.js";
@@ -18,6 +19,7 @@ export interface ProviderTaskRunnerParams {
   tools: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
   takeSteering?: () => string | undefined;
+  beforeStep?: () => Promise<void>;
   temperature?: number;
   taskId: string;
   abortSignal?: AbortSignal;
@@ -73,6 +75,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
   let lastInputTokens: number | undefined;
   let summaryIndex = 0;
   for (let step = 0; step < maxSteps; step++) {
+    if (params.beforeStep) await params.beforeStep();
     if (params.abortSignal?.aborted) throw new Error("任务已取消");
     const activeTools = params.getStepTools?.() ?? params.tools;
     const tools = fixedTools ?? describeTools(activeTools);
@@ -192,13 +195,17 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
       content: assistantText,
       toolCalls: toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments }))
     });
-    for (const call of toolCalls) {
-      params.abortSignal?.throwIfAborted();
+    const invocations = toolCalls.map(call => {
       const alternate = call.name.replaceAll("_", ".");
       const tool = Object.hasOwn(activeTools, call.name) ? activeTools[call.name]
         : Object.hasOwn(activeTools, alternate) ? activeTools[alternate] : undefined;
       let args: unknown;
       try { args = JSON.parse(call.arguments || "{}"); } catch { args = call.arguments; }
+      return { id: call.id, name: call.name, args, tool };
+    });
+    const receipts = await executeToolBatch(invocations, async call => {
+      params.abortSignal?.throwIfAborted();
+      const { tool, args } = call;
       params.onToolEvent?.({ type: "tool-call", toolCallId: call.id, toolName: call.name, args });
       let result: unknown;
       if (!tool?.execute) {
@@ -234,11 +241,13 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
       params.onToolEvent?.({ type: "tool-result", toolCallId: call.id, toolName: call.name, result });
       // Slicing JSON loses trailing error/exit status and can yield invalid
       // JSON. Project the complete receipt against the next step's budget.
-      messages.push({ role: "tool", toolCallId: call.id, content: typeof result === "string" ? result : JSON.stringify(result) ?? "null" });
-    }
+      return { role: "tool" as const, toolCallId: call.id, content: typeof result === "string" ? result : JSON.stringify(result) ?? "null" };
+    }, params.abortSignal);
+    messages.push(...receipts);
     params.onStepFinish?.(replacement);
     // Do not consume a pending instruction if there is no next model step.
     if (step + 1 < maxSteps && !params.abortSignal?.aborted) {
+      if (params.beforeStep) await params.beforeStep();
       const steering = params.takeSteering?.();
       if (steering) messages.push({ role: "user", content: steering });
     }

@@ -2,7 +2,7 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EngineSettingsSchema, resolveEngineSettings } from "@myagent/protocol-sdk";
+import { COMPUTER_TOOL_NAMES, EngineSettingsSchema, resolveEngineSettings } from "@myagent/protocol-sdk";
 import { engineSettings, EngineSettingsStore } from "../system/settings.js";
 import { decideApproval, fullAccessAutoApproval, isAllowedWritePath, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
 
@@ -11,7 +11,7 @@ it("always requires manual review of interactive CLI completion", () => {
 });
 
 describe("强制人工审批边界", () => {
-  it("所有电脑动作与计划审查始终强制；普通工具仍可走全局策略", () => {
+  it("未验证本机来源时电脑动作与计划审查始终强制", () => {
     for (const action of [
       "computer.screenshot",
       "computer.click",
@@ -119,6 +119,30 @@ describe("decideApproval", () => {
     settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "read-only" }, approval: { policy: "local-auto" } }));
     expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts", localOrigin: "file" }).decision).toBe("deny");
     expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test", localOrigin: "shell" }).decision).toBe("ask");
+  });
+
+  it.each(["local-auto", "never"] as const)("only authorizes trusted built-in computer calls with full access + %s", policy => {
+    const settings = vi.spyOn(engineSettings, "get");
+    const preset = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy }, computerUse: { enabled: true } });
+    settings.mockReturnValue(preset);
+    for (const actionType of COMPUTER_TOOL_NAMES) {
+      const op = { actionType, localOrigin: "computer" as const };
+      expect(decideApproval(op)).toMatchObject({ decision: "allow", policy: "local-auto" });
+      expect(decideApproval({ ...op, requireHuman: true }).decision).toBe("ask");
+      expect(decideApproval({ actionType }).decision).toBe("ask");
+    }
+    for (const actionType of ["computer.session", "computer.unknown", "plan.review", "mcp.tool", "terminal.input"]) {
+      expect(decideApproval({ actionType, localOrigin: "computer" }).decision).not.toBe("allow");
+    }
+    const click = { actionType: "computer.click", localOrigin: "computer" as const };
+    preset.computerUse.enabled = false;
+    expect(decideApproval(click).decision).toBe("ask");
+    preset.computerUse.enabled = true;
+    preset.sandbox.mode = "workspace-write";
+    expect(decideApproval(click).decision).toBe("ask");
+    preset.sandbox.mode = "full-access";
+    preset.approval.policy = "always";
+    expect(decideApproval(click).decision).toBe("ask");
   });
 
   it("only exempts matching built-in shell and file calls under the explicitly enabled full preset", () => {

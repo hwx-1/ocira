@@ -1,22 +1,18 @@
 import { StyleSheet, Text, View } from "react-native";
-import { Moon, Sun, SunMoon } from "lucide-react-native";
 import * as Haptics from "expo-haptics";
 import { PressableScale } from "@/components/ui";
 import { useTheme } from "@/theme/ThemeProvider";
 import { typeScale } from "@/theme/tokens";
 
 const modes = [
-  { id: "light", label: "浅色", Icon: Sun },
-  { id: "dark", label: "深色", Icon: Moon },
-  { id: "system", label: "跟随系统", Icon: SunMoon }
+  ["system", "跟随系统"], ["light", "白色"], ["dark", "黑色"]
 ] as const;
 
 export function AppearancePicker() {
   const { theme, preference, setPreference } = useTheme();
-  return <View accessibilityRole="radiogroup" accessibilityLabel="外观" style={[styles.modes, { backgroundColor: theme.bgElevated }]}>
-    {modes.map(({ id, label, Icon }) => {
+  return <View accessibilityRole="radiogroup" accessibilityLabel="外观" style={styles.modes}>
+    {modes.map(([id, label]) => {
       const active = preference === id;
-      const color = active ? theme.accent : theme.textSecondary;
       return <PressableScale key={id} accessibilityRole="radio" accessibilityLabel={label}
         accessibilityState={{ checked: active }} containerStyle={styles.flex}
         onPress={() => {
@@ -24,17 +20,20 @@ export function AppearancePicker() {
           void Haptics.selectionAsync().catch(() => undefined);
           setPreference(id);
         }}
-        style={[styles.mode, active && { backgroundColor: theme.accentSoft }]}>
-        <Icon color={color} strokeWidth={1.9} size={22} />
-        <Text style={[styles.modeLabel, { color }]}>{label}</Text>
+        style={styles.mode}>
+        <View style={[styles.disc, { backgroundColor: id === "system" ? theme.text : id === "dark" ? "#000" : "#FFF", borderColor: theme.textTertiary }]}>
+          {id === "system" && <View style={[styles.half, { backgroundColor: theme.bg }]} />}
+        </View>
+        <Text style={[typeScale.callout, { color: active ? theme.text : theme.textSecondary, fontWeight: active ? "600" : "400" }]}>{label}</Text>
+      <View style={{ backgroundColor: active ? theme.text : "transparent", height: 2.5, width: 28, borderRadius: 2 }} />
       </PressableScale>;
     })}
   </View>;
 }
-
 const styles = StyleSheet.create({
-  flex: { flex: 1, minWidth: 0 },
-  modes: { flexDirection: "row", padding: 5, borderRadius: 22, borderCurve: "continuous" },
-  mode: { alignItems: "center", justifyContent: "center", gap: 5, minHeight: 62, paddingVertical: 6, borderRadius: 17 },
-  modeLabel: { ...typeScale.footnote, fontWeight: "600", textAlign: "center" },
+  modes: { flexDirection: "row", marginBottom: 15 },
+  flex: { flex: 1 },
+  mode: { minHeight: 90, paddingTop: 9, gap: 9, alignItems: "center", justifyContent: "center" },
+  disc: { width: 30, height: 30, borderRadius: 15, borderWidth: 1, justifyContent: "center", alignItems: "center" },
+  half: { width: 17, height: 17, borderRadius: 9 }
 });

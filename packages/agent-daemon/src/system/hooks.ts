@@ -18,7 +18,7 @@ export interface HookRunResult {
 
 const MAX_OUTPUT_CHARS = 4000;
 
-export function runHooks(event: HookEvent, ctx: { taskId: string; cwd: string; toolName?: string }): HookRunResult {
+export async function runHooks(event: HookEvent, ctx: { taskId: string; cwd: string; toolName?: string; signal?: AbortSignal }): Promise<HookRunResult> {
   const { hooks, sandbox } = engineSettings.get();
   if (!hooks.enabled) return { ok: true, output: "" };
   const rules = hooks.events.filter((rule) => rule.event === event);
@@ -26,7 +26,8 @@ export function runHooks(event: HookEvent, ctx: { taskId: string; cwd: string; t
 
   const outputs: string[] = [];
   for (const rule of rules) {
-    const res = runConfiguredCommand(sandbox, ctx.cwd, rule.command, rule.timeoutMs);
+    ctx.signal?.throwIfAborted();
+    const res = await runConfiguredCommand(sandbox, ctx.cwd, rule.command, rule.timeoutMs, ctx.signal);
     if (res.output) outputs.push(`$ ${rule.command}\n${res.output}`);
     if (!res.ok) {
       const reason = res.reason ?? "未能执行钩子";

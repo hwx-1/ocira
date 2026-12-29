@@ -8,17 +8,21 @@ import { Button, Note, Row, Select, Switch } from "./settings/primitives";
 
 /** A project switch never enrolls conversations implicitly. Key the control
  * by project so a late RPC cannot change the next project's toggle or counts. */
-export function MemorySummarySettings({ projects }: { projects: readonly ProjectInfo[] }) {
+export function MemorySummarySettings({ projects, expanded = false }: { projects: readonly ProjectInfo[]; expanded?: boolean }) {
   const { t } = useI18n();
   const [selected, setSelected] = useState("");
   const project = projects.find(item => item.path === selected) ?? projects[0];
   if (!project) return null;
-  return <details className="mb-3 rounded-xl bg-subtle px-3 py-2 text-xs" data-memory-summaries>
-    <summary className="cursor-pointer font-semibold text-fg">{t("memory.summary.title")}</summary>
+  const controls = <>
     <p className="my-2 leading-relaxed text-fg-muted">{t("memory.summary.privacy")}</p>
     <Select label={t("memory.summary.project")} className="w-full max-w-full" value={project.path}
       onChange={setSelected} options={projects.map(item => [item.path, (item.name || "") + " · " + item.path])} />
     <ProjectSummary key={project.path + ":" + project.createdAt} projectPath={project.path} />
+  </>;
+  if (expanded) return <section data-memory-summaries className="oc-memory-secondary">{controls}</section>;
+  return <details className="mb-3 rounded-xl bg-subtle px-3 py-2 text-xs" data-memory-summaries>
+    <summary className="cursor-pointer font-semibold text-fg">{t("memory.summary.title")}</summary>
+    {controls}
   </details>;
 }
 

@@ -91,7 +91,9 @@ export function rankMemoryContext(rows: readonly MemoryContextCandidate[], optio
         : relevance ? 3 : 4;
     byScope[scope].sort((a, b) => priority(a) - priority(b)
       || Number(b.preference) - Number(a.preference)
-      || b.relevance - a.relevance || b.row.updatedAt - a.row.updatedAt
+      || b.relevance - a.relevance
+      || (b.row.importance ?? 0.5) - (a.row.importance ?? 0.5)
+      || b.row.updatedAt - a.row.updatedAt
       || a.row.id.localeCompare(b.row.id));
     const strongest = byScope[scope].reduce((best, item) => Math.max(best, item.relevance), 0);
     const seen = new Set<string>();

@@ -1,6 +1,7 @@
 import { CliTasks } from "./cli-tasks.js";
 import { WorkerTasks } from "./worker-tasks.js";
 import { TaskState } from "./task-state.js";
+import { workflowRoutes } from "./task-workflow.js";
 import { ApprovalManager } from "./approval-manager.js";
 import { PluginApprovals } from "./plugin-approvals.js";
 import { TaskContext } from "./task-context.js";
@@ -46,6 +47,7 @@ export class TaskRuntime {
     for (const active of this.state.activeTasks.values()) {
       if (active.delegationOwner === previousOwner) {
         active.delegation?.revokeSteering();
+        active.workflow = undefined;
         active.localWorkspace = false;
         active.externalOutput = false;
       }
@@ -74,6 +76,7 @@ export class TaskRuntime {
 
     const routes = new Map<string, TaskHandler>();
     for (const service of [
+      { routes: workflowRoutes(this.state) },
       this.approvals,
       this.lifecycle,
       this.followUps,

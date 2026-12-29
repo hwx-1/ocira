@@ -1,4 +1,8 @@
 import { z } from "zod";
+import { allowsGroupConclusion, mentionsAll } from "./group-command.js";
+
+export * from "./group-command.js";
+export * from "./group-plan.js";
 
 export const GroupBoardPlanSchema = z.object({
   goal: z.string().trim().min(1).max(500),
@@ -76,15 +80,6 @@ export interface DiscussionContext {
 const decision = /(?:^|[。！\n，,])\s*(?:(?:我们|大家|那就|现在)\s*)?(?:(?:最终|讨论|会议|任务|明确|达成的)?结论|(?:最终|一致)?决定|已达成一致|达成共识|最终方案|确定方案|实施方案|执行方案|分工方案|分工如下|就这么定了?|定稿|确认执行|行动项|决定如下|decision|action items?)(?:如下)?\s*[：:,，。!！\s-]*/i;
 const action = /实现|开发|修复|解决|优化|新增|添加|补充|补齐|补上|完成|修改|更新|调整|重构|迁移|接入|改[成为造]|编写|写[一出好份个]|整理|交付|输出|生成|制作|设计|搭建|创建|上线|发布|部署|验证|测试|回归|检查|审查|排查|分析|调研|移除|删除|支持|替换|适配|集成|构建|提供|导出|提交|落地|推进|\b(?:implement|build|add|fix|write|test|update|deliver|deploy|create|remove|refactor)\b/i;
 
-/** 明确的暂缓、拒绝或未定案语气（无论出现在哪里都禁止自动派活）。 */
-const explicitDeferral = /(?:暂不|先不|先别|不再|不要|别|无需|不用|禁止|取消|暂停)(?:自动)?(?:建单|创建任务|执行|下发|派发|派活|开工|做|改|开发|实现|动手|落实)|尚未确定|没有结论|未达成|还没定|待讨论|待确认|仅讨论|只[是做]?讨论|建议先讨论|纯属举例|\b(?:do not execute|don't implement|discussion only)\b/i;
-
-/** 真正要求用户做决定或暂停确认的疑问句（不再因技术说明里的“如果/例如”误杀）。 */
-const blockingQuestion = /(?:要不要|是否(?:需要|现在|直接|立刻|先)?(?:动手|开工|执行|改|实现|派发|派活|继续)|行吗|可以吗|同意吗|确认一下|你觉得呢|你怎么看|请确认|需要先讨论吗)[？?]?|(?:^|\n)[^\n]*[？?]\s*$/i;
-
-/** 用户在对话中明确发出“开工/按方案落地”指令。 */
-const userExecutionGoAhead = /(?:^|[\s，,。!！：:])(?:(?:那|就|好|好的|可以|没问题|行|嗯|请|麻烦|现在|立即|立刻|马上|直接|赶紧|你|你们|大家|一起|来|去)[，,\s]*)*(?:开始(?:进行)?(?:执行实现|执行落地|实现开发|干活|你的工作|工作|做|改|干|执行|实现|开发|动手|落实|落地|重构|修复|改造|优化|编写|测试|验证|调试|部署|运行|启动|开工|推进|吧)|直接(?:进行)?(?:开工|执行|实现|开发|修改|改|修|修复|派活|动手|落地|做|重构|验证|测试|运行|启动|推进)|按(?:照)?(?:(?:这个|上面|刚才|刚刚|讨论|上述|此|最终|该)的?)?(?:方案|结论|计划|思路|设计|分工|要求|说的)?(?:直接|开始|立即|立刻|马上|来|去)?(?:做|改|执行|实现|开工|落地|开发|修复|办|来)|就这么(?:定|做|改|办)|可以(?:开工|开始|执行|实现|动手)了?|开工吧?|执行吧|实现吧|落实吧|落地吧|动手吧|推进吧|去(?:做|改|实现|执行|开发|修复|验证|测试|运行|启动)吧?|开始派活|自动派活|帮我(?:直接)?(?:改|修复|实现|重构|开发|优化|补齐)(?:$|[\s，,。!！～~吧了呀啊]))(?:$|[\s，,。!！～~吧了呀啊]|(?:实现|开发|落地|改造|修复|优化|测试|验证|运行|启动|执行|工作|推进|吧|了))/i;
-
 /** 匹配 Bot 回复中显式输出的结构化派活代码块：```dispatch ... ``` */
 const DISPATCH_BLOCK_RE = /```(?:dispatch|group-dispatch)\s*\n([\s\S]*?)```/gi;
 
@@ -108,117 +103,12 @@ export interface GroupPlanOptionsProposal {
   options: GroupPlanOption[];
 }
 
-/** Strip fenced code blocks and quoted lines before analyzing group message intent. */
-function stripQuotedAndCode(raw: string): string {
-  return raw
-    .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
-    .replace(/^[ \t]*>.*$/gm, " ")
-    .trim();
-}
-
-/** 只把查询进度的短句当作查询，避免把“实现进度查询功能”误判为查询。 */
-export function isGroupProgressQuery(content: string): boolean {
-  const text = stripQuotedAndCode(content).replace(/[@＠][^\s，,。:：]+[，,。:：]*/g, "").trim().replace(/[？?！!。]+$/, "");
-  return /^(?:(?:请|帮我|麻烦|看下|看看|查一下|查看|查询|汇报|同步|说下|告诉我|现在|目前|当前|一下|这个|那个|刚才的|群里|所有|各个|你们|的|任务板|任务|项目|工作|执行|开发|整体|最新|\s)*)(?:进度|进展|状态|完成情况|执行情况|做到哪|到哪一步|怎么样了|完成了吗|做好了吗|做完了吗|还有哪些任务)(?:如何|怎么样|怎样|到哪|到哪一步|多少|是什么|呢|了|吗|啊|呀|一下|最新情况|\s)*$/u.test(text)
-    || /^(?:.{1,64}(?:进度如何|进展如何|进度怎么样了?|处理得怎么样了|做到哪一步了|做完了吗|完成了吗|有进展吗)|(?:status|progress)(?: update)?)$/i.test(text);
-}
-
-/** Strip leading @mentions (preserving emails like a@b.com). */
-function stripLeadingGroupMentions(raw: string): string {
-  return raw.replace(/^(?:[@＠][ \t]*[^\s，,。:：]+[\s，,。:：]*)+/u, "").trim();
-}
-
-// Explicit holds always win, even if the same message describes the eventual change.
-// Distinguish the analysis phase of an authorized task from an analysis-only request.
-const waitForApproval = /(?:等|等到|等待|待|须经|需经|先让|需要|请|由)(?:我|用户|群主|我方|本人|我们|人工|你)?(?:的|先|来|再次|最终|明确)?(?:确认|同意|批准|拍板|授权|审批)|(?:等待?|待)(?:我|群主|用户)(?:的指令|说开始|通知)|(?:确认|同意|批准|拍板|授权)(?:(?:了|之后|后)?再|之后|后)(?:开始|动手|开工|执行|修改|改|写|开发|实现|派)|\b(?:wait for (?:my )?(?:approval|confirmation)|after my approval)\b/i;
-const holdWork = /(?:不需要|不允许|不能|不得|暂缓|不要|禁止|先别|先不|暂不|不用|无需|别|不)(?:你们|你|大家)?(?:现在|自动|直接|实际|马上|立即|再|进行|开始)*(?:动手|写代码|干活|开工|执行|运行|派活|派发|开发|实现|改代码|修改|动代码|动文件)|(?:只|仅)(?:是|需|需要)?(?:做|进行|来|给|提供|输出)?(?:分析|讨论|探讨|评审|聊聊|建议|方案|计划)|只读(?:分析|排查|检查)|\b(?:discuss only|do not start|don't start|analysis only)\b/i;
-const analysisFirst = /(?:先|大家|一起|都)(?:做|进行|来)?(?:分析|讨论|探讨|评审|聊聊)|集思广益|头脑风暴|讨论一下|先(?:给我|给出|给|出|提供)(?:一份|个)?(?:方案|计划)|^(?:请|帮我|麻烦)?(?:分析|评估|解释|说明)一下/;
-const stagedWork = /(?:然后|之后|随后|再|接着)(?:直接|自动|开始)?(?:派活|派发|开工|执行|实现|开发|改造|修复|落地)/;
-const startWork = /(?:^|[\s，,。!！：:])(?:那|就|好|好的|现在|请|帮我|你|你们|大家|一起|立即|立刻|马上|直接|去|来)*(?:开始(?:进行)?(?:实现|开发|修复|优化|执行|改造|干活|工作|动手|编写|做|改|推进|按(?:照)?.{0,24}(?:干活|执行|开发|实施|实现))|直接(?:进行)?(?:实现|开发|修复|执行|开工|推进)|进行(?:开发|实现|实施|改造|修复|重构|测试|验证|落地)|按.{0,20}(?:落地|执行|实现|开发))|(?:根据|按照?).{1,32}(?:分工|任务|方案|计划)(?:来|开始|进行|继续)?(?:开发|执行|落实|实现|干活)/;
-const asksForAdvice = /(?:要不要|能不能|可不可以|是否(?:需要|现在|可以)?|如何|怎么)(?:开始|开工|执行|开发|实现|改造|修复|优化|派活|派发)|你怎么看|你觉得(?:怎么样|如何|行不行|合适吗|呢)|(?:有哪些|怎么样|是否可行|可以吗|能做吗|可行吗|要多久|行不行|有什么(?:建议|风险|方案|区别|思路)|该怎么做|如何做|怎么做|如何实现|怎么实现|了吗|吗|呢)[。！!]*$|[?？]$/u;
-const explicitActionVerb = /(?:^|[\s，,。!！：:])(?:(?:那|就|好|好的|请|麻烦|帮我|帮忙|需要|给我|立刻|马上|现在|直接|先|开始|继续|进行|你|你们|大家|去|来)[，,\s]*)*(?:实现|改造|开发|修复|优化|添加|新增|完成|编写|重构|落地|创建|生成|执行|制作|构建|写一个|干活|开工|改一下|修一下|解决|修改|做一个|启动|运行|操作|调试|部署|跑一下|测试一下|验证一下|打开(?:应用|页面|浏览器|服务|本地))|\b(?:implement|fix|build|create|start work|run|deploy|verify|test)\b/i;
-
-export function isGroupDiscussionOnly(content: string): boolean {
-  // Strip quoted text / code blocks first so pasted logs or examples never forge a hold or override.
-  // A file-scope constraint is not a veto on the requested change. Keep the
-  // original text for execution, and preserve any other hold in the same message.
-  const text = stripLeadingGroupMentions(stripQuotedAndCode(withoutGroupAddress(content))).replace(
-    /(?:不要|不得|禁止|别|不能|不允许)(?:修改|改动?|动)(?:任何)?(?:无关|不相关|其他|其它)的?(?:文件|代码|模块|功能|目录)/g, " "
-  );
-  if (!text) return false;
-  if (explicitDeferral.test(text) || holdWork.test(text) || waitForApproval.test(text) || asksForAdvice.test(text)) return true;
-  return analysisFirst.test(text) && !stagedWork.test(text) && !startWork.test(text) && !userExecutionGoAhead.test(text);
-}
-
-/** A keyword inside a question, code example or quoted plan is not authorization. */
-export function isUserExecutionGoAhead(content: string): boolean {
-  const text = stripLeadingGroupMentions(stripQuotedAndCode(withoutGroupAddress(content)));
-  if (!text || isGroupProgressQuery(text) || isGroupDiscussionOnly(text)) return false;
-  return userExecutionGoAhead.test(text) || startWork.test(text) || (analysisFirst.test(text) && stagedWork.test(text));
-}
-
-/**
- * 判断用户消息是否表达了明确的执行/落地/操作意图（非纯讨论、非查进度、非暂缓）。
- * daemon 路由与桌面端输入区共用此判定，确保「群内讨论 ↔ 立即开工」自动切换行为一致。
- */
-export function isGroupActionableInstruction(content: string): boolean {
-  const text = stripLeadingGroupMentions(stripQuotedAndCode(withoutGroupAddress(content)));
-  if (!text || isGroupProgressQuery(content) || isGroupDiscussionOnly(content)) return false;
-  return isUserExecutionGoAhead(content) || isGroupResume(content) || explicitActionVerb.test(text);
-}
-
-/**
- * 根据用户当前选择的发送模式与输入内容，推导本轮实际应采用的模式（chat / task）：
- * - 处于「立即开工(task)」但内容属于纯讨论/提问/查进度 → 自动降级为「群内讨论(chat)」；
- * - 处于「群内讨论(chat)」且允许自动派活，内容表达明确开工/执行/操作意图 → 自动升级为「立即开工(task)」。
- */
-export function resolveAutoGroupMode(
-  requestedMode: "chat" | "task",
-  content: string,
-  options: { autoDispatch?: boolean } = {}
-): { mode: "chat" | "task"; autoSwitched: boolean; reason?: "discussion" | "progress" | "execution" } {
-  const trimmed = content.trim();
-  if (!trimmed) return { mode: requestedMode, autoSwitched: false };
-  const instruction = withoutGroupAddress(trimmed);
-  if (isGroupProgressQuery(instruction)) {
-    return { mode: "chat", autoSwitched: requestedMode !== "chat", reason: "progress" };
-  }
-  if (isGroupDiscussionOnly(instruction)) {
-    return { mode: "chat", autoSwitched: requestedMode !== "chat", reason: "discussion" };
-  }
-  if (requestedMode === "chat" && options.autoDispatch !== false && isGroupActionableInstruction(trimmed)) {
-    return { mode: "task", autoSwitched: true, reason: "execution" };
-  }
-  return { mode: requestedMode, autoSwitched: false };
-}
-
-// Keep the original user message intact, including the exact text used for request replay.
-const groupAddress = /(^|[^a-zA-Z0-9_.+@-])[@＠][ \t]*(?:all|所有人|全体成员|全体)(?=[^\p{L}\p{N}_]|开始|开工|请|先讨论|讨论|先分析|查看进度|继续|$)/iu;
-export function mentionsAll(content: string): boolean {
-  return groupAddress.test(content);
-}
-
-export function withoutGroupAddress(content: string): string {
-  return content.replace(groupAddress, "$1 ").trim();
-}
-
 export function resolveGroupCoordinator<T extends { id: string; name: string }>(
   members: readonly T[], setting?: string | null
 ): T | undefined {
   if (setting != null) return members.find(b => b.id === setting);
   const leads = members.filter(b => /^(?:总控(?:\s*(?:agent|机器人))?|coordinator)$/i.test(b.name.trim()));
   return leads.length === 1 ? leads[0] : undefined;
-}
-
-export function isGroupResume(content: string): boolean {
-  return /^(?:请|现在)?(?:继续|继续执行|继续开工|恢复执行|重试|重试失败任务|接着做)[！!。吧]*$/.test(content.replace(/^(?:[@＠][^\s，,。:：]+[\s，,。:：]+)+/, "").trim());
-}
-
-export function allowsGroupConclusion(content: string): boolean {
-  if (isGroupProgressQuery(content)) return false;
-  if (explicitDeferral.test(content)) return false;
-  if (blockingQuestion.test(content.trim())) return false;
-  return true;
 }
 
 /** 从展示文本中移除 ```dispatch / ```options 机读块（保留人类可读的正文；若全文仅代码块则保留原文避免空消息）。 */

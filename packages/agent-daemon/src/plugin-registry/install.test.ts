@@ -2,6 +2,7 @@ import AdmZip from "adm-zip";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   importLocalPlugin,
@@ -54,6 +55,23 @@ describe("本地 folder/zip 导入", () => {
     expect(ownsManagedPluginDirectory(home, { kind: "imported-folder", root: source, manifestPath: imported.manifestPath, sourceKey: source })).toBe(false);
     expect(fs.existsSync(path.join(source, "index.js"))).toBe(true);
     expect(fs.existsSync(path.join(home, "plugins-v2"))).toBe(false);
+  });
+
+  it("folder 导入支持 file:// 与 ~/ 路径展开", () => {
+    const parent = temp();
+    const home = path.join(parent, "home");
+    const fakeUserHome = path.join(parent, "user-home");
+    const source = path.join(fakeUserHome, "my-plugins", "demo");
+    writePlugin(source, "tilde-demo");
+    const homedir = vi.spyOn(os, "homedir").mockReturnValue(fakeUserHome);
+    try {
+      const fromTilde = importLocalPlugin({ myagentHome: home, sourcePath: "~/my-plugins/demo", sourceType: "folder" });
+      expect(fromTilde.directory).toBe(source);
+      const fromFileUrl = importLocalPlugin({ myagentHome: home, sourcePath: pathToFileURL(source).href, sourceType: "folder" });
+      expect(fromFileUrl.directory).toBe(source);
+    } finally {
+      homedir.mockRestore();
+    }
   });
 
   it("拒绝 zip-slip 与指向包外的符号链接，不在目标外创建文件", () => {

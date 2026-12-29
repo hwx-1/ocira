@@ -19,6 +19,7 @@ import { canSaveChatAssets } from "../../system/generated-assets.js";
 import { captureChatRead } from "../../system/thread-memory.js";
 import { historySync } from "../../system/history-sync.js";
 import { engineSettings } from "../../system/settings.js";
+import { browserRequest } from "../../intent/browser.js";
 import { BOT_CHAT_SYSTEM_PROMPT, CHAT_ASSET_RULE, CHAT_INLINE_RULE, CHAT_SYSTEM_PROMPT } from "./chat-prompts.js";
 
 interface ChatTurn {
@@ -49,13 +50,15 @@ export function buildChatContext(turn: ChatTurn) {
   const memoryProjectPath = project?.path;
   const usesOwnBotPrompt = bot && (!summonedBot || summonedBot.id === bot.id);
   const read = turn.remote ? () => false : captureChatRead(sessionId, turn.owner);
+  const canReadMemory = () => read()
+    && (!project || daemonDb.getProject(project.path)?.createdAt === project.createdAt)
+    && (!usesOwnBotPrompt || Boolean(daemonDb.getBot(bot.id)?.enabled));
   const retrieval = createTurnRetrieval({
     audience: turn.remote ? "external" : existing?.groupId ? "project" : "private",
-    projectPath: memoryProjectPath, botId: usesOwnBotPrompt ? bot.id : undefined, query: lastText
+    projectPath: memoryProjectPath, botId: usesOwnBotPrompt ? bot.id : undefined, query: lastText,
+    tracking: turn.remote ? undefined : { threadKind: "chat", threadId: sessionId }
   }, {
-    canReadMemory: () => read()
-      && (!project || daemonDb.getProject(project.path)?.createdAt === project.createdAt)
-      && (!usesOwnBotPrompt || Boolean(daemonDb.getBot(bot.id)?.enabled)),
+    canReadMemory,
     memory: buildScopedMemorySources
   });
   const guidance: ContextSource[] = [];
@@ -68,7 +71,9 @@ export function buildChatContext(turn: ChatTurn) {
     guidance.push(...turn.projectGuidance.sources(guidanceOwner, guidanceProject, () =>
       turn.owner() === guidanceOwner && (!existing || historySync.canUseConversation(sessionId, existing.createdAt))));
   }
-  const botAutomations = usesOwnBotPrompt ? daemonDb.listBotAutomations(bot.id) : [];
+  // Configuration examples compete with native tool calls on factual questions.
+  const lookup = activeBot && !turn.remote && !isFirstRunKickoff && browserRequest(lastText).lookup;
+  const botAutomations = usesOwnBotPrompt && !lookup ? daemonDb.listBotAutomations(bot.id) : [];
   const botAutomationsSummary = bot && botAutomations.length > 0
     ? `【当前 Bot 的自动化任务清单（供提案引用）】\n${botAutomations.map((a) => `- id=${a.id} | 名称=${a.name} | 类型=${a.trigger_type}${a.schedule ? ` (${a.schedule})` : ""} | 状态=${a.enabled ? "已启用" : "已暂停"}`).join("\n")}`
     : "";
@@ -96,7 +101,7 @@ export function buildChatContext(turn: ChatTurn) {
   const mention = summonedBot && !usesOwnBotPrompt
     ? `【本轮由用户通过 @ 召唤「${summonedBot.name}」${bot ? "协同" : ""}作答】` : "";
   const system = activeBot
-    ? [persona, mention, botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT]
+    ? [persona, mention, ...(lookup ? [] : [botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT])]
     : [selectedExpert?.systemPrompt, CHAT_SYSTEM_PROMPT];
   const scopeNotice = existing?.groupId
     ? "【群内单聊】只和用户单独交流；此对话不会发到群里，不会自动派发任务，也不写入群项目文件。"
@@ -104,12 +109,15 @@ export function buildChatContext(turn: ChatTurn) {
   // 远程调用只使用已经通过项目范围检查的显式目录，不复用本机保存的路径。
   const assetProject = existing?.groupId ? undefined
     : turn.remote ? incomingProject : sessionProject ?? summonedBot?.project_path ?? undefined;
-  const saveAssets = Boolean(assetProject) && canSaveChatAssets(engineSettings.get().sandbox);
+  const saveAssets = !lookup && Boolean(assetProject) && canSaveChatAssets(engineSettings.get().sandbox);
   const instructions = [
-    ...system, scopeNotice, saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE, summonedSkillPrompt, buildDirectives()
+    ...system, scopeNotice, lookup ? "" : saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE, summonedSkillPrompt, buildDirectives()
   ].filter(Boolean).join("\n\n");
   const contextSources = retrieval.assemble(guidance, role);
-  return { activeBot, memoryProjectPath, selectedExpert, instructions, botFirstRunSystem, contextSources, assetProject, saveAssets };
+  return {
+    activeBot, memoryProjectPath, selectedExpert, instructions, botFirstRunSystem, contextSources, assetProject, saveAssets,
+    memoryReadGuard: canReadMemory, memoryProjectOnly: Boolean(existing?.groupId)
+  };
 }
 
 export interface ChatStreamContext {

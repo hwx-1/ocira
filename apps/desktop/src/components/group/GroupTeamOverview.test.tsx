@@ -24,6 +24,14 @@ function makeBot(id: string, name: string, avatar: string): BotInfo {
 }
 
 describe("GroupTeamOverview", () => {
+  it("keeps idle teams in one row until opened", () => {
+    const rows = deriveTeamProgress([makeBot("bot-1", "前端工程", "fox")], [], [], [], {});
+    const html = renderToStaticMarkup(<GroupTeamOverview rows={rows} onOpen={vi.fn()} />);
+    expect(html).toContain("全部空闲");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("data-team-avatar-grid");
+  });
+
   it("renders avatar-only wrapping member pills without horizontal scrolling or inline name cards", () => {
     const bots = [
       makeBot("bot-1", "架构师", "fox"),

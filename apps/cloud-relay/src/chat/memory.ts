@@ -45,16 +45,43 @@ function safeText(raw: string): string | undefined {
   return text;
 }
 
-/** Only an individual, short owner preference. No history scan, assistant
- * output, third-party extraction provider or background chain. */
+/** Only an individual, short owner preference or personal profile fact. No
+ * history scan, assistant output, third-party extraction provider or background chain. */
 export function cloudPreference(raw: string): string | undefined {
   if (raw.length > 220 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) return;
   const text = raw.normalize("NFKC").trim();
-  const directive = /^(?:(?:请)?记住(?:全局偏好)?|(?:please )?remember(?: globally)?\b)\s*[:,]?\s*/iu;
+  const directive = /^(?:(?:请)?记住(?:全局偏好)?|(?:please )?remember(?: globally)?\b)\s*[:,：]?\s*/iu;
   const content = text.replace(directive, "");
-  const personal = /^(?:我(?:的偏好是|偏好|更喜欢|习惯|通常使用|一直用)|我希望(?:以后|默认)|(?:请)?(?:以后|今后|默认|始终|长期)(?:请)?(?:用|使用|以|回复|回答|采用)|I (?:prefer|usually use|always use|like to use)\b)/iu;
-  if (!personal.test(content) && !(content !== text && /默认|偏好|以后|今后|始终|长期|\b(?:always|by default|prefer)\b/iu.test(content))) return;
+  const personal = /^(?:我(?:的偏好是|的职业是|是一名|是一位|偏好|更喜欢|习惯|通常使用|一直用|平时用|日常用)|我希望(?:以后|默认)|(?:请)?(?:称呼我|叫我)|(?:请)?(?:以后|今后|默认|始终|长期)(?:请)?(?:用|使用|以|回复|回答|采用|保持)|回复(?:请)?(?:默认|尽量|始终|一律)|I (?:prefer|usually use|always use|like to use|work as|am a)\b|(?:please )?(?:always|by default) (?:reply|respond|answer|keep|use)\b|call me\b|my (?:preference|role|name) is\b)/iu;
+  if (!personal.test(content) && !(content !== text && /默认|偏好|以后|今后|始终|长期|习惯|简洁|详细|\b(?:always|by default|prefer|concise|brief)\b/iu.test(content))) return;
   return safeText(content);
+}
+
+function queryTokens(text: string): Set<string> {
+  const normalized = text.normalize("NFKC").toLowerCase();
+  const tokens = new Set<string>();
+  for (const word of normalized.match(/[a-z0-9_+-]{2,32}/gu) ?? []) tokens.add(word);
+  for (const run of normalized.match(/\p{Script=Han}{2,}/gu) ?? []) {
+    if (run.length <= 4) tokens.add(run);
+    for (let i = 0; i + 2 <= run.length; i++) tokens.add(run.slice(i, i + 2));
+  }
+  return tokens;
+}
+
+const REPLY_STYLE_RE = /中文|英文|简短|简洁|详细|风格|语气|称呼|叫我|列表|摘要|\b(?:chinese|english|concise|brief|short|detailed|tone|call me)\b/iu;
+
+function scoreCloudMemory(content: string, query: Set<string>, rankIndex: number): number {
+  let score = 0;
+  if (query.size > 0) {
+    const tokens = queryTokens(content);
+    let hits = 0;
+    for (const token of tokens) if (query.has(token)) hits++;
+    if (hits > 0) score += hits * 4 + (hits / Math.max(1, tokens.size)) * 6;
+  }
+  if (REPLY_STYLE_RE.test(content)) score += 2.5;
+  // Gentle recency tie-breaker (newest first) without drowning out exact query hits.
+  score += Math.max(0, 1 - rankIndex * 0.01);
+  return score;
 }
 
 const projection = "p.memory_enabled, p.memory_auto_generate, p.memory_revision";
@@ -119,19 +146,24 @@ export class CloudMemory {
     });
   }
 
-  async recall(userId: string, conversationId: string, revision: string): Promise<string[]> {
+  async recall(userId: string, conversationId: string, revision: string, query?: string): Promise<string[]> {
     const rows = await this.db.query<{content: string}>(
       "SELECT m.content FROM chat_memories m JOIN chat_prefs p ON p.user_id=m.user_id " +
       "JOIN users u ON u.id=p.user_id JOIN chat_conversations c ON c.user_id=u.id " +
       "WHERE m.user_id=$1 AND c.id=$2 AND p.memory_enabled AND p.memory_revision=$3 AND u.status='active' AND " +
       eligibleConversation + " ORDER BY m.created_at DESC, m.id DESC LIMIT $4",
-      [userId, conversationId, revision, INJECT_LIMIT]
+      [userId, conversationId, revision, MEMORY_LIMIT]
     );
+    const qTokens = query ? queryTokens(query) : new Set<string>();
+    const safeRows = rows
+      .map((row, idx) => ({ item: safeText(row.content), idx }))
+      .filter((entry): entry is { item: string; idx: number } => Boolean(entry.item))
+      .sort((a, b) => scoreCloudMemory(b.item, qTokens, b.idx) - scoreCloudMemory(a.item, qTokens, a.idx) || a.idx - b.idx);
     const items = new Set<string>();
     let remaining = INJECT_CHARS;
-    for (const row of rows) {
-      const item = safeText(row.content);
-      if (!item || items.has(item) || item.length > remaining) continue;
+    for (const { item } of safeRows) {
+      if (items.size >= INJECT_LIMIT) break;
+      if (items.has(item) || item.length > remaining) continue;
       remaining -= item.length;
       items.add(item);
     }

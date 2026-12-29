@@ -1,14 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { SandboxNetworkMode } from "@myagent/protocol-sdk";
+import type { SandboxedSpawn } from "./terminal-launch.js";
 import type { SandboxMode } from "../config.js";
 import {
   collectProtectedSubpaths,
   collectSensitiveReadPaths,
   isPathInside,
-  realpathOrResolve
+  realpathOrResolve,
+  isManagedWorkspace
 } from "./protected-subpaths.js";
 
 /**
@@ -90,6 +91,7 @@ export interface SeatbeltProfileOptions {
   managedProxyPort?: number;
   /** 引擎数据目录等需要绝对禁写的保护路径 */
   protectedRoots?: readonly string[];
+  engineHome?: string;
   /** 是否将工作区内的 .git 保护为只读（默认 true，对标 Codex） */
   protectGitDir?: boolean;
   /** 是否阻断读取 ~/.ssh / ~/.aws / ~/.gnupg / 引擎凭据（默认 true） */
@@ -134,26 +136,27 @@ export function buildSeatbeltProfile(opts: SeatbeltProfileOptions): string {
   // 三档网络隔离：full / restricted（内核锁定仅可连本地托管代理端口）/ off（全断）
   if (networkMode === "full") {
     lines.push("(allow network*)");
-  } else if (networkMode === "restricted" && opts.managedProxyPort && opts.managedProxyPort > 0) {
+  } else if (networkMode === "restricted") {
+    if (!opts.managedProxyPort || !Number.isInteger(opts.managedProxyPort) || opts.managedProxyPort < 1 || opts.managedProxyPort > 65535) {
+      throw new Error("受限网络缺少有效的托管代理端口");
+    }
     lines.push("(allow system-socket)");
-    lines.push(`(allow network-outbound (remote ip "localhost:${Math.floor(opts.managedProxyPort)}"))`);
+    lines.push(`(allow network-outbound (remote ip "localhost:${opts.managedProxyPort}"))`);
   }
 
   const projectRoots = [...new Set([workspace, ...extras])];
 
-  // 敏感凭据读保护（~/.ssh / ~/.aws / ~/.gnupg / ~/.kube / 引擎凭据与 DB）：
-  // 使用 file-read-data 禁止读文件内容与列目录，同时保留 stat 遍历不破坏父目录 realpath
-  if (opts.denySensitiveReads !== false) {
-    const sensitiveReads = collectSensitiveReadPaths({
-      workspaceRoots: [...projectRoots, ...configuredWritable],
-      protectedRoots: opts.protectedRoots,
-      homeDir: opts.homeDir
-    });
-    for (const secretPath of sensitiveReads) {
-      lines.push(`(deny file-read-data (subpath "${sbEscape(secretPath)}"))`);
-      lines.push(`(deny file-write* (subpath "${sbEscape(secretPath)}"))`);
-    }
-  }
+  // Projectless tasks get one private directory beneath the engine home.
+  // Keep the parent, sibling tasks and every other engine resource protected.
+  const userHome = realpathOrResolve(opts.homeDir ?? os.homedir());
+  const protectedFilter = (target: string, read = false) => {
+    const filter = `(subpath "${sbEscape(target)}")`;
+    // A custom MYAGENT_HOME can be the entire user home. Keep the selected
+    // project readable there without lifting the deny on sibling paths.
+    const homeProject = read && target === userHome && target !== workspace && isPathInside(target, workspace);
+    return target === opts.engineHome && (isManagedWorkspace(target, workspace) || homeProject)
+      ? `(require-all ${filter} (require-not (subpath "${sbEscape(workspace)}")))` : filter;
+  };
 
   if (opts.mode === "workspace-write") {
     const protectedInfo = collectProtectedSubpaths({
@@ -178,25 +181,19 @@ export function buildSeatbeltProfile(opts: SeatbeltProfileOptions): string {
     }
     // Seatbelt 最后匹配优先：再显式 deny 全部保护子路径（含 .git / .myagent / .ocira / 引擎数据目录）
     for (const p of protectedInfo.paths) {
-      lines.push(`(deny file-write* (subpath "${sbEscape(p)}"))`);
+      lines.push(`(deny file-write* ${protectedFilter(p)})`);
     }
   }
 
+  // Denies must follow broad project/temp grants, even when opening the home directory.
+  if (opts.denySensitiveReads !== false) {
+    for (const target of collectSensitiveReadPaths({
+      workspaceRoots: [], protectedRoots: opts.protectedRoots, homeDir: opts.homeDir
+    })) {
+      lines.push(`(deny file-read-data ${protectedFilter(target, true)})`, `(deny file-write* ${protectedFilter(target)})`);
+    }
+  }
   return lines.join("\n") + "\n";
-}
-
-export interface SandboxedSpawn {
-  file: string;
-  args: string[];
-  cleanup: () => void;
-  /** 实际生效的 OS 沙箱后端标识 */
-  backend?: "seatbelt" | "linux-bwrap" | "windows-restricted-token" | "windows-wsl2";
-  /** 当前沙箱实例是否提供了可核验的网络隔离（含断网或内核锁定托管代理） */
-  networkIsolated?: boolean;
-  /** Linux bwrap --seccomp 使用的额外文件描述符（fd 3） */
-  extraFd?: number;
-  /** 沙箱覆盖后的受限环境变量（如 Linux bwrap / Windows 隔离临时目录 / 托管代理） */
-  envOverride?: Record<string, string>;
 }
 
 /**
@@ -206,54 +203,18 @@ export interface SandboxedSpawn {
 export function wrapWithSeatbelt(
   shell: string,
   shellArgs: string[],
-  opts: {
-    workspaceRoot: string;
-    extraRoots?: string[];
-    extraWritableRoots?: readonly string[];
-    mode: SandboxMode;
-    allowNetwork: boolean;
-    networkMode?: SandboxNetworkMode;
-    managedProxyPort?: number;
-    protectedRoots?: readonly string[];
-    protectGitDir?: boolean;
-    denySensitiveReads?: boolean;
-    excludeTmpdirEnvVar?: boolean;
-    excludeSlashTmp?: boolean;
-  }
+  opts: Omit<SeatbeltProfileOptions, "mode" | "homeDir"> & { mode: SandboxMode }
 ): SandboxedSpawn | null {
   if (opts.mode === "full-access" || !isSeatbeltAvailable()) return null;
-
-  const networkMode: SandboxNetworkMode = opts.networkMode ?? (opts.allowNetwork ? "full" : "off");
-  const profile = buildSeatbeltProfile({
-    workspaceRoot: opts.workspaceRoot,
-    extraRoots: opts.extraRoots,
-    extraWritableRoots: opts.extraWritableRoots,
-    mode: opts.mode,
-    allowNetwork: opts.allowNetwork,
-    networkMode,
-    managedProxyPort: opts.managedProxyPort,
-    protectedRoots: opts.protectedRoots,
-    protectGitDir: opts.protectGitDir,
-    denySensitiveReads: opts.denySensitiveReads,
-    excludeTmpdirEnvVar: opts.excludeTmpdirEnvVar,
-    excludeSlashTmp: opts.excludeSlashTmp
-  });
-
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-sb-"));
-  const profilePath = path.join(profileDir, "sandbox.sb");
-  fs.writeFileSync(profilePath, profile, "utf8");
-
+  const networkMode = opts.networkMode ?? (opts.allowNetwork ? "full" : "off");
+  // Pass the policy directly to the kernel launcher. No writable profile file
+  // or cleanup race with another sandbox sharing the temporary directory.
+  const profile = buildSeatbeltProfile({ ...opts, mode: opts.mode, networkMode });
   return {
     file: SANDBOX_EXEC,
-    args: ["-f", profilePath, shell, ...shellArgs],
+    args: ["-p", profile, shell, ...shellArgs],
     backend: "seatbelt",
-    networkIsolated: networkMode === "off" || (networkMode === "restricted" && Boolean(opts.managedProxyPort)),
-    cleanup: () => {
-      try {
-        fs.rmSync(profileDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }
+    networkIsolated: networkMode !== "full",
+    cleanup: () => {}
   };
 }

@@ -14,6 +14,17 @@ function makeNode(patch: Partial<RuntimeDagNode> & { id: string; title: string; 
 }
 
 describe("resolveTurnFollowUp", () => {
+  it("does not mistake a completed desktop design check for a plan to implement, and keeps explicit prompts", () => {
+    const report = "已完成设计核对，两个组件样式一致。";
+    const request = { status: "completed" as const, generatedWorkflow: true, finalAnswer: report,
+      nodes: [makeNode({ id: "check", title: "核对样式", status: "completed" }),
+        makeNode({ id: "report", title: "交付报告", status: "completed", deliverable: report })] };
+    expect(resolveTurnFollowUp(request)).toBeUndefined();
+    const suggested = { nextSteps: [{ label: "检查图层", prompt: "只读核对图层和标注", kind: "verify" }] };
+    request.nodes[1].deliverable += "\n<!-- ocira:next\n" + JSON.stringify(suggested) + "\n-->";
+    expect(resolveTurnFollowUp(request)?.nextSteps).toEqual(suggested.nextSteps);
+  });
+
   it("prefers model-authored ocira:next stage summary and next steps", () => {
     const deliverable = [
       "已完成第一阶段协议层调整。",

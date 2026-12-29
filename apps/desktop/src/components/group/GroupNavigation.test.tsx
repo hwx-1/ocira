@@ -31,14 +31,18 @@ describe("群聊工作区控件", () => {
       canMention canPick picking={false} selected={0} busy={false} disabled={false} empty={false}
       permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
       onPick={vi.fn()} onInsert={vi.fn()} onSend={vi.fn()} />);
-    expect(autoTask).toContain("立即开工 · 自动");
+    expect(autoTask).toContain('title="立即开工 · 自动识别"');
+    expect(autoTask).toContain('title="发送执行指令"');
+    expect(autoTask).toContain("立即开工</button>");
     expect(autoTask).toContain('aria-pressed="true"');
 
     const autoChat = renderToStaticMarkup(<GroupComposerActions task effectiveTask={false} autoSwitched coordinator={false} automatic saving={false}
       canMention canPick picking={false} selected={0} busy={false} disabled={false} empty={false}
       permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
       onPick={vi.fn()} onInsert={vi.fn()} onSend={vi.fn()} />);
-    expect(autoChat).toContain("群内讨论 · 自动");
+    expect(autoChat).toContain('title="群内讨论 · 自动识别"');
+    expect(autoChat).toContain('title="发送讨论消息"');
+    expect(autoChat).toContain("群内讨论</button>");
   });
 
   it("停止计划按钮以方形图标置于发送键同一操作区，不阻断空输入停计划与正常发送", () => {
@@ -75,6 +79,11 @@ describe("群聊工作区控件", () => {
       onPick={vi.fn()} onInsert={vi.fn()} onStopPlan={vi.fn()} onSend={vi.fn()} />);
     expect(idleHtml).not.toContain('aria-label="停止计划"');
     expect(idleHtml.match(/<button[^>]*aria-label="发送消息"[^>]*>/)?.[0]).not.toContain('disabled=""');
+    const tools = (html: string) => html.match(/<div class="gc-actions-tools">([\s\S]*?)<\/div>/)?.[1];
+    expect(tools(activeHtml)).toContain('aria-label="提及成员"');
+    expect(tools(activeHtml)).not.toContain("gc-stop");
+    expect(tools(idleHtml)).toBe(tools(activeHtml));
+    expect(idleHtml).toContain('<div class="gc-send-group"><button class="gc-send"');
   });
 
   it("待确认卡可以从团队进度定位，已完成的回执不会重复出现操作按钮", () => {

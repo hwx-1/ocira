@@ -8,7 +8,9 @@ import { workspaceWritePathDenied } from "./workspace-write-path.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { sandboxSignal } from "./runtime/instance-pool.js";
+import { gitRead, listDirectory, relativeToolPath, searchWorkspace } from "./runtime/workspace-reader.js";
+import { fileExcerpt, MAX_READ_CHARS, readTextPage } from "./runtime/text-page.js";
 import { tool } from "ai";
 import { z } from "zod";
 import { MAX_BATCH_FILES } from "@myagent/protocol-sdk";
@@ -117,6 +119,13 @@ export function resolveSafePathInRoots(
   return resolveInRoots(listRoots(toRoots(roots)), rootSelector, targetPath);
 }
 
+/** Resolve one bounded batch against the same snapshot of all root names. */
+export function resolveBatchTargets(roots: WorkspaceRoots, files: ReadonlyArray<{ root?: string; filePath: string }>) {
+  if (!files.length || files.length > MAX_BATCH_FILES) return;
+  const entries = listRoots(roots);
+  return files.map(file => resolveInRoots(entries, file.root, file.filePath).fullPath);
+}
+
 function resolveInRoots(entries: RootEntry[], rootSelector: string | undefined, targetPath: string): ResolvedPath {
   const rawSelector = rootSelector?.trim();
   const selector = rawSelector && !isPrimarySelector(rawSelector) ? rawSelector : undefined;
@@ -162,8 +171,6 @@ function resolveInRoots(entries: RootEntry[], rootSelector: string | undefined, 
   }
   return { root: primary, fullPath };
 }
-
-const DEFAULT_IGNORED_DIRS = new Set([".git", "node_modules", ".pnpm-store", ".next", ".turbo", "dist", "build", "target", ".venv", "__pycache__"]);
 
 interface FileEditPatch {
   oldText: string;
@@ -217,113 +224,11 @@ function applyFileEdits(
   return { ok: true, nextContent: current, replacements: totalReplacements };
 }
 
-// Tool output and Git pathspecs use / on every host. Filesystem access still uses native absolute paths.
-function relativeToolPath(root: string, file: string): string {
-  return path.relative(root, file).split(path.sep).join("/");
-}
-
-function searchNonGitDirectory(
-  baseRoot: string,
-  startDir: string,
-  query: string,
-  filePattern?: string,
-  maxMatches = 80
-): string[] {
-  let matcher: (line: string) => boolean;
-  try {
-    const regex = new RegExp(query);
-    matcher = (line) => regex.test(line);
-  } catch {
-    matcher = (line) => line.includes(query);
-  }
-  let pathMatcher: ((rel: string) => boolean) | undefined;
-  if (filePattern?.trim()) {
-    const escaped = filePattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-    const rx = new RegExp(escaped, "i");
-    pathMatcher = (rel) => rx.test(rel);
-  }
-  const matches: string[] = [];
-  let visitedFiles = 0;
-  const maxFiles = 3000;
-  const walk = (dir: string) => {
-    if (matches.length >= maxMatches || visitedFiles >= maxFiles) return;
-    let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (matches.length >= maxMatches || visitedFiles >= maxFiles) return;
-      const full = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (DEFAULT_IGNORED_DIRS.has(entry.name)) continue;
-        walk(full);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      visitedFiles++;
-      const rel = relativeToolPath(baseRoot, full);
-      if (pathMatcher && !pathMatcher(rel)) continue;
-      let stat: fs.Stats;
-      try { stat = fs.statSync(full); } catch { continue; }
-      if (stat.size > 512 * 1024) continue;
-      let buf: Buffer;
-      try { buf = fs.readFileSync(full); } catch { continue; }
-      // 跳过含 NUL 字节的二进制文件
-      if (buf.subarray(0, 1024).includes(0)) continue;
-      const lines = buf.toString("utf8").split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        if (matcher(lines[i])) {
-          matches.push(`${rel}:${i + 1}:${lines[i].slice(0, 240)}`);
-          if (matches.length >= maxMatches) return;
-        }
-      }
-    }
-  };
-  walk(startDir);
-  return matches;
-}
-
-const MAX_READ_CHARS = 30_000;
 const readRange = {
   startLine: z.number().int().min(1).optional().describe("起始行号（从 1 开始）"),
   endLine: z.number().int().min(1).optional().describe("结束行号（含该行）"),
   withLineNumbers: z.boolean().optional().describe("每行前附带行号")
 };
-
-function fileExcerpt(raw: string, options: { startLine?: number; endLine?: number; withLineNumbers?: boolean },
-  batchBudget?: number) {
-  const maxChars = batchBudget ?? MAX_READ_CHARS;
-  const { startLine, endLine, withLineNumbers } = options;
-  const lines = raw.split(/\r?\n/);
-  const totalLines = lines.length;
-  const hasRange = startLine !== undefined || endLine !== undefined;
-  if (!hasRange && !withLineNumbers && raw.length <= maxChars) {
-    return { totalLines, startLine: 1, endLine: totalLines, truncated: false, content: raw };
-  }
-
-  const from = Math.max(1, Math.min(startLine ?? 1, totalLines));
-  const requestedEnd = Math.max(from, Math.min(endLine ?? totalLines, totalLines));
-  const picked: string[] = [];
-  let chars = 0;
-  let clippedLine = false;
-  for (let lineNo = from; lineNo <= requestedEnd; lineNo++) {
-    const line = withLineNumbers || hasRange ? `${lineNo}: ${lines[lineNo - 1]}` : lines[lineNo - 1];
-    if ((picked.length || batchBudget !== undefined) && chars + line.length > maxChars) {
-      if (!picked.length) {
-        picked.push(line.slice(0, maxChars));
-        clippedLine = true;
-      }
-      break;
-    }
-    picked.push(line);
-    chars += line.length + 1;
-  }
-  const actualEnd = from + picked.length - 1;
-  const truncated = clippedLine || actualEnd < requestedEnd;
-  const nextHint = clippedLine ? `第 ${from} 行过长，已截断。请用 fs.readFile 单独读取该行。`
-    : truncated ? `文件共 ${totalLines} 行，当前仅返回第 ${from}-${actualEnd} 行，请传 startLine: ${actualEnd + 1} 继续读取` : undefined;
-  return { totalLines, startLine: from, endLine: actualEnd, truncated, ...(nextHint && { nextHint }), content: picked.join("\n") };
-}
 
 export function createWorkspaceTools(
   roots: WorkspaceRoots | string,
@@ -334,6 +239,7 @@ export function createWorkspaceTools(
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
   const { approve: requestApproval, write, invalid, readOnly } = workspaceWriter(taskId, authority, multiRoot, abortSignal);
+  const cancellation = () => sandboxSignal(taskId, abortSignal);
   const fileAccess = typeof authority === "function" ? undefined : authority.access;
   const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir。reference 是隔离任务的只读源项目");
   const batchParams = z.object({
@@ -393,7 +299,7 @@ export function createWorkspaceTools(
       ? externalOutputTarget(filePath) : undefined;
   };
   const fullTarget = (root: string | undefined, filePath: string, kind: "file" | "asset" = "file") => {
-    return isPrimarySelector(root) && !abortSignal?.aborted && fullAccessAutoApproval(engineSettings.get()) &&
+    return isPrimarySelector(root) && !cancellation()?.aborted && fullAccessAutoApproval(engineSettings.get()) &&
       canRequestExternalOutput?.() ? fullAccessFileTarget(filePath, daemonConfig, kind) : undefined;
   };
 
@@ -466,7 +372,7 @@ export function createWorkspaceTools(
     if (!decision.approved) return { status: "rejected" as const, message: decision.feedback ?? "工作区外导出未获授权，未写入文件" };
     return withFileLock(target.target, () => {
       const settings = engineSettings.get();
-      if (abortSignal?.aborted || readOnlyWriteDenial() || !canRequestExternalOutput?.() ||
+      if (cancellation()?.aborted || readOnlyWriteDenial() || !canRequestExternalOutput?.() ||
           (decision.autoExternal && !fullAccessAutoApproval(settings))) {
         return { status: "denied" as const, message: "任务或权限已变化，未写入文件" };
       }
@@ -508,13 +414,16 @@ export function createWorkspaceTools(
         const stat = fs.statSync(fullPath);
         if (stat.isDirectory()) return { error: `${filePath} 是目录，请改用 fs.listDir 查看目录内容` };
         if (externalRead && (!stat.isFile() || stat.size > MAX_ASSET_BYTES)) return { error: "外部文件超过大小上限或不是普通文件" };
-        let raw: string;
-        try { raw = externalRead ? externalContents(externalRead)?.toString("utf8") ?? "" : fs.readFileSync(fullPath, "utf8"); }
-        catch (error) {
-          if (!externalRead) throw error;
-          return { error: "无法读取外部文件或文件已变化" };
+        try {
+          const range = { startLine, endLine, withLineNumbers };
+          const page = externalRead
+            ? fileExcerpt(externalContents(externalRead)?.toString("utf8") ?? "", range)
+            : await readTextPage(fullPath, range, cancellation());
+          return { filePath, root: entry.name, ...page };
+        } catch (error) {
+          cancellation()?.throwIfAborted();
+          return { error: externalRead ? "无法读取外部文件或文件已变化" : error instanceof Error ? error.message : "文件读取失败" };
         }
-        return { filePath, root: entry.name, ...fileExcerpt(raw, { startLine, endLine, withLineNumbers }) };
       }
     }),
 
@@ -528,17 +437,17 @@ export function createWorkspaceTools(
         const results = await Promise.all(files.map(async (item) => {
           const { filePath, root } = item;
           try {
-            abortSignal?.throwIfAborted();
+            cancellation()?.throwIfAborted();
             // Batch access is limited to task roots even in the desktop full-access preset.
             const resolved = resolveFile(root, filePath, entries);
             if ("error" in resolved) return { filePath, root, ...resolved };
-            const file = await readBoundedFile(resolved.fullPath, abortSignal);
+            const file = await readBoundedFile(resolved.fullPath, cancellation());
             const source = { filePath, root: resolved.root.name, rootPath: resolved.root.path };
             if (file.binary) return { ...source, error: "二进制文件无法作为文本读取" };
             if (file.truncated) return { ...source, error: "文件超过 2 MiB，请用 fs.readFile 分段读取" };
             return { ...source, ...fileExcerpt(file.content, item, budget) };
           } catch (error) {
-            abortSignal?.throwIfAborted();
+            cancellation()?.throwIfAborted();
             return { filePath, root, error: error instanceof Error ? error.message : "文件读取失败" };
           }
         }));
@@ -563,31 +472,8 @@ export function createWorkspaceTools(
         if (!fs.statSync(fullPath).isDirectory()) return { error: `${dirPath || "."} 不是目录` };
         const depthCap = Math.min(Math.max(maxDepth ?? 2, 1), 4);
         const itemCap = Math.min(Math.max(limit ?? 200, 1), 500);
-        const items: Array<{ path: string; type: "file" | "dir" }> = [];
-        let truncated = false;
-        const walk = (dir: string, depth: number) => {
-          if (items.length >= itemCap) { truncated = true; return; }
-          let entries: fs.Dirent[];
-          try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-          entries.sort((a, b) => {
-            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          });
-          for (const dirent of entries) {
-            if (items.length >= itemCap) { truncated = true; return; }
-            if (dirent.isDirectory() && DEFAULT_IGNORED_DIRS.has(dirent.name)) continue;
-            const child = path.join(dir, dirent.name);
-            const rel = relativeToolPath(entry.path, child) || dirent.name;
-            if (dirent.isDirectory()) {
-              items.push({ path: `${rel}/`, type: "dir" });
-              if (depth < depthCap) walk(child, depth + 1);
-            } else {
-              items.push({ path: rel, type: "file" });
-            }
-          }
-        };
-        walk(fullPath, 1);
-        return { root: entry.name, dirPath: dirPath?.trim() || ".", count: items.length, truncated, entries: items };
+        const listing = await listDirectory(entry.path, fullPath, depthCap, itemCap, cancellation());
+        return { root: entry.name, dirPath: dirPath?.trim() || ".", ...listing };
       }
     }),
 
@@ -617,7 +503,6 @@ export function createWorkspaceTools(
             throw err;
           }
         }
-        let targetRel = "";
         let targetFull = entry.path;
         if (searchRelDir && searchRelDir !== ".") {
           const resolvedSub = resolveFile(entry.path, searchRelDir);
@@ -626,42 +511,8 @@ export function createWorkspaceTools(
             return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
           }
           targetFull = resolvedSub.fullPath;
-          targetRel = relativeToolPath(entry.path, resolvedSub.fullPath);
         }
-        let inGitRepo = false;
-        try {
-          execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: entry.path, stdio: "ignore" });
-          inGitRepo = true;
-        } catch {
-          inGitRepo = false;
-        }
-        if (inGitRepo) {
-          try {
-            const args = ["grep", "-n", "-I", "-e", query];
-            const pathspecs: string[] = [];
-            if (targetRel && filePattern?.trim()) pathspecs.push(`${targetRel}/${filePattern.trim()}`);
-            else if (targetRel) pathspecs.push(targetRel);
-            else if (filePattern?.trim()) pathspecs.push(filePattern.trim());
-            if (pathspecs.length > 0) args.push("--", ...pathspecs);
-            const out = execFileSync("git", args, { cwd: entry.path, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-            const lines = out.split("\n").filter(Boolean);
-            return {
-              root: entry.name,
-              truncated: lines.length > 80,
-              matches: lines.slice(0, 80).join("\n") || "未找到匹配项"
-            };
-          } catch (err) {
-            // git grep exit status 1 = no matches; only fall back if git grep errored unexpectedly
-            const status = (err as { status?: number })?.status;
-            if (status === 1) return { root: entry.name, matches: "未找到匹配项" };
-          }
-        }
-        const fallbackMatches = searchNonGitDirectory(entry.path, targetFull, query, filePattern, 80);
-        return {
-          root: entry.name,
-          truncated: fallbackMatches.length >= 80,
-          matches: fallbackMatches.join("\n") || "未找到匹配项"
-        };
+        return { root: entry.name, ...await searchWorkspace(entry.path, targetFull, query, filePattern, cancellation()) };
       }
     }),
 
@@ -673,9 +524,10 @@ export function createWorkspaceTools(
         if ("error" in resolved) return resolved;
         const { root: entry } = resolved;
         try {
-          const diff = execFileSync("git", ["diff"], { cwd: entry.path, encoding: "utf8" });
+          const diff = await gitRead(entry.path, ["diff", "--no-ext-diff", "--no-textconv", "--", "."], cancellation());
           return { root: entry.name, diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
         } catch (err) {
+          cancellation()?.throwIfAborted();
           return { error: String(err) };
         }
       }
@@ -689,9 +541,10 @@ export function createWorkspaceTools(
         if ("error" in resolved) return resolved;
         const { root: entry } = resolved;
         try {
-          const status = execFileSync("git", ["status", "--short"], { cwd: entry.path, encoding: "utf8" });
+          const status = await gitRead(entry.path, ["status", "--short", "--", "."], cancellation());
           return { root: entry.name, status: status || "工作区干净" };
         } catch (err) {
+          cancellation()?.throwIfAborted();
           return { error: String(err) };
         }
       }
@@ -720,7 +573,7 @@ export function createWorkspaceTools(
       }),
       execute: async ({ filePath, oldText, newText, replaceAll, edits, reason: rawReason, root }) => {
         const reason = rawReason?.trim() || "局部编辑文件";
-        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
+        if (cancellation()?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
         const resolved = resolveWriteFile(root, filePath);
         if ("status" in resolved) return resolved;
         const external = "error" in resolved ? fullTarget(root, filePath) : undefined;
@@ -757,7 +610,7 @@ export function createWorkspaceTools(
       }),
       execute: async ({ filePath, newContent, reason: rawReason, root }) => {
         const reason = rawReason?.trim() || "写入文件";
-        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+        if (cancellation()?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
         if ("status" in resolved) return resolved;
         if ("error" in resolved) {
@@ -789,7 +642,7 @@ export function createWorkspaceTools(
       }),
       execute: async ({ filePath, text, base64, dataUrl, mimeType, reason: rawReason, root }) => {
         const reason = rawReason?.trim() || "写入素材文件";
-        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+        if (cancellation()?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
         if ("status" in resolved) return resolved;
         const externalFull = "error" in resolved ? fullTarget(root, filePath, "asset") : undefined;

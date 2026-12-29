@@ -4,6 +4,27 @@ import { z } from "zod";
 // counter. Never silently truncate a record or promote a truncated review.
 export const LEGACY_APPROVAL_LIMIT = 500;
 export const MEMORY_TEXT_LIMIT = 4000;
+export const MEMORY_CATEGORIES = [
+  "general",
+  "preference",
+  "fact",
+  "decision",
+  "troubleshooting",
+  "workflow"
+] as const;
+export const MemoryCategorySchema = z.enum(MEMORY_CATEGORIES);
+export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
+export const MemoryImportanceSchema = z.number().min(0).max(1);
+export const MEMORY_USAGE_ACTIONS = [
+  "recalled",
+  "tool_read",
+  "auto_saved",
+  "auto_updated",
+  "tool_saved",
+  "tool_forgotten"
+] as const;
+export const MemoryUsageActionSchema = z.enum(MEMORY_USAGE_ACTIONS);
+export type MemoryUsageAction = z.infer<typeof MemoryUsageActionSchema>;
 export const MemoryTextSchema = z.string().trim().min(1).max(MEMORY_TEXT_LIMIT)
   .refine(value => !/[\u0000\uD800-\uDFFF]/u.test(value), "记忆内容包含无效字符");
 export const MemoryRequestIdSchema = z.string().uuid();
@@ -53,11 +74,21 @@ export const MemoryScopeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("bot"), botId: id }).strict()
 ]);
 export const MemoryCreateSchema = write.extend({
-  scope: MemoryScopeSchema, content: MemoryTextSchema, pinned: z.boolean().optional(), validUntil: expires
-});
+  scope: MemoryScopeSchema,
+  content: MemoryTextSchema,
+  pinned: z.boolean().optional(),
+  validUntil: expires,
+  category: MemoryCategorySchema.optional(),
+  importance: MemoryImportanceSchema.optional()
+}).strict();
 export const MemoryUpdateSchema = existing.extend({
-  content: MemoryTextSchema.optional(), pinned: z.boolean().optional(), validUntil: expires
-}).refine(row => row.content !== undefined || row.pinned !== undefined || row.validUntil !== undefined);
+  content: MemoryTextSchema.optional(),
+  pinned: z.boolean().optional(),
+  validUntil: expires,
+  category: MemoryCategorySchema.optional(),
+  importance: MemoryImportanceSchema.optional()
+}).strict().refine(row => row.content !== undefined || row.pinned !== undefined || row.validUntil !== undefined
+  || row.category !== undefined || row.importance !== undefined);
 export const MemorySetStatusSchema = existing.extend({ status: z.enum(["active", "disabled", "stale"]), validUntil: expires });
 export const MemoryDeleteSchema = existing;
 export const MemoryClearSchema = z.discriminatedUnion("action", [
@@ -89,7 +120,10 @@ export const MemoryPolicyViewSchema = z.object({
   memoryEnabled: z.boolean(), memoryAutoGenerate: z.boolean(),
   revision: MemoryRevisionSchema, projectionState: z.enum(["pending", "in_sync", "failed"]),
   paging: z.literal(true).optional(), resolveConflict: z.literal(true).optional(),
-  semantic: z.enum(["off", "local", "building", "unavailable"]).optional()
+  semantic: z.enum(["off", "local", "building", "unavailable"]).optional(),
+  usageAudit: z.literal(true).optional(),
+  indexControl: z.literal(true).optional(),
+  autoPipeline: z.literal(true).optional()
 }).strict();
 
 export type MemoryCreate = z.infer<typeof MemoryCreateSchema>;
@@ -114,11 +148,12 @@ export const MemoryListSchema = z.object({
   scope: z.enum(["global", "project", "bot"]).optional(),
   projectPath: project.optional(), botId: id.optional(),
   source: z.enum(["manual", "automatic"]).optional(),
+  category: MemoryCategorySchema.optional(),
   pinned: z.boolean().optional(), conflicted: z.boolean().optional()
 }).strict();
 export const MemorySearchSchema = MemoryListSchema.extend({
   query: z.string().trim().min(1).max(512).refine(value => !value.includes("\0"))
-});
+}).strict();
 const sourceRef = z.object({
   kind: z.enum(["task", "chat"]), id, turn: z.number().int().positive(), completedAt: z.number().int().positive(),
   verifiedRevision: z.string().regex(/^[a-f0-9]{40}$/iu).optional()
@@ -138,14 +173,88 @@ export const MemoryManagedRecordSchema = z.object({
   content: z.string(), createdAt: z.number().int().safe(), updatedAt: z.number().int().safe(),
   source: z.enum(["manual", "automatic"]), pinned: z.boolean(), sourceTaskId: id.nullable(), sourceSessionId: id.nullable(),
   provenance: evidence.optional(), state: z.enum(["active", "disabled", "stale"]).optional(),
-  validUntil: z.number().int().safe().optional()
+  validUntil: z.number().int().safe().optional(),
+  category: MemoryCategorySchema.optional(),
+  importance: MemoryImportanceSchema.optional(),
+  accessCount: z.number().int().nonnegative().optional(),
+  lastAccessedAt: z.number().int().safe().optional()
 }).strict();
 export const MemoryPageSchema = z.object({
   records: z.array(MemoryManagedRecordSchema).max(100),
   total: z.number().int().nonnegative(), matches: z.number().int().nonnegative(),
   conflicts: z.number().int().nonnegative(), next: revisionRef.optional()
 }).strict();
+
+export const MemoryUsageQuerySchema = z.object({
+  sessionId: MemoryRequestIdSchema,
+  threadKind: z.enum(["chat", "task"]).optional(),
+  threadId: id.optional(),
+  memoryId: id.optional(),
+  action: MemoryUsageActionSchema.optional(),
+  limit: z.number().int().min(1).max(100).optional()
+}).strict().refine(value => (value.threadKind === undefined) === (value.threadId === undefined),
+  "threadKind 与 threadId 须成对指定");
+
+export const MemoryUsageEntrySchema = z.object({
+  id,
+  memoryId: id,
+  memoryRevision: z.number().int().nonnegative().safe(),
+  threadKind: z.enum(["chat", "task"]),
+  threadId: id,
+  turnId: z.string().min(1).max(128).optional(),
+  action: MemoryUsageActionSchema,
+  scope: z.enum(["global", "project", "bot"]),
+  category: MemoryCategorySchema,
+  reason: z.string().min(1).max(160).optional(),
+  score: z.number().min(0).max(10000).optional(),
+  preview: z.string().max(240).optional(),
+  createdAt: z.number().int().safe()
+}).strict();
+
+export const MemoryUsageResultSchema = z.object({
+  entries: z.array(MemoryUsageEntrySchema).max(100),
+  total: z.number().int().nonnegative()
+}).strict();
+
+export const MemoryUsageClearSchema = write.extend({
+  threadKind: z.enum(["chat", "task"]).optional(),
+  threadId: id.optional()
+}).strict().refine(value => (value.threadKind === undefined) === (value.threadId === undefined),
+  "threadKind 与 threadId 须成对指定");
+
+export const MemoryUsageClearResultSchema = z.object({
+  cleared: z.number().int().nonnegative()
+}).strict();
+
+export const MemoryIndexStatusQuerySchema = local;
+export const MemoryIndexStatusSchema = z.object({
+  lexicalVersion: z.number().int().nonnegative(),
+  totalActive: z.number().int().nonnegative(),
+  lexicalIndexed: z.number().int().nonnegative(),
+  pendingLexical: z.number().int().nonnegative(),
+  semanticMode: z.enum(["off", "local", "building", "unavailable"]),
+  semanticIndexed: z.number().int().nonnegative(),
+  modelVersion: z.string().max(256).nullable()
+}).strict();
+
+export const MemoryRebuildIndexSchema = write.extend({
+  includeVectors: z.boolean().optional()
+}).strict();
+
+export const MemoryRebuildIndexResultSchema = z.object({
+  rebuilt: z.literal(true),
+  lexicalIndexed: z.number().int().nonnegative(),
+  semanticQueued: z.boolean()
+}).strict();
+
 export type MemoryList = z.infer<typeof MemoryListSchema>;
 export type MemorySearch = z.infer<typeof MemorySearchSchema>;
 export type MemoryPage = z.infer<typeof MemoryPageSchema>;
 export type MemoryGet = z.infer<typeof MemoryGetSchema>;
+export type MemoryUsageQuery = z.infer<typeof MemoryUsageQuerySchema>;
+export type MemoryUsageEntry = z.infer<typeof MemoryUsageEntrySchema>;
+export type MemoryUsageResult = z.infer<typeof MemoryUsageResultSchema>;
+export type MemoryUsageClear = z.infer<typeof MemoryUsageClearSchema>;
+export type MemoryIndexStatus = z.infer<typeof MemoryIndexStatusSchema>;
+export type MemoryRebuildIndex = z.infer<typeof MemoryRebuildIndexSchema>;
+export type MemoryRebuildIndexResult = z.infer<typeof MemoryRebuildIndexResultSchema>;

@@ -1,11 +1,11 @@
 import * as Haptics from "expo-haptics";
 import { useState, type ReactNode, type Ref, type ComponentRef } from "react";
-import { Platform, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
+import { Platform, useWindowDimensions, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
 import { ArrowUp, Camera, Check, ArrowLeft, ChevronLeft, ChevronRight, Image as ImageIcon, Paperclip, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
 import { Send, SoundWave, Inbox } from "./OciraIcons";
-import { Appear, PressableScale, StatusDot, useReducedMotion, type IconComponent } from "./ui";
+import { Appear, Button, Sheet, PressableScale, StatusDot, useReducedMotion, type IconComponent } from "./ui";
 
 const ios = Platform.OS === "ios";
 
@@ -33,7 +33,7 @@ export function CircleButton({
       haptic={Haptics.ImpactFeedbackStyle.Light}
       style={(pressed) => [
         styles.circleBtn,
-        { backgroundColor: pressed ? theme.bgHover : flat ? "transparent" : ios ? theme.bgElevated : theme.bgSubtle },
+        { backgroundColor: pressed ? theme.bgHover : flat || ios ? "transparent" : theme.bgSubtle },
         disabled ? styles.disabled : null
       ]}
     >
@@ -168,7 +168,7 @@ export function ListRow({
       ]}
     >
       {Icon ? (
-        <View style={[styles.rowLead, { backgroundColor: destructive ? theme.redBg : selected ? theme.bgElevated : theme.accentSoft }]}>
+        <View style={[styles.rowLead, { backgroundColor: ios ? "transparent" : destructive ? theme.redBg : selected ? theme.bgElevated : theme.accentSoft, ...(ios && {width: 24}) }]}>
           <Icon size={20} color={destructive ? theme.red : iconColor ?? theme.accent} strokeWidth={1.8} />
         </View>
       ) : dotColor ? (
@@ -378,27 +378,42 @@ export function PillComposer({
 }) {
   const { theme } = useTheme();
   const [focused, setFocused] = useState(false);
+  const [inputHeight, setInputHeight] = useState(0);
+  const { height: screenHeight } = useWindowDimensions();
+  const maxDraftHeight = screenHeight < 500 ? 46 : ios && topSlot && screenHeight < 640 ? 56 : screenHeight < 740 ? 90 : 132;
   const reducedMotion = useReducedMotion();
   const hasDraft = Boolean(value.trim());
   const allowSend = !disabled && !voiceListening && (canSend ?? hasDraft);
 
+  const compact = ios && !leftSlot && !voiceListening;
   const barMultipliers = [0.45, 0.85, 1, 0.72, 0.5];
+  // Scroll tall attachments independently. The task editor keeps its actions
+  // beside the draft when an attachment or approval arrives on a small phone.
+  const accessories = topSlot && ios ? (
+    <ScrollView style={styles.composerAccessories} contentContainerStyle={styles.composerTopSlot}
+      keyboardShouldPersistTaps="handled" alwaysBounceVertical={false}>
+      {topSlot}
+    </ScrollView>
+  ) : topSlot ? <View style={styles.composerTopSlot}>{topSlot}</View> : null;
 
   return (
     <View style={[styles.composerWrap, { backgroundColor: theme.bg }]}>
+      {compact && accessories}
       <View
         style={[
           styles.composerCard,
-          ios && { borderRadius: 28, borderCurve: "continuous", borderWidth: focused ? 1.5 : StyleSheet.hairlineWidth },
+          ios && { borderRadius: 24, borderCurve: "continuous", borderWidth: 1 },
+          compact && styles.compactComposer,
           shadow("card", theme),
           {
-            backgroundColor: theme.bgElevated,
+            backgroundColor: ios ? theme.bg : theme.bgElevated,
             borderColor: voiceListening ? theme.red : focused ? theme.accent : theme.borderStrong
           }
         ]}
       >
-        {topSlot ? <View style={styles.composerTopSlot}>{topSlot}</View> : null}
+        {!compact && accessories}
 
+        {compact && onPressPlus && <CircleButton flat icon={Plus} label="添加附件与选项" disabled={disabled} onPress={onPressPlus} />}
         <TextInput
           ref={inputRef}
           accessibilityLabel={placeholder}
@@ -419,10 +434,12 @@ export function PillComposer({
             onFocusInput?.();
           }}
           onBlur={() => setFocused(false)}
-          style={[styles.composerInput, { color: theme.text }]}
+          scrollEnabled={!ios || !!topSlot || inputHeight >= maxDraftHeight}
+          onContentSizeChange={ios ? e => setInputHeight(Math.ceil(e.nativeEvent.contentSize.height)) : undefined}
+          style={[styles.composerInput, ios && inputHeight > 0 && { height: value ? Math.min(maxDraftHeight, inputHeight) : 33 }, compact && { flex: 1, minHeight: 44, paddingTop: 10, paddingBottom: 10, paddingHorizontal: 0 }, { color: theme.text }]}
         />
 
-        {voiceListening ? (
+        {voiceListening && ios ? null : voiceListening ? (
           <View style={styles.composerToolbar}>
             <View style={styles.voiceStatus}>
               <StatusDot color={theme.red} pulse size={8} />
@@ -477,10 +494,10 @@ export function PillComposer({
           </View>
         ) : (
           <View style={styles.composerToolbar}>
-            <View style={styles.composerLeftSlot}>{leftSlot}</View>
+            {!compact && <View style={styles.composerLeftSlot}>{leftSlot}</View>}
 
             <View style={styles.composerRightActions}>
-              {onPressPlus ? (
+              {onPressPlus && !compact ? (
                 <PressableScale
                   hitSlop={4}
                   disabled={disabled}
@@ -555,6 +572,22 @@ export function PillComposer({
           </View>
         )}
       </View>
+      {ios && (onStopVoice || onCancelVoice) && (
+          <Sheet visible={voiceListening} title="语音输入" art="chat" onClose={onCancelVoice ?? onStopVoice ?? (() => undefined)}>
+            <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 22, gap: 20 }}>
+              <View style={{ flexDirection: "row", gap: 5, height: 64, alignItems: "center", justifyContent: "center" }} accessible={false}>
+                {barMultipliers.map((mult, index) => <View key={index} style={{ width: 5, borderRadius: 3,
+                  backgroundColor: theme.text, height: 9 + (reducedMotion ? .6 : Math.max(.16, voiceLevel)) * 48 * mult }} />)}
+              </View>
+              <Text style={{ color: theme.text, fontSize: 17, textAlign: "center" }}>正在听…  {formatVoiceDuration(voiceElapsedSec)}</Text>
+              {!!value && <Text numberOfLines={4} style={{ fontSize: 16, lineHeight: 23, color: theme.textSecondary }}>{value}</Text>}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                {!!onCancelVoice && <Button label="取消" variant="secondary" onPress={onCancelVoice} />}
+                <View style={{ flex: 1 }}><Button label="完成" onPress={onStopVoice ?? onPressVoice ?? (() => undefined)} /></View>
+              </View>
+            </ScrollView>
+          </Sheet>
+      )}
       {bottomSlot}
       {footnote && !bottomSlot ? (
         <Text style={[styles.composerFootnote, { color: theme.textTertiary }]}>{footnote}</Text>
@@ -744,6 +777,7 @@ const styles = StyleSheet.create({
     fontVariant: ["tabular-nums"]
   },
   composerWrap: {
+    flexShrink: ios ? 1 : 0,
     maxWidth: 750, width: "100%", alignSelf: "center",
     paddingHorizontal: spacing.m,
     paddingTop: spacing.xs,
@@ -751,6 +785,7 @@ const styles = StyleSheet.create({
     gap: spacing.xs
   },
   composerCard: {
+    flexShrink: ios ? 1 : 0,
     borderRadius: radius.xl,
     borderWidth: 1,
     paddingHorizontal: spacing.m,
@@ -758,10 +793,17 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.s,
     gap: spacing.s
   },
+  compactComposer: {
+    flexDirection: "row", alignItems: "flex-end", flexShrink: 0, paddingHorizontal: 5, paddingTop: 5, paddingBottom: 5, gap: 4, borderRadius: 28
+  },
+  composerAccessories: {
+    flexGrow: 0, flexShrink: 1, maxHeight: 144
+  },
   composerTopSlot: {
     paddingBottom: 2
   },
   composerInput: {
+    flexShrink: ios ? 1 : 0,
     maxHeight: 132,
     minHeight: ios ? 33 : 38,
     fontSize: ios ? 17 : 16,

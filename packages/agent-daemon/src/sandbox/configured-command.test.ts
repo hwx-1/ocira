@@ -1,38 +1,49 @@
-import { beforeEach, expect, it, vi } from "vitest";
-import { EngineSettingsSchema, type EngineSettings } from "@myagent/protocol-sdk";
-
-const { spawnSync, terminalIsolation, prepareTerminalLaunch } = vi.hoisted(() => ({
-  spawnSync: vi.fn(), terminalIsolation: vi.fn(), prepareTerminalLaunch: vi.fn()
-}));
-vi.mock("node:child_process", () => ({ spawnSync }));
-vi.mock("./terminal-isolation.js", () => ({ terminalIsolation }));
-vi.mock("./terminal-launch.js", () => ({ prepareTerminalLaunch }));
+import { afterEach, expect, it, vi } from "vitest";
+import { EngineSettingsSchema } from "@myagent/protocol-sdk";
+import { engineSettings } from "../system/settings.js";
+import * as isolation from "./terminal-isolation.js";
+import * as launcher from "./terminal-launch.js";
 import { runConfiguredCommand } from "./configured-command.js";
 
-const profile: EngineSettings["sandbox"] = EngineSettingsSchema.parse({
-  sandbox: { mode: "workspace-write", allowNetwork: false, autoSaveChatAssets: false }
-}).sandbox;
-beforeEach(() => { vi.resetAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-it("blocks a configured script without spawning when the native wrapper is unavailable", () => {
-  terminalIsolation.mockReturnValue("unavailable");
-  prepareTerminalLaunch.mockImplementation(() => { throw new Error("native sandbox unavailable"); });
-  expect(runConfiguredCommand(profile, "/fixture", "setup", 100)).toEqual({
-    ok: false, output: "", reason: "native sandbox unavailable"
+it("blocks a configured script before preparing a shell if isolation is unavailable", async () => {
+  const settings = EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write", allowNetwork: false } });
+  vi.spyOn(engineSettings, "get").mockReturnValue(settings);
+  vi.spyOn(isolation, "terminalIsolation").mockReturnValue("unavailable");
+  const launch = vi.spyOn(launcher, "prepareTerminalLaunch");
+  await expect(runConfiguredCommand(settings.sandbox, ".", "setup", 100)).resolves.toMatchObject({
+    ok: false, output: "", reason: expect.stringContaining("系统终端沙箱")
   });
-  expect(spawnSync).not.toHaveBeenCalled();
+  expect(launch).not.toHaveBeenCalled();
 });
 
-it("runs and cleans up only the selected wrapper on failure", () => {
+it("runs and cleans up only the selected wrapper on failure", async () => {
+  const settings = EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write", allowNetwork: false } });
+  vi.spyOn(engineSettings, "get").mockReturnValue(settings);
+  vi.spyOn(isolation, "terminalIsolation").mockReturnValue("linux");
   const cleanup = vi.fn();
-  terminalIsolation.mockReturnValue("linux");
-  prepareTerminalLaunch.mockReturnValue({ file: "fixture-wrapper", args: ["wrapped"], env: { PATH: "/fixture" }, cleanup });
-  spawnSync.mockReturnValue({ status: 1, stdout: "", stderr: "fixture failed" });
-  expect(runConfiguredCommand(profile, "/fixture", "setup", 100)).toEqual({
+  const prepare = vi.spyOn(launcher, "prepareTerminalLaunch").mockReturnValue({
+    file: process.execPath, args: ["-e", "console.error('fixture failed');process.exitCode=1"],
+    env: {}, pipeOnly: true, cleanup
+  });
+  await expect(runConfiguredCommand(settings.sandbox, ".", "setup", 5000)).resolves.toEqual({
     ok: false, output: "fixture failed", reason: "退出码 1"
   });
-  expect(prepareTerminalLaunch).toHaveBeenCalledWith("linux", profile, "/fixture", [], "setup");
-  expect(spawnSync).toHaveBeenCalledExactlyOnceWith("fixture-wrapper", ["wrapped"],
-    expect.objectContaining({ timeout: 100, env: { PATH: "/fixture" } }));
+  expect(prepare).toHaveBeenCalledOnce();
   expect(cleanup).toHaveBeenCalledOnce();
+});
+
+it.skipIf(process.platform === "win32")("does not block cancellation or timers while setup is running", async () => {
+  const settings = EngineSettingsSchema.parse({ sandbox: { mode: "full-access" } });
+  vi.spyOn(engineSettings, "get").mockReturnValue(settings);
+  vi.stubEnv("SHELL", "/bin/sh");
+  const controller = new AbortController();
+  const cancel = setTimeout(() => controller.abort(), 80);
+  try {
+    await expect(runConfiguredCommand(settings.sandbox, ".", "sleep 8", 3000, controller.signal))
+      .resolves.toMatchObject({ ok: false, reason: "任务已取消" });
+    await expect(runConfiguredCommand(settings.sandbox, ".", "sleep 8", 100))
+      .resolves.toMatchObject({ ok: false, reason: "命令执行超时" });
+  } finally { clearTimeout(cancel); }
 });

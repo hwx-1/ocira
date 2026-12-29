@@ -238,8 +238,8 @@ export class BotRpc {
       if (method === "bot.syncNow") void this.botSync.syncNow();
       reply(this.botSync.getStatus());
     }),
-    "bot.list": ({ remote, reply }) => {
-      if (remote) return reply(new RemotePolicy().groups.bots());
+    "bot.list": ({ remote, reply, params }) => {
+      if (remote) return reply(new RemotePolicy().groups.bots(params?.available === true));
       // 列表即初始化旧 Bot 文件；单个损坏目录不应阻止整个列表与群聊加载。
       reply(daemonDb.listBots().map((b) => {
         try { ensureBotFiles(b); } catch (err) { console.error(`[Bots] 初始化 ${b.id} 文件失败: ${String(err)}`); }

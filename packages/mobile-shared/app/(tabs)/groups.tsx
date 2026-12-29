@@ -85,7 +85,7 @@ export default function MobileGroupsScreen() {
     <Screen>
       <PageHeader title="群聊" onMenu={openDrawer}
         right={readable && <CircleButton icon={RefreshCw} label="刷新群聊列表" disabled={loading} onPress={() => void load()} />}>
-        {active && (
+        {active && !ios && (
           <View style={[styles.statusPill, { backgroundColor: peerOnline ? theme.greenBg : theme.bgSubtle }]}>
             <StatusDot color={peerOnline ? theme.green : theme.textTertiary} pulse={peerOnline} size={6} />
             <Text style={[styles.statusPillText, { color: peerOnline ? theme.green : theme.textSecondary }]}>
@@ -187,7 +187,7 @@ export default function MobileGroupsScreen() {
               <PressableScale
                 scaleTo={pressScale.subtle}
                 onPress={() => router.push({ pathname: "/group/[id]", params: { id: item.id } })}
-                style={(pressed) => [styles.row, ios && [styles.iosRow, { backgroundColor: theme.bgElevated }], pressed && { backgroundColor: theme.bgSubtle }]}
+                style={(pressed) => [styles.row, pressed && { backgroundColor: theme.bgSubtle }]}
               >
                 {/* 2x2 Bot Mosaic Avatar */}
                 <View style={[styles.mosaic, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
@@ -199,7 +199,7 @@ export default function MobileGroupsScreen() {
                 <View
                   style={[
                     styles.rowBody,
-                    !ios && !isLast && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }
+                    !isLast && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }
                   ]}
                 >
                   <View style={styles.rowTop}>
@@ -264,7 +264,6 @@ const styles = StyleSheet.create({
   round: { borderRadius: 21 },
   everyone: { width: 42, height: 42, borderRadius: 21, alignItems: "center", justifyContent: "center" },
   who: { ...typeScale.caption, fontWeight: "600" },
-  iosRow: { borderRadius: 21, borderCurve: "continuous", marginHorizontal: 16, marginBottom: 10 },
   listHeading: { ...typeScale.callout, fontWeight: "600", marginLeft: 20, marginTop: 12, marginBottom: 9 },
   list: { paddingBottom: spacing.xxl },
   row: {

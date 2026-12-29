@@ -145,6 +145,7 @@ const SOURCE_INSPECTION_TOOL_NAMES = new Set([
   "web.fetch",
   "web.search",
   "browser.fetch",
+  "browser.search",
   "skill.host.read",
   "skill.host.readResource",
   "collab.listBots",

@@ -125,6 +125,21 @@ describe("GroupPlanCard", () => {
     expect(html).not.toContain("展开其余");
   });
 
+  it("shows one compact summary from the board snapshot even when names and titles contain delimiters", () => {
+    const step = { id: "edit", botId: "fe", botName: "开发，A", title: "核对「工具区」", status: "claimed" as const };
+    const msg: GroupMessageView = {
+      id: 302, groupId: "g1", sender: "system", botId: null, kind: "text", taskId: null,
+      content: "旧客户端的文案可能不同", createdAt: Date.now(),
+      meta: { intent: "progress", planProgress: { summary: "执行中 · 已交付 0/1", steps: [step] } }
+    };
+    expect(isGroupProgressMessage(msg)).toBe(true);
+    expect(parseProgressSteps(msg, bots)).toEqual([{ ...step, index: 1 }]);
+    const html = renderToStaticMarkup(<GroupProgressCard message={msg} bots={bots} />);
+    expect(html).toContain("执行中 · 已交付 0/1");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("<ol");
+  });
+
   it("parses progress messages and renders steer notices cleanly", () => {
     const progressMsg: GroupMessageView = {
       id: 301,
@@ -160,5 +175,31 @@ describe("GroupPlanCard", () => {
     expect(isGroupSteerMessage(steerMsg)).toBe(true);
     const steerHtml = renderToStaticMarkup(<GroupSteerNotice message={steerMsg} />);
     expect(steerHtml).toContain("已中途同步新方向");
+  });
+
+  it("keeps the original plan and adds corrections once without treating a blocked review as success", () => {
+    const message: GroupMessageView = {
+      id: 20, groupId: "g1", sender: "system", botId: null, kind: "text", taskId: null, createdAt: 1,
+      content: "总控计划 · 资深前端工程师「调整工具区」",
+      meta: { sourceMessageId: 19, planState: "executing", planSteps: [
+        { id: "base", botId: "fe", botName: "资深前端工程师", title: "调整工具区", kind: "edit" }
+      ] }
+    };
+    const done = { id: "base", title: "调整工具区", planSourceId: 19, status: "completed", assigneeBotId: "fe" } as GroupBoardTaskView;
+    const blocked = renderToStaticMarkup(<GroupPlanCard message={message} boardTasks={[done]} bots={bots} planState="blocked" />);
+    expect(blocked).toContain("验收未通过");
+    expect(blocked).not.toContain("1/1 已完成");
+    expect(blocked).not.toContain("width:100%");
+    expect(blocked).toContain("查看 1 步");
+    expect(blocked).not.toContain("调整工具区");
+    const board: GroupBoardTaskView[] = [
+      done, { ...done, id: "other", planSourceId: 41 }, { ...done, id: "fix", title: "修复回弹", status: "claimed" },
+      { ...done, id: "verify", title: "复测", status: "waiting_dependency", assigneeBotId: "fs" }
+    ];
+    expect(parsePlanSteps(message, board, bots).map(step => step.id)).toEqual(["base", "fix", "verify"]);
+    const running = renderToStaticMarkup(<GroupPlanCard message={message} boardTasks={board} bots={bots} planState="executing" />);
+    expect(running).toContain("1/3 已完成");
+    expect(running).toContain("修复回弹");
+    expect(running).toContain("等待前置");
   });
 });

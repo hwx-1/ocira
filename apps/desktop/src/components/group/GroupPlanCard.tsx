@@ -55,6 +55,8 @@ const STEP_STATUS_CLASS: Record<string, string> = {
 const PLAN_STATE_META: Record<string, { label: string; className: string; pulse?: boolean }> = {
   executing: { label: "执行中", className: "bg-accent/10 text-accent", pulse: true },
   reviewing: { label: "验收中", className: "bg-amber-bg text-amber", pulse: true },
+  decide: { label: "待决定", className: "bg-active text-fg" },
+  blocked: { label: "验收未通过", className: "bg-active text-fg" },
   paused: { label: "已暂停", className: "bg-active text-fg-muted" },
   completed: { label: "已完成", className: "bg-green-bg text-green" },
   cancelled: { label: "已取消", className: "bg-active text-fg-faint" }
@@ -68,7 +70,7 @@ export function isGroupPlanMessage(m: GroupMessageView): boolean {
 
 export function isGroupProgressMessage(m: GroupMessageView): boolean {
   if (m.kind !== "text" || m.sender !== "system") return false;
-  return m.content.startsWith("任务进度 · ");
+  return Array.isArray(m.meta?.planProgress?.steps) || m.content.startsWith("任务进度 · ");
 }
 
 export function isGroupSteerMessage(m: GroupMessageView): boolean {
@@ -95,7 +97,12 @@ export function parsePlanSteps(
   const liveById = new Map(liveRows.map((row) => [row.id, row]));
 
   if (Array.isArray(message.meta?.planSteps) && message.meta.planSteps.length > 0) {
-    return message.meta.planSteps.map((step, idx) => {
+    // Corrections extend the same plan. Preserve the original ordering and include later steps once.
+    const original = new Set(message.meta.planSteps.map(step => step.id));
+    const steps = [...message.meta.planSteps, ...liveRows.filter(row => !original.has(row.id)).map(row => ({
+      id: row.id, botId: row.assigneeBotId ?? "", botName: "成员", title: row.title
+    }))];
+    return steps.map((step, idx) => {
       const live = liveById.get(step.id);
       const botId = live?.assigneeBotId ?? (step.botId || findBotByName(bots, step.botName)?.id);
       const botName = (botId ? bots.get(botId)?.name : undefined) ?? step.botName;
@@ -147,6 +154,8 @@ export function parseProgressSteps(
   message: GroupMessageView,
   bots: Map<string, BotInfo>
 ): ParsedPlanStep[] {
+  const progress = message.meta?.planProgress;
+  if (Array.isArray(progress?.steps)) return progress.steps.map((step, index) => ({ ...step, index: index + 1 }));
   const body = message.content.replace(/^任务进度\s*·\s*/, "").trim();
   const parsed: ParsedPlanStep[] = [];
   const pattern = /([^，,]+?)「([^」]+)」\s*([a-z_]+)?/giu;
@@ -212,7 +221,7 @@ export function GroupPlanCard({
   onOpenTask?: (taskId: string) => void;
 }) {
   const steps = useMemo(() => parsePlanSteps(message, boardTasks, bots), [message, boardTasks, bots]);
-  const [expanded, setExpanded] = useState(steps.length <= COLLAPSE_THRESHOLD);
+  const [fold, setFold] = useState<{ blocked: boolean; expanded: boolean }>();
 
   if (steps.length === 0) {
     return (
@@ -226,8 +235,10 @@ export function GroupPlanCard({
   const doneCount = steps.filter((s) => s.status === "completed").length;
   const runningCount = steps.filter((s) => s.status === "running" || s.status === "claimed").length;
   const failedCount = steps.filter((s) => s.status === "failed").length;
-  const collapsible = steps.length > COLLAPSE_THRESHOLD;
-  const visibleSteps = expanded ? steps : selectPreviewSteps(steps);
+  const blocked = planState === "blocked" || planState === "decide";
+  const collapsible = blocked || steps.length > COLLAPSE_THRESHOLD;
+  const expanded = fold?.blocked === blocked ? fold.expanded : !collapsible;
+  const visibleSteps = expanded ? steps : blocked ? [] : selectPreviewSteps(steps);
   const hiddenCount = steps.length - visibleSteps.length;
 
   const effectiveState = hasLiveStatus
@@ -245,9 +256,9 @@ export function GroupPlanCard({
           <ListChecks size={14} className="text-accent" />
           总控计划
         </span>
-        <span className="shrink-0 text-[11px] tabular-nums text-fg-muted">
+        {!blocked && <span className="shrink-0 text-[11px] tabular-nums text-fg-muted">
           {hasLiveStatus ? `${doneCount}/${steps.length} 已完成` : `共 ${steps.length} 项步骤`}
-        </span>
+        </span>}
         {stateBadge && (
           <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${stateBadge.className}`}>
             {stateBadge.pulse && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />}
@@ -255,7 +266,7 @@ export function GroupPlanCard({
           </span>
         )}
         <div className="ml-auto flex items-center gap-1.5">
-          <span className="shrink-0 text-[10.5px] text-fg-faint">{relativeTime(message.createdAt)}</span>
+          {!blocked && <span className="shrink-0 text-[10.5px] text-fg-faint">{relativeTime(message.createdAt)}</span>}
           {onOpenBoard && (
             <button
               type="button"
@@ -270,16 +281,16 @@ export function GroupPlanCard({
               type="button"
               aria-expanded={expanded}
               className="inline-flex items-center gap-0.5 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted ring-1 ring-line transition-colors hover:text-fg"
-              onClick={() => setExpanded((v) => !v)}
+              onClick={() => setFold({ blocked, expanded: !expanded })}
             >
               {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-              {expanded ? "收起" : `展开全部`}
+              {expanded ? "收起" : blocked ? `查看 ${steps.length} 步` : "展开全部"}
             </button>
           )}
         </div>
       </div>
 
-      {hasLiveStatus && (
+      {hasLiveStatus && !blocked && (
         <div className="mx-3.5 mb-2 h-[3px] overflow-hidden rounded-full bg-active">
           <div className="flex h-full w-full">
             {doneCount > 0 && (
@@ -295,7 +306,7 @@ export function GroupPlanCard({
         </div>
       )}
 
-      <ol className="m-0 list-none space-y-0.5 px-2 pb-2">
+      {visibleSteps.length > 0 && <ol className="m-0 list-none space-y-0.5 px-2 pb-2">
         {visibleSteps.map((step) => {
           const bot = step.botId ? bots.get(step.botId) : undefined;
           const statusLabel = step.status ? STEP_STATUS_LABEL[step.status] ?? step.status : null;
@@ -339,13 +350,13 @@ export function GroupPlanCard({
             </li>
           );
         })}
-      </ol>
+      </ol>}
 
-      {collapsible && !expanded && hiddenCount > 0 && (
+      {!blocked && collapsible && !expanded && hiddenCount > 0 && (
         <button
           type="button"
           className="flex w-full items-center justify-center gap-1 border-t border-line/50 bg-surface/40 py-1.5 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-surface/80 hover:text-fg"
-          onClick={() => setExpanded(true)}
+          onClick={() => setFold({ blocked, expanded: true })}
         >
           <ChevronDown size={12} />
           展开其余 {hiddenCount} 项步骤
@@ -363,7 +374,8 @@ export function GroupProgressCard({
   bots: Map<string, BotInfo>;
 }) {
   const steps = useMemo(() => parseProgressSteps(message, bots), [message, bots]);
-  const [expanded, setExpanded] = useState(steps.length <= COLLAPSE_THRESHOLD);
+  const summary = message.meta?.planProgress?.summary;
+  const [expanded, setExpanded] = useState(!summary && steps.length <= COLLAPSE_THRESHOLD);
 
   if (steps.length === 0) {
     return (
@@ -373,8 +385,8 @@ export function GroupProgressCard({
     );
   }
 
-  const collapsible = steps.length > COLLAPSE_THRESHOLD;
-  const visible = expanded ? steps : steps.slice(0, PREVIEW_LIMIT);
+  const collapsible = !!summary || steps.length > COLLAPSE_THRESHOLD;
+  const visible = expanded ? steps : summary ? [] : steps.slice(0, PREVIEW_LIMIT);
 
   return (
     <section
@@ -387,20 +399,21 @@ export function GroupProgressCard({
           任务进度
         </span>
         <span className="text-[11px] tabular-nums text-fg-muted">
-          {steps.filter((s) => s.status === "completed").length}/{steps.length} 已完成
+          {summary ?? (steps.filter(s => s.status === "completed").length + "/" + steps.length + " 已完成")}
         </span>
         <span className="ml-auto text-[10.5px] text-fg-faint">{relativeTime(message.createdAt)}</span>
         {collapsible && (
           <button
             type="button"
             className="inline-flex items-center gap-0.5 rounded-full bg-surface px-2 py-0.5 text-[11px] text-fg-muted ring-1 ring-line hover:text-fg"
+            aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? "收起" : `展开全部`}
           </button>
         )}
       </div>
-      <ol className="m-0 list-none space-y-0.5 px-2 pb-2">
+      {visible.length > 0 && <ol className="m-0 list-none space-y-0.5 px-2 pb-2">
         {visible.map((step) => {
           const bot = step.botId ? bots.get(step.botId) : undefined;
           const label = step.status ? STEP_STATUS_LABEL[step.status] ?? step.status : "";
@@ -419,7 +432,7 @@ export function GroupProgressCard({
             </li>
           );
         })}
-      </ol>
+      </ol>}
     </section>
   );
 }

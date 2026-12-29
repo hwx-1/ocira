@@ -1,9 +1,20 @@
+import type { MemoryCategory } from "@myagent/protocol-sdk";
+
+export interface MemoryBlockRecordMeta {
+  id: string;
+  revision: number;
+  scope: "global" | "project" | "bot";
+  category: MemoryCategory;
+}
+
 /** Values are individual JSON strings escaped by the memory store.
  * Never truncate, parse or reinterpret text from a rendered prompt. */
 export interface MemoryBlock {
   scope: "global" | "project" | "bot";
   records: readonly string[];
+  recordsMeta?: readonly MemoryBlockRecordMeta[];
   notice?: string;
+  onInjected?: (admitted: readonly MemoryBlockRecordMeta[]) => void;
 }
 
 export function renderMemoryBlocks(blocks: readonly MemoryBlock[]): string {
@@ -36,11 +47,16 @@ export function memoryAllowance(window: number) {
 export function fitMemoryBlocks(blocks: readonly MemoryBlock[], fits: (text: string) => boolean, maxRecords = Infinity) {
   const full = renderMemoryBlocks(blocks);
   const total = blocks.reduce((n, b) => n + b.records.length, 0);
-  if (full && total <= maxRecords && fits(full)) return { text: full, included: blocks.length, records: total };
+  if (full && total <= maxRecords && fits(full)) {
+    const admitted = blocks.map(block => ({ block, meta: block.recordsMeta ? [...block.recordsMeta] : [] }));
+    return { text: full, included: blocks.length, records: total, admitted };
+  }
 
-  const selected = blocks.map(block => ({ ...block, records: [] as string[] }));
+  const selected = blocks.map(block => ({ ...block, records: [] as string[], meta: [] as MemoryBlockRecordMeta[] }));
   const render = () => renderMemoryBlocks(selected);
-  if (selected.some(block => block.notice) && !fits(render())) return { text: "", included: 0, records: 0 };
+  if (selected.some(block => block.notice) && !fits(render())) {
+    return { text: "", included: 0, records: 0, admitted: [] as Array<{ block: MemoryBlock; meta: MemoryBlockRecordMeta[] }> };
+  }
   let count = 0;
   const rounds = Math.max(0, ...blocks.map(block => block.records.length));
   for (let rank = 0; rank < rounds; rank++) {
@@ -50,8 +66,17 @@ export function fitMemoryBlocks(blocks: readonly MemoryBlock[], fits: (text: str
       const records = selected[i].records;
       records.push(block.records[rank]);
       if (!fits(render())) records.pop();
-      else count++;
+      else {
+        count++;
+        const meta = block.recordsMeta?.[rank];
+        if (meta) selected[i].meta.push(meta);
+      }
     }
   }
-  return { text: render(), records: count, included: selected.filter(block => block.notice || block.records.length).length };
+  return {
+    text: render(),
+    records: count,
+    included: selected.filter(block => block.notice || block.records.length).length,
+    admitted: selected.map((entry, idx) => ({ block: blocks[idx], meta: entry.meta }))
+  };
 }

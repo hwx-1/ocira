@@ -1,3 +1,4 @@
+import { ChoiceField } from "../Controls";
 import React, { createContext, useContext, useId } from "react";
 import { Loader2 } from "lucide-react";
 import { t } from "../../lib/i18n";
@@ -101,8 +102,8 @@ export function Switch({
       onClick={() => onChange(!checked)}
       className="settings-switch relative inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-50"
     >
-      <span aria-hidden className={`relative h-5 w-9 rounded-full motion-safe:transition-colors ${checked ? "bg-green" : "bg-active"}`}>
-        <span className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-surface shadow-sm motion-safe:transition-transform ${checked ? "translate-x-4" : ""}`} />
+      <span aria-hidden className="relative rounded-full motion-safe:transition-colors">
+        <span className="absolute left-0.5 top-0.5 rounded-full shadow-sm motion-safe:transition-transform" />
       </span>
     </button>
   );
@@ -171,22 +172,8 @@ export function Select({
   className?: string;
 }) {
   const ari = useRowA11y(label);
-  return (
-    <select
-      aria-label={label}
-      {...ari}
-      className={`oc-field px-2.5 py-1.5 text-xs disabled:opacity-50 ${className}`}
-      value={value}
-      disabled={disabled}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      {options.map(([id, label]) => (
-        <option key={id} value={id}>
-          {label}
-        </option>
-      ))}
-    </select>
-  );
+  return <ChoiceField aria-label={label} {...ari} disabled={disabled} className={className}
+    value={value} options={options} onChange={onChange} />;
 }
 
 export const INPUT_CLASS =

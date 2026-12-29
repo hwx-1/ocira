@@ -13,7 +13,7 @@ type Wire = { tools?: { function: { name: string } }[]; messages: { role: string
 
 // Real desktop transport + AI SDK. Only enumerate a synthetic allowlist;
 // no window is activated, captured or sent an input event.
-test.skipIf(process.platform !== "darwin")("chat and task reach Computer Use through separate one-shot approvals", async () => {
+test.skipIf(process.platform !== "darwin")("local chat and task respect the same computer access preset over stdio", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-computer-stdio-"));
   const project = path.join(home, "project");
   fs.mkdirSync(project);
@@ -80,8 +80,14 @@ test.skipIf(process.platform !== "darwin")("chat and task reach Computer Use thr
     const prompt = "用电脑操控查看授权应用列表";
     const chat = { messages: [{ role: "user", content: prompt }], preferredModelId: model };
     const task = { prompt, workspace: project, isolation: "local", modelChoice: { mode: "manual", modelId } };
-    for (const enabled of [false, true]) {
-      await rpc("settings.update", { patch: { approval: { policy: "never" }, computerUse: { enabled, allowedApps: [bundleId] } } });
+    for (const [enabled, mode, policy, auto] of [
+      [false, "full-access", "never", false],
+      [true, "workspace-write", "never", false],
+      [true, "full-access", "always", false],
+      [true, "full-access", "local-auto", true],
+      [true, "full-access", "never", true]
+    ] as const) {
+      await rpc("settings.update", { patch: { sandbox: { mode }, approval: { policy }, computerUse: { enabled, allowedApps: [bundleId] } } });
       for (const [method, params, done] of [["chat.send", chat, "chat.done"], ["task.start", task, "task.finished"]] as const) {
         calls.length = events.length = 0;
         approved = method === "task.start";
@@ -90,12 +96,19 @@ test.skipIf(process.platform !== "darwin")("chat and task reach Computer Use thr
         const names = calls[0]?.tools?.map(t => t.function.name).filter(n => n.startsWith("computer_")) ?? [];
         expect(names.sort(), method + JSON.stringify(events.slice(-2))).toEqual(enabled ? COMPUTER_TOOL_NAMES.map(n => n.replace(".", "_")).sort() : []);
         const reviews = events.filter(e => e.type === "computer.review" || e.type === "approval.required");
-        expect(reviews).toHaveLength(enabled ? 1 : 0);
+        expect(reviews, method + " " + mode + " " + policy).toHaveLength(enabled && !auto ? 1 : 0);
         if (!enabled) continue;
         expect(calls[1].messages.at(-1)).toMatchObject({
-          role: "tool", content: expect.stringContaining(approved ? bundleId : "用户拒绝")
+          role: "tool", content: expect.stringContaining(auto || approved ? bundleId : "用户拒绝")
         });
-        if (approved) {
+        if (auto) {
+          if (method === "task.start") {
+            expect(events.filter(e => e.type === "computer.action").map(e => e.status)).toEqual(["running", "completed"]);
+            expect(events).toContainEqual(expect.objectContaining({ type: "approval.resolved", auto: true, resolvedBy: "policy:local-auto" }));
+          } else {
+            expect(events.filter(e => e.type === "computer.progress").map(e => e.phase)).toEqual(["started", "completed"]);
+          }
+        } else if (approved) {
           expect(reviews[0]).toMatchObject({ actionType: "computer.apps", desktopOnly: true });
           expect(events.filter(e => e.type === "computer.action").map(e => e.status)).toEqual(["awaiting_approval", "running", "completed"]);
         } else {

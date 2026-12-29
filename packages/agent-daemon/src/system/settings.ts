@@ -67,7 +67,9 @@ function assertSettingsKeys(
       if (plain(value)) assertSettingsKeys(value, { setup: "", timeoutMs: 120_000 }, "environment.projects.<path>");
       continue;
     }
-    if (!own(shape, key)) throw new Error(`未知的设置字段：${field}`);
+    // Optional schema keys (notably networkMode) are absent from the parsed defaults.
+    const fields = at === "sandbox" ? EngineSettingsSchema.shape.sandbox.removeDefault().shape : shape;
+    if (!own(fields, key)) throw new Error(`未知的设置字段：${field}`);
     if (plain(value) && plain(shape[key])) assertSettingsKeys(value, shape[key], field);
     if (field === "hooks.events" && Array.isArray(value)) {
       for (const rule of value) {

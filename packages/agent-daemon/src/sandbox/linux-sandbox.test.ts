@@ -4,7 +4,16 @@ import path from "node:path";
 import net from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { expect, it } from "vitest";
+import { terminalStdio } from "./terminal-process.js";
 import { isLinuxSandboxAvailable, linuxSandboxArgs, wrapWithLinuxSandbox } from "./linux-sandbox.js";
+
+function runSpec(spec: ReturnType<typeof wrapWithLinuxSandbox>) {
+  try {
+    return spawnSync(spec.file, spec.args, {
+      encoding: "utf8", env: spec.envOverride, timeout: 5_000, stdio: terminalStdio(spec)
+    });
+  } finally { spec.cleanup(); }
+}
 
 it.skipIf(process.platform !== "linux")("mounts only the selected roots, and requests network isolation when disabled", () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-linux-layout-"));
@@ -33,7 +42,7 @@ it.skipIf(process.platform !== "linux")("real namespace permits project writes a
   try {
     const command = `test ! -e '${outside}' && printf ok > receipt && printf sandbox-copy > '${outside}'`;
     const wrapped = wrapWithLinuxSandbox(command, { workspaceRoot: project, mode: "workspace-write", allowNetwork: true });
-    const result = spawnSync(wrapped.file, wrapped.args, { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 5_000 });
+    const result = runSpec(wrapped);
     expect(result.status, result.stderr).toBe(0);
     expect(fs.readFileSync(path.join(project, "receipt"), "utf8")).toBe("ok");
     expect(fs.readFileSync(outside, "utf8")).toBe("do not mount");
@@ -50,7 +59,7 @@ it.skipIf(process.platform !== "linux" || !process.env.OCIRA_REQUIRE_LINUX_SANDB
       const spec = wrapWithLinuxSandbox(
         "test -r .git/config && test ! -w .git/config && test ! -w .agents && printf ok > receipt",
         { workspaceRoot: base, mode: "workspace-write", allowNetwork: true });
-      const result = spawnSync(spec.file, spec.args, { encoding: "utf8", timeout: 5_000 });
+      const result = runSpec(spec);
       expect(result.status, result.stderr).toBe(0);
       expect(fs.readFileSync(path.join(base, "receipt"), "utf8")).toBe("ok");
     } finally { fs.rmSync(base, { recursive: true, force: true }); }
@@ -63,7 +72,7 @@ it.skipIf(process.platform !== "linux" || !process.env.OCIRA_REQUIRE_LINUX_NETWO
   expect(available, "network namespace kernel probe").toBe(true);
   const host = fs.readlinkSync("/proc/self/ns/net");
   const wrap = wrapWithLinuxSandbox("readlink /proc/self/ns/net", { mode: "read-only", allowNetwork: false });
-  const output = spawnSync(wrap.file, wrap.args, { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 5_000 });
+  const output = runSpec(wrap);
   expect(output.status, output.stderr).toBe(0);
   expect(output.stdout.trim()).toMatch(/^net:\[\d+\]$/u);
   expect(output.stdout.trim()).not.toBe(host);
@@ -84,15 +93,15 @@ it.skipIf(process.platform !== "linux" ||
           { mode: "read-only", allowNetwork });
         return await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
           const child = spawn(spec.file, spec.args, {
-            cwd: "/", env: { PATH: "/usr/bin:/bin" }, stdio: ["ignore", "pipe", "pipe"],
+            cwd: "/", env: spec.envOverride, stdio: terminalStdio(spec),
             signal: AbortSignal.timeout(4_000)
           });
           let stdout = "", stderr = "";
-          child.stdout.on("data", chunk => { stdout += String(chunk); });
-          child.stderr.on("data", chunk => { stderr += String(chunk); });
+          child.stdout!.on("data", chunk => { stdout += String(chunk); });
+          child.stderr!.on("data", chunk => { stderr += String(chunk); });
           child.once("error", reject);
           child.once("close", status => resolve({ status, stdout, stderr }));
-        });
+        }).finally(spec.cleanup);
       };
       const online = await run(true);
       expect(online.status, online.stderr).toBe(0);

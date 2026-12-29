@@ -77,6 +77,19 @@ export function createWorkersRepository(db: Database.Database) {
     return db.prepare(`SELECT * FROM workers ${where} ORDER BY created_at DESC LIMIT ?`).all(...args) as WorkerRow[];
   }
 
+  /** Scheduling is based on every live assignment, independent of pagination in the worker list. */
+  function listActiveGroupWorkers(groupId: string) {
+    return db.prepare(`SELECT w.id, w.bot_id AS botId, w.agent_kind AS agentKind, t.id AS taskId,
+        t.group_thread_id AS threadId, t.status, t.expert_id AS expertId
+      FROM workers w JOIN tasks t ON t.id = w.task_id
+      WHERE w.group_id = ? AND w.bot_id IS NOT NULL AND w.released_at IS NULL
+        AND t.archived_at IS NULL AND t.status IN ('queued', 'running', 'waiting_input')
+      ORDER BY w.created_at DESC`).all(groupId) as Array<{
+        id: string; botId: string; agentKind: string; taskId: string; threadId: string | null;
+        status: "queued" | "running" | "waiting_input"; expertId: string | null;
+      }>;
+  }
+
   function setWorkerTask(id: string, taskId: string) {
     db.prepare("UPDATE workers SET task_id = ?, updated_at = ? WHERE id = ?").run(taskId, Date.now(), id);
   }
@@ -117,7 +130,7 @@ export function createWorkersRepository(db: Database.Database) {
   }
 
   return {
-    createWorker, getWorker, listWorkers, setWorkerTask, attachWorkerWorktree, setWorkerFlags,
+    createWorker, getWorker, listWorkers, listActiveGroupWorkers, setWorkerTask, attachWorkerWorktree, setWorkerFlags,
     releaseWorker, setWorkerTerminal
   };
 }

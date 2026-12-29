@@ -1,9 +1,10 @@
+import { TaskToolbar } from "@/tasks/TaskToolbar";
 import { useSheetExit } from "@/navigation/useSheetExit";
 import { taskSearch } from "@/lib/mobile-search";
 import * as Haptics from "expo-haptics";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Platform, RefreshControl, TextInput, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Platform, RefreshControl, Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Check,
   ChevronDown,
@@ -16,8 +17,7 @@ import {
   QrCode,
   RefreshCw,
   Search,
-  ShieldCheck,
-  X
+  ShieldCheck
 } from "lucide-react-native";
 import { ApprovalSheet } from "@/tasks/ApprovalSheet";
 import { ConnectionArt } from "@/components/OciraArt";
@@ -95,12 +95,17 @@ function TasksView() {
   const toggleProject = useCallback((key: string, next: boolean) => {
     setExpandedProjects((current) => new Map(current).set(key, next));
   }, []);
+  // A search must also find items in manually collapsed projects.
+  const [searchFolds, setSearchFolds] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [resyncHint, setResyncHint] = useState(false);
 
   const [cloudArchived, setCloudArchived] = useState(false);
+  useEffect(() => { if (ios) setSearchFolds(new Map()); }, [keyword, scope, filter, cloudArchived, selectedProject]);
+  const folds = keyword ? searchFolds : expandedProjects;
+  const fold = keyword ? (key: string, next: boolean) => setSearchFolds(old => new Map(old).set(key, next)) : toggleProject;
   const fetchTasks = useCallback(async (cursor: string | null, signal: AbortSignal) => {
     const page = await api.fetchCloudTasks({ limit: 50, archived: cloudArchived, cursor, signal });
     return { rows: page.tasks, next: page.hasMore ? page.nextCursor || null : null };
@@ -108,6 +113,7 @@ function TasksView() {
   const cloud = useHistoryPages(fetchTasks, cloudTaskKey);
 
   const openCloudTask = (task: CloudTaskSummary) => {
+    if (ios) Keyboard.dismiss();
     router.push({
       pathname: "/cloud-task/[deviceId]/[taskId]",
       params: { deviceId: task.deviceId, taskId: task.id }
@@ -241,10 +247,22 @@ function TasksView() {
             ? active.hostName
             : `${active.hostName} · 离线`;
 
+  const openLiveTask = (id: string) => {
+    if (ios) Keyboard.dismiss();
+    router.push({ pathname: "/task/[id]", params: { id } });
+  };
   const pendingApprovals = approvals.filter((item) => !item.status || item.status === "pending");
 
   return (
     <Screen>
+      {ios ? <TaskToolbar scope={scope} changeScope={setScope} query={query} setQuery={setQuery}
+        menu={openDrawer} paired={!!active} online={peerOnline}
+        create={() => peerOnline ? setNewTaskOpen(true) : router.push("/pair")}
+        device={devicePillLabel} deviceLabel={`桌面设备：${devicePillLabel}${peerOnline ? `，端到端加密 v${protocol}` : ""}`}
+        devices={() => setDeviceSheetOpen(true)} filter={filter} filters={filters} counts={filterCounts} setFilter={setFilter}
+        project={selectedProjectObj?.name} clearProject={() => setSelectedProject(null)}
+        pickProject={projects.length ? () => setProjectPickerOpen(true) : undefined}
+        archived={cloudArchived} setArchived={setCloudArchived} /> : <>
       <PageHeader title="任务" onMenu={openDrawer}
         right={peerOnline ? (
           <PressableScale accessibilityLabel="发起新任务" onPress={() => setNewTaskOpen(true)}
@@ -266,14 +284,6 @@ function TasksView() {
         </PressableScale>
       </PageHeader>
       <View style={[styles.controlBand, { borderBottomColor: theme.border }]}>
-        {ios && (scope === "cloud" || active) && <View style={[styles.search, { backgroundColor: theme.bgSubtle }]}>
-          <Search size={18} color={theme.textTertiary} />
-          <TextInput accessibilityLabel="搜索任务" value={query} onChangeText={setQuery}
-            placeholder={scope === "cloud" ? "搜索已加载的任务、项目或设备" : "搜索任务、项目或分支"}
-            autoCapitalize="none" autoCorrect={false} returnKeyType="search" selectionColor={theme.accent}
-            placeholderTextColor={theme.textTertiary} style={[styles.searchText, { color: theme.text }]} />
-          {!!query && <CircleButton flat icon={X} onPress={() => setQuery("")} label="清空搜索" />}
-        </View>}
         <View style={styles.scopeRow}>
           <View style={styles.scopeTrack}>
             <Segmented<TaskScope> options={[{ value: "live", label: "本机实时" }, { value: "cloud", label: "云端历史" }]}
@@ -346,13 +356,14 @@ function TasksView() {
           </View>
         ) : null}
       </View>
+      </>}
 
       <ScrollView
         keyboardDismissMode={ios ? "interactive" : undefined}
         automaticallyAdjustKeyboardInsets={ios}
         contentContainerStyle={[
           styles.content,
-          pendingApprovals.length > 0 && styles.contentWithFloatingDock
+          !ios && pendingApprovals.length > 0 && styles.contentWithFloatingDock
         ]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
@@ -364,6 +375,8 @@ function TasksView() {
           />
         }
       >
+        {ios && pendingApprovals.length > 0 && <ListRow title={pendingApprovals.length + " 项待审批"}
+          icon={ShieldCheck} chevron onPress={() => { Keyboard.dismiss(); setApprovalSheetOpen(true); }} />}
         {error ? <Banner text={error} tone="red" onDismiss={clearError} /> : null}
         {incompatibleHint ? <Banner text={incompatibleHint} tone="amber" /> : null}
         {pairingWarning ? (
@@ -408,7 +421,7 @@ function TasksView() {
             <Appear style={styles.feedStack}>
               {!peerOnline ? (
                 <Banner
-                  text="桌面端离线：实时追问、审批、停止和文件控制已禁用。可切换顶部「云端历史」查看历史。"
+                  text={ios ? "电脑已离线，暂时无法操作任务。可切换到「云端历史」查看记录。" : "桌面端离线：实时追问、审批、停止和文件控制已禁用。可切换顶部「云端历史」查看历史。"}
                   tone="amber"
                 />
               ) : null}
@@ -428,7 +441,7 @@ function TasksView() {
                         task={task}
                         approvals={approvals}
                         spotlight
-                        onPress={() => router.push({ pathname: "/task/[id]", params: { id: task.id } })}
+                        onPress={() => openLiveTask(task.id)}
                       />
                     ))}
                   </View>
@@ -438,14 +451,14 @@ function TasksView() {
               {!visibleTasks.length && (keyword || filter !== "all" || selectedProjectObj) ? (
                 <EmptyState
                   icon={ListChecks}
-                  title={keyword ? "没有找到匹配的任务" : filter === "review" ? "当前没有待验收的结果" : "没有符合筛选条件的会话"}
+                  title={keyword ? "没有找到匹配的任务" : filter === "review" ? "当前没有待验收的结果" : ios ? "没有符合筛选条件的任务" : "没有符合筛选条件的会话"}
                   actionLabel="清除筛选"
                   onAction={() => { setQuery(""); setFilter("all"); setSelectedProject(null); }}
                 />
               ) : !visibleTasks.length ? (
                 <EmptyState
                   icon={ListChecks}
-                  title="还没有会话"
+                  title={ios ? "还没有任务" : "还没有会话"}
                   subtitle={
                     peerOnline
                       ? "点击右上角 + 发起一条新任务，给电脑下发指令。"
@@ -458,10 +471,10 @@ function TasksView() {
                 <ProjectTaskGroups
                   key={JSON.stringify([activePairingId, filter, selectedProjectObj?.path])}
                   groups={liveGroups}
-                  expanded={expandedProjects}
-                  onToggle={toggleProject}
+                  expanded={folds} searching={!!keyword}
+                  onToggle={fold}
                   approvals={approvals}
-                  onTask={(task) => router.push({ pathname: "/task/[id]", params: { id: task.id } })}
+                  onTask={task => openLiveTask(task.id)}
                 />
               ) : null}
             </Appear>
@@ -483,8 +496,8 @@ function TasksView() {
               <ProjectTaskGroups
                 key={String(cloudArchived)}
                 groups={cloudGroups}
-                expanded={expandedProjects}
-                onToggle={toggleProject}
+                expanded={folds} searching={!!keyword}
+                onToggle={fold}
                 readOnly
                 onTask={openCloudTask}
               />
@@ -516,7 +529,7 @@ function TasksView() {
       </ScrollView>
 
       {/* Floating Pending Approval Pill anchored above TabBar */}
-      {pendingApprovals.length > 0 ? (
+      {!ios && pendingApprovals.length > 0 ? (
         <View style={styles.floatingApprovalWrap} pointerEvents="box-none">
           <PressableScale
             accessibilityLabel={`${pendingApprovals.length} 项操作等待审批，${pendingApprovals[0].summary}，去处理`}
@@ -644,8 +657,6 @@ function TasksView() {
 }
 
 const styles = StyleSheet.create({
-  search: { flexDirection: "row", alignItems: "center", paddingLeft: 12, gap: 8, borderRadius: 15, marginBottom: 5 },
-  searchText: { flex: 1, minHeight: 44, fontSize: 15, paddingRight: 7 },
   devicePill: {
     flexDirection: "row", alignItems: "center", gap: 6, minHeight: 40,
     paddingHorizontal: 11, borderRadius: radius.pill
@@ -685,7 +696,8 @@ const styles = StyleSheet.create({
   },
   content: {
     paddingHorizontal: spacing.l,
-    paddingTop: ios ? 0 : spacing.m,
+    paddingTop: ios ? 12 : spacing.m,
+    ...(ios && { paddingHorizontal: 20 }),
     paddingBottom: spacing.xxl
   },
   contentWithFloatingDock: {
@@ -725,7 +737,7 @@ const styles = StyleSheet.create({
     fontVariant: ["tabular-nums"]
   },
   spotlightList: {
-    gap: spacing.s
+    gap: ios ? 0 : spacing.s
   },
   floatingApprovalWrap: {
     position: "absolute",

@@ -114,6 +114,7 @@ export function Toggle({ value, onValueChange, disabled = false, accessibilityLa
   if (ios) return (
     <View style={{ minHeight: 44, justifyContent: "center" }}>
       <Switch disabled={disabled} accessibilityLabel={accessibilityLabel} value={value}
+        thumbColor={value ? theme.accentContrast : "#FFFFFF"}
         trackColor={{ true: theme.accent, false: theme.borderStrong }} ios_backgroundColor={theme.borderStrong}
         onValueChange={onValueChange} />
     </View>
@@ -215,11 +216,13 @@ export function Appear({
   children,
   delay = 0,
   offset = 12,
+  sideways = false,
   style
 }: {
   children: ReactNode;
   delay?: number;
   offset?: number;
+  sideways?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const reduced = useReducedMotion();
@@ -237,13 +240,14 @@ export function Appear({
     return () => animation.stop();
   }, [delay, progress, reduced]);
 
+  const distance = reduced ? 0 : progress.interpolate({ inputRange: [0, 1], outputRange: [offset, 0] });
   return (
     <Animated.View
       style={[
         style,
         {
           opacity: reduced ? 1 : progress,
-          transform: [{ translateY: reduced ? 0 : progress.interpolate({ inputRange: [0, 1], outputRange: [offset, 0] }) }]
+          transform: sideways ? [{ translateX: distance }] : [{ translateY: distance }]
         }
       ]}
     >
@@ -620,14 +624,15 @@ export function Segmented<T extends string>({
 
   return (
     <View
-      style={[styles.segmented, { backgroundColor: theme.bgSubtle }]}
+      style={[styles.segmented, { backgroundColor: ios ? "transparent" : theme.bgSubtle }]}
       onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
     >
       {thumbWidth > 0 ? (
         <Animated.View
           style={[
             styles.segmentThumb,
-            { width: thumbWidth, backgroundColor: ios ? theme.bgElevated : theme.accent, transform: [{ translateX: thumbX }] }
+            { width: thumbWidth, backgroundColor: theme.accent, transform: [{ translateX: thumbX }] },
+            ios && { width: 28, height: 2.5, shadowOpacity: 0, top: 41, left: SEGMENT_PAD + (thumbWidth - 28) / 2 }
           ]}
         />
       ) : null}
@@ -664,7 +669,7 @@ const SEGMENT_GAP = 3;
 
 /** Long choices and forms dock above the keyboard. Short confirmations stay centered. */
 export function Sheet({
-  visible, onClose, onBack, onDismiss, title, right, art, centered = false, dismissible = true, children
+  visible, onClose, onBack, onDismiss, title, right, art, centered = false, page = false, dismissible = true, children
 }: {
   visible: boolean;
   onClose: () => void;
@@ -673,6 +678,7 @@ export function Sheet({
   title: string;
   art: Spot;
   centered?: boolean;
+  page?: boolean;
   right?: ReactNode;
   dismissible?: boolean;
   children: ReactNode;
@@ -687,22 +693,27 @@ export function Sheet({
   const keyboard = useSheetKeyboardLayout({ enabled: mounted && visible, insetsBottom: insets.bottom, insetsTop: insets.top });
   const [lift] = useState(() => new Animated.Value(0));
   const [drag] = useState(() => new Animated.Value(0));
-  const gesture = useRef({ enabled: false, close, reduced });
-  gesture.current = { enabled: visible && dismissible && !centered, close, reduced };
+  const gesture = useRef({ enabled: false, page: false, back, close, reduced });
+  gesture.current = { enabled: visible && dismissible && !centered, page: ios && page, back, close, reduced };
 
-  // Only the heading accepts a swipe. Lists can scroll without moving the dialog.
+  // Sheets respond at the grabber, full pages only at the leading edge.
+  // Keep vertical list gestures and interactive keyboard dismissal independent.
   const [handle] = useState(() => {
     const reset = () => {
       if (gesture.current.reduced) drag.setValue(0);
       else Animated.spring(drag, { toValue: 0, bounciness: 2, speed: 30, useNativeDriver: true }).start();
     };
     return PanResponder.create({
-      onMoveShouldSetPanResponder: (_, { dy, dx }) => gesture.current.enabled && dy > 7 && dy > Math.abs(dx),
-      onPanResponderMove: (_, { dy }) => {
-        if (gesture.current.enabled && !gesture.current.reduced) drag.setValue(Math.max(0, dy));
+      onMoveShouldSetPanResponderCapture: (_, { x0, dx, dy }) => gesture.current.enabled && gesture.current.page &&
+        x0 < 30 && dx > 9 && dx > Math.abs(dy) * 1.4,
+      onMoveShouldSetPanResponder: (_, { dy, dx }) => gesture.current.enabled && !gesture.current.page && dy > 7 && dy > Math.abs(dx),
+      onPanResponderMove: (_, { dx, dy }) => {
+        if (gesture.current.enabled && !gesture.current.reduced) drag.setValue(Math.max(0, gesture.current.page ? dx : dy));
       },
-      onPanResponderRelease: (_, { dy, vy }) => {
-        if (gesture.current.enabled && (dy > 82 || (dy > 30 && vy > 0.8))) gesture.current.close();
+      onPanResponderRelease: (_, { dx, dy, vx, vy }) => {
+        const g = gesture.current;
+        if (g.enabled && g.page && (dx > 90 || (dx > 30 && vx > .7))) g.back();
+        else if (g.enabled && !g.page && (dy > 82 || (dy > 30 && vy > .8))) g.close();
         else reset();
       },
       onPanResponderTerminate: reset
@@ -711,9 +722,10 @@ export function Sheet({
   useEffect(() => {
     if (visible) drag.setValue(0);
     return () => drag.stopAnimation();
-  }, [drag, visible, dismissible, centered]);
+  }, [drag, visible, dismissible, centered, page, title]);
   useEffect(() => {
     if (!visible) return;
+    if (ios) return;
     if (reduced) { lift.setValue(keyboard.lift); return; }
     const animation = Animated.timing(lift, {
       toValue: keyboard.lift, duration: keyboard.lift > 0 ? 220 : 150,
@@ -725,7 +737,7 @@ export function Sheet({
 
   // A parent can clear its selection immediately. Keep only the last committed
   // presentation during dismissal so the outgoing surface never flashes blank.
-  const frame = { children, title, art, right, centered, dismissible, onBack, keyboard };
+  const frame = { children, title, art, right, page: ios && page, centered, dismissible, onBack, keyboard };
   const last = useRef<typeof frame | null>(null);
   useLayoutEffect(() => {
     if (visible) last.current = frame;
@@ -757,7 +769,7 @@ export function Sheet({
   const scene = visible ? frame : last.current ?? frame;
   const modal = scene.centered;
   const tight = scene.keyboard.maxHeight < 315;
-  const inset = ios && !modal && scene.keyboard.lift === 0 && insets.bottom > 0 ? 0 : 8;
+  const inset = ios && !modal ? 0 : 8;
   const dim = ios && !modal ? Animated.multiply(progress, drag.interpolate({
     inputRange: [0, 230], outputRange: [1, .25], extrapolate: "clamp"
   })) : progress;
@@ -768,11 +780,13 @@ export function Sheet({
   return (
     <Modal transparent visible={presented} animationType="none" onRequestClose={back} onDismiss={onDismiss}>
       <View style={[styles.sheetRoot, { justifyContent: modal ? "center" : "flex-end",
+        paddingBottom: ios ? scene.keyboard.lift : 0,
         paddingLeft: insets.left + (modal ? 20 : inset), paddingRight: insets.right + (modal ? 20 : inset) }]}>
         <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay, opacity: dim }]}>
           <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={close} />
         </Animated.View>
         <Animated.View
+          {...(scene.page ? handle.panHandlers : {})}
           accessibilityViewIsModal
           onAccessibilityEscape={back}
           pointerEvents={visible ? "auto" : "none"}
@@ -780,25 +794,29 @@ export function Sheet({
             backgroundColor: theme.bgElevated, borderColor: theme.border,
             maxWidth: modal ? (ios ? 355 : 430) : 600, maxHeight: Math.max(1, scene.keyboard.maxHeight - 8),
             marginBottom: modal ? 0 : inset,
-            ...(ios && { borderCurve: "continuous", borderRadius: modal ? 31 : 34, borderWidth: 0 }),
+            ...(ios && { borderCurve: "continuous", borderRadius: modal ? 22 : 24, borderWidth: 0 }),
             paddingBottom: modal ? 4 : Math.max(0, scene.keyboard.paddingBottom - 12),
-            opacity: progress, transform: [{ translateY }, { scale }]
+            opacity: progress, transform: [{ translateY }, { scale }],
+            ...(ios && !modal && { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }),
+            ...(scene.page && { borderRadius: 0, maxWidth: "100%", height: "100%", maxHeight: "100%",
+              paddingTop: insets.top, backgroundColor: theme.bg,
+              transform: [{ translateX: Animated.add(drag, progress.interpolate({ inputRange: [0, 1], outputRange: [310, 0] })) }] })
           }]}
         >
-          <View {...handle.panHandlers}>
-            {!modal && !tight ? <View style={styles.grabberWrap} accessible={false}>
+          <View {...(!scene.page ? handle.panHandlers : {})}>
+            {!modal && !scene.page && !tight ? <View style={styles.grabberWrap} accessible={false}>
               <View style={[styles.grabber, { backgroundColor: scene.dismissible ? theme.borderStrong : "transparent" }]} />
             </View> : null}
-            <View style={[styles.sheetHeader, modal && styles.dialogHeader, tight && styles.shortHeader]}>
-              {scene.onBack && !modal ? <IconButton icon={ChevronLeft} label="返回上一步" onPress={back} disabled={!scene.dismissible} /> : null}
-              {!tight && (modal || !scene.onBack) ? <Appear key={scene.art} offset={6}>
+            <View style={[styles.sheetHeader, modal && styles.dialogHeader, modal && ios && { paddingHorizontal: 43, paddingVertical: 20 }, tight && styles.shortHeader]}>
+              {(scene.onBack || scene.page) && !modal ? <IconButton icon={ChevronLeft} label="返回上一步" onPress={back} disabled={!scene.dismissible} /> : null}
+              {!ios && !tight && (modal || !scene.onBack) ? <Appear key={scene.art} offset={6}>
                 <SpotArt kind={scene.art} size={modal ? 84 : 53} />
               </Appear> : null}
               <Text accessibilityRole="header" style={[styles.sheetTitle, modal ? styles.dialogTitle : styles.flexTitle,
-                { color: theme.text }]}>{scene.title}</Text>
-              <View style={[styles.headerRight, modal && styles.dialogClose]}>
+                { color: theme.text }, scene.page && { textAlign: "center", fontSize: 17 }]}>{scene.title}</Text>
+              <View style={[styles.headerRight, modal && styles.dialogClose, scene.page && { minWidth: 44 }]}>
                 {scene.right}
-                {scene.dismissible ? <PressableScale accessibilityLabel="关闭" onPress={close} style={styles.iconButton}>
+                {scene.dismissible && !scene.page ? <PressableScale accessibilityLabel="关闭" onPress={close} style={styles.iconButton}>
                   <View style={[styles.closeDisc, { backgroundColor: theme.bgSubtle }]}>
                     <X size={17} color={theme.textSecondary} strokeWidth={2.3} />
                   </View>
@@ -806,7 +824,7 @@ export function Sheet({
               </View>
             </View>
           </View>
-          <Appear key={scene.art} offset={7} style={styles.sheetContent}>{scene.children}</Appear>
+          <Appear key={ios ? scene.title : scene.art} sideways={scene.page} offset={scene.page ? 28 : 7} style={[styles.sheetContent, scene.page && { flex: 1 }]}>{scene.children}</Appear>
         </Animated.View>
       </View>
     </Modal>
@@ -894,7 +912,7 @@ const styles = StyleSheet.create({
     top: SEGMENT_PAD,
     left: SEGMENT_PAD,
     height: ios ? 37 : 44,
-    ...(ios && { shadowOpacity: .12, shadowColor: "#171626", shadowOffset: { width: 0, height: 1 }, shadowRadius: 3 }),
+    ...(ios && { shadowOpacity: .12, shadowColor: "#000000", shadowOffset: { width: 0, height: 1 }, shadowRadius: 3 }),
     borderRadius: radius.s
   },
   segmentItem: {

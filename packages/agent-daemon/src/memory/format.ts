@@ -11,10 +11,23 @@ export function recordLine(row: MemoryContextCandidate): string {
       (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
-export function memoryBlock(selected: RankedMemory, scope: Scope): MemoryBlock {
+export function memoryBlock(
+  selected: RankedMemory,
+  scope: Scope,
+  onInjected?: MemoryBlock["onInjected"]
+): MemoryBlock {
+  const rows = selected[scope];
   return {
-    scope, records: selected[scope].map(recordLine),
-    notice: scope === "project" && selected.projectConflict ? CONFLICT_NOTICE : undefined
+    scope,
+    records: rows.map(recordLine),
+    recordsMeta: rows.map(row => ({
+      id: row.id,
+      revision: row.updatedAt,
+      scope: row.scope,
+      category: row.category ?? "general"
+    })),
+    notice: scope === "project" && selected.projectConflict ? CONFLICT_NOTICE : undefined,
+    ...(onInjected && { onInjected })
   };
 }
 

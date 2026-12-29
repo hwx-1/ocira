@@ -1,10 +1,12 @@
+import { ChoiceField } from "./Controls";
+import { SettingsConfirmDialog } from "./settings/SettingsConfirmDialog";
 import { PromptTextarea } from "./PromptTextarea";
 import { chatPrediction } from "../lib/prompt-prediction";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
 import { DecisionCard } from "./visual/DecisionCard";
 import { AgentActivity, AgentPicker, NamedAgentCard, type AgentProfiles } from "./NamedAgents";
 import { activeAgent, agentAvailable, appendAgentQuote, parseAgentAddress } from "../lib/named-agent";
-import { chatExecutionTasks, isLiveExecution, useExecutionActivity, type ActivityTask } from "./visual/execution-activity";
+import { chatExecutionTasks, isLiveExecution, useExecutionActivity, type ActivityTask, type ExecutionFocus, type InspectWorkflow } from "./visual/execution-activity";
 import { ComputerUseMiniWindow, ComputerUseRecap } from "./visual/ComputerUseMiniWindow";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { getReplyTimingRef } from "../lib/reply-timing";
@@ -91,7 +93,8 @@ interface ChatViewProps {
   dockOpen?: boolean;
   toolbar?: React.ReactNode;
   onInspectExecution?: (taskId: string) => void;
-  renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void, onInspect?: () => void) => React.ReactNode;
+  renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void,
+    onInspect?: InspectWorkflow, onMinimize?: () => void, focus?: ExecutionFocus) => React.ReactNode;
   executionTasks?: ReadonlyMap<string, ActivityTask>;
   permissions?: ConversationPermissions;
 }
@@ -282,17 +285,19 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
   </div>;
 });
 
-function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, artifacts = [] }: {
+function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, workflowHold, artifacts = [] }: {
   task: NonNullable<ChatMessageView["task"]>;
   artifacts?: AttachmentInfo[];
   /** 当前项目目录：任务结果里落盘的素材按它解析成可打开 / 可预览的卡片 */
   projectPath?: string;
   onOpen?: (taskId: string) => void;
-  onInspect?: () => void;
+  onInspect?: (nodeId?: string) => void;
+  workflowHold?: ActivityTask["workflowHold"];
   executionOpen?: boolean;
 }) {
   const { t } = useI18n();
-  const active = task.status === "queued" || task.status === "running";
+  const hold = task.status === "waiting_approval" || task.status === "waiting_input" ? undefined : workflowHold;
+  const active = !hold && (task.status === "queued" || task.status === "running");
   const { body: resultBody, assets: resultAssets } = parseGeneratedAssets(task.result ?? "");
   return (
     <div className="w-full rounded-xl bg-subtle/70 px-3.5 py-3">
@@ -300,13 +305,13 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, art
         <GitBranch size={14} className="shrink-0 text-fg-muted" />
         <span className="font-medium text-fg">{t("botChat.workerTask")}</span>
         {active && <Loader2 size={12} className="animate-spin text-fg-muted" />}
-        <span className={task.status === "waiting_approval" ? "text-amber" : "text-fg-muted"} aria-live="polite">
-          {t(`botChat.status.${task.status}`)}
+        <span className={task.status === "waiting_approval" || hold ? "text-amber" : "text-fg-muted"} aria-live="polite">
+          {hold ? t(hold.kind === "paused" ? "botChat.paused" : "botChat.workflowBlocked") : t(`botChat.status.${task.status}`)}
         </span>
         {onInspect && task.status !== "unknown" && (
           <button type="button" aria-expanded={executionOpen} className="ml-auto inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-fg hover:bg-hover"
-            onClick={onInspect}>
-            <Network size={13} aria-hidden /> {t("botChat.executionView")}
+            onClick={() => onInspect(hold?.kind === "failure" && !executionOpen ? hold.nodeId : undefined)}>
+            <Network size={13} aria-hidden /> {t(hold?.kind === "failure" && !executionOpen ? "botChat.reviewStep" : "botChat.executionView")}
           </button>
         )}
         {onOpen && task.status !== "unknown" && (
@@ -405,7 +410,10 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
   const [taskMode, setTaskMode] = useState(false);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [switchBlocked, setSwitchBlocked] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [cloudExpanded, setCloudExpanded] = useState(true);
   const { t, lang } = useI18n();
   const isEn = lang === "en";
@@ -443,7 +451,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
   useEffect(() => {
     if (!sessionRequest || !visible || disabled) return;
     if (working || chat.queuedMessages.length) {
-      window.alert("当前会话仍在回复或有待发送消息，请完成后再切换。");
+      setSwitchBlocked(true);
     } else {
       if (showingCloud) cloud.closeConversation();
       setTaskMode(false);
@@ -451,6 +459,9 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
     }
     onSessionHandled?.();
   }, [sessionRequest, visible, disabled, working, chat.selectSession, chat.queuedMessages.length, showingCloud, cloud.closeConversation, onSessionHandled]);
+  useEffect(() => {
+    if (!working && !chat.queuedMessages.length || !visible) setSwitchBlocked(false);
+  }, [working, chat.queuedMessages.length, visible]);
   const memoryControl = !showingCloud && visible && chat.activeId
     ? <ThreadMemoryControls target={{ kind: "chat", id: chat.activeId }} disabled={disabled} /> : null;
   const agentMode = Boolean(!bot && !showingCloud && agentProfiles);
@@ -776,6 +787,20 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
+      <SettingsConfirmDialog open={!!deleteTarget} tone="danger" busy={deleting}
+        title={isEn ? "Delete conversation?" : "删除会话？"}
+        description={isEn ? `“${deleteTarget?.title}” and its messages will be deleted. This cannot be undone.`
+          : `将删除「${deleteTarget?.title}」及其消息。此操作无法撤销。`}
+        confirmLabel={isEn ? "Delete" : "确认删除"}
+        confirmDisabled={working || disabled || !chat.sessions.some(s => s.id === deleteTarget?.id) ||
+          (hasActiveAgents && deleteTarget?.id === chat.activeId)}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget || deleting) return;
+          setDeleting(true);
+          try { await chat.deleteSession(deleteTarget.id); setDeleteTarget(null); }
+          finally { setDeleting(false); }
+        }} />
       {!bot && (
       <div className={`flex shrink-0 flex-col bg-sidebar ${dockOpen ? "w-[132px]" : "w-[230px] max-[900px]:w-[180px]"}`}>
         <button
@@ -858,7 +883,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
                     >
                       <Archive size={11} />
                     </button>
-                    <button type="button" className={ICON_BTN} title="删除会话" disabled={working || (hasActiveAgents && s.id === chat.activeId)} onClick={() => void chat.deleteSession(s.id)}>
+                    <button type="button" className={ICON_BTN} title="删除会话" disabled={working || (hasActiveAgents && s.id === chat.activeId)} onClick={() => setDeleteTarget({ id: s.id, title: s.title })}>
                       <Trash2 size={11} />
                     </button>
                   </span>
@@ -1058,7 +1083,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
                               type="button"
                               title="删除会话"
                               disabled={working}
-                              onClick={() => void chat.deleteSession(s.id)}
+                              onClick={() => setDeleteTarget({ id: s.id, title: s.title })}
                               className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-red group-hover:flex"
                             >
                               <Trash2 size={11} />
@@ -1254,7 +1279,8 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
                   artifacts={message.artifacts}
                   projectPath={assetProjectPath || undefined}
                   onOpen={botChat ? id => botChat.onOpenTask(id, message.sessionId) : undefined}
-                  onInspect={renderExecution ? () => execution.toggle(message.task!.id) : undefined}
+                  workflowHold={executionScope === message.sessionId ? executionTasks?.get(message.task.id)?.workflowHold : undefined}
+                  onInspect={renderExecution ? nodeId => nodeId ? execution.inspect(message.task!.id, nodeId) : execution.toggle(message.task!.id) : undefined}
                   executionOpen={execution.mode === "board" && executionId === message.task.id}
                 />
               ) : (
@@ -1272,6 +1298,11 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
               );
             }}</ReplyList>
           )}
+          {switchBlocked && <div role="status" className="flex items-center gap-2 text-[13px] text-amber">
+            <span>{isEn ? "Wait for pending messages before switching conversations." : "当前会话仍在回复或有消息待发送，请稍后再切换。"}</span>
+            <button type="button" className="oc-button oc-button--icon" onClick={() => setSwitchBlocked(false)}
+              aria-label={isEn ? "Dismiss" : "关闭"}><X size={14} /></button>
+          </div>}
           {!showingCloud && chat.error && !isOnlyKickoffFailed && (
             <div role="alert" className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
               <span className="min-w-0 flex-1 break-words">{chat.error}</span>
@@ -1305,7 +1336,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
           )}
         </div>
           {executionMessage && executionId && renderExecution?.(executionMessage, true, execution.close,
-            execution.mode === "activity" ? () => execution.inspect(executionId) : undefined)}
+            execution.mode === "activity" ? (id, target) => execution.inspect(executionId, id, target) : undefined, execution.minimize, execution.focus)}
           {!showingCloud && !chat.loadingHistory && chat.activeId && botChat?.visible !== false && (
             <ComputerUseMiniWindow key={chat.activeId}
               tasks={chat.messages.flatMap(m => m.sessionId === chat.activeId && m.task && m.task.status !== "unknown" ? [m.task] : [])} />
@@ -1365,9 +1396,8 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
           </div>
         ) : (
         <div
-          className={`oc-message-box relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] px-3.5 pt-3 pb-2.5 oc-field ${bot || targeted ? "rounded-2xl border-line-strong bg-surface" : "rounded-[22px]"} ${chatColumnMax(dockOpen)} ${
-            dragOver ? "ring-1 ring-accent" : ""
-          }`}
+          className={`oc-message-box relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] oc-field ${chatColumnMax(dockOpen)}`}
+          data-dragging={dragOver || undefined}
           onDragOver={(e) => {
             if (!composerDisabled && !attaching && e.dataTransfer.types.includes("Files")) {
               e.preventDefault();
@@ -1646,19 +1676,15 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
             )}
             <div className="flex-1" />
             {botChat && bot && taskMode && (
-              <select
-                aria-label={t("botChat.selectProject")}
+              <ChoiceField aria-label={t("botChat.selectProject")}
                 className="oc-field min-w-0 max-w-[160px] rounded-md px-1 py-1 text-xs text-fg-muted disabled:opacity-50"
-                value={projectPath}
-                disabled={composerDisabled}
-                onChange={(event) => setSelectedProject(event.target.value)}
-              >
-                <option value="">{t("botChat.selectProject")}</option>
-                {bot.projectPath && !botChat.projects.some((project) => project.path === bot.projectPath) && (
-                  <option value={bot.projectPath}>{bot.projectPath}</option>
-                )}
-                {botChat.projects.map((project) => <option key={project.path} value={project.path}>{project.name}</option>)}
-              </select>
+                value={projectPath} disabled={composerDisabled}
+                options={[
+                  ["", t("botChat.selectProject")],
+                  ...(bot.projectPath && !botChat.projects.some((project) => project.path === bot.projectPath) ? [[bot.projectPath, bot.projectPath] as const] : []),
+                  ...botChat.projects.map(project => [project.path, project.name] as const)
+                ]}
+                onChange={setSelectedProject} />
             )}
             {bot && !taskMode && (
               <BotModelSelector
@@ -1678,12 +1704,12 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
               {targetAgent.preferredModelId || (isEn ? "Automatic" : "自动模型")}
               {targetAgent.reasoningEffort && targetAgent.reasoningEffort !== "default" ? ` · ${targetAgent.reasoningEffort}` : ""}
             </span>}
-            {!bot && !targeted && <Picker icon={<ModelIcon name={modelLabel} size={13} fallback={modelId ? "lm-studio" : "auto"} />} label={modelLabel} alignRight title="选择逻辑模型">
+            {!bot && !targeted && <Picker variant="model" icon={<ModelIcon name={modelLabel} size={13} fallback={modelId ? "lm-studio" : "auto"} />} label={modelLabel} alignRight title="选择逻辑模型">
               {(close) => (
                 <>
                   <MenuItem primary="自动路由" icon={<Sparkles size={15} />} selected={!modelId} onClick={() => { setModelId(""); close(); }} />
                   {taskModels ? groupTaskModels(taskModels).map(({ key, label: group, iconId, entries }) => (
-                    <div key={key} role="group" aria-label={group} className="mt-1.5 border-t border-line/50 pt-1.5">
+                    <div key={key} role="group" aria-label={group} className="mt-2 pt-1">
                       <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[10.5px] font-medium text-fg-faint">
                         {iconId && <ProviderBrandIcon id={iconId} size={11} />}
                         <span className="truncate">{group}</span>

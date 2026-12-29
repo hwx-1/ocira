@@ -49,3 +49,23 @@ export function summarizeTeam(rows: readonly { status: GroupMemberState; replyin
     return totals;
   }, { running: 0, attention: 0, done: 0, failed: 0 });
 }
+
+/** The team overview is group-wide. A composer can only steer workers in its own conversation. */
+export function runningThreadMembers(statuses: readonly GroupMemberStatus[], workers: readonly WorkerInfo[], threadId: string | null) {
+  const ids = new Set<string>();
+  const tasks = new Map(workers.flatMap(w => w.taskId ? [[w.taskId, w] as const] : []));
+  for (const worker of workers) {
+    if (worker.groupThreadId && worker.groupThreadId !== threadId) continue;
+    if (worker.botId && (worker.state === "running" || worker.state === "queued")) ids.add(worker.botId);
+  }
+  for (const status of statuses) {
+    if (status.status !== "running" && status.status !== "queued") continue;
+    const worker = status.taskId ? tasks.get(status.taskId) : undefined;
+    const owner = worker?.groupThreadId ?? status.threadId;
+    if (owner && owner !== threadId) continue;
+    if (worker && ["completed", "failed", "cancelled", "released"].includes(worker.state)) continue;
+    // Chat responses use the stream roster. They cannot receive task instructions.
+    if (status.taskId) ids.add(status.botId);
+  }
+  return [...ids];
+}

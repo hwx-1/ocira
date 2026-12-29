@@ -102,7 +102,7 @@ export function GeneralSection() {
       <SettingsTabs label={t("general.title")}>
         <SettingsTab value="interface" label={t("general.interface")}>
           <Card title={t("general.ui")}>
-            <Row label={t("general.language")} desc={t("general.languageDesc")}>
+            <Row label={t("general.language")}>
               <Select
                 label={t("general.language")}
                 value={prefs.language}
@@ -140,8 +140,8 @@ export function GeneralSection() {
               />
             </Row>
             <Row label={t("general.followUp")} desc={isEn
-              ? "Queue waits for this round. Steer inserts the follow-up between tool steps when possible; other requests stay queued. Block waits for you to send after the round ends."
-              : "排队会等待本轮结束。引导会尝试在工具步骤之间插入追问，不适用时仍排队。禁止则须等本轮结束后再发送。"}>
+              ? { queue: "Send after the current turn.", steer: "Send between tool calls when possible, or queue for later.", interrupt: "You can send a follow-up when the turn ends." }[daemon.settings.followUp.mode]
+              : { queue: "本轮结束后自动发送。", steer: "优先在工具调用之间发送，无法插入时排队。", interrupt: "本轮结束前无法发送追问。" }[daemon.settings.followUp.mode]}>
               <Segmented
                 value={daemon.settings.followUp.mode}
                 disabled={write.blocked}
@@ -171,7 +171,7 @@ export function GeneralSection() {
                 onChange={(keepAwakeWhileRunning) => void write.run(() => daemon.update({ connection: { keepAwakeWhileRunning } }))}
               />
             </Row>
-            <Row label={t("general.defaultIsolation")} desc={t("general.defaultIsolationDesc")}>
+            <Row label={t("general.defaultIsolation")}>
               <Segmented
                 value={prefs.defaultIsolation}
                 options={[

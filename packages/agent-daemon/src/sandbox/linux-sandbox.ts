@@ -3,11 +3,9 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { SandboxNetworkMode } from "@myagent/protocol-sdk";
 import type { SandboxMode } from "../config.js";
-import type { SandboxedSpawn } from "./seatbelt.js";
-import { buildSandboxEnv } from "./env-policy.js";
+import type { SandboxedSpawn } from "./terminal-launch.js";
 import { openSeccompBpfFd, resolveSeccompArch } from "./linux-seccomp.js";
-import { PROJECT_CONTROL_PATHS } from "./project-control-paths.js";
-import { collectProtectedSubpaths, isPathInside, realpathOrResolve } from "./protected-subpaths.js";
+import { DEFAULT_PROTECTED_SUBPATH_NAMES, collectSensitiveReadPaths, collectProtectedSubpaths, isManagedWorkspace, isPathInside, realpathOrResolve } from "./protected-subpaths.js";
 
 const BWRAP = "/usr/bin/bwrap";
 
@@ -19,10 +17,11 @@ export type LinuxOptions = {
   mode: Exclude<SandboxMode, "full-access">;
   allowNetwork: boolean;
   networkMode?: SandboxNetworkMode;
-  managedProxyUrl?: string;
   protectedRoots?: readonly string[];
+  engineHome?: string;
   /** 工作区可写模式下是否将 .git 等元数据子路径覆写挂载为只读（默认 true，对标 Codex） */
   protectGitDir?: boolean;
+  denySensitiveReads?: boolean;
   /** 是否排除 /tmp 挂载为可写 tmpfs（只读模式下也可禁用） */
   excludeSlashTmp?: boolean;
   /** 是否在 bwrap 命令参数中启用 `--seccomp 3` */
@@ -44,7 +43,8 @@ function systemMounts(): string[] {
 
 export function linuxSandboxArgs(options: LinuxOptions, command: readonly string[]): string[] {
   const networkMode: SandboxNetworkMode = options.networkMode ?? (options.allowNetwork ? "full" : "off");
-  const effectiveAllowNetwork = networkMode !== "off";
+  if (networkMode === "restricted") throw new Error("bubblewrap 无法强制使用受限网络代理");
+  const effectiveAllowNetwork = networkMode === "full";
 
   const args = [
     "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
@@ -75,14 +75,17 @@ export function linuxSandboxArgs(options: LinuxOptions, command: readonly string
     );
     const protectedRoots = (options.protectedRoots ?? []).map((root) => realpathOrResolve(root));
     const uniqueRoots = [...new Set(roots)];
-    const metadata = uniqueRoots.flatMap((root) => PROJECT_CONTROL_PATHS.map((leaf) => path.join(root, leaf)));
+    const names = DEFAULT_PROTECTED_SUBPATH_NAMES.filter(name => name !== ".git" || options.protectGitDir !== false);
+    const metadata = uniqueRoots.flatMap((root) => names.map((leaf) => path.join(root, leaf)));
+    if (options.denySensitiveReads !== false) protectedRoots.push(...collectSensitiveReadPaths({ workspaceRoots: [] }));
     for (const dir of uniqueRoots) {
       if (metadata.some((entry) => isPathInside(entry, dir))) {
         throw new Error("不能把受保护项目元数据作为终端根目录");
       }
       const blocked = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/run", "/sys", "/etc", "/tmp/ocira-home", ...protectedRoots];
       if (!fs.statSync(dir).isDirectory() || ["/", "/home", "/tmp", "/var", "/var/tmp", "/opt", "/mnt", "/media", "/root"].includes(dir)
-        || blocked.some((p) => isPathInside(p, dir) || isPathInside(dir, p))) {
+        || blocked.some(p => (isPathInside(p, dir) || isPathInside(dir, p)) &&
+          !(p === options.engineHome && dir === roots[0] && isManagedWorkspace(p, dir)))) {
         throw new Error("工作区与系统或引擎保护目录重叠，不能启用终端隔离");
       }
       args.push(options.mode === "read-only" ? "--ro-bind" : "--bind", dir, dir);
@@ -91,7 +94,7 @@ export function linuxSandboxArgs(options: LinuxOptions, command: readonly string
     if (options.mode === "workspace-write") {
       const roMounted = new Set<string>();
       for (const dir of uniqueRoots) {
-        for (const leaf of PROJECT_CONTROL_PATHS) {
+        for (const leaf of names) {
           const entry = path.join(dir, leaf);
           const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
           if (!stat) continue;
@@ -192,28 +195,25 @@ export function isLinuxSandboxAvailable(allowNetwork: boolean): boolean {
 
 export function wrapWithLinuxSandbox(command: string, options: LinuxOptions): SandboxedSpawn {
   const networkMode: SandboxNetworkMode = options.networkMode ?? (options.allowNetwork ? "full" : "off");
-  const probe = probeLinuxSandbox(networkMode !== "off");
-  const seccomp = probe.seccompEnabled
-    ? openSeccompBpfFd({ denyNetworkSockets: networkMode === "off" })
-    : null;
-  const effectiveOptions: LinuxOptions = seccomp ? { ...options, seccompFd: 3 } : options;
-  return {
-    file: BWRAP,
-    args: linuxSandboxArgs(effectiveOptions, ["/bin/sh", "-c", command]),
-    backend: "linux-bwrap",
-    networkIsolated: networkMode === "off",
-    ...(seccomp ? { extraFd: seccomp.fd } : {}),
-    envOverride: buildSandboxEnv({
-      baseEnv: linuxSandboxEnv(),
+  if (networkMode === "restricted") throw new Error("bubblewrap 无法强制使用受限网络代理");
+  const probe = probeLinuxSandbox(networkMode === "full");
+  if (!probe.available) throw new Error(probe.detail);
+  const seccomp = probe.seccompEnabled ? openSeccompBpfFd({ denyNetworkSockets: networkMode === "off" }) : null;
+  if (probe.seccompEnabled && !seccomp) throw new Error("创建 Seccomp 过滤器失败");
+  try {
+    return {
+      file: BWRAP,
+      args: linuxSandboxArgs({ ...options, seccompFd: seccomp ? 3 : undefined }, ["/bin/sh", "-c", command]),
       backend: "linux-bwrap",
-      mode: options.mode,
-      networkMode,
-      managedProxyUrl: options.managedProxyUrl
-    }),
-    cleanup: () => {
-      seccomp?.cleanup();
-    }
-  };
+      networkIsolated: networkMode === "off",
+      extraFd: seccomp?.fd,
+      envOverride: linuxSandboxEnv(),
+      cleanup: () => seccomp?.cleanup()
+    };
+  } catch (error) {
+    seccomp?.cleanup();
+    throw error;
+  }
 }
 
 export function linuxSandboxEnv(): Record<string, string> {

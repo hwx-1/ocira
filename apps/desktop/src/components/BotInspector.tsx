@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import React, { useEffect, useState } from "react";
 import {
   Clock3,
@@ -328,12 +329,9 @@ export function BotInspector({
                 <Cpu size={11} />
                 <span>{isEn ? "Execution Runtime (BYOS)" : "执行引擎（BYOS 异构混编）"}</span>
               </div>
-              <select
-                aria-label="选择 Bot 执行引擎"
-                disabled={runnerSaving}
-                value={bot.agentRunner ?? "builtin"}
-                onChange={async (e) => {
-                  const nextRunner = e.target.value as BotAgentRunner;
+              <ChoiceField aria-label="选择 Bot 执行引擎" disabled={runnerSaving} value={bot.agentRunner ?? "builtin"}
+                onChange={async choiceValue => {
+                  const nextRunner = choiceValue as BotAgentRunner;
                   setRunnerSaving(true);
                   setToolsError(null);
                   try {
@@ -344,14 +342,14 @@ export function BotInspector({
                     setRunnerSaving(false);
                   }
                 }}
-                className="oc-field w-full rounded-xl px-2.5 py-1.5 text-[11.5px] text-fg"
-              >
-                <option value="builtin">{isEn ? "Built-in Model Pool (default)" : "内置模型池引擎（默认）"}</option>
-                <option value="codex">OpenAI Codex CLI (PTY + Worktree)</option>
-                <option value="claude">Claude Code CLI (PTY + Worktree)</option>
-                <option value="gemini">Gemini CLI (PTY + Worktree)</option>
-                <option value="kimi">Kimi CLI (PTY + Worktree)</option>
-              </select>
+                options={[
+                  ["builtin", isEn ? "Built-in Model Pool (default)" : "内置模型池引擎（默认）"],
+                  ["codex", "OpenAI Codex CLI (PTY + Worktree)"],
+                  ["claude", "Claude Code CLI (PTY + Worktree)"],
+                  ["gemini", "Gemini CLI (PTY + Worktree)"],
+                  ["kimi", "Kimi CLI (PTY + Worktree)"]
+                ]}
+                className="oc-field w-full rounded-xl px-2.5 py-1.5 text-[11.5px] text-fg" />
             </section>
 
             {/* 2. 双向外部连接器（GitHub / Slack / 飞书 / Linear） */}

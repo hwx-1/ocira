@@ -1,5 +1,6 @@
 import type { TaskHost } from "../tasks/task-host.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
+import { desktopBrowserClient } from "./chat-browser.js";
 
 /** Resolve live instances at call time, including services started after the RPC table is built. */
 export function createTaskHost(services: Pick<DaemonRuntime,
@@ -12,9 +13,42 @@ export function createTaskHost(services: Pick<DaemonRuntime,
     askFromTask: (...args) => services.mailbox.askFromTask(...args),
     boardTaskView: (...args) => services.board.boardTaskView(...args),
     broadcast: (...args) => services.events.broadcast(...args),
+    desktopBrowser(owner, taskId) {
+      const { connections } = services;
+      const ws = desktopBrowserClient(connections, owner);
+      if (!ws) return;
+      return {
+        active: () => Boolean(desktopBrowserClient(connections, owner, ws)),
+        openUrl: url => connections.sendTo(ws, { type: "browser.open_url", url, taskId })
+      };
+    },
+    openMcpOAuth(owner, info) {
+      const ws = desktopBrowserClient(services.connections, owner);
+      if (ws) {
+        services.connections.sendTo(ws, {
+          type: "mcp.oauth.open",
+          serverName: info.serverName,
+          url: info.url,
+          endpoint: info.endpoint
+        });
+      }
+    },
+    closeMcpOAuth(owner, info) {
+      const ws = desktopBrowserClient(services.connections, owner);
+      if (ws) {
+        services.connections.sendTo(ws, {
+          type: "mcp.oauth.closed",
+          serverName: info.serverName,
+          endpoint: info.endpoint
+        });
+      }
+      services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+    },
     busyGroupBotIds: (...args) => services.dispatch.busyGroupBotIds(...args),
     get cliRuntime() { return services.terminal.cliRuntime; },
     completeMemoryCapture: (...args) => services.memory.completeMemoryCapture(...args),
+    createMemoryTools: (...args) => services.memory.createTools(...args),
+    scheduleAutoCapture: (...args) => services.memory.scheduleAutoCapture(...args),
     emit: (...args) => services.events.emit(...args),
     emitBoardUpdated: (...args) => services.board.emitBoardUpdated(...args),
     emitWorkerStatus: (...args) => services.workers.emitWorkerStatus(...args),

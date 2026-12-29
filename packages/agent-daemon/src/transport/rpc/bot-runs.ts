@@ -90,7 +90,7 @@ export class BotRunsRpc {
     return chatSessionId;
   }
 
-  private createBotChatTask(params: Record<string, unknown>, desktopOwner?: string): BotTaskCreatedResult {
+  private createBotChatTask(params: Record<string, unknown>, desktopOwner?: string, autoWorkflow = false): BotTaskCreatedResult {
     const input = z.object({
       botId: z.string().min(1),
       sessionId: z.string().min(1).optional(),
@@ -118,6 +118,7 @@ export class BotRunsRpc {
     );
     const { taskId, workerId } = this.services.tasks.workers.createWorkerAndLaunch({
       desktopOwner,
+      autoWorkflow,
       botId: bot.id,
       projectPath,
       prompt: input.prompt,
@@ -159,8 +160,8 @@ export class BotRunsRpc {
       this.services.events.emit({ type: "chat.updated", sessionId });
       reply(created);
     },
-    "bot.task.create": ({ params, clientOwner, reply }) => {
-      const result = this.createBotChatTask(params, clientOwner());
+    "bot.task.create": ({ params, clientOwner, stdio, remote, reply }) => {
+      const result = this.createBotChatTask(params, clientOwner(), stdio && !remote && params.autoWorkflow === true);
       reply(result);
     },
     ...routeGroup(["bot.reminder.claim", "bot.reminder.confirm", "bot.reminder.finish"], ({ method, params, remote, localClient, reply }) => {

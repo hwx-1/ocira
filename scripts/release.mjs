@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { verifyMacBundles } from "./diagnostics/desktop-macos.mjs";
 import { setDesktopVersion } from "./desktop-version.mjs";
 import { desktopPackage } from "./desktop-artifacts.mjs";
+import { bundleFixedMac, macSigningMode, takeMacSigningSecrets } from "./desktop-macos-signing.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DESKTOP = path.join(ROOT, "apps/desktop");
@@ -38,6 +39,13 @@ if (!requested || !/^\d+\.\d+\.\d+$/.test(requested)) {
   console.error("用法: node scripts/release.mjs --version <x.y.z> [--notes ...] [--no-publish] [--no-commit]");
   process.exit(1);
 }
+// Refuse a release with no stable signer before bumping or pushing a version.
+const signing = macSigningMode(process.env, { release: !flag("--no-publish") });
+const macSecrets = takeMacSigningSecrets(process.env);
+if (!fs.existsSync(KEY_PATH)) {
+  console.error(`[release] 缺少更新签名私钥 ${KEY_PATH}`);
+  process.exit(1);
+}
 const version = setDesktopVersion(ROOT, requested);
 const notes = opt("--notes", `Ocira v${version}`);
 const tag = `v${version}`;
@@ -52,10 +60,6 @@ if (!flag("--no-commit")) {
 }
 
 // 3. 构建 Tauri bundle（updater 产物自动签名）
-if (!fs.existsSync(KEY_PATH)) {
-  console.error(`[release] 缺少签名私钥 ${KEY_PATH}，先运行: pnpm --filter @myagent/desktop exec tauri signer generate -w ${KEY_PATH} -p ""`);
-  process.exit(1);
-}
 const signEnv = {
   ...process.env,
   TAURI_SIGNING_PRIVATE_KEY: fs.readFileSync(KEY_PATH, "utf8"),
@@ -78,7 +82,12 @@ try {
   /* 无残留则忽略 */
 }
 // 同一次打包生成安装镜像和更新包，避免混入上一次构建留下的 DMG。
-run(`node_modules/.bin/tauri build --bundles app,dmg`, { cwd: DESKTOP, env: signEnv });
+if (signing === "fixed") {
+  run("node_modules/.bin/tauri build --no-bundle", { cwd: DESKTOP });
+  bundleFixedMac(DESKTOP, macSecrets, signEnv, ["--bundles", "app,dmg"]);
+} else {
+  run("node_modules/.bin/tauri build --bundles app,dmg", { cwd: DESKTOP, env: signEnv });
+}
 
 // 4. 收集产物
 const bundleDir = path.join(process.env.CARGO_TARGET_DIR || path.join(TAURI, "target"), "release/bundle");
@@ -88,7 +97,7 @@ if (!platformKey) {
   console.error(`[release] 当前 host ${hostTriple} 暂不支持发布（仅 macOS）`);
   process.exit(1);
 }
-await verifyMacBundles(bundleDir, hostTriple, version);
+await verifyMacBundles(bundleDir, hostTriple, version, { signing });
 const macosDir = path.join(bundleDir, "macos");
 const tar = path.join(macosDir, "Ocira.app.tar.gz");
 const sig = `${tar}.sig`;

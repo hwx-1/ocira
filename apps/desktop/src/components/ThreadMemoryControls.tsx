@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Brain } from "lucide-react";
 import { Popover } from "radix-ui";
+import { MemoryPolicyViewSchema, type MemoryPolicyView } from "@myagent/protocol-sdk";
 import { useI18n } from "../lib/i18n";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { isMemoryMethodUnsupported, readThreadMemory, updateThreadMemory,
   type ThreadMemory, type ThreadMemoryPatch, type ThreadMemoryTarget } from "../lib/memory-review-rpc";
+import { MemoryActivityPanel } from "./MemoryActivityPanel";
 import { Button, Row, Switch } from "./settings/primitives";
 
 /** Key the control by its persistent target so a late reply can never update another thread. */
@@ -38,6 +40,7 @@ export function ThreadMemoryPanel({ target, disabled }: MemoryProps) {
   const { t } = useI18n();
   const { id, kind } = target;
   const [state, setState] = useState<ThreadMemory | null>(null);
+  const [policy, setPolicy] = useState<MemoryPolicyView | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -48,9 +51,13 @@ export function ThreadMemoryPanel({ target, disabled }: MemoryProps) {
     const version = ++readVersion.current;
     setLoading(true);
     try {
-      const result = await readThreadMemory({ id, kind });
+      const [result, rawPolicy] = await Promise.all([
+        readThreadMemory({ id, kind }),
+        daemonRpc.request("memory.v2.policy", { op: "get" }).then(res => MemoryPolicyViewSchema.safeParse(res)).catch(() => null)
+      ]);
       if (version !== readVersion.current) return;
       setState(result);
+      setPolicy(rawPolicy?.success ? rawPolicy.data : null);
       setFailed(false);
     } catch (error) {
       if (version !== readVersion.current) return;
@@ -113,6 +120,9 @@ export function ThreadMemoryPanel({ target, disabled }: MemoryProps) {
             disabled={loading || busy || (!state.summarize && (!state.summaryProjectEnabled || !state.effectiveRead || !state.contribute))}
             onChange={summarize => void write({ summarize })} />
         </Row>}
+        {policy?.usageAudit && (
+          <MemoryActivityPanel policy={policy} connected={!disabled} thread={{ threadKind: kind, threadId: id }} compact />
+        )}
       </>}
     </div>
   );

@@ -1,3 +1,4 @@
+import { ChoiceCheck, ChoiceField } from "./Controls";
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -253,10 +254,9 @@ function BotTemplatesBrowser({
                 placeholder={isEn ? "Search templates" : "搜索场景模板"} value={query} onChange={e => setQuery(e.target.value)} />
             </label>
           </div>
-          <select className="oc-field mx-4 mb-3" aria-label={isEn ? "Category" : "场景分类"} value={category}
-            onChange={e => setCategory(e.target.value as typeof category)}>
-            {CATEGORIES.map(cat => <option key={cat.id} value={cat.id}>{isEn ? cat.en : cat.zh}</option>)}
-          </select>
+          <ChoiceField className="oc-field mx-4 mb-3" aria-label={isEn ? "Category" : "场景分类"} value={category}
+            options={CATEGORIES.map(cat => [cat.id, isEn ? cat.en : cat.zh] as const)}
+            onChange={choiceValue => setCategory(choiceValue as typeof category)} />
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
             {filtered.map(tpl => {
               const categoryLabel = CATEGORIES.find(item => item.id === tpl.category);
@@ -783,12 +783,7 @@ function BotCreateStudio({
               {isEn ? "Import" : "导入配置包"}
             </button>
             <label className="hidden cursor-pointer items-center gap-1.5 sm:inline-flex">
-              <input
-                type="checkbox"
-                checked={startFirstRun}
-                onChange={(e) => setStartFirstRun(e.target.checked)}
-                className="accent-accent"
-              />
+              <ChoiceCheck checked={startFirstRun} onChange={setStartFirstRun} />
               <span>{isEn ? "Open chat" : "创建后立即对话"}</span>
             </label>
           </div>}
@@ -942,17 +937,13 @@ function BotImportStudio({
                 <input className={INPUT} value={name} onChange={(e) => setName(e.target.value)} placeholder={isEn ? "Name" : "名称"} />
                 <div className="oc-field flex items-center gap-1.5 px-2.5 text-xs">
                   <Folder size={12} className="shrink-0 text-fg-faint" />
-                  <select
-                    className="oc-field-inner h-8 min-w-0 flex-1 text-xs"
-                    aria-label={isEn ? "Linked project" : "关联项目"}
-                    value={projectPath}
-                    onChange={(e) => setProjectPath(e.target.value)}
-                  >
-                    <option value="">{isEn ? "Link project later" : "稍后关联项目"}</option>
-                    {projects.map((p) => (
-                      <option key={p.path} value={p.path}>{p.name}</option>
-                    ))}
-                  </select>
+                  <ChoiceField className="oc-field-inner h-8 min-w-0 flex-1 text-xs"
+                    aria-label={isEn ? "Linked project" : "关联项目"} value={projectPath}
+                    options={[
+                      ["", isEn ? "Link project later" : "稍后关联项目"],
+                      ...projects.map(p => [p.path, p.name] as const)
+                    ]}
+                    onChange={setProjectPath} />
                 </div>
               </div>
             </div>
@@ -978,7 +969,7 @@ function BotImportStudio({
 
         <div className="flex items-center justify-between gap-3 border-t border-line pt-4">
           <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-fg-muted">
-            <input type="checkbox" checked={startFirstRun} onChange={(e) => setStartFirstRun(e.target.checked)} className="accent-accent" />
+            <ChoiceCheck checked={startFirstRun} onChange={setStartFirstRun} />
             <span>{isEn ? "Open chat after import" : "导入后立即对话"}</span>
           </label>
           <button

@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import { ModelIcon, ProviderBrandIcon } from "./ModelIcon";
 export { ProviderBrandIcon } from "./ModelIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -847,12 +848,13 @@ export function BotModelSelector({
       </button>
       {separateEffort && onReasoningEffortChange && <label className="min-w-0">
         <span className="mb-1.5 block text-[13px] font-medium">{isEn ? "Reasoning effort" : "推理强度"}</span>
-        <select className="oc-field w-full" value={reasoningEffort}
+        <ChoiceField className="oc-field w-full" value={reasoningEffort}
           disabled={disabled || Boolean(importingKey) || (supported.length === 1 && !staleEffort)}
-          onChange={e => onReasoningEffortChange(e.target.value as ReasoningEffort)}>
-          {staleEffort && <option disabled value={reasoningEffort}>{isEn ? "Reset effort" : "请重置档位"}</option>}
-          {supported.map(opt => <option key={opt.id} value={opt.id}>{isEn ? opt.en : opt.zh}</option>)}
-        </select>
+          options={[
+            ...(staleEffort ? [[reasoningEffort, isEn ? "Reset effort" : "请重置档位", true] as const] : []),
+            ...supported.map(opt => [opt.id, isEn ? opt.en : opt.zh] as const)
+          ]}
+          onChange={choiceValue => onReasoningEffortChange(choiceValue as ReasoningEffort)} />
       </label>}
       {popoverNode}
     </>

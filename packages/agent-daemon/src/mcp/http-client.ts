@@ -1,4 +1,6 @@
 import { hostFetch } from "../system/host-http.js";
+import { authorizeMcpOAuth, refreshMcpOAuthToken } from "./oauth.js";
+import { resolveMcpHttpAuth } from "./oauth-store.js";
 import { answerMcpRequest, initializeMcp, listAllTools, negotiateMcp, parseMcpMessage, parseMcpToolResult } from "./protocol.js";
 import type { McpClient, McpServerConfig, McpToolResult } from "./types.js";
 
@@ -12,6 +14,15 @@ export function mcpEndpoint(raw: string) {
 }
 
 type Answer = (reply: ReturnType<typeof answerMcpRequest>) => Promise<void>;
+
+class McpUnauthorizedError extends Error {
+  constructor(
+    message: string,
+    readonly wwwAuthenticate: string | null
+  ) {
+    super(message);
+  }
+}
 
 async function parseReply(data: string, id: number, answer: Answer) {
   let message;
@@ -67,6 +78,7 @@ export class McpHttpClient implements McpClient {
   private readonly lifetime = new AbortController();
   private sessionId?: string;
   private version?: string;
+  private authorization?: string;
   private nextId = 1;
   constructor(private readonly config: McpServerConfig) {
     this.url = mcpEndpoint(config.url!);
@@ -74,6 +86,7 @@ export class McpHttpClient implements McpClient {
   private headers() {
     return {
       "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+      ...(this.authorization && { Authorization: this.authorization }),
       ...(this.sessionId && { "Mcp-Session-Id": this.sessionId }),
       ...(this.version && { "MCP-Protocol-Version": this.version })
     };
@@ -87,8 +100,14 @@ export class McpHttpClient implements McpClient {
       body: JSON.stringify(message)
     });
     if (!response.ok) {
+      const wwwAuthenticate = response.headers.get("www-authenticate");
       void response.body?.cancel().catch(() => {});
-      if ([401, 403].includes(response.status)) throw new Error("MCP 需要授权，请使用已授权的服务或通过 OAuth 桥接登录");
+      if ([401, 403].includes(response.status)) {
+        throw new McpUnauthorizedError(
+          "MCP 需要授权，请点击「测试连接」完成浏览器 OAuth 登录或在安全凭证区配置访问令牌",
+          wwwAuthenticate
+        );
+      }
       if (response.status === 404 && this.sessionId) {
         // A tool may have run before the server lost the session. Never replay it.
         this.sessionId = undefined;
@@ -127,14 +146,65 @@ export class McpHttpClient implements McpClient {
   }
 
   async start() {
-    const timeout = this.config.timeoutMs ?? 15_000;
-    const info = await this.send("initialize", initializeMcp(), timeout);
+    const handshakeTimeout = Math.min(this.config.timeoutMs ?? 20_000, 30_000);
+    if (this.config.useAuthStore) {
+      const stored = resolveMcpHttpAuth(this.url.href, this.config.serverId);
+      if (stored.oauthExpired && stored.hasRefreshToken) {
+        const refreshed = await refreshMcpOAuthToken(this.url.href, this.lifetime.signal);
+        this.authorization = refreshed ? `Bearer ${refreshed}` : stored.authorization;
+      } else {
+        this.authorization = stored.authorization;
+      }
+    }
+
+    let info: unknown;
+    try {
+      info = await this.send("initialize", initializeMcp(), handshakeTimeout);
+    } catch (error) {
+      if (!(error instanceof McpUnauthorizedError) || !this.config.useAuthStore) throw error;
+      // 1. Try silent refresh first if a refresh token is stored.
+      const refreshed = await refreshMcpOAuthToken(this.url.href, this.lifetime.signal);
+      if (refreshed) {
+        this.authorization = `Bearer ${refreshed}`;
+        try {
+          info = await this.send("initialize", initializeMcp(), handshakeTimeout);
+        } catch (retryErr) {
+          if (!(retryErr instanceof McpUnauthorizedError) || !this.config.openBrowser) throw retryErr;
+          const token = await authorizeMcpOAuth({
+            mcpUrl: this.url.href,
+            serverName: this.config.name,
+            wwwAuthenticate: retryErr.wwwAuthenticate ?? error.wwwAuthenticate,
+            signal: this.lifetime.signal,
+            openBrowser: this.config.openBrowser,
+            timeoutMs: this.config.timeoutMs ?? 180_000
+          });
+          this.authorization = `Bearer ${token}`;
+          info = await this.send("initialize", initializeMcp(), handshakeTimeout);
+        }
+      } else if (this.config.openBrowser) {
+        // 2. Interactive browser OAuth 2.1 (PKCE + Loopback Callback)
+        const token = await authorizeMcpOAuth({
+          mcpUrl: this.url.href,
+          serverName: this.config.name,
+          wwwAuthenticate: error.wwwAuthenticate,
+          signal: this.lifetime.signal,
+          openBrowser: this.config.openBrowser,
+          timeoutMs: this.config.timeoutMs ?? 180_000
+        });
+        this.authorization = `Bearer ${token}`;
+        info = await this.send("initialize", initializeMcp(), handshakeTimeout);
+      } else {
+        throw error;
+      }
+    }
+
     this.version = negotiateMcp(info, "http");
-    await this.send("notifications/initialized", {}, timeout);
+    await this.send("notifications/initialized", {}, handshakeTimeout);
   }
 
   listTools() {
-    return listAllTools((cursor, remaining) => this.send("tools/list", { cursor }, remaining), this.config.timeoutMs ?? 15_000);
+    const listTimeout = Math.min(this.config.timeoutMs ?? 20_000, 30_000);
+    return listAllTools((cursor, remaining) => this.send("tools/list", { cursor }, remaining), listTimeout);
   }
 
   async callTool(name: string, args: unknown, timeout: number, signal?: AbortSignal): Promise<McpToolResult> {

@@ -22,7 +22,7 @@ export interface AgentModels {
 type Tools = Record<string, CoreTool>;
 type Request = Pick<StreamWithFallbackParams,
   "traceId" | "expertId" | "tier" | "temperature" | "cwd" | "system" | "contextSources" |
-  "groupHandoff" | "readOnlyGroupAnalysis" | "abortSignal" | "takeSteering" | "advisoryReasoningEffort">;
+  "groupHandoff" | "readOnlyGroupAnalysis" | "abortSignal" | "takeSteering" | "beforeStep" | "advisoryReasoningEffort">;
 
 export interface AgentRun {
   request: Request;
@@ -41,10 +41,33 @@ export interface AgentRun {
     governed?(decision: Exclude<GovernorDecision, { action: "continue" }>): void;
   };
   question?(): string | undefined;
-  followUp?: { pending(): boolean; take(): CoreMessage | undefined };
+  followUp?: { kind: "revise" | "append"; pending(): boolean; take(): CoreMessage | undefined };
 }
 
 const MAX_EXTENSIONS = 3;
+
+/** A request already sent to the model can still propose new actions. Gate
+ * each host invocation separately, before entering approval or the sandbox.
+ * Never stop or transparently replay a tool that has actually started. */
+function stepCatalog(run: AgentRun) {
+  const tools = run.tools();
+  const { beforeStep, abortSignal } = run.request;
+  // Only a replacement supersedes a proposed action. A delegated follow-up
+  // appends context after the current tool exchange and must keep its receipt.
+  const revision = run.followUp?.kind === "revise" ? run.followUp : undefined;
+  if (!beforeStep && !revision) return tools;
+  const guarded: Tools = {};
+  for (const [name, tool] of Object.entries(tools)) {
+    const execute = tool.execute;
+    guarded[name] = !execute ? tool : { ...tool, async execute(args, options) {
+      await beforeStep?.("tool");
+      abortSignal?.throwIfAborted();
+      if (revision?.pending()) return { error: "当前步骤的指令已变更，本次调用未执行。请按新指令重新判断。" };
+      return execute(args, options);
+    } };
+  }
+  return guarded;
+}
 export function nodeLimits(maxSteps: number) {
   const summarizeAfter = Math.max(maxSteps * 2, 32);
   const maxSegments = summarizeAfter + MAX_EXTENSIONS + MAX_TOOL_ARG_TOTAL_SELF_REPAIRS + 1;
@@ -75,6 +98,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
   let observable = false;
 
   for (let segment = 0; segment < limits.maxSegments; segment++) {
+    if (request.beforeStep) await request.beforeStep();
     abortSignal?.throwIfAborted();
     const followUp = closing === "missing-call" ? undefined : run.followUp?.take();
     if (followUp) {
@@ -85,7 +109,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       governor.reset();
     }
     const capture = new StreamContinuationCapture();
-    const tools = closing ? {} : run.tools();
+    const tools = closing ? {} : stepCatalog(run);
     let compacting = false;
     let result;
     try {
@@ -95,7 +119,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
           observable = route.toolEventsObservable === true;
           observer.onRoute?.(route);
         }),
-        getStepTools: closing ? undefined : run.tools,
+        getStepTools: closing ? undefined : () => stepCatalog(run),
         allowWrite: !closing && run.allowWrite(tools),
         contextManagedSteps: true, maxSteps: limits.maxSteps,
         lastInputTokens: output.lastInputTokens,
@@ -122,6 +146,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
     }
 
     abortSignal?.throwIfAborted();
+    if (request.beforeStep) await request.beforeStep();
     if (result.blocked) throw new Error(fileIssueMessage(result.blocked));
     const reason = continuation.finish(capture, result.sawFinish, result.finishReason);
     const text = capture.lastText;

@@ -286,7 +286,7 @@ export function ModelsModal({
         className="oc-dialog-surface flex h-[min(680px,calc(100dvh-2rem))] w-[960px] max-w-full flex-col overflow-hidden"
       >
         {/* 顶栏 Header */}
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5 sm:px-5">
+        <header data-tauri-drag-region className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5 sm:px-5">
           <div className="flex min-w-[140px] flex-1 items-center gap-2.5">
             <Cpu size={20} className="shrink-0 text-fg-muted" aria-hidden />
             <div>

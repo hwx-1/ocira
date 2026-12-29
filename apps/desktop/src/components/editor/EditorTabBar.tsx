@@ -1,6 +1,7 @@
+import { FileTypeIcon } from "../../lib/file-icons";
 import React, { useEffect, useRef } from "react";
 import { pathLabels } from "../../lib/project-folders";
-import { FileText, X } from "lucide-react";
+import { X } from "lucide-react";
 
 export interface EditorTabItem {
   path: string;
@@ -63,7 +64,7 @@ export function EditorTabBar({ tabs, activePath, onSelect, onClose }: EditorTabB
                 listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
               }}
             >
-              <FileText size={12} className="shrink-0 text-fg-faint" aria-hidden="true" />
+              <FileTypeIcon name={tab.path} size={15} />
               <span className="truncate">{labels[index]}</span>
               {tab.dirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber" aria-label="未保存" />}
               {tab.stale && !tab.dirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue" title="磁盘已被其他进程修改" />}

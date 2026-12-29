@@ -340,7 +340,7 @@ async function writeClipboardText(text: string): Promise<boolean> {
   }
 }
 
-export function CopyButton({ text, className = "", label }: { text: string; className?: string; label?: string }) {
+export function CopyButton({ text, className = "", label, title = "复制" }: { text: string; className?: string; label?: string; title?: string }) {
   const [copied, setCopied] = useState(false);
   const [failed, setFailed] = useState(false);
   const timer = useRef<number | undefined>(undefined);
@@ -349,8 +349,8 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
     <button
       type="button"
       className={`inline-flex items-center gap-1 rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg ${className}`}
-      title={copied ? "已复制" : "复制"}
-      aria-label="复制"
+      title={copied ? "已复制" : title}
+      aria-label={title}
       onClick={(e) => {
         e.stopPropagation();
         void writeClipboardText(text).then((ok) => {

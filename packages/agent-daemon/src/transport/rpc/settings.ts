@@ -54,6 +54,7 @@ export class SettingsRpc {
         // Invalidate mobile receipt actions without sending settings over the event stream.
         this.services.events.scheduleRowsChanged();
       }
+      this.services.tasks.tools.sandboxes.configure(settings);
       this.services.tasks.queue.configure(settings);
       this.services.terminal.keepAwake.configure(settings.connection);
     });

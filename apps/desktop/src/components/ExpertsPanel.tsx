@@ -1,3 +1,4 @@
+import { RadioGroup } from "radix-ui";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, CircleCheck, Ellipsis, ShieldCheck, SlidersHorizontal, UserPlus, ChevronRight, Copy, Download, FileText, Loader2, Pencil, Plus, Power, RefreshCw, RotateCcw, Search, Shapes, Trash2, Upload, UsersRound, X } from "lucide-react";
 import { EXPERT_DOMAINS, type BotInfo, type ExpertConfig, type ExpertExportFile, type ExpertImportResult } from "@myagent/protocol-sdk";
@@ -427,11 +428,16 @@ export function ExpertsPanel({
         void exportFiles(scope === "current" && selected ? [selected.id] : undefined);
       }}><Download size={14} />{t(scope === "current" ? "expertLibrary.exportOne" : "expertLibrary.exportAll")}</Button>
     </>}>
-      {(["current", "all"] as const).map(key => <label key={key} className="flex items-center gap-3 py-3">
-        <input type="radio" name="team-export" disabled={key === "current" && !selected} checked={scope === key} onChange={() => setScope(key)} />
-        {t(key === "current" ? "team.current" : "team.allRoles")}
-        <span className="min-w-0 truncate text-fg-muted">{key === "current" ? selected?.name : experts.length}</span>
-      </label>)}
+      <RadioGroup.Root aria-label={t("team.files")} value={scope}
+        onValueChange={next => { if (next === "current" || next === "all") setScope(next); }}>
+        {(["current", "all"] as const).map(key => <label key={key} className="flex items-center gap-3 py-3">
+          <RadioGroup.Item className="oc-radio" value={key} disabled={key === "current" && !selected}>
+            <RadioGroup.Indicator />
+          </RadioGroup.Item>
+          {t(key === "current" ? "team.current" : "team.allRoles")}
+          <span className="min-w-0 truncate text-fg-muted">{key === "current" ? selected?.name : experts.length}</span>
+        </label>)}
+      </RadioGroup.Root>
     </TeamDialog>}
   </div>;
 }

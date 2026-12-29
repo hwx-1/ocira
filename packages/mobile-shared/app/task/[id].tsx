@@ -1,8 +1,9 @@
+import { KeyboardViewport, useTailLayout } from "@/navigation/KeyboardViewport";
 import { useSheetExit } from "@/navigation/useSheetExit";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
-  KeyboardAvoidingView,
+  Keyboard,
   Platform,
   ScrollView,
   StyleSheet,
@@ -148,6 +149,7 @@ export default function TaskDetailScreen() {
   const [busy, setBusy] = useState(false);
   const [confirmation, setConfirmation] = useState<"stop" | "apply" | "discard" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [archiving, setArchiving] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
   const menuExit = useSheetExit(() => setManageOpen(false));
   const [changesOpen, setChangesOpen] = useState(false);
@@ -158,6 +160,14 @@ export default function TaskDetailScreen() {
   const [rejectFeedback, setRejectFeedback] = useState("");
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const pinnedRef = useRef(true);
+  const lastSizedTimeline = useRef<TaskTimelineState | null>(null);
+  const [jumpVisible, setJumpVisible] = useState(false);
+  useEffect(() => {
+    pinnedRef.current = true;
+    lastSizedTimeline.current = null;
+    setJumpVisible(false);
+  }, [taskId]);
+  const tailLayout = useTailLayout(scrollRef, pinnedRef, Platform.OS === "ios" ? 64 : 100, Platform.OS === "ios" ? setJumpVisible : undefined);
 
   const voice = useVoiceInput({
     value: prompt,
@@ -257,6 +267,7 @@ export default function TaskDetailScreen() {
     if (!peerOnline || !taskId || !nextBeforeSeq || loadingOlder) return;
     const generation = historyGenerationRef.current;
     const requestedTaskId = taskId;
+    if (Platform.OS === "ios") { pinnedRef.current = false; setJumpVisible(true); }
     setLoadingOlder(true);
     try {
       const result = await request<TaskEventsResult>("task.events", {
@@ -390,9 +401,11 @@ export default function TaskDetailScreen() {
 
   const canFollowUp = peerOnline && !busy && (!receipt || (receipt.canFollowUp && receipt.state === "returned"));
   const staleDraft = Boolean(prompt.trim() && draftAttemptId !== returnAttemptId);
+  const submitting = useRef(false);
   const handleFollowUp = async () => {
     const text = prompt.trim();
-    if (!task || !text || !canFollowUp || staleDraft) return;
+    if (submitting.current || !task || !text || !canFollowUp || staleDraft) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -403,12 +416,18 @@ export default function TaskDetailScreen() {
       });
       await followUp(task.id, text, followModelId ? { mode: "manual", modelId: followModelId } : undefined,
         attachmentIds, draftAttemptId);
+      if (Platform.OS === "ios") {
+        pinnedRef.current = true;
+        setJumpVisible(false);
+        scrollRef.current?.scrollToEnd({ animated: false });
+      }
       setPrompt("");
       setImages([]);
       await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -488,6 +507,20 @@ export default function TaskDetailScreen() {
     );
   }
 
+  const ios = Platform.OS === "ios";
+  const archive = async () => {
+    setBusy(true);
+    try {
+      await archiveTask(task.id, !task.archivedAt);
+      if (!task.archivedAt) menuExit.leave(goBack);
+      else setManageOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+      setArchiving(false);
+    }
+  };
   const displayedTitle = task.title?.trim() || task.prompt;
   const metaTone = attention ? "amber" : taskStatusTone(task.status);
   const metaDotColor = metaTone === "neutral" ? theme.textTertiary : toneColors(theme, metaTone).fg;
@@ -495,28 +528,29 @@ export default function TaskDetailScreen() {
     <Screen bottomInset>
       <TopBar
         title={displayedTitle}
-        subtitle={`第 ${task.round} 轮 · ${formatRelativeTime(task.updatedAt)}`}
+        subtitle={ios ? [attention ?? taskStatusLabel(task.status), basename(task.workspacePath), `第 ${task.round} 轮`].join(" · ") : `第 ${task.round} 轮 · ${formatRelativeTime(task.updatedAt)}`}
         onBack={goBack}
         bordered
         right={
-          <CircleButton icon={MoreHorizontal} label="更多操作" onPress={() => setManageOpen(true)} />
+          <CircleButton icon={MoreHorizontal} label="更多操作" onPress={() => { if (ios) Keyboard.dismiss(); setManageOpen(true); }} />
         }
       />
 
-      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={0}>
+      <KeyboardViewport style={styles.flex} bottomInset>
         <ScrollView
           ref={scrollRef}
-          contentContainerStyle={styles.content}
+          contentContainerStyle={[styles.content, ios && { paddingTop: 20, paddingHorizontal: 20 }]}
+          style={styles.flex}
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : undefined}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
           scrollEventThrottle={64}
-          onScroll={(e) => {
-            const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-            pinnedRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 100;
-          }}
+          {...tailLayout}
           onContentSizeChange={() => {
-            if (pinnedRef.current && activeTask) {
+            // Opening a process disclosure changes height without adding a message.
+            const newEvents = lastSizedTimeline.current !== timeline;
+            lastSizedTimeline.current = timeline;
+            if (pinnedRef.current && !loadingOlder && (ios ? newEvents : activeTask)) {
               scrollRef.current?.scrollToEnd({ animated: false });
             }
           }}
@@ -524,7 +558,7 @@ export default function TaskDetailScreen() {
           {!peerOnline ? <Banner text="桌面端当前离线，显示已同步内容；上线后会自动刷新。" tone="amber" /> : null}
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
-          <View style={[styles.metaHeader, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+          {!ios && <View style={[styles.metaHeader, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
             <View style={styles.metaBar}>
               <StatusDot color={metaDotColor} pulse={activeTask} size={8} />
               <Text style={[styles.metaStatus, { color: metaDotColor }]} numberOfLines={1}>
@@ -541,7 +575,7 @@ export default function TaskDetailScreen() {
             </View>
 
             <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
-          </View>
+          </View>}
 
           {hasMore ? (
             <Button
@@ -606,11 +640,17 @@ export default function TaskDetailScreen() {
           <PressableScale
             accessibilityLabel="查看文件变更"
             onPress={() => {
+              if (ios) {
+                Keyboard.dismiss();
+                router.push({ pathname: "/changes/[id]", params: { id: task.id } });
+                return;
+              }
               setChangesOpen(true);
               if (!changesLoaded && !loadingChanges && peerOnline) void loadChanges();
             }}
             scaleTo={pressScale.subtle}
-            style={[styles.changesCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
+            style={[styles.changesCard, { backgroundColor: ios ? theme.bg : theme.bgSubtle, borderColor: theme.border },
+              ios && { borderWidth: 0, borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: 0, borderRadius: 0 }]}
           >
             <FileCode size={17} color={theme.textSecondary} strokeWidth={1.9} />
             <Text style={[styles.changesCardTitle, { color: theme.text }]}>
@@ -621,7 +661,7 @@ export default function TaskDetailScreen() {
                   ? ` (${gitStatus.files.length} 个文件)`
                   : ""}
             </Text>
-            <Text style={[styles.changesCardAction, { color: theme.textSecondary }]}>查看</Text>
+            {!ios && <Text style={[styles.changesCardAction, { color: theme.textSecondary }]}>查看</Text>}
             <ChevronRight size={16} color={theme.textTertiary} strokeWidth={1.9} />
           </PressableScale>
 
@@ -652,6 +692,11 @@ export default function TaskDetailScreen() {
 
         </ScrollView>
 
+        {Platform.OS === "ios" && jumpVisible && <PressableScale accessibilityLabel="回到最新进展"
+          onPress={() => { pinnedRef.current = true; setJumpVisible(false); scrollRef.current?.scrollToEnd({ animated: false }); }}
+          style={{ minHeight: 44, justifyContent: "center", alignItems: "center" }}>
+          <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>↓ 回到最新进展</Text>
+        </PressableScale>}
         {staleDraft && canFollowUp ? <Banner text="任务轮次已变化。请核对最新进展，编辑补充要求后再发送。" tone="amber" /> : null}
         {pendingTaskApprovals.length > 0 ? (
           <FloatingApprovalDock
@@ -661,7 +706,7 @@ export default function TaskDetailScreen() {
             onResolve={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
           />
         ) : null}
-        <PillComposer
+        {(!ios || !receipt || (receipt.state === "returned" && receipt.canFollowUp)) && <PillComposer
           value={prompt}
           onChangeText={setPrompt}
           placeholder={receipt?.canFollowUp === false ? "电脑未开放远程下发任务" :
@@ -669,7 +714,7 @@ export default function TaskDetailScreen() {
             receipt?.state === "accepted" ? "本轮已验收" :
             receipt?.state === "superseded" ? "本轮已过期" :
             receipt?.state === "returned" ? "补充要求，发送后继续处理…" :
-            activeTask ? "执行中：输入后按回车键排队，本轮结束后续跑（按钮为停止）" : "给电脑发指令…"}
+            activeTask ? ios ? "输入追问，发送后排队" : "执行中：输入后按回车键排队，本轮结束后续跑（按钮为停止）" : "给电脑发指令…"}
           streaming={Boolean(activeTask)}
           onStop={confirmCancel}
           submitOnEnter={Boolean(activeTask)}
@@ -679,7 +724,7 @@ export default function TaskDetailScreen() {
             if (voice.listening) voice.stop();
             void handleFollowUp();
           }}
-          onPressPlus={() => setAttachOpen(true)}
+          onPressPlus={() => { if (ios) Keyboard.dismiss(); setAttachOpen(true); }}
           onPressVoice={canFollowUp ? voice.toggle : undefined}
           voiceListening={voice.listening}
           voiceElapsedSec={voice.elapsedSec}
@@ -691,8 +736,8 @@ export default function TaskDetailScreen() {
               <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
             ) : undefined
           }
-        />
-      </KeyboardAvoidingView>
+        />}
+      </KeyboardViewport>
 
       <Sheet art="files" visible={attachOpen} onClose={() => setAttachOpen(false)} title="添加附件与选项">
         <ScrollView contentContainerStyle={styles.sheetContent}>
@@ -701,10 +746,21 @@ export default function TaskDetailScreen() {
         </ScrollView>
       </Sheet>
 
-      <Sheet art={renaming ? "edit" : "folder"} dismissible={!busy} visible={manageOpen} onDismiss={menuExit.onDismiss} onClose={() => { setManageOpen(false); setRenaming(false); }} title={renaming ? "重命名任务" : "任务管理"} onBack={renaming ? () => setRenaming(false) : undefined}>
+      <Sheet art={renaming ? "edit" : "folder"} centered={archiving} dismissible={!busy} visible={manageOpen} onDismiss={menuExit.onDismiss} onClose={() => { setManageOpen(false); setRenaming(false); setArchiving(false); }} title={archiving ? "归档任务？" : renaming ? "重命名任务" : "任务管理"} onBack={archiving ? () => setArchiving(false) : renaming ? () => setRenaming(false) : undefined}>
         <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+          {archiving ? <>
+            <Text style={[typeScale.body, { color: theme.textSecondary }]}>归档后可以在已归档任务中找到「{displayedTitle}」。</Text>
+            <Button label="归档任务" onPress={() => void archive()} loading={busy} />
+            <Button label="取消" variant="ghost" disabled={busy} onPress={() => setArchiving(false)} />
+          </> : <>
           <Text style={[typeScale.callout, { color: theme.textSecondary }]} numberOfLines={2}>{displayedTitle}</Text>
+          {ios && !renaming && <>
+            <Text selectable style={[typeScale.footnote, { color: theme.textSecondary }]}>
+              {[task.workspacePath, task.branchName, formatRelativeTime(task.updatedAt)].filter(Boolean).join(" · ")}
+            </Text>
+            <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
+          </>}
           {!renaming && <ListRow
             title="刷新执行记录"
             icon={RefreshCw}
@@ -780,22 +836,12 @@ export default function TaskDetailScreen() {
               icon={task.archivedAt ? ArchiveRestore : Archive}
               chevron
               disabled={busy || !peerOnline}
-              onPress={async () => {
-                setBusy(true);
-                try {
-                  await archiveTask(task.id, !task.archivedAt);
-                  if (!task.archivedAt) menuExit.leave(goBack);
-                  else setManageOpen(false);
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onPress={() => ios && !task.archivedAt ? setArchiving(true) : void archive()}
             />
           ) : (
             <Text style={[styles.settingHint, { color: theme.textTertiary }]}>任务结束后才能归档；运行中可先停止任务。</Text>
           )}
+          </>}
         </ScrollView>
       </Sheet>
 

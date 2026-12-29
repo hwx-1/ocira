@@ -8,8 +8,12 @@
  */
 
 import { sanitizeUserTurn } from "./sanitize.js";
+import { browserRequest } from "./browser.js";
 
 export interface TurnConstraints {
+  browser: ReturnType<typeof browserRequest>;
+  /** Explicitly limited to the supplied text, including no read-only tool calls. */
+  noTools?: boolean;
   /** Workspace file mutations are prohibited for this turn. */
   noWrite: boolean;
   /** Shell / terminal / external side-effect commands are prohibited (implies noWrite -> noTerminal). */
@@ -34,6 +38,9 @@ export const NO_TERMINAL_RE = /(?:(?:(?:不要|不需要|禁止|无需|先不|�
 
 export const NO_DELEGATION_RE = /(?:不(?:要|用|得|能)|禁止|无需|(?<!分)别)[^，。；！？,.;!?\n]{0,20}(?:并行|分工|派发|子智能体|子\s*agent)|\b(?:do not|don't|never|without)\s+(?:delegate|spawn)\b/iu;
 
+// A named tool, a quoted example or a setup question is not a blanket veto.
+const NO_TOOLS_RE = /(?:^|[，,。；;！!\n]\s*)(?:请)?(?:不要|禁止|不得|不许|无需|别)(?:使用|调用)(?:任何|所有)?工具(?=\s*(?:$|[，,。；;！!、\n]))|(?:^|[.,;!\n]\s*)(?:please\s+)?(?:do not|don't|never)\s+(?:use|call)\s+(?:any\s+)?tools\b(?=$|[.,;!\n])/iu;
+
 /** Phased tasks like "先只读分析审批逻辑，随后修复代码并运行验证" are NOT global read-only bans. */
 export const PHASED_EDIT_OR_RUN_RE = /(?:随后|然后|之后|接着|最后|顺便|再).{0,24}(?:修改|修复|修好|实现|重构|改写|落实|改动|写入|运行|执行|验证|测试|typecheck|vitest|pytest|build)/iu;
 
@@ -56,8 +63,10 @@ function stripScopedExclusions(text: string): string {
 export function analyzeConstraints(raw: string): TurnConstraints {
   const sanitized = sanitizeUserTurn(raw);
   const text = sanitized.text;
+  const browser = browserRequest(text);
   if (!text) {
     return {
+      browser,
       noWrite: false,
       noTerminal: false,
       noDelegation: false,
@@ -68,14 +77,20 @@ export function analyzeConstraints(raw: string): TurnConstraints {
     };
   }
   const effective = stripScopedExclusions(text);
+  const noTools = NO_TOOLS_RE.test(effective);
+  if (noTools) {
+    browser.intent = "none";
+    browser.blocked = browser.noSearch = true;
+    browser.lookup = false;
+  }
   const phasedWrite = PHASED_EDIT_OR_RUN_RE.test(effective);
   const readOnly = READ_ONLY_RE.test(effective) && !phasedWrite;
-  const noWrite = readOnly || (NO_WRITE_RE.test(effective) && !phasedWrite);
+  const noWrite = noTools || readOnly || (NO_WRITE_RE.test(effective) && !phasedWrite);
   const noTerminal = noWrite || NO_TERMINAL_RE.test(effective);
-  const noDelegation = NO_DELEGATION_RE.test(effective);
+  const noDelegation = noTools || NO_DELEGATION_RE.test(effective);
   const questionOnly = PURE_QUESTION_RE.test(effective) && !phasedWrite;
   const diagnosisOnly = DIAGNOSIS_ONLY_RE.test(effective) && !phasedWrite;
-  return { noWrite, noTerminal, noDelegation, phasedWrite, readOnly, questionOnly, diagnosisOnly };
+  return { browser, ...(noTools && { noTools }), noWrite, noTerminal, noDelegation, phasedWrite, readOnly, questionOnly, diagnosisOnly };
 }
 
 /** Narrow negative limits tuple matching ToolPolicy's historical shape. */

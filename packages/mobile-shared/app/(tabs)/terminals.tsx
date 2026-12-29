@@ -82,7 +82,7 @@ export default function TerminalsScreen() {
             <DetailBanner dark art="terminal" title={active.hostName}
               detail={peerOnline ? `端到端加密 · ${terminals.length} 个终端` : "离线 · 等待重新连接"} />
             {peerOnline && computerSupported ? (
-              <View style={[styles.cardGroup, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+              <View style={[styles.cardGroup, { backgroundColor: theme.bgElevated, borderColor: theme.border }, theme.monochrome && { borderWidth: 0, paddingHorizontal: 0, borderRadius: 0, backgroundColor: theme.bg }]}>
                 <ListRow
                   icon={Computer}
                   iconColor={theme.blue}
@@ -107,7 +107,7 @@ export default function TerminalsScreen() {
                 ) : (
                   <>
                     <SectionLabel>正在运行</SectionLabel>
-                    <View style={[styles.cardGroup, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+                    <View style={[styles.cardGroup, { backgroundColor: theme.bgElevated, borderColor: theme.border }, theme.monochrome && { borderWidth: 0, paddingHorizontal: 0, borderRadius: 0, backgroundColor: theme.bg }]}>
                       {terminals.map((terminal, idx) => (
                         <ListRow
                           key={terminal.terminalId}

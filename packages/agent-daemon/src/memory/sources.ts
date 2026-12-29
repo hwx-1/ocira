@@ -1,5 +1,5 @@
 import type { ContextSource } from "../context/sources.js";
-import { renderMemoryBlocks } from "../context/memory-block.js";
+import { renderMemoryBlocks, type MemoryBlockRecordMeta } from "../context/memory-block.js";
 import { memoryBlock, formatProjectRules } from "./format.js";
 import type { selectMemory } from "./selection.js";
 import type { MemoryContextCandidate } from "./types.js";
@@ -7,6 +7,7 @@ import { searchableMemory } from "./search.js";
 
 type MemorySource = Extract<ContextSource, { kind: "memory" | "project-policy" }>;
 type Snapshot = (ids: readonly string[]) => ReadonlyMap<string, MemoryContextCandidate> | undefined;
+export type MemoryInjectedCallback = (admitted: readonly MemoryBlockRecordMeta[]) => void;
 
 /** Keep row identifiers and revisions in closures only. A second gate can
  * remove records, never add to or replace a turn's original selection. */
@@ -37,14 +38,18 @@ function protect(rows: MemoryContextCandidate[], snapshot: Snapshot | undefined,
   } };
 }
 
-export function memorySources(selection: ReturnType<typeof selectMemory>, snapshot?: Snapshot): MemorySource[] {
+export function memorySources(
+  selection: ReturnType<typeof selectMemory>,
+  snapshot?: Snapshot,
+  onInjected?: MemoryInjectedCallback
+): MemorySource[] {
   const { optional, required } = selection;
   const sources: MemorySource[] = [];
   if (required.length) sources.push(protect(required, snapshot, rows => ({ kind: "project-policy", text: formatProjectRules(rows) })));
   for (const scope of ["project", "bot", "global"] as const) {
     if (optional[scope].length || (scope === "project" && optional.projectConflict)) {
       sources.push(protect(optional[scope], snapshot, rows => {
-        const block = memoryBlock({ ...optional, [scope]: rows }, scope);
+        const block = memoryBlock({ ...optional, [scope]: rows }, scope, onInjected);
         return { kind: "memory", text: renderMemoryBlocks([block]), block };
       }));
     }

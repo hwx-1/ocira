@@ -6,10 +6,12 @@ import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { z } from "zod";
 import { daemonConfig } from "../config.js";
-import { engineSettings } from "../system/settings.js";
 import { daemonDb, type JobRow } from "../db/sqlite.js";
-import { terminalIsolation } from "./terminal-isolation.js";
-import { prepareTerminalLaunch } from "./terminal-launch.js";
+import type { TerminalLaunch } from "./terminal-launch.js";
+import { signalChild, terminalStdio } from "./terminal-process.js";
+import { withTerminalSession, type TerminalRequest } from "./terminal-session.js";
+
+type JobReceipt = { jobId: string; pid: number; logPath: string };
 
 /**
  * 后台长命令 Job 系统：
@@ -82,74 +84,94 @@ export class BackgroundJobManager {
     }
   }
 
-  public start(workspaceRoot: string, taskId: string, command: string, extraRoots: string[] = [], requireConfinement = false): { jobId: string; pid: number | null; logPath: string } {
-    const { sandbox } = engineSettings.get();
-    const isolation = terminalIsolation(sandbox);
-    const launch = prepareTerminalLaunch(isolation, sandbox, workspaceRoot, extraRoots, command, requireConfinement);
+  /** Report success only once spawn and persistent registration both succeed.
+   * The session itself stays alive until the child exits, independently of the task. */
+  public start(taskId: string, request: TerminalRequest): Promise<JobReceipt> {
+    return new Promise((resolve, reject) => {
+      const lifetime = withTerminalSession(request, (launch, cwd) =>
+        this.runJob(taskId, request.command, cwd, launch, resolve));
+      void lifetime.catch(reject);
+    });
+  }
+
+  private async runJob(
+    taskId: string, command: string, workspacePath: string, launch: TerminalLaunch,
+    started: (receipt: JobReceipt) => void
+  ) {
     const jobId = `job_${randomUUID().slice(0, 8)}`;
     const jobsLogDir = path.join(daemonConfig.logsDir, "jobs");
     const logPath = path.join(jobsLogDir, `${jobId}.log`);
-    let child: ChildProcess;
+    fs.mkdirSync(jobsLogDir, { recursive: true });
+    const logFd = fs.openSync(logPath, "ax", 0o600);
+    let registered = false;
+    let active = false;
     try {
-      fs.mkdirSync(jobsLogDir, { recursive: true });
-      const logFd = fs.openSync(logPath, "ax", 0o600);
+      let child: ChildProcess;
       try {
-        const stdio = typeof launch.extraFd === "number"
-          ? (["ignore", logFd, logFd, launch.extraFd] as const)
-          : (["ignore", logFd, logFd] as const);
+        daemonDb.createJob({ id: jobId, taskId, workspacePath, command, pid: null, logPath });
+        registered = true;
         child = spawn(launch.file, launch.args, {
-          cwd: workspaceRoot,
-          env: launch.env,
-          detached: true,
-          stdio: [...stdio]
+          cwd: workspacePath, env: launch.env, detached: true,
+          stdio: terminalStdio(launch, logFd)
         });
       } finally { fs.closeSync(logFd); }
-    } catch (error) {
-      launch.cleanup();
-      throw error;
-    }
 
-    daemonDb.createJob({ id: jobId, taskId, workspacePath: workspaceRoot, command, pid: child.pid ?? null, logPath });
-    this.children.set(jobId, child);
-    this.onActivityChange(1);
-    this.broadcast({ type: "job.started", taskId, jobId, command });
-
-    let settled = false;
-    const settle = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
-      if (settled) return;
-      settled = true;
-      launch.cleanup();
-      this.children.delete(jobId);
-      const timer = this.killTimers.get(jobId);
-      if (timer) clearTimeout(timer);
-      this.killTimers.delete(jobId);
-      const requested = this.killRequested.delete(jobId);
-      if (error) {
-        try { fs.appendFileSync(logPath, `\n[JobError] ${String(error)}\n`); } catch { /* reporting must still finish */ }
-      }
-      // A job can finish successfully between the stop request and signal delivery.
-      const status = !error && code === 0 ? "completed" :
-        !error && requested && signal ? "killed" : "failed";
+      const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        let registrationError: unknown;
+        child.on("error", error => {
+          if (!child.pid) reject(error);
+          else this.logError(logPath, error); // a failed signal does not prove exit
+        });
+        child.once("exit", (code, signal) => {
+          if (registrationError) reject(registrationError);
+          else resolve({ code, signal });
+        });
+        child.once("spawn", () => {
+          try {
+            if (!child.pid) throw new Error("后台作业未取得进程标识");
+            daemonDb.attachJobPid(jobId, child.pid);
+          } catch (error) {
+            registrationError = error;
+            signalChild(child, "SIGKILL");
+            return;
+          }
+          active = true;
+          this.children.set(jobId, child);
+          this.notifyActivity(1, { type: "job.started", taskId, jobId, command });
+          child.unref();
+          started({ jobId, pid: child.pid, logPath });
+        });
+      });
+      const requested = this.killRequested.has(jobId);
+      const status = code === 0 ? "completed" : requested && signal ? "killed" : "failed";
       this.finishJob(jobId, taskId, status, code ?? (signal ? -1 : null));
-    };
-    child.once("exit", (code, signal) => settle(code, signal));
-    child.on("error", error => {
-      // ChildProcess also emits error when a kill fails; that is not an exit.
-      if (child.pid === undefined) settle(null, null, error);
+    } catch (error) {
+      if (!registered) fs.rmSync(logPath, { force: true });
       else {
-        try { fs.appendFileSync(logPath, `\n[JobError] ${String(error)}\n`); } catch { /* process is still live */ }
+        this.logError(logPath, error);
+        if (!active) daemonDb.updateJob(jobId, "failed", null);
       }
-    });
+      throw error;
+    } finally {
+      this.children.delete(jobId);
+      this.killRequested.delete(jobId);
+      clearTimeout(this.killTimers.get(jobId));
+      this.killTimers.delete(jobId);
+    }
+  }
 
-    // 脱离父进程事件循环：daemon 退出不等待该 job
-    child.unref();
-    return { jobId, pid: child.pid ?? null, logPath };
+  private logError(logPath: string, error: unknown) {
+    try { fs.appendFileSync(logPath, `\n[JobError] ${String(error)}\n`); } catch { /* best effort */ }
+  }
+
+  private notifyActivity(delta: 1 | -1, event: Record<string, unknown>) {
+    try { this.onActivityChange(delta); } catch (error) { console.warn("[Jobs] 更新活动状态失败", error); }
+    try { this.broadcast(event); } catch (error) { console.warn("[Jobs] 广播失败", error); }
   }
 
   private finishJob(jobId: string, taskId: string, status: "completed" | "failed" | "killed" | "exited" | "interrupted", exitCode: number | null) {
-    daemonDb.updateJob(jobId, status, exitCode);
-    this.onActivityChange(-1);
-    this.broadcast({ type: "job.finished", taskId, jobId, status, exitCode });
+    try { daemonDb.updateJob(jobId, status, exitCode); }
+    finally { this.notifyActivity(-1, { type: "job.finished", taskId, jobId, status, exitCode }); }
   }
 
   public status(taskId?: string, jobId?: string) {
@@ -187,17 +209,12 @@ export class BackgroundJobManager {
       return { error: "引擎重启后无法验证原进程身份，未向该进程发送信号" };
     }
     if (this.killRequested.has(jobId)) return { status: "terminating", jobId };
-    const signalChild = (signal: NodeJS.Signals) => {
-      if (this.children.get(jobId) !== child || child.exitCode !== null || child.signalCode !== null) return false;
-      if (process.platform !== "win32") {
-        try { process.kill(-child.pid!, signal); return true; } catch { /* try the owned child handle */ }
-      }
-      try { return child.kill(signal); } catch { return false; }
-    };
-    if (!signalChild("SIGTERM")) return { error: "未能向后台作业发送停止信号" };
+    if (!signalChild(child, "SIGTERM")) return { error: "未能向后台作业发送停止信号" };
     this.killRequested.add(jobId);
     daemonDb.updateJob(jobId, "terminating", null);
-    this.killTimers.set(jobId, setTimeout(() => { signalChild("SIGKILL"); }, KILL_GRACE_MS).unref());
+    this.killTimers.set(jobId, setTimeout(() => {
+      if (this.children.get(jobId) === child) signalChild(child, "SIGKILL");
+    }, KILL_GRACE_MS).unref());
     return { status: "terminating", jobId };
   }
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { simplifyTaskTitle, type AddPersonalModelInput, type CreateEndpointInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type UnimportLocalAgentInput, type WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { t } from "../lib/i18n";
-import type { MemoryPolicyView } from "@myagent/protocol-sdk";
+import type { MemoryCategory, MemoryPolicyView } from "@myagent/protocol-sdk";
 import { clearManagedMemories, createManagedMemory, loadManagedMemories, previewManagedClear,
   removeManagedMemory, updateManagedMemory } from "../lib/memory-management-rpc";
 import type { ManagedMemory, MemoryPatch } from "../lib/memory-manager";
@@ -513,6 +513,7 @@ export function useWorkspace(enabled: boolean) {
       }>(
         "task.start",
         {
+          autoWorkflow: true,
           prompt: params.prompt,
           workspace: params.workspace,
           extraRoots: params.extraRoots && params.extraRoots.length > 0 ? params.extraRoots : undefined,
@@ -575,6 +576,7 @@ export function useWorkspace(enabled: boolean) {
         }
       >("task.followUp", {
         taskId,
+        autoWorkflow: true,
         prompt,
         ...(returnAttemptId && { returnAttemptId }),
         expertId: options.expertId || undefined,
@@ -703,7 +705,7 @@ export function useWorkspace(enabled: boolean) {
   }, [memoryScopeVersion, memoriesReady, refreshMemories]);
 
   const addMemory = useCallback((content: string, scope: ManagedMemory["scope"], projectPath?: string, botId?: string,
-    options?: { confirmedGlobal?: boolean; validUntil?: number | null }) =>
+    options?: { confirmedGlobal?: boolean; validUntil?: number | null; category?: MemoryCategory; importance?: number }) =>
     writeMemory(() => createManagedMemory(memoryPolicy, content, scope, projectPath, botId, options)), [memoryPolicy, writeMemory]);
 
   const updateMemory = useCallback((id: string, patch: MemoryPatch, expectedRevision: number) =>

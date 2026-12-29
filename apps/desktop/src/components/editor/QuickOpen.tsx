@@ -1,5 +1,7 @@
+import { ChoiceCheck } from "../Controls";
+import { FileTypeIcon } from "../../lib/file-icons";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, Search } from "lucide-react";
+import { Loader2, Search } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { MAX_BATCH_FILES } from "@myagent/protocol-sdk";
 import { fileRoot, pathLabels } from "../../lib/project-folders";
@@ -176,12 +178,12 @@ export function QuickOpen({ roots, onPick, onClose }: QuickOpenProps) {
                 onMouseEnter={() => setActive(i)}
                 title={item.path}
               >
-                <input type="checkbox" aria-label={`选择 ${item.rel}`} checked={selected.includes(item.path)}
+                <ChoiceCheck aria-label={`选择 ${item.rel}`} checked={selected.includes(item.path)}
                   disabled={selected.length >= MAX_BATCH_FILES && !selected.includes(item.path)}
                   onChange={() => toggle(item.path)} />
                 <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   onClick={() => selected.length ? toggle(item.path) : onPick([item.path])}>
-                  <FileText className="shrink-0" size={13} color="var(--text-tertiary)" />
+                  <FileTypeIcon name={item.path} size={15} />
                   <span className="qo-name">{name}</span>
                   <span className="qo-dir">{dir}</span>
                 </button>

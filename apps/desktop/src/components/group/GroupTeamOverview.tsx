@@ -28,9 +28,10 @@ function avatarRingClass(status: string, replying: boolean, active: boolean): st
 export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
   rows: Rows; selectedBotId?: string; onOpen: (botId: string, workerId?: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState<boolean>();
   const [hoveredBotId, setHoveredBotId] = useState<string | null>(null);
   const totals = summarizeTeam(rows);
+  const showMembers = expanded ?? Boolean(selectedBotId || totals.running || totals.attention || totals.failed);
   const hovered = hoveredBotId ? rows.find((r) => r.bot.id === hoveredBotId) : undefined;
 
   return (
@@ -40,9 +41,9 @@ export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
     >
       <button
         type="button"
-        onClick={() => setExpanded((open) => !open)}
-        aria-expanded={expanded}
-        className="flex w-full items-center gap-2 rounded-lg px-1 py-0.5 text-left text-[11.5px] text-fg-muted transition-colors hover:bg-hover/70"
+        onClick={() => setExpanded(!showMembers)}
+        aria-expanded={showMembers}
+        className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg px-1 py-0.5 text-left text-[11.5px] text-fg-muted transition-colors hover:bg-hover/70"
       >
         <span className="shrink-0 font-medium text-fg">团队状态</span>
         <span className="shrink-0 text-fg-faint">{rows.length} 位成员</span>
@@ -80,12 +81,12 @@ export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
             {hovered.steps > 0 ? ` (${hovered.done}/${hovered.steps})` : ""}
           </span>
         )}
-        {expanded
+        {showMembers
           ? <ChevronDown size={13} aria-hidden className="ml-auto shrink-0 text-fg-faint" />
           : <ChevronRight size={13} aria-hidden className="ml-auto shrink-0 text-fg-faint" />}
       </button>
 
-      {expanded && (
+      {showMembers && (
         <div
           data-team-avatar-grid
           className="mt-2 flex flex-wrap items-center gap-2 px-1 pb-0.5"

@@ -122,7 +122,10 @@ describe("讨论结束后的自动派活", () => {
       mode: "task",
       dispatches: [expect.objectContaining({ botId: "dev", taskId: "task_dev" })]
     });
-    expect(hub.emit).toHaveBeenCalledWith({ type: "group.message", groupId, message: expect.objectContaining({ id: batch?.id }) });
+    expect(hub.emit).toHaveBeenCalledWith({
+      type: "group.message", groupId, threadId: source.threadId,
+      message: expect.objectContaining({ id: batch?.id, threadId: source.threadId })
+    });
 
     // 同一用户消息再次判定：幂等，不重复派发、不再落消息
     await hub.maybeAutoDispatchFromDiscussion({ groupId, projectPath: home, sourceMessageId: source.id, replies });

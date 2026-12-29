@@ -1,49 +1,22 @@
-import React, { useRef, useState } from "react";
-import { ArrowUp, ArrowUpRight, Ban, Bot, Check, ListChecks, Loader2, Play, Plus, RotateCcw, Trash2, UserRound, X } from "lucide-react";
+import { ChoiceField } from "./Controls";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import { CircleCheck, CircleDashed, ShieldAlert, ArrowUp, ArrowUpRight, Ban, Bot, Check, ListChecks, Loader2, Play, Plus, RotateCcw, Trash2, ChevronRight, Columns3, List, Link2, X } from "lucide-react";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { formatKeys } from "../lib/shortcuts";
 import { relativeTime, type BotInfo, type GroupBoardTaskView } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
 import { groupBoardColumns } from "../lib/group-presentation";
 
-const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
-  open: "待认领",
-  waiting_dependency: "等待前置任务",
-  submitted: "收尾中",
-  claimed: "已认领",
-  pending_approval: "待审批",
-  revising: "修订中",
-  approved: "已通过",
-  queued: "排队中",
-  running: "执行中",
-  completed: "已完成",
-  failed: "失败",
-  cancelled: "已取消"
-};
-
-function taskStatusLabel(task: GroupBoardTaskView) {
-  return task.planSourceId && task.status === "claimed" ? "已派发" : STATUS_LABEL[task.status];
-}
-
-const STATUS_CHIP: Record<GroupBoardTaskView["status"], string> = {
-  open: "bg-active text-fg-muted",
-  waiting_dependency: "bg-amber-bg text-amber",
-  submitted: "bg-blue/10 text-blue",
-  claimed: "bg-blue/10 text-blue",
-  pending_approval: "bg-amber-bg text-amber",
-  revising: "bg-amber-bg text-amber",
-  approved: "bg-green-bg text-green",
-  queued: "bg-active text-fg-muted",
-  running: "bg-blue/10 text-blue",
-  completed: "bg-green-bg text-green",
-  failed: "bg-red-bg text-red",
-  cancelled: "bg-active text-fg-faint"
-};
+import { boardClosed, boardDependencies, boardOwner, reportedPercent, workIndex, workTone, type WorkSignals } from "../lib/group-work";
+import { GroupWorkStatus } from "./group/GroupWorkStatus";
+import { SettingsConfirmDialog } from "./settings/SettingsConfirmDialog";
 
 const ICON_BTN = "oc-button oc-button--icon rounded-full border-0 transition-colors";
 const PRIMARY_BTN = `${ICON_BTN} oc-button--primary`;
 
-interface GroupBoardPanelProps {
+interface GroupBoardPanelProps extends WorkSignals {
+  focusBoardId?: string;
+  onOpenMember?: (botId: string) => void;
   tasks: GroupBoardTaskView[];
   bots: BotInfo[];
   disabled: boolean;
@@ -57,7 +30,27 @@ interface GroupBoardPanelProps {
 }
 
 /** 自动认领由 daemon 调度，只有仍有待认领任务时才提供手动派发。 */
-export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onDelete, onReview, onDispatch, onOpenTask }: GroupBoardPanelProps) {
+export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onDelete, onReview, onDispatch, onOpenTask,
+  streams, statuses, approvalTaskIds, onOpenMember, focusBoardId }: GroupBoardPanelProps) {
+  const [layout, setLayout] = useState<"list" | "columns">("list");
+  const [confirm, setConfirm] = useState<GroupBoardTaskView>();
+  const viewId = useId();
+  const body = useRef<HTMLDivElement>(null);
+  const [selected, setSelected] = useState(focusBoardId);
+  const work = useMemo(() => workIndex(tasks, { streams, statuses, approvalTaskIds }),
+    [tasks, streams, statuses, approvalTaskIds]);
+  const locate = (id: string) => {
+    const row = Array.from(body.current?.querySelectorAll("article") ?? []).find(item => item.dataset.id === id);
+    const details = row?.querySelector("details");
+    if (!row || !details) return;
+    setSelected(id);
+    details.open = true;
+    details.querySelector("summary")?.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+  };
+  useEffect(() => {
+    if (focusBoardId) locate(focusBoardId);
+  }, [focusBoardId]);
   const [composing, setComposing] = useState(false);
   const [title, setTitle] = useState("");
   const [instruction, setInstruction] = useState("");
@@ -75,16 +68,27 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   const dialogRef = useDialogFocus({ onClose: close, enabled: composing, initialFocus: "input" });
 
   const botOf = new Map(bots.map((bot) => [bot.id, bot]));
-  const byId = new Map(tasks.map(task => [task.id, task]));
+  const byId = work.byId;
   const predecessors = tasks.filter(task => !["failed", "cancelled"].includes(task.status));
   const assignee = botOf.get(assigneeBotId);
   const assignedUnavailable = assigneeBotId && !assignee?.enabled;
   const predecessorUnavailable = prerequisiteId && !predecessors.some(task => task.id === prerequisiteId);
-  const blockedDeletion = new Set(tasks.flatMap(task => !["failed", "cancelled", "completed"].includes(task.status)
-    ? task.dependencyIds ?? (task.prerequisiteId ? [task.prerequisiteId] : []) : []));
+  const blockedDeletion = new Set(tasks.flatMap(task => boardClosed(task) ? [] : boardDependencies(task)));
+  const target = confirm && byId.get(confirm.id);
+  const stale = confirm && (!target || target.taskId !== confirm.taskId || target.status !== confirm.status ||
+    target.title !== confirm.title || (boardClosed(target) && blockedDeletion.has(target.id)));
   const empty = tasks.length === 0;
   const openCount = tasks.filter((task) => task.status === "open").length;
   const completed = tasks.filter((task) => task.status === "completed").length;
+  const columns = groupBoardColumns(tasks);
+  // Execution approval can pause a running board item without changing its persisted status.
+  const active = columns.find(column => column.id === "active");
+  const review = columns.find(column => column.id === "review");
+  if (active && review) {
+    const needsReply = (t: GroupBoardTaskView) => workTone(work.get(t).state) === "attention";
+    review.tasks.push(...active.tasks.filter(needsReply));
+    active.tasks = active.tasks.filter(task => !needsReply(task));
+  }
   const locked = disabled || busy;
   const canPublish = !locked && !assignedUnavailable && !predecessorUnavailable && Boolean(title.trim() && instruction.trim());
 
@@ -120,33 +124,41 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   };
 
   return (
-    <section aria-label="群任务板" className={`gc-board min-w-0 flex min-h-0 flex-1 flex-col px-5 pb-3 ${composing ? "overflow-hidden" : "overflow-y-auto"}`}>
-      <div className={empty ? "m-auto flex flex-col items-center gap-2" : "sticky top-0 z-10 flex items-center gap-2 bg-surface py-3"}>
-        {!empty && (
-          <span
-            className="mr-auto inline-flex items-center gap-1.5 text-xs text-fg-muted tabular-nums"
-            title={`已完成 ${completed} 项，共 ${tasks.length} 项`}
-          >
-            <ListChecks size={15} aria-hidden="true" />
-            <span className="sr-only">已完成 </span>{completed} / {tasks.length}
+    <section aria-label="群任务板" className="gw-scroll">
+      <div className={empty ? "gw-empty" : "gw-content"} data-layout={layout}>
+      <div className={empty ? "m-auto" : "gw-top"}>
+        {!empty && <>
+          <h2>任务板</h2>
+          <span className="gw-count" title={`已完成 ${completed} 项，共 ${tasks.length} 项`}>
+            <ListChecks size={15} aria-hidden="true" /> 已完成 {completed} / {tasks.length}
           </span>
-        )}
+          <div className="gw-layout" role="radiogroup" aria-label="任务视图">
+            {(["list", "columns"] as const).map(view => {
+              const label = view === "list" ? "列表" : "看板";
+              return <label key={view} title={label}>
+                <input type="radio" name={viewId} value={view} checked={layout === view}
+                  onChange={() => setLayout(view)} aria-label={label} />
+                {view === "list" ? <List size={15} /> : <Columns3 size={15} />}
+              </label>;
+            })}
+          </div>
+        </>}
         {openCount > 0 && (
           <button
             type="button"
             aria-label="让 Bot 认领并开工"
             title={`让 Bot 认领并开工（${openCount} 条待认领）`}
-            className="oc-button rounded-full border-0 px-2 text-xs text-fg-muted tabular-nums"
+            className="gw-dispatch"
             disabled={locked}
             onClick={() => void run(onDispatch)}
           >
             <Play size={14} aria-hidden="true" />
-            {openCount}
+            派发 {openCount}
           </button>
         )}
         <button
           type="button"
-          className={empty ? "group flex flex-col items-center gap-2 rounded-xl text-xs text-fg-muted disabled:opacity-50" : PRIMARY_BTN}
+          className={empty ? "group flex flex-col items-center gap-2 rounded-xl text-xs text-fg-muted disabled:opacity-50" : "gw-create"}
           aria-label="新建任务"
           aria-haspopup="dialog"
           title="新建任务"
@@ -160,7 +172,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
               </span>
               新建任务
             </>
-          ) : <Plus size={17} aria-hidden="true" />}
+          ) : <><Plus size={15} aria-hidden="true" /><span>新建任务</span></>}
         </button>
       </div>
       {error && !composing && <p role="alert" className="sticky top-[54px] z-10 m-0 bg-surface py-1 text-xs text-red [overflow-wrap:anywhere]">{error}</p>}
@@ -219,22 +231,24 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
             </div>
             <div className="grid min-w-0 grid-cols-2 gap-2 text-xs text-fg-muted">
               <label className="min-w-0">认领成员
-                <select className="oc-field mt-1 w-full truncate rounded-lg border-0 px-2 py-1.5 text-fg"
-                  value={assigneeBotId} disabled={locked} onChange={event => setAssigneeBotId(event.target.value)}>
-                  <option value="">空闲成员</option>
-                  {assignedUnavailable && <option value={assigneeBotId} disabled>成员不可用</option>}
-                  {bots.filter(bot => bot.enabled).map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
-                </select>
+                <ChoiceField className="oc-field mt-1 w-full truncate rounded-lg border-0 px-2 py-1.5 text-fg"
+                  value={assigneeBotId} disabled={locked}
+                  options={[
+                    ["", "空闲成员"],
+                    ...(assignedUnavailable ? [[assigneeBotId, "成员不可用", true] as const] : []),
+                    ...bots.filter(bot => bot.enabled).map(bot => [bot.id, bot.name] as const)
+                  ]}
+                  onChange={setAssigneeBotId} />
               </label>
               <label className="min-w-0">前置任务
-                <select className="oc-field mt-1 w-full truncate rounded-lg border-0 px-2 py-1.5 text-fg"
-                  value={prerequisiteId} disabled={locked} onChange={event => setPrerequisiteId(event.target.value)}>
-                  <option value="">无需等待</option>
-                  {predecessorUnavailable && <option value={prerequisiteId} disabled>前置任务不可用</option>}
-                  {predecessors.map(task => <option key={task.id} value={task.id}>
-                    {task.title} · {taskStatusLabel(task)} · {task.id.slice(-6)}
-                  </option>)}
-                </select>
+                <ChoiceField className="oc-field mt-1 w-full truncate rounded-lg border-0 px-2 py-1.5 text-fg"
+                  value={prerequisiteId} disabled={locked}
+                  options={[
+                    ["", "无需等待"],
+                    ...(predecessorUnavailable ? [[prerequisiteId, "前置任务不可用", true] as const] : []),
+                    ...predecessors.map(task => [task.id, `${task.title} · ${work.get(task).label} · ${task.id.slice(-6)}`] as const)
+                  ]}
+                  onChange={setPrerequisiteId} />
               </label>
             </div>
             {(assignedUnavailable || predecessorUnavailable) &&
@@ -259,111 +273,119 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
         </div>
       )}
 
-      {!empty && <div className="gc-lanes">
-        {groupBoardColumns(tasks).map(column => (
-          <section key={column.id} aria-label={column.label} data-lane={column.id}>
-            <header>{column.label}<span>{column.tasks.length}</span></header>
-            {!column.tasks.length && <p className="text-center text-xs text-fg-faint">暂无任务</p>}
-            {column.tasks.map((task) => {
-              const ownerId = task.claimedByBotId ?? task.assigneeBotId ?? task.publisher;
-              const owner = botOf.get(ownerId);
-              const ownerName = owner?.name ?? (ownerId === "user" ? "我" : "Bot");
-              const ownerRole = task.claimedByBotId ? "认领者" : task.assigneeBotId ? "指定成员" : "发布者";
-              const finished = task.status === "completed" || task.status === "failed" || task.status === "cancelled";
+      {!empty && <div className="gw-lanes" ref={body}>
+        {columns.map(column => {
+          if (layout === "list" && !column.tasks.length) return null;
+          const Icon = column.id === "ready" ? CircleDashed : column.id === "active" ? Loader2 :
+            column.id === "review" ? ShieldAlert : CircleCheck;
+          return <section key={column.id} aria-label={column.label} data-lane={column.id}>
+            <h3><Icon size={14} aria-hidden />{column.label}<span>{column.tasks.length}</span></h3>
+            {!column.tasks.length && <p className="gw-none">暂无任务</p>}
+            {column.tasks.sort(work.compare).map(task => {
+              const ownerId = boardOwner(task);
+              const owner = ownerId ? botOf.get(ownerId) : undefined;
+              const ownerName = owner ? owner.name : ownerId ? "已移出群的成员" : "未分配";
+              const ownerLabel = (task.claimedByBotId ? "认领者：" : "指定成员：") + ownerName;
+              const avatar = <>{owner ? <BotAvatar avatar={owner.avatar} size="xs" /> : <Bot size={14} />}
+                <span>{ownerName}</span></>;
+              const finished = boardClosed(task);
               const taskId = task.taskId;
-              // group.board.cancel 只结算条目，不会终止关联的执行任务。
-              const linked = !finished && Boolean(taskId);
               const keepSource = finished && blockedDeletion.has(task.id);
-              const actionLabel = finished ? "从任务板删除" : linked ? "取消任务板条目" : "取消任务";
-              return (
-                <article key={task.id} aria-label={task.title} className="rounded-xl p-3 text-[12.5px] [overflow-wrap:anywhere] hover:bg-subtle/60 focus-within:bg-subtle/60">
-                  <div className="flex items-center gap-1.5">
-                    <h3 className="m-0 min-w-0 flex-1 text-[13px] font-semibold text-fg" title={task.title}>{task.title}</h3>
-                    <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${STATUS_CHIP[task.status]}`}>
-                      {taskStatusLabel(task)}
-                    </span>
-                    {taskId && (
-                      <button type="button" className={ICON_BTN} aria-label="查看任务" title="查看任务" onClick={() => onOpenTask(taskId)}>
-                        <ArrowUpRight size={16} aria-hidden="true" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`${ICON_BTN} hover:text-red`}
-                      title={keepSource ? "有未结束的任务依赖这份交付，暂不能删除" : linked ? "取消任务板条目，不会停止关联任务的执行" : actionLabel}
-                      aria-label={actionLabel}
-                      disabled={locked || keepSource}
-                      onClick={() => void run(() => finished ? onDelete(task.id) : onCancel(task.id))}
-                    >
+              const actionLabel = finished ? "从任务板删除" : taskId ? "取消任务板条目" : "取消任务";
+              const dependencies = boardDependencies(task);
+              const activity = work.get(task);
+              const canReview = onReview && !task.planSourceId && (task.status === "pending_approval" || task.status === "submitted");
+              const unavailable = task.status === "open" && task.assigneeBotId && !owner?.enabled;
+              return <article key={task.id} aria-label={task.title} data-id={task.id} data-selected={selected === task.id || undefined}>
+                <div className="gw-board-row">
+                  <details className="gw-expander" onToggle={event => {
+                    if (!event.currentTarget.open && selected === task.id) setSelected(undefined);
+                  }}>
+                    <summary>
+                      <ChevronRight size={14} aria-hidden="true" />
+                      <span className="gw-subject">
+                        <strong title={task.title}>{task.title}</strong>
+                        {unavailable ? <span data-tone="attention">指定成员不可用，请恢复成员或取消后重新派发。</span>
+                          : activity.detail && <span data-tone={workTone(activity.state)} title={activity.detail}>{activity.detail}</span>}
+                      </span>
+                    </summary>
+                    <div className="gw-description">
+                      <h4>任务要求</h4>
+                      <p>{task.instruction}</p>
+                      {dependencies.length > 0 && <div className="gw-predecessors">
+                        <span className="sr-only">{task.dependencyIds?.length ? "前置任务 · " : "前置："}{dependencies.map(id => byId.get(id)?.title ?? id).join("、")}</span>
+                        <h4>前置任务</h4>
+                        {dependencies.map(id => {
+                          const source = byId.get(id);
+                          return source ? <button type="button" key={id} onClick={() => locate(id)}>
+                            <Link2 size={13} /><span>{source.title}</span><GroupWorkStatus {...work.get(source)} />
+                          </button> : <span key={id}>未找到前置任务 · {id}</span>;
+                        })}
+                      </div>}
+                      {task.progress?.length > 0 && <>
+                        <h4>最近进度</h4>
+                        <ul>{task.progress.slice(-5).map((entry, idx) => (
+                          <li key={entry.timestamp + "_" + idx}>
+                            <span>{entry.phase}</span>
+                            {reportedPercent(entry.percent) != null && <small>{reportedPercent(entry.percent)}%</small>}
+                            {entry.summary}
+                          </li>
+                        ))}</ul>
+                      </>}
+                      {task.output && <><h4>交付结果</h4><p>{task.output}</p></>}
+                      {task.error && !(task.status === "cancelled" && task.error === "用户取消") &&
+                        <p className="text-red">{task.error}</p>}
+                      <small>发布者 · {task.publisher === "user" ? "我" : botOf.get(task.publisher)?.name ?? task.publisher}</small>
+                    </div>
+                  </details>
+                  {owner && onOpenMember ?
+                    <button className="gw-owner" type="button" title={ownerLabel} onClick={() => onOpenMember(owner.id)}>
+                      {avatar}
+                    </button> :
+                    <span className="gw-owner" title={ownerId ? ownerLabel : undefined}>{avatar}</span>}
+                  <GroupWorkStatus {...activity} />
+                  <span className="gw-time">{relativeTime(task.updatedAt)}</span>
+                  <div className="gw-commands">
+                    {taskId && <button type="button" className={ICON_BTN} aria-label="查看任务" title="查看任务" onClick={() => onOpenTask(taskId)}>
+                      <ArrowUpRight size={15} aria-hidden="true" />
+                    </button>}
+                    <button type="button" className={ICON_BTN}
+                      title={keepSource ? "有未结束的任务依赖这份交付，暂不能删除" :
+                        taskId && !finished ? "取消任务板条目，不会停止关联任务的执行" : actionLabel}
+                      aria-label={actionLabel} disabled={locked || keepSource} onClick={() => setConfirm(task)}>
                       {finished ? <Trash2 size={14} aria-hidden="true" /> : <Ban size={14} aria-hidden="true" />}
                     </button>
                   </div>
-                  {!!task.dependencyIds?.length && (
-                    <p className="m-0 mt-1 text-xs text-fg-muted">
-                      前置任务 · {task.dependencyIds.map(id => byId.get(id)?.title ?? id).join("、")}
-                    </p>
-                  )}
-                  {task.prerequisiteId && (
-                    <p className="m-0 mt-1 truncate text-xs text-fg-muted">
-                      前置：{byId.get(task.prerequisiteId)?.title ?? task.prerequisiteId}
-                    </p>
-                  )}
-                  {task.status === "open" && task.assigneeBotId && !owner?.enabled && (
-                    <p className="m-0 mt-1 text-xs text-amber">指定成员不可用，请恢复成员或取消后重新派发。</p>
-                  )}
-                  <p className="m-0 mt-1 leading-relaxed whitespace-pre-wrap text-fg-muted">{task.instruction}</p>
-                  <div className="mt-2 flex items-center gap-2 text-[11.5px] text-fg-muted">
-                    <span title={`${ownerRole}：${ownerName}`} className="inline-flex min-w-0 items-center gap-1.5">
-                      {owner ? <BotAvatar avatar={owner.avatar} size="xs" /> : ownerId === "user" ? <UserRound size={13} aria-hidden="true" /> : <Bot size={13} aria-hidden="true" />}
-                      <span className="truncate"><span className="sr-only">{ownerRole}：</span>{ownerName}</span>
-                    </span>
-                    <span className="shrink-0 text-fg-faint">{relativeTime(task.updatedAt)}</span>
-                  </div>
-                  {task.progress.length > 0 && (
-                    <ul className="m-0 mt-2 flex list-none flex-col gap-1 p-0">
-                      {task.progress.slice(-5).map((entry, idx) => (
-                        <li className="text-xs leading-relaxed text-fg-muted" key={`${entry.timestamp}_${idx}`}>
-                          <span className="mr-2 font-medium text-fg">{entry.phase}</span>
-                          {typeof entry.percent === "number" && <span className="mr-2 tabular-nums">{entry.percent}%</span>}
-                          {entry.summary}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {task.output && (
-                    <p className="m-0 mt-2 max-h-40 overflow-y-auto leading-relaxed whitespace-pre-wrap text-fg">{task.output}</p>
-                  )}
-                  {task.error && !(task.status === "cancelled" && task.error === "用户取消") && (
-                    <p className="m-0 mt-2 text-xs text-red">{task.error}</p>
-                  )}
-                  {onReview && !task.planSourceId && (task.status === "pending_approval" || task.status === "submitted") && (
-                    <div className="mt-2.5 flex items-center gap-2">
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-1 rounded-full bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-                        disabled={locked}
-                        onClick={() => void run(() => onReview(task.id, "approved"))}
-                      >
-                        <Check size={11} aria-hidden="true" />
-                        <span>审批通过</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="oc-button oc-button--compact oc-button--subtle inline-flex items-center gap-1 px-2.5 py-1 text-[11px] text-amber"
-                        disabled={locked}
-                        onClick={() => void run(() => onReview(task.id, "revising", "请按群聊最新要求复核并修订"))}
-                      >
-                        <RotateCcw size={11} aria-hidden="true" />
-                        <span>退回修订</span>
-                      </button>
-                    </div>
-                  )}
-                </article>
-              );
+                </div>
+                {canReview && <div className="gw-review">
+                  <button type="button" disabled={locked}
+                    onClick={() => void run(() => onReview(task.id, "revising", "请按群聊最新要求复核并修订"))}>
+                    <RotateCcw size={13} />退回修订
+                  </button>
+                  <button type="button" disabled={locked} className="gw-create"
+                    onClick={() => void run(() => onReview(task.id, "approved"))}>
+                    <Check size={14} />审批通过
+                  </button>
+                </div>}
+              </article>;
             })}
-          </section>
-        ))}
+          </section>;
+        })}
       </div>}
+      {confirm && <SettingsConfirmDialog open tone="danger" busy={busy}
+        title={boardClosed(confirm) ? "从任务板删除？" : confirm.taskId ? "取消任务板条目？" : "取消任务？"}
+        confirmLabel={boardClosed(confirm) ? "删除" : "确认取消"} cancelLabel="返回"
+        description={<>{confirm.title}<br />{stale ? "任务状态已变化，请返回重新查看。" :
+          boardClosed(confirm) ? "此条目将从任务板移除，无法恢复。" :
+          confirm.taskId ? "仅取消任务板条目，不会停止关联任务的执行。" : "取消后将不再派发此任务。"}</>}
+        confirmDisabled={locked || stale}
+        onCancel={() => setConfirm(undefined)}
+        onConfirm={() => {
+          if (locked || stale) return;
+          setConfirm(undefined);
+          void run(() => boardClosed(confirm) ? onDelete(confirm.id) : onCancel(confirm.id));
+        }} />}
+      </div>
     </section>
   );
 }

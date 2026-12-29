@@ -1,3 +1,4 @@
+import { ChoiceCheck } from "./Controls";
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -40,7 +41,6 @@ function useCopy() {
 
 const rowClass = "flex w-full min-w-0 items-center gap-3 rounded-lg px-2 py-2 text-left text-[13px] hover:bg-hover";
 const hintClass = "m-0 text-xs leading-relaxed text-fg-muted [overflow-wrap:anywhere]";
-const markClass = "m-0 size-4 shrink-0 cursor-pointer accent-accent disabled:cursor-default";
 const iconFor = { vscode: Code2, cursor: MousePointer2, codex: Terminal };
 
 /** Settings is a launcher, not a scanner. Receipts and reviews load only on request. */
@@ -297,7 +297,7 @@ function Sources({ options, update, locked, pick }: SourceProps) {
                 : source === "cursor" ? l("偏好、快捷键、项目、规则与兼容历史", "Preferences, shortcuts, projects, rules and supported history")
                 : l("偏好、快捷键和本地项目", "Preferences, shortcuts and local projects")}</span>
             </span>
-            <input type="checkbox" className={markClass} aria-label={EDITOR_NAMES[source]} disabled={locked} checked={choice.enabled}
+            <ChoiceCheck aria-label={EDITOR_NAMES[source]} disabled={locked} checked={choice.enabled}
               onChange={() => change(source, choice.enabled ? initialScanOptions().choices[source] : { enabled: true })} />
           </label>
           {choice.enabled && <div className="grid min-w-0 gap-2 px-3 pb-3 sm:pl-11">
@@ -305,8 +305,9 @@ function Sources({ options, update, locked, pick }: SourceProps) {
               {(["rules", "history"] as const).map(field => {
                 const title = field === "rules" ? l("规则与技能", "Rules and skills") : l("历史对话", "Chat history");
                 return <label key={field} className="flex cursor-pointer items-center gap-2 text-xs">
-                  <input type="checkbox" className={markClass} aria-label={`${EDITOR_NAMES[source]} · ${title}`}
-                    checked={choice[field]} disabled={locked} onChange={() => change(source, {
+                  <ChoiceCheck aria-label={`${EDITOR_NAMES[source]} · ${title}`} checked={choice[field]}
+                    disabled={locked}
+                    onChange={() => change(source, {
                       [field]: !choice[field], ...(field === "history" && { historyProjectPath: "" })
                     })} />{title}</label>;
               })}
@@ -324,7 +325,7 @@ function Sources({ options, update, locked, pick }: SourceProps) {
     </div>
     <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 px-1" role="group" aria-label={l("扫描范围", "Scan scope")}>
       {(["preferences", "projects"] as const).map(key => <label key={key} className="flex cursor-pointer items-center gap-2 text-xs">
-        <input type="checkbox" className={markClass} disabled={locked} checked={options[key]}
+        <ChoiceCheck disabled={locked} checked={options[key]}
           onChange={() => update(prev => ({ ...prev, [key]: !prev[key] }))} />
         {key === "preferences" ? l("兼容偏好与快捷键", "Supported preferences and shortcuts") : l("本地项目目录", "Local project folders")}
       </label>)}
@@ -411,8 +412,7 @@ export function PreviewItems({ preview, ids, locked, toggle }: {
               const name = (labelKey && t(labelKey) !== labelKey ? t(labelKey) : item.kind === "preference" && labels.get(item.key || "")) || item.title;
               const note = item.kind === "history" ? l("只读归档", "Read-only") : item.kind === "rule" || item.kind === "skill" ? l("待审阅", "For review") : "";
               return <label key={item.id} className={rowClass + (disabled ? " cursor-default" : " cursor-pointer")}>
-                <input type="checkbox" className={markClass} checked={checked} disabled={disabled}
-                  onChange={() => toggle(item)} />
+                <ChoiceCheck checked={checked} disabled={disabled} onChange={() => toggle(item)} />
                 <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                   <span className="block font-medium">{name}</span>
                   <span className="block text-[11px] leading-relaxed text-fg-muted">{[EDITOR_NAMES[item.source], item.profile, note, item.projectPath].filter(Boolean).join(" · ")}</span>

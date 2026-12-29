@@ -31,7 +31,7 @@ export class ComputerRpc {
       reply(testComputerScreenshot());
     },
     "computer.permissions": ({ reply }) => {
-      // 设置页「电脑操控 → 一键测试」：跑真实探针（读前台应用 + 截一张图）并回传失败原因
+      // 权限检测本身不截屏，画面预览由 computer.testScreenshot 提供。
       reply(detectComputerPermissions());
     },
     "computer.sessionStatus": ({ pairingId, reply }) => {

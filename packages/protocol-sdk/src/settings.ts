@@ -164,7 +164,7 @@ export const EngineSettingsSchema = z.object({
 
   computerUse: z.object({
     enabled: z.boolean().default(false),
-    /** 允许操作任意前台应用（仍强制人工审批）；关闭时仅允许 allowedApps 白名单 */
+    /** 控制前台应用范围。关闭时仅允许 allowedApps 白名单，审批由执行权限单独决定。 */
     allowAnyApp: z.boolean().default(false),
     /** 允许被操控的应用 bundle id 白名单（如 com.google.Chrome） */
     allowedApps: z.array(z.string()).default([]),
@@ -213,6 +213,7 @@ export const EngineSettingsSchema = z.object({
     allowGroupRead: z.boolean().default(false),
     allowGroupDispatch: z.boolean().default(false),
     allowGroupDecisions: z.boolean().default(false),
+    allowGroupManagement: z.boolean().default(false),
     /** 项目数据的读写范围。留空不按目录过滤。 */
     allowedProjects: z.array(z.string()).default([]),
     /** 允许远端镜像交互终端并（凭输入租约）写入 */

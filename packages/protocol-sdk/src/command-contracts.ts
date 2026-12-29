@@ -10,7 +10,7 @@ const requestId = id.max(128).regex(/^\S+$/).optional();
 const task = TaskStartParamsSchema.extend({ requestId });
 const followUp = task.pick({
   requestId: true, prompt: true, modelChoice: true, attachmentIds: true, preferredModelId: true,
-  strict: true, expertId: true, botId: true, skillIds: true, sandboxMode: true
+  strict: true, expertId: true, botId: true, skillIds: true, sandboxMode: true, autoWorkflow: true
 }).extend({
   taskId: id, prompt: z.string().optional(), inputReply: TaskInputReplySchema.optional(),
   returnAttemptId: BotReviewAttemptIdSchema.optional()

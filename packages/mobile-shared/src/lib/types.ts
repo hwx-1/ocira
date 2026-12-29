@@ -522,7 +522,25 @@ export interface MobileBotInfo {
   enabled: boolean;
 }
 
+export interface MobileGroupStep {
+  id: string;
+  title: string;
+  status: string;
+  taskId: string | null;
+  botId: string | null;
+}
+
+export interface MobileGroupThread {
+  id: string;
+  title: string;
+  isDefault: boolean;
+  updatedAt: number;
+}
+
 export interface MobileGroupInfo {
+  pending?: boolean;
+  running?: boolean;
+  lastMessage?: { id: number; botId: string | null; createdAt: number; content: string };
   coordinatorBotId?: string | null;
   id: string;
   name: string;
@@ -535,6 +553,7 @@ export interface MobileGroupInfo {
 }
 
 export interface MobileGroupMemberStatus {
+  threadId?: string;
   botId: string;
   taskId: string | null;
   status: string;
@@ -548,6 +567,7 @@ export interface MobileDecisionGateOption {
 }
 
 export interface MobileDecisionGateView {
+  threadId?: string;
   id: string;
   groupId: string;
   taskId: string | null;

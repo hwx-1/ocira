@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import React, { useState } from "react";
 import { MemoryManager } from "../../MemoryManager";
 import { t, useI18n } from "../../../lib/i18n";
@@ -35,7 +36,7 @@ export function PersonalizationSection() {
       <SectionDescription desc={t("personalization.desc")} />
 
       <Card title={t("personalization.preferences")}>
-        <Row label={t("personalization.tone")} desc={t("personalization.toneDesc")}>
+        <Row label={t("personalization.tone")}>
           <Segmented
             value={personalization.tone}
             disabled={disabled}
@@ -118,13 +119,16 @@ export function PersonalizationSection() {
           />
         </Row>}
         {settingError && <p className="m-0 text-xs text-red" role="alert">{settingError}</p>}
-        <details className="my-2 text-xs text-fg-muted">
-          <summary className="cursor-pointer py-1 font-medium text-fg">{t("memory.howCapture")}</summary>
+        <details className="settings-fold mt-2">
+          <summary><ChevronRight size={14} />{t("memory.howCapture")}</summary>
           <Note>{t("memory.captureExample")}</Note>
           <Note>{t("memory.captureGlobal")}</Note>
           <Note>{t("memory.capturePrivacy")}</Note>
         </details>
-        {memoryManager && <div className="pt-2"><MemoryManager {...memoryManager} allowClear /></div>}
+        {memoryManager && <details className="settings-fold">
+          <summary><ChevronRight size={14} />{t("memory.manage")}</summary>
+          <div className="pt-2"><MemoryManager {...memoryManager} allowClear /></div>
+        </details>}
       </Card>
     </div>
   );

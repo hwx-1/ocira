@@ -1,3 +1,4 @@
+import { useSheetExit } from "@/navigation/useSheetExit";
 import { useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -31,10 +32,13 @@ export function NewTaskSheet({
   initialPrompt?: string;
 }) {
   const router = useRouter();
+  const exit = useSheetExit(onClose);
+  const [advanced, setAdvanced] = useState(false);
   const { theme } = useTheme();
   const { active, peerOnline, projects, taskModels, capabilities, startTask, uploadAttachment } = useRemote();
   const [workspace, setWorkspace] = useState(initialWorkspace ?? "");
   const [choosingWorkspace, setChoosingWorkspace] = useState(false);
+  const [confirmDirect, setConfirmDirect] = useState(false);
   const [isolation, setIsolation] = useState<"local" | "worktree">("worktree");
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [taskModelId, setTaskModelId] = useState<string | null>(null);
@@ -55,6 +59,8 @@ export function NewTaskSheet({
   useEffect(() => {
     if (!visible) return;
     setError(null);
+    setConfirmDirect(false);
+    setAdvanced(false);
     setChoosingWorkspace(false);
     setChoosingSandbox(false);
     setWorkspace(initialWorkspace ?? "");
@@ -67,6 +73,7 @@ export function NewTaskSheet({
 
   useEffect(() => {
     setWorkspace(initialWorkspace ?? "");
+    setConfirmDirect(false);
     setImages([]);
     setRequirePlanApproval(false);
   }, [active?.pairingId, initialWorkspace]);
@@ -129,8 +136,7 @@ export function NewTaskSheet({
       });
       setPrompt("");
       setImages([]);
-      onClose();
-      router.push({ pathname: "/task/[id]", params: { id: result.taskId } });
+      exit.leave(() => router.push({ pathname: "/task/[id]", params: { id: result.taskId } }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -140,12 +146,19 @@ export function NewTaskSheet({
   };
 
   return (
-    <Sheet art="edit" visible={visible} onClose={onClose} dismissible={!busy} title="新建任务">
+    <Sheet art={confirmDirect ? "warning" : "edit"} visible={visible} centered={confirmDirect}
+      onClose={confirmDirect ? () => setConfirmDirect(false) : onClose} onDismiss={exit.onDismiss}
+      dismissible={!busy} title={confirmDirect ? "直接修改原目录？" : "新建任务"}>
+      {confirmDirect ? <ScrollView contentContainerStyle={styles.body}>
+        <Text style={[typeScale.body, { color: theme.textSecondary }]}>这项任务会直接修改「{selected?.name}」中的文件。请先保存当前工作。</Text>
+        <Button label="确认派发" onPress={() => { setConfirmDirect(false); void handleDispatch(); }} loading={busy} disabled={!selected || !peerOnline} />
+        <Button label="取消" variant="ghost" onPress={() => setConfirmDirect(false)} />
+      </ScrollView> :
       <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
         {!active ? (
           <View style={styles.notReady}>
             <Text style={[styles.hint, { color: theme.textSecondary }]}>连接电脑后，即可把任务交给桌面端。</Text>
-            <Button label="扫码配对" icon={QrCode} onPress={() => { onClose(); router.push("/pair"); }} />
+            <Button label="扫码配对" icon={QrCode} onPress={() => exit.leave(() => router.push("/pair"))} />
           </View>
         ) : !peerOnline ? (
           <Banner text="电脑已离线，重新连接后可以继续。" tone="amber" />
@@ -192,6 +205,20 @@ export function NewTaskSheet({
                 ) : null}
               </>
             )}
+            {theme.monochrome && <PressableScale accessibilityLabel="执行选项" accessibilityState={{ expanded: advanced }}
+              onPress={() => { Keyboard.dismiss(); setAdvanced(!advanced); }} style={styles.row}>
+              <View style={styles.flex}>
+                <Text style={[styles.name, { color: theme.text }]}>执行选项</Text>
+                <Text style={[styles.path, { color: theme.textSecondary }]}>{[
+                  taskModels.find(model => model.id === taskModelId)?.displayName || "默认模型",
+                  isolation === "local" ? "直接修改项目目录" : "隔离工作树",
+                  sandboxControl && SANDBOX_OPTIONS.find(option => option.value === sandboxMode)?.label,
+                  requirePlanApproval && taskControl && "先审批计划"
+                ].filter(Boolean).join(" · ")}</Text>
+              </View>
+              {advanced ? <ChevronUp size={16} color={theme.textSecondary} /> : <ChevronDown size={16} color={theme.textSecondary} />}
+            </PressableScale>}
+            {(!theme.monochrome || advanced) && <>
             <TaskModelPicker models={taskModels} value={taskModelId} onChange={chooseModel} disabled={busy} />
             {sandboxControl ? (
               <>
@@ -241,6 +268,7 @@ export function NewTaskSheet({
                 <Toggle accessibilityLabel="先审批计划，再执行" value={requirePlanApproval} onValueChange={setRequirePlanApproval} disabled={busy} />
               </View>
             ) : null}
+            </>}
             {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
             <Button
               label={busy ? "正在派发…" : "派发任务"}
@@ -248,11 +276,11 @@ export function NewTaskSheet({
               icon={Send}
               loading={busy}
               disabled={!prompt.trim() || !selected || images.some((image) => Boolean(image.error) || !image.base64)}
-              onPress={() => void handleDispatch()}
+              onPress={() => { Keyboard.dismiss(); if (theme.monochrome && isolation === "local") setConfirmDirect(true); else void handleDispatch(); }}
             />
           </>
         )}
-      </ScrollView>
+      </ScrollView>}
     </Sheet>
   );
 }

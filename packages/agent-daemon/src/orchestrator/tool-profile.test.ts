@@ -176,6 +176,24 @@ test("分阶段任务中先只读排查再修复验证不会触发全局只读�
   expect(verifyProfile.snapshot()).toHaveProperty("pty_execCommand", compactCatalog.pty_execCommand);
 });
 
+test("短窗口验证优先保留本步读写和执行工具，辅助查询不能挤掉已授权的写入", () => {
+  const options = {
+    catalog: { ...compactCatalog, git_diff: wrapped(), job_status: wrapped() },
+    compact: true, verify: true,
+    userRequest: "先用 git_status 和 git_diff，修改版本文件并运行测试，生成报告。",
+    nodeInstruction: "写入临时回归验证文件，运行 npm test。"
+  };
+  const tools = Object.keys(createOrdinaryToolProfile(options).snapshot());
+  expect(tools).toEqual(expect.arrayContaining([
+    "git_status", "git_diff", "create_document", "fs_searchCode", "fs_listDir",
+    "pty_execCommand", "fs_editFile", "fs_writeFile"
+  ]));
+  expect(tools).not.toContain("job_output");
+  const restricted = createOrdinaryToolProfile({ ...options, userRequest: "只读检查，不修改任何文件，不运行命令。" }).snapshot();
+  expect(restricted).not.toHaveProperty("fs_writeFile");
+  expect(restricted).not.toHaveProperty("pty_execCommand");
+});
+
 test("小窗口按需加载批量读取工具，保留原有只读范围", async () => {
   const read = wrapped();
   const scoped = { ...compactCatalog, fs_readFiles: read };

@@ -1,3 +1,4 @@
+import { useConfirmAction } from "../ConfirmAction";
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "zustand";
 import {
@@ -55,6 +56,7 @@ export function GroupNavigation({
   onDeleteThread?: (groupId: string, threadId: string) => Promise<void> | void;
   onMode: (mode: "chat" | "runs") => void;
 }) {
+  const confirmAction = useConfirmAction(activeId);
   const [pins, setPins] = useState(loadPins);
   const [search, setSearch] = useState("");
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set(activeId ? [activeId] : []));
@@ -318,9 +320,11 @@ export function GroupNavigation({
                               data-danger="true"
                               aria-label={`删除对话 ${thread.title}`}
                               title="删除对话"
-                              onClick={(e) => {
+                              onClick={async (e) => {
                                 e.stopPropagation();
-                                if (!window.confirm(`确定删除对话「${thread.title}」吗？该对话的消息和计划会被删除，群成员、群交接和任务板会保留。`)) return;
+                                if (!await confirmAction({ title: `删除对话「${thread.title}」？`,
+                                  description: "将删除该对话的消息和计划。群成员、群交接和任务板会保留。",
+                                  confirmLabel: "删除对话", tone: "danger" })) return;
                                 void onDeleteThread(group.id, thread.id);
                               }}
                             >

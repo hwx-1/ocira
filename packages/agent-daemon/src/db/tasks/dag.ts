@@ -14,7 +14,9 @@ export function createDagRepository(db: Database.Database) {
       VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         status = excluded.status,
-        output_payload = COALESCE(excluded.output_payload, dag_nodes.output_payload),
+        input_payload = COALESCE(excluded.input_payload, dag_nodes.input_payload),
+        output_payload = CASE WHEN excluded.status='pending' THEN excluded.output_payload
+          ELSE COALESCE(excluded.output_payload, dag_nodes.output_payload) END,
         updated_at = excluded.updated_at
     `);
     stmt.run(

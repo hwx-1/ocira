@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
+import type { WorkflowEdits } from "./revisions.js";
 import { GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
 import { isTransientModelLinkError } from "./failure-policy.js";
 import { isFileBlock } from "../../delivery/decision.js";
@@ -10,7 +11,8 @@ export function spawnAutoFixLoop(
   taskId: string,
   failedNode: RuntimeDagNode,
   errorDetail: string,
-  nodeMap: Map<string, RuntimeDagNode>
+  nodeMap: Map<string, RuntimeDagNode>,
+  edits?: WorkflowEdits
 ) {
   if (failedNode.toolLedger?.some(entry => entry.fileIssue && isFileBlock(entry.fileIssue))) return;
   // 禁止对修复节点/复测节点本身再次套娃触发自动修复
@@ -56,9 +58,10 @@ export function spawnAutoFixLoop(
   const fixNode: RuntimeDagNode = {
     id: fixNodeId,
     recoveryStage: "repair",
-    title: `自动修复: ${failedNode.title} 报错`,
+    title: `修复「${failedNode.title}」`,
     expertId: fixerExpert.id,
-    instruction: `上游任务或验证步骤发生以下报错，请定位根因并修改代码修复问题：\n\n${errorDetail.slice(-4000)}`,
+    instruction: `定位「${failedNode.title}」未通过的原因，在授权范围内完成修复并交给下一步复测。`,
+    repairDiagnostic: errorDetail.slice(-4000),
     dependsOn: [...failedNode.dependsOn],
     isVerificationStep: false,
     status: "pending",
@@ -71,22 +74,25 @@ export function spawnAutoFixLoop(
     expertId: failedNode.expertId,
     isVerificationStep: true,
     instruction: failedNode.instruction,
-    title: `复测验证: ${failedNode.title}`,
+    title: `复测「${failedNode.title}」`,
     dependsOn: [...failedNode.dependsOn, fixNodeId],
     status: "pending",
     retryCount: failedNode.retryCount + 1
   };
 
   failedNode.recoveredBy = reverifyNodeId;
+  edits?.inherit(failedNode, [fixNode, reverifyNode]);
   nodeMap.set(fixNodeId, fixNode);
   nodeMap.set(reverifyNodeId, reverifyNode);
 
-  host.hooks.broadcast({
-    type: "dag.node_update",
-    taskId,
-    nodeId: fixNodeId,
-    expertId: fixerExpert.id,
-    status: "pending",
-    outputChunk: `\n🔄 [触发自动修复闭环] 已动态插入修复节点 (${fixNodeId}) -> 复测节点 (${reverifyNodeId})\n`
-  });
+  // Publish both steps before dispatch. A repair is triggered by (but must
+  // never wait for success of) the failed verification. Keep raw errors private.
+  for (const node of [fixNode, reverifyNode]) {
+    host.hooks.broadcast({
+      type: "dag.node_update", taskId, nodeId: node.id, expertId: node.expertId,
+      title: node.title, status: "pending", chunkKind: "status", timestamp: Date.now(),
+      recovery: { kind: node.recoveryStage, forNode: failedNode.id, dependsOn: node.dependsOn, instruction: node.instruction },
+      ...(node === fixNode && { outputChunk: `\n🔄 [触发自动修复闭环] 已动态插入修复节点 (${fixNodeId}) -> 复测节点 (${reverifyNodeId})\n` })
+    });
+  }
 }

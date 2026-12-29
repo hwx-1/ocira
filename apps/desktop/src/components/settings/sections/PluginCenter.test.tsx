@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { setLanguage } from "../../../lib/i18n";
 import { SettingsProvider, type SettingsContextValue } from "../context";
+import { NpmInstallForm } from "./NpmInstallForm";
 import {
   buildEnableConfirmation,
   pluginRelease,
@@ -269,8 +270,24 @@ describe("插件中心安装表单", () => {
     expect(html).toContain("选择 zip");
     expect(html).toContain("获取版本与摘要");
     expect(html).not.toContain("下载并安装指定版本");
-    expect(html.match(/type="checkbox"/g)).toHaveLength(1);
-    expect(html).not.toMatch(/type="checkbox"[^>]*\schecked(?:=|\s|\/>)/);
+    expect(html.match(/role="checkbox"/g)).toHaveLength(1);
+    expect(html).toMatch(/role="checkbox"[^>]*aria-checked="false"/);
+  });
+
+  it("预设 npm 候选默认进入摘要解析态，不提前勾选确认或暴露未确认安装按钮", () => {
+    const html = renderToStaticMarkup(
+      <NpmInstallForm
+        preset={{ name: "@modelcontextprotocol/server-filesystem", version: "2.6.0", registry: "https://registry.npmmirror.com" }}
+        busy={false}
+        run={async () => {}}
+        request={vi.fn()}
+        installed={() => {}}
+      />
+    );
+    expect(html).toContain("正在获取版本与摘要");
+    expect(html).not.toContain("下载并安装指定版本");
+    expect(html).not.toContain('role="checkbox"');
+    expect(html).not.toContain('type="checkbox"');
   });
 });
 

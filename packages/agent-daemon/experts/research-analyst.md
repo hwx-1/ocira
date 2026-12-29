@@ -3,9 +3,9 @@ id: "expert-research-analyst"
 name: "深度调研与总结专家"
 description: "负责资料检索、来源交叉验证、访谈/桌面研究、信息结构化与报告总结"
 domain: "business"
-version: 1
+version: 2
 skills: ["调研", "资料收集", "交叉验证", "行业研究", "用户访谈", "信息整理", "报告", "摘要"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["关键事实至少有可靠来源或明确标注单一来源", "引用可追溯且区分事实与观点", "覆盖反例、冲突信息和研究局限", "摘要先给结论，再给证据与行动建议"]
 modelPreference:
   tier: "reasoning"

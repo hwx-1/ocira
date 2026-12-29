@@ -3,12 +3,12 @@ import { prepareTerminalLaunch } from "./terminal-launch.js";
 
 const read = { mode: "read-only", allowNetwork: false } as const;
 const full = { mode: "full-access", allowNetwork: true } as const;
-const launcher = (file: string) => ({ file, args: ["fixture"], cleanup: vi.fn() });
+const launcher = (file: string) => ({ file, args: ["fixture"], networkIsolated: true, cleanup: vi.fn() });
 const fixture = () => ({
-  platform: "linux" as NodeJS.Platform, linux: vi.fn(() => launcher("bwrap")),
+  platform: "linux" as NodeJS.Platform, linux: vi.fn(() => ({ ...launcher("bwrap"), backend: "linux-bwrap" as const })),
   linuxEnv: vi.fn(() => ({ PATH: "/usr/bin" })),
   seatbelt: vi.fn(() => null),
-  windows: vi.fn(() => ({ ...launcher("codex.exe"), env: { CODEX_HOME: "fixture" } })),
+  windows: vi.fn(() => ({ ...launcher("codex.exe"), backend: "windows-restricted-token" as const, env: { CODEX_HOME: "fixture" }, envOverride: { CODEX_HOME: "fixture" } })),
   childEnv: vi.fn(() => ({ PATH: "/host" }))
 });
 
@@ -66,4 +66,16 @@ it("defaults to a system shell on Linux and retains the host's selected shell", 
     expect(prepareTerminalLaunch("unrestricted", full, "/fixture", [], "fixture", false, b))
       .toMatchObject({ file: "/bin/bash" });
   } finally { vi.unstubAllEnvs(); }
+});
+
+it("rejects missing or mismatched network enforcement and releases the wrapper", () => {
+  const cleanup = vi.fn();
+  const b = { ...fixture(), platform: "darwin" as const, seatbelt: vi.fn(() => ({
+    file: "fixture", args: [], cleanup, backend: "seatbelt" as const, networkIsolated: false
+  })) };
+  const policy = { ...read, networkMode: "restricted" as const };
+  expect(() => prepareTerminalLaunch("seatbelt", policy, "/fixture", [], "test", true, b)).toThrow(/代理/);
+  expect(b.seatbelt).not.toHaveBeenCalled();
+  expect(() => prepareTerminalLaunch("seatbelt", read, "/fixture", [], "test", true, b)).toThrow(/系统终端沙箱/);
+  expect(cleanup).toHaveBeenCalledOnce();
 });

@@ -8,7 +8,7 @@ import { engineSettings } from "../../system/settings.js";
 import type { WorkflowServices } from "./services.js";
 
 function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
-  clarify?: boolean; verify?: boolean; resolveTools?: WorkflowServices["resolveTools"];
+  clarify?: boolean; verify?: boolean; coordinatedStep?: boolean; resolveTools?: WorkflowServices["resolveTools"];
 } = {}) {
   const events: Record<string, unknown>[] = [];
   const onTurnCompleted = vi.fn();
@@ -21,7 +21,10 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
     getTurnIntent: () => options.clarify ? "clarify" : "default",
     broadcast: event => events.push(event), runAgentLoop, onTurnCompleted
   }, {
-    tasks: { getTask: () => undefined, getTaskRound: () => undefined, getBot: () => undefined, upsertDagNode },
+    tasks: {
+      getTask: () => undefined, getBot: () => undefined, upsertDagNode,
+      getTaskRound: () => options.coordinatedStep ? { groupStepKind: "verify", prompt: "复测布局", attachmentIds: [] } : undefined
+    },
     settings: { get: () => ({ ...settings, sandbox: { ...settings.sandbox, mode: "read-only" } }) },
     resolveTools: options.resolveTools ?? (() => ({
       tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools)
@@ -29,13 +32,38 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
     skills: { skillSources: () => [] }
   });
   vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "test", nodes: [{
-    id: "verify", title: "检查", expertId: DEFAULT_GENERAL_EXPERT_ID, instruction: "检查结果", dependsOn: [],
+    id: "verify", title: options.coordinatedStep ? "核对结果" : "检查", expertId: DEFAULT_GENERAL_EXPERT_ID,
+    instruction: options.coordinatedStep ? "核对结果" : "检查结果", dependsOn: [],
     isVerificationStep: !!options.verify
   }] });
   return { events, onTurnCompleted, upsertDagNode, run: () => orchestrator.executeTask("test", "核对结果", os.homedir()) };
 }
 
 const answer = (text: string) => ({ fullOutput: text, finalText: text, continuedBody: "", finishReason: "stop" });
+
+it("leaves next steps to the coordinator while preserving interactive follow-ups for direct tasks", async () => {
+  const run = async (coordinatedStep: boolean) => {
+    const prompts: string[] = [];
+    const engine = harness(async input => {
+      prompts.push(input.prompt);
+      return answer("两个宽度下工具区位移均为 0px。");
+    }, { coordinatedStep });
+    await engine.run();
+    const result = engine.onTurnCompleted.mock.calls[0][0];
+    expect(result.status).toBe("completed");
+    expect(result.assistantOutput).toContain("0px");
+    return { prompt: prompts[0], followUp: result.followUp };
+  };
+  const step = await run(true);
+  expect(step.prompt).toContain("后续步骤和验收由总控推进");
+  expect(step.prompt).not.toContain("ocira:next");
+  expect(step.prompt?.match(/核对结果/g)).toHaveLength(1);
+  expect(step.prompt).toContain("【详细执行指令】核对结果");
+  expect(step.followUp).toBeUndefined();
+  const direct = await run(false);
+  expect(direct.prompt).toContain("ocira:next");
+  expect(direct.followUp?.nextSteps.length).toBeGreaterThan(0);
+});
 
 it("keeps the sandbox ceiling on supplemental verification and combines observed receipts", async () => {
   const writes: boolean[] = [];

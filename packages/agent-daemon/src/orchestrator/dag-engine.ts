@@ -70,7 +70,7 @@ export class MultiExpertDagOrchestrator {
       detachDelegation = this.hooks.registerDelegation?.(taskId, abortSignal, swarm);
       const execute = (node: RuntimeDagNode, prefix: string) => runSingleExpertNode(this.host, run, delegation, node, prefix);
       await scheduleNodes({
-        nodeMap: run.nodeMap, abortSignal, hasWriters: run.hasWriters,
+        nodeMap: run.nodeMap, abortSignal, hasWriters: run.hasWriters, control: run.edits?.control,
         concurrency: this.host.services.settings.get().execution.maxNodesPerTask,
         onBlocked: (node, detail) => {
           emitNodeStatus(this.host, taskId, node, detail + "\n");

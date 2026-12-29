@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { daemonDb } from "../db/sqlite.js";
 import { explicitMemoryFrom } from "../memory/capture-policy.js";
+import { inferCategory } from "../memory/pipeline/extractor.js";
 import { engineSettings } from "./settings.js";
 import { explicitMemoryRevision } from "./thread-memory.js";
 
@@ -52,10 +53,30 @@ export function captureChatMemories(input: ChatMemoryCapture): number {
   // A global directive in a scoped chat is not silently repurposed, and plain
   // unscoped chat is never promoted to global memory.
   if (candidate.global !== (scope === "global")) return 0;
-  return daemonDb.addAutomaticMemories({
-    scope, projectPath, botId: input.botId, contents: [candidate.content],
-    sourceSessionId: input.sessionId, operationId: `chat:${input.sessionId}:${input.userMessageId}`
+  const category = inferCategory(candidate.content);
+  const saved = daemonDb.memory.addStructuredAutomaticMemories({
+    scope,
+    projectPath,
+    botId: input.botId,
+    entries: [{ content: candidate.content, category, importance: 0.85 }],
+    sourceSessionId: input.sessionId,
+    operationId: `chat:${input.sessionId}:${input.userMessageId}`
   });
+  if (saved.length > 0) {
+    daemonDb.memory.recordUsage(saved.map(row => ({
+      memoryId: row.id,
+      memoryRevision: row.updatedAt,
+      threadKind: "chat",
+      threadId: input.sessionId,
+      turnId: String(input.userMessageId),
+      action: "auto_saved",
+      scope: row.scope,
+      category: row.category ?? category,
+      reason: "explicit_directive",
+      score: 0.85
+    })));
+  }
+  return saved.length;
 }
 
 /** This entrypoint requires positive in-memory provenance from owner-local
@@ -73,15 +94,52 @@ export function captureTaskMemories(input: { taskId: string; round: number; rawU
   const execution = daemonDb.getTaskRound(task.id, input.round);
   if (execution?.rawPrompt?.trim() !== input.rawUserMessage.trim() || execution.attachmentIds.length) return 0;
   const projectPath = registeredProject(task.workspacePath);
+  const category = inferCategory(candidate.content);
   if (projectPath) {
-    return daemonDb.addAutomaticMemories({
-      scope: "project", projectPath, contents: [candidate.content],
-      sourceTaskId: task.id, operationId: `task:${task.id}:${task.round}`
+    const saved = daemonDb.memory.addStructuredAutomaticMemories({
+      scope: "project",
+      projectPath,
+      entries: [{ content: candidate.content, category, importance: 0.85 }],
+      sourceTaskId: task.id,
+      operationId: `task:${task.id}:${task.round}`
     });
+    if (saved.length > 0) {
+      daemonDb.memory.recordUsage(saved.map(row => ({
+        memoryId: row.id,
+        memoryRevision: row.updatedAt,
+        threadKind: "task",
+        threadId: task.id,
+        turnId: String(task.round),
+        action: "auto_saved",
+        scope: row.scope,
+        category: row.category ?? category,
+        reason: "explicit_directive",
+        score: 0.85
+      })));
+    }
+    return saved.length;
   }
   if (!task.botId || !daemonDb.getBot(task.botId)?.enabled) return 0;
-  return daemonDb.addAutomaticMemories({
-    scope: "bot", botId: task.botId, contents: [candidate.content],
-    sourceTaskId: task.id, operationId: `task:${task.id}:${task.round}`
+  const saved = daemonDb.memory.addStructuredAutomaticMemories({
+    scope: "bot",
+    botId: task.botId,
+    entries: [{ content: candidate.content, category, importance: 0.85 }],
+    sourceTaskId: task.id,
+    operationId: `task:${task.id}:${task.round}`
   });
+  if (saved.length > 0) {
+    daemonDb.memory.recordUsage(saved.map(row => ({
+      memoryId: row.id,
+      memoryRevision: row.updatedAt,
+      threadKind: "task",
+      threadId: task.id,
+      turnId: String(task.round),
+      action: "auto_saved",
+      scope: row.scope,
+      category: row.category ?? category,
+      reason: "explicit_directive",
+      score: 0.85
+    })));
+  }
+  return saved.length;
 }

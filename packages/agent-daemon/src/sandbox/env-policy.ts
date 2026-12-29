@@ -98,7 +98,8 @@ export function buildSandboxEnv(opts: BuildSandboxEnvOptions = {}): Record<strin
     for (const key of PROXY_ENV_KEYS) delete env[key];
     env.NO_PROXY = "*";
     env.no_proxy = "*";
-  } else if (networkMode === "restricted" && opts.managedProxyUrl) {
+  } else if (networkMode === "restricted") {
+    if (!opts.managedProxyUrl) throw new Error("受限网络必须使用托管代理");
     env.HTTP_PROXY = opts.managedProxyUrl;
     env.HTTPS_PROXY = opts.managedProxyUrl;
     env.ALL_PROXY = opts.managedProxyUrl;

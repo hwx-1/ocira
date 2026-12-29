@@ -31,7 +31,7 @@ export class GroupEvents {
       const message = daemonDb.appendGroupMessage({ groupId, threadId, sender: "bot", botId, kind, content, taskId, meta: meta ?? null });
       this.services.events.emit({ type: "group.message", groupId, threadId: message.threadId, message });
     };
-    const setStatus = (status: GroupMemberState) => this.services.events.emit({ type: "group.member_status", groupId, botId, taskId, status });
+    const setStatus = (status: GroupMemberState) => this.services.events.emit({ type: "group.member_status", groupId, threadId: threadId ?? undefined, botId, taskId, status });
     const type = String(event.type);
     if (type === "task.queued") {
       setStatus("queued");

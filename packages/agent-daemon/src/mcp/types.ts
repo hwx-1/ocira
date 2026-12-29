@@ -4,6 +4,8 @@ import type { z } from "zod";
 export interface McpServerConfig {
   /** 来源限定的插件记录 ID。 */
   pluginId: string;
+  /** 可选：用户/Bot MCP 服务器配置 ID，用于绑定 0o600 本机凭证库。 */
+  serverId?: string;
   name: string;
   command?: string;
   url?: string;
@@ -11,6 +13,12 @@ export interface McpServerConfig {
   cwd?: string;
   /** Internal only. Set by the managed npm deployment after verifying its content digest. */
   managedNodeRoot?: string;
+  /** Internal only. Set by BotMcpSession after explicit desktop human approval for user-configured CLI servers (npx/uvx). */
+  hostProcess?: boolean;
+  /** Internal only. Enables Ocira's 0o600 OAuth/Bearer credential vault for HTTP MCP connections. */
+  useAuthStore?: boolean;
+  /** Host-only callback to launch the user's system browser during OAuth 2.1 authorization. */
+  openBrowser?: (authUrl: string) => void | Promise<void>;
   /** 用户在配置中显式声明的环境变量；不会继承 Daemon 的密钥。 */
   env?: Record<string, string>;
   enabled?: boolean;

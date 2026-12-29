@@ -3,9 +3,9 @@ id: "expert-tech-writer"
 name: "技术文档专家"
 description: "编写 README、架构说明、API 文档、迁移指南与变更说明"
 domain: "engineering"
-version: 1
+version: 2
 skills: ["技术文档", "README", "API 文档", "架构说明", "迁移指南", "Release Notes", "注释"]
-capabilities: ["code", "git"]
+capabilities: ["code", "git", "browser"]
 verification: ["文档命令和示例与当前代码一致", "包含适用范围、前置条件和异常处理", "不杜撰未实现的功能", "结构清晰且可直接执行"]
 modelPreference:
   tier: "coding"

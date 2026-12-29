@@ -1,10 +1,10 @@
 import { daemonDb } from "../db/sqlite.js";
 import { BotMcpSession, type McpGrantHandler } from "../mcp/bot-session.js";
 import {
+  detectRequestedMcpPresets,
   MCP_GRANT_PRESETS,
   mcpPresetDetail,
   mcpPresetSaveInput,
-  needsFigmaMcpGrant,
   type McpGrantPreset,
   type McpGrantPresetConfig
 } from "../mcp/presets.js";
@@ -36,8 +36,10 @@ interface BotApproval {
 }
 
 interface BotMcpAttemptOptions {
-  presets?: Record<McpGrantPreset, McpGrantPresetConfig>;
+  presets?: Partial<Record<McpGrantPreset, McpGrantPresetConfig>>;
   onBotUpdated?: (botId: string) => void;
+  openBrowser?: (owner: string, info: { serverName: string; url: string; endpoint: string }) => void | Promise<void>;
+  onOAuthFinished?: (owner: string, info: { serverName: string; endpoint: string }) => void;
 }
 
 /** A desktop task can borrow approved plugins and its own Bot servers. Re-check live
@@ -70,15 +72,17 @@ export function botMcpForAttempt(
   const configuredServers = sources.servers();
   const sharedTools = sources.shared.tools();
   const requestText = [round?.rawPrompt, round?.prompt, task.prompt].filter(Boolean).join("\n");
-  const canGrant = live() && needsFigmaMcpGrant(requestText, configuredServers, sharedTools);
+  const requestedPresets = live() ? detectRequestedMcpPresets(requestText, configuredServers, sharedTools) : [];
+  const canGrant = requestedPresets.length > 0;
   if (!configuredServers.length && !sharedTools.length && !canGrant) return;
   const access = mcpAccess([role, expertId, task.expertId, round?.expertId]);
   if (access.allowed?.length === 0) return;
-  const presets = options?.presets ?? MCP_GRANT_PRESETS;
+  const presets = options?.presets ? { ...MCP_GRANT_PRESETS, ...options.presets } : MCP_GRANT_PRESETS;
   const grant: McpGrantHandler | undefined = canGrant ? async (target, grantSignal) => {
     grantSignal.throwIfAborted();
     if (!live()) return { granted: false, message: "任务状态或权限已变更，无法申请授权。" };
     const preset = presets[target];
+    if (!preset) return { granted: false, message: "不支持该 MCP 预设。" };
     const detail = mcpPresetDetail(preset);
     const decision = await approve({
       taskId, actionType: "mcp.tool", riskLevel: "high", requireHuman: true, desktopOnly: true,
@@ -102,6 +106,12 @@ export function botMcpForAttempt(
   } : undefined;
   const session = entry.botMcp ??= new BotMcpSession({
     botId: botId ?? "", taskId, signal, cwd: task.worktreePath ?? task.workspacePath, ...sources, emit,
+    openBrowser: options?.openBrowser
+      ? (info) => options.openBrowser!(entry.delegationOwner, info)
+      : undefined,
+    onOAuthFinished: options?.onOAuthFinished
+      ? (info) => options.onOAuthFinished!(entry.delegationOwner, info)
+      : undefined,
     record: (id, name) => daemonDb.recordToolCall(id, name),
     approve: async request => {
       const { command, summary } = mcpReview(request);
@@ -118,7 +128,8 @@ export function botMcpForAttempt(
     forNode(trace, allowed, permitted, direct) {
       const ceiling = allowed && access.allowed ? allowed.filter(id => access.allowed!.includes(id)) : allowed ?? access.allowed;
       return session.forNode(trace, ceiling, () => permitted() && live() && access.current(), {
-        ...access, direct, grant: ceiling?.length === 0 ? undefined : grant
+        ...access, direct, grant: ceiling?.length === 0 ? undefined : grant,
+        grantTargets: ceiling?.length === 0 ? undefined : requestedPresets
       });
     }
   };

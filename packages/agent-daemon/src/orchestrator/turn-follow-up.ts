@@ -135,6 +135,8 @@ export interface ResolveTurnFollowUpInput {
   nodes: readonly RuntimeDagNode[];
   sourceNodeId?: string;
   finalAnswer: string;
+  /** The live desktop graph already owns its stage summary and completion actions. */
+  generatedWorkflow?: boolean;
   intent?: TaskTurnIntent;
 }
 
@@ -154,6 +156,9 @@ export function resolveTurnFollowUp(input: ResolveTurnFollowUpInput): TurnFollow
 
   if (status === "completed") {
     const fromModel = extractModelFollowUp(nodes, sourceNodeId);
+    // A read-only workflow can deliver a design report without proposing an
+    // implementation. Don't infer another round from words in that report.
+    if (input.generatedWorkflow && !editedFiles.length) return fromModel;
     if (fromModel) {
       // Enrich with factual stage progress if the model gave nextSteps after real edits/multi-step work without a stage block.
       if (!fromModel.stage) {

@@ -74,6 +74,7 @@ export class TaskFollowUps {
         const turn = buildFollowUpContext(current, prompt, task.round + 1, context);
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
           ...turn, ...route, rawPrompt: prompt, expertId, attachmentIds,
+          autoWorkflow: context?.autoWorkflow,
           sandboxMode: context?.sandboxMode ?? daemonDb.getTaskRound(taskId, task.round)?.sandboxMode,
           skillIds: context?.skillIds, summonedBotId: context?.summonedBotId,
           desktopOwner: context?.desktopOwner, disableDocumentOutput: context?.disableDocumentOutput

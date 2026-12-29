@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, writeFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +10,10 @@ import { fileURLToPath } from "node:url";
 // Run the packaged daemon in a disposable home, with both supported local ZIP formats.
 const binary = process.argv[2] && path.resolve(process.argv[2]);
 if (!binary) throw new Error("Usage: node scripts/diagnostics/stdio-plugin-zip.mjs /path/to/compiled-daemon");
+// Tauri removes the target suffix when copying agent-daemon into the app.
+// A cold Rosetta launch must also translate the bundled Node runtime.
+const translated = process.platform === "darwin" && process.arch === "arm64" &&
+  execFileSync("/usr/bin/lipo", ["-archs", binary], { encoding: "utf8" }).trim() === "x86_64";
 const AdmZip = createRequire(new URL("../../packages/agent-daemon/package.json", import.meta.url))("adm-zip");
 const temp = await realpath(await mkdtemp(path.join(tmpdir(), "ocira-zip-")));
 const home = path.join(temp, "home");
@@ -27,8 +31,6 @@ function launch() {
   let stderr = "", seq = 0, operation = "";
   child.stderr.on("data", (data) => { stderr = (stderr + data).slice(-1000); });
   const closed = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
-  // A cold cross-architecture launch includes translation of the engine and its Node binary.
-  const translated = process.platform === "darwin" && process.arch === "arm64" && binary.endsWith("-x86_64-apple-darwin");
   const watchdog = setTimeout(() => child.kill("SIGKILL"), translated ? 180_000 : 40_000);
   return {
     async rpc(method, params = {}) {

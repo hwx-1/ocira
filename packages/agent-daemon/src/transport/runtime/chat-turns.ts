@@ -79,7 +79,8 @@ export class ChatTurns {
     if (sessionProject && summonedBot?.project_path && path.resolve(sessionProject) !== path.resolve(summonedBot.project_path)) {
       throw new Error("不能在已绑定项目的会话中召唤其他项目的 Bot");
     }
-    const { activeBot, memoryProjectPath, selectedExpert, instructions, botFirstRunSystem, contextSources, assetProject, saveAssets } =
+    const { activeBot, memoryProjectPath, selectedExpert, instructions, botFirstRunSystem, contextSources, assetProject, saveAssets,
+      memoryReadGuard, memoryProjectOnly } =
       buildChatContext({
         input, bot, summonedBot, lastText, sessionId, existing, sessionProject, incomingProject, isFirstRunKickoff,
         remote: this.services.connections.remotePairingIds.has(ws),
@@ -140,12 +141,16 @@ export class ChatTurns {
     void this.services.chatStream.runChatStream(ws, chatId, sessionId, {
       bot,
       activeBotId: activeBot?.id,
+      browserOwner: !isFirstRunKickoff && last?.role === "user" ? desktopOwner : undefined,
       mcpOwner: !existing?.groupId && !isFirstRunKickoff && last?.role === "user" ? desktopOwner : undefined,
       committedUserId,
       replacement: edit ? { target: edit, owner: desktopOwner, user: {
         role: "user", content: lastText, images: lastImages, attachmentIds: docIds
       } } : undefined,
       memoryCapture,
+      memoryReadGuard,
+      memoryProjectPath,
+      memoryProjectOnly,
       summaryTurn: sessionProject && this.services.connections.isStdio(ws) && rememberUserId && !bot && !summonedBot && !existing?.groupId && !input.retry && !input.skillIds?.length
         && input.messages.length === 1 && last?.role === "user" && !lastImages.length && !attached.length && Boolean(lastText)
         && engineSettings.get().personalization.memoryEnabled && this.services.connections.agentOwner(ws)

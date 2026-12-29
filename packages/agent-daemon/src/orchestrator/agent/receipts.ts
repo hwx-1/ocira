@@ -4,11 +4,15 @@ import { SELECT_TOOL_PROFILE } from "../tool-profile.js";
 
 const READ_ONLY_TOOLS = new Set<string>([
   ...expandExpertCapabilities(["read", "git"]),
+  "browser.fetch",
+  "browser.search",
   "fs.listDir",
   "plan.update",
   "history.readRound",
   SELECT_TOOL_PROFILE,
   "user.ask",
+  "memory.search",
+  "memory_search",
   "skill_host_read",
   "skill_host_readResource"
 ]);

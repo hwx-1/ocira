@@ -1,3 +1,4 @@
+import { ChoiceField } from "../Controls";
 import React, { useMemo, useState } from "react";
 import type { TaskSummary, ProjectInfo } from "../../lib/workspace-types";
 import { useRepoChanges, type ChangesSource } from "../../lib/useRepoChanges";
@@ -87,17 +88,13 @@ export function GitPanel({ connected, projects, tasks, selectedTaskId, onFollowU
         })()
       } : undefined}
       repositoryPicker={
-        <select
-          className="oc-field h-7 w-[190px] min-w-0 max-w-[190px] px-1.5 text-[11.5px]"
-          value={path}
-          onChange={(event) => setSelection(event.target.value)}
-          title="选择仓库或任务工作树"
-        >
-          {options.length === 0 && <option value="">未注册项目</option>}
-          {options.map((item) => (
-            <option key={item.path} value={item.path}>{item.label}</option>
-          ))}
-        </select>
+        <ChoiceField className="oc-field h-7 w-[190px] min-w-0 max-w-[190px] px-1.5 text-[11.5px]" value={path}
+          onChange={setSelection}
+          options={[
+            ...(options.length === 0 ? [["", "未注册项目"] as const] : []),
+            ...options.map(item => [item.path, item.label] as const)
+          ]}
+          title="选择仓库或任务工作树" />
       }
     />
   );

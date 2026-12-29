@@ -1,37 +1,41 @@
 import { usePluginConfirmation } from "./PluginConfirmation";
-import { NpmInstallForm } from "./NpmInstallForm";
+import { filterMainstreamMcp, McpAuthVaultPanel, McpMarketSection, McpPresetSetup } from "./McpMarket";
+import { PluginInstall } from "./PluginInstall";
+import { buildCatalog, emptyCatalog, matchesCategory, searchCatalog, type Extension, type PluginCatalog, type Category } from "./plugin-catalog";
+import { BUILTIN_META, canToggleExtension, ExtensionDialog, PluginCategories, PluginShelf, PluginState } from "./PluginShelf";
+import type { PluginsHarnessModalProps } from "../../PluginsHarnessModal";
+import "../../../styles/plugin-library.css";
 import {
-  type PluginRpcRequest, pluginOriginLabel, pluginRelease, decidePluginPermission, permissionText, highRiskPermissions, installLocalPlugin, installedRecord,
+  type PluginRpcRequest, pluginOriginLabel, pluginRelease, decidePluginPermission, permissionText, highRiskPermissions,
   legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation
 } from "./plugin-actions";
 export * from "./plugin-actions";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Plus, RefreshCw, Search, ShieldCheck, Puzzle, FolderOpen, PackageOpen, Trash2 } from "lucide-react";
+import { ChevronRight, Loader2, ScanSearch, Plus, RefreshCw, Search, ShieldCheck, Puzzle, Trash2, X } from "lucide-react";
+import { matchMainstreamMcpServer, type BotMcpServerConfig, type MainstreamMcpEntry, type McpAuthStatusView } from "@myagent/protocol-sdk";
 import type { PluginConflict, PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { useI18n } from "../../../lib/i18n";
 import { pluginCenterText as t } from "./plugin-center-i18n";
+import { McpBrandIcon } from "../../McpIcon";
 import { PluginPanelFrame } from "../../PluginPanelFrame";
 import { useSettings } from "../context";
-import { pickFolder, pickPluginZip } from "../../../lib/folder-picker";
-import { Button, Card, Note, Row, Select, Switch, TextInput } from "../primitives";
-
-interface PluginListResult {
-  plugins: PluginRecordView[];
-  conflicts: PluginConflict[];
-}
-
-type Filter = "all" | "attention" | "skill" | "mcp" | "provider" | "runtime";
+import { openSettings } from "../settings-open-event";
+import { Button, Note, Row, Switch, TextInput } from "../primitives";
 
 const requestRpc: PluginRpcRequest = (method, params) => daemonRpc.request(method, params);
 
+const mcpBlockerNotes: Record<string, [string, string]> = {
+  "read-only": ["当前沙箱为只读模式，无法连接 MCP。", "Read-only mode blocks MCP connections."],
+  never: ["「从不询问」审批策略会禁用 MCP。请在设置中选择「全部询问」或「按风险」。", "Never ask blocks MCP. Choose Always ask or By risk in Settings."],
+  offline: ["当前网络策略禁止连接 MCP。", "The current network policy blocks MCP."]
+};
+
 export function PluginStatusBadge({ plugin }: { plugin: Pick<PluginRecordView, "status" | "runtimeState"> }) {
-  return (
-    <span className="rounded bg-subtle px-1.5 py-1 text-[10px] text-fg-muted">
-      {plugin.status}{plugin.runtimeState?.toolCount ? ` · ${plugin.runtimeState.toolCount} tools` : ""}
-    </span>
-  );
+  const count = plugin.runtimeState?.toolCount;
+  const title = plugin.status + (count ? " · " + count + " tools" : "");
+  return <PluginState status={plugin.runtimeState?.lastError ? "error" : plugin.runtimeState?.status ?? plugin.status} title={title} />;
 }
 
 export function PluginRuntimeError({ plugin }: { plugin: Pick<PluginRecordView, "runtimeState"> }) {
@@ -86,93 +90,133 @@ export async function exportPluginDiagnostics(pluginId: string | undefined, requ
   return data;
 }
 
-const KIND_LABEL: Record<string, string> = {
-  skill: "Skill",
-  "expert-pack": "Expert",
-  "mcp-server": "MCP",
-  "model-provider": "Provider",
-  tool: "Tool",
-  "dsh-plugin": "DSH",
-  "ui-panel": "Panel",
-  "kernel-extension": "Kernel"
-};
+interface LibraryProps {
+  connected: boolean;
+  onClose?: () => void;
+  legacy?: Omit<PluginsHarnessModalProps, "onClose" | "connected">;
+}
 
-/** 统一插件中心：扫描、来源信任、冲突优先级、Skill 固定和权限诊断。 */
 export function PluginCenter() {
-  const { ask, confirmation } = usePluginConfirmation();
-  useI18n();
   const { connected } = useSettings();
-  const [data, setData] = useState<PluginListResult>({ plugins: [], conflicts: [] });
+  return <PluginLibrary connected={connected} />;
+}
+
+export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
+  const { ask, confirmation } = usePluginConfirmation();
+  const { lang, t: translate } = useI18n();
+  const en = lang === "en";
+  const [data, setData] = useState<PluginCatalog>(emptyCatalog);
+  const [mcpBlocker, setMcpBlocker] = useState<string | undefined>();
+  const [userMcpAuth, setUserMcpAuth] = useState<Record<string, McpAuthStatusView>>({});
   const [installOpen, setInstallOpen] = useState(false);
   const installPanelId = React.useId();
-  const [filter, setFilter] = useState<Filter>("all");
+  const [filter, setFilter] = useState<Category>("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedPreset, setSelectedPreset] = useState<MainstreamMcpEntry | null>(null);
+  const [inspectBusy, setInspectBusy] = useState(false);
+  const [inspectResult, setInspectResult] = useState<{ summary: string; tools: string[] } | null>(null);
+  const [legacyFallback, setLegacyFallback] = useState(true);
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
   const [scanId, setScanId] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const [loadError, setLoadError] = useState("");
   const active = useRef(false);
   const generation = useRef(0);
-  const [sourcePath, setSourcePath] = useState("");
-  const [confirmLocal, setConfirmLocal] = useState(false);
-  const busy = loading || acting;
-
+  const busy = loading || acting || !connected;
 
   const load = useCallback(async () => {
     if (!connected) return;
     const request = ++generation.current;
     setLoading(true);
     try {
-      const result = await daemonRpc.request<PluginListResult>("pluginV2.list", {});
+      const [list, skills, diagnostic, old, userMcp] = await Promise.allSettled([
+        daemonRpc.request<Pick<PluginCatalog, "plugins" | "conflicts">>("pluginV2.list", {}),
+        daemonRpc.request<PluginCatalog["skills"]>("skills.list", {}),
+        daemonRpc.request<{ kernel?: { harness?: { plugins?: PluginCatalog["builtins"] } } }>("pluginV2.diagnostics.export", { auditLimit: 1 }),
+        daemonRpc.request<PluginCatalog["legacy"]>("plugin.list", {}),
+        daemonRpc.request<{ servers?: BotMcpServerConfig[]; auth?: Record<string, McpAuthStatusView>; blocker?: string }>("user.mcp.list", {})
+      ]);
       if (generation.current !== request) return;
-      if (!Array.isArray(result?.plugins) || !Array.isArray(result.conflicts)) {
-        throw new Error(t("plugins.invalidList"));
-      }
-      setData(result);
-      setSelectedId((current) => current && result.plugins.some((p) => p.id === current) ? current : result.plugins[0]?.id ?? null);
+      const result = list.status === "fulfilled" && Array.isArray(list.value?.plugins) && Array.isArray(list.value.conflicts)
+        ? list.value : undefined;
+      const builtin = diagnostic.status === "fulfilled" ? diagnostic.value?.kernel?.harness?.plugins : [];
+      const userMcpData = userMcp.status === "fulfilled" ? userMcp.value : undefined;
+      setLegacyFallback(old.status !== "fulfilled" || !Array.isArray(old.value));
+      setMcpBlocker(userMcpData?.blocker);
+      setUserMcpAuth(userMcpData?.auth ?? {});
+      setData({
+        plugins: result?.plugins ?? [], conflicts: result?.conflicts ?? [],
+        skills: skills.status === "fulfilled" && Array.isArray(skills.value) ? skills.value : [],
+        legacy: old.status === "fulfilled" && Array.isArray(old.value) ? old.value : [],
+        builtins: Array.isArray(builtin) ? builtin : [],
+        userMcp: Array.isArray(userMcpData?.servers) ? userMcpData.servers : []
+      });
+      setLoadError(result ? "" : list.status === "rejected" ? String(list.reason) : t("plugins.invalidList"));
     } catch (error) {
-      if (generation.current === request) setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) });
+      if (generation.current === request) setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (generation.current === request) setLoading(false);
     }
   }, [connected]);
-
   useEffect(() => {
     if (connected) void load();
-    else { setLoading(false); setData({ plugins: [], conflicts: [] }); setSelectedId(null); }
+    else {
+      setLoading(false); setData(emptyCatalog); setSelectedId(null); setSelectedPreset(null); setInstallOpen(false);
+      setLoadError(""); setMessage(null); setMcpBlocker(undefined); setUserMcpAuth({});
+    }
     return () => { generation.current++; };
   }, [connected, load]);
   useEffect(() => {
     if (!connected) return;
-    return daemonRpc.onEvent((event) => {
+    return daemonRpc.onEvent(event => {
       if (event.type === "pluginV2.changed" && event.phase === "scan-progress") return;
-      if (event.type === "pluginV2.changed" || event.type === "plugin.installed" || event.type === "plugin.uninstalled" || event.type === "plugin.toggled") {
+      if (event.type === "pluginV2.changed" || event.type === "plugin.installed" ||
+          event.type === "plugin.uninstalled" || event.type === "plugin.toggled" || event.type === "permissions.changed") {
         if (!active.current) void load();
       }
     });
   }, [connected, load]);
 
-  const visible = useMemo(() => data.plugins.filter((plugin) => {
-    if (query && !`${plugin.name} ${plugin.manifestId} ${plugin.description} ${plugin.source.root ?? ""} ${pluginOriginLabel(plugin.source)}`.toLowerCase().includes(query.toLowerCase())) return false;
-    if (filter === "attention") return plugin.runtimeState?.status === "error" || !!plugin.runtimeState?.lastError ||
-      !plugin.trusted || ["incompatible", "partial"].includes(plugin.compatibility.status) || plugin.diagnostics.some(d => d.severity !== "info");
-    if (filter === "skill") return plugin.manifest.kinds.includes("skill");
-    if (filter === "mcp") return plugin.manifest.kinds.includes("mcp-server");
-    if (filter === "provider") return plugin.manifest.kinds.includes("model-provider");
-    if (filter === "runtime") return plugin.runtime !== "declarative";
-    return true;
-  }), [data.plugins, filter, query]);
+  const all = useMemo(() => buildCatalog(
+    legacyFallback && legacy?.plugins.length && connected ? { ...data, legacy: legacy.plugins } : data, BUILTIN_META
+  ), [data, legacy?.plugins, connected, legacyFallback]);
+  const results = useMemo(() => searchCatalog(all, query), [all, query]);
+  const visible = results.filter(item => matchesCategory(item, filter));
+  const entry = all.find(item => item.id === selectedId);
+  const selected = entry?.type === "plugin" ? entry.record : null;
 
-  const selected = visible.find((plugin) => plugin.id === selectedId) ?? visible[0] ?? null;
-  const pickedFolder = async () => {
-    try { const picked = await pickFolder(); if (picked) updatePath(picked); }
-    catch (error) { setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) }); }
-  };
-  const pickedZip = async () => {
-    try { const picked = await pickPluginZip(); if (picked) updatePath(picked); }
-    catch (error) { setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) }); }
-  };
+  const { configuredMcpIds, userMcpByPreset } = useMemo(() => {
+    const ids = new Set<string>();
+    const byPreset = new Map<string, BotMcpServerConfig>();
+    for (const srv of data.userMcp ?? []) {
+      const match = matchMainstreamMcpServer({ name: srv.name, url: srv.url, args: srv.args });
+      if (match) {
+        ids.add(match.id);
+        byPreset.set(match.id, srv);
+      }
+    }
+    for (const p of data.plugins) {
+      if (!p.manifest.kinds.includes("mcp-server")) continue;
+      const meta = (p.manifest.metadata ?? {}) as Record<string, unknown>;
+      const match = matchMainstreamMcpServer({
+        name: p.name,
+        url: typeof meta.url === "string" ? meta.url : undefined,
+        args: Array.isArray(meta.args) ? meta.args.map(String) : undefined,
+        packageName: p.source.packageName
+      });
+      if (match) ids.add(match.id);
+    }
+    return { configuredMcpIds: ids, userMcpByPreset: byPreset };
+  }, [data.userMcp, data.plugins]);
+
+  const matchingMarketCount = useMemo(
+    () => (query.trim() ? filterMainstreamMcp(query, "all").length : 0),
+    [query]
+  );
+  const showMcpMarket = filter === "mcp" || (filter === "all" && matchingMarketCount > 0);
+
   const run = async (action: () => Promise<unknown>, success?: string) => {
     if (!connected || active.current) return;
     active.current = true;
@@ -182,18 +226,82 @@ export function PluginCenter() {
       const changed = await action();
       if (changed === false) return;
       if (success) setMessage({ tone: "ok", text: success });
-      await load();
+      await Promise.all([load(), legacy?.onRefresh()]);
     } catch (error) {
-      await load().catch(() => undefined);
+      await load();
       setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) });
     } finally { active.current = false; setActing(false); }
   };
 
   const toggle = (plugin: PluginRecordView, enabled: boolean) => run(async () => {
-    const legacy = legacyPluginId(plugin);
-    if (legacy) await requestRpc("plugin.toggle", { pluginId: legacy, enabled });
+    const id = legacyPluginId(plugin);
+    if (id) await requestRpc("plugin.toggle", { pluginId: id, enabled });
     else return setPluginEnabledWithConfirmation(plugin, enabled, ask, requestRpc);
   });
+  const onToggle = (item: Extension, enabled: boolean) => {
+    if (busy || !canToggleExtension(item)) return;
+    if (item.type === "plugin") void toggle(item.record, enabled);
+    else if (item.type === "legacy") void run(() => requestRpc("plugin.toggle", { pluginId: item.record.id, enabled }));
+    else if (item.type === "user-mcp") {
+      const srv = item.record;
+      void run(() => requestRpc("user.mcp.save", {
+        id: srv.id,
+        name: srv.name,
+        transport: srv.transport,
+        ...(srv.transport === "http" ? { url: srv.url } : { command: srv.command, args: srv.args ?? [] }),
+        enabled,
+        description: srv.description
+      }));
+    }
+  };
+  const remove = (item: Extension) => run(async () => {
+    if (item.type === "plugin") {
+      const removeRpc: PluginRpcRequest = (method, params) => {
+        if (method === "plugin.uninstall" && legacy) return legacy.onUninstallLegacy(String(params?.pluginId));
+        return requestRpc(method, params);
+      };
+      if (!await removePluginWithConfirmation(item.record, ask, removeRpc)) return false;
+    } else if (item.type === "legacy") {
+      if (await ask(t("plugins.uninstall.confirm", { name: item.name })) !== true) return false;
+      if (legacy) await legacy.onUninstallLegacy(item.record.id);
+      else await requestRpc("plugin.uninstall", { pluginId: item.record.id });
+    } else if (item.type === "user-mcp") {
+      if (await ask(t("plugins.uninstall.confirm", { name: item.name })) !== true) return false;
+      await requestRpc("user.mcp.delete", { id: item.record.id });
+    } else return false;
+    setSelectedId(null);
+    setInspectResult(null);
+  }, t("plugins.uninstalled"));
+
+  const inspectUserMcp = async (srv: BotMcpServerConfig) => {
+    setInspectBusy(true);
+    setInspectResult(null);
+    setMessage(null);
+    try {
+      const found = (await requestRpc("user.mcp.inspect", { id: srv.id })) as { count: number; tools: string[] };
+      const isFigma = /figma/i.test(srv.name) || srv.args?.some((a) => /mcp\.figma\.com/i.test(a)) || /3845\/mcp/i.test(srv.url ?? "");
+      const write = !isFigma
+        ? ""
+        : found.tools.includes("use_figma")
+          ? en ? " · use_figma available." : " · 已发现 use_figma，支持画布写入。"
+          : en ? " · No use_figma tool found." : " · 未发现 use_figma 工具。";
+      setInspectResult({
+        summary: srv.name + (en ? " · Tools found " : " · 发现工具数 ") + found.count + write,
+        tools: found.tools
+      });
+    } catch (error) {
+      setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setInspectBusy(false);
+    }
+  };
+
+  const installed = (id: string | undefined, label: string) => {
+    setSelectedId(id ? "plugin:" + id : null);
+    setSelectedPreset(null);
+    setMessage({ tone: "ok", text: [t("plugins.install.installed"), label].join(" · ") });
+    setInstallOpen(false); setFilter("all"); setQuery("");
+  };
 
   const scan = () => run(async () => {
     const id = crypto.randomUUID();
@@ -203,6 +311,7 @@ export function PluginCenter() {
       const failure = scan.diagnostics?.find(d => d.severity === "error");
       if (scan.canceled) setMessage({ tone: "ok", text: t("plugins.scan.canceled") });
       else if (failure) throw new Error(failure.message);
+      else setMessage({ tone: "ok", text: en ? "Scan complete." : "扫描完成。" });
     } finally { setScanId(null); }
   });
 
@@ -225,196 +334,287 @@ export function PluginCenter() {
     await daemonRpc.request("pluginV2.setSkillPinned", { pluginId: plugin.id, skillName, pinned });
   });
 
-  const installLocal = (sourceType: "folder" | "zip") => run(async () => {
-    const result = await installLocalPlugin({ sourceType, sourcePath, confirmed: confirmLocal }, requestRpc);
-    setSourcePath("");
-    setConfirmLocal(false);
-    setSelectedId(installedRecord(result).id);
-  }, t("plugins.install.installed"));
-
-  const updatePath = (value: string) => { setSourcePath(value); setConfirmLocal(false); };
-  const localKind = /\.zip$/iu.test(sourcePath.trim()) ? "zip" : "folder";
-
-  return (
-    <>{confirmation}
-    <Card plain
-      title={t("plugins.center.title")}
-      right={
-        <div className="flex flex-wrap items-center gap-1.5">
-          {scanId ? <Button disabled={!connected} onClick={() => void daemonRpc.request("pluginV2.cancelScan", { scanId })
-            .catch(error => setMessage({ tone: "err", text: String(error) }))}>{t("plugins.scan.cancel")}</Button>
-            : <Button onClick={() => void scan()} disabled={!connected || busy}>
-                <Search size={13} />{t("plugins.scan")}
-              </Button>}
-          <Button onClick={() => { setMessage(null); void load(); }} disabled={!connected || busy} title={t("common.refresh")}>
-            <RefreshCw size={13} />
+  const notice = message && <div role={message.tone === "err" ? "alert" : "status"} className="oc-extension-notice">
+    <Note tone={message.tone}>{message.text}</Note>
+  </div>;
+  const installer = <PluginInstall
+    busy={busy}
+    run={run}
+    request={requestRpc}
+    installed={installed}
+    configuredMcpIds={configuredMcpIds}
+    userMcpByPreset={userMcpByPreset}
+    mcpBlocker={mcpBlocker}
+    onUserMcpSaved={() => { void load(); }}
+    installLegacy={legacy?.onInstallLegacy ?? (source => requestRpc("plugin.install", { source }))}
+  />;
+  return <section className="oc-extension-catalog" data-plugin-catalog>
+    {confirmation}
+    <div className="oc-extension-heading">
+      {onClose && <h2>{en ? "Plugins" : "插件"}</h2>}
+      {scanId ? <Button disabled={!connected} onClick={() => void daemonRpc.request("pluginV2.cancelScan", { scanId })
+        .catch(error => setMessage({ tone: "err", text: String(error) }))}>{t("plugins.scan.cancel")}</Button>
+        : <Button onClick={() => void scan()} disabled={busy}>
+          <ScanSearch size={15} />{t("plugins.scan")}
+        </Button>}
+      <Button onClick={() => { setMessage(null); void load(); }} disabled={busy} title={t("common.refresh")}>
+        <RefreshCw size={15} className={loading ? "animate-spin" : ""} aria-label={t("common.refresh")} />
+      </Button>
+      <button type="button" className="oc-button oc-button--primary" data-plugin-add aria-expanded={installOpen}
+        aria-haspopup="dialog" aria-controls={installPanelId} disabled={busy}
+        onClick={() => { setMessage(null); setInstallOpen(true); }}>
+        <Plus size={16} />{t("plugins.install.open")}
+      </button>
+      {onClose && <button type="button" className="oc-button oc-button--icon" aria-label={translate("common.close")} onClick={onClose}>
+        <X size={17} />
+      </button>}
+    </div>
+    <div className="oc-extension-search">
+      <Search size={16} />
+      <input type="text" role="searchbox" data-plugin-search value={query} autoComplete="off"
+        aria-label={t("plugins.searchPlaceholder")} placeholder={t("plugins.searchPlaceholder")} onChange={e => setQuery(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === "Escape" && query && !e.nativeEvent.isComposing) {
+            e.preventDefault(); e.stopPropagation(); setQuery("");
+          }
+        }} />
+      {query && <button type="button" className="oc-button oc-button--icon" aria-label={en ? "Clear search" : "清除搜索"} onClick={() => setQuery("")}>
+        <X size={15} />
+      </button>}
+    </div>
+    <PluginCategories rows={results} selected={filter} onSelect={setFilter} />
+    <PluginConflictNote conflicts={data.conflicts} />
+    {filter === "mcp" && mcpBlocker && (
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-bg px-3 py-2 text-xs text-fg">
+        <span>{mcpBlockerNotes[mcpBlocker]?.[en ? 1 : 0] ?? mcpBlocker}</span>
+        <Button onClick={() => openSettings("configuration")}>{en ? "Open settings" : "打开设置"}</Button>
+      </div>
+    )}
+    {loadError && <div role="alert"><Note tone="err">{loadError}</Note></div>}
+    {!entry && !selectedPreset && !installOpen && notice}
+    {visible.length ? (
+      <PluginShelf busy={busy} rows={visible} onToggle={onToggle}
+        onOpen={item => { setMessage(null); setInspectResult(null); setSelectedPreset(null); setSelectedId(item.id); }} />
+    ) : !showMcpMarket ? (
+      <div role="status" className="oc-extension-empty">
+        <Puzzle size={27} strokeWidth={1.45} />
+        {!connected ? t("plugins.center.offline") : busy ? t("plugins.center.loading")
+          : filter === "attention" && !query ? (en ? "No issues to review." : "没有待处理的插件。")
+          : filter !== "all" || query ? (en ? "No matching plugins." : "没有匹配的插件。") : t("plugins.center.empty")}
+        {(!!query || filter !== "all") && <Button onClick={() => { setQuery(""); setFilter("all"); }}>
+          {en ? "Show all" : "查看全部"}
+        </Button>}
+      </div>
+    ) : null}
+    {showMcpMarket && (
+      <McpMarketSection
+        query={query}
+        configuredIds={configuredMcpIds}
+        onSelect={(preset) => {
+          setMessage(null);
+          setInspectResult(null);
+          setSelectedId(null);
+          setSelectedPreset(preset);
+        }}
+      />
+    )}
+    {installOpen ? <ExtensionDialog id={installPanelId} name={t("plugins.install.open")} locked={acting}
+      onClose={() => { setMessage(null); setInstallOpen(false); }}>
+      {installer}
+      {notice}
+    </ExtensionDialog> : <div hidden id={installPanelId}>{installer}</div>}
+    {selectedPreset && (
+      <ExtensionDialog
+        name={en ? selectedPreset.name : selectedPreset.nameZh}
+        icon={<McpBrandIcon brand={selectedPreset.brand} size={42} />}
+        locked={acting}
+        onClose={() => { setMessage(null); setSelectedPreset(null); }}
+      >
+        <McpPresetSetup
+          entry={selectedPreset}
+          existing={userMcpByPreset.get(selectedPreset.id)}
+          initialAuthStatus={userMcpByPreset.get(selectedPreset.id) ? userMcpAuth[userMcpByPreset.get(selectedPreset.id)!.id] : undefined}
+          busy={busy}
+          blocker={mcpBlocker}
+          run={run}
+          request={requestRpc}
+          onSaved={() => { void load(); }}
+          onInstalledNpm={(id, label) => installed(id, label)}
+        />
+        {notice}
+      </ExtensionDialog>
+    )}
+    {entry && <ExtensionDialog item={entry} name={entry.name} locked={acting} onClose={() => { setMessage(null); setInspectResult(null); setSelectedId(null); }}>
+      <div className="oc-extension-summary">
+        <PluginState status={entry.status} />
+        {selected && <span>{pluginRelease(selected)}</span>}
+        {entry.type === "legacy" && <span>v{entry.record.version}</span>}
+        {entry.type === "user-mcp" && <span className="font-code">{entry.record.transport}</span>}
+        {entry.enabled != null && <Switch label={entry.name} checked={entry.enabled} disabled={busy || !canToggleExtension(entry)}
+          onChange={enabled => onToggle(entry, enabled)} />}
+      </div>
+      {entry.description && <p className="oc-extension-desc">{entry.description}</p>}
+      {notice}
+      {entry.type === "user-mcp" && <>
+        <Row
+          label={entry.record.transport === "http" ? "Endpoint URL" : (en ? "Command" : "启动命令")}
+          desc={entry.record.url || [entry.record.command, ...(entry.record.args ?? [])].filter(Boolean).join(" ")}
+        />
+        <Row
+          label={en ? "Scope" : "生效范围"}
+          desc={en ? "Available to Ocira solo chats, tasks, and Bots (each connection and tool call asks for review)."
+            : "适用于 Ocira 全局对话、任务与所有 Bot（每次连接和工具调用均需人工审批确认）。"}
+        />
+        {entry.preset && <Note>{en ? entry.preset.setupHint : entry.preset.setupHintZh}</Note>}
+        <div className="mt-3">
+          <McpAuthVaultPanel
+            transport={entry.record.transport}
+            url={entry.record.url}
+            serverId={entry.record.id}
+            preset={entry.preset}
+            initialStatus={userMcpAuth[entry.record.id]}
+            request={requestRpc}
+            disabled={busy || inspectBusy}
+            onStatusChange={(next) => setUserMcpAuth((prev) => ({ ...prev, [entry.record.id]: next }))}
+          />
+        </div>
+        {inspectResult && (
+          <div className="mt-3 rounded-xl bg-subtle p-3 text-xs text-fg">
+            <div role="status" className="font-medium">{inspectResult.summary}</div>
+            {!!inspectResult.tools.length && (
+              <details className="mt-2">
+                <summary className="cursor-pointer text-fg-muted">{en ? "Available tools" : "可用工具列表"}</summary>
+                <div className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap font-code text-[11px] text-fg-muted">
+                  {inspectResult.tools.join("\n")}
+                </div>
+              </details>
+            )}
+          </div>
+        )}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button
+            variant="primary"
+            disabled={busy || inspectBusy || !entry.record.enabled || Boolean(mcpBlocker)}
+            onClick={() => void inspectUserMcp(entry.record)}
+          >
+            {inspectBusy ? <Loader2 size={13} className="animate-spin" /> : null}
+            {entry.record.transport === "http" && entry.preset?.oauthDcr && !userMcpAuth[entry.record.id]?.hasOAuthToken && !userMcpAuth[entry.record.id]?.hasBearerToken
+              ? en ? "Authorize in Browser & Test" : "浏览器授权并测试"
+              : en ? "Test connection" : "测试连接"}
           </Button>
-          <Button variant="primary" expanded={installOpen} controls={installPanelId}
-            onClick={() => setInstallOpen(open => !open)}><Plus size={15} />{t("plugins.install.open")}</Button>
-        </div>
-      }
-    >
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="min-w-0 flex-1 basis-48"><TextInput aria-label={t("plugins.searchPlaceholder")} value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("plugins.searchPlaceholder")} /></div>
-        <Select label={t("plugins.center.title")} value={filter} onChange={(value) => setFilter(value as Filter)} options={[
-          ["all", t("plugins.filter.all")],
-          ["attention", t("plugins.filter.attention")],
-          ["skill", "Skill"],
-          ["mcp", "MCP"],
-          ["provider", "Provider"],
-          ["runtime", t("plugins.filter.runtime")]
-        ]} />
-      </div>
-
-      <PluginConflictNote conflicts={data.conflicts} />
-
-      <div id={installPanelId} hidden={!installOpen} className="settings-panel mb-4 text-xs">
-        <strong>{t("plugins.install.title")}</strong>
-        <div className="mt-2 grid gap-2">
-          <div className="flex flex-wrap gap-2">
-            <div className="min-w-0 flex-1 basis-56"><TextInput value={sourcePath} disabled={acting} onChange={(e) => updatePath(e.target.value)} placeholder={t("plugins.install.localPath")} /></div>
-            <Button disabled={acting} onClick={() => void pickedFolder()}><FolderOpen size={13} />{t("plugins.install.pickFolder")}</Button>
-            <Button disabled={acting} onClick={() => void pickedZip()}><PackageOpen size={13} />{t("plugins.install.pickZip")}</Button>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-[11px] text-fg-muted"><input type="checkbox" checked={confirmLocal} disabled={acting} onChange={(e) => setConfirmLocal(e.target.checked)} />{t("plugins.install.confirmSource")}</label>
-            <Button disabled={!connected || busy || !confirmLocal || !sourcePath.trim()}
-              onClick={() => void installLocal(localKind)}>{t(`plugins.install.${localKind}`)}</Button>
-          </div>
-          <NpmInstallForm busy={!connected || busy} run={run} request={requestRpc} installed={id => {
-            setSelectedId(id);
-            setFilter("all");
-            setQuery("");
-            setInstallOpen(false);
-          }} />
-        </div>
-      </div>
-
-      {!selected ? (
-        <div role="status" className="settings-panel text-center text-[13px] text-fg-muted">
-          <div className="mx-auto grid max-w-sm justify-items-center gap-3 py-10">
-            <Puzzle size={30} strokeWidth={1.5} aria-hidden />
-            {t(!connected ? "plugins.center.offline" : busy ? "plugins.center.loading" : "plugins.center.empty")}
-          </div>
-        </div>
-      ) : <div className="settings-plugin-layout">
-        <div className="settings-plugin-list settings-panel">
-          {visible.map((plugin) => (
-            <div key={plugin.id} className={`flex w-full items-center gap-2 rounded-lg p-2 hover:bg-hover ${selected?.id === plugin.id ? "bg-active" : ""}`}>
-              <button type="button" aria-pressed={selected?.id === plugin.id} onClick={() => setSelectedId(plugin.id)}
-                className="flex min-w-0 flex-1 items-start gap-2 text-left">
-                <Puzzle size={15} className="mt-0.5 shrink-0 text-fg-muted" />
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-fg">
-                    <span className="truncate">{plugin.name}</span>
-                    <span className="max-w-[48%] truncate rounded bg-subtle px-1 py-0.5 text-[9px] text-fg-muted">{plugin.manifest.kinds.map((k) => KIND_LABEL[k] ?? k).join("/")}</span>
-                  </span>
-                  <span className="mt-0.5 block truncate text-[10.5px] text-fg-faint">{pluginOriginLabel(plugin.source) || (plugin.source.root ?? plugin.source.packageName ?? plugin.id)}</span>
-                  {plugin.projectPath && !plugin.trusted && <span className="mt-1 flex items-center gap-1 text-[10px] text-amber"><AlertTriangle size={10} />{t("plugins.untrusted")}</span>}
-                  {plugin.compatibility.status === "incompatible" && <span className="mt-1 block text-[10px] text-red">{t("plugins.incompatible")}</span>}
-                </span>
-              </button>
-              <Switch
-                checked={plugin.enabled}
-                disabled={!connected || busy || (!plugin.enabled && ((!plugin.trusted && Boolean(plugin.projectPath)) || plugin.compatibility.status === "incompatible"))}
-                label={plugin.name}
-                onChange={(enabled) => void toggle(plugin, enabled)}
-              />
-            </div>
-          ))}
-        </div>
-
-        <div className="settings-panel">
-          <div className="mb-2 flex items-start justify-between gap-2">
-            <div>
-              <div className="text-sm font-semibold text-fg">{selected.name} <span className="break-all text-[10px] font-normal text-fg-faint">{pluginRelease(selected)}</span></div>
-              <div className="mt-1 text-[11px] leading-relaxed text-fg-muted">{selected.description || t("plugins.noDescription")}</div>
-            </div>
-            <PluginStatusBadge plugin={selected} />
-          </div>
-          <PluginRuntimeError plugin={selected} />
-          {selected.runtimeState?.toolIds?.map(id => <code className="block select-text break-all text-xs" key={id}>{id}</code>)}
-
-          <Row label={t("plugins.source")} desc={pluginOriginLabel(selected.source) || (selected.source.root ?? selected.source.url ?? selected.source.packageName)} />
-          {selected.source.origin && (
-            <div className="select-text space-y-1 break-all text-[11px] text-fg-muted">
-              <div>{selected.source.root}</div>
-              <code>{selected.source.origin.integrity}</code>
-            </div>
+          {entry.preset && (
+            <Button
+              disabled={busy || inspectBusy}
+              onClick={() => { setSelectedId(null); setSelectedPreset(entry.preset!); }}
+            >
+              {en ? "Edit configuration" : "编辑配置"}
+            </Button>
           )}
-          {selected.projectPath && (
-            <Row label={t("plugins.projectTrust")} desc={selected.projectPath}>
-              {selected.trusted ? <ShieldCheck size={15} className="text-green" /> : (
-                <Button disabled={!connected || busy} onClick={() => void confirmTrust(selected)}>{t("plugins.trustAndReview")}</Button>
-              )}
-            </Row>
-          )}
-          {!legacyPluginId(selected) && <Row label={t("plugins.priority")} desc={t("plugins.priorityDesc")}>
-            <TextInput
-              type="number"
-              className="w-24"
-              defaultValue={selected.priority}
-              disabled={!connected || busy}
-              aria-label={t("plugins.priority")}
-              key={`${selected.id}:${selected.priority}`}
-              onBlur={(event) => {
-                const field = event.currentTarget;
-                const next = Number(field.value);
-                if (!field.value.trim() || !Number.isSafeInteger(next)) { field.value = String(selected.priority); return; }
-                if (next !== selected.priority) {
-                  field.value = String(selected.priority);
-                  void setPriority(selected, next);
-                }
-              }}
+          <Button variant="danger" disabled={busy || inspectBusy} onClick={() => void remove(entry)}>
+            <Trash2 size={14} />{en ? "Remove" : "移除服务"}
+          </Button>
+        </div>
+      </>}
+      {entry.type === "builtin" && <>
+        <Row label={en ? "Service" : "服务"} desc={entry.record.name} />
+        <Row label={en ? "Provides" : "提供能力"} desc={entry.record.provides.join(", ") || "core"} />
+        {!!entry.record.inject.length && <Row label={en ? "Dependencies" : "服务依赖"} desc={entry.record.inject.join(", ")} />}
+      </>}
+      {entry.type === "skill" && <>
+        <Row label={t("plugins.source")} desc={entry.record.sourceLabel} />
+        <Row label="SKILL.md" desc={entry.record.filePath} />
+        {entry.record.projectPath && <Row label={en ? "Project" : "所属项目"} desc={entry.record.projectPath} />}
+      </>}
+      {entry.type === "legacy" && <>
+        <Row label={t("plugins.source")} desc={entry.record.source} />
+        {!!entry.record.expertIds.length && <Row label={en ? "Experts" : "角色"} desc={entry.record.expertIds.join(", ")} />}
+        <Button variant="danger" disabled={busy} onClick={() => void remove(entry)}><Trash2 size={14} />{t("plugins.uninstall")}</Button>
+      </>}
+      {selected && <>
+        <PluginRuntimeError plugin={selected} />
+        {!!selected.runtimeState?.toolIds?.length && <details className="settings-fold">
+          <summary><ChevronRight size={14} />{en ? "Tools" : "工具"} · {selected.runtimeState.toolIds.length}</summary>
+          {selected.runtimeState.toolIds.map(id => <code className="block select-text break-all text-xs" key={id}>{id}</code>)}
+        </details>}
+
+        <Row label={t("plugins.source")} desc={pluginOriginLabel(selected.source) || (selected.source.root ?? selected.source.url ?? selected.source.packageName)} />
+        {selected.source.origin && (
+          <div className="select-text space-y-1 break-all text-[11px] text-fg-muted">
+            <div>{selected.source.root}</div>
+            <code>{selected.source.origin.integrity}</code>
+          </div>
+        )}
+        {selected.projectPath && (
+          <Row label={t("plugins.projectTrust")} desc={selected.projectPath}>
+            {selected.trusted ? <ShieldCheck size={15} className="text-green" /> : (
+              <Button disabled={busy} onClick={() => void confirmTrust(selected)}>{t("plugins.trustAndReview")}</Button>
+            )}
+          </Row>
+        )}
+        {!legacyPluginId(selected) && <Row label={t("plugins.priority")} desc={t("plugins.priorityDesc")}>
+          <TextInput
+            type="number"
+            className="w-24"
+            defaultValue={selected.priority}
+            disabled={busy}
+            aria-label={t("plugins.priority")}
+            key={`${selected.id}:${selected.priority}`}
+            onBlur={(event) => {
+              const field = event.currentTarget;
+              const next = Number(field.value);
+              if (!field.value.trim() || !Number.isSafeInteger(next)) { field.value = String(selected.priority); return; }
+              if (next !== selected.priority) {
+                field.value = String(selected.priority);
+                void setPriority(selected, next);
+              }
+            }}
+          />
+        </Row>}
+        {selected.manifest.kinds.includes("skill") && (
+          <Row label={t("plugins.pinSkill")} desc={t("plugins.pinSkillDesc")}>
+            <Switch
+              checked={!!selected.pinnedSkills?.includes(String(selected.manifest.metadata?.skillName ?? selected.name))}
+              disabled={busy || !selected.enabled}
+              label={t("plugins.pinSkill")}
+              onChange={(pinned) => void togglePinned(selected, pinned)}
             />
-          </Row>}
-          {selected.manifest.kinds.includes("skill") && (
-            <Row label={t("plugins.pinSkill")} desc={t("plugins.pinSkillDesc")}>
-              <Switch
-                checked={selected.pinnedSkills.includes(String(selected.manifest.metadata.skillName ?? selected.name))}
-                disabled={!connected || busy || !selected.enabled}
-                label={t("plugins.pinSkill")}
-                onChange={(pinned) => void togglePinned(selected, pinned)}
-              />
-            </Row>
-          )}
-          {selected.enabled && selected.manifest.panel && (
-            <div className="mt-3"><PluginPanelFrame plugin={selected} /></div>
-          )}
-          {["node-child", "mcp-stdio"].includes(selected.runtime) && (
-            <Row label={t("plugins.isolation")} desc={t("plugins.isolation.desc")} />
-          )}
-          <Row label={t("plugins.permissions")} desc={selected.manifest.permissions.length
-            ? t("plugins.permission.help") : t("plugins.noPermissions")} />
-          {selected.manifest.permissions.map(permission => {
-            const grant = selected.permissions.find(g => g.permission === permission.permission &&
-              g.manifestFingerprint === selected.fingerprint);
-            const allowed = grant?.decision === "allow";
-            const status = allowed ? "allowed" : grant?.decision === "deny" ? "denied" : "pending";
-            return <Row key={permission.permission} label={permissionText(permission)}
-              desc={t("plugins.permission." + status) + (allowed ? " · " + grant.scope : "")}>
-              <Button disabled={!connected || busy || !selected.trusted} onClick={() => void run(() =>
-                decidePluginPermission(selected, permission, allowed ? "deny" : "allow", ask, requestRpc)
-              )}>{t(allowed ? "plugins.permission.revoke" : "plugins.permission.grant")}</Button>
-            </Row>;
-          })}
-          {!selected.enabled && highRiskPermissions(selected).length > 0 && (
-            <div className="mt-2"><Button disabled={!connected || busy || (!selected.trusted && Boolean(selected.projectPath)) || selected.compatibility.status === "incompatible"} onClick={() => void toggle(selected, true)}>{t("plugins.enable.reviewAndApprove")}</Button></div>
-          )}
-          <PluginDiagnosticNotes plugin={selected} />
-          <div className="mt-2 flex flex-wrap gap-2">
-            {canRestartPlugin(selected) && <Button disabled={!connected || busy} onClick={() => void run(() => daemonRpc.request("pluginV2.restart", { pluginId: selected.id }))}>{t("plugins.restart")}</Button>}
-            <Button disabled={!connected || busy} onClick={() => void run(
-              () => exportPluginDiagnostics(selected.id, requestRpc),
-              t("plugins.diagnostics.exported")
-            )}>{t("plugins.diagnostics.export")}</Button>
-            <Button variant="danger" disabled={!connected || busy} onClick={() =>
-              void run(() => removePluginWithConfirmation(selected, ask, requestRpc), t("plugins.uninstalled"))
-            }><Trash2 size={13} />{t("plugins.uninstall")}</Button>
-          </div>
+          </Row>
+        )}
+        {selected.enabled && selected.manifest.panel && (
+          <div className="mt-3"><PluginPanelFrame plugin={selected} /></div>
+        )}
+        {["node-child", "mcp-stdio"].includes(selected.runtime) && (
+          <Row label={t("plugins.isolation")} desc={t("plugins.isolation.desc")} />
+        )}
+        <Row label={t("plugins.permissions")} desc={selected.manifest.permissions.length
+          ? t("plugins.permission.help") : t("plugins.noPermissions")} />
+        {selected.manifest.permissions.map(permission => {
+          const grant = selected.permissions?.find(g => g.permission === permission.permission &&
+            g.manifestFingerprint === selected.fingerprint);
+          const allowed = grant?.decision === "allow";
+          const status = allowed ? "allowed" : grant?.decision === "deny" ? "denied" : "pending";
+          return <Row key={permission.permission} label={permissionText(permission)}
+            desc={t("plugins.permission." + status) + (allowed ? " · " + grant.scope : "")}>
+            <Button disabled={busy || !selected.trusted} onClick={() => void run(() =>
+              decidePluginPermission(selected, permission, allowed ? "deny" : "allow", ask, requestRpc)
+            )}>{t(allowed ? "plugins.permission.revoke" : "plugins.permission.grant")}</Button>
+          </Row>;
+        })}
+        {!selected.enabled && highRiskPermissions(selected).length > 0 && (
+          <div className="mt-2"><Button disabled={busy || (!selected.trusted && Boolean(selected.projectPath)) || selected.compatibility.status === "incompatible"} onClick={() => void toggle(selected, true)}>{t("plugins.enable.reviewAndApprove")}</Button></div>
+        )}
+        <PluginDiagnosticNotes plugin={selected} />
+        <div className="mt-2 flex flex-wrap gap-2">
+          {canRestartPlugin(selected) && <Button disabled={busy} onClick={() => void run(() => daemonRpc.request("pluginV2.restart", { pluginId: selected.id }))}>{t("plugins.restart")}</Button>}
+          <Button disabled={busy} onClick={() => void run(
+            () => exportPluginDiagnostics(selected.id, requestRpc),
+            t("plugins.diagnostics.exported")
+          )}>{t("plugins.diagnostics.export")}</Button>
+          <Button variant="danger" disabled={busy} onClick={() => void remove(entry)}>
+            <Trash2 size={14} />{t("plugins.uninstall")}
+          </Button>
         </div>
-      </div>}
-      {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
-    </Card></>
-  );
+      </>}
+    </ExtensionDialog>}
+  </section>;
 }

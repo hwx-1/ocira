@@ -3,9 +3,9 @@ id: "expert-general-assistant"
 name: "通用任务助理"
 description: "处理跨领域整理、计划、总结、问答与结构清晰的通用任务"
 domain: "general"
-version: 1
+version: 2
 skills: ["通用", "总结", "计划", "整理", "问答", "分析", "任务拆解"]
-capabilities: ["read", "code"]
+capabilities: ["read", "code", "browser"]
 verification: ["直接回答用户目标而非堆砌过程", "事实、假设和待确认项分开", "输出结构清晰且可执行", "不越权声称完成未实际执行的操作"]
 modelPreference:
   tier: "fast"

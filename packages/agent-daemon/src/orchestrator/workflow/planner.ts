@@ -1,4 +1,5 @@
-import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
+import { InvalidStructure } from "../../model-pool/gateway/structured-contract.js";
+import { DEFAULT_GENERAL_EXPERT_ID, simplifyTaskTitle, type DagExecutionPlan } from "@myagent/protocol-sdk";
 import { planContract, plannerResponse, planningBoundary, planningInput } from "./plan-contract.js";
 import type { RetryListener } from "../../model-pool/model-retry.js";
 import type { ContextSource } from "../../context/sources.js";
@@ -25,12 +26,12 @@ export async function planDag(
   extraRoots: string[] = [],
   intent: TaskTurnIntent = resolveTurnIntent(userPrompt, userPrompt),
   onRetry?: RetryListener,
-  onStructuredPlan?: () => void,
+  onStructuredPlan?: (fallback?: boolean) => void,
   round = 1,
   memoryContext: readonly ContextSource[] = [],
   groupHandoff?: ReturnType<WorkflowServices["handoff"]>,
   groupBotPrompt = ""
-) {
+): Promise<DagExecutionPlan> {
   // Explicit interviews and answers to a concrete implementation proposal each need one owner.
   // Re-planning the latter from historical questions can turn the answer back into a questionnaire.
   if (intent === "clarify" || intent === "resume_edit") {
@@ -55,33 +56,6 @@ export async function planDag(
     };
   }
 
-  if (forcedExpertId) {
-    const forcedExpert = host.services.experts.getExpert(forcedExpertId);
-    if (!forcedExpert) {
-      throw new Error(`指定的专家不存在或已停用: ${forcedExpertId}`);
-    }
-    const task = host.services.tasks.getTask(taskId);
-    const bot = task?.botId ? host.services.tasks.getBot(task.botId) : undefined;
-    const executorLabel = bot ? bot.name : forcedExpert.name;
-    return {
-      goalSummary: bot ? `${bot.name} 执行任务` : `指定专家执行: ${forcedExpert.name}`,
-      nodes: [
-        {
-          id: "step_1",
-          title: bot ? `${executorLabel}：执行任务` : `${forcedExpert.name}执行任务`,
-          expertId: forcedExpertId,
-          instruction: userPrompt,
-          dependsOn: [],
-          isVerificationStep: false
-        }
-      ]
-    };
-  }
-
-  // Codex-aligned default orchestration:
-  // Route from the unified intent engine on the sanitized current user instruction.
-  // Default Auto mode runs an end-to-end single loop (with dynamic swarm spawning
-  // when needed) instead of calling a blind upfront DAG planner before reading code.
   const taskRecord = host.services.tasks.getTask(taskId);
   const roundRecord = host.services.tasks.getTaskRound?.(taskId, round);
   const rawPrompt = roundRecord?.rawPrompt ?? userPrompt;
@@ -89,90 +63,53 @@ export async function planDag(
     ? host.services.experts.listAutoRoutableExperts()
     : host.services.experts.listExperts().filter((expert) => expert.invocationMode === "auto");
 
-  const analysis = analyzeTurnIntent({
-    prompt: rawPrompt,
-    skillBlock: round === 1 ? userPrompt : "",
-    mode: roundRecord?.turnMode,
-    orchestration: {
-      orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
-      requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
-      untrustedEvent: Boolean(taskRecord?.untrustedEvent),
-      groupId: taskRecord?.groupId,
-      workerId: taskRecord?.workerId,
-      parentTaskId: taskRecord?.parentTaskId,
-      botId: taskRecord?.botId,
-      forcedExpertId,
-      hasRunContract: Boolean(host.hooks.getRunContract?.(taskId)),
-      extraRootsCount: extraRoots.length,
-      autoExpertsCount: autoExperts.length,
-      disableDocumentOutput: roundRecord?.disableDocumentOutput
-    }
-  });
-  const decision = decideOrchestration(
-    rawPrompt,
-    intent,
-    analysis.mode,
-    analysis.constraints,
-    {
-      orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
-      requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
-      untrustedEvent: Boolean(taskRecord?.untrustedEvent),
-      groupId: taskRecord?.groupId,
-      workerId: taskRecord?.workerId,
-      parentTaskId: taskRecord?.parentTaskId,
-      botId: taskRecord?.botId,
-      forcedExpertId,
-      hasRunContract: Boolean(host.hooks.getRunContract?.(taskId)),
-      extraRootsCount: extraRoots.length,
-      autoExpertsCount: autoExperts.length,
-      disableDocumentOutput: roundRecord?.disableDocumentOutput
-    },
-    round === 1 ? userPrompt : ""
-  );
-
-  if (decision.strategy !== "structured_dag") {
-    const topMatch = decision.strategy !== "native_swarm" && autoExperts.length > 0
-      ? host.services.rankExperts(autoExperts, rawPrompt, 1)[0]
-      : undefined;
-    const selectedExpertId = topMatch && topMatch.score > 0 ? topMatch.expert.id : DEFAULT_GENERAL_EXPERT_ID;
-    const title = intent === "edit" ? "分析需求并完成修改与验证" : "处理当前任务";
-    const goalSummary = intent === "edit" ? "核实代码现状、落实修改并运行验证" : "围绕用户目标直接分析并处理任务";
-    return {
-      goalSummary,
-      nodes: [
-        {
-          id: "step_1",
-          title,
-          expertId: selectedExpertId,
-          instruction: userPrompt,
-          dependsOn: [],
-          isVerificationStep: false
-        }
-      ]
-    };
+  const routing = {
+    orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
+    autoWorkflow: roundRecord?.autoWorkflow,
+    requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
+    untrustedEvent: Boolean(taskRecord?.untrustedEvent),
+    groupId: taskRecord?.groupId,
+    workerId: taskRecord?.workerId,
+    parentTaskId: taskRecord?.parentTaskId,
+    botId: taskRecord?.botId,
+    forcedExpertId,
+    hasRunContract: Boolean(host.hooks.getRunContract?.(taskId)),
+    extraRootsCount: extraRoots.length,
+    autoExpertsCount: autoExperts.length,
+    disableDocumentOutput: roundRecord?.disableDocumentOutput
+  };
+  const skillBlock = round === 1 ? userPrompt : "";
+  const analysis = analyzeTurnIntent({ prompt: rawPrompt, skillBlock, mode: roundRecord?.turnMode, orchestration: routing });
+  const decision = intent === analysis.intent ? analysis.orchestration
+    : decideOrchestration(rawPrompt, intent, analysis.mode, analysis.constraints, routing, skillBlock);
+  if (forcedExpertId && !host.services.experts.getExpert(forcedExpertId)) {
+    throw new Error(`指定的专家不存在或已停用: ${forcedExpertId}`);
   }
+  const direct = (): DagExecutionPlan => {
+    const match = !forcedExpertId && decision.strategy !== "native_swarm" && autoExperts.length
+      ? host.services.rankExperts(autoExperts, rawPrompt, 1)[0] : undefined;
+    const expertId = forcedExpertId ?? (match && match.score > 0 ? match.expert.id : DEFAULT_GENERAL_EXPERT_ID);
+    const title = simplifyTaskTitle(roundRecord?.rawPrompt ?? (round === 1 ? taskRecord?.prompt : "") ?? "", 36)
+      || (intent === "edit" ? "完成修改并验证" : "分析任务要求");
+    return { goalSummary: title, nodes: [
+      { id: "step_1", title, expertId, instruction: userPrompt, dependsOn: [], isVerificationStep: false }
+    ] };
+  };
+  if (decision.strategy !== "structured_dag") return direct();
 
   onStructuredPlan?.();
   const plannerDirectives = [
     "节点 id 按 step_1、step_2 顺序编号，dependsOn 引用对应编号。",
-    "仅在并行拆分子任务时为互不重叠的写节点声明 writePaths（主项目相对路径）；单步节点、需要运行终端命令的节点、以及 isVerificationStep=true 的验证节点必须省略 writePaths（严禁填 []）。",
+    "仅为互不重叠的并行写节点声明非空 writePaths（主项目相对路径）。需终端、浏览器的节点和验证节点必须省略 writePaths。",
+    "查证最新资料、阅读链接、预览本地页面时使用具备 browser 能力的角色。纯浏览请求由一个步骤完成，不创建或修改项目文件。",
     intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
     host.services.directives()
   ].filter(Boolean).join("\n");
   let plannerSystem: string;
 
-  if (autoExperts.length === 0) {
-    // 默认零侵入：用户未选择专家且没有开启自动路由专家时，不注入专家库，按标准通用模式拆解执行。
-    plannerSystem = `你是一个高级任务规划器（Planner，对齐 Codex 单回合端到端工作流）。
-你的职责是将用户需求拆解为精简的执行步骤图（DAG），由默认通用助手（expertId 固定填 "${DEFAULT_GENERAL_EXPERT_ID}"）完成。
-
-【拆解规则】
-1. 所有节点的 expertId 必须严格填 "${DEFAULT_GENERAL_EXPERT_ID}"。
-2. 优先使用 1 个端到端节点（阅读代码 → 修改实现 → 运行针对性检查与修复），不要把单人可连续完成的修复或功能机械拆成“先调研再修改再独立验证”的串行多节点。
-3. 仅当存在真正可并发的独立子模块时才拆分为多个节点（设置相同 dependsOn 并行）。只有多个并行实现节点需要事后集成验收，或用户明确要求独立复核时，才追加 1 个验证节点（设 isVerificationStep: true，且严禁填写 writePaths）；纯问答、文档或分析任务不追加验证节点。
-4. 节点 instruction 必须自包含，写清交付物、范围与验收标准。
-5. 子任务数量通常为 1-3 个节点（最多 5 个）。
-6. ${plannerDirectives}`;
+  if (autoExperts.length === 0 || forcedExpertId) {
+    const owner = forcedExpertId ?? DEFAULT_GENERAL_EXPERT_ID;
+    plannerSystem = `你是任务规划器。所有步骤由同一位助手执行，expertId 必须填 "${owner}"。`;
   } else {
     const rankedExperts = host.services.rankExperts(autoExperts, userPrompt, Math.max(8, autoExperts.length));
     const candidates = rankedExperts.slice(0, 8).map((match) => match.expert);
@@ -204,17 +141,26 @@ ${routeHints || "无明显关键词命中，优先使用通用助手"}
 【可用执行角色目录】
 ${expertsCatalogText}
 覆盖领域: ${domainSummary}。
-
-【拆解规则】
-1. 单一目标的排障、修复或功能开发优先合并为 1 个端到端节点（读代码 → 改代码 → 自测验证），避免机械拆成串行三段。
-2. 仅在存在真正独立的并行子模块或跨专业角色分工时再拆分（相互独立的子任务设相同 dependsOn 并发执行）。只有多个并行编码节点需要事后集成验收，或用户明确要求独立复核时，才追加验证节点（设 isVerificationStep: true，且必须省略 writePaths）。纯文档、分析或调研任务不要追加验证节点。
-3. expertId 必须严格匹配上述目录中的 ID；节点 instruction 必须自包含，写清交付物、范围与验收标准。
-4. 需要读写代码的节点必须选择具备 code 能力的角色；需要运行命令的节点必须具备 terminal 能力，且严禁给验证节点或命令节点填 writePaths。
-5. 子任务数量保持必要且精简，通常 1-3 个节点（最多 5 个）；无需专家特化时直接使用 "${DEFAULT_GENERAL_EXPERT_ID}"。
-6. ${plannerDirectives}`;
+expertId 必须匹配目录。写代码需要 code 能力，运行命令需要 terminal 能力。`;
   }
 
-  const { object: plan } = await host.services.models.generateStructuredWithFallback({
+  const textOnly = routing.autoWorkflow && analysis.constraints.noTools && intent === "default"
+    && !analysis.deliverables.workspaceWrite && !routing.requirePlanApproval && !routing.untrustedEvent && !routing.groupId;
+  const steps = routing.autoWorkflow ? [
+    "为桌面执行视图生成可直接调度的工作流。按本次任务的实际交付顺序拆成 2–6 个可核验步骤（最多 8 个）。只有确实不可再分的单次操作才用 1 步。",
+    "每步用简短的动词和具体对象命名。instruction 写清本步要做的动作、输入、范围、交给下游的结果和完成条件。禁止用笼统的整轮标题、虚构路径、工具或执行结果。",
+    "串行步骤必须填写直接前置的 dependsOn。互不依赖的分支可以并行，最后合并成一个交付节点，汇总各分支的实际结果。不得将同一次有副作用的操作分给多步。",
+    "仅查阅项目文件的步骤明确写只读并填 writePaths: []。调用 MCP、浏览器或终端的步骤省略 writePaths。验证节点仅用于实际运行代码检查或明确的静态审计，标记 isVerificationStep: true。",
+    "内容核对、计算、写报告和汇总交付的 isVerificationStep 一律为 false。指令描述操作和验收标准，不能提前写出计算结果或代替执行者完成报告。",
+    ...(textOnly ? ["本轮用户禁止调用任何工具。每个节点仅处理已提供的文本，省略 writePaths，isVerificationStep 必须为 false。"] : [])
+  ] : [
+    "按实际交付物拆解。单一目标用一个端到端步骤。仅独立模块或跨专业协作才拆分，通常 1–3 步，最多 5 步。",
+    "相互独立的节点可并行。多分支集成验收或独立复核可设 isVerificationStep: true。问答、文档或调研不追加代码验证步骤。",
+    "每个节点的 instruction 自包含，写清交付物、范围与验收标准。"
+  ];
+  plannerSystem = [plannerSystem, ...steps, plannerDirectives].join("\n");
+
+  const generate = () => host.services.models.generateStructuredWithFallback({
     traceId: taskId,
     expertId: "system-orchestrator",
     tier: "reasoning",
@@ -236,7 +182,29 @@ ${expertsCatalogText}
     prompt: planningInput(userPrompt, describeRoots(workspaceRoot, extraRoots), host.hooks.getResumeContext?.(taskId, round))
   });
 
-  return plan;
+  try {
+    const { object } = await generate();
+    const plan = plannerResponse.parse(object);
+    // A text-only report is not a workspace check. Some models mark the
+    // last aggregation as verification merely because it concludes the plan.
+    // Never weaken execution evidence for code, commands or static audits.
+    if (textOnly && !plan.nodes.some(n => n.writePaths?.length)) {
+      for (const node of plan.nodes) {
+        if (!/(?:代码|终端|命令|脚本|测试|编译|构建|静态审|静态核|审计|\b(?:test|build|lint|compile|audit|typecheck)\b)/iu
+          .test([rawPrompt, node.title, node.instruction].join("\n"))) node.isVerificationStep = false;
+      }
+    }
+    // Even a model returning a valid but different role cannot override a pin.
+    if (forcedExpertId) for (const node of plan.nodes) node.expertId = forcedExpertId;
+    return plan;
+  } catch (error) {
+    abortSignal?.throwIfAborted();
+    // Only the optional visual plan may degrade to the original single-agent
+    // path. Never downgrade plan review, protected scopes or invalid permissions.
+    if (decision.reason !== "desktop_workflow" || !(error instanceof InvalidStructure)) throw error;
+    onStructuredPlan?.(true);
+    return direct();
+  }
 }
 
 export type PlanArguments = Parameters<typeof planDag> extends [unknown, ...infer Args] ? Args : never;

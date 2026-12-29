@@ -1,25 +1,18 @@
 import React, { useEffect, useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  Check,
-  ExternalLink,
-  FileCode2,
-  FileDiff,
-  GitBranch,
-  Loader2,
-  RefreshCw,
-  Search
-} from "lucide-react";
+import { AlertTriangle, Check, FileDiff, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { ChangeCounts, FileTypeIcon, GIT_TEXT_CLASS, gitTone } from "../../lib/file-icons";
+import { pathLabels } from "../../lib/project-folders";
+import { ChangeActions, MemberFilter, touchKey, VersionPicker } from "./GroupChangeMenus";
+import { SettingsConfirmDialog } from "../settings/SettingsConfirmDialog";
+import "../../styles/group-changes.css";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { highlightCode, inferHighlightLangFromPath, SYNTAX_TOKEN_CLASS } from "../../lib/code-highlight";
 import {
   aggregateGroupChanges,
-  type GroupAggregatedFile,
   type GroupAggregatedFileTouch,
   type GroupWorkerDiffSnapshot
 } from "../../lib/group-changes";
 import type { BotInfo } from "../../lib/workspace-types";
-import { BotAvatar } from "../BotAvatar";
 import { CopyButton } from "../thread/Markdown";
 
 export interface GroupChangesPanelProps {
@@ -33,17 +26,8 @@ export interface GroupChangesPanelProps {
   onRefreshWorkers: () => Promise<void>;
 }
 
-const STATUS_BADGE: Record<GroupAggregatedFile["status"], { label: string; cls: string }> = {
-  A: { label: "新增", cls: "bg-green-bg text-green border-green/25" },
-  M: { label: "修改", cls: "bg-blue/12 text-blue border-blue/25" },
-  D: { label: "删除", cls: "bg-red-bg text-red border-red/25" }
-};
-
-function splitDirAndName(filePath: string): { dir: string; name: string } {
-  const idx = filePath.lastIndexOf("/");
-  if (idx < 0) return { dir: "", name: filePath };
-  return { dir: filePath.slice(0, idx), name: filePath.slice(idx + 1) };
-}
+const changeLabel = { A: "新增", "?": "未跟踪", M: "修改", D: "删除", R: "重命名", "!": "冲突" };
+type ReviewAction = { kind: "commit" | "apply"; snapshot: GroupWorkerDiffSnapshot };
 
 function HighlightedDiffLine({ text, lang }: { text: string; lang: string }) {
   const tokens = useMemo(() => highlightCode(text, lang), [text, lang]);
@@ -82,28 +66,26 @@ export function GroupChangesPanel({
   const [query, setQuery] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [selectedTouchKey, setSelectedTouchKey] = useState<string | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [review, setReview] = useState<ReviewAction | null>(null);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const summary = useMemo(
-    () => aggregateGroupChanges(snapshots, { botFilter, includeApplied, query }),
-    [snapshots, botFilter, includeApplied, query]
-  );
-
-  // 可筛选的参与改动 Bot 列表
-  const contributorBots = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; files: number }>();
+  // Count unique paths per contributor even when a Bot used multiple worktrees.
+  const members = useMemo(() => {
+    const byMember = new Map<string, { name: string; paths: Set<string> }>();
     for (const snap of snapshots) {
-      if (snap.parsedFiles.length === 0) continue;
-      if (!includeApplied && snap.worktreeState !== "active") continue;
-      if (!snap.botId) continue;
-      const cur = map.get(snap.botId);
-      if (cur) cur.files += snap.parsedFiles.length;
-      else map.set(snap.botId, { id: snap.botId, name: snap.botName, files: snap.parsedFiles.length });
+      if (!snap.botId || !snap.parsedFiles.length || (!includeApplied && snap.worktreeState !== "active")) continue;
+      const entry = byMember.get(snap.botId) ?? { name: snap.botName, paths: new Set<string>() };
+      for (const file of snap.parsedFiles) entry.paths.add(file.path);
+      byMember.set(snap.botId, entry);
     }
-    return [...map.values()];
+    return Array.from(byMember, ([id, value]) => ({ id, name: value.name, files: value.paths.size }));
   }, [snapshots, includeApplied]);
+  const member = members.some(b => b.id === botFilter) ? botFilter : "all";
+  const summary = useMemo(() => aggregateGroupChanges(snapshots, { botFilter: member, includeApplied, query }),
+    [snapshots, member, includeApplied, query]);
+  const labels = useMemo(() => pathLabels(summary.files.map(file => file.path)), [summary.files]);
 
   // 自动保持选中有效文件
   useEffect(() => {
@@ -126,7 +108,7 @@ export function GroupChangesPanel({
       setSelectedTouchKey(null);
       return;
     }
-    const keys = selectedFile.touches.map((t) => `${t.taskId}:${t.workerId}`);
+    const keys = selectedFile.touches.map(touchKey);
     if (!selectedTouchKey || !keys.includes(selectedTouchKey)) {
       setSelectedTouchKey(keys[0] ?? null);
     }
@@ -135,24 +117,43 @@ export function GroupChangesPanel({
   const activeTouch: GroupAggregatedFileTouch | null = useMemo(() => {
     if (!selectedFile) return null;
     return (
-      selectedFile.touches.find((t) => `${t.taskId}:${t.workerId}` === selectedTouchKey) ??
+      selectedFile.touches.find(t => touchKey(t) === selectedTouchKey) ??
       selectedFile.touches[0] ??
       null
     );
   }, [selectedFile, selectedTouchKey]);
 
-  const runSandboxAction = async (key: string, fn: () => Promise<void>) => {
-    setBusyKey(key);
+  const sandbox = activeTouch && snapshots.find(s => s.taskId === activeTouch.taskId && s.worker.id === activeTouch.workerId);
+  // A filtered view may hide other contributors. Confirm against the complete worktree.
+  const overlap = useMemo(() => {
+    if (!review) return [];
+    const others = new Set(snapshots.filter(s => s.worktreeState === "active" && s.taskId !== review.snapshot.taskId)
+      .flatMap(s => s.parsedFiles.map(file => file.path)));
+    return review.snapshot.parsedFiles.filter(file => others.has(file.path));
+  }, [review, snapshots]);
+  const canAct = !busy && !loading && !disabled && sandbox?.worktreeState === "active";
+  const reviewCurrent = review?.snapshot === sandbox && sandbox?.worktreeState === "active";
+  const confirmAction = async () => {
+    if (!review || !canAct || !reviewCurrent) return;
+    const { taskId, botName, branch } = review.snapshot;
+    setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await fn();
-      await onRefresh();
-      await onRefreshWorkers();
+      if (review.kind === "commit") {
+        const result = await daemonRpc.request<{ branch?: string; commitSha?: string | null }>("worktree.commit", { taskId });
+        const sha = result.commitSha ? " · " + result.commitSha.slice(0, 7) : "";
+        setNotice("已提交到 " + (result.branch || branch || botName) + sha);
+      } else {
+        await daemonRpc.request("worktree.apply", { taskId });
+        setNotice("已将「" + botName + "」的沙箱改动应用到主工作区");
+      }
+      await Promise.all([onRefresh(), onRefreshWorkers()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyKey(null);
+      setReview(null);
+      setBusy(false);
     }
   };
 
@@ -164,412 +165,137 @@ export function GroupChangesPanel({
       .join("\n");
   }, [activeTouch]);
 
-  const totalAppliedCount = useMemo(
-    () => snapshots.filter((s) => s.worktreeState !== "active" && s.parsedFiles.length > 0).length,
-    [snapshots]
-  );
+  const hasHistory = snapshots.some(s => s.worktreeState !== "active" && s.parsedFiles.length > 0);
+  const hasFilters = member !== "all" || Boolean(query.trim());
+  const clearFilters = () => { setBotFilter("all"); setQuery(""); };
+  const apply = review?.kind === "apply";
 
   return (
     <div className="gc-review flex min-h-0 flex-1 flex-col bg-surface">
-      {/* 顶部汇总与筛选工具栏 */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-line/60 bg-subtle/35 px-4 py-2.5 text-xs">
-        <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-fg">
-            <FileDiff size={14} className="text-accent" />
-            群聊变更汇总
-          </span>
-          <span className="rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted ring-1 ring-line">
-            {summary.totalFiles} 个文件
-          </span>
-          {summary.totalAdditions > 0 && (
-            <span className="font-code text-[11.5px] font-medium text-green">+{summary.totalAdditions}</span>
-          )}
-          {summary.totalDeletions > 0 && (
-            <span className="font-code text-[11.5px] font-medium text-red">-{summary.totalDeletions}</span>
-          )}
-          {summary.conflictFileCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-bg/70 px-2 py-0.5 text-[11px] font-medium text-amber">
-              <AlertTriangle size={11} />
-              {summary.conflictFileCount} 处多 Bot 同文件改动
-            </span>
-          )}
+      <header className="gc-change-bar">
+        <div className="gc-change-count" aria-live="polite">
+          <strong>{summary.totalFiles} 个文件</strong>
+          {summary.totalFiles > 0 && <ChangeCounts additions={summary.totalAdditions} deletions={summary.totalDeletions} />}
+          {summary.conflictFileCount > 0 && <span className="gc-change-overlap"
+            title={summary.conflictFileCount + " 个文件有多个沙箱改动"} aria-label={summary.conflictFileCount + " 个文件有多个沙箱改动"}>
+            <AlertTriangle size={13} />{summary.conflictFileCount}
+          </span>}
         </div>
-
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          <div className="relative flex items-center">
-            <Search size={12} className="pointer-events-none absolute left-2.5 text-fg-faint" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="筛选文件路径或 Bot…"
-              className="oc-field h-7 w-[180px] rounded-lg pr-2.5 pl-7 text-[11.5px] text-fg placeholder:text-fg-faint"
-            />
+        <div className="gc-change-filters">
+          <div className="oc-search-field">
+            <Search size={14} aria-hidden />
+            <input className="oc-field-inner" type="text" aria-label="按文件路径或成员筛选" placeholder="搜索文件或成员"
+              value={query} onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === "Escape" && query) { e.stopPropagation(); e.preventDefault(); setQuery(""); } }} />
+            {query && <button type="button" aria-label="清空搜索" onClick={() => setQuery("")}><X size={13} /></button>}
           </div>
-
-          <button
-            type="button"
-            className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] transition-colors ${
-              includeApplied
-                ? "border-line-strong bg-active font-medium text-fg"
-                : "border-line/65 bg-surface text-fg-muted hover:bg-hover hover:text-fg"
-            }`}
-            onClick={() => setIncludeApplied((v) => !v)}
-            title="切换是否显示已应用/历史沙箱的改动"
-          >
-            <span>{includeApplied ? "含已应用" : "仅待应用"}</span>
-            {totalAppliedCount > 0 && !includeApplied && (
-              <span className="text-[10.5px] text-fg-faint">(+{totalAppliedCount})</span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line/65 bg-surface px-2.5 text-[11.5px] text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50"
-            disabled={loading}
-            onClick={() => void onRefresh()}
-          >
-            {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-            <span>刷新</span>
+          {members.length > 0 && <MemberFilter members={members} bots={bots} selected={member} onChange={setBotFilter} />}
+          {(hasHistory || includeApplied) && <button type="button" className="oc-button" aria-pressed={!includeApplied}
+            title={includeApplied ? "只看待应用的改动" : "包含已应用的改动"} onClick={() => setIncludeApplied(value => !value)}>
+            {includeApplied ? "全部状态" : "仅待应用"}
+          </button>}
+          <button type="button" className="oc-button oc-button--icon" aria-label="刷新变更" title="刷新变更"
+            disabled={loading || busy} onClick={() => void onRefresh().catch(err => setError(String(err)))}>
+            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Bot 成员过滤条 */}
-      {contributorBots.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-line/50 bg-surface px-4 py-1.5 text-[11.5px]">
-          <button
-            type="button"
-            className={`rounded-full px-2.5 py-0.5 transition-colors ${
-              botFilter === "all" ? "bg-accent font-medium text-accent-contrast" : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
-            }`}
-            onClick={() => setBotFilter("all")}
-          >
-            全部成员
-          </button>
-          {contributorBots.map((b) => {
-            const bot = bots.get(b.id);
-            const active = botFilter === b.id;
-            return (
-              <button
-                key={b.id}
-                type="button"
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 transition-colors ${
-                  active ? "bg-accent font-medium text-accent-contrast" : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
-                }`}
-                onClick={() => setBotFilter(b.id)}
-              >
-                <BotAvatar avatar={bot?.avatar} size="xs" />
-                <span className="max-w-[160px] truncate">{b.name}</span>
-                <span className={`text-[10.5px] ${active ? "opacity-80" : "text-fg-faint"}`}>{b.files}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {(notice || error) && <div className={"gc-change-message " + (error ? "text-red" : "text-green")} role={error ? "alert" : "status"}>
+        {error ? <AlertTriangle size={14} /> : <Check size={14} />}
+        <span className="min-w-0 break-words">{error || notice}</span>
+        <button type="button" className="oc-button oc-button--icon" aria-label="关闭提示"
+          onClick={() => { setError(null); setNotice(null); }}><X size={14} /></button>
+      </div>}
 
-      {(notice || error) && (
-        <div
-          className={`flex items-center justify-between border-b border-line/50 px-4 py-1.5 text-[11.5px] ${
-            error ? "bg-red-bg/50 text-red" : "bg-green-bg/50 text-green"
-          }`}
-        >
-          <span>{error ?? notice}</span>
-          <button
-            type="button"
-            className="text-[11px] opacity-75 hover:opacity-100"
-            onClick={() => {
-              setError(null);
-              setNotice(null);
-            }}
-          >
-            关闭
-          </button>
-        </div>
-      )}
-
-      {/* 主体：左侧文件清单 + 右侧语法高亮 Diff */}
-      {summary.files.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-fg-faint">
-          <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-fg-muted">
-            {loading ? <Loader2 size={20} className="animate-spin" /> : <FileCode2 size={20} />}
-          </span>
-          <div className="text-[13px] font-medium text-fg">
-            {loading ? "正在汇总群内各 Bot 沙箱改动…" : includeApplied ? "暂无可展示的沙箱代码改动" : "暂无待应用的沙箱代码改动"}
-          </div>
-          <p className="m-0 max-w-[380px] text-[12px] leading-relaxed">
-            {includeApplied
-              ? "当群内 Bot 在独立工作树中修改文件后，这里会自动集中列出全部文件、增删行数和语法高亮 Diff。"
-              : totalAppliedCount > 0
-                ? `有 ${totalAppliedCount} 个沙箱的改动已应用到主工作区，点击右上角「仅待应用」可切换查看历史改动。`
-                : "当群内 Bot 派活修改代码后，所有改动文件会集中汇总在这里，方便逐文件审阅与一键应用。"}
-          </p>
-          {!includeApplied && totalAppliedCount > 0 && (
-            <button
-              type="button"
-              className="mt-1 rounded-full bg-subtle px-3 py-1 text-[11.5px] font-medium text-fg hover:bg-hover"
-              onClick={() => setIncludeApplied(true)}
-            >
-              查看已应用的 {totalAppliedCount} 个沙箱改动
-            </button>
-          )}
+      {!selectedFile || !activeTouch ? (
+        <div className="gc-change-empty" role="status">
+          {loading ? <Loader2 size={19} className="animate-spin" /> : <FileDiff size={23} />}
+          {loading ? "正在读取变更…" : hasFilters ? "没有匹配的文件" : includeApplied ? "暂无文件变更" : "暂无待应用的变更"}
+          {!loading && hasFilters && <button type="button" onClick={clearFilters} className="oc-button oc-button--subtle">清除筛选</button>}
+          {!loading && !hasFilters && !includeApplied && hasHistory &&
+            <button type="button" className="oc-button oc-button--subtle" onClick={() => setIncludeApplied(true)}>查看历史变更</button>}
         </div>
       ) : (
-        <div className="gc-review-split flex min-h-0 flex-1 overflow-hidden">
-          {/* 左栏：集中变更文件列表 */}
-          <aside className="flex w-[310px] shrink-0 flex-col border-r border-line/60 bg-sidebar/40 max-[980px]:w-[240px]">
-            <div className="flex items-center justify-between border-b border-line/50 px-3 py-2 text-[11px] font-medium text-fg-faint">
-              <span>已修改文件 ({summary.files.length})</span>
-              <span>按冲突 / 路径排序</span>
-            </div>
-            <div className="flex-1 overflow-y-auto p-1.5">
-              {summary.files.map((item) => {
-                const selected = item.path === selectedFile?.path;
-                const { dir, name } = splitDirAndName(item.path);
-                const badge = STATUS_BADGE[item.status];
-                return (
-                  <button
-                    key={item.path}
-                    type="button"
-                    onClick={() => setSelectedPath(item.path)}
-                    className={`mb-1 flex w-full flex-col gap-1 rounded-xl px-2.5 py-2 text-left transition-colors ${
-                      selected
-                        ? "bg-active/90 ring-1 ring-line-strong"
-                        : "hover:bg-hover/70"
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className={`shrink-0 rounded border px-1 py-px text-[9.5px] font-semibold ${badge.cls}`}>
-                        {item.status}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate font-code text-[12px] font-medium text-fg" title={item.path}>
-                        {name}
-                      </span>
-                      {item.hasConflict && (
-                        <span
-                          className="shrink-0 text-amber"
-                          title="多个待应用沙箱同时修改了该文件，应用前请确认合并顺序"
-                        >
-                          <AlertTriangle size={12} />
-                        </span>
-                      )}
-                      <span className="shrink-0 font-code text-[10.5px]">
-                        {item.totalAdditions > 0 && <span className="text-green">+{item.totalAdditions}</span>}
-                        {item.totalDeletions > 0 && <span className="ml-1 text-red">-{item.totalDeletions}</span>}
-                      </span>
-                    </div>
-                    {dir && (
-                      <div className="truncate font-code text-[10.5px] text-fg-faint" title={dir}>
-                        {dir}
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                      {item.touches.map((touch) => {
-                        const bot = touch.botId ? bots.get(touch.botId) : undefined;
-                        return (
-                          <span
-                            key={`${touch.taskId}:${touch.workerId}`}
-                            className="inline-flex max-w-full items-center gap-1 rounded-full bg-surface/80 px-1.5 py-px text-[10px] text-fg-muted ring-1 ring-line/60"
-                          >
-                            <BotAvatar avatar={bot?.avatar} size="xs" />
-                            <span className="max-w-[110px] truncate">{touch.botName}</span>
-                            {touch.worktreeState === "applied" && (
-                              <span className="text-green">已应用</span>
-                            )}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+        <div className="gc-change-split">
+          <aside aria-label="已修改文件" onKeyDown={event => {
+            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+            const rows = [...event.currentTarget.querySelectorAll("button")];
+            const index = rows.indexOf(event.target as HTMLButtonElement);
+            const next = rows[index + (event.key === "ArrowDown" ? 1 : -1)];
+            if (!next) return;
+            event.preventDefault();
+            next.focus();
+            next.click();
+          }}>
+            {summary.files.map((item, index) => {
+              const authors = [...new Set(item.touches.map(touch => touch.botName))].join("、");
+              return <button key={item.path} type="button" className="gc-change-file" onClick={() => setSelectedPath(item.path)}
+                aria-current={item.path === selectedFile.path ? "true" : undefined}
+                title={[item.path, changeLabel[item.status], authors].join("\n")}>
+                <FileTypeIcon name={item.path} />
+                <span className={"min-w-0 flex-1 truncate " + GIT_TEXT_CLASS[gitTone(item.status)]}>
+                  <span className="sr-only">{changeLabel[item.status]} </span>{labels[index]}
+                </span>
+                {item.hasConflict && <span className="gc-change-overlap" title="多个沙箱修改了此文件" role="img" aria-label="多个沙箱修改了此文件">
+                  <AlertTriangle size={13} />
+                </span>}
+                <ChangeCounts aligned additions={item.totalAdditions} deletions={item.totalDeletions} />
+              </button>;
+            })}
           </aside>
 
-          {/* 右栏：选中文件的语法高亮 Diff 与沙箱操作 */}
-          <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
-            {selectedFile && activeTouch && (
-              <>
-                <div className="flex flex-wrap items-center gap-2 border-b border-line/60 bg-subtle/30 px-4 py-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className={`shrink-0 rounded border px-1.5 py-px text-[10px] font-semibold ${STATUS_BADGE[selectedFile.status].cls}`}>
-                        {STATUS_BADGE[selectedFile.status].label}
-                      </span>
-                      <span className="truncate font-code text-[12.5px] font-semibold text-fg" title={selectedFile.path}>
-                        {selectedFile.path}
-                      </span>
-                      <span className="shrink-0 font-code text-[11.5px]">
-                        <span className="text-green">+{activeTouch.additions}</span>{" "}
-                        <span className="text-red">-{activeTouch.deletions}</span>
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-fg-faint">
-                      <span className="inline-flex items-center gap-1 text-fg-muted">
-                        <BotAvatar avatar={activeTouch.botId ? bots.get(activeTouch.botId)?.avatar : undefined} size="xs" />
-                        <span className="font-medium text-fg">{activeTouch.botName}</span>
-                      </span>
-                      {activeTouch.branch && (
-                        <span className="inline-flex items-center gap-1 font-code">
-                          <GitBranch size={11} />
-                          {activeTouch.branch}
-                        </span>
-                      )}
-                      <span>第 {activeTouch.round} 轮</span>
-                      {activeTouch.worktreeState === "applied" && (
-                        <span className="inline-flex items-center gap-0.5 rounded-full bg-green-bg px-2 py-px text-[10.5px] font-medium text-green">
-                          <Check size={10} /> 已应用到主工作区
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <CopyButton text={rawFilePatch} label="复制补丁" className="h-7 border border-line/65 bg-surface px-2" />
-                    {activeTouch.botId && (
-                      <button
-                        type="button"
-                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-line/65 bg-surface px-2.5 text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg"
-                        onClick={() => onInspectSandbox(activeTouch.botId!, activeTouch.workerId)}
-                      >
-                        <span>进入沙箱</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-line/65 bg-surface px-2.5 text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg"
-                      onClick={() => onOpenTask(activeTouch.taskId)}
-                    >
-                      <span>任务线程</span>
-                      <ExternalLink size={11} />
-                    </button>
-                    {activeTouch.worktreeState === "active" && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={disabled || busyKey !== null}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line/65 bg-surface px-2.5 text-[11.5px] text-fg hover:bg-hover disabled:opacity-50"
-                          onClick={() =>
-                            void runSandboxAction(`commit:${activeTouch.taskId}`, async () => {
-                              const res = await daemonRpc.request<{ branch?: string; commitSha?: string | null }>(
-                                "worktree.commit",
-                                { taskId: activeTouch.taskId }
-                              );
-                              const sha = res?.commitSha ? ` (${res.commitSha.slice(0, 7)})` : "";
-                              setNotice(`已提交「${activeTouch.botName}」沙箱到分支 ${res?.branch ?? activeTouch.branch ?? ""}${sha}`);
-                            })
-                          }
-                        >
-                          {busyKey === `commit:${activeTouch.taskId}` ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : (
-                            <GitBranch size={11} />
-                          )}
-                          <span>提交分支</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={disabled || busyKey !== null}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg bg-accent px-3 text-[11.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-                          onClick={() =>
-                            void runSandboxAction(`apply:${activeTouch.taskId}`, async () => {
-                              await daemonRpc.request("worktree.apply", { taskId: activeTouch.taskId });
-                              setNotice(`已将「${activeTouch.botName}」沙箱的全部改动应用到主工作区`);
-                            })
-                          }
-                        >
-                          {busyKey === `apply:${activeTouch.taskId}` ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : (
-                            <Check size={11} />
-                          )}
-                          <span>应用该沙箱</span>
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* 若多个沙箱改了同一个文件，提供切换 tab */}
-                {selectedFile.touches.length > 1 && (
-                  <div className="flex flex-wrap items-center gap-1.5 border-b border-line/50 bg-amber-bg/30 px-4 py-1.5 text-[11px]">
-                    <span className="inline-flex items-center gap-1 font-medium text-amber">
-                      <AlertTriangle size={11} />
-                      多个沙箱修改了此文件，切换对比：
-                    </span>
-                    {selectedFile.touches.map((touch) => {
-                      const key = `${touch.taskId}:${touch.workerId}`;
-                      const current = key === `${activeTouch.taskId}:${activeTouch.workerId}`;
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => setSelectedTouchKey(key)}
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 transition-colors ${
-                            current
-                              ? "bg-surface font-medium text-fg ring-1 ring-line-strong"
-                              : "text-fg-muted hover:bg-surface/60 hover:text-fg"
-                          }`}
-                        >
-                          <span>{touch.botName}</span>
-                          <span className="font-code text-[10px] text-fg-faint">R{touch.round}</span>
-                          <span className="font-code text-[10px] text-green">+{touch.additions}</span>
-                          <span className="font-code text-[10px] text-red">-{touch.deletions}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* 语法高亮 Diff 主体 */}
-                <div className="flex-1 overflow-auto p-3">
-                  <div className="overflow-x-auto rounded-xl border border-line/70 bg-subtle/35 font-code text-[12px] leading-[1.65]">
-                    {activeTouch.file.lines.map((line, lIdx) => {
-                      if (line.kind === "meta") {
-                        return (
-                          <div
-                            key={lIdx}
-                            className={`border-y border-line/40 bg-subtle/80 px-3 py-1 text-[11px] text-blue ${lIdx === 0 ? "border-t-0" : ""}`}
-                          >
-                            {line.text}
-                          </div>
-                        );
-                      }
-                      const rowBg =
-                        line.kind === "add"
-                          ? "bg-green-bg/55"
-                          : line.kind === "del"
-                            ? "bg-red-bg/55"
-                            : "";
-                      const sign = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-                      const signCls =
-                        line.kind === "add"
-                          ? "text-green font-semibold"
-                          : line.kind === "del"
-                            ? "text-red font-semibold"
-                            : "text-fg-faint/60";
-                      return (
-                        <div key={lIdx} className={`flex min-w-max items-stretch ${rowBg}`}>
-                          <span className="w-11 shrink-0 select-none border-r border-line/40 pr-2 text-right text-[10.5px] tabular-nums text-fg-faint">
-                            {line.oldLine ?? ""}
-                          </span>
-                          <span className="w-11 shrink-0 select-none border-r border-line/40 pr-2 text-right text-[10.5px] tabular-nums text-fg-faint">
-                            {line.newLine ?? ""}
-                          </span>
-                          <span className={`w-5 shrink-0 select-none text-center ${signCls}`}>{sign}</span>
-                          <span className="flex-1 pr-4 whitespace-pre text-fg">
-                            <HighlightedDiffLine text={line.text} lang={lang} />
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
+          <section className="gc-change-inspector" aria-label="文件差异">
+            <header className="gc-change-tools">
+              <span className="gc-change-path" title={selectedFile.path}><bdi>{selectedFile.path}</bdi></span>
+              {selectedFile.touches.length > 1 && <ChangeCounts additions={activeTouch.additions} deletions={activeTouch.deletions} />}
+              <VersionPicker current={activeTouch} touches={selectedFile.touches} bots={bots} onChange={setSelectedTouchKey} />
+              {activeTouch.worktreeState === "applied" && <span className="inline-flex items-center gap-1 text-green"><Check size={13} />已应用</span>}
+              {rawFilePatch && !activeTouch.file.incomplete && <CopyButton text={rawFilePatch} title="复制补丁" className="oc-button oc-button--icon" />}
+              <ChangeActions file={selectedFile.path} touch={activeTouch} disabled={!canAct}
+                onSandbox={onInspectSandbox} onTask={onOpenTask}
+                onCommit={() => { if (sandbox && canAct) setReview({ snapshot: sandbox, kind: "commit" }); }} />
+              {activeTouch.worktreeState === "active" && (
+                <button type="button" className="oc-button oc-button--primary" disabled={!canAct}
+                  onClick={() => { if (sandbox && canAct) setReview({ snapshot: sandbox, kind: "apply" }); }}>
+                  {busy && <Loader2 size={13} className="animate-spin" />}应用沙箱
+                </button>
+              )}
+            </header>
+            <DiffBody key={selectedFile.path + ":" + touchKey(activeTouch)} file={activeTouch.file} lang={lang} />
+          </section>
         </div>
       )}
+      {review && <SettingsConfirmDialog open busy={busy} confirmDisabled={!reviewCurrent || !canAct}
+        title={apply ? "应用整个沙箱？" : "提交沙箱变更？"}
+        description={"将「" + review.snapshot.botName + "」沙箱内的 " + review.snapshot.changedFiles +
+          (apply ? " 个文件变更应用到主工作区。" : " 个文件变更提交到当前分支。")}
+        tone={apply ? "warn" : "primary"} confirmLabel={apply ? "确认应用" : "确认提交"}
+        onCancel={() => setReview(null)} onConfirm={() => void confirmAction()}>
+        <div className="grid gap-2 px-6 pt-2 text-xs leading-5 text-fg-muted">
+          <span className="break-all font-code">{review.snapshot.branch || review.snapshot.worker.id}</span>
+          {apply && <span className="break-all">{review.snapshot.worker.projectPath}</span>}
+          {apply && overlap.length > 0 && <span className="text-amber" title={overlap.map(file => file.path).join("\n")}>
+            其中 {overlap.length} 个文件也有其他沙箱的改动，请检查合并顺序。
+          </span>}
+          {!busy && !reviewCurrent && <span role="alert" className="text-red">变更已更新，请重新核对。</span>}
+        </div>
+      </SettingsConfirmDialog>}
     </div>
   );
 }
+
+const DiffBody = React.memo(function DiffBody({ file, lang }: { file: GroupAggregatedFileTouch["file"]; lang: string }) {
+  return <div className="gc-change-diff" tabIndex={0} role="region" aria-label={file.path}>
+    {file.incomplete && <div className="gc-change-hunk text-amber" role="status">预览不完整，请在沙箱中核对完整文件。</div>}
+    {!file.incomplete && !file.lines.length && <div className="gc-change-empty">没有可预览的文本差异</div>}
+    {file.lines.map((line, index) => {
+      if (line.kind === "meta") return <div key={index} className="gc-change-hunk">{line.text}</div>;
+      return <div key={index} className="gc-change-line" data-kind={line.kind}>
+        <span>{line.oldLine ?? ""}</span><span>{line.newLine ?? ""}</span>
+        <span>{line.kind === "add" ? "+" : line.kind === "del" ? "−" : " "}</span>
+        <code><HighlightedDiffLine text={line.text} lang={lang} /></code>
+      </div>;
+    })}
+  </div>;
+});

@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { EngineSettingsSchema } from "@myagent/protocol-sdk";
+import { captureTerminalRoots } from "./terminal-session.js";
 import { BackgroundJobManager } from "./background-jobs.js";
 import { isLinuxSandboxAvailable } from "./linux-sandbox.js";
 import { PtySandboxRunner } from "./pty-runner.js";
@@ -49,13 +50,16 @@ it.skipIf(process.platform !== "linux")("starts and stops a real isolated job th
   }
 }, 12_000);
 
-it.skipIf(process.platform !== "linux")("does not fall back to a native process after losing the requested Linux sandbox", () => {
+it("does not fall back to a native process after losing the requested sandbox", async () => {
   const jobs = new BackgroundJobManager(() => undefined);
   const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
     sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
   }));
   try {
-    expect(() => jobs.start(process.cwd(), "blocked", "echo must-not-run", [], true)).toThrow(/系统终端沙箱/);
+    const profile = engineSettings.get().sandbox;
+    await expect(jobs.start("blocked", {
+      profile, roots: captureTerminalRoots(profile, process.cwd(), []), command: "echo must-not-run", requireConfinement: true
+    })).rejects.toThrow(/系统终端沙箱/);
   } finally { settings.mockRestore(); }
 });
 

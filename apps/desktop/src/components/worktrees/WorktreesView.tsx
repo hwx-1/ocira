@@ -1,3 +1,4 @@
+import { ChoiceField } from "../Controls";
 import React, { useEffect, useMemo, useState } from "react";
 import { GitBranch, GitMerge, Loader2, Play, Square, Trash2, Eye, MessageSquare } from "lucide-react";
 import type { ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
@@ -162,19 +163,8 @@ export function WorktreesView({
       <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
         <GitBranch size={15} className="text-fg-muted" />
         <span className="text-sm font-medium text-fg">并行工作树</span>
-        <select
-          className="oc-field max-w-full px-2 py-1 text-xs"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          title="按项目筛选"
-        >
-          <option value="all">全部项目</option>
-          {projects.map((item) => (
-            <option key={item.path} value={item.path}>
-              {item.name}
-            </option>
-          ))}
-        </select>
+        <ChoiceField className="oc-field max-w-full px-2 py-1 text-xs" value={filter} onChange={setFilter}
+          options={[["all", "全部项目"], ...projects.map(item => [item.path, item.name] as const)]} title="按项目筛选" />
         <div className="flex-1" />
         <span className="text-xs text-fg-faint">
           {visible.length} 个工作树 · 执行中 {running} · 排队 {queued}
@@ -201,32 +191,15 @@ export function WorktreesView({
               同需求多模型对比
             </button>
             <div className="flex-1" />
-            <select
-              className="oc-field max-w-full px-2 py-1 text-xs"
-              value={project}
-              onChange={(e) => setProject(e.target.value)}
-              title="工作树所在项目（必须是 Git 仓库）"
-            >
-              {projects.length === 0 && <option value="">未注册项目</option>}
-              {projects.map((item) => (
-                <option key={item.path} value={item.path}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-            <select
-              className="oc-field max-w-full px-2 py-1 text-xs"
-              value={expertId}
-              onChange={(e) => setExpertId(e.target.value)}
-              title="专家（留空由主控规划）"
-            >
-              <option value="">自动规划</option>
-              {experts.map((expert) => (
-                <option key={expert.id} value={expert.id}>
-                  {expert.name}
-                </option>
-              ))}
-            </select>
+            <ChoiceField className="oc-field max-w-full px-2 py-1 text-xs" value={project} onChange={setProject}
+              options={[
+                ...(projects.length === 0 ? [["", "未注册项目"] as const] : []),
+                ...projects.map(item => [item.path, item.name] as const)
+              ]}
+              title="工作树所在项目（必须是 Git 仓库）" />
+            <ChoiceField className="oc-field max-w-full px-2 py-1 text-xs" value={expertId} onChange={setExpertId}
+              options={[["", "自动规划"], ...experts.map(expert => [expert.id, expert.name] as const)]}
+              title="专家（留空由主控规划）" />
           </div>
 
           <textarea

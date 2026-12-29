@@ -15,8 +15,7 @@
     --oc-dialog-shadow: 0 20px 60px rgb(0 0 0 / .6);
   }
 
-  /* Remove platform inset edges while retaining explicit authored widths, checkbox,
-     radio, range, file, and select affordances. Never enable full preflight. */
+  /* Controls share authored surfaces. Preserve embedded app and editor behavior. */
   :where(
     input:not([type]),
     input:is([type="text"], [type="search"], [type="password"], [type="email"], [type="url"], [type="tel"], [type="number"]),
@@ -44,8 +43,24 @@
   .oc-field:disabled { opacity: .52; cursor: not-allowed; }
   .oc-field[aria-invalid="true"] { border-color: var(--red); }
   .oc-field-inner { appearance: none; border: 0; padding: 0; background: transparent; min-width: 0; }
-  select.oc-field { appearance: auto; padding-inline-end: .375rem; color-scheme: light; }
-  :root[data-theme="dark"] select.oc-field { color-scheme: dark; }
+  .oc-field[type=number] { appearance: textfield; }
+  .oc-field[type=number]::-webkit-inner-spin-button, .oc-field[type=number]::-webkit-outer-spin-button {
+    appearance: none; margin: 0;
+  }
+
+  /* Keep the editing affordances, with the same ink and proportions as the controls. */
+  :where(input[type=search]):not([data-oc-native-control])::-webkit-search-cancel-button {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+    background: var(--text-secondary);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8m0-8-8 8' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") center / 16px 16px no-repeat;
+  }
+  textarea.oc-field::-webkit-resizer {
+    background: radial-gradient(circle at 50% 50%, var(--text-tertiary) 1px, transparent 1.5px) 1px 1px / 4px 4px;
+    clip-path: polygon(74% 36%, 74% 74%, 36% 74%);
+  }
 
   .oc-button {
     display: inline-flex;
@@ -72,16 +87,16 @@
   .oc-button--danger:hover:not(:disabled), .oc-button--danger:active:not(:disabled) { color: var(--red); background: var(--red-bg); filter: brightness(.96); }
 
   .oc-popover {
-    border: 1px solid var(--oc-edge);
+    border: none;
     border-radius: var(--radius-m, 12px);
     background: var(--bg-main);
     box-shadow: var(--oc-pop-shadow);
   }
 
-  .oc-dialog-backdrop { background: rgb(15 23 42 / .32); }
+  .oc-dialog-backdrop { background: rgb(21 28 40 / .25); }
   :root[data-theme="dark"] .oc-dialog-backdrop { background: rgb(0 0 0 / .5); }
   .oc-dialog-surface {
-    border: 1px solid var(--oc-edge);
+    border: none;
     border-radius: 16px;
     background: var(--bg-main);
     color: var(--text-primary);
@@ -97,6 +112,27 @@
   :root[data-theme="dark"] .oc-provider-icon--invert { filter: invert(1); }
   :root[data-theme="dark"] .oc-provider-icon--brighten { filter: brightness(1.75) saturate(1.15); }
   :root[data-theme="dark"] .oc-provider-icon--dark-badge { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .14); }
+
+  /* Circular authentic brand icon badge for MCP services (Orica surface tokens) */
+  .oc-mcp-icon {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    border-radius: 9999px;
+    background: var(--bg-main);
+    color: var(--text-primary);
+    box-shadow: inset 0 0 0 1px var(--border);
+    user-select: none;
+    pointer-events: none;
+  }
+  :root[data-theme="dark"] .oc-mcp-icon {
+    background: var(--bg-subtle);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+  .oc-mcp-mark--sentry { color: #362d59; }
+  :root[data-theme="dark"] .oc-mcp-mark--sentry { color: #b79eff; }
+  .oc-mcp-mark--postgres { color: #336791; }
+  :root[data-theme="dark"] .oc-mcp-mark--postgres { color: #6fa8dc; }
 }
 
 /* Unlayered on purpose: don't lose keyboard focus to local 'outline-none'.
@@ -109,14 +145,37 @@
   outline-offset: 2px;
 }
 
-.oc-field:has(.oc-field-inner:focus-visible), .oc-field:has(.oc-field-inner:focus) {
-  outline: 2px solid var(--oc-focus);
-  outline-offset: 1px;
+.oc-field:not(.oc-composer,.oc-message-box):has(.oc-field-inner:focus) {
+  outline: 1px solid var(--oc-focus);
+  outline-offset: 0;
 }
 
 .oc-field-inner:focus { outline: none; }
 
 @media (forced-colors: active) {
   :root, :root[data-theme="dark"] { --oc-focus: Highlight; }
-  .oc-popover, .oc-dialog-surface { border-color: CanvasText; }
+  .oc-popover, .oc-dialog-surface, .oc-search-field, .oc-composer, .oc-message-box { border: 1px solid CanvasText; }
+  .oc-field:focus-within, .oc-search-field:focus-within { outline: 2px solid Highlight; }
 }
+
+.oc-search-field {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0;
+  min-height: 42px; padding: 0 12px; background: var(--bg-subtle); border-radius: 11px;
+  color: var(--text-secondary);
+}
+.oc-search-field:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--oc-focus) 52%, transparent); }
+.oc-search-field .oc-field-inner { flex: 1; min-width: 0; color: var(--text-primary); font-size: 13px; }
+.oc-search-field .oc-field-inner::placeholder { color: var(--text-tertiary); }
+.oc-status {
+  --status-fg: var(--text-secondary);
+  --status-bg: var(--bg-subtle);
+  display: inline-flex; gap: 6px; align-items: center; flex: none;
+  border-radius: 8px; padding: 4px 9px;
+  font-size: 12px; font-weight: 500; line-height: 16px;
+  color: var(--status-fg); background: var(--status-bg);
+}
+.oc-status i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.oc-status[data-tone=running] { --status-fg: var(--oc-running); --status-bg: var(--oc-running-bg); }
+.oc-status[data-tone=success] { --status-fg: var(--green); --status-bg: var(--green-bg); }
+.oc-status[data-tone=warning] { --status-fg: var(--amber); --status-bg: var(--amber-bg); }
+.oc-status[data-tone=danger] { --status-fg: var(--red); --status-bg: var(--red-bg); }

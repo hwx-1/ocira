@@ -150,7 +150,9 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
 }
 
 const NODE_ID = /^[A-Za-z0-9_\-]{1,60}$/u;
-const RESERVED_ID = /^(?:r\d+_|planner$|summary$|orchestrator-|fix_|reverify|delivery_retry$)/iu;
+const RESERVED_ID = /^(?:r\d+_|planner$|summary$|orchestrator(?:-|$)|fix_|reverify|delivery_retry$)/iu;
+// The desktop also indexes these identifiers in a plain object when replaying a turn.
+const reservedPlannerId = (id: string) => RESERVED_ID.test(id) || Object.hasOwn(Object.prototype, id);
 
 /** Assign ordinary IDs to model steps named like internal repair or system nodes.
  * Keep duplicate IDs and dangling references invalid for the graph validator. */
@@ -159,7 +161,7 @@ export function normalizePlannerIds(plan: DagExecutionPlan): DagExecutionPlan {
   const renamed = new Map<string, string>();
   let index = 1;
   for (const { id } of plan.nodes) {
-    if (!NODE_ID.test(id) || !RESERVED_ID.test(id) || renamed.has(id)) continue;
+    if (!NODE_ID.test(id) || !reservedPlannerId(id) || renamed.has(id)) continue;
     while (used.has("step_" + index)) index++;
     renamed.set(id, "step_" + index++);
   }
@@ -173,7 +175,7 @@ export function normalizePlannerIds(plan: DagExecutionPlan): DagExecutionPlan {
 export function validateDagDependencies(plan: DagExecutionPlan): void {
   const graph = new Map<string, readonly string[]>();
   for (const node of plan.nodes) {
-    if (!NODE_ID.test(node.id) || RESERVED_ID.test(node.id)) {
+    if (!NODE_ID.test(node.id) || reservedPlannerId(node.id)) {
       throw new Error(`执行计划节点 ID 无效或为系统保留：${clean(node.id).slice(0, 60)}`);
     }
     if (graph.has(node.id)) throw new Error(`执行计划包含重复节点：${node.id}`);

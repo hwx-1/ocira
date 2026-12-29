@@ -36,7 +36,10 @@ export function createDelegation(host: WorkflowHost, run: PreparedWorkflow) {
           !["blocked", "read-only"].includes(host.hooks.fileAccess?.(taskId, abortSignal) ?? ""),
         groupSource: () => host.hooks.getExtraTools?.(taskId)?.["group.readSource"]
       }, context, input);
-      return executeSubagent(host.services.models, swarm, prepared);
+      const control = run.edits?.control;
+      const executeChild = () => executeSubagent(host.services.models, swarm, prepared,
+        control && (() => control.boundary(prepared.subSignal)));
+      return control ? control.delegatedRun(executeChild) : executeChild();
     }
   });
   return swarm;

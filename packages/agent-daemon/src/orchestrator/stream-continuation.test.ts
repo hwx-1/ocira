@@ -3,6 +3,21 @@ import { StreamContinuationCapture } from "./stream-continuation.js";
 
 const REASON = "该工具调用因自身参数校验失败，未被执行。";
 
+it("并行工具按请求顺序归档，常规收尾不补造缺失的结果", () => {
+  for (const complete of [true, false]) {
+    const capture = new StreamContinuationCapture();
+    for (const id of ["slow", "fast", "last"]) capture.addCall(id, "fs_readFile", { filePath: id });
+    capture.addResult("fast", "fs_readFile", "b");
+    capture.addResult("last", "fs_readFile", "c");
+    if (complete) capture.addResult("slow", "fs_readFile", "a");
+    capture.finishStep();
+    const parts = capture.messages[1].content as Array<{ toolCallId: string; result: string }>;
+    const expected = [["slow", "a"], ["fast", "b"], ["last", "c"]];
+    expect(parts.map(part => [part.toolCallId, part.result])).toEqual(complete ? expected : expected.slice(1));
+    expect(capture.safe).toBe(complete);
+  }
+});
+
 describe("异常中断时的步骤收尾", () => {
   it("已拿到结果的调用原样保留，未拿到结果的调用补一条「未执行」结果", () => {
     const capture = new StreamContinuationCapture();

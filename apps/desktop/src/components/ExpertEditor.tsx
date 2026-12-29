@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import React from "react";
 import { Check } from "lucide-react";
 import { EXPERT_CAPABILITIES, EXPERT_CAPABILITY_META, EXPERT_DOMAINS, type ExpertCapability, type ExpertDomain, type ExpertInvocationMode } from "@myagent/protocol-sdk";
@@ -37,10 +38,9 @@ export function ExpertEditor({ draft, isNew, disabled, section, issue, onChange 
       </label>
       <div className="grid grid-cols-1 gap-4 min-[630px]:grid-cols-2">
         <label className={labelClass}>{t("expertLibrary.domain")}
-          <select className="oc-field px-2.5 py-1.5 text-xs" value={draft.domain}
-            onChange={event => set("domain", event.target.value as ExpertDomain)}>
-            {EXPERT_DOMAINS.map(domain => <option key={domain} value={domain}>{t(`expertLibrary.domain.${domain}`)}</option>)}
-          </select>
+          <ChoiceField className="oc-field px-2.5 py-1.5 text-xs" value={draft.domain}
+            options={EXPERT_DOMAINS.map(domain => [domain, t(`expertLibrary.domain.${domain}`)] as const)}
+            onChange={choiceValue => set("domain", choiceValue as ExpertDomain)} />
         </label>
         <label className={labelClass}>{t("expertLibrary.skills")}
           <TextInput aria-invalid={issue === "skills"} value={draft.skillsText} onChange={event => set("skillsText", event.target.value)} placeholder="React, Git, UX" />
@@ -96,11 +96,9 @@ export function ExpertEditor({ draft, isNew, disabled, section, issue, onChange 
       <h4 className={heading}>{t("expertLibrary.model")}</h4>
       <div className="grid grid-cols-1 gap-4 min-[670px]:grid-cols-3">
         <label className={labelClass}>{t("expertLibrary.tier")}
-          <select className="oc-field px-2.5 py-1.5 text-xs" value={draft.tier}
-            onChange={event => set("tier", event.target.value as ExpertDraft["tier"])}>
-            {(["fast", "coding", "reasoning", "vision", "tool_use", "structured_output"] as const).map(tier =>
-              <option key={tier} value={tier}>{t(`expertLibrary.tier.${tier}`)}</option>)}
-          </select>
+          <ChoiceField className="oc-field px-2.5 py-1.5 text-xs" value={draft.tier}
+            options={(["fast", "coding", "reasoning", "vision", "tool_use", "structured_output"] as const).map(tier => [tier, t(`expertLibrary.tier.${tier}`)] as const)}
+            onChange={choiceValue => set("tier", choiceValue as ExpertDraft["tier"])} />
         </label>
         <label className={labelClass}>{t("expertLibrary.temperature")}
           <TextInput inputMode="decimal" aria-invalid={issue === "temperature"} value={draft.temperature}

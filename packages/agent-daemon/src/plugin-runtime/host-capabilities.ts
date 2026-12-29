@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { COMPUTER_TOOL_NAMES } from "@myagent/protocol-sdk";
@@ -6,6 +7,10 @@ import type { TaskRow } from "../db/tasks/records.js";
 import type { PluginRegistryStore } from "../plugin-registry/store.js";
 import type { DynamicToolContext } from "../tools/dynamic-registry.js";
 import type { CapabilityContext, CapabilityRequest } from "./broker.js";
+
+// A plugin can delegate to the same wrapped tool as the desktop model. Its
+// invocation must not inherit the desktop's automatic computer-use approval.
+export const delegatedComputerUse = new AsyncLocalStorage<true>();
 
 export interface Invocation extends DynamicToolContext {
   abortSignal: AbortSignal;
@@ -133,7 +138,8 @@ export class HostCapabilities {
           ? COMPUTER_TOOL_NAMES.some(name => name.replace(".", "_") === tool)
           : /^mcp_[a-zA-Z0-9_-]+$/.test(tool);
         if (!allowed) throw new Error("UNAUTHORIZED: 无效的委托工具名");
-        return this.delegate(call, tool, args);
+        const delegate = this.delegate(call, tool, args);
+        return method === "computer.use" ? () => delegatedComputerUse.run(true, delegate) : delegate;
       }
     }
   }

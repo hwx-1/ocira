@@ -20,7 +20,7 @@ export interface ProjectEnvResult {
 
 const MAX_OUTPUT_CHARS = 4000;
 
-export function runProjectEnv(cwd: string, projectRoot = cwd): ProjectEnvResult {
+export async function runProjectEnv(cwd: string, projectRoot = cwd, signal?: AbortSignal): Promise<ProjectEnvResult> {
   const { sandbox, environment: { projects } } = engineSettings.get();
   const project = path.resolve(projectRoot);
   const match = Object.keys(projects)
@@ -33,7 +33,7 @@ export function runProjectEnv(cwd: string, projectRoot = cwd): ProjectEnvResult 
   const command = config.setup.trim();
   if (!command) return { ok: true, projectPath: match, output: "" };
 
-  const result = runConfiguredCommand(sandbox, path.resolve(cwd), command, config.timeoutMs);
+  const result = await runConfiguredCommand(sandbox, path.resolve(cwd), command, config.timeoutMs, signal);
   const output = result.output.slice(-MAX_OUTPUT_CHARS);
   if (!result.ok) {
     console.error(`[Env] 项目初始化脚本失败（${match}）: ${result.reason}`);

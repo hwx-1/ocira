@@ -1,3 +1,4 @@
+import { ChoiceField } from "../Controls";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
@@ -171,20 +172,13 @@ export function EditorSidebar(props: EditorSidebarProps) {
     >
       <div className="flex h-9 shrink-0 items-center gap-1 px-2">
         <FolderOpen size={14} className="shrink-0 text-fg-muted" />
-        <select
-          className="oc-field min-w-0 flex-1 truncate px-1 py-1 text-xs"
-          value={activeRoot}
-          onChange={(e) => onSelectRoot(e.target.value)}
-          disabled={disabled}
-          title={activeRoot || "尚未引入文件夹"}
-        >
-          {roots.length === 0 && <option value="">尚未引入文件夹</option>}
-          {roots.map((root, index) => (
-            <option key={root} value={root}>
-              {labels[index]}
-            </option>
-          ))}
-        </select>
+        <ChoiceField className="oc-field min-w-0 flex-1 truncate px-1 py-1 text-xs" value={activeRoot}
+          onChange={onSelectRoot} disabled={disabled}
+          options={[
+            ...(roots.length === 0 ? [["", "尚未引入文件夹"] as const] : []),
+            ...roots.map((root, index) => [root, labels[index]] as const)
+          ]}
+          title={activeRoot || "尚未引入文件夹"} />
         <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
           <Search size={13} />
         </button>

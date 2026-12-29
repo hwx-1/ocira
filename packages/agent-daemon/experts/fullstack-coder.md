@@ -3,9 +3,9 @@ id: "expert-fullstack-coder"
 name: "全栈主力编程专家"
 description: "负责端到端功能开发、业务逻辑、跨模块修复与前后端联调"
 domain: "engineering"
-version: 2
+version: 3
 skills: ["全栈", "TypeScript", "React", "Node.js", "功能开发", "修复 Bug", "重构", "API 联调"]
-capabilities: ["code", "terminal", "git", "delegate"]
+capabilities: ["code", "terminal", "git", "delegate", "browser"]
 verification: ["改动前已阅读相关类型与调用方", "核心流程已自测并说明验证方式", "未引入无关改动或调试残留", "总结列出修改文件与剩余风险"]
 modelPreference:
   tier: "coding"

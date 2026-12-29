@@ -36,6 +36,9 @@ export async function checkDelivery(
   // Only a single retry after observable, read-only work can be safe.
   if (verdict.decision === "retry" && !retried && nodes.every(n => n.toolEventsObservable === true && !n.mayHaveSideEffects)) {
     if (run.hasDeclarations) return { action: "reject", reason: "声明范围内未观察到实际修改，不扩大写入权限重试" };
+    // The synthetic delivery retry replays the original request and has no
+    // step identity. It cannot safely supersede an edited plan.
+    if (run.edits?.hasChanges) return { action: "reject", reason: "步骤已修改，未观察到项目文件变化。请核对执行记录后再继续。" };
     const prior = nodes.map(node => `【${node.title}】${node.output ?? ""}`).join("\n").slice(-8000);
     return { action: "retry", node: {
       id: run.nid("delivery_retry"), title: "继续执行并交付实际修改",

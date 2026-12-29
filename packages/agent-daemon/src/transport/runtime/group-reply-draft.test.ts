@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { boundedReply, GroupReplyDraft, watchGroupReply } from "./group-reply-draft.js";
+import { boundedReply, GroupReplyDraft, publicReviewText, watchGroupReply } from "./group-reply-draft.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -73,5 +73,21 @@ it("stops a provider which ignores cancellation even if it keeps announcing prog
   }
   await finished;
   expect(close).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("never sends the machine directive in streamed tokens or reconnect snapshots", () => {
+  vi.useFakeTimers();
+  const frames: string[] = [];
+  const draft = new GroupReplyDraft(frame => frames.push(frame.delta ?? ""), publicReviewText);
+  draft.append("两处仍回弹。");
+  const secret = 'REVIEW: BLOCKED {"action":"work","items":[{"issue":"jump","verifyStepId":"private"}]}';
+  for (const token of "\n" + secret) {
+    draft.append(token);
+    vi.advanceTimersByTime(33);
+    expect(draft.snapshot().delta.trim()).toBe("两处仍回弹。");
+  }
+  expect(draft.finish().body).toContain(secret);
+  expect(frames.join("").trim()).toBe("两处仍回弹。");
   expect(vi.getTimerCount()).toBe(0);
 });

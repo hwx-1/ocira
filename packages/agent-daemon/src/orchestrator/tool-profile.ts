@@ -1,16 +1,19 @@
 import { taskToolRestrictions, ToolPolicy } from "./tool-policy.js";
 import { isComputerRequest } from "./computer-guidance.js";
+import { browserToolOrder } from "./browser-guidance.js";
+import { browserRequest } from "../intent/browser.js";
 import { hasExplicitWorkspaceFileTarget, WORKSPACE_WRITE_VERB } from "./delivery-contract.js";
 import {
   analyzeConstraints,
   EXPLICIT_DELEGATION_RE,
   sanitizeUserTurn
 } from "../intent/index.js";
-import { COMPUTER_TOOL_NAMES } from "@myagent/protocol-sdk";
+import { BROWSER_TOOL_NAMES, COMPUTER_TOOL_NAMES } from "@myagent/protocol-sdk";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { estimateContextTokens } from "../context/compaction.js";
+import { isMemoryToolRequest, MEMORY_TOOL_NAMES } from "../memory/tools.js";
 
 export { taskToolRestrictions };
 export const SELECT_TOOL_PROFILE = "tools_select";
@@ -21,6 +24,7 @@ const profiles = [
   { id: "terminal", prefixes: ["pty_", "job_"] },
   { id: "computer", prefixes: ["computer_"] },
   { id: "browser", prefixes: ["browser_"] },
+  { id: "memory", prefixes: ["memory_"] },
   { id: "agents", prefixes: ["agent_", "task_spawn", "task_query", "worker_"] }
 ] as const;
 type Profile = (typeof profiles)[number]["id"];
@@ -32,7 +36,6 @@ const WRITE = WORKSPACE_WRITE_VERB;
 const CODE_EDIT_VERB = /(?:修改|修复|修好|实现|改写|重构|改造|写入|新增|编辑|落实|开发|落地|打通|删除|移除|替换|\b(?:implement|refactor|modify|edit|write|patch|fix|add|delete|replace)\b)/iu;
 const RUN = /(?:运行|执行|跑一下|构建|编译|类型检查|安装依赖|(?:同步|更新|提交|推送|拉取|合并|切换|检出).{0,12}(?:分支|仓库|远端|main|master|代码)|\b(?:run|execute|build|compile|typecheck|pnpm|npm|yarn|pytest|curl|cargo|git\s+(?:fetch|pull|push|checkout|switch|merge|commit|rebase|status|log))\b)/iu;
 const MULTI_FILE = /(?:多(?:个)?文件|跨(?:项目|目录|仓库|文件)|(?:同时|一起|批量|对比).{0,16}(?:读|文件)|multi[- ]?file|across (?:files|projects)|read (?:both|multiple)|\.[a-z0-9]{1,8}\b.{1,80}\.[a-z0-9]{1,8}\b)/iu;
-const BROWSE = /(?:网页|网址|浏览器|联网|上网|线上文档|官方网站|(?<![\w./-])(?:browse|website|web search|browser)(?![\w./-])|https?:\/\/)/iu;
 const PURE_INFO_LEAD = /^(?:请(?:问|帮我)?\s*)?(?:解释|说明|分析一下|查看|查找|找出|列出|概括|总结|翻译|怎么|为什么|如何|什么是|请问|介绍|看看|帮我看看|what\b|why\b|how\b|explain\b|show\b|list\b|find\b|summari[sz]e\b|describe\b|translate\b)/iu;
 const DELEGATE = /(?:多智能体|子智能体|并发|并行|派发|分工|子\s*(?:agent|任务)|多\s*agent|智能体团队|(?<![\w./-])(?:agent|agents|delegate|swarm|parallel)(?![\w./-]))/iu;
 
@@ -59,10 +62,11 @@ const compactGroups = {
   read: ["fs_searchCode", "fs_listDir", "fs_listRoots", "fs_readFiles"],
   edit: ["fs_editFile", "fs_writeFile", "fs_writeAsset"],
   terminal: ["pty_execCommand", "job_status", "job_output"],
-  browser: ["browser_fetch", "browser_open"],
+  browser: BROWSER_TOOL_NAMES.map(name => name.replace(".", "_")),
   agents: coordination,
   git: ["git_status", "git_diff"],
   computer: COMPUTER_TOOL_NAMES.map(name => name.replace(".", "_")),
+  memory: [...MEMORY_TOOL_NAMES],
   document: ["create_document"],
   ask: ["user_ask"]
 };
@@ -85,6 +89,7 @@ function compactProfile(options: ToolProfileOptions) {
   const permitted = (name: string) => indexed.has(name) && policy.permits(name);
   let active: string[] = [];
   let ordinary: string[] = [];
+  let lookup = false;
   // Once every child has delivered, keep handoff readers and wait available
   // but release the two launch schemas. An explicit selection can reload them.
   let joined = false;
@@ -117,11 +122,24 @@ function compactProfile(options: ToolProfileOptions) {
       joined = false;
     }
     // Delegation requests describe the children's tasks, not tools their parent needs.
-    const initial: string[] = [...explicit];
+    // Under a tight tool count, keep the operations needed for this step
+    // ahead of inferred helpers. A status query cannot replace a file write.
+    const workbench: string[] = [];
+    const initial: string[] = [];
+    lookup = false;
     if (!delegated) {
       if (isComputerRequest(text)) active = compactGroups.computer.filter(permitted);
+      const web = constraints.browser.intent !== "none" ? constraints.browser : browserRequest(cleanDirective);
+      if (web.intent !== "none" && (web.intent !== "auto" || web.lookup) && !explicit.some(name => name.startsWith("browser_"))) {
+        initial.push(...browserToolOrder(web.intent).map(name => name.replace(".", "_")));
+        // Keep file and command profiles selectable, but don't promote them merely
+        // because a question contains a URL or a version number.
+        lookup = web.lookup && !edit && !verify && !explicit.length && !isComputerRequest(text)
+          && !permitted("create_document") && !hasExplicitWorkspaceFileTarget(cleanUser)
+          && initial.some(permitted);
+      }
       // The host already scoped this tool to a document request for this round.
-      if (permitted("create_document")) initial.push("create_document");
+      if (permitted("create_document")) workbench.push("create_document");
       const diagnosis = constraints.diagnosisOnly;
       const documentOnly = permitted("create_document") && !edit && !hasExplicitWorkspaceFileTarget(text) && !CODE_EDIT_VERB.test(text);
       const explicitWrite = edit || hasExplicitWorkspaceFileTarget(text) || (!documentOnly && WRITE.test(text));
@@ -130,13 +148,15 @@ function compactProfile(options: ToolProfileOptions) {
       const needsTerminal = !diagnosis && (edit || verify || RUN.test(text) || editing);
       // Always expose structured workspace discovery ahead of terminal so the agent
       // inspects files via fs_listDir / fs_searchCode instead of shelling out ls/grep/find.
-      initial.push("fs_searchCode", "fs_listDir");
-      if (verify && needsTerminal) initial.push("pty_execCommand", "job_status", "job_output");
-      if (editing) initial.push("fs_editFile", "fs_writeFile");
-      if (!verify && needsTerminal) initial.push("pty_execCommand");
-      if (MULTI_FILE.test(text)) initial.push("fs_readFiles");
-      initial.push("user_ask");
-      if (BROWSE.test(text)) initial.push(/打开|open\b/iu.test(text) ? "browser_open" : "browser_fetch");
+      if (!lookup) {
+        workbench.push("fs_searchCode", "fs_listDir");
+        if (needsTerminal) workbench.push("pty_execCommand");
+        if (editing) workbench.push("fs_editFile", "fs_writeFile");
+        if (verify && needsTerminal) initial.push("job_status", "job_output");
+        if (MULTI_FILE.test(text)) initial.push("fs_readFiles");
+        initial.push("user_ask");
+      }
+      if (isMemoryToolRequest(text)) initial.push(...compactGroups.memory);
       if (/(?:git\s+status|工作区状态|仓库状态)/iu.test(text)) initial.push("git_status");
       if (/(?:git\s+diff|变更差异|改动内容)/iu.test(text)) initial.push("git_diff");
     }
@@ -146,7 +166,7 @@ function compactProfile(options: ToolProfileOptions) {
     ordinary = [];
     let coreRemaining = CORE_WORKBENCH_BUDGET;
     let deferredRemaining = DEFERRED_AUTO_BUDGET;
-    for (const name of new Set(initial)) {
+    for (const name of new Set([...explicit, ...workbench, ...initial])) {
       if (!permitted(name) || essentials.includes(name) || (delegated && coordination.includes(name))) continue;
       const entry = indexed.get(name)!;
       const isCore = CORE_WORKBENCH_TOOLS.has(name);
@@ -181,6 +201,7 @@ function compactProfile(options: ToolProfileOptions) {
     }).strict().refine(v => Object.values(v).filter(x => x !== undefined).length === 1);
     return tool({
       description: "仅切换下步工具，不执行。三选一：profile 组（none 清除）、name 精确名、query 关键词检索。仍须审批。"
+        + (groups().includes("browser") ? "需要查证实时信息、阅读网页或预览本地站点时选 browser。" : "")
         + (groups().includes("computer") ? "电脑操作选 computer，可加载全部获准的应用、截屏和键鼠工具。" : ""),
       parameters,
       execute: async (args) => {
@@ -214,7 +235,8 @@ function compactProfile(options: ToolProfileOptions) {
   return {
     snapshot: (): ToolCatalog => {
       const pinned = [...essentials, ...(joined ? ["agent_waitTasks"] : delegated ? coordination : [])];
-      const names = new Set([...pinned, ...ordinary, ...active].filter(permitted));
+      const ordered = lookup ? [...ordinary, ...pinned, ...active] : [...pinned, ...ordinary, ...active];
+      const names = new Set(ordered.filter(permitted));
       const tools = Object.fromEntries([...names].map(name => [name, indexed.get(name)!]));
       if ([...indexed.keys()].some(name => permitted(name) && !pinned.includes(name))) tools[SELECT_TOOL_PROFILE] = selector();
       return tools;
@@ -270,6 +292,13 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): {
   const prohibited = new Set<Profile>();
   const applyRestrictions = (user: string) => {
     const { noWrite, noTerminal } = taskToolRestrictions(user);
+    const web = browserRequest(user);
+    if (web.blocked) prohibited.add("browser");
+    const browser = authorized.get("browser");
+    if (browser && (web.background || web.noSearch)) {
+      authorized.set("browser", browser.filter(([name]) =>
+        !(web.background && name === "browser_open" || web.noSearch && name === "browser_search")));
+    }
     if (noWrite) prohibited.add("edit");
     if (noTerminal) { prohibited.add("terminal"); prohibited.add("computer"); }
   };
@@ -280,11 +309,13 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): {
     const instruction = [cleanUser, cleanDirective].filter(Boolean).join("\n");
     // Planning can specify tools but cannot override an explicit user read-only
     // constraint. Actual authority is enforced inside the original host tools.
-    const diagnosis = analyzeConstraints(user).diagnosisOnly;
+    const { diagnosisOnly: diagnosis, browser: web } = analyzeConstraints(user);
     if (authorized.has("edit") && !diagnosis && (edit || WRITE.test(instruction))) requested.add("edit");
     if (authorized.has("terminal") && !diagnosis && (edit || verify || RUN.test(instruction))) requested.add("terminal");
     if (authorized.has("computer") && isComputerRequest(instruction)) requested.add("computer");
-    if (authorized.has("browser") && BROWSE.test(instruction)) requested.add("browser");
+    const browser = web.intent === "none" ? browserRequest(cleanDirective) : web;
+    if (authorized.has("browser") && browser.intent !== "none" && (browser.intent !== "auto" || browser.lookup) &&
+        !compactGroups.browser.some(name => exactMention(cleanUser, name))) requested.add("browser");
     if (authorized.has("agents") && DELEGATE.test(instruction)) requested.add("agents");
   }
   activateImplied(userRequest, nodeInstruction, options.edit, options.verify);
@@ -306,7 +337,7 @@ export function createOrdinaryToolProfile(options: ToolProfileOptions): {
   });
   const selector = optionalIds.length === 0 ? undefined : tool({
     description: "按需调整下一步的工具组，不执行操作。每次只选一个：" + optionalIds.map(id =>
-      ({ edit: "edit=文件编辑", terminal: "terminal=命令与后台任务", browser: "browser=网页", computer: "computer=电脑操控", agents: "agents=任务协作" })[id]
+      ({ edit: "edit=文件编辑", terminal: "terminal=命令与后台任务", browser: "browser=网页", memory: "memory=长期记忆", computer: "computer=电脑操控", agents: "agents=任务协作" })[id]
     ).join("，") + "；不再需要时传 none。",
     parameters: z.object({ profile: z.enum(["none", ...optionalIds]) }).strict(),
     execute: async ({ profile }) => {

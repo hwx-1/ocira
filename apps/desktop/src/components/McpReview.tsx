@@ -1,8 +1,11 @@
 import React, { useEffect, useId, useState } from "react";
-import { ShieldAlert } from "lucide-react";
+import { ExternalLink, Loader2, ShieldAlert, X } from "lucide-react";
+import { openExternal } from "../lib/cloud-client";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { computerFailureHint } from "../lib/computer-preview";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { useI18n } from "../lib/i18n";
+import { McpBrandIcon } from "./McpIcon";
 import { openSettings } from "./settings/settings-open-event";
 
 interface Review {
@@ -11,6 +14,7 @@ interface Review {
   label: string;
   summary: string;
   detail: string;
+  service?: string;
 }
 
 function Request({ item, clear }: { item: Review; clear: () => void }) {
@@ -54,9 +58,14 @@ function Request({ item, clear }: { item: Review; clear: () => void }) {
         <ShieldAlert size={18} className="shrink-0 text-amber" />
         {heading}
       </h2>
-      <div className="break-all text-[13px]">
-        <div className="mb-1 text-fg-muted">{item.label}</div>
-        {item.summary}
+      <div className="flex items-start gap-3 break-all text-[13px]">
+        {(item.kind === "mcp" || item.kind === "grant") && (
+          <McpBrandIcon id={item.service} name={item.service || item.summary} url={item.detail} size={36} />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="mb-1 text-fg-muted">{item.label}</div>
+          {item.summary}
+        </div>
       </div>
       <pre className="m-0 max-h-[40vh] shrink-0 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-subtle p-3 font-code text-xs">{item.detail}</pre>
       <p className="m-0 text-xs leading-relaxed text-fg-muted">{note}</p>
@@ -78,31 +87,93 @@ function Request({ item, clear }: { item: Review; clear: () => void }) {
 
 /** Parallel group members can each ask for a different approval. */
 export function McpReview() {
+  const { lang } = useI18n();
+  const en = lang === "en";
   const [queue, setQueue] = useState<Review[]>([]);
   const [status, setStatus] = useState("");
+  const [oauthWait, setOauthWait] = useState<{ serverName: string; url: string; endpoint: string } | null>(null);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
     const off = daemonRpc.onEvent(e => {
-      if (["mcp.review", "computer.review", "mcp.grant", "mcp.settings"].includes(String(e.type)) && typeof e.approvalId === "string") {
+      if (e.type === "mcp.oauth.open" && typeof e.url === "string" && e.url) {
+        const next = {
+          serverName: String(e.serverName || "MCP"),
+          url: e.url,
+          endpoint: String(e.endpoint || "")
+        };
+        setOauthWait(next);
+        void openExternal(next.url).catch(() => undefined);
+      } else if (e.type === "mcp.oauth.closed") {
+        setOauthWait(prev => (!prev || !e.endpoint || prev.endpoint === e.endpoint ? null : prev));
+      } else if (["mcp.review", "computer.review", "mcp.grant", "mcp.settings"].includes(String(e.type)) && typeof e.approvalId === "string") {
         const kind = e.type === "computer.review" ? "computer" : e.type === "mcp.grant" ? "grant" : e.type === "mcp.settings" ? "settings" : "mcp";
-        const item: Review = { kind, approvalId: e.approvalId, label: String(e.label), summary: String(e.summary), detail: String(e.detail) };
+        const item: Review = {
+          kind,
+          approvalId: e.approvalId,
+          label: String(e.label),
+          summary: String(e.summary),
+          detail: String(e.detail),
+          service: typeof e.service === "string" ? e.service : undefined
+        };
         setQueue(items => items.some(row => row.approvalId === item.approvalId) ? items : [...items, item]);
       } else if (["mcp.review.closed", "computer.review.closed", "mcp.grant.closed"].includes(String(e.type))) {
         setQueue(items => items.filter(row => row.approvalId !== e.approvalId));
       } else if (e.type === "mcp.progress" || e.type === "computer.progress") {
         clearTimeout(timer);
         const marker = e.phase === "started" ? "…" : e.phase === "completed" ? "✓" : "×";
-        setStatus([e.label, e.serverName, e.toolName, marker].filter(Boolean).join(" · "));
-        timer = setTimeout(() => setStatus(""), e.phase === "started" ? 60_000 : 3000);
+        const hint = e.type === "computer.progress" && e.phase === "failed" ? computerFailureHint(e.failureCode) : undefined;
+        setStatus([e.label, e.serverName, e.toolName, marker, hint].filter(Boolean).join(" · "));
+        timer = setTimeout(() => setStatus(""), e.phase === "started" ? 60_000 : hint ? 8000 : 3000);
       }
     });
     const unsubscribe = daemonRpc.onState(state => {
-      if (state !== "open") { setQueue([]); setStatus(""); }
+      if (state !== "open") { setQueue([]); setStatus(""); setOauthWait(null); }
     });
     return () => { off(); unsubscribe(); clearTimeout(timer); };
   }, []);
   const current = queue[0];
-  if (!current) return status ? <div className="pointer-events-none fixed bottom-6 left-1/2 z-50 max-w-lg -translate-x-1/2 truncate rounded-lg bg-surface px-4 py-2 text-xs shadow-md" role="status">{status}</div> : null;
-  return <Request key={current.approvalId} item={current} clear={() =>
-    setQueue(items => items.filter(row => row.approvalId !== current.approvalId))} />;
+  return <>
+    {current && <Request key={current.approvalId} item={current} clear={() =>
+      setQueue(items => items.filter(row => row.approvalId !== current.approvalId))} />}
+    {oauthWait && (
+      <div
+        role="status"
+        className="oc-dialog-surface fixed bottom-6 left-1/2 z-[115] flex w-[min(480px,92vw)] -translate-x-1/2 items-center gap-3 px-4 py-3 text-xs"
+      >
+        <McpBrandIcon name={oauthWait.serverName} url={oauthWait.endpoint} size={32} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 font-medium text-fg">
+            <Loader2 size={12} className="shrink-0 animate-spin" />
+            <span className="truncate">
+              {en ? `Waiting for ${oauthWait.serverName} sign-in in browser…` : `正在等待 ${oauthWait.serverName} 浏览器授权登录…`}
+            </span>
+          </div>
+          <div className="mt-0.5 text-[11px] text-fg-muted">
+            {en ? "Complete authorization in your browser to return automatically." : "在弹出的浏览器页面确认授权后将自动返回 Ocira。"}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="oc-button oc-button--subtle oc-button--compact shrink-0"
+          onClick={() => void openExternal(oauthWait.url)}
+        >
+          <ExternalLink size={12} />
+          {en ? "Re-open" : "重新打开"}
+        </button>
+        <button
+          type="button"
+          className="oc-button oc-button--icon"
+          aria-label={en ? "Dismiss" : "关闭提示"}
+          onClick={() => setOauthWait(null)}
+        >
+          <X size={14} />
+        </button>
+      </div>
+    )}
+    {!current && !oauthWait && status && (
+      <div className="pointer-events-none fixed bottom-6 left-1/2 z-50 max-w-lg -translate-x-1/2 break-words rounded-lg bg-surface px-4 py-2 text-xs shadow-md" role="status">
+        {status}
+      </div>
+    )}
+  </>;
 }

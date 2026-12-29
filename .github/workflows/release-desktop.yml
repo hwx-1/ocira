@@ -83,16 +83,30 @@ jobs:
           SIDECAR_TARGET: ${{ matrix.target }}
         run: pnpm build:sidecar
 
-      # With no Apple identity, Tauri still seals the entire .app before creating either artifact.
-      - name: Build installer and signed updater
-        if: runner.os != 'macOS' || vars.APPLE_SIGNING_IDENTITY == ''
+      - name: Build Windows installer and signed updater
+        if: runner.os == 'Windows'
         working-directory: apps/desktop
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: pnpm exec tauri build ${{ matrix.args }}
 
-      - name: Build, sign and notarize with Apple Developer ID
+      # No signing secrets while compiling dependencies, frontend or Rust code.
+      - name: Compile macOS desktop
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: pnpm exec tauri build --no-bundle ${{ matrix.args }}
+
+      - name: Sign macOS app and sidecars with the persistent release identity
+        if: runner.os == 'macOS' && vars.APPLE_SIGNING_IDENTITY == ''
+        env:
+          OCIRA_MACOS_SIGNING_P12: ${{ secrets.OCIRA_MACOS_SIGNING_P12 }}
+          OCIRA_MACOS_SIGNING_PASSWORD: ${{ secrets.OCIRA_MACOS_SIGNING_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: node scripts/desktop-macos-signing.mjs ${{ matrix.target }}
+
+      - name: Sign and notarize with Apple Developer ID
         if: runner.os == 'macOS' && vars.APPLE_SIGNING_IDENTITY != ''
         working-directory: apps/desktop
         env:
@@ -108,11 +122,11 @@ jobs:
           for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
             if [[ -z "${!key}" ]]; then echo "::error::Missing $key for Developer ID release"; exit 1; fi
           done
-          pnpm exec tauri build ${{ matrix.args }}
+          pnpm exec tauri bundle ${{ matrix.args }}
 
       - name: Verify macOS app, engine and updater against the mounted DMG
         if: runner.os == 'macOS'
-        run: node scripts/diagnostics/desktop-macos.mjs ${{ matrix.target }} ${{ vars.APPLE_SIGNING_IDENTITY != '' && '--developer-id' || '' }}
+        run: node scripts/diagnostics/desktop-macos.mjs ${{ matrix.target }} ${{ vars.APPLE_SIGNING_IDENTITY != '' && '--developer-id' || '--fixed-identity' }}
 
       - name: Exercise installed Windows app, sidecar and crash recovery
         if: runner.os == 'Windows'

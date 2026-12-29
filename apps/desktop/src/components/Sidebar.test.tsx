@@ -3,6 +3,7 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { TaskSummary } from "../lib/workspace-types";
 import { ProjectRemoveDialog } from "./ProjectRemoveDialog";
+import { searchHistory, standaloneConversations } from "./SidebarHistory";
 import { Sidebar } from "./Sidebar";
 
 const project = { name: "工作台", path: "/dev/ocira", createdAt: 1 };
@@ -48,12 +49,33 @@ describe("project sidebar", () => {
 
   it("separates unregistered paths from projects without dropping their task history", () => {
     const html = sidebar({ tasks: [task(1)], projects: [] });
-    expect(html).toContain("其他会话");
-    expect(html).toContain("任务-1");
+    expect(html).not.toContain("其他会话");
+    expect(html).not.toContain("任务-1");
+    expect(html).toContain('aria-label="项目历史"');
+    expect(searchHistory([task(1)], "OCIRA")).toEqual([task(1)]);
+    expect(searchHistory([task(1)], "任务-1")).toHaveLength(1);
+    expect(searchHistory([task(1)], "missing")).toHaveLength(0);
     expect(html).not.toContain("更多项目操作");
     const restored = sidebar({ tasks: [task(1)] });
     expect(restored).not.toContain("其他会话");
     expect(restored.match(/data-project-path=/g)).toHaveLength(1);
+  });
+
+  it("only includes standalone, unarchived conversations under Other chats", () => {
+    const base = { title: "普通对话", id: "1", createdAt: 1, updatedAt: 20, messageCount: 5 };
+    const sessions = [base, { ...base, id: "2", title: "文件夹聊天", projectPath: "/tmp/qa" },
+      { ...base, id: "3", title: "已归档聊天", archivedAt: 1 }, { ...base, id: "4", title: "专属聊天", botId: "bot" }];
+    const plain = { ...task(1), workspacePath: "" };
+    const tasks = [plain, task(2), { ...task(3), workspacePath: "/tmp/qa" }, { ...plain, id: "4", groupId: "g" }];
+    const props = { tasks, sessions, selectedId: null, activeSessionId: "1" };
+    expect(standaloneConversations(props).map(x => x.key)).toEqual(["chat:1", "task:1"]);
+    const html = sidebar(props).split('aria-label="其他会话"')[1];
+    expect(html).toContain("普通对话");
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain("任务-1");
+    for (const excluded of ["任务-2", "任务-3", "文件夹聊天", "已归档聊天", "专属聊天", "data-project-path", "oc-project-folder"]) {
+      expect(html).not.toContain(excluded);
+    }
   });
 
   it("uses a closed drawer by default and preserves direct links in the narrow icon rail", () => {
@@ -67,7 +89,7 @@ describe("project sidebar", () => {
     }
   });
 
-  it("surfaces pending approvals in the V2 sidebar inbox when approvals exist", () => {
+  it("keeps pending approvals inside their project thread without leaking the command into navigation", () => {
     const html = sidebar({
       tasks: [task(1, "running")],
       approvals: [{
@@ -78,8 +100,9 @@ describe("project sidebar", () => {
         payload: { command: "pnpm install" }
       }]
     });
-    expect(html).toContain('aria-label="待人工审批"');
-    expect(html).toContain("pnpm install");
+    expect(html).not.toMatch(/oc-approval-inbox|待人工审批|pnpm install/);
+    expect(html).toMatch(/oc-project-select[^>]*>.*任务-1.*data-state="approval">待审批/);
+    expect(html.match(/data-state="approval"/g)).toHaveLength(1);
   });
 });
 

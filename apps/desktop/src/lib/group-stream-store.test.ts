@@ -1,3 +1,4 @@
+import type { GroupPlanSnapshot } from "@myagent/protocol-sdk";
 import { expect, it } from "vitest";
 import { createGroupStreamStore } from "./group-stream-store";
 import { applyGroupChatStreamBatch, applyGroupTaskStreamBatch, queueGroupChatStream, queueGroupTaskStream,
@@ -87,4 +88,32 @@ it("isolates messages and live streams across multiple threads of the same group
   store.forget("gth_2");
   expect(store.getState().messages.gth_2).toBeUndefined();
   expect(store.getState().messages.gth_1).toHaveLength(1);
+});
+
+it("keeps the current plan when history is truncated, stale or from another thread", () => {
+  const store = createGroupStreamStore();
+  const plan: GroupPlanSnapshot = { groupId: "g", threadId: "topic", sourceId: 42, version: 4, state: "paused",
+    reviewCount: 1, continuation: "repair" };
+  const saved = () => store.getState().plans.topic;
+  store.accept("topic", [], { groupId: "g", plan });
+  expect(saved()).toEqual(plan);
+  const latest: GroupPlanSnapshot = { ...plan, version: 5, state: "executing", continuation: undefined };
+  const notice: GroupMessageView = { id: 212, sender: "system", botId: null, groupId: "g", threadId: "topic",
+    content: "开始", taskId: null, kind: "text", meta: { planSnapshot: latest, sourceMessageId: 42 }, createdAt: 123 };
+  const observed: string[] = [];
+  store.subscribe(state => observed.push(state.plans.topic?.state + "/" + state.messages.topic?.length));
+  store.accept("topic", [notice]);
+  expect(observed).toEqual(["executing/1"]);
+  store.accept("topic", [], { groupId: "g", plan });
+  store.accept("topic", [], { groupId: "g", plan: { ...plan, version: 99, sourceId: 41 } });
+  store.accept("topic", [], { groupId: "g", plan: { ...plan, groupId: "other", version: 6 } });
+  store.accept("topic", [], { groupId: "g", plan: { ...plan, threadId: "other", version: 6 } });
+  store.accept("topic", [{ ...notice, sender: "bot", id: 213, meta: { ...notice.meta, planSnapshot: { ...plan, version: 6 } } }]);
+  expect(saved()).toBe(latest);
+  const replacement = { ...plan, sourceId: 320, version: 1 };
+  store.accept("topic", [], { groupId: "g", plan: replacement });
+  store.accept("topic", [notice]);
+  expect(saved()).toBe(replacement);
+  store.forget("topic");
+  expect(saved()).toBeUndefined();
 });

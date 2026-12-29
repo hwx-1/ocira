@@ -59,11 +59,14 @@ export class StreamContinuationCapture {
 
   private drain(unexecuted?: string): CoreMessage[] {
     const calls = [...this.calls.values()];
-    // Interrupted steps are reconstructed in call order, even for parallel completions.
-    const results = unexecuted === undefined ? [...this.results.values()] : calls.map(({ toolCallId, toolName }) =>
-      this.results.get(toolCallId) ?? {
-        type: "tool-result" as const, toolCallId, toolName, result: { isError: true, error: unexecuted }
-      });
+    // Live events follow completion order. Persist both normal and interrupted
+    // steps in request order without filling gaps on a normal completion.
+    const results = calls.flatMap(({ toolCallId, toolName }) => {
+      const result = this.results.get(toolCallId);
+      if (result) return [result];
+      if (unexecuted === undefined) return [];
+      return [{ type: "tool-result" as const, toolCallId, toolName, result: { isError: true, error: unexecuted } }];
+    });
     if (calls.length !== results.length) this.safe = false;
     const messages: CoreMessage[] = [];
     if (!this.duplicate) {

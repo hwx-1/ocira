@@ -22,6 +22,21 @@ export interface NodePackage {
 type Counters = { expanded: number; compressed: number; entries: number };
 const MiB = 1024 * 1024;
 const maxPackages = 220;
+const MAX_TARBALL_REDIRECTS = 2;
+
+/** Official tarball CDN hosts that a pinned registry redirects to via 302. */
+const TRUSTED_TARBALL_CDN_ORIGINS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "https://registry.npmmirror.com": new Set(["https://cdn.npmmirror.com"])
+};
+
+function allowedTarballOrigin(registryOriginUrl: string, targetOrigin: string): boolean {
+  return targetOrigin === registryOriginUrl || Boolean(TRUSTED_TARBALL_CDN_ORIGINS[registryOriginUrl]?.has(targetOrigin));
+}
+
+function isAllowedTarballUrl(url: URL, registryOriginUrl: string): boolean {
+  return allowedTarballOrigin(registryOriginUrl, url.origin) &&
+    !url.username && !url.password && !url.hash && !url.search;
+}
 
 export function registryOrigin(base: string) {
   const url = new URL(base);
@@ -43,12 +58,27 @@ async function inspect(archive: Buffer, limits: Counters, expected: NpmVersionMe
 }
 
 export interface RegistryOptions { base: string; signal: AbortSignal; fetchImpl?: typeof fetch; nodeVersion?: string }
-async function readPackage(url: string, opts: RegistryOptions, label: string, metadata = false) {
+async function readPackage(url: string, opts: RegistryOptions, label: string, metadata = false, expectedOrigin?: string) {
   for (let attempt = 0; ; attempt++) {
     opts.signal.throwIfAborted();
     try {
-      const response = await registryGet(url, metadata ? { accept: "application/vnd.npm.install-v1+json, application/json" } : {},
-        opts.signal, opts.fetchImpl);
+      let current = url;
+      let response: Response;
+      for (let redirects = 0; ; redirects++) {
+        response = await registryGet(current, metadata ? { accept: "application/vnd.npm.install-v1+json, application/json" } : {},
+          opts.signal, opts.fetchImpl);
+        if (!metadata && expectedOrigin && [301, 302, 303, 307, 308].includes(response.status)) {
+          const location = response.headers.get("location");
+          await response.body?.cancel();
+          if (!location || redirects >= MAX_TARBALL_REDIRECTS) throw new RangeError(`HTTP ${response.status}`);
+          let next: URL;
+          try { next = new URL(location, current); } catch { throw new RangeError(`HTTP ${response.status}`); }
+          if (!isAllowedTarballUrl(next, expectedOrigin)) throw new RangeError(`HTTP ${response.status}`);
+          current = next.href;
+          continue;
+        }
+        break;
+      }
       if (response.ok) return await readArchive(response, "npm");
       await response.body?.cancel();
       if (response.status < 500 && response.status !== 429) throw new RangeError(`HTTP ${response.status}`);
@@ -96,8 +126,8 @@ export async function installNodeTree(root: NpmVersionMetadata, directory: strin
     const { dist } = meta;
     if (!dist?.tarball || !dist.integrity || typeof dist.integrity !== "string") throw new Error("npm 安装需要强完整性摘要");
     const url = new URL(dist.tarball);
-    if (url.origin !== origin || url.username || url.password || url.hash || url.search) throw new Error("npm 下载地址不属于确认的 registry");
-    const bytes = await readPackage(url.href, opts, meta.name + "@" + meta.version);
+    if (!isAllowedTarballUrl(url, origin)) throw new Error("npm 下载地址不属于确认的 registry");
+    const bytes = await readPackage(url.href, opts, meta.name + "@" + meta.version, false, origin);
     if ((limits.compressed += bytes.length) > 80 * MiB) throw new Error("npm 依赖下载总量超限");
     verify(bytes, dist);
     const archive = await inspect(bytes, limits, meta);

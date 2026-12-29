@@ -1,3 +1,4 @@
+import { ChoiceCheck } from "../../Controls";
 import React, { useRef, useState } from "react";
 import { Archive, Download, Upload } from "lucide-react";
 import type { ChatSessionInfo, EngineSettingsOverrides, ProjectInfo, TaskSummary } from "@myagent/protocol-sdk";
@@ -181,12 +182,7 @@ export function ImportSection() {
             </pre>
           )}
           <label className="flex items-center gap-2 text-xs text-fg">
-            <input
-              type="checkbox"
-              checked={reviewed}
-              disabled={busy === "import"}
-              onChange={(event) => setReviewed(event.currentTarget.checked)}
-            />
+            <ChoiceCheck checked={reviewed} disabled={busy === "import"} onChange={setReviewed} />
             {t("import.confirmReviewed")}
           </label>
         </SettingsConfirmDialog>

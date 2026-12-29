@@ -46,14 +46,28 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       : undefined;
     node.canWriteWorkspace = controls.canWriteWorkspace;
     const execute: NonNullable<DagEngineHooks["runAgentLoop"]> = host.hooks.runAgentLoop ?? (input => executeAgentLoop(input, host.services.models));
+    const control = run.edits?.control;
     // All attempts share the original ceiling, including plugin hooks and verification retries.
     const runAttempt = (prompt: string, history?: typeof structuredHistory) => execute({
       taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt,
+      beforeStep: control && (kind => control.boundary(abortSignal, kind === "tool" ? undefined : node.id)),
       advisoryReasoningEffort: run.turn.analysis?.recommendedEffort,
       get allowWrite() { return controls.cliWritable(); },
       readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
       systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: controls.getStepTools(),
-      getStepTools: controls.getStepTools, onSteering: controls.onSteering,
+      getStepTools: controls.getStepTools,
+      onSteering(updates) {
+        if (run.edits) run.turn.policy.restrict(updates);
+        controls.onSteering(updates);
+      },
+      revision: run.edits && {
+        pending: () => run.edits?.current(node)?.state === "queued",
+        take() {
+          const instruction = run.edits?.take(node);
+          if (instruction) controls.onSteering([instruction]);
+          return instruction;
+        }
+      },
       expectation: {
         workspaceWrite: controls.canWriteWorkspace && (run.turn.intent === "edit" || run.turn.intent === "resume_edit")
           && !node.isVerificationStep && !node.clarification,
@@ -144,7 +158,9 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         emitNodeStatus(host, taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}。\n`);
         // Only observed check failures, not unsupported/stale prose or absent
         // results, can trigger a fix and re-verification.
-        if (verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) spawnAutoFixLoop(host, taskId, node, finalText, nodeMap);
+        if (verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) {
+          spawnAutoFixLoop(host, taskId, node, finalText, nodeMap, run.edits);
+        }
         return;
       }
       if (verdict.passed && !node.requestedUserInput) node.verification = verdict.evidence;
@@ -176,16 +192,20 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     }
     const detail = String(err);
     if (isTransientModelLinkError(detail)) {
+      const retryHint = run.edits?.control && !run.edits.control.state.closed
+        ? "请检查连接，然后在执行视图中查看重试选项。"
+        : "请检查连接，恢复后再继续。";
       // 网络/上游波动不是本任务的代码问题：明确告知用户可以直接续跑，避免误以为任务坏了
       emitNodeStatus(host,
         taskId,
         node,
-        `\n⚠️ [模型通道连接中断 ${node.id}] ${detail}\n💡 这是网络或上游模型服务的瞬时波动（不是代码问题），直接发送「继续」即可从当前进度续跑。\n`
+        `\n⚠️ [模型通道连接中断 ${node.id}] ${detail}\n${retryHint}\n`
       );
     } else {
       emitNodeStatus(host, taskId, node, `\n❌ [节点执行异常 ${node.id}] ${detail}\n`);
     }
   } finally {
+    run.edits?.close(node);
     if (node.status === "failed" || node.requestedUserInput) {
       swarm?.closePublisher(node.id, node.requestedUserInput ? "等待用户确认，未完成的子任务已停止" : "主节点未完成，停止未完成的子任务");
     }

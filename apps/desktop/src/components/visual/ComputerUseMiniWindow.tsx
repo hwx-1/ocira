@@ -1,6 +1,6 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Check, ChevronDown, CircleAlert, Eye, EyeOff, Loader2, Maximize2, Minimize2, Minus,
+  Check, ChevronDown, CircleAlert, Eye, EyeOff, Loader2, Maximize2, Minimize2,
   Monitor, ShieldAlert, Square, X
 } from "lucide-react";
 import {
@@ -8,6 +8,7 @@ import {
   taskLive, unfinished, type ComputerTask
 } from "../../lib/computer-preview";
 import type { ApprovalItem, ComputerActionEntry, TaskDetail } from "../../lib/workspace-types";
+import { SettingsConfirmDialog } from "../settings/SettingsConfirmDialog";
 import "./computer-preview.css";
 
 export { formatActionLabel, formatAppLabel } from "../../lib/computer-preview";
@@ -45,12 +46,18 @@ function locationLabel({ x, y, toX, toY, direction, amount }: ApprovalItem["payl
 /** 审批作为独立事实展示。不会因为某次点击与当前工具同名，就把另一条请求当作已批准。 */
 export function ComputerApproval({ item }: { item: ApprovalItem }) {
   const context = useContext(ComputerUseContext);
-  const [reviewing, setReviewing] = useState(false);
+  const reviewId = useId();
+  const [reviewed, setReviewed] = useState<ApprovalItem>();
   const [error, setError] = useState(false);
   const { taskId, approvalId, actionType } = item;
   const pending = context?.approvals.find(a => a.approvalId === approvalId && a.taskId === taskId && a.actionType === actionType);
   const payload = pending?.payload ?? item.payload;
   const busy = context?.busy[approvalId];
+  // A changed request must be reviewed again, even if an id is reused.
+  const reviewing = !!pending && reviewed?.approvalId === pending.approvalId &&
+    reviewed.taskId === pending.taskId && reviewed.actionType === pending.actionType &&
+    (reviewed.payload === pending.payload || JSON.stringify(reviewed.payload) === JSON.stringify(pending.payload));
+  const remote = isRemoteApproval(pending ?? item);
   const session = actionType === "computer.session";
   const payloadValid = session ? (payload.mode === "view" || payload.mode === "control") &&
     Number.isInteger(payload.durationMinutes) && Number(payload.durationMinutes) > 0 :
@@ -71,43 +78,55 @@ export function ComputerApproval({ item }: { item: ApprovalItem }) {
     } catch { setError(true); }
     finally { decided.current = false; }
   };
+  const available = pending && context?.connected && (remote || !context.details[taskId]?.finished);
+  const title = formatActionLabel(actionType);
+  const app = payload.frontApp || (session ? "本机屏幕" : "未提供目标应用");
+  const command = payload.command?.trim();
+  const commandIsLabel = actionType === "computer.apps" && command === "查看授权应用及运行状态";
   return (
-    <div className="min-w-0 break-words text-xs leading-5" data-computer-approval>
-      <div className="flex items-center gap-1.5 font-medium text-amber">
-        <ShieldAlert size={14} aria-hidden />
-        {isRemoteApproval(item) ? "远程设备" : "Agent"} · {formatActionLabel(actionType)}
+    <div className="oc-computer-request" data-computer-approval data-remote={remote} data-reviewing={reviewing}>
+      <div className="oc-computer-title">
+        <ShieldAlert size={16} aria-hidden />
+        <strong>{remote ? "远程设备" : "Agent"} 请求{commandIsLabel ? command : title}</strong>
       </div>
-      <p className="m-0 break-all text-fg-muted">{payload.frontApp || "未提供目标应用"}{locationLabel(payload)}</p>
-      {session && payloadValid && <p className="m-0 text-red">
-        {payload.mode === "view" ? "仅观看屏幕" : "观看并控制屏幕"} · {payload.durationMinutes} 分钟
-      </p>}
-      {pending && context?.connected && (isRemoteApproval(pending) || !context.details[taskId]?.finished) ? (
-        <>
-          {reviewing && <div className="my-1 max-h-40 overflow-auto rounded-lg bg-subtle p-2 whitespace-pre-wrap break-all">
-            {payload.reason && <div>原因：{payload.reason}</div>}
-            {actionType === "computer.click" && <div>{payload.button === "right" ? "右键" : payload.button === "middle" ? "中键" : "左键"}{payload.clicks === 3 ? "三击" : payload.clicks === 2 ? "双击" : "单击"}</div>}
-            {typeof payload.text === "string" && <div>将输入：{payload.text}</div>}
-            {typeof payload.keys === "string" && <div>按键：{payload.keys}</div>}
-            {payload.command && <div>操作：{payload.command}</div>}
-            {!payloadValid ? "缺少授权范围或操作内容，无法允许。" : session ?
-              "授权期间可连续访问，无需逐次确认。" : "仅允许本次操作。Ocira 可切回已批准的应用，快照可能包含敏感信息。"}
-          </div>}
-          <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            <button type="button" className={smallButton} disabled={!!busy} onClick={() => void submit(false)}>
-              {busy === "reject" && <Loader2 size={12} className="animate-spin" />} 拒绝
-            </button>
-            <button type="button" className={smallButton} aria-expanded={reviewing} disabled={!!busy}
-              onClick={() => setReviewing(!reviewing)}>{reviewing ? "隐藏详情" : "查看申请"}</button>
-            {reviewing && <button type="button" disabled={!!busy || !payloadValid}
-              className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs text-accent-contrast disabled:opacity-50"
-              onClick={() => void submit(true)}>
-              {busy === "approve" && <Loader2 size={12} className="animate-spin" />}
-              {session ? "授权此会话" : "允许一次"}
-            </button>}
+      <div className="oc-computer-target">
+        <span>{app}{locationLabel(payload)}</span>
+        {session && payloadValid && <strong className="text-red">
+          {payload.mode === "view" ? "仅观看屏幕" : "观看并控制屏幕"} · {payload.durationMinutes} 分钟
+        </strong>}
+        {!session && <span className="shrink-0">仅限一次</span>}
+      </div>
+      {available ? <>
+        {reviewing && <div id={reviewId} className="oc-computer-review">
+          <div className="oc-computer-content">
+            {payload.reason && <p>{payload.reason}</p>}
+            {actionType === "computer.click" && <p>{payload.button === "right" ? "右键" : payload.button === "middle" ? "中键" : "左键"}{payload.clicks === 3 ? "三击" : payload.clicks === 2 ? "双击" : "单击"}</p>}
+            {actionType === "computer.wait" && payloadValid && <p>等待 {payload.ms} 毫秒</p>}
+            {typeof payload.text === "string" && <div>将输入<pre dir="auto">{payload.text}</pre></div>}
+            {typeof payload.keys === "string" && <div>按键<pre dir="auto">{payload.keys}</pre></div>}
+            {command && !commandIsLabel && command !== title && <div>操作<pre dir="auto">{payload.command}</pre></div>}
           </div>
-          {error && <div role="alert" className="text-red">审批未提交，请检查连接后重试。</div>}
-        </>
-      ) : <span className="text-fg-muted">{context?.connected ? "当前无待处理请求" : "连接已断开，审批不可用"}</span>}
+          <p className={payloadValid ? "oc-computer-note" : "text-red"}>{!payloadValid
+            ? "缺少授权范围或操作内容，无法允许。"
+            : session ? "授权期间可连续访问，无需逐次确认。" : "可切回已授权的应用。快照可能包含敏感信息。"}</p>
+        </div>}
+        <div className="oc-computer-actions">
+          <button type="button" className="oc-button oc-button--compact" disabled={!!busy} onClick={() => void submit(false)}>
+            {busy === "reject" && <Loader2 size={13} className="animate-spin" />}拒绝
+          </button>
+          <button type="button" className={`oc-button oc-button--compact oc-computer-review-toggle ${reviewing ? "" : "oc-button--primary"}`}
+            aria-expanded={reviewing} aria-controls={reviewing ? reviewId : undefined} disabled={!!busy}
+            onClick={() => setReviewed(reviewing ? undefined : pending)}>
+            {reviewing ? <>收起详情<ChevronDown size={12} className="rotate-180" /></> : "查看申请"}
+          </button>
+          {reviewing && <button type="button" disabled={!!busy || !payloadValid}
+            className="oc-button oc-button--compact oc-button--primary" onClick={() => void submit(true)}>
+            {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} aria-hidden />}
+            {session ? "授权此会话" : "允许一次"}
+          </button>}
+        </div>
+        {error && <div role="alert" className="text-red">审批未提交，请检查连接后重试。</div>}
+      </> : <span className="text-fg-muted">{context?.connected ? "当前无待处理请求" : "连接已断开，审批不可用"}</span>}
     </div>
   );
 }
@@ -152,6 +171,7 @@ function Step({ action, live, connected }: { action: ComputerActionEntry; live: 
       <span className="shrink-0 text-fg-muted">{actionStatus(action, live, connected)}</span>
       <time className="shrink-0 tabular-nums text-fg-faint">{clock(action.timestamp)}</time>
     </div>
+    {action.failureHint && <p className="m-0 mt-0.5 pl-5 text-xs leading-relaxed text-fg-muted">{action.failureHint}</p>}
     {action.screenshotDataUrl && <Snapshot key={action.actionId + ":" + action.capturedAt} action={action} />}
   </div>;
 }
@@ -203,21 +223,25 @@ export function ComputerUseRecap({ task, round, detail }: { task: ComputerTask; 
 function StopTask({ taskId, context }: { taskId: string; context: ComputerUseState }) {
   const [state, setState] = useState<"idle" | "confirm" | "sending" | "waiting" | "failed">("idle");
   const stop = async () => {
-    if (!context.connected || state !== "confirm") return;
+    if (!context.connected || (state !== "confirm" && state !== "failed")) return;
     setState("sending");
     try { setState((await context.cancel(taskId)).cancelled ? "waiting" : "failed"); }
     catch { setState("failed"); }
   };
-  return <div className="flex flex-wrap items-center gap-1 text-xs text-fg-muted">
-    {state === "confirm" ? <>
-      <span>将停止整个任务，无法撤销已执行的操作。</span>
-      <button type="button" className={smallButton} onClick={() => setState("idle")}>返回</button>
-      <button type="button" className={smallButton} onClick={() => void stop()}>确认停止</button>
-    </> : state === "sending" || state === "waiting" ? <span role="status">已请求停止，等待任务结束</span> : <>
-      <button type="button" className={smallButton} onClick={() => setState("confirm")}><Square size={11} />停止整个任务</button>
+  const busy = state === "sending" || state === "waiting";
+  return <>
+    <button type="button" className={iconButton + " oc-computer-stop"} disabled={busy} aria-label="停止整个任务"
+      title={busy ? "已请求停止，等待任务结束" : "停止整个任务"} onClick={() => setState("confirm")}>
+      {busy ? <Loader2 size={13} className="animate-spin" /> : <Square size={12} />}
+    </button>
+    <SettingsConfirmDialog open={state === "confirm" || state === "sending" || state === "failed"}
+      title="停止整个任务？" tone="danger" confirmLabel="确认停止" cancelLabel="返回" busy={busy}
+      description="将停止整个任务，无法撤销已执行的操作。"
+      onCancel={() => setState("idle")} onConfirm={() => void stop()}>
       {state === "failed" && <span role="alert" className="text-red">停止失败，请重试</span>}
-    </>}
-  </div>;
+    </SettingsConfirmDialog>
+    {busy && <span role="status" className="sr-only">已请求停止，等待任务结束</span>}
+  </>;
 }
 
 /** 只测量所属对话，不使用视口宽度猜测分屏大小。为最新一条消息保留真实的小窗高度。 */
@@ -266,10 +290,13 @@ function useConversationInset(visible: boolean) {
 
 type Mode = "minimized" | "normal" | "expanded";
 
-export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: ComputerTask[]; openNonce?: number }) {
+export function ComputerUseMiniWindow({ tasks, openNonce = 0, inlineApprovals }: {
+  tasks: ComputerTask[]; openNonce?: number; inlineApprovals?: ReadonlySet<string>;
+}) {
   const context = useContext(ComputerUseContext);
   const [mode, setMode] = useState<Mode>("normal");
   const [reviewId, setReviewId] = useState<string>();
+  const [openedApproval, setOpenedApproval] = useState<string>();
   const [closedId, setClosedId] = useState<string>();
   const [lastActive, setLastActive] = useState<{ taskId: string; actionId: string }>();
   const seenNonce = useRef(openNonce);
@@ -281,16 +308,17 @@ export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: Compute
   const task = tasks.find(t => t.id === taskId);
   const detail = taskId ? context?.details[taskId] : undefined;
   const history = taskId ? actionsFor(taskId, detail) : [];
-  const identifier = taskId && JSON.stringify([taskId, current?.actionId ?? request?.approvalId ?? lastActive?.actionId]);
+  const identifier = taskId && JSON.stringify([taskId, request?.approvalId ?? current?.actionId ?? lastActive?.actionId]);
   const reach = tasks[0]?.id;
   useEffect(() => {
     if (openNonce === seenNonce.current) return;
     seenNonce.current = openNonce;
     setReviewId(reach);
+    setOpenedApproval(request?.approvalId);
     setLastActive(undefined);
     setMode("normal");
     setClosedId(undefined);
-  }, [openNonce, reach]);
+  }, [openNonce, reach, request?.approvalId]);
   // 只短暂停留本窗口亲眼观察到的结果，不因历史回放自动弹窗。
   useEffect(() => {
     if (activeId) {
@@ -302,7 +330,8 @@ export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: Compute
     }
   }, [activeId, current?.taskId, current?.actionId, !activeId && !!lastActive]);
   const action = current ?? (lastActive ? history.find(a => a.actionId === lastActive.actionId) : history[history.length - 1]);
-  const visible = Boolean(context?.connected && task && taskId && (activeId || history.length) &&
+  const reviewingInline = request && inlineApprovals?.has(request.approvalId) && openedApproval !== request.approvalId;
+  const visible = Boolean(!reviewingInline && context?.connected && task && taskId && (activeId || history.length) &&
     (!identifier || closedId !== identifier) && (request || action));
   const card = useConversationInset(visible);
   if (!visible || !context || !task || !taskId) return null;
@@ -313,7 +342,7 @@ export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: Compute
   return (
     <aside ref={card} data-computer-preview data-mode={mode} className="oc-computer-window" aria-label="电脑操作预览"
       onKeyDown={event => {
-        if (event.key !== "Escape") return;
+        if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
         event.stopPropagation();
         if (expanded) setMode("normal");
         else if (minimized) close();
@@ -323,16 +352,17 @@ export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: Compute
         <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-xs text-fg hover:bg-hover"
           aria-expanded={!minimized} aria-label={minimized ? "恢复电脑操作预览" : "收起电脑操作预览"}
           onClick={() => setMode(minimized ? "normal" : "minimized")}>
-          <Monitor size={15} className="shrink-0" />
-          <span className="min-w-0 truncate font-medium">{task.label || "电脑操作"}</span>
-          <span className="shrink-0 text-fg-muted" role="status">{status}</span>
+          <Monitor size={14} className="shrink-0 text-fg-muted" />
+          <span className="min-w-0 truncate font-medium" title={task.label}>{task.label || "电脑操作"}</span>
+          <span className={request ? "shrink-0 text-amber" : "shrink-0 text-fg-muted"} role="status">{status}</span>
           {pending.length > 1 && <span className="text-amber">{pending.length}</span>}
+          <ChevronDown size={12} className={minimized ? "rotate-180" : "text-fg-faint"} aria-hidden />
         </button>
         {!minimized && <>
           <IconButton label={expanded ? "还原预览" : "放大预览"} onClick={() => setMode(expanded ? "normal" : "expanded")}>
             {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </IconButton>
-          <IconButton label="最小化" onClick={() => setMode("minimized")}><Minus size={14} /></IconButton>
+          {activeId && <StopTask key={taskId + ":" + (detail?.computerRound ?? 1)} taskId={taskId} context={context} />}
         </>}
         <IconButton label="关闭预览，不停止任务" onClick={close}><X size={14} /></IconButton>
       </header>
@@ -340,7 +370,6 @@ export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: Compute
         {request ? <ComputerApproval key={request.approvalId} item={request} /> :
           action && <Step key={action.actionId} action={action} live={!!activeId} connected={context.connected} />}
         {expanded && history.length > 0 && <ComputerUseRecap key={taskId} task={task} />}
-        {activeId && <StopTask key={taskId + ":" + (detail?.computerRound ?? 1)} taskId={taskId} context={context} />}
       </div>}
     </aside>
   );

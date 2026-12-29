@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, Globe, KeyRound, Loader2, Mail, Smartphone, X } from "lucide-react";
 import { CLOUD_ERRORS, type CloudSession } from "@myagent/protocol-sdk";
@@ -382,22 +383,13 @@ export function LoginPage({
                 </div>
               ) : (
                 <div className="flex w-full gap-2">
-                  <select
-                    aria-label="国家或地区区号"
-                    value={countryCode}
-                    disabled={isBusy}
-                    onChange={(e) => {
+                  <ChoiceField aria-label="国家或地区区号" value={countryCode} disabled={isBusy}
+                    onChange={choiceValue => {
                       setLocalError(null);
-                      setCountryCode(e.target.value);
+                      setCountryCode(choiceValue);
                     }}
-                    className="oc-field h-10 w-[88px] shrink-0 text-[12.5px] font-medium"
-                  >
-                    {COUNTRY_CODES.map((item) => (
-                      <option key={item.code} value={item.code}>
-                        {item.shortLabel}
-                      </option>
-                    ))}
-                  </select>
+                    options={COUNTRY_CODES.map(item => [item.code, item.shortLabel] as const)}
+                    className="oc-field h-10 w-[88px] shrink-0 text-[12.5px] font-medium" />
                   <div className="oc-field flex h-10 flex-1 items-center gap-2 px-3">
                     <Smartphone size={14.5} className="shrink-0 text-fg-faint" />
                     <input

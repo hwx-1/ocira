@@ -3,10 +3,13 @@ import type { RpcRequest } from "./rpc.js";
 import {
   MemoryClearPreviewSchema, MemoryClearSchema, MemoryConflictPreviewSchema,
   MemoryCreateSchema, MemoryDeleteResultSchema, MemoryDeleteSchema, MemoryGetSchema,
+  MemoryIndexStatusQuerySchema, MemoryIndexStatusSchema,
   MemoryListSchema, MemoryManagedRecordSchema, MemoryPageSchema, MemoryPolicyQuerySchema,
-  MemoryPolicyViewSchema, MemoryResolveConflictSchema, MemoryReviewResultSchema,
+  MemoryPolicyViewSchema, MemoryRebuildIndexResultSchema, MemoryRebuildIndexSchema,
+  MemoryResolveConflictSchema, MemoryReviewResultSchema,
   MemoryReviewSchema, MemorySavedSchema, MemorySearchSchema, MemorySetStatusSchema,
-  MemorySourcesResultSchema, MemorySourcesSchema, MemoryUpdateSchema
+  MemorySourcesResultSchema, MemorySourcesSchema, MemoryUpdateSchema,
+  MemoryUsageClearResultSchema, MemoryUsageClearSchema, MemoryUsageQuerySchema, MemoryUsageResultSchema
 } from "./memory.js";
 
 type Method = Extract<RpcRequest["method"], `memory.v2.${string}`>;
@@ -30,5 +33,9 @@ export const MemoryV2Contracts = {
   "memory.v2.review": { request: MemoryReviewSchema, response: MemoryReviewResultSchema },
   "memory.v2.resolveConflict": {
     request: MemoryResolveConflictSchema, response: z.union([MemoryConflictPreviewSchema, MemorySavedSchema])
-  }
+  },
+  "memory.v2.usage": { request: MemoryUsageQuerySchema, response: MemoryUsageResultSchema },
+  "memory.v2.usageClear": { request: MemoryUsageClearSchema, response: MemoryUsageClearResultSchema },
+  "memory.v2.indexStatus": { request: MemoryIndexStatusQuerySchema, response: MemoryIndexStatusSchema },
+  "memory.v2.rebuildIndex": { request: MemoryRebuildIndexSchema, response: MemoryRebuildIndexResultSchema }
 } as const satisfies Record<Method, { request: z.ZodTypeAny; response: z.ZodTypeAny }>;

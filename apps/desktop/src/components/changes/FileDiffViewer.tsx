@@ -1,3 +1,4 @@
+import { ChangeCounts, FileTypeIcon, gitTone, GIT_TEXT_CLASS } from "../../lib/file-icons";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -311,14 +312,14 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
             <span className={`shrink-0 rounded px-1.5 py-0.5 font-code text-[10px] ${status === "D" ? "bg-red-bg text-red" : status === "A" || status === "?" ? "bg-green-bg text-green" : "bg-amber-bg text-amber"}`}>
               {STATUS_LABEL[status] ?? status}
             </span>
-            <span className="truncate font-code text-[12px] text-fg" title={data?.path}>
+            {data?.path && <FileTypeIcon name={data.path} />}
+            <span className={`truncate font-code text-[12px] ${data ? GIT_TEXT_CLASS[gitTone(status)] : "text-fg"}`} title={data?.path}>
               {data?.oldPath ? <span className="text-fg-faint">{data.oldPath} → </span> : null}
               {data?.path ?? "选择一个文件"}
             </span>
             {data && (
               <span className="flex shrink-0 items-center gap-1.5 font-code text-[11px]">
-                <span className="text-green">+{data.additions}</span>
-                <span className="text-red">−{data.deletions}</span>
+                <ChangeCounts additions={data.additions} deletions={data.deletions} />
               </span>
             )}
           </div>

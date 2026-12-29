@@ -43,10 +43,12 @@ export function ApprovalCard({
         {
           backgroundColor: theme.bgSubtle,
           borderColor: pending ? theme.amberBorder : theme.border
-        }
+        },
+        theme.monochrome && { backgroundColor: "transparent", borderRadius: 0, paddingHorizontal: 0,
+          borderWidth: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.border }
       ]}
     >
-      <View style={[styles.rail, { backgroundColor: railColor }]} />
+      {!theme.monochrome && <View style={[styles.rail, { backgroundColor: railColor }]} />}
       <View style={styles.header}>
         <ShieldCheck size={17} color={railColor} strokeWidth={2} />
         <View style={styles.headerText}>

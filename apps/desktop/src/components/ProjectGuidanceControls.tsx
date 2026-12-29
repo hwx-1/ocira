@@ -5,21 +5,17 @@ import { daemonRpc } from "../lib/daemon-rpc";
 import { isMemoryMethodUnsupported } from "../lib/memory-review-rpc";
 import { Button, Note, Select } from "./settings/primitives";
 
-type Props = { projects: readonly ProjectInfo[]; connected: boolean };
+type Props = { projects: readonly ProjectInfo[]; connected: boolean; expanded?: boolean };
 
 /** No background scan of all registered folders. Read just the one the
  * owner is inspecting, on demand. Remount on selection/registration change. */
-export function ProjectGuidanceControls({ projects, connected }: Props) {
+export function ProjectGuidanceControls({ projects, connected, expanded = false }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState("");
   const project = projects.find(p => p.path === selected) ?? projects[0];
   if (!connected) return null;
-  return (
-    <details data-project-guidance className="min-w-0 rounded-xl bg-subtle px-3 py-2 text-xs"
-      onToggle={e => setOpen(e.currentTarget.open)}>
-      <summary className="cursor-pointer font-medium text-fg">{t("guidance.title")}</summary>
-      {open && (project ? (
+  const controls = project ? (
         <div className="mt-2 flex min-w-0 flex-col gap-2">
           <Select value={project.path} options={projects.map(p => [p.path, p.name])} className="max-w-full"
             label={t("guidance.project")} onChange={setSelected} />
@@ -27,7 +23,13 @@ export function ProjectGuidanceControls({ projects, connected }: Props) {
           <Note>{t("guidance.hint")}</Note>
           <GuidanceSetting key={JSON.stringify([project.path, project.createdAt])} projectPath={project.path} />
         </div>
-      ) : <Note>{t("guidance.empty")}</Note>)}
+      ) : <Note>{t("guidance.empty")}</Note>;
+  if (expanded) return <section data-project-guidance className="oc-memory-secondary">{controls}</section>;
+  return (
+    <details data-project-guidance className="min-w-0 rounded-xl bg-subtle px-3 py-2 text-xs"
+      onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary className="cursor-pointer font-medium text-fg">{t("guidance.title")}</summary>
+      {open && controls}
     </details>
   );
 }

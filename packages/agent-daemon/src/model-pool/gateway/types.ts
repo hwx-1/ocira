@@ -78,6 +78,7 @@ export interface StreamWithFallbackParams {
   /** Internal Provider loop takes a new immutable, already-authorized tool snapshot each model step. */
   getStepTools?: () => Record<string, CoreTool>;
   takeSteering?: () => string | undefined;
+  beforeStep?: (kind?: "tool") => Promise<void>;
   maxSteps?: number;
   abortSignal?: AbortSignal;
   /** 本机 CLI 执行工作目录（任务节点传入 workspaceRoot/worktreePath） */

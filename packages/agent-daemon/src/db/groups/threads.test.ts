@@ -84,6 +84,7 @@ it("isolates messages, dialogue context and coordinator plans per thread while s
   editGroupHandoff({
     groupId,
     revision: 0,
+    confirmed: true,
     action: "save",
     entry: { kind: "decision", text: "统一使用 UTC 时间戳", sourceMessageId: mainMsg.id }
   });
@@ -101,4 +102,24 @@ it("isolates messages, dialogue context and coordinator plans per thread while s
   expect(db.currentGroupPlan(groupId, mainThread)?.sourceId).toBe(mainMsg.id);
   expect(db.currentGroupPlan(groupId, topicThread)?.sourceId).toBe(topicMsg.id);
   expect(db.listActiveGroupPlans(groupId)).toHaveLength(2);
+
+  const main = db.currentGroupPlan(groupId, mainThread)!;
+  const review = db.appendGroupMessage({
+    groupId, threadId: mainThread, sender: "system", botId: null, kind: "text", content: "正在验收", taskId: null,
+    meta: { sourceMessageId: main.sourceId, planState: "reviewing" }
+  });
+  db.appendGroupMessage({
+    groupId, threadId: topicThread, sender: "bot", botId: "bot_lead", kind: "text", content: "需修复导出\nREVIEW: BLOCKED",
+    taskId: null, meta: { replyToId: review.id }
+  });
+  db.appendGroupMessage({
+    groupId, threadId: mainThread, sender: "system", botId: null, kind: "text", content: "暂停", taskId: null,
+    meta: { sourceMessageId: main.sourceId, planState: "paused" }
+  });
+  const start = db.appendGroupMessage({
+    groupId, threadId: mainThread, sender: "user", botId: null, kind: "text", content: "开始", taskId: null
+  });
+  expect(db.currentGroupPlan(groupId, mainThread)).toMatchObject({ state: "executing", version: 1 });
+  expect(db.currentGroupPlan(groupId, mainThread)?.lastReview).toBeUndefined();
+  expect(db.subsequentGroupRequests(main, start.id)).toEqual([]);
 });

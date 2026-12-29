@@ -1,6 +1,10 @@
 import {
-  MemoryConflictPreviewSchema, MemoryClearPreviewSchema, MemoryDeleteResultSchema, MemoryPolicyViewSchema, MemorySavedSchema,
-  MemoryManagedRecordSchema, MemoryPageSchema, type MemoryPage, type MemoryList,
+  MemoryConflictPreviewSchema, MemoryClearPreviewSchema, MemoryDeleteResultSchema,
+  MemoryIndexStatusSchema, MemoryPolicyViewSchema, MemoryRebuildIndexResultSchema,
+  MemorySavedSchema, MemoryManagedRecordSchema, MemoryPageSchema,
+  MemoryUsageClearResultSchema, MemoryUsageResultSchema,
+  type MemoryCategory, type MemoryPage, type MemoryList, type MemoryIndexStatus,
+  type MemoryRebuildIndexResult, type MemoryUsageQuery, type MemoryUsageResult,
   type MemoryClearPreview, type MemoryCreate, type MemoryPolicyView
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "./daemon-rpc";
@@ -35,7 +39,7 @@ function mutation(policy: MemoryPolicyView) {
 }
 
 export async function createManagedMemory(policy: MemoryPolicyView | undefined, content: string, scope: ManagedMemory["scope"],
-  projectPath?: string, botId?: string, options?: { confirmedGlobal?: boolean; validUntil?: number | null }) {
+  projectPath?: string, botId?: string, options?: { confirmedGlobal?: boolean; validUntil?: number | null; category?: MemoryCategory; importance?: number }) {
   if (scope === "global" && !options?.confirmedGlobal) throw new Error(t("memory.globalConfirm"));
   if (!policy) {
     if (options?.validUntil != null) unconfirmed();
@@ -48,14 +52,19 @@ export async function createManagedMemory(policy: MemoryPolicyView | undefined, 
     : scope === "project" ? { kind: scope, projectPath: projectPath ?? unconfirmed() }
       : { kind: scope, botId: botId ?? unconfirmed() };
   const result = await daemonRpc.request("memory.v2.create", {
-    ...mutation(policy), scope: target, content, validUntil: options?.validUntil
+    ...mutation(policy),
+    scope: target,
+    content,
+    validUntil: options?.validUntil,
+    ...(options?.category && options.category !== "general" ? { category: options.category } : {}),
+    ...(options?.importance !== undefined ? { importance: options.importance } : {})
   });
   if (!MemorySavedSchema.safeParse(result).success) unconfirmed();
 }
 
 export async function updateManagedMemory(policy: MemoryPolicyView | undefined, id: string, patch: MemoryPatch, expectedRevision: number) {
   if (!policy) {
-    if ("status" in patch || "validUntil" in patch) unconfirmed();
+    if ("status" in patch || "validUntil" in patch || "category" in patch || "importance" in patch) unconfirmed();
     const result = await daemonRpc.request<{ updated: boolean }>("memory.update", { id, ...patch });
     if (result?.updated !== true) unconfirmed();
     return;
@@ -134,4 +143,35 @@ export async function readMemoryReference(sessionId: string, projectPath: string
     unconfirmed();
   }
   return row;
+}
+
+export async function loadMemoryUsage(
+  sessionId: string,
+  filter: Omit<MemoryUsageQuery, "sessionId"> = {}
+): Promise<MemoryUsageResult> {
+  return MemoryUsageResultSchema.parse(await daemonRpc.request("memory.v2.usage", { sessionId, ...filter }));
+}
+
+export async function clearMemoryUsageLog(
+  policy: MemoryPolicyView,
+  target?: { threadKind: "chat" | "task"; threadId: string }
+): Promise<{ cleared: number }> {
+  return MemoryUsageClearResultSchema.parse(await daemonRpc.request("memory.v2.usageClear", {
+    ...mutation(policy),
+    ...(target ? { threadKind: target.threadKind, threadId: target.threadId } : {})
+  }));
+}
+
+export async function loadMemoryIndexStatus(sessionId: string): Promise<MemoryIndexStatus> {
+  return MemoryIndexStatusSchema.parse(await daemonRpc.request("memory.v2.indexStatus", { sessionId }));
+}
+
+export async function rebuildMemoryIndex(
+  policy: MemoryPolicyView,
+  includeVectors = false
+): Promise<MemoryRebuildIndexResult> {
+  return MemoryRebuildIndexResultSchema.parse(await daemonRpc.request("memory.v2.rebuildIndex", {
+    ...mutation(policy),
+    includeVectors
+  }));
 }

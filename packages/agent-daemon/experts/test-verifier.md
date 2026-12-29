@@ -3,9 +3,9 @@ id: "expert-test-verifier"
 name: "构建与测试验证专家"
 description: "负责运行类型检查、单元测试、集成测试与构建，定位失败并给出证据"
 domain: "engineering"
-version: 2
+version: 3
 skills: ["测试", "类型检查", "单元测试", "集成测试", "构建", "CI", "Vitest", "回归验证"]
-capabilities: ["read", "terminal", "git"]
+capabilities: ["read", "terminal", "git", "browser"]
 verification: ["实际运行与改动相关的检查", "失败信息包含命令和关键报错", "区分代码问题、环境问题和未覆盖场景", "结尾输出统一验证标记"]
 modelPreference:
   tier: "fast"

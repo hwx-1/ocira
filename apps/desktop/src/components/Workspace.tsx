@@ -1,8 +1,9 @@
+import { ConfirmationHost } from "./ConfirmAction";
 import { GroupModelNames } from "./group/GroupModelNames";
 import { CopyButton } from "./thread/Markdown";
 import React, { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { DesktopCloudAccount, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
-import { useExecutionActivity } from "./visual/execution-activity";
+import { executionTask, useExecutionActivity, type ActivityTask, type ExecutionFocus, type InspectWorkflow } from "./visual/execution-activity";
 import { savedFolders, uniqueFolders } from "../lib/project-folders";
 import { approvalLabelKey } from "../lib/permission-presets";
 import { useTaskFiles } from "../hooks/useTaskFiles";
@@ -16,6 +17,7 @@ import { useDialogPortalRef } from "../lib/dialog-focus";
 import { ProjectRemoveDialog } from "./ProjectRemoveDialog";
 import { ProjectNavigation, GroupShareContext, ProjectActivity, GroupShareDialog, type DiscussionDraft } from "./ProjectActivity";
 import { Sidebar } from "./Sidebar";
+import { TaskNotices } from "./TaskFeedback";
 import { PlatformNotice } from "./PlatformAccount";
 import { DesktopSearch, type Destination } from "./DesktopSearch";
 import { displayTaskTitle } from "@myagent/protocol-sdk";
@@ -102,7 +104,11 @@ interface WorkspaceProps {
 }
 
 /** 登录后的 Codex 式工作台：左侧任务线程 + 中央对话流（支持同任务续跑）+ 右侧变更面板 */
-export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceProps) {
+export function Workspace(props: WorkspaceProps) {
+  return <ConfirmationHost enabled={props.authenticated}><WorkspaceContent {...props} /></ConfirmationHost>;
+}
+
+function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceProps) {
   const { t, lang } = useI18n();
   const transport = useWorkspace(authenticated);
   const ws = authenticated ? transport : { ...transport, connState: "closed" as const };
@@ -117,6 +123,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [ws.connState, ws.refreshModels, daemonSettings.ready, hiddenModelsKey]);
   useDesktopNotifications(daemonSettings.connected && ws.connState === "open", daemonSettings.settings.notifications);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [inspectTaskId, setInspectTaskId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
   /** 从群聊协作/任务板跳入任务详情时记录来源群 ID，方便一键返回 */
@@ -205,12 +212,18 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   // Opening or dismissing navigation should leave the current page and its focus guard intact.
   const navigationRef = useDialogPortalRef(() =>
     shellRow.current?.querySelector<HTMLElement>('[data-page-navigation="true"]') ?? null);
+  const [narrowShell, setNarrowShell] = useState(() => typeof window !== "undefined" && window.innerWidth < 580);
+  const [sidebarOverlay, setSidebarOverlay] = useState(false);
   const [toolsAvailableWidth, setToolsAvailableWidth] = useState(() => typeof window === "undefined" ? 936 : window.innerWidth - (window.innerWidth <= 980 ? 216 : 244));
   useLayoutEffect(() => {
     const row = shellRow.current;
     const sidebar = sidebarFrame.current;
     if (!row || !sidebar) return;
-    const measure = () => setToolsAvailableWidth(Math.max(0, row.clientWidth - sidebar.offsetWidth));
+    const measure = () => {
+      if (!row.clientWidth) return;
+      setNarrowShell(row.clientWidth < 580);
+      setToolsAvailableWidth(Math.max(0, row.clientWidth - sidebar.offsetWidth));
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(row);
@@ -234,8 +247,23 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     return pref === null ? window.innerWidth < 1180 : pref === "true";
   });
   const groupSidebar = view === "groups" && !panel;
-  const compact = groupSidebar ? compactGroups : compactSidebar;
+  // Overlay navigation at high zoom without overwriting either desktop sidebar preference.
+  const drawerOpen = narrowShell && sidebarOverlay;
+  const compact = narrowShell ? !drawerOpen : groupSidebar ? compactGroups : compactSidebar;
+  useLayoutEffect(() => setSidebarOverlay(false), [narrowShell, view, panel, searchOpen, settingsOpen, selectedId, botChatId]);
+  useLayoutEffect(() => {
+    if (drawerOpen) sidebarFrame.current?.querySelector<HTMLButtonElement>(".oc-sidebar-tools [aria-expanded]")?.focus();
+  }, [drawerOpen]);
+  const dismissDrawer = () => {
+    setSidebarOverlay(false);
+    requestAnimationFrame(() => sidebarFrame.current?.querySelector<HTMLButtonElement>(".oc-sidebar-tools [aria-expanded]")?.focus());
+  };
   const toggleSidebar = () => {
+    if (narrowShell) {
+      if (drawerOpen) dismissDrawer();
+      else setSidebarOverlay(true);
+      return;
+    }
     const key = groupSidebar ? "myagent.desktop.compactGroupSidebar" : "myagent.desktop.compactSidebar";
     localStorage.setItem(key, String(!compact));
     if (groupSidebar) setCompactGroups(!compact);
@@ -346,10 +374,10 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [ws.connState, ws.tasksReady, ws.tasks, migrationOpen, view, selectedId, settingsOpen, panel, chat.streaming, chat.dispatching]);
 
   /**
-   * 侧栏未读蓝点：任务在用户不在该会话时跑完就记一个未读，点进会话即清除。
-   * 只在任务视图下「正在看的会话」才算已读，看别页时跑完仍会留蓝点。
+   * 侧栏未读状态：任务在用户不在该会话时跑完就记一个未读，点进会话即清除。
+   * 只在任务视图下「正在看的会话」才算已读，看别页时跑完仍会保留提示。
    */
-  const viewingTaskId = view === "tasks" ? selectedId : null;
+  const viewingTaskId = view === "tasks" && !panel && !settingsOpen ? selectedId : null;
   const unreadRef = useRef<TaskUnreadState | null>(null);
   const [unreadTaskIds, setUnreadTaskIds] = useState<ReadonlySet<string>>(() => new Set<string>());
   useEffect(() => {
@@ -372,14 +400,19 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     });
   };
   const detail = selectedId ? ws.details[selectedId] : undefined;
-  const execution = useExecutionActivity(view === "tasks" ? selectedId : null, selectedTask ? [selectedTask] : []);
+  const execution = useExecutionActivity(view === "tasks" ? selectedId : null, selectedTask ? [executionTask(selectedTask, detail)] : []);
+  const [workflowHost, setWorkflowHost] = useState<HTMLDivElement | null>(null);
   const executionTasks = useMemo(() => {
-    const map = new Map(ws.tasks.map((task) => [task.id, task]));
+    const map = new Map<string, TaskSummary & ActivityTask>(ws.tasks.map((task) => [task.id, task]));
     for (const task of Object.values(ws.externalTasks)) {
       if (!map.has(task.id)) map.set(task.id, task);
     }
+    for (const task of map.values()) {
+      if (!task.workerId || task.status !== "running") continue;
+      map.set(task.id, executionTask(task, ws.details[task.id]));
+    }
     return map;
-  }, [ws.tasks, ws.externalTasks]);
+  }, [ws.tasks, ws.externalTasks, ws.details]);
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
   const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
@@ -505,6 +538,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [changesOpen, selectedId, wtChangedFiles, wtState]);
 
   const handleSelect = (taskId: string) => {
+    setSidebarOverlay(false);
+    setInspectTaskId(null);
     setBotOrigin(undefined);
     const fromGroups = view === "groups";
     setView("tasks");
@@ -539,6 +574,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     });
   };
 
+  const inspectTask = (taskId: string) => {
+    setPanel(null);
+    handleSelect(taskId);
+    setInspectTaskId(taskId);
+  };
+
   const openBotChat = (botId: string, options?: { kickoff?: boolean }) => {
     setPanel(null);
     setBotChatId(botId);
@@ -566,6 +607,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
   /** 新建任务：恢复目标项目的独立草稿（侧栏入口、项目行 + 与 ⌘N 共用） */
   const startNewThread = useCallback((workspacePath?: string) => {
+    setSidebarOverlay(false);
     if (typeof workspacePath === "string" && workspacePath.trim()) {
       const target = workspacePath.trim();
       setWorkspace(target);
@@ -606,6 +648,11 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       openBrowser((event as CustomEvent<{ url?: string }>).detail?.url);
     };
     window.addEventListener("myagent:open-browser", onOpenBrowser);
+    // Hiding the dock keeps the page alive. Closing the tab discards its URL,
+    // so opening a fresh browser cannot replay a previous agent navigation.
+    const unsubscribeTab = useShell.subscribe((next, previous) => {
+      if (previous.dockTabs.includes("browser") && !next.dockTabs.includes("browser")) setBrowserRequest(undefined);
+    });
     const unsub = daemonRpc.onEvent((ev) => {
       if (ev.type === "browser.open_url" && typeof ev.url === "string" && ev.url) {
         openBrowser(ev.url);
@@ -613,6 +660,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     });
     return () => {
       window.removeEventListener("myagent:open-browser", onOpenBrowser);
+      unsubscribeTab();
       unsub();
     };
   }, []);
@@ -1077,21 +1125,23 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   );
 
   const renderExecution = (
-    task: TaskSummary, open: boolean, onClose: () => void, focus?: { nodeId: string; nonce: number },
-    onInspect?: () => void
+    task: TaskSummary, open: boolean, onClose: () => void, focus?: ExecutionFocus,
+    onInspect?: InspectWorkflow, onMinimize?: () => void, previewHost?: HTMLElement | null
   ) => (
     <FloatingExecutionPanel
       key={`${task.id}:${task.round ?? 1}`}
       open={open}
       onClose={onClose}
       onInspect={onInspect}
+      onMinimize={onMinimize}
+      previewHost={previewHost}
       task={task}
       detail={ws.details[task.id]}
       experts={ws.experts}
       pendingApprovals={ws.approvals.filter((item) => item.taskId === task.id)}
       approvalBusy={approvalBusy}
       onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
-      onOpenChanges={selectedId === task.id && view === "tasks" ? () => setDockTab("changes") : undefined}
+      onOpenChanges={selectedId === task.id && view === "tasks" ? () => { onClose(); setDockTab("changes"); } : undefined}
       onOpenComputerWindow={selectedId === task.id && view === "tasks" ? () => {
         onClose();
         setComputerWindowNonce((n) => n + 1);
@@ -1104,7 +1154,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     />
   );
   const loadChatExecution = useCallback((taskId: string) => { void ws.ensureDetail(taskId, true); }, [ws.ensureDetail]);
-  const renderChatExecution = (message: ChatMessageView, open: boolean, onClose: () => void, onInspect?: () => void) => {
+  const renderChatExecution = (message: ChatMessageView, open: boolean, onClose: () => void,
+    onInspect?: InspectWorkflow, onMinimize?: () => void, focus?: ExecutionFocus) => {
     const task = message.task;
     if (!task || task.status === "unknown") return null;
     const known = executionTasks.get(task.id);
@@ -1112,7 +1163,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       id: task.id, prompt: message.content || "Agent 任务", workspacePath: "",
       status: task.status === "waiting_approval" ? "running" : task.status,
       createdAt: message.createdAt, updatedAt: message.createdAt
-    }, open, onClose, undefined, onInspect);
+    }, open, onClose, focus, onInspect, onMinimize);
   };
 
   const memoryManager = {
@@ -1131,7 +1182,14 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   useEffect(() => {
     useShell.getState().syncInitialSummary(Boolean(dockTask) && toolsAvailableWidth >= 1024);
   }, [dockTask?.id, toolsAvailableWidth]);
+  // A saved task inspector has no content on the new-task screen. Do not
+  // close other tools or discard any mounted tab when changing views.
+  useLayoutEffect(() => {
+    if (!dockTask && ws.tasksReady) useShell.getState().hideTaskSummary();
+  }, [dockTask?.id, ws.tasksReady]);
   const dockPendingApprovals = dockTask ? ws.approvals.filter((approval) => approval.taskId === dockTask.id) : [];
+  const previewOpen = execution.mode === "activity" && !dockPendingApprovals.length && dockTask?.status !== "waiting_input";
+  const previewInDock = previewOpen && dockTask && dockVisible && dockTab === "summary";
   const openConversationView = (next: "chat" | "groups") => {
     if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
@@ -1198,7 +1256,19 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           shellRow.current?.querySelector('[data-page-navigation="true"]')) setPanel(null);
       }}>
       {ws.connState === "open" && panel !== "models" && panel !== "platform" && <PlatformNotice key={session?.user.id} openModels={() => setPanel("platform")} />}
-      <div ref={sidebarFrame} className="flex h-full shrink-0">
+      {authenticated && ws.connState === "open" && <TaskNotices key={`notices:${session?.user.id}`}
+        tasks={executionTasks} settings={daemonSettings.settings.notifications} onOpen={inspectTask} />}
+      {drawerOpen && <button type="button" className="oc-sidebar-scrim" tabIndex={-1}
+        aria-label={lang === "en" ? "Close sidebar" : "收起侧边栏"} onClick={dismissDrawer} />}
+      <div ref={sidebarFrame} className="oc-sidebar-frame flex h-full shrink-0" data-narrow={narrowShell || undefined} data-overlay={drawerOpen || undefined}
+        onKeyDown={event => {
+          if (drawerOpen && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+            !(event.target as Element).closest('[role="dialog"], [role="menu"], [role="listbox"], input, textarea')) {
+            event.preventDefault();
+            event.stopPropagation();
+            dismissDrawer();
+          }
+        }}>
       <Sidebar
         navigationRef={navigationRef}
         compact={compact}
@@ -1211,9 +1281,10 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         tasks={ws.tasks}
         approvals={ws.approvals}
         projects={ws.projects}
-        selectedId={view === "tasks" ? selectedId : null}
+        selectedId={viewingTaskId}
         unreadTaskIds={unreadTaskIds}
         onSelect={handleSelect}
+        onInspect={inspectTask}
         onArchiveTask={(taskId) => {
           void daemonRpc
             .request("task.archive", { taskId })
@@ -1229,6 +1300,13 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         onOpenExperts={() => openTeam()}
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => openConversationView("chat")}
+        sessions={chat.sessions}
+        activeSessionId={page === "chat" ? chat.activeId : null}
+        onOpenSession={id => {
+          setSidebarOverlay(false);
+          setConversation({ botId: null, id });
+          openConversationView("chat");
+        }}
         onOpenGroups={() => openConversationView("groups")}
         onNewGroup={() => {
           setGroupCreation({ botId: botChatVisible && botChatId ? botChatId : undefined });
@@ -1260,13 +1338,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       />
       </div>
 
-      <div className="oc-stage flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="oc-panes flex min-h-0 min-w-0 flex-1" inert={drawerOpen}>
+      <div className={focusedTools ? "hidden" : "oc-stage flex min-h-0 min-w-0 flex-1 flex-col"}>
         <DesktopToolbar project={page === "groups" && groupName ? t("nav.groups")
           : page === "tasks" || page === "workspace" ? baseName(contextProjectPath) : undefined}
           title={pageName} branch={page === "tasks" ? selectedTask?.branchName : null}
-          task={Boolean(dockTask)} files={fileProposals.length} changes={dockPendingApprovals.length}
-          onSearch={() => setSearchOpen(true)} />
-        <div className="oc-panes flex min-h-0 min-w-0 flex-1">
+          task={Boolean(dockTask)} />
       <div
         className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-0 flex-1 flex-col`}
         hidden={primaryHidden || botChatVisible}
@@ -1336,12 +1413,13 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         const origin = botOrigin?.taskId === selectedTask.id && botOrigin.botId === chatBot?.id ? botOrigin : undefined;
         return (
         <TaskThread
+          onInspected={inspectTaskId === selectedTask.id ? () => setInspectTaskId(null) : undefined}
           files={taskFiles}
           key={selectedTask.id}
           task={selectedTask}
           detail={detail}
           experts={ws.experts}
-          pendingApprovals={ws.approvals.filter((a) => a.taskId === selectedTask.id)}
+          pendingApprovals={dockPendingApprovals}
           approvalBusy={approvalBusy}
           onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
           onRefresh={handleRefresh}
@@ -1384,10 +1462,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             : undefined}
           computerWindowNonce={computerWindowNonce}
           executionOpen={execution.mode === "board"}
-          executionPanel={execution.mode !== "closed"
-            ? renderExecution(selectedTask, true, execution.close, execution.focus,
-              execution.mode === "activity" ? () => execution.inspect(selectedTask.id) : undefined)
-            : null}
+          executionPanel={renderExecution(selectedTask, execution.mode === "board" || previewOpen, execution.close, execution.focus,
+            previewOpen ? (id, target) => execution.inspect(selectedTask.id, id, target) : undefined, execution.minimize, previewInDock ? workflowHost : null)}
           onToggleExecution={() => execution.toggle(selectedTask.id)}
           onOpenExecution={(nodeId) => execution.inspect(selectedTask.id, nodeId)}
           composer={closedGroupTask && taskGroupId ? (
@@ -1548,6 +1624,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       {panel === "plugins" && (
         <DeferredWorkspaceView onClose={() => setPanel(null)}>
           <PluginsPanel
+            connected={ws.connState === "open"}
             plugins={ws.plugins}
             onClose={() => setPanel(null)}
             onRefresh={ws.refreshPlugins}
@@ -1636,15 +1713,17 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         </DeferredWorkspaceView>
       )}
 
+      </div>
       <RightDock
         layout={toolsLayout}
-        projectLabel={baseName(contextProjectPath)}
+        hasTask={Boolean(dockTask)}
         filesBadge={fileProposals.length}
         changesBadge={dockPendingApprovals.length}
         onQuickOpenFile={handleQuickOpenFile}
         onMenuOpenChange={setDockMenuOpen}
         summaryPane={
           <TaskSummaryPane
+            workflowMount={previewInDock ? setWorkflowHost : undefined}
             files={taskFiles}
             needsApproval={dockPendingApprovals.length > 0}
             approvalPolicy={permissionSettingsReady ? t(approvalLabelKey[daemonSettings.settings.approval.policy]) : undefined}
@@ -1803,8 +1882,6 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           </DeferredWorkspaceView>
         }
       />
-
-        </div>
       </div>
       {searchOpen && authenticated && <DesktopSearch items={destinations()} onClose={() => setSearchOpen(false)} />}
       {settingsOpen && (

@@ -39,6 +39,8 @@ export interface AgentLoopInput {
   expectation?: ExecutionExpectation;
   fallback?: FallbackRuntimeContext;
   onSteering?: (updates: string[]) => void;
+  revision?: { pending(): boolean; take(): string | undefined };
+  beforeStep?: (kind?: "tool") => Promise<void>;
   node: {
     id: string;
     title: string;

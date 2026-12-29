@@ -1,41 +1,29 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AgentClaimMap } from "./AgentClaimMap";
-import { buildClaimForest, claimRound } from "./claim-forest";
-import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  CheckCircle2,
-  ChevronRight,
-  Circle,
-  CircleX,
-  GitFork,
-  LayoutList,
-  Loader2,
-  Monitor,
-  Network,
-  Search,
-  Minus,
-  Plus,
-  Maximize,
-  Crosshair,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  SlidersHorizontal
+  ArrowLeft, CheckCircle2, ChevronRight, Circle, CircleAlert, CircleX, LayoutList, Loader2,
+  Monitor, MonitorCheck, Network, Pause, Play, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, UsersRound, X
 } from "lucide-react";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import type { ApprovalItem, TaskDetail, TaskSummary } from "../../lib/workspace-types";
-import {
-  buildTaskVisualOverview,
-  type VisualEdge,
-  type VisualNodeItem,
-  type VisualStage,
-  type VisualNodeStatus
-} from "./agent-visual-model";
-import { TaskNodeDetailDrawer } from "./TaskNodeDetailDrawer";
+import { ChoiceField } from "../Controls";
+import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
 import { ApprovalCard } from "../TaskThread";
+import { AgentClaimMap } from "./AgentClaimMap";
+import { buildClaimForest, claimRound } from "./claim-forest";
+import { buildTaskVisualOverview, type VisualNodeItem, type VisualStage, type VisualNodeStatus } from "./agent-visual-model";
 import { executionAttention, nodeActivity, pendingTaskApprovals } from "./execution-attention";
-import { clampGraphZoom, matchesExecutionNode, type ExecutionFilter } from "./execution-controls";
+import { matchesExecutionNode, type ExecutionFilter } from "./execution-controls";
+import { WorkflowCanvas } from "./WorkflowCanvas";
+import type { ExecutionFocus } from "./execution-activity";
+import { WorkflowDrawer, type Pane } from "./WorkflowDrawer";
+import { WorkflowFooter } from "./WorkflowFooter";
+import { WorkflowProgress, useFlowClock } from "./WorkflowParts";
+import { WorkflowAgents } from "./WorkflowAgents";
+import type { StepDraft } from "./WorkflowStepEditor";
+import { useWorkflowCommands } from "./workflow-commands";
+import { workflowView } from "./workflow-view";
+import { workflowLog } from "./workflow-log";
+import "./workflow.css";
 
 type BoardViewMode = "graph" | "agents" | "cards";
 
@@ -57,13 +45,6 @@ const STATUS_CHIP: Record<VisualNodeStatus, string> = {
   failed: "bg-red-bg text-red"
 };
 
-interface MeasuredEdge {
-  edge: VisualEdge;
-  d: string;
-  endX: number;
-  endY: number;
-}
-
 export interface AgentVisualBoardProps {
   task: TaskSummary | null;
   detail: TaskDetail | undefined;
@@ -77,396 +58,212 @@ export interface AgentVisualBoardProps {
   /** 返回主对话视图 */
   onBackToChat?: () => void;
   /** 从对话流点击某节点跳转过来时，自动选中并展开该任务详情 */
-  focusNodeRequest?: { nodeId: string; nonce: number } | null;
+  focusNodeRequest?: ExecutionFocus | null;
   /** 在右侧窄 Dock 面板中展示时开启紧凑布局 */
   compact?: boolean;
   floating?: boolean;
+  drafts?: Map<string, StepDraft>;
 }
 
-/** 多 Agent 编程可视化视图：支持「协作流程图（DAG）」「Agent 认领看板」「卡片」三种视图，点击任意任务查看实时详情 */
-export function AgentVisualBoard({
-  task,
-  detail,
-  experts,
-  pendingApprovals,
-  approvalBusy,
-  onResolve,
-  onReplyToTask,
-  onOpenChanges,
-  onOpenComputerWindow,
-  onBackToChat,
-  focusNodeRequest,
-  compact = false,
-  floating = false
-}: AgentVisualBoardProps) {
-  const [preferredMode, setPreferredMode] = useState<BoardViewMode | null>(null);
+export function AgentVisualBoard(props: AgentVisualBoardProps) {
+  return props.task ? <ExecutionBoard key={props.task.id} {...props} task={props.task} /> :
+    <div className="oc-flow-empty"><Network size={22} />选择任务对话，查看执行步骤和协作进度。</div>;
+}
+
+const filters = [
+  ["all", "全部"], ["active", "进行中"], ["approval", "待审批"], ["completed", "已完成"], ["failed", "失败"]
+] as const;
+
+function ExecutionBoard({
+  task, detail, experts, pendingApprovals, approvalBusy, onResolve, onReplyToTask,
+  onOpenChanges, onOpenComputerWindow, onBackToChat, focusNodeRequest, compact = false, floating = false, drafts
+}: AgentVisualBoardProps & { task: TaskSummary }) {
+  const [preferredMode, setMode] = useState<BoardViewMode | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<ExecutionFilter>("all");
+  const [statusFilter, setStatus] = useState<ExecutionFilter>("all");
   const [query, setQuery] = useState("");
-  const [roundFilter, setRoundFilter] = useState<number | null>(null);
-  const [zoom, setZoom] = useState(1);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const canvasWidthRef = useRef(0);
+  const [roundFilter, setRound] = useState<number | null>(null);
+  const [pane, setPane] = useState<Pane>();
+  const localDrafts = useRef(new Map<string, StepDraft>());
+  const search = useRef<HTMLInputElement>(null);
   const approvalDisclosure = useRef<HTMLDetailsElement>(null);
-  const saveCanvasWidth = useCallback((width: number) => { canvasWidthRef.current = width; }, []);
-
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const appliedFocusNonceRef = useRef<number>(0);
-
-  const overview = useMemo(
-    () => buildTaskVisualOverview(detail, experts, task?.status),
-    [detail, experts, task?.status]
-  );
-  const current = claimRound({ task: task ?? undefined, detail, overview, swarm: detail?.swarm });
-  const hasDelegation = Boolean(detail?.swarm?.tasks.some(entry => (entry.round ?? 1) === current)
-    || detail?.swarm?.agents.some(entry => (entry.round ?? 1) === current));
-  const viewMode = preferredMode ?? (floating && hasDelegation ? "agents" : "graph");
-  const setViewMode = (next: BoardViewMode) => {
-    setPreferredMode(next);
-    viewportRef.current?.scrollTo({ top: 0, left: 0 });
-  };
-  const forest = useMemo(() => viewMode !== "agents" ? undefined : buildClaimForest({
-    task: task ?? undefined, overview, swarm: detail?.swarm, detail, query, round: roundFilter, filter: statusFilter
-  }), [viewMode, task, overview, detail, query, roundFilter, statusFilter]);
-  const roundOptions = forest?.rounds ?? overview.rounds;
-  const approvals = useMemo(() => task ? pendingTaskApprovals(task.id, pendingApprovals) : [], [task?.id, pendingApprovals]);
-  const hasSwarmRecords = Boolean(detail?.swarm?.agents.length || detail?.swarm?.tasks.length);
-  const visibleBranches = forest?.groups.reduce((n, group) => n + group.branches.length, 0);
-  const filtered = Boolean(query || roundFilter !== null || statusFilter !== "all");
-  const showFilters = (!floating && viewMode !== "agents") || filterOpen || filtered;
-  const focusSearch = () => {
+  const appliedFocus = useRef<number | undefined>(undefined);
+  const source = useRef<HTMLElement | null>(null);
+  const main = useRef<HTMLDivElement>(null);
+  const overview = useMemo(() => buildTaskVisualOverview(detail, experts, task.status), [detail, experts, task.status]);
+  const current = claimRound({ task, detail, overview, swarm: detail?.swarm });
+  const approvals = pendingTaskApprovals(task.id, pendingApprovals);
+  const rounds = [...new Set([current, ...overview.rounds, ...detail?.swarm?.tasks.map(t => t.round ?? 1) ?? []])].sort((a, b) => b - a);
+  const round = roundFilter && rounds.includes(roundFilter) ? roundFilter : current;
+  const view = useMemo(() => workflowView(task, overview, detail, round, current, approvals.length > 0),
+    [task, overview, detail, round, current, approvals.length]);
+  const commands = useWorkflowCommands(task.id, view);
+  const now = useFlowClock(view.live);
+  const hasDelegation = Boolean(detail?.swarm?.tasks.some(t => (t.round ?? 1) === round) ||
+    detail?.swarm?.agents.some(agent => (agent.round ?? 1) === round));
+  const mode = preferredMode ?? (floating && hasDelegation && view.nodes.length <= 1 ? "agents" : "graph");
+  const forest = useMemo(() => mode === "agents" && hasDelegation ? buildClaimForest({
+    task, overview, swarm: detail?.swarm, detail, query, round, filter: statusFilter
+  }) : undefined, [mode, hasDelegation, task, overview, detail, query, round, statusFilter]);
+  const entries = useMemo(() => workflowLog(view, detail), [view, detail]);
+  const stages = useMemo(() => overview.stages.filter(stage => stage.round === round)
+    .map(stage => ({ ...stage, nodes: stage.nodes.filter(node => matchesExecutionNode(node, statusFilter, round, query)) }))
+    .filter(stage => stage.nodes.length), [overview, round, statusFilter, query]);
+  const visible = stages.flatMap(stage => stage.nodes);
+  const filtered = Boolean(query || statusFilter !== "all");
+  const showFilters = filterOpen || filtered || (!floating && mode !== "agents");
+  const reset = () => { setQuery(""); setStatus("all"); };
+  const showSearch = () => {
     setFilterOpen(true);
-    requestAnimationFrame(() => searchRef.current?.focus());
+    requestAnimationFrame(() => search.current?.focus());
   };
-  // 切换任务时重置选中的节点与已消费的聚焦序号
+  const navigate = (next?: Pane) => {
+    if (next && !pane && document.activeElement instanceof HTMLElement) source.current = document.activeElement;
+    if (next?.id && round !== overview.nodeMap[next.id]?.round) setRound(overview.nodeMap[next.id]?.round ?? null);
+    commands.clearError();
+    setPane(next);
+    if (!next) requestAnimationFrame(() => {
+      if (source.current?.isConnected) source.current.focus({ preventScroll: true });
+    });
+  };
+  const select = (id: string, edit = false) => navigate({ kind: edit ? "edit" : "step", id });
+  const chooseRound = (next: number) => {
+    setRound(next === current ? null : next);
+    navigate();
+    reset();
+  };
   useEffect(() => {
-    setSelectedNodeId(null);
-    setPreferredMode(null);
-    setFilterOpen(false);
-    setQuery("");
-    setRoundFilter(null);
-    setStatusFilter("all");
-    setZoom(1);
-    appliedFocusNonceRef.current = 0;
-  }, [task?.id]);
-
-  // 外部请求聚焦到指定任务节点：每个 nonce 仅消费一次，防止后续数据刷新覆盖用户手动点选的阶段（如点击阶段 2 弹回阶段 1）
-  useEffect(() => {
-    if (!focusNodeRequest?.nodeId) return;
-    if (appliedFocusNonceRef.current === focusNodeRequest.nonce) return;
-    if (overview.nodeMap[focusNodeRequest.nodeId]) {
-      appliedFocusNonceRef.current = focusNodeRequest.nonce;
-      setQuery("");
-      setRoundFilter(null);
-      setStatusFilter("all");
-      setSelectedNodeId(focusNodeRequest.nodeId);
+    const request = focusNodeRequest;
+    if (!request || appliedFocus.current === request.nonce) return;
+    if (request.target !== "result" && !overview.nodeMap[request.nodeId]) return;
+    appliedFocus.current = request.nonce;
+    reset();
+    setMode("graph");
+    if (request.target === "result") {
+      setRound(null);
+      setPane({ kind: "result" });
+      return;
     }
+    setRound(overview.nodeMap[request.nodeId].round);
+    setPane({ kind: request.target ?? "step", id: request.nodeId });
   }, [focusNodeRequest, overview.nodeMap]);
-
-  const selectedItem = selectedNodeId ? overview.nodeMap[selectedNodeId] ?? null : null;
-  const selectedExpert = useMemo(
-    () => (selectedItem ? experts.find((e) => e.id === selectedItem.expertId) : undefined),
-    [experts, selectedItem]
-  );
-
-  const matchesFilter = useCallback(
-    (item: VisualNodeItem) => matchesExecutionNode(item, statusFilter, roundFilter, query),
-    [statusFilter, roundFilter, query]
-  );
-  const visibleNodes = overview.nodes.filter(matchesFilter);
-  const visibleCount = visibleNodes.length;
-  const resetFilters = () => { setQuery(""); setRoundFilter(null); setStatusFilter("all"); };
-  const fitGraph = () => {
-    if (canvasWidthRef.current && viewportRef.current) {
-      setZoom(clampGraphZoom(Math.min(1, (viewportRef.current.clientWidth - 24) / canvasWidthRef.current)));
-      viewportRef.current.scrollTo({ left: 0, top: 0 });
-    }
+  const drawer = pane && (!pane.id || overview.nodeMap[pane.id]) ? pane : undefined;
+  const needsAttention = !view.historical && (approvals.length > 0 ||
+    task.status === "waiting_input" || view.nodes.some(node => node.status === "waiting_approval") ||
+    Boolean(!view.control && view.failed) || hasDelegation && !view.nodes.length);
+  const waiting = !detail?.loaded || task.status === "queued" || view.status === "planning" || view.live && !view.nodes.length;
+  const toggleSearch = () => {
+    if (showFilters) { reset(); setFilterOpen(false); }
+    else showSearch();
   };
-  const focusNode = (id: string) => {
-    const viewport = viewportRef.current;
-    const node = viewport && Array.from(viewport.querySelectorAll<HTMLElement>("[data-execution-node]")).find(el => el.dataset.executionNode === id);
-    if (node) node.scrollIntoView({ block: "nearest", inline: "center" });
-    else resetFilters();
-    setSelectedNodeId(id);
+  const switchMode = (next: BoardViewMode) => {
+    setMode(next);
+    if (main.current) main.current.scrollTop = 0;
+    navigate();
   };
 
-  const filteredStages = useMemo(
-    () =>
-      overview.stages
-        .map((stage) => ({ ...stage, nodes: stage.nodes.filter((n) => matchesFilter(n)) }))
-        .filter((stage) => stage.nodes.length > 0),
-    [overview.stages, matchesFilter]
-  );
-  // 存在多个对话轮次时，在阶段标题上标出所属轮次（最新轮次排在最前）
-  const showRoundLabel = overview.rounds.length > 1;
-
-  if (!task) {
-    return (
-      <div className="flex h-full min-h-0 flex-1 flex-col items-center justify-center gap-2.5 bg-surface px-6 text-center">
-        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-fg-faint">
-          <Network size={20} />
+  return <div className="oc-flow-root oc-flow-workspace" data-drawer={Boolean(drawer)} data-floating={floating}
+    onKeyDown={event => {
+      if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" &&
+          !(event.target as Element).closest(".oc-flow-drawer")) {
+        event.preventDefault(); event.stopPropagation(); showSearch();
+      }
+      if (event.key === "Escape" && (drawer || filterOpen || filtered)) {
+        event.preventDefault(); event.stopPropagation();
+        if (drawer) navigate(); else { reset(); setFilterOpen(false); search.current?.blur(); }
+      }
+    }}>
+    <div className="oc-flow-primary">
+      <header className="oc-flow-toolbar">
+        {onBackToChat && !floating && <button type="button" className="oc-flow-icon" aria-label="返回对话" onClick={onBackToChat}><ArrowLeft size={16} /></button>}
+        <h2><Network size={20} />{drawer ? mode === "agents" ? "Agent 认领图" : "协作流程图" : "执行视图"}</h2>
+        {!drawer && <nav className="oc-flow-tabs" aria-label="执行视图模式">
+          <button type="button" aria-pressed={mode === "graph"} onClick={() => switchMode("graph")}><Network size={15} />协作流程图</button>
+          <button type="button" aria-label="Agent 认领图" aria-pressed={mode === "agents"} onClick={() => switchMode("agents")}><UsersRound size={15} />Agent 认领图</button>
+          {!floating && <button type="button" aria-pressed={mode === "cards"} onClick={() => switchMode("cards")}><LayoutList size={15} />卡片</button>}
+        </nav>}
+        <div className="oc-flow-toolbar-actions">
+          {onOpenComputerWindow && (Boolean(detail?.computerActions?.length) || approvals.some(a => a.actionType.startsWith("computer."))) &&
+            <button type="button" className="oc-flow-btn" onClick={onOpenComputerWindow}><Monitor size={15} />操控小窗</button>}
+          <WorkflowProgress view={view} now={drawer ? undefined : now} />
+          {!drawer && view.status === "completed" && <button type="button" className="oc-flow-btn is-primary"
+            onClick={() => navigate({ kind: "result" })}><MonitorCheck size={15} />查看预览</button>}
+          {!drawer && view.status === "attention" && view.focus && <button type="button" className="oc-flow-btn"
+            onClick={() => select(view.focus!.nodeId)}><CircleAlert size={15} />处理异常</button>}
+          {view.control && (view.control.paused || !drawer && !view.control.retryable.length) && <button
+            type="button" disabled={commands.busy} className={"oc-flow-btn" + (view.control.paused ? " is-primary" : "")}
+            title={view.control.paused ? "继续执行剩余步骤" : "在下一次操作前暂停，已发出的请求不会撤回"}
+            onClick={() => void commands.send(view.control?.paused ? "resume" : "pause")}>
+            {view.control.paused ? <><Play size={14} />继续执行</> : <><Pause size={14} />暂停</>}
+          </button>}
+          {floating && !drawer && <button type="button" className="oc-flow-icon" aria-label="筛选与搜索" aria-expanded={showFilters}
+            onClick={toggleSearch} title="筛选与搜索 (Ctrl / ⌘ F)"><SlidersHorizontal size={16} /></button>}
         </div>
-        <div className="text-[14px] font-semibold text-fg">多 Agent 编程视图</div>
-        <p className="m-0 max-w-[320px] text-[12px] leading-[1.65] text-fg-faint">
-          选择一个任务对话后，可在此实时查看每个 Agent 认领了哪些子任务、上下游协作进度与任务执行详情。
-        </p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-surface">
-      {/* 左侧主画布区 */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
-          event.preventDefault(); event.stopPropagation(); focusSearch();
-        } else if (event.key === "Escape" && event.target === searchRef.current) {
-          event.preventDefault(); event.stopPropagation(); setQuery(""); setFilterOpen(false); searchRef.current?.blur();
-        }
-      }}>
-        {/* 顶部总览进度与视图切换栏 */}
-        <div className={floating ? "max-h-[45%] shrink-0 overflow-auto bg-surface px-2 py-1" : "shrink-0 bg-surface px-4 pt-3 pb-3.5"}>
-          <div className="flex flex-wrap items-center gap-2">
-            {onBackToChat && (
-              <button
-                type="button"
-                onClick={onBackToChat}
-                className="oc-button oc-button--subtle oc-button--compact inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium"
-              >
-                <ArrowLeft size={13} />
-                <span>返回对话</span>
-              </button>
-            )}
-            {/* 视图切换：协作流程图 / Agent 认领 */}
-            <div className="inline-flex gap-0.5 text-[11.5px]">
-              <button
-                type="button"
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "graph" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                }`}
-                aria-pressed={viewMode === "graph"}
-                onClick={() => setViewMode("graph")}
-              >
-                <Network size={12} />
-                <span>协作流程图</span>
-              </button>
-              <button
-                type="button"
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "agents" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                }`}
-                aria-label={floating ? "Agent 认领图" : "Agent 认领"}
-                aria-pressed={viewMode === "agents"}
-                onClick={() => setViewMode("agents")}
-              >
-                <GitFork size={12} />
-                <span>{floating ? "Agent 认领图" : "Agent 认领"}</span>
-              </button>
-              {!floating && <button
-                type="button"
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "cards" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                }`}
-                aria-pressed={viewMode === "cards"}
-                onClick={() => setViewMode("cards")}
-                title="卡片模式：按轮次与阶段纵向排列任务卡片"
-              >
-                <LayoutList size={12} />
-                <span>卡片</span>
-              </button>}
-            </div>
-
-            <div className="flex-1" />
-
-            {/* 当前任务存在电脑操控记录或待审批时，提供一键唤起实时小窗入口 */}
-            {onOpenComputerWindow &&
-              ((detail?.computerActions?.length ?? 0) > 0 ||
-                approvals.some((a) => a.actionType.startsWith("computer."))) && (
-                <button
-                  type="button"
-                  onClick={onOpenComputerWindow}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-blue/10 px-2.5 py-0.5 text-[11px] font-medium text-blue hover:bg-blue/15"
-                  title="打开电脑操控实时小窗"
-                >
-                  <Monitor size={11} />
-                  <span>操控小窗</span>
-                </button>
-              )}
-
-            {(floating || viewMode === "agents") && (
-              <button type="button" aria-label="筛选与搜索" aria-expanded={showFilters}
-                title="筛选与搜索 (Ctrl / ⌘ F)" className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg"
-                onClick={() => {
-                  if (showFilters) { resetFilters(); setFilterOpen(false); }
-                  else focusSearch();
-                }}><SlidersHorizontal size={13} aria-hidden /></button>
-            )}
-          </div>
-
-          {showFilters && <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            {/* 状态过滤（节点较多时便于快速聚焦） */}
-            {(overview.totalTasks > 0 || hasSwarmRecords) && (
-              <div className="inline-flex flex-wrap items-center gap-1 text-[11px]">
-                {(
-                  [
-                    { id: "all", label: "全部" },
-                    { id: "active", label: "进行中" },
-                    { id: "approval", label: "待审批" },
-                    { id: "completed", label: "已完成" },
-                    { id: "failed", label: "失败" }
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    className={`rounded-full px-2 py-0.5 transition-colors ${
-                      statusFilter === f.id
-                        ? "bg-active font-medium text-fg"
-                        : "text-fg-faint hover:bg-hover hover:text-fg"
-                    }`}
-                    aria-pressed={statusFilter === f.id}
-                    onClick={() => setStatusFilter(f.id)}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-            )}
-            <label className="oc-field flex min-w-[136px] flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5">
-              <Search size={13} className="text-fg-faint" />
-              <input ref={searchRef} aria-label="搜索执行节点" value={query} onChange={(e) => setQuery(e.target.value)}
-                className="oc-field-inner min-w-0 flex-1 text-xs text-fg" placeholder="搜索任务、Agent 或阶段"
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.nativeEvent.isComposing && viewMode === "agents") {
-                    event.preventDefault();
-                    viewportRef.current?.querySelector<HTMLButtonElement>("ol:not([hidden]) > li > button.oc-claim-leaf")?.focus();
-                  } else if (event.key === "Enter" && !event.nativeEvent.isComposing && visibleNodes[0]) {
-                    event.preventDefault();
-                    focusNode(visibleNodes[0].nodeId);
-                  }
-                }} />
-            </label>
-            {roundOptions.length > 1 && (
-              <select aria-label="筛选执行轮次" value={roundFilter ?? ""} className="oc-field rounded-lg px-2 py-1.5 text-xs text-fg"
-                onChange={(e) => setRoundFilter(e.target.value ? Number(e.target.value) : null)}>
-                <option value="">全部轮次</option>
-                {roundOptions.map((round) => <option key={round} value={round}>第 {round} 轮</option>)}
-              </select>
-            )}
-            <span className="tabular-nums text-[11px] text-fg-muted" aria-live="polite">{forest ? `${visibleBranches} 条分支` : `${visibleCount}/${overview.totalTasks} 个节点`}</span>
-            {(query || roundFilter !== null || statusFilter !== "all") &&
-              <button type="button" className="rounded px-2 py-1 text-xs text-blue hover:bg-hover" onClick={resetFilters}>清除筛选</button>}
-            {viewMode === "graph" && overview.totalTasks > 0 && (
-              <div className="inline-flex items-center gap-1 rounded-lg bg-subtle px-1 py-0.5">
-                <button type="button" aria-label="缩小图谱" disabled={zoom <= .4} className="rounded p-1 hover:bg-hover disabled:opacity-40" onClick={() => setZoom(clampGraphZoom(zoom - .1))}><Minus size={13} /></button>
-                <button type="button" title="重置缩放" className="min-w-[42px] text-[11px] tabular-nums" onClick={() => setZoom(1)}>{Math.round(zoom*100)}%</button>
-                <button type="button" aria-label="放大图谱" disabled={zoom >= 1.6} className="rounded p-1 hover:bg-hover disabled:opacity-40" onClick={() => setZoom(clampGraphZoom(zoom + .1))}><Plus size={13} /></button>
-                <button type="button" aria-label="适应画布" title="适应画布" className="rounded p-1 hover:bg-hover" onClick={fitGraph}><Maximize size={13} /></button>
-                {selectedNodeId && visibleNodes.some((node) => node.nodeId === selectedNodeId) && <button type="button" aria-label="定位选中节点" className="rounded p-1 hover:bg-hover" onClick={() => focusNode(selectedNodeId)}><Crosshair size={13} /></button>}
-              </div>
-            )}
-          </div>}
-
-        </div>
-
-        <div className={floating ? "max-h-[36%] shrink-0 overflow-auto" : "contents"}>
-          <ExecutionAttention compactMap={viewMode === "agents"} task={task} overview={overview} detail={detail} approvals={approvals}
-            approvalDisclosure={approvalDisclosure} approvalBusy={approvalBusy} onResolve={onResolve} onReplyToTask={onReplyToTask}
-            onFocusNode={focusNode} onViewHandoffs={() => {
-              resetFilters();
-              setViewMode("agents");
+      </header>
+      {showFilters && <div className="oc-flow-filters">
+        <label className="oc-field flex min-w-[136px] flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5">
+          <Search size={14} />
+          <input aria-label="搜索执行节点" ref={search} className="oc-field-inner min-w-0 flex-1 text-xs text-fg"
+            value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索步骤、Agent 或操作"
+            onKeyDown={event => {
+              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              if (forest) main.current?.querySelector<HTMLButtonElement>("ol:not([hidden]) > li > button.oc-claim-leaf")?.focus();
+              else if (visible[0]) select(visible[0].nodeId);
             }} />
-        </div>
-
-        {/* 主画布内容 */}
-        <div ref={viewportRef} className={`min-h-0 flex-1 overflow-auto ${viewMode === "agents" ? "bg-surface" : "bg-subtle/65"}`}>
-          {!floating && viewMode !== "agents" && detail?.swarm && detail.swarm.tasks.length > 0 && (
-            <div className="px-3 pt-3">
-              <EphemeralSwarmCard key={task.id} taskId={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
-            </div>
-          )}
-          {!detail?.loaded ? (
-            <div role="status" className="flex min-h-28 items-center justify-center gap-2 text-xs text-fg-muted">
-              <Loader2 size={14} className="motion-safe:animate-spin" /> 正在同步执行事件…
-            </div>
-          ) : overview.isPlanning && approvals.length === 0 && !hasSwarmRecords ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-blue">
-                <Loader2 size={20} className="motion-safe:animate-spin" />
-              </div>
-              <div className="text-[13.5px] font-semibold text-fg">等待执行计划</div>
-              <p className="m-0 max-w-[340px] text-[12px] leading-[1.65] text-fg-faint">
-                计划到达后，这里会显示任务安排和依赖关系。
-              </p>
-            </div>
-          ) : overview.totalTasks === 0 && !hasSwarmRecords ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
-              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-subtle text-fg-faint">
-                <Sparkles size={18} />
-              </div>
-              <div className="text-[13.5px] font-medium text-fg">当前对话暂无多步骤编排节点</div>
-              <p className="m-0 max-w-[320px] text-[12px] leading-[1.65] text-fg-faint">
-                当任务拆解为多个子步骤或由多个专家 Agent 协同执行时，认领关系与实时进度会自动呈现在这里。
-              </p>
-            </div>
-          ) : viewMode !== "agents" && overview.totalTasks === 0 ? (
-            <div className="flex flex-wrap items-center justify-center gap-1 p-3 text-xs text-fg-muted">
-              暂无流程节点
-              <button type="button" className="rounded px-1.5 py-1 text-blue hover:bg-hover"
-                onClick={() => setViewMode("agents")}>查看认领图</button>
-            </div>
-          ) : viewMode === "graph" ? (
-            <DagGraphCanvas
-              stages={filteredStages}
-              edges={overview.edges}
-              nodeMap={overview.nodeMap}
-              zoom={zoom}
-              onCanvasWidth={saveCanvasWidth}
-              selectedNodeId={selectedNodeId}
-              onSelectNode={(id) => setSelectedNodeId(id)}
-              compact={compact}
-              showRoundLabel={showRoundLabel}
-            />
-          ) : viewMode === "cards" ? (
-            <TaskCardWall
-              stages={filteredStages}
-              nodeMap={overview.nodeMap}
-              selectedNodeId={selectedNodeId}
-              onSelectNode={(id) => setSelectedNodeId(id)}
-              compact={compact}
-              showRoundLabel={showRoundLabel}
-            />
-          ) : (
-            <AgentClaimMap key={task.id} forest={forest} detail={detail} task={task} swarm={detail.swarm}
-              overview={overview} selectedNodeId={selectedNodeId} onSelectNode={setSelectedNodeId}
-              query={query} round={roundFilter} filter={statusFilter} />
-          )}
-        </div>
+        </label>
+        <ChoiceField aria-label="筛选执行状态" value={statusFilter} options={filters} onChange={value => setStatus(value as ExecutionFilter)} />
+        {rounds.length > 1 && <ChoiceField aria-label="选择执行轮次" value={String(round)}
+          options={rounds.map(n => [String(n), "第 " + n + " 轮"] as const)} onChange={value => chooseRound(Number(value))} />}
+        <span>{forest ? forest.groups.reduce((sum, group) => sum + group.branches.length, 0) + " 条分支" :
+          visible.length + " / " + view.nodes.length + " 个步骤"}</span>
+        {filtered && <button className="oc-flow-link" type="button" onClick={reset}>清除筛选</button>}
+        {floating && <button className="oc-flow-icon" type="button" aria-label="关闭筛选" onClick={toggleSearch}><X size={15} /></button>}
+      </div>}
+      {commands.error && !drawer && <div className="oc-flow-error" role="alert">{commands.error}</div>}
+      {detail?.syncError && <div className="oc-flow-error" role="alert">{detail.syncError}</div>}
+      {needsAttention && <div className="oc-flow-attention">
+        <ExecutionAttention compactMap={mode === "agents"} task={task} overview={overview} detail={detail} approvals={approvals}
+          approvalDisclosure={approvalDisclosure} approvalBusy={approvalBusy} onResolve={onResolve} onReplyToTask={onReplyToTask}
+          onFocusNode={select} onViewHandoffs={() => { reset(); switchMode("agents"); }} />
+      </div>}
+      {!floating && mode !== "agents" && detail?.swarm && hasDelegation && <div className="oc-flow-attention">
+        <EphemeralSwarmCard key={task.id} taskId={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
+      </div>}
+      <div className="oc-flow-main" ref={main} data-mode={mode}>
+        {detail?.loaded && mode === "agents" && (hasDelegation || view.nodes.length > 0) ? (
+          forest ? <AgentClaimMap key={task.id} forest={forest} detail={detail} task={task} swarm={detail.swarm}
+            overview={overview} selectedNodeId={drawer?.id ?? null} onSelectNode={select}
+            query={query} round={round} filter={statusFilter} /> :
+          <WorkflowAgents items={visible} view={view} overview={overview} onSelect={select} />
+        ) : !detail?.loaded || !view.nodes.length ? (
+          <div className="oc-flow-empty" role="status">
+            {waiting ? <Loader2 size={26} className="motion-safe:animate-spin" /> : <Sparkles size={25} />}
+            <strong>{!detail?.loaded ? "正在同步执行事件…" : task.status === "queued" ? "任务已排队" :
+              view.status === "planning" ? "Agent 正在生成工作流" : view.live ? "等待执行计划" :
+              view.planner?.failureSummary || "本轮没有可展示的步骤"}</strong>
+            {view.live && <p>计划生成后会显示步骤、分支和依赖关系。</p>}
+            {hasDelegation && <button className="oc-flow-link" type="button" onClick={() => switchMode("agents")}>查看认领图</button>}
+          </div>
+        ) : mode === "cards" ? (
+          <TaskCardWall stages={stages} nodeMap={overview.nodeMap} selectedNodeId={drawer?.id ?? null}
+            onSelectNode={select} compact={compact} showRoundLabel={rounds.length > 1} />
+        ) : <WorkflowCanvas key={round} stages={stages} overview={overview} view={view} now={now} rounds={rounds}
+          selectedNodeId={drawer?.id} onSelectNode={select} onClear={reset} onRound={chooseRound} />}
       </div>
-
-      {/* 点击任务节点后打开的详情抽屉 */}
-      {selectedItem && (
-        <TaskNodeDetailDrawer
-          item={selectedItem}
-          nodeMap={overview.nodeMap}
-          expert={selectedExpert}
-          onReviewApprovals={approvals.length > 0 ? () => {
-            setSelectedNodeId(null);
-            const disclosure = approvalDisclosure.current;
-            if (!disclosure) return;
-            disclosure.open = true;
-            disclosure.querySelector("summary")?.focus();
-          } : undefined}
-          onSelectNode={(id) => setSelectedNodeId(id)}
-          onOpenChanges={onOpenChanges}
-          onClose={() => setSelectedNodeId(null)}
-          compact={compact}
-          projectPath={task?.workspacePath}
-        />
-      )}
+      <WorkflowFooter view={view} entries={entries} overview={overview} commands={commands} onPane={navigate} pane={drawer} />
     </div>
-  );
+    {drawer && <WorkflowDrawer key={drawer.kind + drawer.id} pane={drawer} task={task} view={view} overview={overview}
+      detail={detail} experts={experts} entries={entries} commands={commands} drafts={drafts ?? localDrafts.current} onPane={navigate}
+      onOpenChanges={onOpenChanges} onReviewApprovals={approvals.length ? () => {
+        navigate();
+        if (approvalDisclosure.current) {
+          approvalDisclosure.current.open = true;
+          approvalDisclosure.current.querySelector("summary")?.focus();
+        }
+      } : undefined} />}
+  </div>;
 }
 
 function ExecutionAttention({
@@ -553,167 +350,6 @@ function ExecutionAttention({
   );
 }
 
-/** 协作流程图画布：按「轮次 + 拓扑阶段」排布节点（最新轮次在最前），用动态测量的 SVG 贝塞尔曲线连接依赖关系 */
-function DagGraphCanvas({
-  stages,
-  nodeMap,
-  edges,
-  zoom,
-  onCanvasWidth,
-  selectedNodeId,
-  onSelectNode,
-  compact,
-  showRoundLabel
-}: {
-  stages: VisualStage[];
-  nodeMap: Record<string, VisualNodeItem>;
-  edges: VisualEdge[];
-  zoom: number;
-  onCanvasWidth: (width: number) => void;
-  selectedNodeId: string | null;
-  onSelectNode: (nodeId: string) => void;
-  compact: boolean;
-  showRoundLabel: boolean;
-}) {
-  const canvasRef = useRef<HTMLDivElement>(null);
-  const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [measuredEdges, setMeasuredEdges] = useState<MeasuredEdge[]>([]);
-  const [svgSize, setSvgSize] = useState({ width: 0, height: 0 });
-
-  const visibleIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const st of stages) {
-      for (const item of st.nodes) set.add(item.nodeId);
-    }
-    return set;
-  }, [stages]);
-
-  const activeEdges = useMemo(
-    () => edges.filter((e) => visibleIds.has(e.from) && visibleIds.has(e.to)),
-    [edges, visibleIds]
-  );
-
-  const measure = useCallback(() => {
-    const container = canvasRef.current;
-    if (!container) return;
-    const baseRect = container.getBoundingClientRect();
-    const nextEdges: MeasuredEdge[] = [];
-
-    for (const edge of activeEdges) {
-      const fromEl = nodeRefs.current[edge.from];
-      const toEl = nodeRefs.current[edge.to];
-      if (!fromEl || !toEl) continue;
-
-      const fr = fromEl.getBoundingClientRect();
-      const tr = toEl.getBoundingClientRect();
-      const x1 = (fr.right - baseRect.left) / zoom;
-      const y1 = (fr.top + fr.height / 2 - baseRect.top) / zoom;
-      const x2 = (tr.left - baseRect.left) / zoom;
-      const y2 = (tr.top + tr.height / 2 - baseRect.top) / zoom;
-      const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
-      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-      nextEdges.push({ edge, d, endX: x2, endY: y2 });
-    }
-
-    onCanvasWidth(container.scrollWidth);
-    setSvgSize({ width: container.scrollWidth, height: container.scrollHeight });
-    setMeasuredEdges(nextEdges);
-  }, [activeEdges, zoom, onCanvasWidth]);
-
-  useLayoutEffect(() => {
-    measure();
-    const container = canvasRef.current;
-    if (!container || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => measure());
-    ro.observe(container);
-    return () => ro.disconnect();
-  }, [measure, stages]);
-
-  if (stages.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center p-6 text-xs text-fg-faint">
-        当前筛选条件下暂无匹配任务
-      </div>
-    );
-  }
-
-  return (
-    <div
-      className="relative min-h-full w-max p-5"
-      style={{ zoom }}
-      ref={canvasRef}
-    >
-      {/* 动态依赖连线层 */}
-      {measuredEdges.length > 0 && (
-        <svg
-          className="pointer-events-none absolute top-0 left-0 z-0 overflow-visible"
-          width={svgSize.width}
-          height={svgSize.height}
-          aria-hidden="true"
-        >
-          {measuredEdges.map(({ edge, d, endX, endY }) => {
-            const stroke =
-              edge.state === "completed"
-                ? "var(--green)"
-                : edge.state === "active"
-                  ? "var(--blue)"
-                  : edge.state === "failed"
-                    ? "var(--red)"
-                    : "var(--border-strong)";
-            const connected = !selectedNodeId || edge.from === selectedNodeId || edge.to === selectedNodeId;
-            return (
-              <g key={edge.id} opacity={connected ? 1 : 0.2}>
-                <path
-                  d={d}
-                  fill="none"
-                  stroke={stroke}
-                  strokeWidth={edge.state === "active" || edge.state === "completed" ? 2 : 1.5}
-                  strokeDasharray={edge.state === "active" ? "5 4" : undefined}
-                  opacity={edge.state === "pending" ? 0.8 : 0.92}
-                />
-                <circle cx={endX} cy={endY} r={3} fill={stroke} />
-              </g>
-            );
-          })}
-        </svg>
-      )}
-
-      {/* 阶段列：最新轮次在最前（最左），同一轮内按拓扑顺序递增 */}
-      <div className={`relative z-10 flex items-start ${compact ? "gap-8" : "gap-12"}`}>
-        {stages.map(({ round, indexInRound, nodes: stageNodes }) => (
-          <div
-            key={`${round}_${indexInRound}`}
-            className={`flex shrink-0 flex-col gap-3 ${compact ? "w-[236px]" : "w-[272px]"}`}
-          >
-            <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-medium text-fg-faint">
-                {showRoundLabel ? `第 ${round} 轮 · 阶段 ${indexInRound + 1}` : `阶段 ${indexInRound + 1}`}
-                {stageNodes.length > 1 ? ` · ${stageNodes.length} 并行` : ""}
-              </span>
-            </div>
-
-            <div className="flex flex-col gap-3">
-              {stageNodes.map((item) => (
-                <TaskNodeCard
-                  key={item.nodeId}
-                  item={item}
-                  activity={nodeActivity(item, nodeMap)}
-                  selected={selectedNodeId === item.nodeId}
-                  onSelect={() => onSelectNode(item.nodeId)}
-                  buttonRef={(el) => {
-                    nodeRefs.current[item.nodeId] = el;
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/** 卡片模式：不画连线，按「轮次 → 阶段」纵向铺开任务卡片墙，便于窄栏与多轮快速浏览 */
 function TaskCardWall({
   stages,
   nodeMap,

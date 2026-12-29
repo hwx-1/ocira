@@ -1,3 +1,4 @@
+import { ChoiceField } from "./Controls";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Loader2, LogOut, Plus, RefreshCw, Settings2 } from "lucide-react";
@@ -157,11 +158,12 @@ export function PlatformForm({ status, accountId, createNew, busy, channels, res
           placeholder="https://example.com" onChange={e => { clearAuth(); setWebsite(e.target.value); }} />
       </label>}
     </div>
-    {!keyed && !!channels.length && <select aria-label={t("platform.channel")} value={channelId} disabled={busy}
-      onChange={e => setChannelId(e.target.value)} className={INPUT_CLASS}>
-      <option value="" disabled>{t("platform.channel")}</option>
-      {channels.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-    </select>}
+    {!keyed && !!channels.length && <ChoiceField aria-label={t("platform.channel")} value={channelId} disabled={busy} onChange={setChannelId}
+      options={[
+        ["", t("platform.channel"), true],
+        ...channels.map(item => [item.id, item.name] as const)
+      ]}
+      className={INPUT_CLASS} />}
     <div className="flex flex-wrap items-center justify-end gap-2">
       <p className="mr-auto min-w-40 flex-1 text-[11px] text-fg-faint">
         {t(status?.linked && !rename && !createNew ? "platform.switchHint" : "platform.privacy")}
@@ -438,11 +440,12 @@ export function PlatformAccount({
           {acc.organizations.length > 0 && (!corp || acc.organizations.length > 1) &&
             <label className="flex items-center gap-2">
               <span className="shrink-0">{t("platform.company")}</span>
-              <select className={INPUT_CLASS} value={acc.corpId ?? ""} disabled={disabled}
-                onChange={e => void run("refresh", { accountId: acc.id, corpId: e.target.value })}>
-                <option value="" disabled>{t("platform.chooseCompany")}</option>
-                {acc.organizations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select>
+              <ChoiceField className={INPUT_CLASS} value={acc.corpId ?? ""} disabled={disabled}
+                options={[
+                  ["", t("platform.chooseCompany"), true],
+                  ...acc.organizations.map(item => [item.id, item.name] as const)
+                ]}
+                onChange={choiceValue => void run("refresh", { accountId: acc.id, corpId: choiceValue })} />
             </label>}
           {corp && <PlatformUsage quota={acc.quota} />}
           {summary && <p className="text-fg-faint">{t("platform.tokens", {

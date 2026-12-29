@@ -5,10 +5,10 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { SandboxNetworkMode, WindowsSandboxBackend } from "@myagent/protocol-sdk";
 import { daemonConfig, type SandboxMode } from "../config.js";
-import type { SandboxedSpawn } from "./seatbelt.js";
+import type { SandboxedSpawn } from "./terminal-launch.js";
 import { buildSandboxEnv, isSecretEnvKey } from "./env-policy.js";
-import { PROJECT_CONTROL_PATHS } from "./project-control-paths.js";
 import {
+  DEFAULT_PROTECTED_SUBPATH_NAMES,
   collectProtectedSubpaths,
   collectSensitiveReadPaths,
   isPathInside,
@@ -28,7 +28,7 @@ import {
  *    - workspace-write 仅对工作区与独立临时目录授予低完整性写标签，并把 `.git` / `.myagent` / `.ocira` 等保护子路径锁定为中完整性只读；
  *    - 敏感凭据读保护（`--deny-read`）与 Windows 保留设备名/设备命名空间（`NUL`/`CON`/`\\.\`/`\\?\`）校验；
  *    - networkMode="off" 启用无网络能力位的 AppContainer（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES，内核 WFP 断网，免管理员权限）；
- *    - networkMode="restricted" 通过托管本地过滤代理转发并剥离无关代理变量。
+ *    - 无法强制锁定网络代理时拒绝 networkMode="restricted"。
  * 2. `windows-wsl2`（WSL2 + Bubblewrap）：
  *    - 经 `wsl.exe --exec /usr/bin/bwrap` 在 WSL2 Linux 发行版内构建 user/pid/ipc/uts/mount 与可选 `--unshare-net` 网络命名空间，
  *      仅挂载转换后的工作区路径并把 `.git` / `.myagent` / `.ocira` 覆写挂载为只读。
@@ -48,6 +48,7 @@ export interface WindowsSandboxOptions {
   protectGitDir?: boolean;
   denySensitiveReads?: boolean;
   excludeTmpdirEnvVar?: boolean;
+  requirePinnedRuntime?: boolean;
   backend?: WindowsSandboxBackend;
   /** 可选指定 WSL2 发行版名称；留空走默认发行版 */
   wslDistro?: string;
@@ -1178,15 +1179,19 @@ export function wrapWithWindowsSandbox(
   command: string,
   options: WindowsSandboxOptions
 ): SandboxedSpawn & { env: Record<string, string> } {
+  if (options.networkMode === "restricted") throw new Error("Windows 终端无法强制使用受限网络代理");
   if (isWindowsSandboxConfigured()) {
     return wrapWithOfficialWindowsSandbox(command, {
       workspaceRoot: options.workspaceRoot,
-      extraRoots: options.extraRoots ?? [],
+      extraRoots: [...(options.extraRoots ?? []), ...(options.extraWritableRoots ?? [])],
+      protectedRoots: options.protectedRoots,
+      denySensitiveReads: options.denySensitiveReads,
+      protectGitDir: options.protectGitDir,
       mode: options.mode,
       allowNetwork: (options.networkMode ?? (options.allowNetwork ? "full" : "off")) !== "off"
     });
   }
-  if (process.platform !== "win32") {
+  if (options.requirePinnedRuntime || process.platform !== "win32") {
     throw new Error("需要配置经过校验的官方 Codex Windows 沙箱运行时");
   }
   const networkMode: SandboxNetworkMode = options.networkMode ?? (options.allowNetwork ? "full" : "off");
@@ -1320,7 +1325,7 @@ export function isWindowsSandboxConfigured(): boolean {
 
 function wrapWithOfficialWindowsSandbox(
   command: string,
-  opts: { workspaceRoot: string; extraRoots: readonly string[]; mode: Exclude<SandboxMode, "full-access">; allowNetwork: boolean }
+  opts: WindowsSandboxOptions & { extraRoots: readonly string[] }
 ): SandboxedSpawn & { env: Record<string, string> } {
   const codex = pinnedCodex();
   if (!codex || !isWindowsSandboxConfigured()) throw new Error("需要配置经过校验的官方 Codex Windows 沙箱运行时");
@@ -1330,8 +1335,11 @@ function wrapWithOfficialWindowsSandbox(
   const shell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   if (!fs.statSync(shell).isFile()) throw new Error("系统 PowerShell 不可用");
   const roots = [...new Set([opts.workspaceRoot, ...opts.extraRoots].map((root) => fs.realpathSync.native(root)))];
+  const protectedPaths = [...new Set([engineHome, db, ...(opts.protectedRoots ?? []),
+    ...(opts.denySensitiveReads === false ? [] : collectSensitiveReadPaths({ workspaceRoots: [] }))
+  ].map(realpathOrResolve))];
   const forbidden = [
-    engineHome, db, path.dirname(codex), systemRoot,
+    ...protectedPaths, path.dirname(codex), systemRoot,
     ...(process.env.ProgramFiles ? [process.env.ProgramFiles] : [])
   ];
   for (const root of roots) {
@@ -1348,7 +1356,8 @@ function wrapWithOfficialWindowsSandbox(
   const metadata = new Map<string, string>();
   if (opts.mode === "workspace-write") {
     for (const root of roots) {
-      for (const leaf of PROJECT_CONTROL_PATHS) {
+      for (const leaf of DEFAULT_PROTECTED_SUBPATH_NAMES) {
+        if (leaf === ".git" && opts.protectGitDir === false) continue;
         const entry = path.join(root, leaf);
         const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
         if (!stat) continue;
@@ -1385,7 +1394,7 @@ function wrapWithOfficialWindowsSandbox(
     fs.mkdirSync(scratch);
     fs.writeFileSync(
       path.join(state, "config.toml"),
-      windowsSandboxProfile(opts.mode, opts.allowNetwork, roots, state, scratch, [engineHome, db], [...metadata.values()]),
+      windowsSandboxProfile(opts.mode, opts.allowNetwork, roots, state, scratch, protectedPaths, [...metadata.values()]),
       { flag: "wx" }
     );
     const env: Record<string, string> = {

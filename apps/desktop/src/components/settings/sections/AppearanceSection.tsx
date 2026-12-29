@@ -1,3 +1,5 @@
+import { ColorField } from "../../ColorField";
+import { ValueSlider } from "../../Controls";
 import React, { useEffect, useRef, useState } from "react";
 import { Check, ChevronRight, Clipboard, Download, Monitor, Moon, Pipette, RotateCcw, Sun, Upload } from "lucide-react";
 import { useI18n } from "../../../lib/i18n";
@@ -87,13 +89,8 @@ function ColorSetting({ label, value, fallback, onChange, background }: {
   return (
     <Row label={label}>
       <div className="flex min-w-0 flex-wrap items-start gap-2">
-        <input
-          type="color"
-          aria-label={t("appearance.pickColor", { label })}
-          className="h-8 w-10 shrink-0 cursor-pointer rounded-md border-0 bg-subtle p-0.5"
-          value={parseHexColor(value) || fallback}
-          onChange={(event) => onChange(event.currentTarget.value)}
-        />
+        <ColorField label={t("appearance.pickColor", { label })} value={parseHexColor(value) || fallback}
+          onChange={onChange} />
         <AppearanceInput label={label} value={value} placeholder={fallback}
           parse={background ? parseBackgroundColor : parseHexColor}
           onChange={onChange} error={t(background ? "appearance.invalidBackground" : "appearance.invalidColor")} />
@@ -304,9 +301,8 @@ export function AppearanceSection() {
           <ColorSetting label={t("appearance.sidebarBackground")} value={palette.sidebarBackground} fallback={dark ? "#101114" : "#f7f7f8"}
             background onChange={(sidebarBackground) => updatePalette({ sidebarBackground })} />
           <Row label={t("appearance.themeContrast")}>
-            <input type="range" aria-label={t("appearance.themeContrast")} min={0} max={100}
-              className="w-28 accent-accent" value={palette.themeContrast ?? 50}
-              onChange={(event) => updatePalette({ themeContrast: event.currentTarget.valueAsNumber })} />
+            <ValueSlider label={t("appearance.themeContrast")} value={palette.themeContrast ?? 50}
+              onChange={themeContrast => updatePalette({ themeContrast })} />
             <output className="w-10 text-right text-xs tabular-nums text-fg-muted">{palette.themeContrast ?? 50}</output>
             {palette.themeContrast != null && <Button onClick={() => updatePalette({ themeContrast: null })}>{t("common.reset")}</Button>}
           </Row>

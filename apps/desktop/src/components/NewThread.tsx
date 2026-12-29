@@ -1,6 +1,6 @@
 import React from "react";
 import { OciraMark } from "./OciraMark";
-import { History, Keyboard, GitPullRequest, UsersRound } from "lucide-react";
+import { History, Keyboard, GitPullRequest, Sparkles, UsersRound } from "lucide-react";
 import { usePrefs } from "../hooks/usePrefs";
 import { useI18n } from "../lib/i18n";
 import type { TaskSummary } from "../lib/workspace-types";
@@ -15,7 +15,7 @@ interface NewThreadProps {
   dockOpen?: boolean;
 }
 
-/** Ocira V2 工作台启动页：品牌锚点 + 统一任务输入框 + 三栏工程快捷卡片 + 继续任务 */
+/** Launch surface with editable prompt suggestions and a shortcut to the last task. */
 export function NewThread({ composer, onSuggest, recentTask, onResume, dockOpen }: NewThreadProps) {
   const { prefs } = usePrefs();
   const { t, lang } = useI18n();
@@ -45,20 +45,17 @@ export function NewThread({ composer, onSuggest, recentTask, onResume, dockOpen 
       <div className="my-auto flex shrink-0 flex-col items-center px-6 py-8">
         <OciraMark animated />
         <h1>{t("newThread.heading")}</h1>
-        <p className="oc-home-sub">
-          {en
-            ? "Worktrees isolate changes by default · Review diffs and approve commands safely"
-            : "工作树默认隔离主分支改动 · 可随时审阅代码差异并安全审批命令"}
-        </p>
         <div className="w-full">{composer}</div>
+        <p className="mt-3 flex items-center justify-center gap-1.5 text-xs text-fg-muted">
+          <Sparkles size={14} aria-hidden />
+          {en ? "For multi-step tasks, the agent plans the workflow. You can edit steps as it runs." :
+            "多步骤任务由 Agent 自动编写工作流，执行中可以随时调整。"}
+        </p>
         {prefs.showSuggestedPrompts && <div className={`oc-suggestions ${chatColumnMax(dockOpen)}`}>
           {suggestions.map(([Icon, label, desc, prompt]) =>
-            <button type="button" key={label} className="oc-button oc-recipe-card" onClick={() => onSuggest(prompt)}>
-              <span className="oc-recipe-head">
-                <Icon size={15} aria-hidden />
-                <strong>{label}</strong>
-              </span>
-              <span className="oc-recipe-desc">{desc}</span>
+            <button type="button" key={label} className="oc-button oc-recipe" title={desc} onClick={() => onSuggest(prompt)}>
+              <Icon size={15} aria-hidden />
+              <span>{label}</span>
             </button>)}
         </div>}
         {prefs.showSuggestedPrompts && recentTask && <div className={`mt-3 flex w-full flex-col gap-0.5 ${chatColumnMax(dockOpen)}`}>

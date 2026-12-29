@@ -1,7 +1,36 @@
 import { expect, it } from "vitest";
 import { DagExecutionPlanSchema, PlannedDagNodeSchema } from "./dag.js";
+import {
+  WorkflowControlParamsSchema, WorkflowRevisionParamsSchema, WorkflowSuggestionParamsSchema, WorkflowSuggestionSchema
+} from "./rpc.js";
 
 const node = { id: "step_1", title: "回答", expertId: "general", instruction: "计算 31 + 16" };
+
+it("only accepts versioned workflow controls and instruction-only revisions", () => {
+  const turn = { taskId: "task", round: 1, attemptId: "attempt-1" };
+  const target = { ...turn, expectedRevision: 0, nodeId: "step_1" };
+  const revise = { ...target, instruction: "  先核对输入  " };
+  expect(WorkflowRevisionParamsSchema.parse(revise).instruction).toBe("先核对输入");
+  for (const invalid of [{ writePaths: [] }, { dependsOn: [] }, { expertId: "admin" }, { round: 0 },
+    { expectedRevision: -1 }, { attemptId: undefined }, { instruction: " " }, { instruction: "字".repeat(4001) }]) {
+    expect(WorkflowRevisionParamsSchema.safeParse({ ...revise, ...invalid }).success).toBe(false);
+  }
+  for (const action of ["pause", "resume", "finish"]) {
+    const request = { ...turn, action, expectedVersion: 3 };
+    expect(WorkflowControlParamsSchema.parse(request)).toEqual(request);
+    expect(WorkflowControlParamsSchema.safeParse({ ...request, nodeId: "step_1" }).success).toBe(false);
+  }
+  const retry = { ...target, action: "retry", expectedVersion: 4 };
+  expect(WorkflowControlParamsSchema.parse(retry)).toEqual(retry);
+  for (const missing of Object.keys(target).concat("expectedVersion")) {
+    expect(WorkflowControlParamsSchema.safeParse({ ...retry, [missing]: undefined }).success).toBe(false);
+  }
+  const suggestion = { ...target, expectedVersion: 4 };
+  expect(WorkflowSuggestionParamsSchema.parse(suggestion)).toEqual(suggestion);
+  expect(WorkflowSuggestionParamsSchema.safeParse(retry).success).toBe(false);
+  expect(WorkflowSuggestionSchema.safeParse({ guidance: "重新读取", action: "retry" }).success).toBe(false);
+  expect(WorkflowSuggestionSchema.safeParse({ guidance: "字".repeat(601) }).success).toBe(false);
+});
 
 it("normalizes a planner's null writePaths like an omitted scope, including on revalidation", () => {
   const plan = DagExecutionPlanSchema.parse({

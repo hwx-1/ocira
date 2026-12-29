@@ -200,13 +200,20 @@ export function openSeccompBpfFd(opts: {
   const bpf = encodeSeccompBpf(buildSeccompFilterInstructions({ arch, denyNetworkSockets: opts.denyNetworkSockets, plugin: opts.plugin }));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-seccomp-"));
   const file = path.join(dir, "filter.bpf");
-  fs.writeFileSync(file, bpf, { mode: 0o600 });
-  const fd = fs.openSync(file, "r");
-  return {
-    fd,
-    cleanup: () => {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-    }
-  };
+  try {
+    fs.writeFileSync(file, bpf, { mode: 0o600, flag: "wx" });
+    const fd = fs.openSync(file, "r");
+    let closed = false;
+    return {
+      fd,
+      cleanup: () => {
+        if (closed) return;
+        closed = true;
+        try { fs.closeSync(fd); } catch { /* already closed */ }
+      }
+    };
+  } finally {
+    // The open descriptor keeps the filter alive. No pathname needs to survive spawn.
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
 }

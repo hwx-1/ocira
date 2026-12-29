@@ -5,7 +5,6 @@
   justify-content: space-between;
   flex: none;
   padding-block: 0 8px;
-  border-bottom: 1px solid var(--border);
 }
 .oc-navigation-trigger {
   display: inline-flex;
@@ -38,7 +37,6 @@
   margin-inline: -2px;
 }
 .oc-project + .oc-project { margin-top: 4px; }
-.oc-history-title { margin: 14px 8px 4px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: 12px; }
 .oc-project-head, .oc-project-thread { position: relative; display: flex; align-items: center; border-radius: 8px; }
 .oc-project-head:is(:hover, :focus-within, :has([data-state=open])) { background: var(--bg-hover); }
 .oc-project-toggle, .oc-project-select {
@@ -115,4 +113,59 @@
   :root:not([data-reduce-motion=true]) .oc-navigation-drawer[data-state=closed] { animation: oc-navigation-close .13s ease-in forwards; pointer-events: none; }
   :root:not([data-reduce-motion=true]) :is(.oc-project-actions, .oc-thread-archive, .oc-thread-time) { transition: opacity .12s; }
   :root:not([data-reduce-motion=true]) .oc-navigation-trigger > svg:last-of-type { transition: rotate .18s var(--oc-ease); }
+}
+
+.oc-history { margin-top: 18px; }
+.oc-history-opener, .oc-history-heading {
+  display: flex; align-items: center; gap: 8px; padding: 0 9px;
+  width: 100%; height: 34px; border-radius: 8px;
+  font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums;
+}
+.oc-history-opener:hover, .oc-history-opener[aria-expanded=true] { background: var(--bg-hover); color: var(--text-primary); }
+.oc-history-dialog {
+  display: flex; flex-direction: column; gap: 14px; padding: clamp(14px, 3vw, 24px);
+  width: min(620px, 100%); max-height: min(620px, 88vh); min-height: min(440px, 88vh); overflow: auto;
+}
+.oc-history-dialog h2 { font-size: 20px; font-weight: 600; }
+.oc-history-results { min-height: 80px; overflow-y: auto; overscroll-behavior: contain; padding: 4px; margin-inline: -8px; }
+.oc-history-item { display: flex; align-items: center; gap: 5px; padding-right: 8px; border-radius: 11px; }
+.oc-history-item:hover, .oc-history-item:focus-within { background: var(--bg-subtle); }
+.oc-history-item:has([aria-current]) { background: var(--bg-active); }
+[data-history-select] {
+  display: flex; min-width: 0; flex: 1; align-items: center; text-align: left; gap: 10px;
+  border-radius: 9px; padding: 10px 8px; font-size: 13px; color: var(--text-primary);
+}
+
+.oc-project-icon.oc-history-icon { width: auto; gap: 8px; padding-inline: 6px; }
+.oc-project-toggle .oc-task-marker { flex: none; }
+
+.oc-thread-feedback {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--amber);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.oc-thread-feedback[data-state=approval] {
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--oc-full-access);
+  background: color-mix(in srgb, var(--oc-brand-orange) 11%, transparent);
+}
+.oc-project-toggle > .oc-thread-feedback { margin-left: auto; }
+.oc-project-select:has(.oc-thread-feedback) { font-weight: 500; }
+.oc-thread-feedback[data-state=failed] { color: var(--red); }
+.oc-thread-feedback[data-state=completed] { color: var(--green); }
+.oc-project-thread:has(.oc-thread-archive):is(:hover,:focus-within) .oc-project-select:has(.oc-thread-feedback) { padding-right: 33px; }
+.oc-sidebar-tools > button:has(.oc-rail-attention) { position: relative; }
+.oc-rail-attention {
+  position: absolute;
+  width: 7px; height: 7px;
+  top: 3px; right: 2px;
+  border-radius: 50%;
+  background: var(--oc-full-access);
 }

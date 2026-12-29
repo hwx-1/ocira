@@ -206,7 +206,7 @@ export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, o
   })();
 
   return (
-    <div className="mb-2 w-full">
+    <div data-live-activity className="mb-2 w-full">
       <div className="overflow-hidden rounded-xl bg-subtle/80 py-1.5">
         {/* 头部单行摘要（无负边距、无溢出胶囊，不与上方卡片或下方输入框重叠） */}
         <div className="flex min-w-0 items-center gap-2 px-3 py-0.5 text-[12px]">

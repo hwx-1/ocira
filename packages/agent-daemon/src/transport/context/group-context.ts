@@ -9,6 +9,7 @@ import { formatGroupSoulPrompt } from "../../system/group-soul.js";
 import { buildDirectives } from "../../system/directives.js";
 import { canSaveChatAssets } from "../../system/generated-assets.js";
 import { engineSettings } from "../../system/settings.js";
+import { browserRequest } from "../../intent/browser.js";
 import { CHAT_ASSET_RULE, CHAT_INLINE_RULE, GROUP_CHAT_SYSTEM_PROMPT } from "./chat-prompts.js";
 
 interface GroupTurn {
@@ -49,14 +50,15 @@ export function buildGroupReply(
   snapshot: ReturnType<typeof snapshotGroupTurn>
 ) {
   const { groupHistory, userPrompt, groupHandoff, references } = snapshot;
-  const rosterNames = daemonDb
+  const lookup = !options.direction && browserRequest(options.userContent).lookup;
+  const rosterNames = lookup ? [] : daemonDb
     .listGroupMembers(options.groupId)
     .map((id) => daemonDb.getBot(id))
     .filter((member): member is BotRow => Boolean(member && member.enabled))
     .map((member) => member.name);
   const rosterHint = rosterNames.length > 0 ? `当前群内可并行派活的启用成员：${rosterNames.join("、")}。` : "";
   const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。${rosterHint}请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
-  const saveAssets = !options.direction && Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
+  const saveAssets = !options.direction && !lookup && Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
   const retrieval = createTurnRetrieval({
     audience: "project", projectPath: options.projectPath, query: options.userContent
   }, {
@@ -71,14 +73,17 @@ export function buildGroupReply(
     ? `【本群关联项目】主项目：${linkedProjects[0]}；附加关联项目：${linkedProjects.slice(1).join("、")}。`
     : undefined;
   const contextSources = retrieval.assemble();
+  const discussion = lookup
+    ? "你在群聊中回答用户问题，以自己的身份回复，保持简短，不要代替他人发言。"
+    : GROUP_CHAT_SYSTEM_PROMPT;
   const system = [
     role.system,
     groupSoulBlock,
     multiProjectHint,
-    options.direction ? undefined : roleDirective,
+    options.direction || lookup ? undefined : roleDirective,
     options.skillsPrompt,
-    options.direction ?? GROUP_CHAT_SYSTEM_PROMPT,
-    saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE,
+    options.direction ?? discussion,
+    lookup ? undefined : saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE,
     buildDirectives()
   ]
     .filter(Boolean)

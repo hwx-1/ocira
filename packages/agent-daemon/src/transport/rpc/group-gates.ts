@@ -15,7 +15,7 @@ export class GroupGateRpc {
       if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
       const policy = remote ? new RemotePolicy() : undefined;
       const gates = daemonDb.listDecisionGates(groupId)
-        .filter(row => !policy || policy.groups.gate(groupId, row)).map(decisionGateView);
+        .filter(row => !policy || policy.groups.gate(groupId, row)).map(row => ({ ...decisionGateView(row), ...policy?.groups.threadOf(row.taskId) }));
       reply({ groupId, gates });
     },
     "group.gate.resolve": async ({ params, reply, remote, clientOwner }) => {

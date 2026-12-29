@@ -2,16 +2,19 @@ import { prepareGroupModels } from "./group-model.js";
 import { randomUUID } from "node:crypto";
 import type { CoreMessage } from "ai";
 import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, stripGroupDispatchBlocks } from "@myagent/protocol-sdk";
+import type { GroupMessageRow } from "../../db/groups/messages.js";
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { timing, TurnTiming } from "../../context/turn-timing.js";
 import type { GroupDiscussionReply } from "../../system/group-auto-dispatch.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../../system/generated-assets.js";
-import { GroupReplyDraft, publicDiscussionError, boundedReply, watchGroupReply } from "./group-reply-draft.js";
+import { GroupReplyDraft, publicReviewText, publicDiscussionError, boundedReply, watchGroupReply } from "./group-reply-draft.js";
 import { continueTextStream } from "../../model-pool/text-continuation.js";
 import { engineSettings } from "../../system/settings.js";
 import { snapshotGroupTurn, buildGroupReply } from "../context/group-context.js";
 import type { ChatMcpTurn } from "./chat-mcp.js";
+import { chatBrowser } from "./chat-browser.js";
+import { publicGroupSource } from "../../system/group-handoff.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
 function signalSuperseded(options: { groupId: string; threadId?: string; replyToId: number }) {
@@ -19,7 +22,7 @@ function signalSuperseded(options: { groupId: string; threadId?: string; replyTo
 }
 
 export class GroupDiscussion {
-  constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp" | "chatComputer">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "connections" | "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp" | "chatComputer">) {}
 
   private readonly active = new Map<string, { groupId: string; threadId: string; replay: (notify: (event: unknown) => void) => void }>();
 
@@ -46,6 +49,8 @@ export class GroupDiscussion {
     skillsPrompt?: string;
     direction?: string;
     discussionOnly?: boolean;
+    /** Reviews commit together with the plan transition. The normal chat writer must not publish them independently. */
+    commitReview?: (draft: { botId: string; content: string; meta: Record<string, unknown> }) => GroupMessageRow;
     executionOwner?: string;
     desktopOwner?: string;
     signal?: AbortSignal;
@@ -58,6 +63,10 @@ export class GroupDiscussion {
       const snapshot = snapshotGroupTurn(scopedOptions);
       // 本轮讨论成功落库的回复：全部目标结算后据此判断「对话 → 自动派活」。
       const settledReplies: GroupDiscussionReply[] = [];
+      const panel = {};
+      // Synthetic review, correction and summary turns must never inherit browser access.
+      const browserSource = options.desktopOwner && !options.discussionOnly && !options.commitReview
+        ? publicGroupSource(options.groupId, options.replyToId, threadId) : undefined;
       // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
       await Promise.all(
         options.targets.map((bot) => new TurnTiming().run(async () => {
@@ -70,7 +79,7 @@ export class GroupDiscussion {
           let thinkingStartedAt: number | null = null;
           let thinkingDurationMs: number | undefined;
 
-          this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "running" });
+          this.services.events.emit({ type: "group.member_status", groupId: options.groupId, threadId, botId: freshBot.id, taskId: null, status: "running" });
           const stream = { type: "group.chat_stream", groupId: options.groupId, threadId, botId: freshBot.id,
             streamId, replyToId: options.replyToId };
           this.services.events.emit({ ...stream, phase: "start" });
@@ -91,7 +100,7 @@ export class GroupDiscussion {
             if (frame.delta?.trim()) trace.mark("firstTextMs");
             lastStage = undefined;
             this.services.events.emit({ ...stream, modelId: routedModelId || undefined, ...frame });
-          });
+          }, options.commitReview ? publicReviewText : undefined);
           this.active.set(streamId, {
             groupId: options.groupId,
             threadId,
@@ -126,18 +135,23 @@ export class GroupDiscussion {
             const { system, contextSources, messages, saveAssets, groupHandoff } = buildGroupReply(scopedOptions, freshBot, snapshot);
             const selected = modelPool.selectBotModel(freshBot.preferred_model_id, freshBot.reasoning_effort);
             await this.services.plugins.pluginRuntimeReady;
-            if (!options.discussionOnly) mcp = this.services.chatMcp.open({
+            const supportsTools = modelPool.supportsChatTools(selected);
+            const browser = browserSource?.sender !== "user" ? undefined : chatBrowser(this.services.connections, {
+              owner: options.desktopOwner, groupId: options.groupId, threadId, projectPath: options.projectPath,
+              botId: freshBot.id, request: browserSource.content, signal, supportsTools, panel, progress: () => idle.progress(false)
+            });
+            if (!options.discussionOnly && !options.commitReview) mcp = this.services.chatMcp.open({
               id: streamId, owner: options.desktopOwner, groupId: options.groupId, signal,
               projectPath: options.projectPath, botId: freshBot.id, system, request: options.userContent,
-              supportsTools: modelPool.supportsChatTools(selected), progress: () => idle.progress(false)
+              supportsTools, progress: () => idle.progress(false)
             });
-            if (!options.discussionOnly) computer = this.services.chatComputer.open({
+            if (!options.discussionOnly && !options.commitReview) computer = this.services.chatComputer.open({
               chatId: streamId, owner: options.desktopOwner, groupId: options.groupId, projectPath: options.projectPath,
               signal, botId: freshBot.id, expertId: freshBot.expert_id ?? undefined, request: options.userContent,
-              supportsTools: modelPool.supportsChatTools(selected), modelSelection: selected
+              supportsTools, modelSelection: selected
             });
-            const tools = { ...computer?.tools, ...mcp?.tools };
-            const instructions = [system, mcp?.rule, computer?.rule].filter(Boolean).join("\n\n");
+            const tools = { ...computer?.tools, ...mcp?.tools, ...browser?.tools };
+            const instructions = [system, mcp?.rule, computer?.rule, browser?.rule].filter(Boolean).join("\n\n");
             trace.mark("preparedMs");
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
@@ -150,7 +164,7 @@ export class GroupDiscussion {
               ...selected,
               ...(routedEndpointId ? { endpointId: routedEndpointId, logicalModelId: routedModelId, preferredModelId: routedModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
               system: instructions, contextSources, tools: Object.keys(tools).length ? tools : undefined,
-              maxSteps: computer?.tools ? 24 : mcp?.tools ? 12 : undefined,
+              maxSteps: computer?.tools ? 24 : mcp?.tools || browser?.tools ? 12 : undefined,
               messages: continuationMessages,
               onRetry: ({ attempt, delayMs }) => {
                 thinkingStartedAt = null;
@@ -194,33 +208,24 @@ export class GroupDiscussion {
             signal.throwIfAborted();
             const { body: finalText, progress } = finishDraft();
             if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
-            const ingested = ingestGeneratedAssets({
+            const ingested = options.commitReview ? { text: finalText, assets: [] } : ingestGeneratedAssets({
               text: finalText, projectPath: options.projectPath, sandbox: saveAssets && !options.discussionOnly ? engineSettings.get().sandbox : undefined
             });
             const rawContent = ingested.assets.length > 0 ? ingested.text : finalText;
-            const planOptions = options.discussionOnly ? undefined : extractGroupPlanOptions(rawContent);
-            const content = options.direction && /^```(?:group-)?dispatch\s*\n[\s\S]*```$/i.test(rawContent.trim())
-              ? "已提交分工，等待系统校验。" : stripGroupDispatchBlocks(rawContent);
+            const planOptions = options.discussionOnly || options.commitReview ? undefined : extractGroupPlanOptions(rawContent);
             if (ingested.assets.length > 0) {
-              draft.append(`\n\n${formatGeneratedAssetsNotice(ingested.assets)}`);
+              draft.append("\n\n" + formatGeneratedAssetsNotice(ingested.assets));
               draft.finish();
             }
-            const msg = daemonDb.appendGroupMessage({
-              groupId: options.groupId,
-              threadId,
-              sender: "bot",
-              botId: freshBot.id,
-              kind: "text",
-              content,
-              taskId: null,
-              meta: {
-                mode: "chat",
-                modelId: routedModelId || undefined,
-                replyToId: options.replyToId,
-                ...(planOptions ? { planOptions } : {}),
-                ...progress
-              }
-            });
+            const meta = { mode: "chat", modelId: routedModelId || undefined, replyToId: options.replyToId,
+              ...(planOptions ? { planOptions } : {}), ...progress };
+            const msg = options.commitReview
+              ? options.commitReview({ botId: freshBot.id, content: rawContent, meta })
+              : daemonDb.appendGroupMessage({
+                groupId: options.groupId, threadId, sender: "bot", botId: freshBot.id, kind: "text", taskId: null, meta,
+                content: options.direction && /^```(?:group-)?dispatch\s*\n[\s\S]*```$/i.test(rawContent.trim())
+                  ? "已提交分工，等待系统校验。" : stripGroupDispatchBlocks(rawContent)
+              });
             this.services.events.emit({
               ...stream,
               phase: "done",
@@ -228,12 +233,21 @@ export class GroupDiscussion {
               message: msg
             });
             this.services.events.emit({ type: "group.message", groupId: options.groupId, threadId, message: msg });
-            this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
+            this.services.events.emit({ type: "group.member_status", groupId: options.groupId, threadId, botId: freshBot.id, taskId: null, status: "completed" });
             this.services.events.publishTiming("group", trace, "done");
             settledReplies.push({ messageId: msg.id, botId: freshBot.id, botName: freshBot.name, content: rawContent });
           } catch (err) {
-            const { body: replyText, progress } = finishDraft();
+            const { body: partialText, progress } = finishDraft();
+            const replyText = options.commitReview ? publicReviewText(partialText).trim() : partialText;
             if (!daemonDb.getGroup(options.groupId) || !daemonDb.getGroupThread(options.groupId, threadId)) return;
+            if (options.commitReview && options.signal?.aborted) {
+              // A control or new instruction superseded this review. Retire its draft
+              // without displaying an outdated verdict or treating cancellation as failure.
+              this.services.events.emit({ ...stream, phase: "done" });
+              this.services.events.emit({ type: "group.member_status", groupId: options.groupId, threadId,
+                botId: freshBot.id, taskId: null, status: "idle" });
+              return;
+            }
             const cause = signal.aborted ? signal.reason : err;
             const errMsg = publicDiscussionError(cause instanceof Error ? cause.message : String(cause));
             if (replyText) {
@@ -256,7 +270,7 @@ export class GroupDiscussion {
             });
             this.services.events.emit({ ...stream, phase: "error", error: errMsg, message: sysMsg });
             this.services.events.emit({ type: "group.message", groupId: options.groupId, threadId, message: sysMsg });
-            this.services.events.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
+            this.services.events.emit({ type: "group.member_status", groupId: options.groupId, threadId, botId: freshBot.id, taskId: null, status: "failed" });
             this.services.events.publishTiming("group", trace, "error");
           } finally {
             mcp?.close?.();

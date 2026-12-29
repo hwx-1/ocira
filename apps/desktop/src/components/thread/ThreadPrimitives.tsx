@@ -37,6 +37,7 @@ export function SparkSpinner({ className = "" }: { className?: string }) {
  */
 export function WorkingIndicator({
   label,
+  held,
   startedAt,
   retryAt,
   meta,
@@ -44,6 +45,7 @@ export function WorkingIndicator({
   className = ""
 }: {
   label: string;
+  held?: boolean;
   startedAt?: number;
   retryAt?: number;
   meta?: React.ReactNode;
@@ -55,8 +57,8 @@ export function WorkingIndicator({
   const elapsed = startedAt ? now - startedAt : undefined;
   return (
     <div className={`thread-enter flex min-w-0 items-center gap-2 py-0.5 text-[12.5px] ${className}`} role="status" aria-live="polite">
-      <SparkSpinner />
-      <span className="thinking-shimmer min-w-0 truncate font-medium">{label}…</span>
+      {!held && <SparkSpinner />}
+      <span className={`min-w-0 truncate font-medium ${held ? "text-fg-muted" : "thinking-shimmer"}`}>{label}{!held && "…"}</span>
       {retryAt !== undefined && (
         <span className="shrink-0 tabular-nums text-fg-muted">
           {retryAt > now ? `${Math.ceil((retryAt - now) / 1000)} 秒后重连` : "正在重连"}

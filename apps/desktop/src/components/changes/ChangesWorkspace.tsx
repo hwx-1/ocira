@@ -1,3 +1,5 @@
+import { ChoiceField } from "../Controls";
+import { FileTypeIcon, GIT_TEXT_CLASS } from "../../lib/file-icons";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -75,15 +77,6 @@ interface ChangesWorkspaceProps {
   /** 从对话流点击具体修改文件时，自动选中并定位到该文件 Diff */
   focusFileRequest?: { path: string; nonce: number } | null;
 }
-
-const TONE_CLASS: Record<string, string> = {
-  added: "text-green",
-  untracked: "text-green",
-  modified: "text-amber",
-  deleted: "text-red",
-  renamed: "text-blue",
-  conflict: "text-red"
-};
 
 function fileStatusLabel(file: GitFileChange): string {
   return primaryFileStatus(file);
@@ -402,13 +395,14 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
       </div>
       <div className="flex min-h-8 shrink-0 items-center gap-1 px-2 text-[11px] text-fg-muted">
         <ListFilter size={12} className="shrink-0" />
-        <select aria-label="筛选状态" className="oc-field max-w-[100px] min-w-0 px-1 py-0.5 text-[11px]"
-          value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}>
-          <option value="all">全部</option>
-          <option value="unreviewed">待审查</option>
-          {!c.isWorktree && <option value="staged">含暂存</option>}
-          {!c.isWorktree && c.scope !== "staged" && <option value="unstaged">未暂存</option>}
-        </select>
+        <ChoiceField aria-label="筛选状态" className="oc-field max-w-[100px] min-w-0 px-1 py-0.5 text-[11px]" value={filter}
+          options={[
+            ["all", "全部"],
+            ["unreviewed", "待审查"],
+            ...(!c.isWorktree ? [["staged", "含暂存"] as const] : []),
+            ...(!c.isWorktree && c.scope !== "staged" ? [["unstaged", "未暂存"] as const] : [])
+          ]}
+          onChange={choiceValue => setFilter(choiceValue as typeof filter)} />
         <span className="min-w-0 flex-1 truncate">
           {query || filter !== "all" ? `${visiblePaths.length} 个匹配` : `已审 ${viewedCount}/${files.length}`}
         </span>
@@ -472,10 +466,11 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
               onClick={() => selectFile(file)}
               title={`${file.oldPath ? `${file.oldPath} → ` : ""}${file.path}`}
             >
-              <span className={`w-3.5 shrink-0 text-center font-code text-[11px] ${TONE_CLASS[tone]}`}>{status}</span>
-              <span className={`min-w-0 flex-1 truncate ${seen ? "opacity-65" : ""}`}>{node.name}</span>
+              <span className={`w-3.5 shrink-0 text-center font-code text-[11px] ${GIT_TEXT_CLASS[tone]}`}>{status}</span>
+              <FileTypeIcon name={node.name} size={15} />
+              <span className={`min-w-0 flex-1 truncate ${GIT_TEXT_CLASS[tone]} ${seen ? "opacity-75" : ""}`}>{node.name}</span>
               <span className="change-file-stats flex shrink-0 items-center gap-1">
-                {(file.additions || file.deletions) && (
+                {Boolean(file.additions || file.deletions) && (
                   <span className="flex items-center gap-1 font-code text-[9.5px]">
                     {file.additions ? <span className="text-green">+{file.additions}</span> : null}
                     {file.deletions ? <span className="text-red">−{file.deletions}</span> : null}
@@ -560,18 +555,12 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
               相对基线 {baseRefLabel}
             </span>
           ) : (
-            <select
-              className="oc-field min-w-0 max-w-[110px] shrink px-1.5 py-0.5 text-[11px]"
-              value={c.scope}
-              onChange={(event) => {
+            <ChoiceField className="oc-field min-w-0 max-w-[110px] shrink px-1.5 py-0.5 text-[11px]" value={c.scope}
+              onChange={choiceValue => {
                 setFilter("all");
-                c.setScope(event.target.value as "working" | "staged");
+                c.setScope(choiceValue as "working" | "staged");
               }}
-              title="变更范围"
-            >
-              <option value="working">工作区变更</option>
-              <option value="staged">已暂存</option>
-            </select>
+              options={[["working", "工作区变更"], ["staged", "已暂存"]]} title="变更范围" />
           )}
         </div>
         {/* Dock 紧凑且是 worktree 时（基线标签 + 应用/丢弃 已占满），总数移到文件树头部 */}

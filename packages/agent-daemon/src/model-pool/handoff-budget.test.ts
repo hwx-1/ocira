@@ -69,4 +69,18 @@ describe("独立的多模型交接预算", () => {
     expect(result.messages[0].role).toBe("user");
     expect(result.omitted).toBeGreaterThan(0);
   });
+
+  it("工具续轮允许 SDK 包装的历史文字，工具调用、图片和推理不能变成可裁剪的公开历史", () => {
+    const text = { type: "text", text: "群聊" };
+    const pack = (message: { role: string; content: unknown; toolCallId?: string }) =>
+      budgetGroupHandoff({ core, historyLength: 2 }, {}, "", [
+        { role: "user", content: [text] }, message, question,
+        { role: "tool", content: [{ type: "tool-result", toolName: "browser_fetch", result: "正文" }] }
+      ], []);
+    expect(pack({ role: "assistant", content: [text, text] }).messages).toHaveLength(4);
+    for (const type of ["reasoning", "image", "tool-call", "tool-result"]) {
+      expect(() => pack({ role: "assistant", content: [text, { type }] })).toThrow(/公开文本/);
+    }
+    expect(() => pack({ role: "assistant", content: [text], toolCallId: "call" })).toThrow(/公开文本/);
+  });
 });

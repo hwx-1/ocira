@@ -1,82 +1,69 @@
 import { ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
-import { ChevronRight, History, MessageCircle } from "lucide-react-native";
-import { Appear, PressableScale } from "@/components/ui";
+import { ArrowUpLeft, ChevronRight } from "lucide-react-native";
+import { PressableScale } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
 import { useTheme } from "@/theme/ThemeProvider";
 import { typeScale } from "@/theme/tokens";
-import { Flight, Sky } from "../components/Sky";
 import type { ChatStartProps } from "@shared/src/chat/ChatStart";
+import { Flight } from "../components/Flight";
+
+const maxWidth = 620;
+const inset = 22;
+const introGap = 16;
 
 export function ChatStart({ greeting, starters, onStart, recent, onResume, onHistory, editing, children }: ChatStartProps) {
-  const { width, height, fontScale } = useWindowDimensions();
+  const { height, width, fontScale } = useWindowDimensions();
   const { theme } = useTheme();
-  const compact = width < 360 || height < 740;
-  const narrow = width / fontScale < 345;
-  const stacked = width / fontScale < 300;
-  const size = compact || narrow ? 98 : 136;
+  const compact = height < 840 || width / fontScale < 350;
+  const titleSize = compact ? 26 : 30;
+  const available = Math.min(width, maxWidth) - 2 * inset - introGap;
+  // Reserve the full second line for text, even with wider accessibility fonts.
+  const planeSize = Math.min(compact ? 116 : 138, available - 5 * titleSize * fontScale);
+  const showPlane = planeSize >= 80;
+  const twoLines = showPlane && available - planeSize < 9 * titleSize * fontScale;
   return <ScrollView keyboardDismissMode="interactive" keyboardShouldPersistTaps="handled"
-    contentContainerStyle={[styles.body, { gap: compact ? 11 : 15 }]} showsVerticalScrollIndicator={false}>
-    {!editing && <View style={[styles.hero, { minHeight: compact ? 134 : 162 }]}>
-      <Sky />
-      {!stacked && <View style={styles.plane}><Flight size={size} /></View>}
-      <View style={{ paddingRight: stacked ? 14 : size - 10, gap: 5 }}>
-        <Text numberOfLines={1} style={[styles.greeting, { color: theme.textSecondary }]}>{greeting}</Text>
-        <Text accessibilityRole="header" style={[styles.question, { color: theme.text, fontSize: narrow ? 24 : 27 }]}>
-          今天想{"\n"}完成什么？
+    contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+    <View style={[styles.intro, { paddingVertical: compact ? 10 : 14 }, editing && styles.hidden]}>
+      <View style={styles.introText}>
+        <Text numberOfLines={1} style={[typeScale.body, { color: theme.textSecondary }]}>{greeting}</Text>
+        <Text accessibilityRole="header" accessibilityLabel="今天想完成什么？"
+          style={[styles.title, { color: theme.text, fontSize: titleSize, lineHeight: titleSize + 8 }]}>
+          {twoLines ? "今天想\n完成什么？" : "今天想完成什么？"}
         </Text>
       </View>
-    </View>}
-    {starters.length > 0 && !editing && <Appear delay={60} style={[styles.shortcuts, stacked && styles.vertical]}>
-      {starters.map(({ label, icon: Icon, draft, tone }) =>
-        <PressableScale key={label} accessibilityLabel={label} accessibilityHint="填入草稿，编辑后再发送"
-          onPress={() => onStart(draft)} containerStyle={!stacked && styles.flex}
-          style={pressed => [styles.action, stacked && styles.wide, { backgroundColor: pressed ? theme.bgHover : theme.bgElevated }]}>
-          <View style={[styles.stamp, { backgroundColor: tone === "amber" ? theme.amberBg : tone === "green" ? theme.greenBg : theme.accentSoft }]}>
-            <Icon size={20} color={theme[tone]} strokeWidth={2} />
-          </View>
-          <Text style={[styles.label, { color: theme.text }]}>{label}</Text>
-        </PressableScale>)}
-    </Appear>}
-    <Appear delay={100} style={[styles.device, { backgroundColor: theme.bgElevated }]}>{children}</Appear>
-    {!editing && recent.length > 0 && <Appear delay={145}>
-      <View style={styles.recent}>
-        <Text accessibilityRole="header" style={[typeScale.headline, { color: theme.text }]}>最近对话</Text>
+      {showPlane && <Flight size={planeSize} />}
+    </View>
+    {!editing && starters.map(({ label, icon: Icon, draft }) =>
+      <PressableScale key={label} accessibilityLabel={label} accessibilityHint="填入草稿，编辑后再发送"
+        onPress={() => onStart(draft)} style={pressed => [styles.row, { opacity: pressed ? .5 : 1 }]}>
+        <Icon size={19} color={theme.textSecondary} strokeWidth={1.75} />
+        <Text style={[typeScale.body, { flex: 1, color: theme.text }]}>{label}</Text>
+        <ArrowUpLeft size={17} color={theme.textTertiary} />
+      </PressableScale>)}
+    {!editing && recent.length > 0 && <View style={{ marginTop: compact ? 10 : 14 }}>
+      <View style={[styles.row, { borderBottomColor: theme.border, borderBottomWidth: StyleSheet.hairlineWidth }]}>
+        <Text accessibilityRole="header" style={[typeScale.callout, { color: theme.textSecondary, flex: 1 }]}>最近对话</Text>
         <PressableScale accessibilityLabel="查看全部对话" onPress={onHistory} style={styles.all}>
-          <Text style={[typeScale.callout, { color: theme.accent }]}>全部</Text>
-          <ChevronRight color={theme.accent} size={15} />
+          <Text style={[typeScale.footnote, { color: theme.textTertiary }]}>全部</Text>
+          <ChevronRight color={theme.textTertiary} size={14} />
         </PressableScale>
       </View>
-      {recent.map((chat, index) => {
-        const Icon = index ? History : MessageCircle;
-        return <PressableScale key={chat.id} onPress={() => onResume(chat.id)}
-          accessibilityLabel={"继续对话，" + (chat.title || chat.preview || "未命名对话")}
-          style={pressed => [styles.thread, { borderTopColor: theme.border, borderTopWidth: index ? StyleSheet.hairlineWidth : 0,
-            opacity: pressed ? .55 : 1 }]}>
-          <Icon color={theme.textSecondary} size={17} />
-          <Text numberOfLines={1} style={[styles.flex, styles.threadTitle, { color: theme.text }]}>{chat.title || chat.preview || "未命名对话"}</Text>
-          <Text style={[typeScale.caption, { color: theme.textTertiary }]}>{formatRelativeTime(chat.updatedAt)}</Text>
-        </PressableScale>;
-      })}
-    </Appear>}
+      {recent.map(chat => <PressableScale key={chat.id} onPress={() => onResume(chat.id)}
+        accessibilityLabel={"继续对话，" + (chat.title || chat.preview || "未命名对话")}
+        style={pressed => [styles.row, { opacity: pressed ? .55 : 1 }]}>
+        <Text numberOfLines={1} style={[typeScale.body, { flex: 1, color: theme.text }]}>{chat.title || chat.preview || "未命名对话"}</Text>
+        <Text style={[typeScale.footnote, { color: theme.textTertiary }]}>{formatRelativeTime(chat.updatedAt)}</Text>
+      </PressableScale>)}
+    </View>}
+    <View style={{ marginTop: editing ? 0 : 6 }}>{children}</View>
   </ScrollView>;
 }
-
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  body: { width: "100%", maxWidth: 620, alignSelf: "center", paddingHorizontal: 16, paddingBottom: 14, paddingTop: 6 },
-  hero: { overflow: "hidden", borderRadius: 30, borderCurve: "continuous", paddingLeft: 20, paddingTop: 20, paddingBottom: 33, justifyContent: "center" },
-  plane: { position: "absolute", right: 12, top: 9 },
-  greeting: { fontSize: 15, lineHeight: 21, fontWeight: "500" },
-  question: { fontWeight: "800", letterSpacing: -.8 },
-  shortcuts: { flexDirection: "row", gap: 9 },
-  vertical: { flexDirection: "column" },
-  action: { alignItems: "center", gap: 6, paddingVertical: 11, borderRadius: 20, borderCurve: "continuous" },
-  wide: { flexDirection: "row", paddingHorizontal: 14 },
-  stamp: { height: 32, width: 32, alignItems: "center", justifyContent: "center", borderRadius: 11 },
-  label: { ...typeScale.callout, fontWeight: "600" },
-  device: { paddingHorizontal: 12, borderRadius: 22, borderCurve: "continuous" },
-  recent: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingLeft: 4 },
-  all: { minHeight: 44, minWidth: 52, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 2 },
-  thread: { minHeight: 45, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 5 },
-  threadTitle: { fontWeight: "500", fontSize: 15, lineHeight: 22 }
+  body: { width: "100%", maxWidth, alignSelf: "center", paddingHorizontal: inset, paddingBottom: 12 },
+  intro: { flexDirection: "row", alignItems: "center", gap: introGap },
+  introText: { flex: 1, gap: 6 },
+  hidden: { display: "none" },
+  title: { fontWeight: "700", letterSpacing: -.9 },
+  row: { flexDirection: "row", alignItems: "center", minHeight: 47, gap: 13, paddingVertical: 3 },
+  all: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", minWidth: 58, minHeight: 44, gap: 3 }
 });

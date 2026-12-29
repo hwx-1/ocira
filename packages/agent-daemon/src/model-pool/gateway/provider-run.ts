@@ -21,6 +21,7 @@ export async function runProviderCandidate(pool: ModelPoolState, ep: ProviderRou
   tools?: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
   takeSteering?: () => string | undefined;
+  beforeStep?: () => Promise<void>;
   maxSteps?: number;
   abortSignal?: AbortSignal;
   traceId: string;
@@ -52,6 +53,7 @@ export async function runProviderCandidate(pool: ModelPoolState, ep: ProviderRou
     tools: params.tools ?? {},
     getStepTools: params.getStepTools,
     takeSteering: params.takeSteering,
+    beforeStep: params.beforeStep,
     temperature: params.temperature,
     taskId: params.traceId,
     abortSignal: params.abortSignal,

@@ -1,3 +1,4 @@
+import { applyWorkflowEvent, type EditableWorkflow, type WorkflowNotice } from "./workflow-state";
 import { proposeRoundAnswer, settleRoundAnswer, type FinalAnswerView } from "./task-answer";
 export type { FinalAnswerView } from "./task-answer";
 /**
@@ -7,7 +8,7 @@ export type { FinalAnswerView } from "./task-answer";
 import { FileDeliverySchema, TaskInputSchema, TurnFollowUpSchema, type FileDelivery, type TaskInput, type TurnFollowUp } from "@myagent/protocol-sdk";
 import { mergeComputerAction } from "./computer-preview";
 import type { AttachmentDisplay } from "./document-attachments";
-import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption, WorkflowRevision } from "@myagent/protocol-sdk";
 
 export interface TaskSummary {
   untrustedEvent?: boolean | number;
@@ -97,6 +98,17 @@ export interface NodeState {
   phases: string[];
   /** 认领该任务时的具体执行指令与验收标准 */
   instruction?: string;
+  planSource?: "agent" | "direct" | "fallback";
+  revision?: WorkflowRevision;
+  attempt?: number;
+  previousRuns?: Array<Pick<NodeState, "instruction" | "failureSummary" | "startedAt" | "completedAt"> & {
+    steps?: Extract<NodeStep, { kind: "tool" }>[];
+  }>;
+  failureSummary?: string;
+  skipped?: boolean;
+  /** A failed verification triggers repair without being a successful dependency. */
+  repairOf?: string;
+  recoveredBy?: string;
   /** 前置依赖的节点 ID 列表 */
   dependsOn?: string[];
   /** 是否为验证步骤（测试 / 编译 / 审计） */
@@ -123,6 +135,8 @@ export type NodeStep =
       kind: "tool";
       /** 引擎下发的 toolCallId（老引擎没有该字段） */
       callId?: string;
+      /** Only the daemon's tool-result can confirm success, not the next text chunk. */
+      reported?: true;
       label: string;
       status: "running" | "completed" | "failed";
       startedAt: number;
@@ -170,7 +184,7 @@ export function appendNodeSteps(
     if (idx >= 0) {
       const step = steps[idx] as Extract<NodeStep, { kind: "tool" }>;
       steps = steps.slice();
-      steps[idx] = { ...step, status: input.toolStatus, endedAt: ts };
+      steps[idx] = { ...step, status: input.toolStatus, endedAt: ts, reported: true };
     }
   }
   if (input.thinkingChunk) {
@@ -257,7 +271,7 @@ export function turnEndStatus(value: unknown): TurnEndStatus {
 export type TimelineItem =
   | { kind: "plan"; plan: DagExecutionPlan }
   | { kind: "node"; nodeId: string }
-  | { kind: "terminal"; id: string; text: string }
+  | { kind: "terminal"; id: string; text: string; sandboxId?: string; toolCallId?: string }
   | { kind: "guardian-review"; approvalId: string; round: number; path: string; status: "inProgress" | "approved" | "denied" | "timedOut" | "aborted" }
   | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; expired?: boolean; approved?: boolean; feedback?: string; reviewer?: "local-rules" | "codex-guardian" }
   | { kind: "job"; jobId: string; command: string; status: string; exitCode: number | null }
@@ -366,6 +380,7 @@ export interface ComputerActionEntry {
   frontApp: string;
   round: number;
   rejected?: boolean;
+  failureHint?: string;
   x?: number;
   y?: number;
   toX?: number;
@@ -388,6 +403,10 @@ export interface TaskDetail {
   syncError?: string;
   finished?: TurnEndStatus;
   activeAttemptId?: string;
+  editableWorkflow?: EditableWorkflow;
+  /** Last round that actually exposed interactive controls, including after settlement. */
+  workflowRound?: number;
+  workflowLog?: WorkflowNotice[];
   input?: TaskInput;
   worktree?: WorktreeView;
   swarm?: EphemeralSwarmView;
@@ -502,9 +521,15 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
 
   const attemptId = typeof ev.attemptId === "string" ? ev.attemptId : undefined;
   const answerEvent = ev.type === "task.final_answer" || ev.type === "task.round_settled" || ev.type === "task.finished";
-  if (answerEvent && attemptId && next.activeAttemptId && attemptId !== next.activeAttemptId) return next;
+  const graphEvent = ev.type === "dag.plan_created" || ev.type === "dag.node_update";
+  if ((answerEvent || graphEvent) && attemptId && next.activeAttemptId && attemptId !== next.activeAttemptId) return next;
 
   switch (ev.type) {
+    case "dag.workflow_ready":
+    case "dag.workflow_state":
+    case "dag.node_revised":
+      applyWorkflowEvent(next, ev);
+      break;
     case "dag.plan_created": {
       const plan = ev.plan as DagExecutionPlan;
       const dispatchedAt = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
@@ -520,6 +545,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           thinking: "",
           phases: [],
           instruction: n.instruction || "",
+          planSource: ev.source === "agent" || ev.source === "direct" || ev.source === "fallback" ? ev.source : undefined,
           dependsOn: Array.isArray(n.dependsOn) ? [...n.dependsOn] : [],
           isVerificationStep: Boolean(n.isVerificationStep),
           dispatchedAt
@@ -531,6 +557,11 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "dag.node_update": {
       const nodeId = String(ev.nodeId);
       const prev = next.nodes[nodeId];
+      const failure = ev.failure as { summary?: unknown } | undefined;
+      const recovery = ev.recovery as { kind: "repair" | "retest"; forNode: string; dependsOn: string[]; instruction?: string } | undefined;
+      if (recovery?.kind === "retest" && next.nodes[recovery.forNode]) {
+        next.nodes[recovery.forNode] = { ...next.nodes[recovery.forNode], recoveredBy: nodeId };
+      }
       const chunkKind = typeof ev.chunkKind === "string" ? ev.chunkKind : undefined;
       const rawChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
       const outputChunk = chunkKind !== "text" && CONTEXT_BANNER_RE.test(rawChunk) ? "" : rawChunk;
@@ -570,6 +601,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           ? (prev?.completedAt ?? ts)
           : prev?.completedAt;
       const node: NodeState = {
+        ...prev,
         nodeId,
         title: typeof ev.title === "string" && ev.title ? ev.title : prev?.title ?? nodeId,
         expertId: String(ev.expertId ?? prev?.expertId ?? ""),
@@ -582,9 +614,13 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         retryCount: (prev?.retryCount ?? 0) + (modelRetry ? 1 : 0),
         thinking: (prev?.thinking ?? "") + thinkingChunk,
         phases,
-        instruction: prev?.instruction,
-        dependsOn: prev?.dependsOn,
-        isVerificationStep: prev?.isVerificationStep,
+        failureSummary: typeof failure?.summary === "string" ? failure.summary : prev?.failureSummary,
+        skipped: ev.skipped === true || prev?.skipped,
+        instruction: prev?.instruction ?? recovery?.instruction,
+        planSource: prev?.planSource ?? (recovery && next.nodes[recovery.forNode]?.planSource),
+        dependsOn: Array.isArray(recovery?.dependsOn) ? recovery.dependsOn : prev?.dependsOn,
+        repairOf: recovery?.kind === "repair" ? recovery.forNode : prev?.repairOf,
+        isVerificationStep: recovery?.kind === "retest" || prev?.isVerificationStep,
         dispatchedAt: prev?.dispatchedAt,
         startedAt,
         completedAt,
@@ -826,11 +862,23 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     }
     case "pty.stdout": {
       const chunk = String(ev.chunk ?? "");
-      const last = next.items[next.items.length - 1];
-      if (last && last.kind === "terminal") {
-        next.items[next.items.length - 1] = { ...last, text: last.text + chunk };
+      // Concurrent commands interleave on the wire. Keep the first position
+      // of each terminal, including when replaying a persisted transcript.
+      const sandboxId = typeof ev.sandboxId === "string" && ev.sandboxId || undefined;
+      let index = next.items.length - 1;
+      if (sandboxId) {
+        while (index >= 0) {
+          const item = next.items[index];
+          if (item.kind === "terminal" && item.sandboxId === sandboxId) break;
+          index--;
+        }
+      }
+      const item = next.items[index];
+      if (item?.kind === "terminal" && item.sandboxId === sandboxId) {
+        next.items[index] = { ...item, text: item.text + chunk };
       } else {
-        next.items.push({ kind: "terminal", id: `term_${++terminalSeq}`, text: chunk });
+        next.items.push({ kind: "terminal", id: `term_${++terminalSeq}`, text: chunk,
+          ...(sandboxId && { sandboxId }), ...(typeof ev.toolCallId === "string" && { toolCallId: ev.toolCallId }) });
       }
       break;
     }
@@ -928,7 +976,9 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     }
     case "task.round_recalled":
     case "task.turn_edited":
+      next.workflowLog = next.workflowLog?.filter(entry => entry.round < Number(ev.round ?? 1));
       next.input = undefined;
+      next.editableWorkflow = undefined;
       next.activeAttemptId = undefined;
       next.finalAnswers = dropFromRound(next.finalAnswers, ev.round);
       next.roundFollowUps = dropFromRound(next.roundFollowUps, ev.round);
@@ -949,15 +999,19 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const followUp = parseTurnFollowUp(ev.followUp);
       if (followUp) next.roundFollowUps = { ...next.roundFollowUps, [round]: followUp };
       next.activeAttemptId = undefined;
+      next.editableWorkflow = undefined;
       break;
     }
     case "task.started":
       next.activeAttemptId = attemptId;
+      next.editableWorkflow = undefined;
+      next.workflowRound = undefined;
       next.input = undefined;
       next.finished = undefined;
       break;
     case "task.follow_up": {
       next.activeAttemptId = undefined;
+      next.editableWorkflow = undefined;
       next.input = undefined;
       next.computerRound = Number(ev.round ?? currentRound(next) + 1);
       next.items.push({
@@ -1045,6 +1099,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
       next.activeAttemptId = undefined;
+      next.editableWorkflow = undefined;
       const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
       const checkpoint = ev.checkpoint && typeof ev.checkpoint === "object" ? ev.checkpoint as Record<string, unknown> : undefined;
       const parsedFiles = FileDeliverySchema.safeParse(ev.files ?? checkpoint?.files);

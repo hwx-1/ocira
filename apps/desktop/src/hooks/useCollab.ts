@@ -41,7 +41,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import { defaultGroupThreadId, type BotMemoryTopicView, type BotReviewDecision, type BotPackageBundle, type BotSkillView, type BotSyncStatus, type BotTemplate, type CreateBotAutomationInput, type CreateBotInput, type GroupSendResult, type ImportBotBundleInput, type UpdateBotAutomationInput, type UpdateBotInput } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, type BotMemoryTopicView, type BotReviewDecision, type BotPackageBundle, type BotSkillView, type BotSyncStatus, type BotTemplate, type CreateBotAutomationInput, type CreateBotInput, type GroupMessagesResult, type GroupSendResult, type ImportBotBundleInput, type UpdateBotAutomationInput, type UpdateBotInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -273,10 +273,13 @@ export function useCollab(enabled: boolean) {
     setWorkers(list);
   }, []);
 
-  const acceptGroupMessages = useCallback((groupId: string, incoming: GroupMessageView[], explicitThreadId?: string) => {
-    if (!incoming.length || !loadedRef.current.has(groupId)) return;
+  const acceptGroupMessages = useCallback((groupId: string, incoming: GroupMessageView[], explicitThreadId?: string,
+    history?: GroupMessagesResult) => {
+    if (!loadedRef.current.has(groupId)) return;
     const byThread = new Map<string, GroupMessageView[]>();
+    if (history?.plan && explicitThreadId) byThread.set(explicitThreadId, []);
     for (const msg of incoming) {
+      if (msg.groupId !== groupId) continue;
       const tid = msg.threadId ?? explicitThreadId ?? defaultGroupThreadId(groupId);
       const bucket = byThread.get(tid) ?? [];
       bucket.push(msg.threadId ? msg : { ...msg, threadId: tid });
@@ -285,7 +288,7 @@ export function useCollab(enabled: boolean) {
     const loadedSet = loadedThreadsRef.current.get(groupId);
     for (const [tid, list] of byThread) {
       if (loadedSet && !loadedSet.has(tid) && tid !== explicitThreadId) continue;
-      streams.accept(tid, list);
+      streams.accept(tid, list, history);
       const receipts = new Set(list.map(terminalDiscussionKey).filter((key) => key !== undefined));
       if (!receipts.size) continue;
       const settled = settledDiscussionRef.current;
@@ -309,11 +312,13 @@ export function useCollab(enabled: boolean) {
       loadedThreadsRef.current.set(groupId, set);
     }
     set.add(resolvedThreadId);
-    const result = await daemonRpc.request<{ groupId: string; threadId?: string; messages: GroupMessageView[] }>("group.messages",
+    const result = await daemonRpc.request<GroupMessagesResult>("group.messages",
       { groupId, threadId: resolvedThreadId, limit: 300, includeActiveReplies: true });
     const actualThreadId = result.threadId ?? resolvedThreadId;
-    set.add(actualThreadId);
-    if (result.groupId === groupId) acceptGroupMessages(groupId, result.messages, actualThreadId);
+    if (result.groupId === groupId && actualThreadId === resolvedThreadId &&
+        loadedThreadsRef.current.get(groupId) === set && set.has(actualThreadId)) {
+      acceptGroupMessages(groupId, result.messages, actualThreadId, result);
+    }
     return result.messages;
   }, [acceptGroupMessages]);
 
@@ -834,7 +839,8 @@ export function useCollab(enabled: boolean) {
           const list = prev[groupId] ?? [];
           const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
           const status = ev.status as GroupMemberStatus["status"];
-          const next = updateGroupMember(list, { botId, taskId, status, updatedAt: now });
+          const next = updateGroupMember(list, { botId, taskId, status, updatedAt: now,
+            ...(typeof ev.threadId === "string" && { threadId: ev.threadId }) });
           return next === list ? prev : { ...prev, [groupId]: next };
         });
         return;

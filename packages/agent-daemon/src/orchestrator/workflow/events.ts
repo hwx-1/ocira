@@ -53,6 +53,7 @@ export function emitNodeStatus(host: Pick<WorkflowHost, "hooks" | "services">, t
     outputChunk: chunk,
     ...(node.status === "failed" && { failure: nodeFailure(node) }),
     ...(node.skipped && { skipped: true }),
-    ...(modelRetry ? { modelRetry, timestamp: Date.now() } : {})
+    timestamp: Date.now(),
+    ...(modelRetry && { modelRetry })
   });
 }

@@ -197,12 +197,12 @@ export function resolveExecutionFallback(
       strategy: "desktop_app",
       promoteGroup: "computer",
       appHint: failure.appHint,
-      progressNotice: `\n↪ [自动降级] ${failure.toolName} 触发「${label}」，已自动加载电脑操控工具以尝试切换至 ${targetApp}（操作仍须逐项人工审批）。\n`,
+      progressNotice: `\n↪ [自动降级] ${failure.toolName} 触发「${label}」，将按当前电脑操控权限尝试切换至 ${targetApp}。\n`,
       modelGuidance:
         `【自动降级策略】外部工具 ${failure.toolName} 因「${label}」无法继续，请停止重试该 MCP 工具。` +
         `宿主已为你加载已授权的桌面操控工具组（computer_*）。` +
         `请先调用 computer_apps 检查「${targetApp}」是否在获准应用列表中：` +
-        `若已获准，请调用 computer_activate 切换到该应用，截屏核实界面后在人工审批下逐步继续未完成操作；` +
+        `若已获准，请调用 computer_activate 切换到该应用，截屏核实界面。每次等待工具回执，审批由宿主按当前权限处理。` +
         `若不在获准列表中或无法启动，请停止操控尝试，明确告知用户在设置页「电脑操控」中授权「${targetApp}」，` +
         (capabilities.canCreateDocument || capabilities.canWriteWorkspace
           ? `并可在用户需要时改用本地文件交付（create_document / fs_writeFile，${interchangeHint}）保留成果。`

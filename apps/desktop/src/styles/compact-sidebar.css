@@ -1,16 +1,14 @@
 .gc-app-rail {
-  border-right: 1px solid var(--border);
   background: var(--bg-sidebar);
   overflow-y: auto;
   padding-inline: 8px;
 }
 .gc-app-rail .oc-sidebar-tools { display: flex; flex-direction: column; align-items: center; gap: 6px; }
 .gc-app-rail button { justify-content: center; height: 38px; width: 38px; margin-inline: auto; padding: 0; border-radius: 10px; }
-.gc-app-rail button > span:nth-child(2) { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+.gc-app-rail button > span:nth-child(2):not(.oc-rail-attention) { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
 .gc-app-rail svg { width: 17px; height: 17px; }
 .gc-app-rail button[aria-current] {
   background: var(--oc-warm);
-  border: 1px solid color-mix(in srgb, var(--blue) 28%, transparent);
   color: var(--blue);
 }
 .gc-app-rail button[aria-current] svg { color: var(--blue); }

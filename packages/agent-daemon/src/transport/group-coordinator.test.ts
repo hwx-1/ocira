@@ -1,8 +1,9 @@
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import type { GroupSendResult } from "@myagent/protocol-sdk";
+import type { GroupReviewDirective, GroupSendResult } from "@myagent/protocol-sdk";
 import type { WebSocket } from "ws";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-group-lead-"));
@@ -37,26 +38,42 @@ afterAll(() => {
 
 // The fixture deliberately stops before a checkout. Supply the same durable proof
 // written by task settlement, separately from the user-visible board status.
-function finish(id: string, output: string) {
+function finish(id: string, output: string, commitSha?: string) {
   const step = db.getGroupBoardTask(id)!;
-  const proof = { status: "completed", evidence: "executor", delivery: "task_branch", commitSha: "a".repeat(40) };
+  const proof = { status: "completed", evidence: "executor", delivery: "task_branch", commitSha: commitSha ?? "a".repeat(40) };
   const result = db.db.prepare("UPDATE task_attempts SET status='completed',receipt_json=? WHERE task_id=? AND status='running'")
     .run(JSON.stringify(proof), step.taskId);
   expect(result.changes).toBe(1);
+  if (step.planKind === "edit" && commitSha) {
+    const attemptId = db.db.prepare("SELECT id FROM task_attempts WHERE task_id=?").get(step.taskId) as { id: string };
+    const event = (value: object) => db.db.prepare("INSERT INTO task_events(task_id,event_json,created_at) VALUES (?,?,?)")
+      .run(step.taskId, JSON.stringify(value), Date.now()).lastInsertRowid;
+    event({ type: "worktree.committed", commitSha, attemptId: attemptId.id, changedFiles: 1, diffStat: "app.css | 1 +" });
+    const seq = event({ type: "task.finished", attemptId: attemptId.id });
+    db.db.prepare("UPDATE task_attempts SET receipt_seq=? WHERE id=?").run(seq, attemptId.id);
+  }
   db.updateTaskStatus(step.taskId!, "completed");
   db.finishGroupBoardTask(id, "completed", output);
 }
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
-function fixture(groupId: string) {
+function fixture(groupId: string, projectPath = root) {
   settings.update({ sandbox: { mode: "full-access" }, approval: { policy: "never" }, execution: { groupChatAutoDispatch: true } });
-  db.createGroup({ id: groupId, name: groupId, projectPath: root, isolation: "worktree" });
+  db.createGroup({ id: groupId, name: groupId, projectPath, isolation: "worktree" });
   members.forEach(id => db.addGroupMember(groupId, id));
   const hub = createTestRuntime();
   hub.terminal.keepAwake.acquire = vi.fn();
   hub.tasks.state.taskSemaphore.acquire = () => new Promise(() => {});
-  const answer = vi.spyOn(hub.discussion, "runGroupChatDiscussion").mockImplementation(async turn => [{
+  const answer = vi.fn<typeof hub.discussion.runGroupChatDiscussion>(async turn => [{
     botId: "lead", botName: "总控", messageId: 20, content: turn.direction?.includes("REVIEW:") ? "REVIEW: PASS" : block(rows)
   }]);
+  vi.spyOn(hub.discussion, "runGroupChatDiscussion").mockImplementation(async turn => {
+    const replies = await answer(turn);
+    const lead = replies.find(reply => reply.botId === turn.targets[0]?.id);
+    if (turn.commitReview && lead && !turn.signal?.aborted) {
+      turn.commitReview({ botId: lead.botId, content: lead.content, meta: {} });
+    }
+    return replies;
+  });
   const handler = new GroupSendRpc(hub).routes["group.send"]!;
   const send = async (content: string, requestId = "test", owner = "desktop", extra: Record<string, unknown> = {}) => {
     let result!: GroupSendResult;
@@ -67,7 +84,11 @@ function fixture(groupId: string) {
     return result;
   };
   const tasks = () => db.listGroupBoardTasks(groupId);
-  return { hub, answer, send, tasks };
+  const blockReview = (reason: string, directive?: GroupReviewDirective) => answer.mockResolvedValueOnce([{
+    botId: "lead", botName: "总控", messageId: 20,
+    content: reason + "\nREVIEW: BLOCKED" + (directive ? " " + JSON.stringify(directive) : "")
+  }]);
+  return { hub, answer, send, tasks, blockReview };
 }
 
 it("routes by group identity, respects holds, and rejects invalid plans atomically", () => {
@@ -140,8 +161,9 @@ it("binds one trusted local worker, gates the next on a receipt and never grants
   settings.update({ sandbox: { mode: "read-only" } });
   expect((await manager.requestApproval(file, signal, "file")).approved).toBe(false);
   settings.update({ sandbox: { mode: "full-access" } });
-  expect(() => db.bindGroupStep(one!.id, "dispatch", "dev", "dup")).toThrow();
-  expect(() => db.bindGroupStep(two!.id, "dispatch", "qa", "early")).toThrow();
+  const { sourceId, threadId, version } = db.currentGroupPlan("dispatch")!;
+  expect(() => db.bindGroupStep({ id: one!.id, sourceId, threadId, version }, "dispatch", "dev", "dup")).toThrow();
+  expect(() => db.bindGroupStep({ id: two!.id, sourceId, threadId, version }, "dispatch", "qa", "early")).toThrow();
   expect(db.resolveGroupBoardDependencies("dispatch")).toEqual([]);
   finish(one!.id, "done");
   await Promise.all([hub.autoDispatch.coordinator.pump("dispatch"), hub.autoDispatch.coordinator.pump("dispatch")]);
@@ -180,7 +202,8 @@ it("pauses after recovery, ignores a false PASS on failure and cancels blocked d
   db.finishGroupBoardTask(one.id, "failed", null, "权限不足");
   await hub.autoDispatch.coordinator.pump("pause");
   expect(db.currentGroupPlan("pause")?.state).toBe("paused");
-  db.setGroupPlanState(one.planSourceId!, "executing");
+  expect(db.getGroupMessages("pause").some(m => m.meta?.reviewVerdict === "PASS" || m.content === "验收通过")).toBe(false);
+  db.transitionGroupPlan(db.currentGroupPlan("pause")!, { type: "resume" });
   createTestRuntime().autoDispatch.coordinator.recover("pause");
   expect(db.currentGroupPlan("pause")?.state).toBe("paused");
   await send("取消计划", "cancel");
@@ -196,7 +219,17 @@ it("holds a completed predecessor until local resume and never re-runs a finishe
   finish(initial.id, "first");
   await hub.autoDispatch.coordinator.pump("resume");
   expect(tasks()[1]?.taskId).toBeNull();
-  await send("@总控 查看进度", "progress");
+  const progress = await send("@总控 查看进度", "progress");
+  expect(progress.dispatches).toEqual([]);
+  const snapshot = db.getGroupMessages("resume").at(-1)!;
+  expect(snapshot.content).toBe("已暂停 · 已交付 1/2");
+  expect(snapshot.meta?.planProgress).toMatchObject({
+    summary: snapshot.content, steps: [
+      { id: initial.id, botId: "dev", status: "completed" },
+      { id: tasks()[1]!.id, botId: "qa", status: "waiting_dependency" }
+    ]
+  });
+  expect(answer).toHaveBeenCalledOnce();
   await send("@总控 继续", "noauth", "");
   expect(tasks()[1]?.taskId).toBeNull();
   await send("@总控 继续", "resume");
@@ -207,7 +240,7 @@ it("holds a completed predecessor until local resume and never re-runs a finishe
   await send("继续", "again");
   expect(db.currentGroupPlan("resume")?.state).toBe("completed");
   expect(db.listWorkers({ groupId: "resume" })).toHaveLength(2);
-  expect(answer).toHaveBeenCalledTimes(3);
+  expect(answer).toHaveBeenCalledTimes(2);
 });
 
 it("lets independent steps run concurrently and waits for every parent before a join", async () => {
@@ -289,10 +322,23 @@ it("distinguishes text analysis and edits and checks the assigned expert before 
 it("does not execute a proposal awaiting confirmation, even with a dispatch block", async () => {
   const { send, tasks, answer } = fixture("hold-plan");
   answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 20,
-    content: "是否现在执行？\n" + block(rows).replace("计划", "") }]);
+    content: "@dev 是否现在执行？\n" + block(rows).replace("计划", "") }]);
   await send("@所有人 开始干活");
   expect(answer).toHaveBeenCalledOnce();
   expect(tasks()).toEqual([]);
+});
+
+it("never promotes ambiguous or truncated dispatch blocks into an assignment by mention", async () => {
+  for (const [groupId, content] of [
+    ["duplicate-dispatch", "@dev " + block(rows) + "\n" + block([rows[0]])],
+    ["incomplete-dispatch", "@dev " + block(rows).slice(0, -3)]
+  ] as const) {
+    const { send, tasks, answer } = fixture(groupId);
+    answer.mockResolvedValue([{ botId: "lead", botName: "总控", messageId: 20, content }]);
+    await send("开始执行");
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(tasks()).toEqual([]);
+  }
 });
 
 it("fails a managed edit with no file delivery even when its transcript claims success", async () => {
@@ -430,7 +476,11 @@ it("does not block idle members whose steps in a paused or executing plan are al
 
   // Complete dev's step while qa is still waiting/running -> dev is now idle and can be @-dispatched directly.
   finish(one!.id, "dev finished");
-  db.finishGroupBoardTask(two!.id, "failed", null, "验证失败");
+  await hub.autoDispatch.coordinator.pump("finished-member");
+  const verification = tasks()[1]!;
+  expect(verification.status).toBe("claimed");
+  db.updateTaskStatus(verification.taskId!, "failed");
+  expect(db.finishGroupBoardTask(two!.id, "failed", null, "验证失败")?.status).toBe("failed");
   await hub.autoDispatch.coordinator.pump("finished-member");
   expect(db.currentGroupPlan("finished-member")?.state).toBe("paused");
 
@@ -470,11 +520,15 @@ it("auto-switches between discussion and immediate execution and supersedes stal
   expect(offChat.mode).toBe("chat");
   settings.update({ execution: { groupChatAutoDispatch: true } });
 
+  // Free the directly dispatched dev before reusing it in the coordinated phase.
+  db.updateTaskStatus(promoted.dispatches[0]!.taskId, "completed");
   // Coordinator group with a stale paused plan (has failed + waiting steps): "@all 开始进行实现" auto-resumes it without repeating completed work.
   db.db.prepare("UPDATE groups SET coordinator_id = 'lead' WHERE id = ?").run("auto-mode-switch");
   await send("@all 开始干活", "plan-1");
   const firstStep = tasks()[0]!;
-  db.finishGroupBoardTask(firstStep.id, "failed", null, "失败");
+  expect(firstStep.status).toBe("claimed");
+  db.updateTaskStatus(firstStep.taskId!, "failed");
+  expect(db.finishGroupBoardTask(firstStep.id, "failed", null, "失败")?.status).toBe("failed");
   await hub.autoDispatch.coordinator.pump("auto-mode-switch");
   expect(db.currentGroupPlan("auto-mode-switch")?.state).toBe("paused");
 
@@ -494,4 +548,446 @@ it("materializes coordinator @member prose dispatch into real board tasks and li
   expect(db.currentGroupPlan("coord-mention-dispatch")?.state).toBe("executing");
   expect(tasks()).toMatchObject([{ assigneeBotId: "dev", status: "claimed" }]);
   expect(tasks()[0]?.taskId).toBeTruthy();
+});
+
+const blocked = "### 剩余阻塞\n在 900px 和 620px 下左侧工具区仍会上移。需消除工具区回弹并完成复测后放行。无需重复开发已完成的功能。";
+const instruction = "那你就开始消除工具区回弹，确保停止前后整个操作区布局稳定";
+
+async function reviewedPlan(groupId: string, reason = blocked,
+  directive?: (edit: string, verify: string) => GroupReviewDirective) {
+  const test = fixture(groupId);
+  const { hub, answer, send, tasks } = test;
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 20, content: block([
+    { ...rows[0], kind: "edit", goal: "调整停止按钮" }, { ...rows[1], kind: "verify", goal: "验证布局" }
+  ]) }]);
+  const plan = await send("开始实现停止按钮", "original");
+  finish(tasks()[0]!.id, "停止按钮已就位", "a".repeat(40));
+  await hub.autoDispatch.coordinator.pump(groupId);
+  finish(tasks()[1]!.id, "发送键未移动，工具区回弹", "b".repeat(40));
+  test.blockReview(reason, directive?.(tasks()[0]!.id, tasks()[1]!.id));
+  await hub.autoDispatch.coordinator.pump(groupId);
+  expect(db.currentGroupPlan(groupId)).toMatchObject({ sourceId: plan.messageId, state: "paused" });
+  expect(db.getGroupMessages(groupId).at(-1)?.meta).toMatchObject({ reviewBlocked: true });
+  answer.mockClear();
+  return { ...test, planId: plan.messageId };
+}
+
+it.each(["开始", "开始吧", "继续", "@总控，开始", instruction])("dispatches only repair and retest on a single go-ahead (%s)", async command => {
+  const groupId = "review-repair-" + command;
+  const { send, hub, answer, tasks, planId } = await reviewedPlan(groupId);
+  const prior = tasks();
+  const receipt = await send(command, "resume");
+  expect(receipt.intent).toBe("direct");
+  expect(answer).not.toHaveBeenCalled();
+  expect(db.currentGroupPlan(groupId)).toMatchObject({ state: "executing", sourceId: planId, reviewCount: 1 });
+  expect(tasks().slice(0, 2)).toEqual(prior);
+  const [, , repair, verify] = tasks();
+  expect(repair).toMatchObject({ status: "claimed", planKind: "edit", assigneeBotId: "dev", dependencyIds: [prior[1]!.id] });
+  expect(verify).toMatchObject({ status: "waiting_dependency", planKind: "verify", assigneeBotId: "qa", dependencyIds: [repair!.id] });
+  expect(db.groupDependencyCommits(repair!.taskId!)).toEqual(["b".repeat(40)]);
+  const prompt = db.getTaskRound(repair!.taskId!, 1)!.prompt;
+  expect(prompt).toContain("900px 和 620px");
+  expect(prompt).toContain("不重复开发");
+  if (command === instruction) expect(prompt).toContain(instruction);
+  expect((await send(command, "resume")).duplicated).toBe(true);
+  await send("开始", "duplicate");
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()).toHaveLength(4);
+  expect(hub.tasks.state.activeTasks.get(repair!.taskId!)?.groupSteering ?? []).toEqual([]);
+  finish(repair!.id, "已修复回弹", "c".repeat(40));
+  await hub.autoDispatch.coordinator.pump(groupId);
+  const retest = tasks()[3]!;
+  expect(retest.status).toBe("claimed");
+  expect(db.groupDependencyCommits(retest.taskId!)).toEqual(["c".repeat(40)]);
+  expect(db.getTaskRound(retest.taskId!, 1)?.prompt).toContain("已修复回弹");
+  finish(retest.id, "实测 900px 和 620px 偏移均为 0px", "c".repeat(40));
+  await hub.autoDispatch.coordinator.pump(groupId);
+  expect(answer).toHaveBeenCalledOnce();
+  expect(answer.mock.calls[0]![0].userContent).toContain("偏移均为 0px");
+  expect(db.currentGroupPlan(groupId)).toMatchObject({ state: "completed", sourceId: planId, reviewCount: 2 });
+  await send("开始", "after-pass");
+  expect(tasks()).toHaveLength(4);
+});
+
+it.each(["没有回归证据，仅需复测 900px 和 620px。", "已修复工具区回弹，但缺少 620px 验证证据。"])("only verifies when the missing item is evidence (%s)", async reason => {
+  const { send, tasks, answer } = await reviewedPlan("retest-" + reason, reason);
+  await send("开始", "again");
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()).toHaveLength(3);
+  expect(tasks()[2]).toMatchObject({ planKind: "verify", assigneeBotId: "qa", status: "claimed" });
+});
+
+it("resumes legacy reviews after restart and progress checks without using another conversation's requests", async () => {
+  const groupId = "legacy";
+  const { send, tasks, answer, hub, planId } = await reviewedPlan(groupId);
+  const last = db.getGroupMessages(groupId).at(-1)!;
+  db.db.prepare("UPDATE group_messages SET meta=json_remove(meta, '$.reviewBlocked'), content=? WHERE id=?")
+    .run("总控未确认验收通过，已保留全部交付。发送「继续」重新验收。", last.id);
+  hub.autoDispatch.coordinator.forget(groupId);
+  hub.autoDispatch.coordinator.recover(groupId);
+  const other = db.createGroupThread({ groupId, id: "other-thread", title: "独立新需求" });
+  await send("先讨论新功能，不要开工", "other", "desktop", { threadId: other.id });
+  await send("查看进度", "progress");
+  answer.mockClear();
+  await send("开始", "resume");
+  expect(answer).not.toHaveBeenCalled();
+  expect(db.currentGroupPlan(groupId, other.id)).toBeUndefined();
+  expect(tasks()[2]).toMatchObject({ status: "claimed", planKind: "edit", planSourceId: planId });
+});
+
+it("keeps a matching correction that an older client had mistaken for discussion", async () => {
+  const groupId = "legacy-correction";
+  const { send, tasks, answer, planId } = await reviewedPlan(groupId);
+  const earlier = db.appendGroupMessage({ groupId, sender: "user", authorId: "desktop", botId: null,
+    kind: "text", taskId: null, content: instruction, meta: { mode: "chat", intent: "discussion", editState: "discussion" } });
+  db.appendGroupMessage({ groupId, sender: "bot", botId: "lead", kind: "text", taskId: null,
+    content: "本轮仅限讨论，确认后开始修复。", meta: { replyToId: earlier.id } });
+  await send("开始吧", "start");
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()[2]).toMatchObject({ status: "claimed", planKind: "edit", planSourceId: planId, dependencyIds: [tasks()[1]!.id] });
+  expect(db.currentGroupPlan(groupId)?.guidance).toMatchObject([{ messageId: earlier.id, content: instruction }]);
+  expect(db.getTaskRound(tasks()[2]!.taskId!, 1)?.prompt).toContain(instruction);
+});
+
+it("does not promote a different user's discussion into a correction", async () => {
+  const groupId = "separate-owner";
+  const { send, answer, planId } = await reviewedPlan(groupId);
+  db.appendGroupMessage({ groupId, sender: "user", authorId: "other", botId: null,
+    kind: "text", taskId: null, content: instruction, meta: { mode: "chat", intent: "discussion" } });
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 32, content: "请明确本次范围？" }]);
+  await send("开始", "start");
+  expect(answer).toHaveBeenCalledOnce();
+  expect(db.currentGroupPlan(groupId)).toMatchObject({ state: "paused", sourceId: planId, guidance: [] });
+});
+
+it("treats simultaneous go-aheads as a single correction and reuses its latest verified commit on another blocked review", async () => {
+  const groupId = "multiple-corrections";
+  const { send, tasks, hub, answer, blockReview } = await reviewedPlan(groupId);
+  await Promise.all([send("开始", "start1"), send("开始", "start2")]);
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()).toHaveLength(4);
+  finish(tasks()[2]!.id, "修复第一次复测发现的问题", "c".repeat(40));
+  await hub.autoDispatch.coordinator.pump(groupId);
+  finish(tasks()[3]!.id, "还缺 480px 验证", "d".repeat(40));
+  blockReview("仅需复测 480px。");
+  await hub.autoDispatch.coordinator.pump(groupId);
+  await send("继续", "retest-only");
+  expect(tasks()).toHaveLength(5);
+  const verification = tasks()[4]!;
+  expect(verification).toMatchObject({ status: "claimed", planKind: "verify", dependencyIds: [tasks()[3]!.id] });
+  expect(db.groupDependencyCommits(verification.taskId!)).toEqual(["d".repeat(40)]);
+  expect(answer).toHaveBeenCalledOnce();
+});
+
+it("does not reuse a blocked review for an unrelated request", async () => {
+  const groupId = "new-scope";
+  const { send, tasks, answer, planId } = await reviewedPlan(groupId);
+  const next = await send("开始复测登录流程", "other");
+  expect(answer).toHaveBeenCalledOnce();
+  expect(db.currentGroupPlan(groupId)?.sourceId).toBe(next.messageId);
+  expect(db.getGroupPlanBySource(groupId, planId)?.state).toBe("cancelled");
+  expect(tasks()[2]?.dependencyIds).toEqual([]);
+});
+
+it("requests a concrete assignment instead of reviewing the same evidence when a blocked reply has no body", async () => {
+  const groupId = "empty-review";
+  const { send, answer, tasks, planId } = await reviewedPlan(groupId, "");
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 32, content: block([
+    { ...rows[0], goal: "核对未通过项", work: "仅复现上次的问题", kind: "verify" }
+  ]) }]);
+  await send("开始", "resume");
+  expect(answer).toHaveBeenCalledOnce();
+  expect(answer.mock.calls[0]![0].direction).toContain("系统会接续原交付");
+  expect(tasks()[2]).toMatchObject({ planSourceId: planId, planKind: "verify", dependencyIds: [tasks()[1]!.id] });
+});
+
+it("never grants a review continuation from a question, remote turn or disabled auto-dispatch", async () => {
+  const { send, tasks } = await reviewedPlan("restricted");
+  await send("开始？", "question");
+  await send("开始", "remote", "");
+  settings.update({ execution: { groupChatAutoDispatch: false } });
+  await send("继续", "off");
+  expect(tasks()).toHaveLength(2);
+  expect(db.currentGroupPlan("restricted")?.state).toBe("paused");
+});
+
+it("waits for an actual decision without asking the lead to repeat its question", async () => {
+  const { send, tasks, answer, planId } = await reviewedPlan("needs-choice", "请确认修复方式，选择 A 或 B？");
+  await send("开始", "start");
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()).toHaveLength(2);
+  expect(db.currentGroupPlan("needs-choice")).toMatchObject({ sourceId: planId, state: "paused" });
+  expect(db.getGroupMessages("needs-choice").at(-1)?.content).toContain("请直接说明决定");
+  await send("选 A，开始", "choice");
+  expect(answer).toHaveBeenCalledOnce();
+  expect(answer.mock.calls[0]![0].direction).toContain("选 A，开始");
+  expect(tasks()[2]).toMatchObject({ planSourceId: planId, dependencyIds: [tasks()[1]!.id] });
+});
+
+it("checks out the reviewed work for the fix and the new commit for retest without touching the main worktree", async () => {
+  const project = path.join(root, "repo");
+  fs.mkdirSync(project);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@invalid");
+  git("commit", "-qm", "initial", "--allow-empty");
+  const base = git("rev-parse", "HEAD");
+  const groupId = "git-retest";
+  const { send, blockReview, tasks, answer, hub } = fixture(groupId, project);
+  const { captureFiles } = await import("../delivery/evidence.js");
+  hub.autoDispatch.scheduleBoardAutoDispatch = vi.fn();
+  hub.events.scheduleRowsChanged = vi.fn();
+  hub.events.emit = vi.fn();
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 10, content: block([
+    { ...rows[0], kind: "edit", work: "实现停止按钮", outputs: ["layout.css"] },
+    { ...rows[1], kind: "verify", work: "运行布局验证" }
+  ]) }]);
+  const run = async (index: number, expected: string, change?: string) => {
+    const id = tasks()[index]!.taskId!;
+    const { worktreePath: cwd } = hub.tasks.worktrees.materializeTaskWorktree(db.getTask(id)!);
+    const task = db.getTask(id)!;
+    const active = hub.tasks.state.activeTasks.get(id)!;
+    const round = db.getTaskRound(id, 1)!;
+    const file = path.join(cwd, "layout.css");
+    expect(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "").toBe(expected);
+    const fileBaseline = captureFiles(cwd, round.deliveryContract, round.groupStepKind === "edit",
+      target => hub.tasks.approvals.fileAccess(task, active.controller.signal, target));
+    if (change) fs.appendFileSync(file, change);
+    const receipt = hub.tasks.receipts.recordOutcome(task, {
+      status: "completed", instructionId: hub.workers.workerCurrentInstruction.get(task.workerId!),
+      attemptId: active.attemptId, commit: true, fileBaseline,
+      transcript: { content: change ? "已提交样式" : "已实测工具区布局", publish: true, sourceNodeId: "execute" }
+    });
+    expect(receipt?.status).toBe("completed");
+    expect(db.validGroupDelivery(tasks()[index]!)).toBe(true);
+    await hub.autoDispatch.coordinator.pump(groupId);
+  };
+  const first = ".stop { width: 38px; }\n";
+  const fix = ".actions { width: 82px; }\n";
+  await send("开始实现停止按钮", "original");
+  await run(0, "", first);
+  blockReview(blocked);
+  await run(1, first);
+  await send("开始", "fix");
+  await run(2, first, fix);
+  await run(3, first + fix);
+  expect(db.currentGroupPlan(groupId)?.state).toBe("completed");
+  expect(git("rev-parse", "HEAD")).toBe(base);
+  expect(git("status", "--porcelain")).toBe("");
+}, 15_000);
+
+it("rejects changes made during read-only verification before committing or unlocking the next step", async () => {
+  const project = path.join(root, "dirty-verify");
+  fs.mkdirSync(project);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+  git(project, "init", "-q", "-b", "main");
+  git(project, "config", "user.name", "Test");
+  git(project, "config", "user.email", "test@invalid");
+  git(project, "commit", "-qm", "initial", "--allow-empty");
+  const groupId = "verification-cannot-edit";
+  const { send, tasks, answer, hub } = fixture(groupId, project);
+  hub.autoDispatch.scheduleBoardAutoDispatch = vi.fn();
+  hub.events.scheduleRowsChanged = vi.fn();
+  hub.events.emit = vi.fn();
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 10, content: block([
+    { ...rows[0], kind: "verify", goal: "验证", work: "运行布局验证" }, rows[1]
+  ]) }]);
+  await send("开始验证工具区", "original");
+  const id = tasks()[0]!.taskId!;
+  const { worktreePath } = hub.tasks.worktrees.materializeTaskWorktree(db.getTask(id)!);
+  const task = db.getTask(id)!;
+  fs.writeFileSync(path.join(worktreePath, "surprise.css"), "body {}");
+  const receipt = hub.tasks.receipts.recordOutcome(task, {
+    status: "completed", instructionId: hub.workers.workerCurrentInstruction.get(task.workerId!),
+    attemptId: hub.tasks.state.activeTasks.get(id)!.attemptId, commit: true,
+    transcript: { content: "验证通过", publish: true, sourceNodeId: "execute" }
+  });
+  expect(receipt?.status).toBe("failed");
+  expect(receipt?.error).toContain("只读");
+  expect(git(worktreePath, "rev-parse", "HEAD")).toBe(task.baseRef);
+  expect(git(worktreePath, "status", "--porcelain")).toContain("surprise.css");
+  expect(tasks()[0]?.status).toBe("failed");
+  expect(tasks()[1]?.taskId).toBeNull();
+}, 15_000);
+
+it("resumes a structured review after all transition and Bot messages are gone", async () => {
+  const groupId = "history-independent";
+  const { send, tasks, answer, hub, planId } = await reviewedPlan(groupId, "Opaque text.", (editStepId, verifyStepId) => ({
+    action: "work", items: [{ editStepId, verifyStepId, issue: "Only the tools shift at 620px" }]
+  }));
+  const plan = db.currentGroupPlan(groupId)!;
+  const reply = db.getGroupMessages(groupId).find(m => m.id === plan.lastReview?.messageId)!;
+  expect(reply.content).toBe("Opaque text.");
+  expect(reply.meta?.reviewVerdict).toBe("BLOCKED");
+  expect(JSON.stringify(reply)).not.toContain("editStepId");
+  db.db.prepare("DELETE FROM group_messages WHERE group_id=? AND sender<>'user'").run(groupId);
+  hub.autoDispatch.coordinator.forget(groupId);
+  hub.autoDispatch.coordinator.recover(groupId);
+  await send("开始", "start");
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()).toHaveLength(4);
+  expect(tasks()[2]).toMatchObject({ planSourceId: planId, status: "claimed", planKind: "edit", assigneeBotId: "dev" });
+  expect(tasks()[2]?.instruction).toContain("Only the tools shift at 620px");
+});
+
+it("does not approve a broader job when the original verifier is outside the user's selection", async () => {
+  const groupId = "restricted-roster";
+  const { send, tasks, answer } = await reviewedPlan(groupId, "应修复，但机器结论只缺验证。", (_, verifyStepId) => ({
+    action: "work", items: [{ verifyStepId, issue: "check only" }]
+  }));
+  await send("开始", "restricted", "desktop", { targetBotIds: ["lead", "dev"] });
+  expect(answer).not.toHaveBeenCalled();
+  expect(tasks()).toHaveLength(2);
+  expect(db.currentGroupPlan(groupId)?.state).toBe("paused");
+  expect(db.getGroupMessages(groupId).at(-1)?.content).toContain("qa");
+  await send("开始", "confirmed");
+  expect(tasks()).toHaveLength(3);
+  expect(tasks()[2]).toMatchObject({ planKind: "verify", assigneeBotId: "qa" });
+});
+
+it("uses the decision card without bypassing the plan or losing its last commit", async () => {
+  const groupId = "choice-card";
+  const { send, tasks, answer, planId } = await reviewedPlan(groupId, "A / B", () => ({ action: "decide" }));
+  const review = db.currentGroupPlan(groupId)!.lastReview!;
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 55, content: block([
+    { ...rows[0], kind: "edit", goal: "采用方案 B" }
+  ]) }]);
+  await send("【已选定方案 B 并立即派活】\n目标方案：固定宽度", "pick", "desktop",
+    { mode: "task", targetBotIds: ["dev"], replyToId: review.messageId });
+  expect(answer).toHaveBeenCalledOnce();
+  expect(answer.mock.calls[0]![0].targets.map(b => b.id)).toEqual(["lead"]);
+  expect(tasks()[2]).toMatchObject({ planSourceId: planId, status: "claimed", assigneeBotId: "dev" });
+  expect(db.groupDependencyCommits(tasks()[2]!.taskId!)).toEqual(["b".repeat(40)]);
+});
+
+it("rolls back the Bot verdict when its transition fails and discards a late cancelled reply", async () => {
+  const groupId = "late-review";
+  const { send, tasks, hub, answer } = fixture(groupId);
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 15, content: block([rows[0]]) }]);
+  await send("开始工作", "run");
+  finish(tasks()[0]!.id, "done");
+  let release!: () => void;
+  answer.mockImplementationOnce(async () => new Promise(resolve => {
+    release = () => resolve([{ botId: "lead", botName: "总控", messageId: 16, content: "迟到的回复\nREVIEW: PASS" }]);
+  }));
+  const pending = hub.autoDispatch.coordinator.pump(groupId);
+  await tick();
+  const reviewing = db.currentGroupPlan(groupId)!;
+  expect(reviewing.state).toBe("reviewing");
+  const draft = { botId: "lead", content: "迟到的回复\nREVIEW: PASS", meta: {} };
+  db.db.exec("CREATE TEMP TRIGGER fail_transition BEFORE INSERT ON group_messages WHEN NEW.sender='system' " +
+    "BEGIN SELECT RAISE(ABORT,'rollback'); END");
+  try {
+    expect(() => db.commitGroupReview(reviewing, draft)).toThrow("rollback");
+    expect(db.currentGroupPlan(groupId)).toEqual(reviewing);
+  } finally {
+    db.db.exec("DROP TRIGGER fail_transition");
+    await send("取消计划", "cancel");
+    release();
+    await pending;
+  }
+  expect(() => db.commitGroupReview(reviewing, draft)).toThrow();
+  expect(db.currentGroupPlan(groupId)?.state).toBe("cancelled");
+  expect(db.getGroupMessages(groupId).some(m => m.content === "迟到的回复")).toBe(false);
+});
+
+it("limits active steering to its thread, keeps pure questions read-only and never starts a second copy", async () => {
+  const groupId = "thread-steering";
+  const { send, hub, answer } = fixture(groupId);
+  db.db.prepare("UPDATE groups SET coordinator_id='' WHERE id=?").run(groupId);
+  const { id: threadId } = db.createGroupThread({ groupId, id: "private-discussion" });
+  const main = await send("@dev 实现布局", "go-main", "desktop", { mode: "task" });
+  const other = await send("@qa 实现验证脚本", "go-child", "desktop", { mode: "task", threadId });
+  const entry = (receipt: GroupSendResult) => hub.tasks.state.activeTasks.get(receipt.dispatches[0]!.taskId)!;
+  await send("先别开始", "hold", "desktop", { threadId });
+  await send("可以开始吗", "question");
+  expect(entry(main).groupSteering ?? []).toEqual([]);
+  expect(entry(other).groupSteering ?? []).toEqual([]);
+  answer.mockClear();
+  await send("优先核对窄屏", "steer-child", "desktop", { threadId });
+  await send("改动只限布局", "steer-main");
+  expect(entry(main).groupSteering).toEqual(["改动只限布局"]);
+  expect(entry(other).groupSteering).toEqual(["优先核对窄屏"]);
+  expect(answer).not.toHaveBeenCalled();
+  expect(db.listWorkers({ groupId })).toHaveLength(2);
+});
+
+it("dispatches a ready step in another thread while the first plan is waiting on the reviewer", async () => {
+  const groupId = "no-cross-thread-wait";
+  const { hub, send, answer } = fixture(groupId);
+  const { id: topic } = db.createGroupThread({ groupId, id: "separate-work" });
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 1, content: block([rows[0]]) }]);
+  await send("实现主对话功能", "one");
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 2, content: block([
+    { ...rows[0], botId: "qa" }, { ...rows[1], botId: "pm" }
+  ]) }]);
+  await send("实现新话题", "two", "desktop", { threadId: topic });
+  const steps = (threadId?: string) => db.groupPlanSteps(db.currentGroupPlan(groupId, threadId)!);
+  finish(steps()[0]!.id, "one");
+  finish(steps(topic)[0]!.id, "two");
+  let release!: () => void;
+  answer.mockImplementationOnce(async () => new Promise(resolve => {
+    release = () => resolve([{ botId: "lead", botName: "总控", messageId: 3, content: "REVIEW: PASS" }]);
+  }));
+  const pending = hub.autoDispatch.coordinator.pump(groupId);
+  try {
+    await tick();
+    expect(db.currentGroupPlan(groupId)?.state).toBe("reviewing");
+    expect(steps(topic)[1]).toMatchObject({ status: "claimed", assigneeBotId: "pm" });
+  } finally {
+    release?.();
+    await pending;
+  }
+  expect(db.currentGroupPlan(groupId)?.state).toBe("completed");
+  expect(db.currentGroupPlan(groupId, topic)?.state).toBe("executing");
+});
+
+it("serializes the same member across threads while allowing distinct members to run together", async () => {
+  const groupId = "shared-member";
+  const { hub, send, answer, tasks } = fixture(groupId);
+  const { id: threadId } = db.createGroupThread({ groupId, id: "parallel" });
+  for (const botId of ["dev", "qa"]) {
+    answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 1, content: block([
+      { ...rows[0], botId }, { ...rows[1], botId: "pm" }
+    ]) }]);
+    await send("实现独立需求", botId, "desktop", botId === "qa" ? { threadId } : {});
+  }
+  const running = tasks().filter(row => row.status === "claimed");
+  expect(running.map(row => row.assigneeBotId).sort()).toEqual(["dev", "qa"]);
+  for (const row of running) finish(row.id, "done");
+  await hub.autoDispatch.coordinator.pump(groupId);
+  const shared = () => tasks().filter(row => row.assigneeBotId === "pm");
+  expect(shared().map(row => row.status).sort()).toEqual(["claimed", "queued"]);
+  const assigned = shared().find(row => row.status === "claimed")!;
+  finish(assigned.id, "accepted");
+  await hub.autoDispatch.coordinator.pump(groupId);
+  expect(shared().map(row => row.status).sort()).toEqual(["claimed", "completed"]);
+  expect(shared().find(row => row.status === "claimed")?.planThreadId).not.toBe(assigned.planThreadId);
+});
+
+it("keeps older live assignments busy and steerable beyond the worker list page", async () => {
+  const groupId = "old-active-worker";
+  const { hub, send, answer } = fixture(groupId);
+  const [dev] = (await send("@dev 实现功能", "go", "desktop", { mode: "task" })).dispatches;
+  db.transaction(() => {
+    for (let i = 0; i < 201; i++) {
+      db.createWorker({ id: "newer-" + i, groupId, agentKind: "builtin", projectPath: root, botId: "qa" });
+    }
+    db.db.prepare("UPDATE workers SET created_at = 1 WHERE id = ?").run(dev!.workerId);
+  });
+  expect(db.listWorkers({ groupId }).some(row => row.id === dev!.workerId)).toBe(false);
+  expect(hub.dispatch.busyGroupBotIds(groupId)).toEqual(new Set(["dev"]));
+  expect(hub.dispatch.runningGroupBotIds(groupId)).toEqual(new Set(["dev"]));
+  const followUp = await send("优先核对窄屏", "steer");
+  expect(followUp.dispatches).toMatchObject([{ botId: "dev", taskId: dev!.taskId }]);
+  expect(answer).not.toHaveBeenCalled();
+  await send("@总控 你怎么看？", "ask-coordinator");
+  expect(answer).toHaveBeenCalledOnce();
+  expect(hub.tasks.state.activeTasks.get(dev!.taskId)?.groupSteering).toEqual(["优先核对窄屏"]);
+  db.updateTaskStatus(dev!.taskId, "waiting_input");
+  expect(hub.dispatch.busyGroupBotIds(groupId)).toEqual(new Set(["dev"]));
+  expect(hub.dispatch.runningGroupBotIds(groupId)).toEqual(new Set());
+  db.releaseWorker(dev!.workerId);
+  expect(hub.dispatch.busyGroupBotIds(groupId)).toEqual(new Set());
 });

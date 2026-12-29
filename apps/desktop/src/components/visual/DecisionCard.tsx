@@ -60,6 +60,12 @@ export function DecisionCard({ tasks }: { tasks: DecisionTask[] }) {
 
 function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }) {
   const { payload, actionType } = approval;
+  // Only collapse the exact same target already named in the review boundary.
+  // Renames, additions, deletions and any unexpected paths remain visible.
+  const repeated = actionType === "fs.writeFile" && payload.filePath
+    ? `--- a/${payload.filePath}\n+++ b/${payload.filePath}\n` : undefined;
+  const diff = repeated && payload.unifiedDiff?.startsWith(repeated + "@@ ")
+    ? payload.unifiedDiff.slice(repeated.length) : payload.unifiedDiff;
   return (
     <div className="mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
       <ApprovalBoundary approval={approval} />
@@ -74,8 +80,8 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
           {node.dependsOn.length > 0 && <div>{en ? "Depends on: " : "依赖："}{node.dependsOn.join(", ")}</div>}
         </li>)}
       </ol>}
-      {payload.command && <pre className="m-0 rounded-lg bg-subtle p-2 font-code whitespace-pre-wrap break-all">{payload.command}</pre>}
-      {payload.unifiedDiff && <DiffView diffText={payload.unifiedDiff} filePath={payload.filePath} />}
+      {payload.command && <pre data-approval-command className="m-0 font-code whitespace-pre-wrap break-all">{payload.command}</pre>}
+      {diff && <DiffView diffText={diff} filePath={actionType === "fs.writeFile" ? undefined : payload.filePath} />}
       {!reviewable(approval) && <span className="text-red">{en ? "Missing details. Cannot allow." : "操作详情不完整，无法允许。"}</span>}
     </div>
   );
@@ -122,6 +128,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
   const custom = answer && "text" in answer;
   const plan = approval?.actionType === "plan.review";
   const cli = approval?.actionType === "terminal.complete";
+  const singleAction = approval?.actionType === "fs.writeFile" || approval?.actionType === "pty.execCommand";
   const showFeedback = approval && approved === false;
   const ready = state.connected && (input ? state.details[task.id]?.loaded : state.approvalsReady);
   const blocked = !ready || busy || !!(approval && state.busy[approval.approvalId]);
@@ -130,7 +137,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
     : cancel || (completeAnswer(answer) && (next || questions.every((_, i) => completeAnswer(answers[i]))));
   const action = cancel ? (en ? "Stop task" : "确认停止") :
     next ? (en ? "Next" : "下一题") : approval
-      ? approved === true && cli ? (en ? "Confirm and commit" : "确认并提交") : approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
+      ? approved === true && cli ? (en ? "Confirm and commit" : "确认并提交") : approved === true && singleAction ? (en ? "Confirm" : "确认允许") : approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
       : (en ? "Submit answers" : "提交回答");
   const update = (value: Answer) => {
     setError("");
@@ -177,13 +184,34 @@ function CardBody({ decision, state, count, en, onReceipt }: {
   const choice = (value: number, label: string, checked: boolean, select: () => void, disabled = false) => (
     <label key={value} className="oc-decision-option" data-selected={checked}>
       <input type="radio" className="sr-only" name={panel} checked={checked} disabled={busy || disabled} onChange={select} />
-      <span className="oc-decision-check">{checked ? <Check size={12} aria-hidden /> : value + 1}</span>
+      <span aria-hidden="true" className="oc-decision-check">{checked ? <Check size={12} aria-hidden /> : value + 1}</span>
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{label}</span>
     </label>
   );
   const kind = cli ? (en ? "Review CLI result" : "复核 CLI 本轮结果") : approval ? en ? "Approval required" : "需要审批" : en ? "Your input" : "需要你决定";
+  const options = (
+    <div role="radiogroup" aria-label={kind}>
+      {approval ? <>
+        {choice(0, cli ? (en ? "I checked the result. Commit to the task branch." : "已核对结果，提交到任务分支") : plan ? (en ? "Approve this plan" : "通过本轮计划") : (en ? "Allow once" : "仅允许一次"),
+          approved === true, () => { setApproved(true); setError(""); }, !reviewable(approval))}
+        {choice(1, cli ? (en ? "Keep the draft and pause" : "保留草稿，暂停后续任务") : plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝"),
+          approved === false, () => { setApproved(false); setError(""); })}
+      </> : <>
+        {q?.options?.map((option, i) => choice(i, option, !!answer && "choice" in answer && answer.choice === i,
+          () => update({ choice: i })))}
+        {!!q?.options?.length && choice(q.options.length, en ? "Other" : "其他回答", !!custom, () => update({ text: "" }))}
+      </>}
+    </div>
+  );
+  const response = (showFeedback || q && (!q.options?.length || custom)) && <textarea rows={2} maxLength={2000}
+    className="oc-field mt-1 block w-full resize-none rounded-xl px-3 py-2 text-[13px] text-fg"
+    disabled={busy} aria-label={approval ? (en ? "Feedback" : "审阅意见") : (en ? "Your answer" : "你的回答")}
+    placeholder={approval ? (plan ? (en ? "Required: what should change?" : "请说明要调整的内容（必填）") : (en ? "Optional feedback" : "审阅意见（可选）"))
+      : (en ? "Type your answer" : "输入你的回答")}
+    value={approval ? feedback : custom ? answer.text : ""}
+    onChange={event => approval ? setFeedback(event.target.value) : update({ text: event.target.value })} />;
   return (
-    <section className="oc-decision" data-decision={decision.kind} data-collapsed={collapsed}
+    <section tabIndex={-1} className="oc-decision" data-decision={decision.kind} data-collapsed={collapsed} data-single-action={singleAction || undefined}
       role="dialog" aria-modal="false" aria-labelledby={title} aria-busy={busy}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing) return;
@@ -195,17 +223,17 @@ function CardBody({ decision, state, count, en, onReceipt }: {
           toggle.current?.focus();
         }
       }}>
-      <div className="flex min-w-0 items-center gap-2 px-1">
+      <div className="oc-decision-header flex min-w-0 items-center gap-2 px-1">
         {approval ? <ShieldAlert size={15} aria-hidden className="shrink-0 text-amber" /> : <CircleHelp size={15} aria-hidden className="shrink-0" />}
         <span id={title} aria-live="polite" className="shrink-0 text-xs font-medium">{kind}
           {count > 1 ? " · " + count : ""}</span>
-        <span className="min-w-0 flex-1 truncate text-[11px] text-fg-muted" title={task.label}>
+        <span data-decision-owner className="min-w-0 flex-1 truncate text-[11px] text-fg-muted" title={task.label}>
           {task.label}
         </span>
-        <span className="shrink-0 text-[11px] text-fg-muted" title={task.id}>
+        <span data-decision-owner className="shrink-0 text-[11px] text-fg-muted" title={task.id}>
           {task.id.slice(-8)} · {en ? "Turn " + round : "第 " + round + " 轮"}
         </span>
-        <button type="button" className={secondary} ref={toggle} aria-controls={panel} aria-expanded={!collapsed}
+        <button type="button" className={secondary} ref={toggle} data-decision-toggle aria-controls={panel} aria-expanded={!collapsed}
           aria-label={collapsed ? (en ? "Expand decision" : "展开决策") : (en ? "Decide later" : "稍后处理")}
           onClick={() => { setCollapsed(!collapsed); setCancel(false); }}>
           {collapsed ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
@@ -236,36 +264,20 @@ function CardBody({ decision, state, count, en, onReceipt }: {
               <Lightbulb size={14} className="mt-0.5 shrink-0" aria-hidden /><span>{en ? "Suggestion: " : "建议："}{q.recommendation}</span>
             </p>}
             {approval && <ReviewDetails approval={approval} en={en} />}
-            <div role="radiogroup" aria-label={kind}>
-              {approval ? <>
-                {choice(0, cli ? (en ? "I checked the result. Commit to the task branch." : "已核对结果，提交到任务分支") : plan ? (en ? "Approve this plan" : "通过本轮计划") : (en ? "Allow this action once" : "仅允许这一次操作"),
-                  approved === true, () => { setApproved(true); setError(""); }, !reviewable(approval))}
-                {choice(1, cli ? (en ? "Keep the draft and pause" : "保留草稿，暂停后续任务") : plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝本次操作"),
-                  approved === false, () => { setApproved(false); setError(""); })}
-              </> : <>
-                {q.options?.map((option, i) => choice(i, option, !!answer && "choice" in answer && answer.choice === i,
-                  () => update({ choice: i })))}
-                {!!q.options?.length && choice(q.options.length, en ? "Other" : "其他回答", !!custom, () => update({ text: "" }))}
-              </>}
-            </div>
-            {(showFeedback || q && (!q.options?.length || custom)) && <textarea rows={2} maxLength={2000}
-              className="oc-field mt-1 block w-full resize-none rounded-xl px-3 py-2 text-[13px] text-fg"
-              disabled={busy} aria-label={approval ? (en ? "Feedback" : "审阅意见") : (en ? "Your answer" : "你的回答")}
-              placeholder={approval ? (plan ? (en ? "Required: what should change?" : "请说明要调整的内容（必填）") : (en ? "Optional feedback" : "审阅意见（可选）"))
-                : (en ? "Type your answer" : "输入你的回答")}
-              value={approval ? feedback : custom ? answer.text : ""}
-              onChange={event => approval ? setFeedback(event.target.value) : update({ text: event.target.value })} />}
+            {!singleAction && <>{options}{response}</>}
           </>}
         </div>
         {error && <div role="alert" className="px-1 text-xs text-red">{error}</div>}
-        <div className="mt-1 flex flex-wrap items-center gap-1">
+        <div className="oc-decision-footer mt-1 flex flex-wrap items-center gap-1">
           {input && !cancel && <button type="button" className={secondary} disabled={busy} onClick={() => { setCancel(true); setError(""); }}>
             {en ? "Stop task" : "停止任务"}
           </button>}
           <div className="min-w-0 flex-1 pl-1 text-[11px] leading-4 text-fg-muted" role="status">
             {!ready ? state.connected ? <button type="button" className={secondary} onClick={() => void state.refresh(task.id)}>{en ? "Refresh" : "重新同步"}</button> : (en ? "Offline" : "等待重连")
-              : !cancel && (approval ? <ApprovalOnceNote /> : (en ? "This does not grant permissions" : "回答不代表授权"))}
+              : !cancel && (approval ? <ApprovalOnceNote compact={singleAction} /> : (en ? "This does not grant permissions" : "回答不代表授权"))}
           </div>
+          {/* Keep the decision accessible even with a long command or a multi-page diff. */}
+          {singleAction && <>{options}{response}</>}
           {cancel || index > 0 ? <button className={secondary} type="button" disabled={busy} onClick={() => {
             if (cancel) { setCancel(false); setError(""); } else move(index - 1);
           }}><ChevronLeft size={13} />{cancel ? (en ? "Back" : "返回") : (en ? "Previous" : "上一题")}</button> : null}

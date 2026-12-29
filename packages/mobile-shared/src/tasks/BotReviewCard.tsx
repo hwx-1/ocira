@@ -69,9 +69,9 @@ export function BotReviewCard({ receipt, busy }: { receipt: TaskBotReview; busy:
   const title = `${current.botName} · 第 ${current.round} 轮`;
   const railColor = current.state === "accepted" ? theme.green : current.state === "pending" ? theme.amber : current.state === "returned" ? theme.red : theme.textTertiary;
   return (
-    <View style={[styles.card, { borderColor: current.state === "pending" ? theme.amberBorder : theme.border, backgroundColor: theme.bgElevated }]}>
+    <View style={[styles.card, theme.monochrome ? { borderRadius: 0, borderWidth: 0, paddingLeft: 0, paddingRight: 0 } : { borderColor: current.state === "pending" ? theme.amberBorder : theme.border, backgroundColor: theme.bgElevated }]}>
       <View style={[styles.row, styles.receiptHead, { borderBottomColor: theme.border }]}>
-        <SpotArt kind={current.state === "returned" ? "edit" : "review"} size={42} />
+        {!theme.monochrome && <SpotArt kind={current.state === "returned" ? "edit" : "review"} size={42} />}
         <Text style={[styles.title, { color: theme.text }]} numberOfLines={2}>{title}</Text>
         <Pill label={labels[current.state]} tone={current.state === "accepted" ? "green" : current.state === "pending" ? "amber" : "neutral"} />
       </View>

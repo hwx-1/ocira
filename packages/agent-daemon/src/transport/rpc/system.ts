@@ -13,7 +13,7 @@ import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
 export class SystemRpc {
-  constructor(private readonly services: Pick<DaemonRuntime, "connections">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "connections" | "tasks">) {}
 
   readonly routes: RpcRoutes = {
     "system.ping": ({ ws, reply }) => {
@@ -42,6 +42,7 @@ export class SystemRpc {
         settingsError: engineSettings.getLastError(),
         sandbox: settings.sandbox,
         sandboxCapabilities: getSandboxCapabilities(settings),
+        sandboxPool: this.services.tasks.tools.sandboxes.snapshot(),
         distributedQueue: distributedQueueWorker.status(),
         approvalPolicy: settings.approval.policy,
         hooksEnabled: settings.hooks.enabled,

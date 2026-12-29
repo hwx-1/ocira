@@ -1,3 +1,8 @@
+import { useConfirmAction } from "./ConfirmAction";
+import { ChangeCounts, FileTypeIcon, gitTone, GIT_TEXT_CLASS } from "../lib/file-icons";
+import { TaskState } from "./TaskFeedback";
+import { activeWorkflow } from "../lib/workflow-state";
+import { nodeRoundOf } from "./visual/agent-visual-model";
 import { isDockApproval } from "../lib/decision-queue";
 import { DecisionCard } from "./visual/DecisionCard";
 import { ApprovalBoundary, ApprovalOnceNote } from "./visual/ApprovalBoundary";
@@ -80,6 +85,7 @@ interface WaitingFollowUp {
 }
 
 interface TaskThreadProps {
+  onInspected?: () => void;
   files: FileChangeStat[];
   task: TaskSummary;
   detail: TaskDetail | undefined;
@@ -194,7 +200,6 @@ function extractTurnError(allNodes: NodeState[]): string {
   return "";
 }
 
-/** Codex / Claude 式任务线程：顶部标题栏 + 时间序过程流与 Markdown 答案 + 底部输入框 */
 export function TaskThread(props: TaskThreadProps) {
   const {
     task,
@@ -228,6 +233,7 @@ export function TaskThread(props: TaskThreadProps) {
   const [lightboxImage, setLightboxImage] = useState<AttachmentPreview | null>(null);
   const narrowChat = changesOpen;
   const [queuedFollowUps, setQueuedFollowUps] = useState<WaitingFollowUp[]>([]);
+  const confirmAction = useConfirmAction(task.id);
   const [recalling, setRecalling] = useState(false);
   const [recallError, setRecallError] = useState<string | null>(null);
   // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
@@ -333,7 +339,8 @@ export function TaskThread(props: TaskThreadProps) {
     const count = visibleTurns.filter(turn => turn.round >= round).length;
     const stopping = task.status === "running" || task.status === "queued";
     const scope = later ? `本轮及之后的 ${count} 轮对话` : "本轮对话";
-    if (!window.confirm(`${stopping ? "停止当前执行并" : ""}撤回${scope}？已执行的文件修改会保留。`)) return;
+    if (!await confirmAction({ title: `${stopping ? "停止当前执行并" : ""}撤回${scope}？`,
+      description: "已执行的文件修改会保留。", confirmLabel: stopping ? "停止并撤回" : "撤回", tone: "danger" })) return;
     setRecalling(true);
     setRecallError(null);
     try {
@@ -353,7 +360,7 @@ export function TaskThread(props: TaskThreadProps) {
     const latestTurn = visibleTurns[visibleTurns.length - 1];
     if (!latestTurn || !detail) return null;
     const nodes = collectTurnNodes(latestTurn.items, detail).filter((n) => !isSystemNodeId(n.nodeId));
-    if (nodes.length <= 1) return null;
+    if (nodes.length <= 1 || (detail.workflowRound === latestTurn.round && nodes.some(node => node.planSource === "agent"))) return null;
     const planItem = latestTurn.items.find((it): it is Extract<TimelineItem, { kind: "plan" }> => it.kind === "plan");
     return {
       round: latestTurn.round,
@@ -362,6 +369,14 @@ export function TaskThread(props: TaskThreadProps) {
     };
   }, [visibleTurns, detail]);
   const visibleTurnCount = visibleTurns.length;
+  const inlineComputerApprovals = useMemo(() => {
+    const ids = new Set<string>();
+    for (const turn of visibleTurns) for (const item of turn.items) {
+      if (item.kind === "approval" && !item.resolved && !item.expired && item.approval.actionType.startsWith("computer.")
+        && pendingIds.has(item.approval.approvalId)) ids.add(item.approval.approvalId);
+    }
+    return ids;
+  }, [visibleTurns, pendingIds]);
   const jump = useJumpToLatest({
     ref: scrollRef,
     count: visibleTurnCount + (detail?.items?.length ?? 0),
@@ -388,18 +403,45 @@ export function TaskThread(props: TaskThreadProps) {
   const fallbackArtifacts = artifactSnapshot?.taskId === task.id ? artifactSnapshot.files.filter((file) => !liveArtifactIds.has(file.id)) : [];
 
   const activeWorkStats = useMemo(() => {
-    const workNodes = Object.values(detail?.nodes ?? {}).filter((n) => !isSystemNodeId(n.nodeId));
+    const nodes = Object.values(detail?.nodes ?? {}).filter((n) => !isSystemNodeId(n.nodeId));
+    const round = nodes.reduce((last, node) => Math.max(last, nodeRoundOf(node.nodeId)), task.round ?? 1);
+    const workNodes = nodes.filter(node => nodeRoundOf(node.nodeId) === round);
     const agents = new Set(workNodes.map((n) => n.expertId || "default-agent"));
     const isTaskActive = task.status === "running" || task.status === "queued";
     const running = isTaskActive
       ? workNodes.filter((n) => n.status === "running" || n.status === "waiting_approval").length
       : 0;
-    return { nodeCount: workNodes.length, agentCount: agents.size, running };
-  }, [detail?.nodes, task.status]);
+    return { nodeCount: workNodes.length, agentCount: agents.size, running, generated: workNodes.some(n => n.planSource === "agent") };
+  }, [detail?.nodes, task.status, task.round]);
 
   const openVisualForNode = (nodeId?: string) => {
     onOpenExecution?.(nodeId);
   };
+  const workflow = activeWorkflow(task, detail)?.control;
+  const failedStep = workflow?.retryable[0];
+  const attention = !pendingApprovals.length && onOpenExecution && (failedStep || workflow?.paused);
+
+  // Jumping to an approval must never choose a response or grant access.
+  const inspectStatus = () => {
+    const thread = scrollRef.current?.closest(".oc-task");
+    const decision = thread?.querySelector<HTMLElement>(".oc-task-activity .oc-decision");
+    const review = pendingApprovals.length || task.status === "waiting_input";
+    const target = review ? decision ?? thread?.querySelector<HTMLElement>("[data-pending-review]")
+      : task.status === "failed" ? thread?.querySelector<HTMLElement>("[data-last-failure]") : null;
+    if (!target) {
+      jump.jumpToLatest(window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.reduceMotion === "true" ? "auto" : "smooth");
+      return;
+    }
+    target.querySelector<HTMLButtonElement>("[data-decision-toggle][aria-expanded=false]")?.click();
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest" });
+  };
+
+  useEffect(() => {
+    if (!props.onInspected || !detail?.loaded) return;
+    inspectStatus();
+    props.onInspected();
+  }, [props.onInspected, detail?.loaded]);
 
   return (
     <div className="oc-task @container/thread flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
@@ -420,33 +462,28 @@ export function TaskThread(props: TaskThreadProps) {
             {sourceLabel}
           </span>
         )}
-        <div className="min-w-0 flex-auto">
+        <div className="oc-thread-heading">
           <h1 title={task.prompt} className="truncate">{displayTaskTitle(task)}</h1>
-          <small className="mt-1 block truncate">
+          <small className="block truncate">
             {[new Date(task.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
-              baseName(task.workspacePath), task.modelName].filter(Boolean).join("　·　")}
+              onBack && baseName(task.workspacePath), task.modelName].filter(Boolean).join("  ·  ")}
           </small>
         </div>
-        {task.status === "running" && (
-          <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-blue">
-            <Loader2 size={11} aria-hidden className="animate-spin" />
-            <span className="sr-only @min-[500px]/thread:not-sr-only">执行中</span>
-          </span>
-        )}
-        {task.status === "queued" && <span className="shrink-0 text-[11.5px] text-fg-faint">排队中</span>}
+        {attention ? (
+          <button type="button" className={`shrink-0 text-xs hover:underline ${failedStep ? "text-red" : "text-blue"}`}
+            onClick={() => openVisualForNode(failedStep)}>{failedStep ? "等待处理" : "已暂停"}</button>
+        ) : <TaskState status={pendingApprovals.length ? "approval" : task.status} onInspect={inspectStatus} />}
         {fileStats.length > 0 && (
           <button
             type="button"
             onClick={() => onOpenChanges()}
-            className="hidden shrink-0 items-center gap-1.5 rounded-full bg-subtle px-2.5 py-0.5 font-code text-[11px] font-medium tabular-nums transition-colors hover:bg-hover @min-[760px]/thread:inline-flex"
+            className="hidden shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 font-code text-[11.5px] font-medium tabular-nums hover:bg-hover @min-[640px]/thread:inline-flex"
             title={`${fileStats.length} 个文件变更 · 点击打开右侧代码变更`}
           >
             <GitBranch size={11} className="text-fg-faint" />
-            <span className="text-green">+{totalAdditions}</span>
-            <span className="text-red">-{totalDeletions}</span>
+            <ChangeCounts additions={totalAdditions} deletions={totalDeletions} />
           </button>
         )}
-        <div className="min-w-0 flex-1" />
         {/* 在当前对话内切换悬浮执行视图 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
           <button
@@ -455,11 +492,11 @@ export function TaskThread(props: TaskThreadProps) {
               executionOpen ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
             }`}
             onClick={onToggleExecution}
-            title={executionOpen ? "收起悬浮执行视图" : "在对话内打开悬浮执行视图"}
+            title={executionOpen ? "收起执行视图" : "展开工作流，查看进度与修改步骤"}
             aria-expanded={executionOpen}
           >
             <Network size={11} />
-            <span>执行视图</span>
+            <span className="sr-only @min-[460px]/thread:not-sr-only">执行视图</span>
             {activeWorkStats.nodeCount > 0 && (
               <span
                 className={`ml-0.5 rounded-full px-1.5 text-[10px] tabular-nums ${
@@ -528,7 +565,7 @@ export function TaskThread(props: TaskThreadProps) {
             </div>
           </div>
           {executionPanel}
-          <ComputerUseMiniWindow key={task.id} tasks={[task]} openNonce={computerWindowNonce} />
+          <ComputerUseMiniWindow key={task.id} tasks={[task]} openNonce={computerWindowNonce} inlineApprovals={inlineComputerApprovals} />
           <JumpToLatestButton
             visible={jump.visible}
             unread={jump.unread}
@@ -538,6 +575,16 @@ export function TaskThread(props: TaskThreadProps) {
 
       <div className={`oc-task-footer ${chatScrollColumn(narrowChat)} relative z-20 flex min-h-0 flex-col px-5 pt-2 pb-4`}>
         <div className="oc-task-activity">
+          {attention && !executionOpen && (
+            <div role="status" className="mb-2 flex min-w-0 items-center gap-2 rounded-xl bg-subtle px-3 py-2 text-xs">
+              <Network size={14} className={failedStep ? "shrink-0 text-red" : "shrink-0 text-blue"} />
+              <span className="min-w-0 flex-1 truncate">{failedStep
+                ? `「${detail?.nodes[failedStep]?.title ?? "当前步骤"}」未完成，可修改后重试或结束重试`
+                : "工作流已暂停，继续执行后会接着处理剩余步骤。"}</span>
+              <button type="button" className="shrink-0 font-medium text-blue hover:underline"
+                onClick={() => openVisualForNode(failedStep)}>{failedStep ? "处理异常" : "打开工作流"}</button>
+            </div>
+          )}
           {recallError && <div role="alert" className="mb-2 text-xs text-red">{recallError}</div>}
           {detail?.syncError && (
             <div role="alert" className="mb-2 text-xs text-amber">
@@ -575,7 +622,7 @@ export function TaskThread(props: TaskThreadProps) {
             />
           )}
           {/* 仅在任务进行中时展示实时进度行，不与汇总卡叠加 */}
-          {!isTaskFinished && (
+          {!isTaskFinished && !attention && (!workflow || !activeWorkStats.generated) && (
             <LiveActivityDock
               task={task}
               detail={detail}
@@ -586,7 +633,7 @@ export function TaskThread(props: TaskThreadProps) {
             />
           )}
           {/* 悬浮式计划进度卡片：位于对话框上方，独立于对话页滚动流 */}
-          {activePlan && (
+          {activePlan && !workflow && (
             <PlanChecklist
               key={`${task.id}:${activePlan.round}`}
               nodes={activePlan.nodes}
@@ -688,6 +735,7 @@ function TurnSection({
   onFillFollowUp?: (prompt: string) => void;
   followUpDisabled?: boolean;
 }) {
+  const confirmAction = useConfirmAction(JSON.stringify([task.id, turn.round, task.round, detail?.lastSeq]));
   const [manualProcessOpen, setManualProcessOpen] = useState<boolean | null>(null);
 
 
@@ -824,11 +872,14 @@ function TurnSection({
   const processOpen = manualProcessOpen ?? isRunning;
 
   const compacting = runningNode?.contextCompacting && pendingApprovalItems.length === 0;
+  const workflow = isLastTurn ? detail?.editableWorkflow?.control : undefined;
   const liveLabel = useMemo(() => {
     if (compacting) return COMPACTING_LABEL;
     if (!detail?.loaded && isLastTurn) return "正在同步任务进展";
     if (turnStatus === "queued") return "排队中，等待执行槽位";
     if (pendingApprovalItems.length > 0) return "等待你的审批";
+    if (workflow?.paused) return "工作流已暂停";
+    if (workflow?.retryable.length && !runningNode) return "等待处理失败步骤";
     if (runningNode) {
       const retry = runningNode.modelRetry;
       if (retry) return `自动重试 ${retry.attempt}/${retry.limit} · ${retry.reason}`;
@@ -837,7 +888,7 @@ function TurnSection({
       return multiStep ? `${runningNode.title} · ${activity}` : activity;
     }
     return workNodes.length > 0 ? "正在推进下一步" : "正在准备任务";
-  }, [compacting, detail?.loaded, isLastTurn, turnStatus, pendingApprovalItems.length, runningNode, multiStep, workNodes.length]);
+  }, [compacting, detail?.loaded, isLastTurn, turnStatus, pendingApprovalItems.length, runningNode, multiStep, workNodes.length, workflow]);
 
   const summaryTitle = useMemo(() => {
     const span = timing.start !== undefined && timing.end !== undefined ? timing.end - timing.start : undefined;
@@ -932,7 +983,8 @@ function TurnSection({
           hint={isLastTurn ? "重新执行本轮，已改文件会保留" : "将覆盖本轮及后续对话，已改文件会保留"}
           recallTitle={isRunning ? "停止当前任务并撤回此消息" : "撤回此消息"}
           onEdit={onEditPrompt && isFinished ? async value => {
-            if (!isLastTurn && !window.confirm("将重新执行这条指令，并移出之后的所有对话。已改文件会保留。继续吗？")) return false;
+            if (!isLastTurn && !await confirmAction({ title: "重新执行这条指令？",
+              description: "后续对话将被移除，已修改的文件会保留。", confirmLabel: "重新执行", tone: "warn" })) return false;
             await onEditPrompt(value, turn.attachmentIds, turn.round);
           } : undefined}
           onRecall={onRecallTurn}>
@@ -947,7 +999,8 @@ function TurnSection({
 
       {isRunning && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          <WorkingIndicator label={liveLabel} startedAt={compacting ? undefined : timing.start}
+          <WorkingIndicator label={liveLabel} held={Boolean(workflow?.paused || (workflow?.retryable.length && !runningNode))}
+            startedAt={compacting ? undefined : timing.start}
             className="min-w-[min(240px,100%)] flex-1"
             retryAt={!compacting && !pendingApprovalItems.length && runningNode?.modelRetry && runningNode.updatedAt
               ? runningNode.updatedAt + runningNode.modelRetry.delayMs : undefined}
@@ -969,7 +1022,7 @@ function TurnSection({
           tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
         />
       )}
-      {multiStep && (isRunning || processOpen) && (
+      {multiStep && !workflow && (isRunning || processOpen) && (
         <ExecutionTimeline nodes={workNodes} live={isRunning} expertName={expertName} inspect={onOpenVisual} />
       )}
       {hasVisibleProcess && processOpen && flow && (
@@ -1025,7 +1078,7 @@ function TurnSection({
       )}
 
       {turnStatus === "failed" && (
-        <div className="rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] leading-[1.6] text-red">
+        <div data-last-failure={isLastTurn || undefined} tabIndex={-1} className="oc-failure-info text-[13px] leading-[1.6] text-red">
           <div className="flex items-center gap-1.5 font-medium">
             <CircleX size={14} className="shrink-0" />
             <span>{finishItem?.files?.outcome === "blocked" ? "文件交付受阻" :
@@ -1385,7 +1438,7 @@ export function ApprovalCard({
   const [planFeedback, setPlanFeedback] = React.useState("");
   const isResolved = resolved || item.expired || !pending;
   if (approval.actionType.startsWith("computer.")) return (
-    <div className="rounded-xl bg-subtle p-3.5">
+    <div data-pending-review={!isResolved || undefined} tabIndex={-1} className="oc-approval oc-inline-computer">
       {isResolved ? <span className="text-xs text-fg-muted">{formatActionLabel(approval.actionType)} · {
         resolved ? (approved ? "已允许" : "已拒绝") : "审批已失效"
       }</span> : <ComputerApproval key={approval.approvalId} item={approval} />}
@@ -1401,9 +1454,9 @@ export function ApprovalCard({
         : "执行命令";
 
   return (
-    <div className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "oc-approval"}`}>
-      <div className={`mb-1.5 flex items-center gap-2 text-[13px] font-semibold ${isResolved ? "text-fg-muted" : "text-amber"}`}>
-        {isResolved ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
+    <div data-pending-review={!isResolved || undefined} tabIndex={-1} className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "oc-approval"}`}>
+      <div className={`mb-1.5 flex items-center gap-2 text-[13px] font-semibold ${isResolved ? "text-fg-muted" : "text-fg"}`}>
+        {isResolved ? <ShieldCheck size={15} /> : <ShieldAlert size={15} className="text-amber" />}
         <span>
           {actionLabel} · {resolved ? "已处理" : isResolved ? "审批已失效" : "等待人工审批"}
         </span>
@@ -1542,8 +1595,7 @@ function EditedFilesSummaryCard({
           <div className="min-w-0">
             <div className="text-[12.5px] font-semibold text-fg">已编辑 {files.length} 个文件</div>
             <div className="flex items-center gap-1.5 font-code text-[11px] font-medium tabular-nums">
-              <span className="text-green">+{totalAdditions}</span>
-              <span className="text-red">-{totalDeletions}</span>
+              <ChangeCounts additions={totalAdditions} deletions={totalDeletions} />
             </div>
           </div>
         </button>
@@ -1581,13 +1633,13 @@ function EditedFilesSummaryCard({
               title={`点击查看 ${f.path} 的代码变更`}
               className="group flex w-full items-center gap-3 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-hover/70"
             >
+              <FileTypeIcon name={file} />
               <span className="min-w-0 flex-1 truncate font-code">
                 {dir && <span className="text-fg-faint">{dir}</span>}
-                <span className="font-medium text-blue group-hover:underline">{file}</span>
+                <span className={`font-medium group-hover:underline ${f.status ? GIT_TEXT_CLASS[gitTone(f.status)] : "text-fg"}`}>{file}</span>
               </span>
               <span className="inline-flex shrink-0 items-center gap-1.5 font-code text-[11.5px] font-medium tabular-nums">
-                <span className="text-green">+{f.additions}</span>
-                <span className="text-red">-{f.deletions}</span>
+                <ChangeCounts additions={f.additions} deletions={f.deletions} aligned />
               </span>
             </button>
           );

@@ -18,6 +18,7 @@ export function loadWorkflowContext(host: Pick<WorkflowHost, "hooks" | "services
     mode: roundRecord?.turnMode,
     orchestration: {
       orchestratorMode: process.env.MYAGENT_ORCHESTRATOR_MODE,
+      autoWorkflow: roundRecord?.autoWorkflow,
       requirePlanApproval: Boolean(taskRecord?.requirePlanApproval),
       untrustedEvent: Boolean(taskRecord?.untrustedEvent),
       groupId: taskRecord?.groupId,
@@ -59,7 +60,8 @@ export function loadWorkflowContext(host: Pick<WorkflowHost, "hooks" | "services
   const retrieval = createTurnRetrieval({
     audience: taskRecord?.untrustedEvent ? "external" : projectOnly ? "project" : "private",
     projectPath: taskRecord?.workspacePath ?? workspaceRoot, botId: taskRecord?.botId ?? undefined,
-    query: rawQuery
+    query: rawQuery,
+    tracking: taskRecord && !taskRecord.untrustedEvent ? { threadKind: "task", threadId: taskId, turnId: String(round) } : undefined
   }, {
     canReadMemory: read ?? (() => Boolean(taskRecord) && host.services.canReadMemory(taskId)),
     memory: host.services.readMemory,

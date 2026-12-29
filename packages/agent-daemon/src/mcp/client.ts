@@ -4,11 +4,42 @@ export { listAllTools, MCP_SUPPORTED_PROTOCOL } from "./protocol.js";
 import { hasBundledNode, markNodeReady, nodeHandshakeBudget, pluginNodeExecutable, pluginNodeFlags } from "../plugin-runtime/executor.js";
 import path from "node:path";
 import { commonBinDirs } from "../model-pool/local-agents/discovery.js";
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import { resolvePluginEntry, spawnIsolatedPlugin } from "../plugin-runtime/isolation.js";
 import { LineProtocolParser } from "../tools/line-protocol.js";
 import type { McpClient, McpServerConfig, McpToolDefinition, McpToolResult } from "./types.js";
+
+const HOST_ALLOWED_ENV_KEYS = new Set([
+  "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
+  "SHELL", "TERM", "COLORTERM", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "npm_config_registry",
+  "SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ComSpec", "PATHEXT"
+]);
+
+/** Clean host environment for desktop-user-approved CLI MCP servers (npx/uvx):
+ * preserves tool resolution & OS proxies while stripping all daemon secrets/API keys. */
+function buildApprovedHostEnv(explicit?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of HOST_ALLOWED_ENV_KEYS) {
+    const value = process.env[key];
+    if (typeof value === "string") env[key] = value;
+  }
+  const existingPath = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const mergedPath = [...new Set([...existingPath, ...commonBinDirs().filter(p => path.isAbsolute(p))])];
+  env.PATH = mergedPath.join(path.delimiter);
+  if (!env.HOME) env.HOME = os.homedir();
+  if (explicit) {
+    for (const [key, value] of Object.entries(explicit)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === "string" && !value.includes("\0")) {
+        env[key] = value;
+      }
+    }
+  }
+  return env;
+}
 
 function resolveExecutable(name: string) {
   if (path.isAbsolute(name)) return fs.realpathSync(name);
@@ -62,11 +93,23 @@ export class McpStdioClient implements McpClient {
       code.push(entry);
       argv[0] = entry;
     }
-    if (node) {
-      if (argv[0]?.startsWith("-") && !["-e", "--eval"].includes(argv[0])) throw new Error("MCP Node 启动参数未授权");
-      argv.unshift(...pluginNodeFlags(code));
+    const hostApproved = this.config.hostProcess === true && !this.config.managedNodeRoot;
+    if (hostApproved) {
+      const safeCwd = cwd && fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() ? cwd : os.tmpdir();
+      this.child = spawn(executable, argv, {
+        cwd: safeCwd,
+        env: buildApprovedHostEnv(env),
+        shell: false,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+    } else {
+      if (node) {
+        if (argv[0]?.startsWith("-") && !["-e", "--eval"].includes(argv[0])) throw new Error("MCP Node 启动参数未授权");
+        argv.unshift(...pluginNodeFlags(code));
+      }
+      this.child = spawnIsolatedPlugin({ executable, args: argv, code, env });
     }
-    this.child = spawnIsolatedPlugin({ executable, args: argv, code, env });
     this.parser = new LineProtocolParser((message) => this.onMessage(message));
     this.parser.onProtocolError = (message) => {
       this.rejectAll(new Error(`MCP 协议错误: ${message}`));

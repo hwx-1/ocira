@@ -1,3 +1,4 @@
+import { primaryFileStatus } from "../components/changes/change-file-tree";
 import { useMemo } from "react";
 import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import { isSystemNodeId, type TaskDetail, type TaskSummary } from "../lib/workspace-types";
@@ -50,6 +51,7 @@ export function useTaskFiles(task: TaskSummary | null, detail?: TaskDetail) {
     if (!task) return [];
     const rawFiles = (repoChanges.changes?.files ?? []).map((f) => ({
       path: f.path,
+      status: primaryFileStatus(f),
       additions: f.additions ?? 0,
       deletions: f.deletions ?? 0
     }));

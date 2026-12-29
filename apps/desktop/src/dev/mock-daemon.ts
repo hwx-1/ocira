@@ -579,6 +579,42 @@ function mockAttachmentMetadata(ids: unknown): AttachmentInfo[] {
 }
 
 const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; enabled: boolean; createdAt: number }[] = [];
+const userMcpServers: { id: string; name: string; transport: "stdio" | "http"; command?: string | null; args?: string[]; url?: string | null; enabled: boolean; description?: string; createdAt: number; updatedAt: number }[] = [
+  {
+    id: "bmcp_demo_figma",
+    name: "Figma",
+    transport: "http",
+    command: null,
+    args: [],
+    url: "https://mcp.figma.com/mcp",
+    enabled: true,
+    description: "读取设计稿、变量与截图，并支持 use_figma 直接写入画布与设计规范。",
+    createdAt: now - 7_200_000,
+    updatedAt: now - 7_200_000
+  },
+  {
+    id: "bmcp_demo_context7",
+    name: "Context7",
+    transport: "http",
+    command: null,
+    args: [],
+    url: "https://mcp.context7.com/mcp",
+    enabled: true,
+    description: "实时获取最新版本的开源库、框架与 SDK 官方文档及代码示例（免密直连）。",
+    createdAt: now - 3_600_000,
+    updatedAt: now - 3_600_000
+  }
+];
+const botMcpServersByBot = new Map<string, typeof userMcpServers>();
+const mockMcpAuth = new Map<string, { hasOAuthToken: boolean; oauthExpired: boolean; hasBearerToken: boolean; bearerHint: string | null; hasClientId: boolean; envKeys: string[]; updatedAt: number }>();
+function mockAuthKey(p: Record<string, unknown>) {
+  if (typeof p.key === "string" && p.key) return p.key;
+  if (typeof p.url === "string" && p.url.trim()) return "url:" + p.url.trim().replace(/\/+$/, "").toLowerCase();
+  return "server:" + String(p.serverId ?? "");
+}
+function mockAuthStatus(key: string) {
+  return mockMcpAuth.get(key) ?? { hasOAuthToken: false, oauthExpired: false, hasBearerToken: false, bearerHint: null, hasClientId: false, envKeys: [] };
+}
 
 const memories: ManagedMemory[] = [
   { id: "mem_demo01", scope: "global", projectPath: null, botId: null, content: "回复与提交信息统一使用中文",
@@ -1977,6 +2013,133 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       }
       broadcast({ type: "plugin.uninstalled", pluginId: id, expertIds: removed.expertIds });
       return { uninstalled: true, expertIds: removed.expertIds };
+    }
+    case "user.mcp.list":
+      return {
+        servers: [...userMcpServers],
+        auth: Object.fromEntries(userMcpServers.map(s => [s.id, mockAuthStatus(s.transport === "http" && s.url ? mockAuthKey({ url: s.url }) : mockAuthKey({ serverId: s.id }))]))
+      };
+    case "user.mcp.save": {
+      const id = typeof params.id === "string" && params.id ? params.id : `bmcp_${Math.random().toString(36).slice(2, 10)}`;
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("MCP 服务器名称不能为空");
+      const transport: "stdio" | "http" = params.transport === "http" ? "http" : "stdio";
+      const record = {
+        id,
+        name,
+        transport,
+        command: transport === "stdio" ? String(params.command ?? "") : null,
+        args: transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [],
+        url: transport === "http" ? String(params.url ?? "") : null,
+        enabled: params.enabled !== false,
+        description: typeof params.description === "string" ? params.description : "",
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      const idx = userMcpServers.findIndex(item => item.id === id || item.name.toLowerCase() === name.toLowerCase());
+      if (idx >= 0) userMcpServers[idx] = { ...userMcpServers[idx], ...record, id: userMcpServers[idx].id };
+      else userMcpServers.push(record);
+      broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      return idx >= 0 ? userMcpServers[idx] : record;
+    }
+    case "user.mcp.delete": {
+      const idx = userMcpServers.findIndex(item => item.id === String(params.id ?? ""));
+      if (idx >= 0) {
+        userMcpServers.splice(idx, 1);
+        broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+        return { deleted: true };
+      }
+      return { deleted: false };
+    }
+    case "user.mcp.inspect": {
+      const srv = userMcpServers.find(item => item.id === String(params.id ?? ""));
+      if (!srv) throw new Error("未找到全局 MCP 服务");
+      const tools = /figma/i.test(srv.name)
+        ? ["get_design_context", "get_screenshot", "use_figma"]
+        : ["search", "read_resource", "list_items"];
+      return { count: tools.length, tools };
+    }
+    case "bot.mcp.list": {
+      const botId = String(params.botId ?? "");
+      const servers = botMcpServersByBot.get(botId) ?? [];
+      const botNames = new Set(servers.map(item => item.name.toLowerCase()));
+      const shared = userMcpServers
+        .filter(item => item.enabled && !botNames.has(item.name.toLowerCase()))
+        .map(item => item.name);
+      const auth = Object.fromEntries(servers.map(s => [s.id, mockAuthStatus(s.transport === "http" && s.url ? mockAuthKey({ url: s.url }) : mockAuthKey({ serverId: s.id }))]));
+      return { botId, servers: [...servers], auth, shared };
+    }
+    case "bot.mcp.save": {
+      const botId = String(params.botId ?? "");
+      const list = botMcpServersByBot.get(botId) ?? [];
+      const id = typeof params.id === "string" && params.id ? params.id : `bmcp_${Math.random().toString(36).slice(2, 10)}`;
+      const name = String(params.name ?? "").trim();
+      const transport: "stdio" | "http" = params.transport === "http" ? "http" : "stdio";
+      const record = {
+        id,
+        name,
+        transport,
+        command: transport === "stdio" ? String(params.command ?? "") : null,
+        args: transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [],
+        url: transport === "http" ? String(params.url ?? "") : null,
+        enabled: params.enabled !== false,
+        description: typeof params.description === "string" ? params.description : "",
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      const idx = list.findIndex(item => item.id === id || item.name.toLowerCase() === name.toLowerCase());
+      if (idx >= 0) list[idx] = { ...list[idx], ...record, id: list[idx].id };
+      else list.push(record);
+      botMcpServersByBot.set(botId, list);
+      broadcast({ type: "bot.updated", botId });
+      return idx >= 0 ? list[idx] : record;
+    }
+    case "bot.mcp.delete": {
+      const botId = String(params.botId ?? "");
+      const list = botMcpServersByBot.get(botId) ?? [];
+      const idx = list.findIndex(item => item.id === String(params.id ?? ""));
+      if (idx >= 0) {
+        list.splice(idx, 1);
+        broadcast({ type: "bot.updated", botId });
+        return { deleted: true };
+      }
+      return { deleted: false };
+    }
+    case "bot.mcp.inspect": {
+      const botId = String(params.botId ?? "");
+      const srv = (botMcpServersByBot.get(botId) ?? []).find(item => item.id === String(params.id ?? ""));
+      if (!srv) throw new Error("未找到 Bot MCP 服务");
+      const tools = /figma/i.test(srv.name)
+        ? ["get_design_context", "get_screenshot", "use_figma"]
+        : ["query", "create_item"];
+      return { count: tools.length, tools };
+    }
+    case "mcp.auth.status": {
+      const key = mockAuthKey(params);
+      return { key, status: mockAuthStatus(key) };
+    }
+    case "mcp.auth.save": {
+      const key = mockAuthKey(params);
+      const prev = mockAuthStatus(key);
+      const rawBearer = typeof params.bearerToken === "string" ? params.bearerToken.trim() : undefined;
+      const envObj = params.env && typeof params.env === "object" ? Object.keys(params.env as Record<string, unknown>) : [];
+      const next = {
+        ...prev,
+        hasBearerToken: rawBearer !== undefined ? Boolean(rawBearer) : prev.hasBearerToken,
+        bearerHint: rawBearer ? `••••${rawBearer.slice(-4)}` : prev.bearerHint,
+        hasClientId: typeof params.clientId === "string" && params.clientId.trim() ? true : prev.hasClientId,
+        envKeys: [...new Set([...prev.envKeys, ...envObj])].sort(),
+        updatedAt: Date.now()
+      };
+      mockMcpAuth.set(key, next);
+      broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      return { key, status: next };
+    }
+    case "mcp.auth.clear": {
+      const key = mockAuthKey(params);
+      mockMcpAuth.delete(key);
+      broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      return { cleared: true, status: mockAuthStatus(key) };
     }
     case "memory.summaries.get":
     case "memory.summaries.set":

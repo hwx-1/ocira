@@ -7,6 +7,7 @@ import { sanitizeModelToolNames } from "../../model-pool/tool-names.js";
 import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
 import { createToolSession } from "../tool-session.js";
+import { presentBrowserReads } from "../browser-guidance.js";
 import { userQuestionTool } from "./questions.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import type { WorkflowServices } from "./services.js";
@@ -17,6 +18,7 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
   bot: ReturnType<WorkflowServices["tasks"]["getBot"]>) {
   const { taskId, round, workspaceRoot, groupHandoff, groupBotPrompt, allSystemTools, abortSignal, turn } = run;
   const { roundRecord, retrieval } = run;
+  const policy = run.edits?.policyFor(node, turn.policy) ?? turn.policy;
   const projectPath = retrieval.projectPath ?? workspaceRoot;
   const skillSources = retrieval.skills();
   const execution = { round, nodeId: node.id, attemptId: host.hooks.getDelegationAttempt?.(taskId, abortSignal), abortSignal };
@@ -32,10 +34,11 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
   const contract = host.hooks.getRunContract?.(taskId);
   const analysis = roundRecord?.groupStepKind === "analysis";
   const requestScope = roundRecord?.groupRequestId ? roundRecord.deliveryContract?.outputs ?? [] : undefined;
-  const noDelegation = !!requestScope || !turn.policy.permits("agent_create");
-  const canSwarmDelegate = Boolean(!noDelegation && !contract && !node.writePaths && !node.clarification && swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
+  const noDelegation = !!requestScope || !policy.permits("agent_create");
+  // A failed publisher is permanently retired. Never reclaim or replay its old board tasks.
+  const canSwarmDelegate = Boolean(!noDelegation && !contract && !node.manualRetries && !node.writePaths && !node.clarification && swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
   const capabilityCeiling = (["read", "code", "terminal", "git", "browser"] as const).filter(cap => {
-    if (turn.policy.limits.noWrite && cap === "code" || turn.policy.limits.noTerminal && cap === "terminal") return false;
+    if (policy.limits.noWrite && cap === "code" || policy.limits.noTerminal && cap === "terminal") return false;
     return expert.capabilities?.includes("all") || expert.capabilities?.includes(cap) || cap === "read" && expert.capabilities?.includes("code");
   });
   const swarmTools = canSwarmDelegate && swarm
@@ -71,7 +74,7 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     ? { ...Object.fromEntries(Object.entries(scopedTools).filter(([name]) => isReadOnlyTool(name) || name === "group.readSource")), ...interactiveTools }
     : node.clarification
     ? {
-        ...Object.fromEntries(Object.entries(resolvedTools.tools).filter(([name]) => isReadOnlyTool(name) || name === "browser.fetch" || name === "browser_fetch")),
+        ...Object.fromEntries(Object.entries(resolvedTools.tools).filter(([name]) => isReadOnlyTool(name))),
         ...interactiveTools
       }
     : { ...(canSwarmDelegate && swarm ? swarm.guardPublisherTools(scopedTools, isReadOnlyTool) : scopedTools),
@@ -81,20 +84,23 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     return access !== "blocked" && access !== "read-only" && host.services.settings.get().sandbox?.mode !== "read-only";
   };
   const allNodeTools = sanitizeModelToolNames(rawNodeTools) ?? {};
+  if (turn.analysis && turn.analysis.constraints.browser.intent !== "none") {
+    presentBrowserReads(allNodeTools, () => policy.permits("browser_open"));
+  }
   if (!writable()) for (const name of Object.keys(allNodeTools)) {
     if (isWorkspaceWriteTool(name)) delete allNodeTools[name];
   }
-  const botAllowed = () => turn.policy.permits("bot_mcp_connect") && !abortSignal?.aborted;
+  const botAllowed = () => policy.permits("bot_mcp_connect") && !abortSignal?.aborted;
   const botCatalog = !requestScope && (!taskRecord?.botId || bot?.enabled) && abortSignal && !contract && !node.clarification && !node.writePaths
     && !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId && !roundRecord?.disableDocumentOutput && botAllowed()
     ? host.hooks.getBotMcpSession?.(taskId, abortSignal, expert.id)?.forNode(
         { round, nodeId: node.id, attemptId: execution.attemptId }, undefined, botAllowed,
-        !taskRecord?.botId && !taskRecord?.groupId && !turn.policy.limits.noTerminal
+        !taskRecord?.botId && !taskRecord?.groupId && !policy.limits.noTerminal
           ? expert.allowedTools?.filter(name => name.startsWith("mcp:")) : undefined)
     : undefined;
   const expertCanWrite = host.services.hasCapability(expert, "code") || host.services.hasCapability(expert, "terminal");
   const controls = createToolSession({
-    policy: turn.policy, catalog: allNodeTools, signal: abortSignal,
+    policy, catalog: allNodeTools, signal: abortSignal,
     sandboxWritable: writable,
     nativeTools: Object.keys(allSystemTools).length === 0 && expertCanWrite,
     writeScope: contract || node.clarification ? "disabled" : requestScope ? requestScope.length ? "scoped" : "disabled" : node.writePaths?.length ? "scoped"
@@ -114,6 +120,6 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
   const toolNames = requestScope || !writable() || analysis || botCatalog || contract || node.clarification || node.writePaths
     ? Object.keys(controls.getStepTools())
     : [...resolvedTools.toolNames, ...Object.keys(swarmTools), ...Object.keys(extraTools), ...Object.keys(interactiveTools)]
-      .filter(name => turn.policy.permits(name));
+      .filter(name => policy.permits(name));
   return { canSwarmDelegate, rootHistory, controls, compact: controls.compact, toolNames };
 }

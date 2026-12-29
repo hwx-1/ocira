@@ -1,3 +1,4 @@
+import { KeyboardViewport, useTailLayout } from "@/navigation/KeyboardViewport";
 import { useSheetExit } from "@/navigation/useSheetExit";
 import { ChatStart } from "@/chat/ChatStart";
 import { randomUUID } from "expo-crypto";
@@ -11,7 +12,6 @@ import {
   FlatList,
   Image,
   Keyboard,
-  KeyboardAvoidingView,
   Platform,
   ScrollView,
   Share,
@@ -217,6 +217,7 @@ export default function HomeChatScreen() {
 
 
   const listRef = useRef<FlatList<ChatMessage>>(null);
+  const tailLayout = useTailLayout(listRef, followTail, 80, setShowLatest);
   const abortRef = useRef<AbortController | null>(null);
   const desktopChatIdRef = useRef<string | null>(null);
   const desktopAssistantIdRef = useRef<string | null>(null);
@@ -633,7 +634,7 @@ export default function HomeChatScreen() {
     const onShow = Keyboard.addListener(showEvent, () => {
       setKeyboardOpen(true);
       setToolsOpen(false);
-      if (followTail.current) listRef.current?.scrollToEnd({ animated: !reducedMotion });
+      if (Platform.OS !== "ios" && followTail.current) listRef.current?.scrollToEnd({ animated: !reducedMotion });
     });
     const onHide = Keyboard.addListener(hideEvent, () => {
       setKeyboardOpen(false);
@@ -1296,11 +1297,7 @@ export default function HomeChatScreen() {
         </View>
       ) : null}
 
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={0}
-      >
+      <KeyboardViewport style={styles.flex}>
         {loadingHistory ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.textTertiary} />
@@ -1337,13 +1334,9 @@ export default function HomeChatScreen() {
             ref={listRef}
             maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
             keyboardDismissMode={Platform.OS === "ios" ? "interactive" : undefined}
-            onScrollBeginDrag={() => { trackingScroll.current = true; }}
-            onScroll={({ nativeEvent }) => {
-              if (!trackingScroll.current) return;
-              const remaining = nativeEvent.contentSize.height - nativeEvent.contentOffset.y - nativeEvent.layoutMeasurement.height;
-              followTail.current = remaining < 80;
-              setShowLatest(!followTail.current);
-            }}
+            {...tailLayout}
+            onScrollBeginDrag={() => { trackingScroll.current = true; tailLayout.onScrollBeginDrag(); }}
+            onScroll={event => { if (trackingScroll.current) tailLayout.onScroll(event); }}
             scrollEventThrottle={64}
             onContentSizeChange={() => {
               if (followTail.current && !loadingOlder) listRef.current?.scrollToEnd({ animated: false });
@@ -1556,7 +1549,7 @@ export default function HomeChatScreen() {
             </>
           }
         />
-      </KeyboardAvoidingView>
+      </KeyboardViewport>
 
       <Sheet art={panel === "model" ? "model" : panel === "project" ? "folder" : panel === "more" ? "chat" : "send"} visible={panel !== null} onDismiss={menuExit.onDismiss} onClose={() => setPanel(null)}
         title={panel === "more" ? "更多" : panel === "project" ? "选择项目" : panel === "model" ? "云端模型" : "发送到"}

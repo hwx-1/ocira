@@ -1,22 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 import { isSystemNodeId, type ChatMessageView, type TaskDetail, type TaskSummary } from "../../lib/workspace-types";
+import { activeWorkflow } from "../../lib/workflow-state";
 import { nodeRoundOf } from "./agent-visual-model";
 
 export type ActivityTask = {
   id: string;
   status: NonNullable<ChatMessageView["task"]>["status"];
   round?: number;
+  workflowHold?: { kind: "paused" } | { kind: "failure"; nodeId: string };
+  generatedWorkflow?: boolean;
 };
 
-type Focus = { nodeId: string; nonce: number };
+/** A collapsed Bot card must still offer a way back to the blocked step. */
+export function workflowHold(task: TaskSummary, detail?: TaskDetail): ActivityTask["workflowHold"] {
+  const control = activeWorkflow(task, detail)?.control;
+  if (control?.retryable.length) return { kind: "failure", nodeId: control.retryable[0] };
+  if (control?.paused) return { kind: "paused" };
+}
+
+export function executionTask(task: TaskSummary, detail?: TaskDetail): TaskSummary & ActivityTask {
+  if (task.status !== "running" || !detail?.editableWorkflow) return task;
+  const generatedWorkflow = Object.values(detail.nodes).some(n =>
+    n.planSource === "agent" && nodeRoundOf(n.nodeId) === (task.round ?? detail.editableWorkflow?.round));
+  return { ...task, generatedWorkflow, workflowHold: workflowHold(task, detail) };
+}
+
+export type InspectWorkflow = (nodeId?: string, target?: "edit" | "result") => void;
+export type ExecutionFocus = { nodeId: string; nonce: number; target?: "edit" } | { target: "result"; nonce: number };
 type Choice = {
   scope: string;
   taskId: string;
   round: number;
   active: boolean;
   liveId?: string;
-  mode: "board" | "closed";
-  focus?: Focus;
+  mode: "board" | "activity" | "closed";
+  focus?: ExecutionFocus;
 };
 
 export const isLiveExecution = (task: ActivityTask) =>
@@ -43,7 +61,7 @@ export function chatExecutionTasks(
 }
 
 export function executionChoice(scope: string, task: ActivityTask, live: ActivityTask | undefined,
-  mode: Choice["mode"], focus?: Focus): Choice {
+  mode: Choice["mode"], focus?: ExecutionFocus): Choice {
   return { scope, taskId: task.id, round: task.round ?? 1, active: isLiveExecution(task), liveId: live?.id, mode, focus };
 }
 
@@ -51,8 +69,11 @@ export function executionChoice(scope: string, task: ActivityTask, live: Activit
 export function resolveExecution(scope: string | null, tasks: readonly ActivityTask[], choice: Choice | null) {
   const live = scope ? tasks.find(isLiveExecution) : undefined;
   const chosen = scope && choice?.scope === scope ? tasks.find(t => t.id === choice.taskId) : undefined;
+  // Carry an already-visible panel across settlement. A historical task never
+  // opens a panel just because its plan was replayed.
+  const reviewing = choice?.mode !== "closed" && choice?.active && !live && chosen && !isLiveExecution(chosen);
   const manual = choice && chosen && choice.round === (chosen.round ?? 1) &&
-    choice.active === isLiveExecution(chosen) && choice.liveId === live?.id ? choice : null;
+    (reviewing || choice.active === isLiveExecution(chosen) && choice.liveId === live?.id) ? choice : null;
   const current = manual ? chosen : live;
   return {
     live,
@@ -67,20 +88,27 @@ export function useExecutionActivity(scope: string | null, tasks: readonly Activ
   const [choice, setChoice] = useState<Choice | null>(null);
   const nonce = useRef(0);
   const { current, live, manual, mode, focus } = resolveExecution(scope, tasks, choice);
-  // Expire overrides even if the user later returns to the same session or a legacy daemon reuses a round.
+  // Remember the visible generated mini so success can expose its preview.
+  // Direct answers, dismissed cards and old turns must not reopen themselves.
   useEffect(() => {
-    if (choice && !manual) setChoice(previous => previous === choice ? null : previous);
-  }, [choice, manual]);
+    if (manual) return;
+    const retain = scope && live?.generatedWorkflow ? executionChoice(scope, live, live, "activity") : null;
+    if (choice || retain) setChoice(previous => previous === choice ? retain : previous);
+  }, [scope, choice, manual, live]);
   const close = () => {
     if (scope && current) setChoice(executionChoice(scope, current, live, "closed"));
   };
-  const inspect = (taskId: string, nodeId?: string) => {
+  const inspect = (taskId: string, nodeId?: string, target?: "edit" | "result") => {
     const task = tasks.find(item => item.id === taskId);
     if (scope && task) setChoice(executionChoice(scope, task, live, "board",
-      nodeId ? { nodeId, nonce: ++nonce.current } : undefined));
+      target === "result" ? { target, nonce: ++nonce.current } :
+        nodeId ? { nodeId, target, nonce: ++nonce.current } : undefined));
+  };
+  const minimize = () => {
+    if (scope && current) setChoice(executionChoice(scope, current, live, "activity"));
   };
   const toggle = (id: string) => mode === "board" && id === current?.id ? close() : inspect(id);
-  return { current, mode, focus, close, inspect, toggle };
+  return { current, mode, focus, close, inspect, minimize, toggle };
 }
 
 export type ActivityRow = {

@@ -1,13 +1,15 @@
+import { KeyboardViewport, useTailLayout } from "@/navigation/KeyboardViewport";
 import { mobileDeviceName } from "@/remote/device-name";
-import { Appear } from "@/components/ui";
+import { useSheetExit } from "@/navigation/useSheetExit";
+import { Appear, Sheet } from "@/components/ui";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState, type ElementRef } from "react";
-import { ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Haptics from "expo-haptics";
 import { Send } from "@/components/OciraIcons";
-import { Lock, RefreshCw, SquareTerminal } from "lucide-react-native";
-import { CircleButton, TopBar } from "@/components/ChatChrome";
+import { Ellipsis, Lock, Monitor, RefreshCw, SquareTerminal, Unplug } from "lucide-react-native";
+import { CircleButton, ListRow, TopBar } from "@/components/ChatChrome";
 import { Banner, Button, PressableScale, Screen } from "@/components/ui";
 import { basename, stripAnsi } from "@/lib/format";
 import type { TerminalAttachResult, TerminalInputLease } from "@/lib/types";
@@ -33,6 +35,8 @@ export default function TerminalMirrorScreen() {
   const terminalId = (Array.isArray(params.id) ? params.id[0] : params.id) ?? "";
   const { request, subscribeEvents, peerOnline, active } = useRemote();
   const pairingId = active?.pairingId;
+  const [options, setOptions] = useState(false);
+  const exit = useSheetExit(() => setOptions(false));
   const [output, setOutput] = useState("");
   const [info, setInfo] = useState<TerminalAttachResult["info"] | null>(null);
   const [exited, setExited] = useState(false);
@@ -46,6 +50,7 @@ export default function TerminalMirrorScreen() {
   const generation = useRef(0);
   const scrollRef = useRef<ElementRef<typeof ScrollView>>(null);
   const followOutput = useRef(true);
+  const tailLayout = useTailLayout(scrollRef, followOutput, 44);
   const connected = Boolean(peerOnline && pairingId && terminalId);
   const ready = Boolean(connected && info && !exited && !busy);
   const canWrite = ready && Boolean(lease?.granted);
@@ -189,7 +194,7 @@ export default function TerminalMirrorScreen() {
         title={info ? basename(info.cwd.replace(/\\/g, "/")) : "终端镜像"}
         onBack={() => router.canGoBack() ? router.back() : router.replace("/(tabs)/terminals")}
         right={
-          <CircleButton
+          theme.monochrome ? <CircleButton icon={Ellipsis} label="终端操作" onPress={() => setOptions(true)} /> : <CircleButton
             icon={RefreshCw}
             label="重新连接终端"
             onPress={() => void attach()}
@@ -197,7 +202,7 @@ export default function TerminalMirrorScreen() {
           />
         }
       />
-      <KeyboardAvoidingView style={styles.body} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <KeyboardViewport style={[styles.body, theme.monochrome && { margin: 0, borderRadius: 0 }]} bottomInset={!!theme.monochrome && canWrite}>
         {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
         <View style={[styles.leaseBar, { backgroundColor: theme.terminalHeader, borderBottomColor: theme.terminal }]}>
           {busy ? <ActivityIndicator color={theme.terminalText} /> :
@@ -220,11 +225,9 @@ export default function TerminalMirrorScreen() {
           style={[styles.terminal, { backgroundColor: theme.terminal }]}
           ref={scrollRef}
           contentContainerStyle={styles.outputContent}
-          keyboardDismissMode="on-drag"
-          onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-            followOutput.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 44;
-          }}
-          scrollEventThrottle={80}
+          keyboardDismissMode={theme.monochrome ? "interactive" : "on-drag"}
+          {...tailLayout}
+          scrollEventThrottle={64}
           onContentSizeChange={() => {
             if (followOutput.current) scrollRef.current?.scrollToEnd({ animated: false });
           }}
@@ -289,7 +292,15 @@ export default function TerminalMirrorScreen() {
             </View>
           </Appear>
         ) : null}
-      </KeyboardAvoidingView>
+      </KeyboardViewport>
+      <Sheet art="terminal" title="终端操作" visible={options} onDismiss={exit.onDismiss} onClose={() => setOptions(false)}>
+        <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 16 }}>
+          <ListRow title="刷新输出" icon={RefreshCw} hideBorder={false} disabled={busy || !connected || changingLease || sending}
+            onPress={() => { setOptions(false); void attach(); }} />
+          <ListRow title="查看电脑屏幕" icon={Monitor} hideBorder={false} chevron onPress={() => exit.leave(() => router.push("/computer"))} />
+          <ListRow title="断开镜像" icon={Unplug} destructive onPress={() => exit.leave(() => router.canGoBack() ? router.back() : router.replace("/(tabs)/terminals"))} />
+        </ScrollView>
+      </Sheet>
     </Screen>
   );
 }

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { keepMemory, previewConflict, clearManagedMemories, createManagedMemory, loadManagedMemories, previewManagedClear,
-  removeManagedMemory, updateManagedMemory, readMemoryPage, readMemoryReference } from "./memory-management-rpc";
+  removeManagedMemory, updateManagedMemory, readMemoryPage, readMemoryReference,
+  loadMemoryUsage, clearMemoryUsageLog, loadMemoryIndexStatus, rebuildMemoryIndex } from "./memory-management-rpc";
 import { replacementOptions } from "./memory-manager";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
@@ -122,5 +123,33 @@ describe("desktop memory management", () => {
   it("does not offer inactive, expired or stale records as replacement targets", () => {
     expect(replacementOptions([row, { ...row, state: "disabled" }, { ...row, state: "stale" },
       { ...row, validUntil: Date.now() - 1 }], "/a")).toEqual([row]);
+  });
+
+  it("loads and clears memory usage audit logs and queries/rebuilds local indexes", async () => {
+    const usage = {
+      total: 1,
+      entries: [{
+        id: "memu_1", memoryId: "m1", memoryRevision: 213, threadKind: "chat" as const, threadId: "cs_1",
+        action: "recalled" as const, scope: "project" as const, category: "workflow" as const,
+        preview: "测试内容", createdAt: 1000
+      }]
+    };
+    const indexStatus = {
+      lexicalVersion: 3, totalActive: 5, lexicalIndexed: 5, pendingLexical: 0,
+      semanticMode: "local" as const, semanticIndexed: 5, modelVersion: "blink-v1:test"
+    };
+    request
+      .mockResolvedValueOnce(usage)
+      .mockResolvedValueOnce({ cleared: 1 })
+      .mockResolvedValueOnce(indexStatus)
+      .mockResolvedValueOnce({ rebuilt: true, lexicalIndexed: 5, semanticQueued: true });
+
+    expect(await loadMemoryUsage(sessionId, { threadKind: "chat", threadId: "cs_1", limit: 10 })).toEqual(usage);
+    expect(await clearMemoryUsageLog(policy, { threadKind: "chat", threadId: "cs_1" })).toEqual({ cleared: 1 });
+    expect(await loadMemoryIndexStatus(sessionId)).toEqual(indexStatus);
+    expect(await rebuildMemoryIndex(policy, true)).toEqual({ rebuilt: true, lexicalIndexed: 5, semanticQueued: true });
+    expect(request.mock.calls.map(c => c[0])).toEqual([
+      "memory.v2.usage", "memory.v2.usageClear", "memory.v2.indexStatus", "memory.v2.rebuildIndex"
+    ]);
   });
 });

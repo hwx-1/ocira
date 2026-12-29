@@ -194,4 +194,58 @@ describe("受管 npm 依赖边界", () => {
     const root = metadata("server", "1.0.0", gzipSync(gzipSync("fixture")));
     await expect(install(root)).rejects.toThrow(/嵌套压缩/);
   });
+
+  it("允许 npmmirror 归档 302 重定向到受信任的 cdn.npmmirror.com 并校验完整性", async () => {
+    const mirrorBase = "https://registry.npmmirror.com";
+    const cdnUrl = "https://cdn.npmmirror.com/packages/demo/1.0.0/demo-1.0.0.tgz";
+    const cwd = fs.mkdtempSync(path.join(tmp, "source-"));
+    const dir = path.join(cwd, "package");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "demo", version: "1.0.0" }));
+    await create({ cwd, gzip: true, file: path.join(cwd, "demo.tgz") }, ["package"]);
+    const bytes = fs.readFileSync(path.join(cwd, "demo.tgz"));
+    const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
+    const tarball = mirrorBase + "/demo/-/demo-1.0.0.tgz";
+    const root: NpmVersionMetadata = { name: "demo", version: "1.0.0", dist: { tarball, integrity } };
+    const seen: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      seen.push(url);
+      if (url === tarball) return new Response(null, { status: 302, headers: { location: cdnUrl } });
+      if (url === cdnUrl) return new Response(new Uint8Array(bytes), { status: 200 });
+      throw new Error("unexpected request: " + url);
+    }) as unknown as typeof fetch;
+    const { lock } = await installNodeTree(root, path.join(tmp, "mirror-stage"), {
+      base: mirrorBase, fetchImpl, signal: AbortSignal.timeout(5000)
+    }, verifyTarballIntegrity);
+    expect(seen).toEqual([tarball, cdnUrl]);
+    expect(lock["."]).toEqual({ name: "demo", version: "1.0.0", integrity });
+  });
+
+  it("拒绝归档 302 重定向到未受信任域名或超过跳数上限，不向目标发请求", async () => {
+    const mirrorBase = "https://registry.npmmirror.com";
+    const tarball = mirrorBase + "/demo/-/demo-1.0.0.tgz";
+    const root: NpmVersionMetadata = {
+      name: "demo", version: "1.0.0",
+      dist: { tarball, integrity: "sha512-" + createHash("sha512").update("x").digest("base64") }
+    };
+    const seen: string[] = [];
+    const fetchUntrusted = (async (url: string) => {
+      seen.push(url);
+      return new Response(null, { status: 302, headers: { location: "https://evil.invalid/demo.tgz" } });
+    }) as unknown as typeof fetch;
+    await expect(installNodeTree(root, path.join(tmp, "evil-stage"), {
+      base: mirrorBase, fetchImpl: fetchUntrusted, signal: AbortSignal.timeout(5000)
+    }, verifyTarballIntegrity)).rejects.toThrow(/HTTP 302/);
+    expect(seen).toEqual([tarball]);
+
+    const loopSeen: string[] = [];
+    const fetchLoop = (async (url: string) => {
+      loopSeen.push(url);
+      return new Response(null, { status: 302, headers: { location: tarball } });
+    }) as unknown as typeof fetch;
+    await expect(installNodeTree(root, path.join(tmp, "loop-stage"), {
+      base: mirrorBase, fetchImpl: fetchLoop, signal: AbortSignal.timeout(5000)
+    }, verifyTarballIntegrity)).rejects.toThrow(/HTTP 302/);
+    expect(loopSeen).toHaveLength(3);
+  });
 });

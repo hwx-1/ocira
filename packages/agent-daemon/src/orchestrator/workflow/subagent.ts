@@ -8,7 +8,8 @@ import { runAgent, type AgentModels } from "../agent/runtime.js";
 import type { SubagentContext } from "./subagent-context.js";
 
 /** Board ownership, steering acknowledgements and child settlement stay outside the model loop. */
-export async function executeSubagent(models: AgentModels, swarm: EphemeralAgentSwarm, context: SubagentContext) {
+export async function executeSubagent(models: AgentModels, swarm: EphemeralAgentSwarm, context: SubagentContext,
+  beforeStep?: () => Promise<void>) {
   const { taskId, workspaceRoot, modelSelection, agent, boardTask, subSignal, controls,
     subSystem, subPrompt, subHandoff, contextSources } = context;
   const ledger: ToolLedgerEntry[] = [];
@@ -21,7 +22,7 @@ export async function executeSubagent(models: AgentModels, swarm: EphemeralAgent
   const result = await runAgent(models, {
     request: {
       traceId: taskId, expertId: agent.id, tier: "coding", temperature: 0.2, cwd: workspaceRoot,
-      system: subSystem, contextSources, groupHandoff: subHandoff, abortSignal: subSignal
+      system: subSystem, contextSources, groupHandoff: subHandoff, abortSignal: subSignal, beforeStep
     },
     messages: [{ role: "user", content: subPrompt }],
     selection: modelSelection,
@@ -30,6 +31,7 @@ export async function executeSubagent(models: AgentModels, swarm: EphemeralAgent
     expectation: { workspaceWrite: Boolean(boardTask.writePaths?.length) },
     limits: { maxSteps, maxSegments: Math.max(maxSteps * 2, 32) },
     followUp: {
+      kind: "append",
       pending: () => swarm.hasSteerInput(boardTask.id),
       take() {
         const updates = swarm.takeSteerInput(boardTask.id);

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { applyTaskEvent, emptyDetail, type ApprovalItem, type TaskDetail } from "../../lib/workspace-types";
-import { actionsFor, actionStatus, selectComputerActivity } from "../../lib/computer-preview";
+import { actionsFor, actionStatus, formatAppLabel, selectComputerActivity } from "../../lib/computer-preview";
 import { ComputerUseContext, ComputerUseMiniWindow, ComputerUseRecap, RemoteComputerApproval } from "./ComputerUseMiniWindow";
 
 const task = { id: "task-a", status: "running" };
@@ -119,6 +119,20 @@ describe("scoped computer use", () => {
     expect(actionStatus(running, true, false)).toBe("连接已断开");
     expect(actionStatus(running, false, true)).toBe("未完成");
     expect(render(detail)).not.toContain("secret");
+  });
+  it("identifies the actual app and shows only safe failure reasons in replay", () => {
+    expect(formatAppLabel("com.figma.Desktop")).toBe("Figma");
+    expect(formatAppLabel("com.myagent.desktop")).toBe("Ocira");
+    expect(formatAppLabel("com.apple.systempreferences")).toBe("系统设置");
+    const shot = { ...event, actionType: "computer.screenshot", status: "failed" };
+    const detail = build(...["screen_recording", "target_changed", "vision_failed", "secret"].map((failureCode, index) =>
+      ({ ...shot, failureCode, actionId: String(index) })));
+    const [permission, focus, vision, unknown] = actionsFor(task.id, detail);
+    expect(permission.failureHint).toContain("屏幕录制权限");
+    expect(focus.failureHint).toContain("切回目标窗口");
+    expect(vision.failureHint).toContain("视觉模型");
+    expect(unknown.failureHint).toBeUndefined();
+    expect(JSON.stringify(detail.computerActions)).not.toContain("secret");
   });
 });
 

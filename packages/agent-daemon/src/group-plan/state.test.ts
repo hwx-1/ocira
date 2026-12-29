@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+import { parseGroupCommand, type GroupReviewDirective } from "@myagent/protocol-sdk";
+import { continuation, planSnapshot, StaleGroupPlan, transition, type GroupPlan, type PlannedWork } from "./state.js";
+import { decideContinuation, type SubsequentRequest } from "./continuation.js";
+import { readReviewRecord, revisionWork, type ReviewedStep } from "./review.js";
+import { validateWorkGraph } from "./schedule.js";
+
+const first: GroupPlan = { groupId: "team", threadId: "thread", sourceId: 1, coordinatorId: "lead", request: "layout",
+  state: "executing", version: 1, reviewCount: 0, lastMessageId: 2, guidance: [] };
+const reviewing = transition(first, { type: "begin_review" });
+const check: PlannedWork = { key: "q", kind: "verify", botId: "qa", title: "复测", instruction: "跑测试", dependencies: [] };
+const edit: PlannedWork = { ...check, key: "e", kind: "edit", botId: "dev" };
+const passed = { round: 1, verdict: "PASS", body: "ok" } as const;
+const work: GroupReviewDirective = { action: "work", items: [{ issue: "工具区回弹", editStepId: "e", verifyStepId: "q" }] };
+function blocked(directive: GroupReviewDirective = work) {
+  return transition(reviewing, { type: "block", review: { round: 1, messageId: 4, verdict: "BLOCKED", body: "见回执", directive } });
+}
+
+describe("group plan transitions", () => {
+  it("retains the review and resumes the existing plan via one revision, never a generic resume", () => {
+    const plan = blocked();
+    expect(continuation(plan)).toBe("repair");
+    expect(() => transition(plan, { type: "resume" })).toThrow(StaleGroupPlan);
+    expect(() => transition(plan, { type: "pause", reason: "manual" })).toThrow(StaleGroupPlan);
+    const next = transition(plan, { type: "revise", steps: [edit, check] });
+    expect(next).toMatchObject({ state: "executing", version: 4, lastReview: plan.lastReview, reviewCount: 1 });
+    const second = transition(next, { type: "begin_review" });
+    expect(() => transition(second, { type: "accept", review: passed })).toThrow(StaleGroupPlan);
+    const complete = transition(second, { type: "accept", review: { ...passed, round: 2 } });
+    expect(complete).toMatchObject({ state: "completed", version: 6, reviewCount: 2 });
+    expect(() => transition(complete, { type: "cancel" })).toThrow(StaleGroupPlan);
+    expect(() => transition(transition(first, { type: "cancel" }), { type: "resume" })).toThrow(StaleGroupPlan);
+    expect(plan.state).toBe("paused");
+    expect(planSnapshot(plan)).toEqual({ groupId: "team", threadId: "thread", sourceId: 1, version: 3,
+      state: "paused", reviewCount: 1, continuation: "repair" });
+  });
+
+  it.each([["manual", "resume"], ["restart", "resume"], ["authorization", "resume"], ["dispatch", "resume"],
+    ["invalid_review", "review"], ["invalid_delivery", "inspect"], ["execution_failed", "retry"]] as const)(
+    "derives the next action from %s and never revives a previous blocker", (reason, result) => {
+      const resumed = transition(blocked(), { type: "revise", steps: [edit] });
+      const offset = transition(resumed, { type: "pause", reason });
+      expect(continuation(offset)).toBe(result);
+      if (result === "inspect") expect(() => transition(offset, { type: "resume" })).toThrow(StaleGroupPlan);
+      else expect(transition(offset, { type: "resume" }).state).toBe("executing");
+    });
+
+  it("keeps a verification-only round read-only and a decision pending until a choice is supplied", () => {
+    const verify = blocked({ action: "work", items: [{ issue: "复测", verifyStepId: "q" }] });
+    expect(continuation(verify)).toBe("verify");
+    expect(() => transition(verify, { type: "revise", steps: [edit] })).toThrow(StaleGroupPlan);
+    expect(() => transition(blocked(), { type: "revise", steps: [edit], verifyOnly: true })).toThrow(StaleGroupPlan);
+    expect(transition(verify, { type: "revise", steps: [check] }).state).toBe("executing");
+    const choose = blocked({ action: "decide" });
+    expect(() => transition(choose, { type: "revise", steps: [edit] })).toThrow(StaleGroupPlan);
+    expect(transition(choose, { type: "revise", steps: [check], guidance: { content: "选 A", messageId: 5 } }).state)
+      .toBe("executing");
+    expect(continuation({ ...verify, lastReview: undefined })).toBe("inspect");
+    expect(continuation({ ...verify, reviewCount: 2 })).toBe("inspect");
+  });
+
+  it("invalidates interrupted reviews and restricts automatic retry to the first review", () => {
+    const interrupted = transition(reviewing, { type: "interrupt_review" });
+    expect(() => transition(interrupted, { type: "accept", review: passed })).toThrow(StaleGroupPlan);
+    const retry = { ...passed, verdict: "RETRY" as const };
+    const executing = transition(reviewing, { type: "retry", stepId: "x", review: retry });
+    const second = transition(executing, { type: "begin_review" });
+    expect(() => transition(second, { type: "retry", stepId: "x", review: { ...retry, round: 2 } })).toThrow(StaleGroupPlan);
+  });
+});
+
+describe("continuation intent", () => {
+  const decide = (plan: GroupPlan, content: string, pending: SubsequentRequest[] = [], owner = "me") =>
+    decideContinuation({ plan, content, command: parseGroupCommand(content), pending, owner, messageId: 8,
+      authorized: !!owner, leadId: "lead" });
+  it("only reuses same-owner corrections and preserves new objectives", () => {
+    const plan = blocked();
+    const note = { messageId: 5, content: "开始消除工具区回弹", authorId: "me" };
+    expect(decide(plan, "开始", [note])).toEqual({ kind: "revise", verifyOnly: false,
+      guidance: { messageId: 5, content: note.content } });
+    expect(decide(plan, "开始", [{ ...note, authorId: "other" }])).toEqual({ kind: "route" });
+    expect(decide(plan, "开始", [{ ...note, content: "@dev " + note.content }])).toEqual({ kind: "route" });
+    expect(decide(plan, "开始复测登录流程")).toEqual({ kind: "route" });
+    expect(decide(plan, "只复测")).toMatchObject({ kind: "revise", verifyOnly: true });
+    expect(decide(plan, "开始", [], "")).toEqual({ kind: "notice", reason: "denied" });
+    expect(decide({ ...plan, coordinatorId: "changed" }, "继续")).toEqual({ kind: "notice", reason: "denied" });
+  });
+  it("never replays completed work or treats a bare start as a choice", () => {
+    const decision = blocked({ action: "decide" });
+    expect(decide(decision, "开始")).toEqual({ kind: "notice", reason: "decide" });
+    expect(decide(decision, "开始", [{ messageId: 6, content: "选 B", authorId: "me" }]))
+      .toMatchObject({ kind: "revise", guidance: { messageId: 6, content: "选 B" } });
+    expect(decide(transition(reviewing, { type: "accept", review: passed }), "开始")).toEqual({ kind: "notice", reason: "ended" });
+    expect(decide(first, "开始")).toEqual({ kind: "notice", reason: "executing" });
+    expect(decide(reviewing, "继续")).toEqual({ kind: "notice", reason: "reviewing" });
+  });
+});
+
+describe("reviewed assignments", () => {
+  const members = ["dev", "designer", "qa", "qa2"];
+  const rows: ReviewedStep[] = members.map((assigneeBotId, i) =>
+    ({ id: ["e", "e2", "q", "q2"][i]!, assigneeBotId, planKind: i < 2 ? "edit" : "verify" }));
+  const read = (directive: unknown) => readReviewRecord("No keywords.\nREVIEW: BLOCKED " + JSON.stringify(directive), 1, 4, rows);
+  it("coalesces findings by original owner, with all repaired branches upstream of each verification", () => {
+    const review = read({ action: "work", items: [
+      { issue: "a", editStepId: "e", verifyStepId: "q" }, { issue: "b", editStepId: "e", verifyStepId: "q" },
+      { issue: "c", editStepId: "e2", verifyStepId: "q2" }, { issue: "d", verifyStepId: "q" }
+    ] });
+    const plan = { ...blocked(), lastReview: review };
+    const steps = revisionWork(plan, rows);
+    expect(steps.map(s => s.botId)).toEqual(members);
+    expect(steps[0]?.instruction).toContain('["a","b"]');
+    expect(steps[2]?.instruction).toContain('["a","b","d"]');
+    for (const step of steps.slice(2)) expect(step.dependencies).toEqual(steps.slice(0, 2).map(s => s.key));
+    expect(revisionWork(plan, rows.slice(1))).toEqual([]);
+    expect(revisionWork(plan, rows, true).map(s => s.botId)).toEqual(["qa", "qa2"]);
+    expect(readReviewRecord("仍需修复并复测\nREVIEW: BLOCKED", 1, 4, rows)?.directive).toEqual({ action: "plan" });
+  });
+  it("refuses foreign, mismatched, ambiguous or cyclic references", () => {
+    for (const [editStepId, verifyStepId] of [["q", "e"], ["x", "q"], ["e", "dev"], ["e", "e"]]) {
+      expect(read({ action: "work", items: [{ issue: "issue", editStepId, verifyStepId }] })).toBeUndefined();
+    }
+    expect(() => validateWorkGraph([edit, edit])).toThrow();
+    expect(() => validateWorkGraph([{ ...edit, dependencies: ["q"] }, { ...check, dependencies: ["e"] }])).toThrow();
+    expect(() => validateWorkGraph([{ ...check, dependencies: ["foreign"] }])).toThrow();
+  });
+});

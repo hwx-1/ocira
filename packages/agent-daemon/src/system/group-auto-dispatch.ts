@@ -6,7 +6,7 @@
 import {
   extractGroupDispatchPlans,
   groupPlanInstruction,
-  isUserExecutionGoAhead, isGroupDiscussionOnly, isGroupProgressQuery,
+  parseGroupCommand,
   type GroupBoardPlan
 } from "@myagent/protocol-sdk";
 
@@ -91,7 +91,8 @@ export function planDiscussionAutoDispatch(input: {
   windowMs?: number;
   maxPerWindow?: number;
 }): GroupAutoDispatchDecision {
-  if (input.userContent && (isGroupDiscussionOnly(input.userContent) || isGroupProgressQuery(input.userContent))) {
+  const command = input.userContent ? parseGroupCommand(input.userContent) : undefined;
+  if (command && ["hold", "progress", "pause", "cancel"].includes(command.kind)) {
     return { kind: "skip", reason: "no-conclusion" };
   }
   if (input.dispatchedSourceIds.has(input.sourceMessageId)) {
@@ -100,7 +101,7 @@ export function planDiscussionAutoDispatch(input: {
 
   // 同一轮并发回复里以最新一条给出可执行结论/派活块的回复为准（按消息 id 从新到旧）。
   const replies = [...input.replies].sort((a, b) => b.messageId - a.messageId);
-  const userConfirmedExecution = input.userContent ? isUserExecutionGoAhead(input.userContent) : false;
+  const userConfirmedExecution = command?.goAhead ?? false;
   const context = {
     members: input.members.map((member) => ({ ...member })),
     tasks: (input.boardTasks ?? []).map((task) => ({ ...task }))

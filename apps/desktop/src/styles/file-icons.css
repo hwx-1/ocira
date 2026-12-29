@@ -1,0 +1,47 @@
+/* Keep language colors independent of the selectable accent and neutral toolbar icons. */
+:root {
+  --oc-file-react: #087da6;
+  --oc-file-blue: #2468ba;
+  --oc-file-green: #09825c;
+  --oc-file-gold: #956000;
+  --oc-file-red: #bf3d41;
+  --oc-file-steel: #586f90;
+  --oc-file-purple: #7752bd;
+  --oc-file-pink: #b23779;
+  --oc-file-orange: #bd4e14;
+}
+:root[data-theme=dark] {
+  --oc-file-react: #61dafb;
+  --oc-file-blue: #83bafa;
+  --oc-file-green: #59d4a2;
+  --oc-file-gold: #e5b96b;
+  --oc-file-red: #ff8d90;
+  --oc-file-steel: #96b4dd;
+  --oc-file-purple: #c1a0ff;
+  --oc-file-pink: #ff98c6;
+  --oc-file-orange: #ff9667;
+}
+.oc-file-icon { flex: none; color: var(--text-tertiary); }
+.oc-file-icon:is([data-color=folder],[data-color=steel]) { color: var(--oc-file-steel); }
+.oc-file-icon:is([data-color=react],[data-color=cyan]) { color: var(--oc-file-react); }
+.oc-file-icon:is([data-color=blue],[data-color=python],[data-color=markdown]) { color: var(--oc-file-blue); }
+.oc-file-icon:is([data-color=test],[data-color=green]) { color: var(--oc-file-green); }
+.oc-file-icon[data-color=gold] { color: var(--oc-file-gold); }
+.oc-file-icon[data-color=red] { color: var(--oc-file-red); }
+.oc-file-icon[data-color=purple] { color: var(--oc-file-purple); }
+.oc-file-icon[data-color=pink] { color: var(--oc-file-pink); }
+.oc-file-icon[data-color=orange] { color: var(--oc-file-orange); }
+.oc-git-added { color: var(--diff-add-fg); }
+.oc-git-modified { color: var(--oc-file-gold); }
+.oc-git-deleted, .oc-git-conflict { color: var(--diff-del-fg); }
+.oc-git-renamed { color: var(--oc-file-blue); }
+.oc-change-counts {
+  display: inline-grid; grid-template-columns: auto auto; gap: .65em;
+  flex: none; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums;
+  font-size: inherit; font-weight: 500; letter-spacing: 0;
+}
+.oc-change-counts[data-aligned] { grid-template-columns: repeat(2, minmax(3.5ch, auto)); }
+.oc-change-counts [data-diff=add] { color: var(--diff-add-fg); }
+.oc-change-counts [data-diff=del] { color: var(--diff-del-fg); }
+.oc-summary-changes .oc-change-counts { font-size: 12px; }
+.oc-summary-changes > div .oc-change-counts { font-size: 13px; }

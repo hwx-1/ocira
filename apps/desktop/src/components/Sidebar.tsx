@@ -4,11 +4,13 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { Popover } from "radix-ui";
 import { SidebarProject } from "./SidebarProject";
 import { bindingOf, formatKeys, subscribeShortcuts } from "../lib/shortcuts";
+import { ProjectHistoryButton, SidebarHistory } from "./SidebarHistory";
+import { priorityThread, TaskState } from "./TaskFeedback";
 import { OciraMark } from "./OciraMark";
 import { BotAvatar } from "./BotAvatar";
 import { BOT_AVATAR_MOTION_BUDGET } from "../lib/bot-avatar-state";
 import {
-  CheckCheck, Search, PanelsTopLeft, Settings2,
+  Search, PanelsTopLeft, Settings2,
   Bot,
   Brain,
   ChevronDown,
@@ -17,9 +19,7 @@ import {
   Cpu,
   CircleUserRound,
   FolderPlus,
-  GitBranch,
   LayoutGrid,
-  Loader2,
   LogOut,
   MessageSquare,
   Package,
@@ -34,7 +34,7 @@ import {
   Upload,
   Users
 } from "lucide-react";
-import type { BotInfo } from "@myagent/protocol-sdk";
+import type { BotInfo, ChatSessionInfo } from "@myagent/protocol-sdk";
 import type { ConnectionState } from "../lib/daemon-rpc";
 import { t, useI18n } from "../lib/i18n";
 import type { ApprovalItem, ProjectInfo, TaskSummary } from "../lib/workspace-types";
@@ -48,9 +48,10 @@ interface SidebarProps {
   approvals: ApprovalItem[];
   projects: ProjectInfo[];
   selectedId: string | null;
-  /** 跑完时用户不在该会话里的任务：侧栏显示蓝色未读点，点进去即清除 */
+  /** 跑完时用户不在该会话里的任务：侧栏显示未读点，点进去即清除 */
   unreadTaskIds?: ReadonlySet<string>;
   onSelect: (taskId: string) => void;
+  onInspect?: (taskId: string) => void;
   /** 归档任务（设置页「已归档会话」可恢复） */
   onArchiveTask?: (taskId: string) => void;
   onProjectActivity?: (path: string) => void;
@@ -58,6 +59,9 @@ interface SidebarProps {
   onOpenExperts: () => void;
   onOpenModels: () => void;
   onOpenChat: () => void;
+  sessions?: ChatSessionInfo[];
+  activeSessionId?: string | null;
+  onOpenSession?: (id: string) => void;
   onOpenGroups: () => void;
   onNewGroup: () => void;
   onOpenBots: () => void;
@@ -178,21 +182,22 @@ export function Sidebar(props: SidebarProps) {
     };
   }, [accountMenuOpen, botMenuOpen]);
 
-  const groups = useMemo(() => {
-    const map = new Map<string, TaskSummary[]>();
-    // 注册项目即使还没有任务也占一个分组，方便多项目管理
-    for (const p of projects) map.set(p.path, []);
-    for (const t of tasks) {
-      const list = map.get(t.workspacePath) ?? [];
-      list.push(t);
-      map.set(t.workspacePath, list);
+  const { groups, folderTasks, independent, unregistered } = useMemo(() => {
+    // Registration controls project visibility, not whether a thread belongs to a folder.
+    const registered = new Map(projects.map(project => [project.path, [] as TaskSummary[]]));
+    const folderTasks: TaskSummary[] = [];
+    const independent: TaskSummary[] = [];
+    const unregistered: TaskSummary[] = [];
+    for (const task of sortTasksByActivity(tasks)) {
+      if (task.workspacePath?.trim()) {
+        (registered.get(task.workspacePath) ?? unregistered).push(task);
+        folderTasks.push(task);
+      } else {
+        independent.push(task);
+      }
     }
-    // 组内按「最近活跃」倒序：老会话里再发一条消息会被顶回最前面
-    return [...map.entries()].map(([path, list]) => [path, sortTasksByActivity(list)] as const);
+    return { groups: projects.map(project => ({ project, list: registered.get(project.path) ?? [] })), folderTasks, independent, unregistered };
   }, [tasks, projects]);
-
-  const registered = useMemo(() => new Map(projects.map(p => [p.path, p])), [projects]);
-  const firstHistory = groups.findIndex(([path]) => !registered.has(path));
   const selectedPath = selectedId ? tasks.find(task => task.id === selectedId)?.workspacePath : undefined;
   // A search result or a newly registered folder may be below a long, collapsed list.
   const expandProject = React.useCallback((path: string) => {
@@ -214,7 +219,12 @@ export function Sidebar(props: SidebarProps) {
     setReveal(null);
   }, [reveal]);
 
-  const approvalTaskIds = useMemo(() => new Set(approvals.map((a) => a.taskId)), [approvals]);
+  const approvalCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { taskId } of approvals) counts.set(taskId, (counts.get(taskId) ?? 0) + 1);
+    return counts;
+  }, [approvals]);
+  const approvalTaskIds = useMemo(() => new Set(approvalCounts.keys()), [approvalCounts]);
 
   const toggleGroup = (path: string) => {
     setCollapsed((prev) => {
@@ -242,28 +252,36 @@ export function Sidebar(props: SidebarProps) {
     }
   };
 
-  const renderStatus = (t: TaskSummary) => {
-    if (approvalTaskIds.has(t.id)) {
-      return <span className="h-1.5 w-1.5 rounded-full bg-blue" title="等待审批" />;
-    }
-    if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="animate-spin text-blue" />;
-    if (t.status === "waiting_input") return <span className="h-1.5 w-1.5 rounded-full bg-blue" title="等待你的回答" />;
-    // 任务在后台结束时提示未读圆点（失败红点 / 完成蓝点），用户点进会话后自动消失
-    if (unreadTaskIds?.has(t.id)) {
-      if (t.status === "failed") {
-        return <span className="h-1.5 w-1.5 rounded-full bg-red" title={isEn ? "Execution failed" : "执行失败"} />;
-      }
-      return <span className="h-1.5 w-1.5 rounded-full bg-blue" title={isEn ? "New result" : "有新结果"} />;
-    }
-    if (t.isolation === "worktree" && t.worktreeState === "active") {
-      return (
-        <span title={`隔离工作树: ${t.branchName ?? ""}`} className="flex">
-          <GitBranch size={11} className="text-fg-faint" />
-        </span>
-      );
-    }
-    return t.status === "completed" ? <CheckCheck size={13} className="text-fg-faint" /> : null;
+  const needsAttention = (task: TaskSummary) => approvalTaskIds.has(task.id) || !!unreadTaskIds?.has(task.id)
+    || task.status === "running" || task.status === "queued" || task.status === "waiting_input";
+  const renderStatus = (task: TaskSummary) => <TaskState compact
+    status={approvalTaskIds.has(task.id) ? "approval" : task.status} unread={unreadTaskIds?.has(task.id)} />;
+
+  const selectThread = (id: string) => {
+    const task = tasks.find(item => item.id === id);
+    if (props.onInspect && (approvalCounts.has(id) || task?.status === "waiting_input" || task?.status === "failed")) props.onInspect(id);
+    else onSelect(id);
   };
+  const feedback = (task: TaskSummary) => {
+    const count = approvalCounts.get(task.id) ?? 0;
+    if (count) return <span className="oc-thread-feedback" data-state="approval">
+      {isEn ? "Review" : "待审批"}{count > 1 ? " " + count : ""}
+    </span>;
+    if (task.status === "waiting_input") return <span className="oc-thread-feedback" data-state="input">{isEn ? "Reply" : "待回复"}</span>;
+    if (task.status === "failed") return <span className="oc-thread-feedback" data-state="failed">{isEn ? "Failed" : "失败"}</span>;
+    if (task.status === "completed" && unreadTaskIds?.has(task.id)) return <span className="oc-thread-feedback" data-state="completed">{isEn ? "Done" : "已完成"}</span>;
+    return null;
+  };
+  const hiddenStatus = (tasks: TaskSummary[]) => {
+    const count = tasks.reduce((sum, task) => sum + (approvalCounts.get(task.id) ?? 0), 0);
+    if (count) return <span className="oc-thread-feedback" data-state="approval" role="img"
+      aria-label={isEn ? count + " approval requests" : count + " 项待审批"}>
+      <ShieldAlert size={13} aria-hidden />{count}
+    </span>;
+    const task = priorityThread(tasks, approvalTaskIds, unreadTaskIds);
+    return task ? renderStatus(task) : null;
+  };
+  const threadProps = { onSelect: selectThread, onArchiveTask, renderStatus, feedback, needsAttention, onNewThread };
 
   const destinations = (
     <nav className="oc-destinations" aria-label={t("nav.menu")} onClick={event => {
@@ -297,6 +315,7 @@ export function Sidebar(props: SidebarProps) {
         <button type="button" className="oc-button oc-button--icon" aria-expanded={!groupRail}
           aria-label={t("shortcuts.app.sidebar")} title={t("shortcuts.app.sidebar") + " " + sidebarKey} onClick={props.onToggleCompact}>
           {groupRail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          {groupRail && approvalCounts.size > 0 && <span className="oc-rail-attention" aria-label={isEn ? "Approval pending" : "有待审批的会话"} />}
         </button>
       </div>
       {groupRail ? destinations : (
@@ -343,36 +362,6 @@ export function Sidebar(props: SidebarProps) {
         </span>
         {newTaskKey && <kbd className="font-code text-[10.5px] opacity-80">{newTaskKey}</kbd>}
       </button>
-
-      {/* V2 待人工审批收件箱：蓝色轻量提示，一键直达 */}
-      {approvals.length > 0 && (
-        <section className="oc-approval-inbox mt-2.5" aria-label={isEn ? "Pending approvals" : "待人工审批"}>
-          <div className="oc-approval-inbox-head">
-            <span className="flex items-center gap-1.5 font-semibold text-blue">
-              <ShieldAlert size={13} aria-hidden />
-              <span>{isEn ? "Pending approval" : "待人工审批"}</span>
-            </span>
-            <span className="oc-approval-inbox-badge">{approvals.length > 99 ? "99+" : approvals.length}</span>
-          </div>
-          <div className="mt-1.5 flex flex-col gap-1">
-            {approvals.slice(0, 2).map((item) => {
-              const targetTask = tasks.find((tk) => tk.id === item.taskId);
-              const preview = item.payload?.command || item.summary || targetTask?.title || targetTask?.prompt || item.taskId;
-              return (
-                <button
-                  key={item.approvalId}
-                  type="button"
-                  onClick={() => onSelect(item.taskId)}
-                  className="oc-approval-inbox-item"
-                  title={preview}
-                >
-                  <span className="min-w-0 flex-1 truncate font-code text-[11px]">{preview}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
 
       {/* Orca 风格 Bots 分组 + 右侧「+」快捷创建菜单 */}
       <div className="oc-bot-list">
@@ -519,7 +508,9 @@ export function Sidebar(props: SidebarProps) {
       </div>
 
       <div className="mt-1 mb-1.5 flex items-center justify-between px-2 text-xs text-fg-faint">
-        <span>{t("nav.projects")}</span>
+        <span className="mr-auto">{t("nav.projects")}</span>
+        {folderTasks.length > 0 && <ProjectHistoryButton indicator={hiddenStatus(unregistered)} tasks={folderTasks} selectedId={selectedId}
+          {...threadProps} />}
         <button
           type="button"
           className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
@@ -535,18 +526,15 @@ export function Sidebar(props: SidebarProps) {
         {!projects.length && <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
           {t("projectSidebar.empty")}
         </div>}
-        {groups.map(([path, list], index) => (
-          <React.Fragment key={path}>
-            {index === firstHistory && <div className="oc-history-title">{t("projectSidebar.history")}</div>}
-            <SidebarProject path={path} project={registered.get(path)} tasks={list} selectedId={selectedId}
-              collapsed={collapsed.has(path)} onToggle={() => toggleGroup(path)}
-              onNewThread={onNewThread} onSelect={onSelect} onArchiveTask={onArchiveTask}
-              onProjectActivity={props.onProjectActivity} onOpenProjectArchive={onOpenProjectArchive}
-              onRequestRemoveProject={onRequestRemoveProject} renderStatus={renderStatus}
-              needsAttention={task => approvalTaskIds.has(task.id) || !!unreadTaskIds?.has(task.id)
-                || task.status === "running" || task.status === "queued" || task.status === "waiting_input"} />
-          </React.Fragment>
+        {groups.map(({ project, list }) => (
+          <SidebarProject key={project.path} path={project.path} project={project} tasks={list} selectedId={selectedId}
+            collapsed={collapsed.has(project.path)} collapsedStatus={collapsed.has(project.path) && hiddenStatus(list)} onToggle={() => toggleGroup(project.path)}
+            {...threadProps}
+            onProjectActivity={props.onProjectActivity} onOpenProjectArchive={onOpenProjectArchive}
+            onRequestRemoveProject={onRequestRemoveProject} />
         ))}
+        <SidebarHistory tasks={independent} selectedId={selectedId} sessions={props.sessions}
+          activeSessionId={props.activeSessionId} onOpenSession={props.onOpenSession} {...threadProps} />
       </div>
 
       <div className="oc-sidebar-footer">

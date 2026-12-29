@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
-import { COMMAND_CONFLICT, RpcError, defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
+import type { GroupPlan } from "./plans.js";
+import { parseGroupCommand, COMMAND_CONFLICT, RpcError, defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
 import { TASK_SELECT, type TaskRow } from "../tasks/records.js";
 import type { createGroupThreadsRepository } from "./threads.js";
 
@@ -86,6 +87,21 @@ export function createGroupMessagesRepository(
       AND coalesce(json_extract(meta,'$.intent'),'') <> 'progress' AND coalesce(json_extract(meta,'$.editState'),'') <> 'recalled' LIMIT 1`).get(groupId, scopedThreadId, source));
   }
 
+  /** Subsequent user turns may introduce a new objective. Never read a Bot answer to
+   * determine the plan state. The transition cursor bounds this lookup to the current pause. */
+  function subsequentGroupRequests(plan: GroupPlan, beforeId: number) {
+    const rows = db.prepare(`SELECT id AS messageId,author_id AS authorId,substr(content,1,513) AS content,
+        json_extract(meta,'$.planCommand') AS command FROM group_messages
+      WHERE group_id=? AND thread_id=? AND id>? AND id<? AND sender='user'
+      AND coalesce(json_extract(meta,'$.discussionOnly'),0)=0
+      AND coalesce(json_extract(meta,'$.intent'),'') <> 'progress'
+      AND coalesce(json_extract(meta,'$.editState'),'') <> 'recalled'
+      AND coalesce(json_extract(meta,'$.planCommand'),'') NOT IN ('start','resume','pause','cancel','progress')
+      ORDER BY id DESC LIMIT 32`).all(plan.groupId, plan.threadId, plan.lastMessageId, beforeId) as
+        { messageId: number; authorId: string | null; content: string; command: string | null }[];
+    return rows.filter(row => row.command || !["start", "resume"].includes(parseGroupCommand(row.content).kind));
+  }
+
   function saveGroupSendResult(result: GroupSendResult) {
     db.prepare("UPDATE group_messages SET send_result = ? WHERE id = ? AND group_id = ? AND send_result IS NULL")
       .run(JSON.stringify(result), result.messageId, result.groupId);
@@ -134,7 +150,7 @@ export function createGroupMessagesRepository(
   }
 
   return {
-    appendGroupMessage, getGroupMessageThreadId, hasNewerGroupInstruction, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
+    appendGroupMessage, getGroupMessageThreadId, hasNewerGroupInstruction, subsequentGroupRequests, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
     latestGroupTask, latestGroupDiscussions
   };
 }

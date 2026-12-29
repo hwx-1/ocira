@@ -15,6 +15,11 @@ it("renames reserved planner steps and their references without accepting invali
   const normalized = normalizePlannerIds(plan);
   expect(normalized.nodes).toEqual([step("step_2"), step("step_1", "step_2")]);
   validateDagDependencies(normalized);
+  for (const name of ["orchestrator", "summary", "r2_layer", "__proto__", "constructor", "toString"]) {
+    const graph = normalizePlannerIds({ ...plan, nodes: [step(name), step("step_1", name)] });
+    expect(graph.nodes).toEqual([step("step_2"), step("step_1", "step_2")]);
+    validateDagDependencies(graph);
+  }
   for (const nodes of [[step(fix), step(fix)], [step(fix, "step_1")], [step(fix, fix)], [step("fix_/bad")]]) {
     expect(() => validateDagDependencies(normalizePlannerIds({ ...plan, nodes }))).toThrow();
   }

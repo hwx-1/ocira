@@ -3,6 +3,7 @@ import { initializeEligibility } from "./eligibility.js";
 import { initializePostings } from "./postings.js";
 import { initializePriorities } from "./priorities.js";
 import { initializeDeletionGuards } from "./deletion.js";
+import { initializeUsageLog } from "./usage.js";
 import { ACCOUNT_PARTITION_PREFIX } from "./records.js";
 import { initializeTextClaims, projectMemoryVocabulary, projectMemoryClaim } from "./project-claims.js";
 import { MEMORY_SEARCH_INDEX_VERSION, READABLE_MEMORY_INDEX_VERSIONS, migrateSearchIndex } from "./indexer.js";
@@ -75,7 +76,11 @@ export function initializeMemory(db: Database.Database, progress?: () => void) {
     ["pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1))"],
     ["source_task_id", "TEXT"],
     ["source_session_id", "TEXT"],
-    ["content_key", "TEXT"]
+    ["content_key", "TEXT"],
+    ["category", "TEXT NOT NULL DEFAULT 'general' CHECK (category IN ('general','preference','fact','decision','troubleshooting','workflow'))"],
+    ["importance", "REAL NOT NULL DEFAULT 0.5 CHECK (importance >= 0 AND importance <= 1)"],
+    ["access_count", "INTEGER NOT NULL DEFAULT 0 CHECK (access_count >= 0)"],
+    ["last_accessed_at", "INTEGER"]
   ];
   for (const [name, declaration] of memoryMigrations) {
     if (memoryColumns.has(name)) continue;
@@ -111,6 +116,7 @@ export function initializeMemory(db: Database.Database, progress?: () => void) {
     DROP TRIGGER IF EXISTS vector_entry_change;
   `);
   initializeDeletionGuards(db);
+  initializeUsageLog(db);
   initMemorySearch(db, upgradeOwners, !memoryColumns.has("quarantined"), progress);
   // A long run of disabled records must not force every recent-window
   // lookup to read those originals. Replace the former unfiltered pair
@@ -137,7 +143,9 @@ export function initializeMemory(db: Database.Database, progress?: () => void) {
       ON memories(owner_id, scope, project_path, bot_id)`,
     `DROP INDEX IF EXISTS idx_memories_vector_scope`,
     `CREATE INDEX IF NOT EXISTS idx_memories_missing_key
-      ON memories(content_key) WHERE content_key IS NULL`
+      ON memories(content_key) WHERE content_key IS NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_memories_category
+      ON memories(owner_id, category, updated_at DESC) WHERE quarantined=0`
   ];
   for (const sql of indexes) {
     db.exec(sql);

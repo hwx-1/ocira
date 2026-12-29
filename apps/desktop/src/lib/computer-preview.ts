@@ -10,7 +10,27 @@ export const actionLabels = new Map([
 
 export function formatAppLabel(bundleId: string) {
   const value = bundleId.trim();
+  if (value === "com.figma.Desktop") return "Figma";
+  if (value === "com.myagent.desktop") return "Ocira";
+  if (value === "com.apple.systempreferences") return "系统设置";
   return value.split(".").pop() || value || "桌面";
+}
+
+// Event history can contain old or untrusted error strings. Show only known categories.
+const failureHints = new Map([
+  ["screen_recording", "屏幕录制权限未生效。请在 macOS「隐私与安全 → 录屏与系统录音」中重新授权 Ocira，然后退出并重新打开。"],
+  ["accessibility", "请在 macOS「隐私与安全 → 辅助功能」中允许 Ocira 操作键盘和鼠标。"],
+  ["app_denied", "此应用未获授权，请检查「设置 → 电脑操控」中的应用范围。"],
+  ["target_changed", "前台应用、窗口或显示器已变化。请切回目标窗口后重试。"],
+  ["no_window", "未找到可截取的窗口，请先打开目标窗口。"],
+  ["capture_failed", "无法截取或处理窗口图像，请在「设置 → 电脑操控」中测试截屏。"],
+  ["vision_failed", "已截取窗口，但视觉模型未能分析画面。请检查模型的图像识别能力和连接。"],
+  ["permission_changed", "本次操作的授权已变化，请检查当前权限。"],
+  ["cancelled", "操作已取消。"]
+]);
+
+export function computerFailureHint(code: unknown) {
+  return typeof code === "string" ? failureHints.get(code) : undefined;
 }
 
 export function formatActionLabel(type: string) {
@@ -50,6 +70,7 @@ export function mergeComputerAction(
     taskId, actionId, round, actionType, status, timestamp,
     frontApp: typeof event.frontApp === "string" ? event.frontApp : prev?.frontApp ?? "",
     rejected: status === "failed" && typeof event.error === "string" && event.error.startsWith("用户拒绝"),
+    failureHint: status === "failed" ? computerFailureHint(event.failureCode) : undefined,
     x: typeof event.x === "number" ? event.x : prev?.x,
     y: typeof event.y === "number" ? event.y : prev?.y,
     toX: typeof event.toX === "number" ? event.toX : prev?.toX,

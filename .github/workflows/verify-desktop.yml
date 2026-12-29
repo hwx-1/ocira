@@ -10,6 +10,7 @@ on:
       - ".github/workflows/verify-desktop.yml"
       - ".github/workflows/release-desktop.yml"
       - "scripts/desktop-artifacts.mjs"
+      - "scripts/desktop-macos-signing.mjs"
       - "scripts/desktop-version.mjs"
       - "scripts/bump-desktop-version.mjs"
       - "scripts/release.mjs"
@@ -19,6 +20,7 @@ on:
       - "scripts/diagnostics/task-performance.mjs"
       - "scripts/diagnostics/run-integration-ui.mjs"
       - "scripts/diagnostics/stdio-engine-smoke*.mjs"
+      - "scripts/diagnostics/stdio-plugin-zip.mjs"
       - "scripts/diagnostics/windows-installer-smoke.ps1"
   pull_request:
     branches: [main]
@@ -29,6 +31,7 @@ on:
       - ".github/workflows/verify-desktop.yml"
       - ".github/workflows/release-desktop.yml"
       - "scripts/desktop-artifacts.mjs"
+      - "scripts/desktop-macos-signing.mjs"
       - "scripts/desktop-version.mjs"
       - "scripts/bump-desktop-version.mjs"
       - "scripts/release.mjs"
@@ -38,6 +41,7 @@ on:
       - "scripts/diagnostics/task-performance.mjs"
       - "scripts/diagnostics/run-integration-ui.mjs"
       - "scripts/diagnostics/stdio-engine-smoke*.mjs"
+      - "scripts/diagnostics/stdio-plugin-zip.mjs"
       - "scripts/diagnostics/windows-installer-smoke.ps1"
   workflow_dispatch:
 

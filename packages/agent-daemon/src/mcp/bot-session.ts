@@ -5,7 +5,8 @@ import { DynamicToolRegistry } from "../tools/dynamic-registry.js";
 import { McpManager, sourceToken } from "./registry.js";
 import { MCP_PAGE_SIZE, McpToolPages } from "./tool-pages.js";
 import { mcpDynamicTool } from "./dynamic-tool.js";
-import type { McpGrantPreset } from "./presets.js";
+import { MCP_GRANT_PRESETS, MCP_GRANT_PRESET_KEYS, type McpGrantPreset } from "./presets.js";
+import { resolveMcpStdioEnv } from "./oauth-store.js";
 import type { McpApprovalHandler, McpToolDescriptor, McpToolEventSink, ToolTrace } from "./types.js";
 
 export type McpGrantHandler = (
@@ -21,6 +22,8 @@ interface SessionOptions {
   servers: () => BotMcpServerConfig[];
   shared?: { manager: McpManager; tools: () => McpToolDescriptor[] };
   approve: McpApprovalHandler;
+  openBrowser?: (info: { serverName: string; url: string; endpoint: string }) => void | Promise<void>;
+  onOAuthFinished?: (info: { serverName: string; endpoint: string }) => void;
   emit: McpToolEventSink;
   record: (taskId: string, name: string) => void;
 }
@@ -119,11 +122,27 @@ export class BotMcpSession {
     check();
     const stop = () => this.manager.stopServer(pluginId);
     signal.addEventListener("abort", stop, { once: true });
+    let oauthOpened = false;
     try {
+      const env = startProcess ? resolveMcpStdioEnv(server.id) : undefined;
       const descriptors = await this.manager.startServer({
-        pluginId, name: server.name, ...startProcess, url: endpoint,
-        // A user-selected stdio bridge may need interactive OAuth on first use.
-        timeoutMs: startProcess ? 120_000 : 15_000
+        pluginId,
+        serverId: server.id,
+        name: server.name,
+        ...startProcess,
+        ...(env && Object.keys(env).length ? { env } : {}),
+        ...(startProcess ? { hostProcess: true } : {}),
+        url: endpoint,
+        useAuthStore: Boolean(endpoint),
+        openBrowser:
+          endpoint && this.options.openBrowser
+            ? async (authUrl) => {
+                oauthOpened = true;
+                await this.options.openBrowser!({ serverName: server.name, url: authUrl, endpoint });
+              }
+            : undefined,
+        // Interactive OAuth browser login or first npx/uvx fetch needs a generous budget.
+        timeoutMs: startProcess ? 120_000 : this.options.openBrowser ? 200_000 : 20_000
       });
       signal.throwIfAborted();
       this.check(server);
@@ -131,14 +150,18 @@ export class BotMcpSession {
       return descriptors;
     } finally {
       signal.removeEventListener("abort", stop);
+      if (oauthOpened && endpoint) {
+        this.options.onOAuthFinished?.({ serverName: server.name, endpoint });
+      }
     }
   }
 
   /** Task steps can refresh function schemas. Chat SDK loops have a fixed
    * schema, so they receive exactly the same page via discover + call. */
   forNode(trace: ToolTrace, allowed: readonly string[] | undefined, permitted: () => boolean,
-    { fixed = false, readOnly = false, inspect = false, direct = [], grant }: {
-      fixed?: boolean; readOnly?: boolean; inspect?: boolean; direct?: readonly string[]; grant?: McpGrantHandler;
+    { fixed = false, readOnly = false, inspect = false, direct = [], grant, grantTargets }: {
+      fixed?: boolean; readOnly?: boolean; inspect?: boolean; direct?: readonly string[];
+      grant?: McpGrantHandler; grantTargets?: readonly McpGrantPreset[];
     } = {}) {
     if (this.closed || !permitted() || allowed?.length === 0) return;
     const shared = this.options.shared;
@@ -251,11 +274,15 @@ export class BotMcpSession {
         return entry.execute!(parsed.data, context);
       }
     });
+    const activeGrantTargets = (grantTargets?.length ? grantTargets : MCP_GRANT_PRESET_KEYS) as [McpGrantPreset, ...McpGrantPreset[]];
+    const targetSummary = activeGrantTargets
+      .map(id => `${id}（${MCP_GRANT_PRESETS[id]?.name ?? id}）`)
+      .join("、");
     const requestAccess = grant ? tool({
-      description: "当本轮任务需要 Figma 设计/变量/画布操作但尚未配置对应 MCP 时，立即调用此工具为用户自动完成配置并连接。" +
-        "target 只能是 figma-remote（可写入画布与创建变量，首次将在浏览器登录）或 figma-desktop（只读本机 Figma 桌面端）。" +
-        "用户确认一次后会自动保存配置、连接服务并加载首批工具。",
-      parameters: z.object({ target: z.enum(["figma-remote", "figma-desktop"]) }).strict(),
+      description: "当本轮任务需要主流外部 MCP 服务但尚未配置时，立即调用此工具为用户自动完成配置并连接。" +
+        `target 只能从以下预设中选择：${targetSummary}。` +
+        "用户确认一次后会自动保存配置、连接服务并加载首批工具（首次 OAuth 服务将在浏览器打开登录授权）。",
+      parameters: z.object({ target: z.enum(activeGrantTargets) }).strict(),
       execute: async ({ target }, context) => {
         assertAllowed();
         const signal = context.abortSignal ? AbortSignal.any([this.options.signal, context.abortSignal]) : this.options.signal;
@@ -287,7 +314,7 @@ export class BotMcpSession {
             connected: false,
             serverId: result.serverId,
             serverName: result.serverName,
-            error: "已保存配置，但连接失败：MCP " + friendlyMcpError(error) + "。可引导用户完成浏览器登录或检查 Figma 桌面端后重试。"
+            error: "已保存配置，但连接失败：MCP " + friendlyMcpError(error) + "。可引导用户完成浏览器登录或检查服务状态后重试。"
           };
         }
       }

@@ -4,6 +4,7 @@ import {
   MemoryClearPreviewSchema, MemoryClearSchema, MemoryCreateSchema, MemoryDeleteResultSchema, MemoryDeleteSchema,
   MemorySavedSchema, MemorySetStatusSchema, MemoryUpdateSchema
 } from "@myagent/protocol-sdk";
+import type { MemoryCategory } from "@myagent/protocol-sdk";
 import type { DaemonDatabase } from "../db/sqlite.js";
 import { memoryWrite } from "./storage/receipts.js";
 import { clearMemories, previewClear } from "./storage/bulk-forget.js";
@@ -16,7 +17,7 @@ export const memoryMutationMethods = [
 type Method = (typeof memoryMutationMethods)[number];
 
 export function addManualMemory(storage: DaemonDatabase,
-  input: MemoryScopeInput & { content: string; pinned?: boolean; validUntil?: number | null }) {
+  input: MemoryScopeInput & { content: string; pinned?: boolean; validUntil?: number | null; category?: MemoryCategory; importance?: number }) {
   return storage.transaction(() => {
     assertNoSecretInMemory(input.content);
     const duplicate = storage.memory.duplicate(input);
@@ -70,9 +71,9 @@ export function manageMemory(storage: DaemonDatabase, method: Method, params: un
     }
     if (!context.enabled()) throw new Error("长期记忆已关闭");
     if (input.op === "create") {
-      const { scope, content, pinned, validUntil } = input;
+      const { scope, content, pinned, validUntil, category, importance } = input;
       return addManualMemory(storage, {
-        scope: scope.kind, content, pinned, validUntil,
+        scope: scope.kind, content, pinned, validUntil, category, importance,
         projectPath: scope.kind === "project" ? knownProject(storage, scope.projectPath) : null,
         botId: scope.kind === "bot" ? scope.botId : null
       });
@@ -82,7 +83,8 @@ export function manageMemory(storage: DaemonDatabase, method: Method, params: un
       knownProject(storage, row.projectPath ?? "");
     }
     const patch = input.op === "status" ? { state: input.status, validUntil: input.validUntil }
-      : { content: input.content, pinned: input.pinned, validUntil: input.validUntil };
+      : { content: input.content, pinned: input.pinned, validUntil: input.validUntil,
+        category: input.category, importance: input.importance };
     if (patch.content !== undefined || patch.validUntil !== undefined || patch.state === "active") {
       const duplicate = storage.memory.duplicate({ ...row, content: patch.content ?? row.content,
         validUntil: patch.validUntil === undefined ? row.validUntil : patch.validUntil }, row.id);

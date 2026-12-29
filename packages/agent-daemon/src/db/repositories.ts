@@ -70,11 +70,11 @@ export function createRepositories(db: Database.Database, memory: MemoryStore) {
   const webhooks = createWebhooksRepository(db);
   const groups = createGroupsRepository(db);
   const groupThreads = createGroupThreadsRepository(db);
-  const groupPlans = createGroupPlansRepository(db);
   const groupRequests = createGroupRequestsRepository(db);
   const groupMessages = createGroupMessagesRepository(db, groupThreads);
   const groupChanges = createGroupChangesRepository(db);
   const board = createBoardRepository(db, groups, bots);
+  const groupPlans = createGroupPlansRepository(db, groupMessages, board);
   const boardRecovery = createBoardRecoveryRepository(db, dag, board);
   const proposals = createProposalsRepository(db, board);
   const decisions = createDecisionsRepository(db);

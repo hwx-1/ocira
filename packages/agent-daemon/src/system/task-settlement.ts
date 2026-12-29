@@ -1,3 +1,4 @@
+import { readOnlyGroupFiles } from "../group-plan/state.js";
 import { validateRunCandidate } from "./run-candidates.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DagFailure, FileDelivery, TaskInput, TaskCheckReceipt, TurnFollowUp } from "@myagent/protocol-sdk";
@@ -85,8 +86,9 @@ export function beginAttempt(taskId: string, round: number, instructionId?: numb
   return id;
 }
 
-export function pendingAttemptId(taskId: string) {
-  return current(taskId)?.id;
+export function pendingAttemptId(taskId: string, instructionId?: number) {
+  const attempt = current(taskId);
+  return instructionId === undefined || instructionId === attempt?.instructionId ? attempt?.id : undefined;
 }
 
 function attemptFor(task: TaskRow, instructionId?: number): Attempt {
@@ -128,11 +130,21 @@ function inspectDraft(task: TaskRow, intent: Intent) {
   if (dirty !== undefined) intent.files = { ...intent.files, dirty };
 }
 
+function rejectReadOnlyChanges(intent: Intent): Intent {
+  const error = "只读分析或复测产生了文件改动，未作为交付。请核对任务分支后重新执行。";
+  return { ...intent, status: "failed", evidence: undefined, continueNext: false, error,
+    failure: { summary: error, stage: "verification", nodeId: "delivery" } };
+}
+
 function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: VerifiedCommit) {
   const { id: taskId, round } = task;
   // A text-only exit cannot satisfy a requested code delivery. Recheck here so
   // that normal completion and recovery apply the same gate before releasing dependants.
-  if (task.groupId && intent.status === "completed" && boardFor(task)?.planKind === "edit" &&
+  const stepKind = task.groupId && intent.status === "completed" ? boardFor(task)?.planKind : undefined;
+  if (readOnlyGroupFiles(stepKind) && committed && (committed.hasChanges || committed.commitSha !== task.baseRef)) {
+    intent = rejectReadOnlyChanges(intent);
+  }
+  if (stepKind === "edit" &&
       (!committed?.hasChanges || committed.commitSha === task.baseRef)) {
     const error = intent.files?.applied
       ? "本步骤要求修改文件，虽有本地文件写入记录但未取得相对于任务基线的新提交（请检查目标路径是否被 .gitignore 忽略或已被还原）。已停止后续派发。"
@@ -237,7 +249,8 @@ function settleWorktreeCommit(
   attempt: Attempt,
   initialIntent: Intent,
   options: Pick<Settlement, "reviewed" | "checkedRevision">,
-  verifyTree: ReturnType<typeof assessAttemptFiles>["verifyTree"]
+  verifyTree: ReturnType<typeof assessAttemptFiles>["verifyTree"],
+  readOnly: boolean
 ): { intent: Intent; committed?: VerifiedCommit } {
   let intent = initialIntent;
   try {
@@ -247,6 +260,10 @@ function settleWorktreeCommit(
       reviewed: options.reviewed ?? options.checkedRevision,
       prepare: (revision, willCommit) => {
         const { branch, parent, tree } = revision;
+        if (readOnly && (willCommit || parent !== task.baseRef)) {
+          intent = rejectReadOnlyChanges(intent);
+          throw new Error(intent.error);
+        }
         const problem = verifyTree(worktree(task), tree);
         if (problem) {
           intent = rejectFiles(intent, problem.files, "verification", problem.detail);
@@ -332,7 +349,7 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
     }
   }
   if (intent.status === "completed" && options.commit && task.isolation === "worktree") {
-    const settled = settleWorktreeCommit(task, attempt, intent, options, verifyTree);
+    const settled = settleWorktreeCommit(task, attempt, intent, options, verifyTree, readOnlyGroupFiles(board?.planKind));
     intent = settled.intent;
     committed = settled.committed;
   }

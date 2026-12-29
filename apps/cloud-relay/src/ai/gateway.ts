@@ -407,7 +407,7 @@ export class AiGateway {
           attempts++;
           // Check the same consent epoch again on *every* send, including failover.
           const memories = memoryTurn && conversationId
-            ? await this.chat.memory.recall(identity.userId, conversationId, memoryTurn.revision).catch(() => [])
+            ? await this.chat.memory.recall(identity.userId, conversationId, memoryTurn.revision, memoryTurn.raw).catch(() => [])
             : [];
           const outbound = memories.length
             ? {

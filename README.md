@@ -157,11 +157,15 @@ pnpm desktop:dev
 <details>
 <summary>macOS 签名与发布检查</summary>
 
-Tauri 在生成 DMG 和更新包前先给引擎和应用签名。默认的 `signingIdentity: "-"` 用于校验资源完整性。更新包的 `.sig` 由独立的 Tauri 更新密钥生成。只有 Developer ID 签名及 Apple 公证可以满足站外分发的默认信任要求。
+正式发布的 Intel 和 Apple 芯片版共用固定签名。GitHub Actions 在编译完成后从仓库 Secrets 读取 `OCIRA_MACOS_SIGNING_P12`（加密 PKCS#12 文件的 Base64）和 `OCIRA_MACOS_SIGNING_PASSWORD`，在临时钥匙串中签署主程序、引擎和插件运行时，打包结束后删除临时钥匙串。[签名脚本](./scripts/desktop-macos-signing.mjs)固定了证书的 SHA-256 指纹。缺少凭据、证书过期或指纹变化都会阻止发布。恢复构建时应使用原证书和私钥，同名新证书会改变签名身份。请勿将证书、私钥或密码提交到仓库。
+
+从临时签名版首次升级时，macOS 可能再次要求授予屏幕录制、辅助功能或钥匙串访问权限。确认请求来自 Ocira 的 `agent-daemon` 后，在钥匙串提示中选择「始终允许」即可让后续同一签名身份的版本沿用授权。平台账号凭据保留在本机。系统定期确认、手动撤销权限或更换签名身份后可能仍需确认。参见 [Apple 的代码签名身份说明](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)。
+
+普通本地构建和拉取请求验证可使用 `signingIdentity: "-"` 校验完整性。此类构建的授权可能随每次编译失效。更新包的 `.sig` 仍由独立的 Tauri 更新密钥生成。固定自签名不提供 Apple 公证，站外分发的默认信任仍需 Developer ID 和 Apple 公证。
 
 在 GitHub Actions 配置 Developer ID 时，将仓库变量 `APPLE_SIGNING_IDENTITY` 设为完整的 `Developer ID Application` 身份，将 Base64 编码的证书及私钥导出文件、导出密码、Apple 账号、App 专用密码和团队 ID 分别存入 Secrets 的 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`。参考 [Tauri macOS 签名文档](https://v2.tauri.app/distribute/sign/macos/)。请勿将证书或密码提交到仓库。开启此模式后，凭据缺失、票据校验或 Gatekeeper 检查失败都会阻止上传。
 
-在 Mac 上从仓库根目录运行 `node scripts/diagnostics/desktop-macos.mjs aarch64-apple-darwin`，检查指定目标下的 DMG 与更新包。Intel 目标使用 `x86_64-apple-darwin`。仅验证安装包时加 `--installer-only`，验证正式公证时加 `--developer-id`。脚本只读挂载 DMG，检查整包签名、两份可执行文件的架构、版本和解包内容。在原生架构上还会使用临时数据目录测试引擎启动和重启。
+在 Mac 上从仓库根目录运行 `node scripts/diagnostics/desktop-macos.mjs aarch64-apple-darwin --fixed-identity`，检查指定目标下的 DMG 与更新包。Intel 目标使用 `x86_64-apple-darwin`。仅验证开发安装包时将选项换成 `--installer-only`，验证正式公证时换成 `--developer-id`。脚本只读挂载 DMG，检查整包签名、三个可执行文件的架构、签名身份、版本和解包内容。在原生架构上还会使用临时数据目录测试引擎启动和重启。`node --test scripts/diagnostics/desktop-macos.test.mjs` 使用一次性测试证书和隔离钥匙串验证跨版本读取，无需发布密钥。
 
 </details>
 

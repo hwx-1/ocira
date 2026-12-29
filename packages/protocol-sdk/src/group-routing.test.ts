@@ -4,7 +4,7 @@ import {
   extractGroupDispatchPlans,
   extractGroupPlanOptions,
   isGroupActionableInstruction,
-  isGroupDiscussionOnly, isGroupProgressQuery, isGroupResume, isUserExecutionGoAhead,
+  isGroupDiscussionOnly, isGroupProgressQuery, isGroupResume, isGroupStartCommand, isUserExecutionGoAhead,
   resolveAutoGroupMode,
   routeGroupTargets,
   stripGroupDispatchBlocks
@@ -18,6 +18,17 @@ const bots = [
 ];
 
 describe("group message routing", () => {
+  it("单纯网页导航留在群聊，明确开工、启动服务和项目操作仍走执行流程", () => {
+    for (const text of ["@前端 打开浏览器看看 https://example.org", "启动内置浏览器", "打开本地页面 localhost:3000"]) {
+      expect(resolveAutoGroupMode("chat", text, { autoDispatch: true }), text).toEqual({ mode: "chat", autoSwitched: false });
+      expect(resolveAutoGroupMode("task", text), text).toEqual({ mode: "task", autoSwitched: false });
+      expect(isGroupActionableInstruction(text)).toBe(false);
+    }
+    for (const text of ["打开浏览器预览，然后修复页面", "启动项目并打开浏览器", "打开应用", "打开本地服务并运行测试", "实现一个浏览器"]) {
+      expect(resolveAutoGroupMode("chat", text), text).toMatchObject({ mode: "task", reason: "execution" });
+    }
+  });
+
   it("六人群中单独 @产品 时，只唤醒产品", () => {
     const members = ["后端", "产品", "全栈", "总控", "前端", "架构"].map(name => ({ id: name, name, enabled: true }));
     for (const mode of ["chat", "task"] as const) {
@@ -187,6 +198,31 @@ describe("group conclusion and multi-bot dispatch extraction", () => {
 });
 
 describe("群聊开工意图", () => {
+  it.each(["开始", "开始吧", "那就开始！", "好，那你就开始", "@总控，开始", "@all开始", "现在开始执行"])(
+    "简短的开工指令足以授权当前范围 %s", text => {
+      expect(isGroupStartCommand(text)).toBe(true);
+      expect(isUserExecutionGoAhead(text)).toBe(true);
+      expect(resolveAutoGroupMode("chat", text)).toMatchObject({ mode: "task", reason: "execution" });
+    }
+  );
+
+  it.each(["那你就开始消除工具区回弹，确保停止前后整个操作区布局稳定", "开始处理剩余阻塞", "请开始复测 900px 和 620px"])(
+    "带具体要求的开工指令保留执行意图和新范围 %s", text => {
+      expect(isGroupStartCommand(text)).toBe(false);
+      expect(isUserExecutionGoAhead(text)).toBe(true);
+      expect(isGroupActionableInstruction(text)).toBe(true);
+    }
+  );
+
+  it.each(["开始？", "可以开始吗", "开始之前先讨论", "开始讨论", "「开始」", "我说开始不应该直接开始吗？",
+    "按钮文字改成开始", "先别开始", "开始消除回弹前先等我确认", "那你就开始消除回弹，可以吗？",
+    "> 开始", "```\n开始\n```", "先只讨论，开始修复前等我确认", "开始，先别开工"])(
+    "提问、引用或暂缓不算开工 %s", text => {
+      expect(isGroupStartCommand(text)).toBe(false);
+      expect(isGroupActionableInstruction(text)).toBe(false);
+    }
+  );
+
   it.each([
     "@所有人 开始干活，但先不要修改文件", "@all 先给出方案，确认后开始",
     "开始实现，但要等我的确认", "@所有人 不要改无关文件，等我说开始",

@@ -252,4 +252,26 @@ test("preference recognizer rejects unsafe, pasted or transient content",()=>{
   }
   assert.equal(cloudPreference("请记住：我偏好中文回答"),"我偏好中文回答");
   assert.equal(cloudPreference("I prefer TypeScript"),"I prefer TypeScript");
+  assert.equal(cloudPreference("我是一名后端架构师"),"我是一名后端架构师");
+  assert.equal(cloudPreference("请称呼我小明"),"请称呼我小明");
+});
+
+test("relevance recall surfaces matching older memories beyond the latest 8", async () => {
+  await set("new", true, true);
+  await call("new", memories, "DELETE");
+  const baseTs = Date.now() - 10000;
+  await db.query(
+    "INSERT INTO chat_memories (id, user_id, content, created_at) VALUES ($1, 'new', $2, $3)",
+    ["mem_old_rust", "我偏好使用 Rust 和 Cargo 进行后端开发", baseTs]
+  );
+  for (let i = 0; i < 12; i++) {
+    await db.query(
+      "INSERT INTO chat_memories (id, user_id, content, created_at) VALUES ($1, 'new', $2, $3)",
+      ["mem_filler_" + i, "我偏好编号" + i + "的排版样式", baseTs + (i + 1) * 10]
+    );
+  }
+  await infer("new", "帮我推荐一个 Rust Cargo 的异步框架");
+  const sys = upstream.at(-1).messages[0];
+  assert.equal(sys.role, "system");
+  assert.match(sys.content, /Rust 和 Cargo/);
 });

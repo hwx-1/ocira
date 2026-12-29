@@ -8,6 +8,8 @@ import type { KeepAwake } from "../../system/keep-awake.js";
 import type { ProjectGuidanceStore } from "../../system/project-guidance.js";
 import type { LocalSkillScanOptions } from "../../skills/local-skills.js";
 import type { MemoryCandidateStore } from "../../memory/candidates.js";
+import type { AutoCaptureTurnInput } from "../../memory/pipeline/service.js";
+import type { CreateMemoryToolsOptions, MemoryToolBundle } from "../../memory/tools.js";
 import type { MemorySummaries } from "../../system/memory-summaries.js";
 import type { SnapshotStore } from "../../system/remote-sync.js";
 
@@ -52,9 +54,14 @@ export interface TaskHost {
   readonly askFromTask: (taskId: string, question: string, subject?: string) => { messageId: number; delivered: boolean; hint: string };
   readonly boardTaskView: (row: GroupBoardTaskRow) => GroupBoardTaskView;
   readonly broadcast: (event: Record<string, unknown>, recordedSeq?: number) => void;
+  readonly desktopBrowser: (owner: string, taskId: string) => { active(): boolean; openUrl(url: string): void } | undefined;
+  readonly openMcpOAuth?: (owner: string, info: { serverName: string; url: string; endpoint: string }) => void;
+  readonly closeMcpOAuth?: (owner: string, info: { serverName: string; endpoint: string }) => void;
   readonly busyGroupBotIds: (groupId: string) => Set<string>;
   readonly cliRuntime: WorkerCliRuntime;
   readonly completeMemoryCapture: (capture: () => number) => void;
+  readonly createMemoryTools?: (options: CreateMemoryToolsOptions) => MemoryToolBundle | undefined;
+  readonly scheduleAutoCapture?: (input: AutoCaptureTurnInput) => void;
   readonly emit: (event: Record<string, unknown>) => void;
   readonly emitBoardUpdated: (task: GroupBoardTaskRow) => void;
   readonly emitWorkerStatus: (workerId: string) => void;

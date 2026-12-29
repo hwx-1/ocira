@@ -1,9 +1,10 @@
+import { RemotePolicy } from "../../system/remote-policy.js";
 import { remoteGroupReceipt } from "../../system/remote-groups.js";
 import { prepareGroupModels } from "../runtime/group-model.js";
 import { groupRoute } from "../../system/group-plan.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { GroupChange, GroupShare, defaultGroupThreadId, groupMentions, isGroupDiscussionOnly, mentionsAll, routeGroupTargets, type GroupSendResult } from "@myagent/protocol-sdk";
+import { GroupChange, GroupShare, defaultGroupThreadId, groupMentions, isGroupSteering, parseGroupCommand, mentionsAll, routeGroupTargets, type GroupSendResult } from "@myagent/protocol-sdk";
 import { publicGroupSource } from "../../system/group-handoff.js";
 import { engineSettings } from "../../system/settings.js";
 import { daemonDb, groupProjectPaths, type BotRow } from "../../db/sqlite.js";
@@ -47,7 +48,7 @@ export class GroupSendRpc {
       }
       const content = String(params.content || "").trim();
       if (!content) throw new Error("消息内容不能为空");
-      const rawThreadId = !remote && !share && typeof params.threadId === "string" && params.threadId.trim()
+      const rawThreadId = !share && typeof params.threadId === "string" && params.threadId.trim()
         ? params.threadId.trim() : undefined;
       const threadId = daemonDb.resolveGroupThreadId(groupId, rawThreadId);
       let mode: "chat" | "task" | "board" = params.mode === "chat" ? "chat" : params.mode === "board" ? "board" : "task";
@@ -92,11 +93,18 @@ export class GroupSendRpc {
         throw new Error("没有待认领任务；请检查前置任务、审批或执行状态");
       }
       const requestedMode = mode;
-      const command = !share && mode !== "board" && /^(?:[@＠][^\s，,:：]+[\s，,:：]+)?(暂停|停止|取消)(?:当前|总控)?计划[！!。]*$/.exec(content);
-      const control = command ? (command[1] === "暂停" ? "pause" : "cancel") : undefined;
-      if (control && !clientOwner()) throw new Error("仅本机桌面端可以控制群计划");
+      const command = !share && mode !== "board" ? parseGroupCommand(content) : undefined;
+      const control = command?.kind === "pause" || command?.kind === "cancel" ? command.kind : undefined;
+      const remotePause = remote && control === "pause" && new RemotePolicy().groups.canManage;
+      if (control && !clientOwner() && !remotePause) throw new Error("仅本机桌面端可以控制群计划");
       if (control) mode = "chat";
-      const route = !share && mode !== "board" && !control ? groupRoute(group, bots, content, mode, targetBotIds, replyTarget?.botId ?? undefined) : undefined;
+      const activePlan = daemonDb.currentGroupPlan(groupId, threadId);
+      // A selection tied to this review stays with its plan even if the option names workers.
+      const choosing = command?.decision && activePlan?.pauseReason === "blocked" && activePlan.lastReview?.directive?.action === "decide" &&
+        replyToId === activePlan.lastReview.messageId && replyTarget?.botId === activePlan.coordinatorId;
+      const recipients = choosing && targetBotIds?.length ? [...new Set([activePlan.coordinatorId, ...targetBotIds])] : targetBotIds;
+      const route = !share && mode !== "board" && !control
+        ? groupRoute(group, bots, content, mode, recipients, replyTarget?.botId ?? undefined, command) : undefined;
       if (route) mode = route.mode;
       const targets = route?.targets ?? routeGroupTargets(bots, content, mode, {
         replyBotId: replyTarget?.botId ?? undefined,
@@ -112,12 +120,11 @@ export class GroupSendRpc {
           ? "所选成员不在群内或已暂停，请重新选择后重试"
           : "这条消息的 Bot 已暂停，请先启用");
 
-      const runningIds = this.services.dispatch.runningGroupBotIds(groupId);
-      const activePlan = daemonDb.currentGroupPlan(groupId, threadId);
+      const runningIds = this.services.dispatch.runningGroupBotIds(groupId, threadId);
       const planLive = Boolean(activePlan && ["executing", "reviewing"].includes(activePlan.state));
       const terminalStepStatuses = new Set(["completed", "failed", "cancelled"]);
       const livePlanSteps = planLive && activePlan
-        ? daemonDb.listGroupBoardTasks(groupId).filter(step => step.planSourceId === activePlan.sourceId)
+        ? daemonDb.groupPlanSteps(activePlan)
         : [];
       const hasUnfinishedPlanStep = (botId: string) =>
         livePlanSteps.some(step => step.assigneeBotId === botId && !terminalStepStatuses.has(step.status));
@@ -142,8 +149,9 @@ export class GroupSendRpc {
       if (canAutoPromote && !blockedByLivePlanStep && !deferToRunningSteer) {
         mode = "task";
       }
-      const autoSwitchedMode = (requestedMode === "chat" && mode === "task") || (requestedMode === "task" && mode === "chat")
-        ? mode : undefined;
+      // The coordinator uses the chat transport even when it schedules real work.
+      const coordinatedWork = route?.coord && route.actionable && !!clientOwner() && engineSettings.get().execution.groupChatAutoDispatch;
+      const autoSwitchedMode = !coordinatedWork && mode !== requestedMode && mode !== "board" ? mode : undefined;
 
       // The manual fast path must not duplicate a worker or skip a lead's prerequisites.
       // Targets that are already running may receive live mid-run steering instead of being blocked.
@@ -160,10 +168,12 @@ export class GroupSendRpc {
       const replySnippet = replyTarget
         ? (typeof replyTarget.meta?.result === "string" ? replyTarget.meta.result : replyTarget.content).slice(0, 180)
         : null;
-      const intent: GroupSendResult["intent"] = route?.progress ? "progress" : mode === "chat" ? "discussion" : mode === "board" ? "board" : "direct";
+      const intent: GroupSendResult["intent"] = route?.progress ? "progress" : coordinatedWork ? "direct"
+        : mode === "chat" ? "discussion" : mode === "board" ? "board" : "direct";
       const editable = intent === "discussion" && !control && !route?.resume && !route?.actionable;
       const userMeta: Record<string, unknown> = {
         ...(share ? { discussionOnly: true } : {}),
+        ...(command && { planCommand: command.kind }),
         ...(autoSwitchedMode ? { autoSwitchedMode } : {}),
         mode, intent, revision: 1, editState: !editable ? "protected" : clientOwner() ? "discussion" : "readonly",
         ...(requestHash ? { requestHash } : {})
@@ -204,53 +214,46 @@ export class GroupSendRpc {
         return;
       }
       if (!share && !route?.progress) coordinator.supersede(groupId, threadId);
-      if (mode === "chat") {
-        // 无总控的群聊在 Bot 执行期间收到追加方向消息时，实时注入运行中的 Bot，不必等所有 Bot 结束。
-        const desktopOwner = share ? undefined : clientOwner();
-        const isQuestion = /[?？]\s*$/.test(content) || isGroupDiscussionOnly(content);
-        let steered: Array<{ botId: string; botName: string; taskId: string; workerId: string }> = [];
-        let chatTargets = targets;
-        if (!route?.lead?.enabled && !share && !route?.progress && !isQuestion && desktopOwner && runningIds.size > 0) {
-          const steerCandidateIds = explicitAddress
-            ? targets.filter(bot => runningIds.has(bot.id)).map(bot => bot.id)
-            : [...runningIds];
-          if (steerCandidateIds.length > 0) {
-            steered = this.services.dispatch.steerRunningGroupTasks({
-              groupId,
-              content,
-              botIds: steerCandidateIds,
-              desktopOwner
-            });
-            if (steered.length > 0) {
-              const steeredSet = new Set(steered.map(s => s.botId));
-              const notice = daemonDb.appendGroupMessage({
-                groupId,
-                threadId,
-                sender: "system",
-                botId: null,
-                kind: "text",
-                content: `已向运行中的「${steered.map(s => s.botName).join("、")}」注入新指示。`,
-                taskId: null,
-                meta: {
-                  groupSteer: true,
-                  steeredBots: steered.map(({ botId, botName, taskId }) => ({ botId, botName, taskId }))
-                }
-              });
-              this.services.events.emit({ type: "group.message", groupId, threadId, message: notice });
-              chatTargets = explicitAddress ? targets.filter(bot => !steeredSet.has(bot.id)) : [];
-            }
-          }
+      // The task's origin, not the existence of a group lead, determines who owns steering.
+      // A managed plan must also distribute guidance to downstream steps and its reviewer.
+      const desktopOwner = share ? undefined : clientOwner();
+      const managed = route?.lead?.enabled && (planLive || activePlan?.state === "paused");
+      const directFollowUp = mode === "chat" && !managed && !route?.consult && command && isGroupSteering(command) &&
+        (!route?.lead?.enabled || !route.actionable);
+      const steerIds = mode === "task" || (directFollowUp && explicitAddress)
+        ? targets.filter(bot => runningIds.has(bot.id)).map(bot => bot.id)
+        : directFollowUp ? [...runningIds] : [];
+      const steered = desktopOwner && steerIds.length
+        ? this.services.dispatch.steerRunningGroupTasks({
+            groupId, threadId, content, botIds: steerIds, desktopOwner
+          })
+        : [];
+      if (steered.length) {
+        const planBots = steered.filter(s => hasUnfinishedPlanStep(s.botId)).map(s => s.botId);
+        if (activePlan && planBots.length) {
+          daemonDb.appendGroupPlanGuidance(activePlan.sourceId, {
+            messageId: userMsg.id, content, botIds: planBots
+          });
         }
+        const notice = daemonDb.appendGroupMessage({
+          groupId, threadId, sender: "system", botId: null, kind: "text", taskId: null,
+          content: "已向运行中的「" + steered.map(s => s.botName).join("、") + "」注入新指示。",
+          meta: {
+            groupSteer: true,
+            steeredBots: steered.map(({ botId, botName, taskId }) => ({ botId, botName, taskId }))
+          }
+        });
+        this.services.events.emit({ type: "group.message", groupId, threadId, message: notice });
+      }
+      const steeredSet = new Set(steered.map(s => s.botId));
+      const remainingTargets = targets.filter(bot => !steeredSet.has(bot.id));
+      const existing = steered.map(({ botId, botName, workerId, taskId }) => ({ botId, botName, workerId, taskId, status: "running" }));
+      if (mode === "chat") {
+        const chatTargets = steered.length && !explicitAddress ? [] : remainingTargets;
         // 显式提及多位成员时才并发讨论，不建立工作树。
         const dispatches = [
-          ...steered.map((s) => ({
-            botId: s.botId,
-            botName: s.botName,
-            workerId: s.workerId,
-            taskId: s.taskId,
-            status: "running"
-          })),
-          ...chatTargets.map((bot) => ({
+          ...existing,
+          ...(route?.coord && route.progress ? [] : chatTargets).map((bot) => ({
             botId: bot.id,
             botName: bot.name,
             workerId: "",
@@ -261,7 +264,7 @@ export class GroupSendRpc {
         const result: GroupSendResult = { groupId, threadId, messageId: userMsg.id, mode, intent, dispatches };
         if (requestId) daemonDb.saveGroupSendResult(result);
         reply(result);
-        if (chatTargets.length === 0 && !route?.lead?.enabled) return;
+        if (!chatTargets.length) return;
         const turn = {
           desktopOwner,
           discussionOnly: share,
@@ -280,43 +283,7 @@ export class GroupSendRpc {
         void work.catch(error => console.error("[group] discussion failed", error))
           .finally(() => this.pending.delete(userMsg.id));
       } else {
-        const desktopOwner = clientOwner();
-        const runningTargets = mode === "task" ? targets.filter(bot => runningIds.has(bot.id)) : [];
-        const idleTargets = mode === "task" ? targets.filter(bot => !runningIds.has(bot.id)) : targets;
-        const steered = runningTargets.length > 0 && desktopOwner
-          ? this.services.dispatch.steerRunningGroupTasks({
-              groupId,
-              content,
-              botIds: runningTargets.map(bot => bot.id),
-              desktopOwner
-            })
-          : [];
-        if (steered.length > 0) {
-          const activePlan = daemonDb.currentGroupPlan(groupId, threadId);
-          if (activePlan && !["completed", "cancelled"].includes(activePlan.state)) {
-            daemonDb.appendGroupPlanGuidance(activePlan.sourceId, {
-              messageId: userMsg.id,
-              content,
-              botIds: steered.map(s => s.botId)
-            });
-          }
-          const steerMsg = daemonDb.appendGroupMessage({
-            groupId,
-            threadId,
-            sender: "system",
-            botId: null,
-            kind: "text",
-            content: `已向运行中的「${steered.map(s => s.botName).join("、")}」注入新指示。`,
-            taskId: null,
-            meta: {
-              groupSteer: true,
-              steeredBots: steered.map(({ botId, botName, taskId }) => ({ botId, botName, taskId }))
-            }
-          });
-          this.services.events.emit({ type: "group.message", groupId, threadId, message: steerMsg });
-        }
-        const steeredSet = new Set(steered.map(s => s.botId));
-        const dispatchTargets = mode === "task" ? targets.filter(bot => !steeredSet.has(bot.id)) : idleTargets;
+        const dispatchTargets = remainingTargets;
         if (desktopOwner && dispatchTargets.length > 0) await prepareGroupModels(dispatchTargets);
         const createdDispatches = dispatchTargets.length > 0
           ? await this.services.dispatch.dispatchGroupWork({
@@ -353,16 +320,7 @@ export class GroupSendRpc {
           });
           this.services.events.emit({ type: "group.message", groupId, threadId, message: batchMsg });
         }
-        const dispatches = [
-          ...steered.map(s => ({
-            botId: s.botId,
-            botName: s.botName,
-            workerId: s.workerId,
-            taskId: s.taskId,
-            status: "running"
-          })),
-          ...createdDispatches
-        ];
+        const dispatches = [...existing, ...createdDispatches];
         const result: GroupSendResult = { groupId, threadId, messageId: userMsg.id, mode, intent, dispatches };
         if (requestId) daemonDb.saveGroupSendResult(result);
         reply(result);

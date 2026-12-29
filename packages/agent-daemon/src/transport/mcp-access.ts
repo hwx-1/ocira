@@ -33,9 +33,15 @@ export function mcpBlockerReason(block: ReturnType<typeof mcpBlocker>): string {
 export function mcpSources(botId: string | undefined, projectPath: string | undefined, live: () => boolean) {
   const servers = () => {
     if (!live()) return [];
-    if (!botId) return listRunnableUserMcpServers();
+    const userServers = listRunnableUserMcpServers();
+    if (!botId) return userServers;
     const bot = daemonDb.getBot(botId);
-    return bot?.enabled ? listRunnableBotMcpServers(bot) : [];
+    if (!bot?.enabled) return [];
+    const botServers = listRunnableBotMcpServers(bot);
+    if (!userServers.length) return botServers;
+    // Bot-specific configurations override global user MCP servers of the same name.
+    const seen = new Set(botServers.map(item => item.name.toLowerCase()));
+    return [...botServers, ...userServers.filter(item => !seen.has(item.name.toLowerCase()))];
   };
   const tools = () => live() ? pluginRuntime.registeredMcpTools(projectPath) : [];
   return { servers, shared: { manager: pluginRuntime.mcp, tools } };

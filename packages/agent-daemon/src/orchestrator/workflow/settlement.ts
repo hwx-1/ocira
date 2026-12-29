@@ -100,13 +100,14 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
     if (notice) assistantOutput = [assistantOutput, notice].filter(Boolean).join("\n\n");
   }
   const taskRecord = host.services.tasks.getTask(taskId);
-  const interactiveTask = !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId;
+  const interactiveTask = !run.coordinatedStep && !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId;
   const followUp = interactiveTask
     ? resolveTurnFollowUp({
         status: outcome.status,
         nodes,
         sourceNodeId: answer.sourceNodeId,
         finalAnswer: assistantOutput,
+        generatedWorkflow: run.generated && run.roundRecord?.autoWorkflow === true,
         intent: run.turn.intent
       })
     : undefined;
@@ -114,7 +115,7 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   host.hooks.onTurnCompleted?.({
     taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, followUp, sourceNodeId: answer.sourceNodeId,
     input: outcome.status === "waiting_input" ? outcome.input : undefined,
-    toolSummary: summarizeToolLedger(nodes.flatMap(n => n.toolLedger ?? []))
+    toolSummary: summarizeToolLedger(nodes.flatMap(n => [...n.previousLedger ?? [], ...n.toolLedger ?? []]))
   });
   if (outcome.status !== "failed") {
     host.hooks.broadcast({

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, RefreshCw, TriangleAlert, X } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Sparkles, TriangleAlert, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
 import { LEGACY_APPROVAL_LIMIT, MEMORY_TEXT_LIMIT as MEMORY_CONTENT_LIMIT } from "@myagent/protocol-sdk";
 import { replacementOptions, type ManagedMemory, type ReplacementTarget } from "../lib/memory-manager";
@@ -144,9 +144,10 @@ export function MemoryCandidateReview({ connected, sessionId, paging, projects, 
 
   if (!connected || unsupported || (!candidates && !loadFailed) || (!visible.length && !draft && !result && !loadFailed)) return null;
   return (
-    <details data-memory-proposals className="mb-3 min-w-0 rounded-xl bg-subtle px-3 py-2 text-xs">
-      <summary className="cursor-pointer font-semibold text-fg">
-        {t("memory.proposals.title")}{visible.length > 0 && <span className="ml-2 tabular-nums text-fg-muted">{visible.length}</span>}
+    <details data-memory-proposals className="group/candidate min-w-0 text-xs">
+      <summary className="inline-flex cursor-pointer items-center gap-2 rounded-lg py-1 font-medium text-[var(--oc-running)]">
+        <Sparkles size={14} aria-hidden />{t("memory.proposals.title")}{visible.length > 0 && <span className="tabular-nums">{visible.length}</span>}
+        <ChevronDown size={13} className="group-open/candidate:rotate-180" aria-hidden />
       </summary>
       <p className="my-2 leading-relaxed text-fg-muted">{t("memory.proposals.hint")}</p>
       {loadFailed && <div className="flex flex-wrap items-center gap-2 text-red" role="alert">

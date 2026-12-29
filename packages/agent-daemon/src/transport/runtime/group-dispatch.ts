@@ -1,5 +1,6 @@
+import type { GroupStepClaim } from "../../group-plan/state.js";
 import fs from "node:fs";
-import type { GroupSendResult } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb, groupProjectPaths, type BotRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { validateRequest } from "../../system/group-requests.js";
@@ -24,7 +25,7 @@ export class GroupDispatch {
    */
   async dispatchGroupWork(params: {
     desktopOwner?: string;
-    groupStepId?: string;
+    groupStep?: GroupStepClaim;
     request?: { mailId: number; owner: string; note?: string | null };
     /** Keep policy/intent parsing on the user turn. Worker briefs and receipts are model context only. */
     userRequest?: string;
@@ -60,7 +61,7 @@ export class GroupDispatch {
         const group = daemonDb.getGroup(groupId);
         if (group?.project_path !== projectPath || !daemonDb.getBot(bot.id)?.enabled ||
           !daemonDb.listGroupMembers(groupId).includes(bot.id)) throw new Error("成员或项目已变化");
-        if ((params.groupStepId || params.request) && runner !== "builtin") throw new Error("协作请求和总控计划需要受管执行器");
+        if ((params.groupStep || params.request) && runner !== "builtin") throw new Error("协作请求和总控计划需要受管执行器");
         if (runner !== "builtin") {
           const cliSpec = buildGroupCliPrompt(bot, groupId, projectPath, content, effectivePrompt);
           const cliDispatched = await this.services.tasks.cli.startCliWorker({
@@ -89,9 +90,9 @@ export class GroupDispatch {
         const dispatched = this.services.tasks.workers.createWorkerAndLaunch({
           // Only live desktop commands carry an owner. Autonomous board claims and mail never do.
           desktopOwner: params.desktopOwner,
-          groupStepId: params.groupStepId,
+          groupStep: params.groupStep,
           request: params.request,
-          deliveryContract: mode === "task" && !params.request && !params.groupStepId
+          deliveryContract: mode === "task" && !params.request && !params.groupStep
             ? directedFiles(params.userRequest ?? content, bot, targets) : undefined,
           groupId,
           groupThreadId: threadId,
@@ -194,26 +195,17 @@ export class GroupDispatch {
 
   /** 群内正在跑（running / queued / waiting_input）群任务的 Bot：任务板自动派发时据此挑空闲成员，避免重复派发 */
   busyGroupBotIds(groupId: string): Set<string> {
-    const busy = new Set<string>();
-    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
-      if (!worker.bot_id || worker.released_at) continue;
-      const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
-      if (!task || task.archivedAt) continue;
-      if (task.status === "running" || task.status === "queued" || task.status === "waiting_input") busy.add(worker.bot_id);
-    }
-    return busy;
+    return new Set(daemonDb.listActiveGroupWorkers(groupId).map(worker => worker.botId));
   }
 
-  /** 群内当前处于执行中或排队等待槽位的 Bot 集合（不含等待回答） */
-  runningGroupBotIds(groupId: string): Set<string> {
-    const running = new Set<string>();
-    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
-      if (!worker.bot_id || worker.released_at) continue;
-      const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
-      if (!task || task.archivedAt) continue;
-      if (task.status === "running" || task.status === "queued") running.add(worker.bot_id);
-    }
-    return running;
+  private runningInThread(groupId: string, threadId: string) {
+    return daemonDb.listActiveGroupWorkers(groupId).filter(worker => worker.status !== "waiting_input" &&
+      (worker.threadId || defaultGroupThreadId(groupId)) === threadId);
+  }
+
+  /** 等待用户输入的成员保留占用，不接收执行途中的补充指令。 */
+  runningGroupBotIds(groupId: string, threadId = defaultGroupThreadId(groupId)): Set<string> {
+    return new Set(this.runningInThread(groupId, threadId).map(worker => worker.botId));
   }
 
   /**
@@ -223,6 +215,7 @@ export class GroupDispatch {
    */
   steerRunningGroupTasks(params: {
     groupId: string;
+    threadId: string;
     content: string;
     botIds?: readonly string[];
     desktopOwner?: string;
@@ -233,41 +226,38 @@ export class GroupDispatch {
     const allowedBots = params.botIds?.length ? new Set(params.botIds) : null;
     const steered: Array<{ botId: string; botName: string; taskId: string; workerId: string }> = [];
     const seenTasks = new Set<string>();
-    for (const worker of daemonDb.listWorkers({ groupId: params.groupId, limit: 200 })) {
-      if (!worker.bot_id || !worker.task_id || worker.released_at) continue;
-      if (allowedBots && !allowedBots.has(worker.bot_id)) continue;
-      if (seenTasks.has(worker.task_id)) continue;
-      const task = daemonDb.getTask(worker.task_id);
-      if (!task || task.archivedAt || (task.status !== "running" && task.status !== "queued")) continue;
-      const bot = daemonDb.getBot(worker.bot_id);
+    for (const worker of this.runningInThread(params.groupId, params.threadId)) {
+      if (allowedBots && !allowedBots.has(worker.botId)) continue;
+      if (seenTasks.has(worker.taskId)) continue;
+      const bot = daemonDb.getBot(worker.botId);
       if (!bot) continue;
-      const active = this.services.tasks.state.activeTasks.get(task.id);
+      const active = this.services.tasks.state.activeTasks.get(worker.taskId);
       if (active) {
         if (active.controller.signal.aborted || active.delegationOwner !== namedAgentOwner()) continue;
         (active.groupSteering ??= []).push(content);
-        seenTasks.add(task.id);
-        steered.push({ botId: bot.id, botName: bot.name, taskId: task.id, workerId: worker.id });
+        seenTasks.add(worker.taskId);
+        steered.push({ botId: bot.id, botName: bot.name, taskId: worker.taskId, workerId: worker.id });
         if (active.started) {
           this.services.events.emit({
             type: "dag.node_update",
-            taskId: task.id,
+            taskId: worker.taskId,
             nodeId: "group-steer",
-            expertId: task.expertId ?? "",
+            expertId: worker.expertId ?? "",
             status: "running",
             chunkKind: "status",
             phase: `收到群聊新指示：${content.slice(0, 60)}`,
             timestamp: Date.now()
           });
         }
-      } else if (worker.agent_kind === "cli") {
+      } else if (worker.agentKind === "cli") {
         void this.services.instructions.instructWorker(worker.id, {
           prompt: content,
           source: "user",
           actor: "user",
           desktopOwner: params.desktopOwner
         }).catch((err) => console.warn(`[Group] CLI worker ${worker.id} 中途追加指令失败:`, err));
-        seenTasks.add(task.id);
-        steered.push({ botId: bot.id, botName: bot.name, taskId: task.id, workerId: worker.id });
+        seenTasks.add(worker.taskId);
+        steered.push({ botId: bot.id, botName: bot.name, taskId: worker.taskId, workerId: worker.id });
       }
     }
     return steered;

@@ -1,10 +1,11 @@
+import { useGroupRoom } from "@/groups/useGroupRoom";
+import { KeyboardViewport } from "@/navigation/KeyboardViewport";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
-  KeyboardAvoidingView,
   Platform,
   ScrollView,
   StyleSheet,
@@ -12,25 +13,17 @@ import {
   View
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { newRequestId } from "@/lib/crypto";
-import { groupAccess, groupCommand, insertGroupMention, mergeGroupHistory } from "@/groups/group-chat";
+import { insertGroupMention } from "@/groups/group-chat";
 import { ArrowDown, AtSign } from "lucide-react-native";
 import { Team } from "@/components/OciraIcons";
 import { BotAvatar } from "@/components/BotAvatar";
 import { GroupComposer } from "@/groups/GroupComposer";
 import { GroupDecision } from "@/groups/GroupDecision";
-import type {
-  MobileDecisionGateView,
-  MobileGroupInfo,
-  MobileGroupMemberStatus,
-  MobileGroupMessageView
-} from "@/lib/types";
 import { CircleButton, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { Markdown } from "@/components/Markdown";
-import { Appear, Banner, PressableScale, Screen, Sheet, StatusDot, useReducedMotion } from "@/components/ui";
+import { Banner, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
 import { useRemote } from "@/state/remote";
-import { useGroupBots } from "@/groups/useGroupBots";
 import { useTheme } from "@/theme/ThemeProvider";
 import { radius, spacing, typeScale } from "@/theme/tokens";
 
@@ -49,184 +42,9 @@ export default function MobileGroupRoomScreen() {
 function GroupRoom({ groupId }: { groupId: string }) {
   const router = useRouter();
   const { theme } = useTheme();
-  const { peerOnline, capabilities, request, subscribeEvents } = useRemote();
-  const grants = groupAccess(capabilities);
-  const readable = peerOnline && grants.read;
-  const pending = useRef<ReturnType<typeof groupCommand> | undefined>(undefined);
-  const session = useRef(0);
-
-  const [group, setGroup] = useState<MobileGroupInfo | null>(null);
-  const { bots, refreshBots } = useGroupBots();
-  const [messages, setMessages] = useState<MobileGroupMessageView[]>([]);
-  const [statuses, setStatuses] = useState<MobileGroupMemberStatus[]>([]);
-  const [gates, setGates] = useState<MobileDecisionGateView[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
-  const [dispatchMode, setDispatchMode] = useState<"chat" | "task">("chat");
-  const [sending, setSending] = useState(false);
-  const [resolvingGateId, setResolvingGateId] = useState<string | null>(null);
-  const follow = useRef(true);
-  const reduced = useReducedMotion();
-  const [showLatest, setShowLatest] = useState(false);
+  const { peerOnline, grants, readable, group, bots, statuses, loading, error, setError, draft, setDraft, dispatchMode, setDispatchMode, sending, resolvingGateId, follow, showLatest, listRef, tailLayout, load, visibleMessages, pendingGates, jumpToLatest, handleSend, handleResolveGate, setLoading } = useGroupRoom(groupId);
   const [membersOpen, setMembersOpen] = useState(false);
-  const listRef = useRef<FlatList<MobileGroupMessageView>>(null);
-
-  const generation = useRef(0);
-  // Preserve live changes that arrive between the individual history RPCs.
-  const liveStatuses = useRef(new Map<string, MobileGroupMemberStatus>());
-  const liveGates = useRef(new Map<string, MobileDecisionGateView>());
-  const load = useCallback(async () => {
-    if (!groupId || !readable) return;
-    const ticket = ++generation.current;
-    liveStatuses.current.clear();
-    liveGates.current.clear();
-    setError(null);
-    try {
-      const [groupList, msgRes, memberRes, gateRes] = await Promise.all([
-        request<MobileGroupInfo[]>("group.list"),
-        request<{ messages: MobileGroupMessageView[] }>("group.messages", { groupId, limit: 200 }),
-        request<MobileGroupMemberStatus[]>("group.members", { groupId }),
-        request<{ gates: MobileDecisionGateView[] }>("group.gate.list", { groupId }),
-        refreshBots()
-      ]);
-      if (ticket !== generation.current) return;
-      const found = (Array.isArray(groupList) ? groupList : []).find((g) => g.id === groupId) ?? null;
-      if (!found || !Array.isArray(gateRes?.gates) || !Array.isArray(msgRes?.messages) || !Array.isArray(memberRes)) {
-        throw new Error("群聊信息不完整，请重新加载");
-      }
-      setGroup(found);
-      setMessages(prev => mergeGroupHistory(groupId, prev, msgRes.messages));
-      setStatuses(memberRes.map(row => liveStatuses.current.get(row.botId) ?? row));
-      const byId = new Map(gateRes.gates.map(row => [row.id, row]));
-      for (const [id, row] of liveGates.current) byId.set(id, row);
-      setGates([...byId.values()]);
-    } catch (err) {
-      if (ticket !== generation.current) return;
-      setMessages([]);
-      setGroup(null);
-      setGates([]);
-      setStatuses([]);
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (ticket === generation.current) setLoading(false);
-    }
-  }, [groupId, readable, request, refreshBots]);
-
-  useEffect(() => {
-    setMessages([]);
-    setGroup(null);
-    setStatuses([]);
-    setGates([]);
-    setLoading(readable);
-    setMembersOpen(false);
-    setError(null);
-    setSending(false);
-    setResolvingGateId(null);
-    void load();
-    return () => { generation.current++; session.current++; };
-  }, [load]);
-
-  useEffect(() => {
-    if (!readable) return;
-    return subscribeEvents((ev) => {
-      if (ev.type === "group.updated") { void load(); return; }
-      const evRecord = ev as unknown as Record<string, unknown>;
-      if (evRecord.groupId !== groupId) return;
-      if (ev.type === "group.message" && evRecord.message) {
-        const incoming = evRecord.message as MobileGroupMessageView;
-        setMessages(prev => mergeGroupHistory(groupId, prev, [incoming]));
-      } else if (evRecord.type === "group.messagesChanged" && Array.isArray(evRecord.messages)) {
-        const changes = evRecord.messages as MobileGroupMessageView[];
-        setMessages(prev => mergeGroupHistory(groupId, prev, changes));
-      } else if (ev.type === "group.member_status") {
-        const botId = String(evRecord.botId ?? "");
-        const status = String(evRecord.status ?? "idle");
-        const taskId = typeof evRecord.taskId === "string" ? evRecord.taskId : null;
-        const nextItem = { botId, taskId, status, updatedAt: Date.now() };
-        liveStatuses.current.set(botId, nextItem);
-        setStatuses((prev) => {
-          return prev.some((s) => s.botId === botId)
-            ? prev.map((s) => (s.botId === botId ? nextItem : s))
-            : [...prev, nextItem];
-        });
-      } else if (ev.type === "group.gate.updated" && evRecord.gate) {
-        const gate = evRecord.gate as MobileDecisionGateView;
-        liveGates.current.set(gate.id, gate);
-        setGates((prev) =>
-          prev.some((g) => g.id === gate.id) ? prev.map((g) => (g.id === gate.id ? gate : g)) : [gate, ...prev]
-        );
-      }
-    });
-  }, [groupId, readable, load, subscribeEvents]);
-
-  const visibleMessages = useMemo(
-    () => messages.filter(m => m.kind !== "progress" && m.meta?.editState !== "superseded"),
-    [messages]
-  );
-
-  const pendingGates = useMemo(
-    () => gates.filter((g) => g.status === "pending"),
-    [gates]
-  );
-
-  const jumpToLatest = () => {
-    follow.current = true;
-    setShowLatest(false);
-    listRef.current?.scrollToEnd({ animated: !reduced });
-  };
-
-  const handleSend = async () => {
-    const content = draft.trim();
-    if (!content || sending || !readable || !grants.send || !group) return;
-    const ticket = session.current;
-    const command = groupCommand({ groupId, content, mode: dispatchMode }, pending.current, newRequestId);
-    pending.current = command;
-    setSending(true);
-    setError(null);
-    try {
-      const receipt = await request<{ dispatchUnknown?: boolean; dispatches: { status: string }[] }>("group.send", command);
-      if (ticket !== session.current) return;
-      pending.current = undefined;
-      setDraft(value => value.trim() === content ? "" : value);
-      void load();
-      if (receipt.dispatchUnknown || receipt.dispatches.some(d => d.status === "failed")) {
-        setError("消息已收到，部分派发未确认。请核对群聊记录后再操作。");
-      }
-      jumpToLatest();
-    } catch (err) {
-      if (ticket === session.current) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (ticket === session.current) setSending(false);
-    }
-  };
-
-  const handleResolveGate = async (gateId: string, status: "resolved" | "rejected", selectedOption?: string) => {
-    if (resolvingGateId || !readable || !grants.decide || !group) return;
-    const ticket = session.current;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-    setResolvingGateId(gateId);
-    setError(null);
-    try {
-      const res = await request<{ gate: MobileDecisionGateView }>("group.gate.resolve", {
-        groupId, gateId,
-        status,
-        selectedOption
-      });
-      if (ticket === session.current && res?.gate) {
-        liveGates.current.set(gateId, res.gate);
-        setGates((prev) => prev.map((g) => (g.id === res.gate.id ? res.gate : g)));
-      }
-    } catch (err) {
-      if (ticket === session.current) {
-        void load();
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (ticket === session.current) setResolvingGateId(null);
-    }
-  };
-
+  useEffect(() => { setMembersOpen(false); }, [load]);
   const runningCount = statuses.filter((s) => s.status === "running").length;
   const members = (group?.memberIds ?? []).map(id => bots[id]).filter(bot => bot?.enabled);
   const headerMembers = (group?.memberIds ?? []).slice(0, 3);
@@ -282,12 +100,9 @@ function GroupRoom({ groupId }: { groupId: string }) {
         </View>
       ) : null}
 
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
+      <KeyboardViewport style={styles.flex} bottomInset>
         {pendingGates.length > 0 && <GroupDecision gates={pendingGates} busy={Boolean(resolvingGateId)}
-          online={peerOnline} canDecide={grants.decide} error={error} resolve={handleResolveGate} />}
+          online={peerOnline} canDecide={grants.decide} error={error} resolve={async (...args) => { await handleResolveGate(...args); }} />}
         {loading ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.textSecondary} />
@@ -305,14 +120,8 @@ function GroupRoom({ groupId }: { groupId: string }) {
             ListEmptyComponent={<Text style={[styles.empty, { color: theme.textSecondary }]}>
               {grants.send ? "发一条消息，邀请群成员一起讨论。" : "暂无消息"}
             </Text>}
-            onScroll={({ nativeEvent: { contentSize, layoutMeasurement, contentOffset } }) => {
-              const nearBottom = contentSize.height - layoutMeasurement.height - contentOffset.y < 68;
-              if (nearBottom !== follow.current) {
-                follow.current = nearBottom;
-                setShowLatest(!nearBottom);
-              }
-            }}
-            scrollEventThrottle={80}
+            {...tailLayout}
+            scrollEventThrottle={64}
             onContentSizeChange={() => { if (follow.current) listRef.current?.scrollToEnd({ animated: false }); }}
             renderItem={({ item }) => {
               const isUser = item.sender === "user";
@@ -405,7 +214,7 @@ function GroupRoom({ groupId }: { groupId: string }) {
           switchMode={() => setDispatchMode(mode => mode === "chat" ? "task" : "chat")}
           online={peerOnline} sending={sending} onSend={() => void handleSend()} /> :
           group ? <Banner tone="amber" text="此电脑只允许查看群聊。" /> : null}
-      </KeyboardAvoidingView>
+      </KeyboardViewport>
 
       <Sheet art="team" visible={membersOpen} onClose={() => setMembersOpen(false)} title="群成员">
         <ScrollView contentContainerStyle={styles.sheetBody}>

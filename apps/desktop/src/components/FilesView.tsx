@@ -1,3 +1,4 @@
+import { useConfirmAction } from "./ConfirmAction";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import type { FsReadBatchResult, GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
@@ -127,6 +128,7 @@ export function FilesView({
   getEditProgress,
   onOpenInSplit
 }: FilesViewProps) {
+  const confirmAction = useConfirmAction(JSON.stringify([defaultRoot, visible, disabled]));
   const [editorFolders, setEditorFolders] = useState<{ primary?: string; paths: string[] }>({ paths: [] });
   const workspaceRoots = useMemo(() => uniqueFolders([
     defaultRoot ?? "", ...(taskRoots ?? []), ...(editorFolders.primary === defaultRoot ? editorFolders.paths : [])
@@ -376,7 +378,12 @@ export function FilesView({
   const reloadPath = useCallback(async (path: string, explicit = true) => {
     const tab = tabsRef.current.find((t) => t.path === path);
     if (!canReload(tab, explicit, true)) return;
-    if (tab?.dirty && !window.confirm(`${baseName(path)} 有未保存的修改，重载后丢弃？`)) return;
+    if (tab?.dirty) {
+      const before = versions.current.get(path);
+      if (!await confirmAction({ title: "重新加载文件？", description: `将丢弃 ${baseName(path)} 尚未保存的修改。`,
+        confirmLabel: "丢弃并重载", tone: "danger" })) return;
+      if (versions.current.get(path) !== before || !tabsRef.current.includes(tab) || activePathRef.current !== path) return;
+    }
     const version = touch(path);
     try {
       const res = await daemonRpc.request<FsReadResult>("fs.read", { path });
@@ -398,7 +405,7 @@ export function FilesView({
     } catch (err) {
       if (versions.current.get(path) === version) setError(err instanceof Error ? err.message : String(err));
     }
-  }, [markStale, touch]);
+  }, [confirmAction, markStale, touch]);
 
   // Coalesce notifications before issuing RPCs. React can replay state updaters;
   // never perform directory reads from inside one.
@@ -583,9 +590,14 @@ export function FilesView({
     return () => cancelAnimationFrame(frame);
   }, [visible, docked, sidebarOpen, activePath]);
 
-  const closeTab = (path: string) => {
+  const closeTab = async (path: string) => {
     const tab = tabsRef.current.find((t) => t.path === path);
-    if (tab?.dirty && !window.confirm(`${baseName(path)} 有未保存的修改，关闭后丢弃？`)) return;
+    if (tab?.dirty) {
+      const before = versions.current.get(path);
+      if (!await confirmAction({ title: "关闭文件？", description: `${baseName(path)} 有尚未保存的修改，关闭后将丢失。`,
+        confirmLabel: "丢弃并关闭", tone: "danger" })) return;
+      if (versions.current.get(path) !== before || !tabsRef.current.includes(tab)) return;
+    }
     versions.current.delete(path);
     releaseModel(path);
     setTabs((prev) => {
@@ -605,7 +617,12 @@ export function FilesView({
     const path = activePathRef.current;
     const tab = tabsRef.current.find((t) => t.path === path);
     if (!path || !tab || tab.binary || tab.truncated || saving || disabled) return;
-    if (tab.stale && !window.confirm(`${baseName(path)} 已在磁盘上变更，仍要覆盖？`)) return;
+    if (tab.stale) {
+      const before = versions.current.get(path);
+      if (!await confirmAction({ title: "覆盖磁盘上的版本？", description: `${baseName(path)} 已被其他程序修改。`,
+        confirmLabel: "覆盖并保存", tone: "danger" })) return;
+      if (versions.current.get(path) !== before || !tabsRef.current.includes(tab) || activePathRef.current !== path) return;
+    }
     const version = touch(path);
     setSaving(true);
     setError(null);
@@ -619,7 +636,7 @@ export function FilesView({
     } finally {
       setSaving(false);
     }
-  }, [saving, disabled, touch]);
+  }, [confirmAction, saving, disabled, touch]);
 
   /** Monaco 每次内容变化只上报"脏"，不把全文提升到 React 状态 */
   const markDirty = useCallback(() => {

@@ -1,7 +1,8 @@
+import { useConfirmAction } from "../ConfirmAction";
 import { useGroupModelName } from "./GroupModelNames";
 import React from "react";
 import { AtSign, FileText, Reply, Terminal, Zap } from "lucide-react";
-import { groupAnswer } from "../../lib/group-presentation";
+import { groupAnswer, groupReviewSummary } from "../../lib/group-presentation";
 import type { DiscussionFocus, GroupDiscussionThread } from "../../lib/group-discussion";
 import type { GroupStreamStore } from "../../lib/group-stream-store";
 import { relativeTime, type BotInfo, type GroupMessageView } from "../../lib/workspace-types";
@@ -52,12 +53,18 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
   store: GroupStreamStore;
   actions: React.RefObject<MessageActions>;
 }) {
+  const confirmAction = useConfirmAction(JSON.stringify([m.id, m.meta?.revision, replying]));
   const modelName = useGroupModelName();
   if (m.sender === "user") {
     if (m.meta?.editState === "recalled") return <div role="status" className="py-1 text-center text-xs text-fg-muted">你撤回了一条消息</div>;
     const mutable = m.meta?.editState === "discussion" && !!m.meta.revision && !replying;
     const metaReply = m.meta?.replyTo;
     const msgMode = m.meta?.mode;
+    const modeLabel = m.meta?.discussionOnly ? "分享 · 仅讨论"
+      : m.meta?.autoSwitchedMode === "task" ? "自动派活"
+      : m.meta?.autoSwitchedMode === "chat" ? "自动讨论"
+      : m.meta?.intent === "direct" && msgMode === "chat" ? "执行指令"
+      : msgMode === "board" ? "认领" : msgMode === "task" ? "派活" : null;
     const msgSkills = Array.isArray(m.meta?.skills)
       ? (m.meta.skills as Array<{ id?: string; name?: string }>).filter((s) => typeof s?.name === "string")
       : [];
@@ -75,7 +82,8 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
             blocked={replying ? "等待回复结束" : m.meta?.editState === "protected" ? "执行记录，请引用补充" :
               m.meta?.editState === "readonly" ? "请在原账号操作" : !m.meta?.revision ? "旧记录，请引用更正" : undefined}
             onEdit={mutable ? value => actions.current.change(m, value) : undefined}
-            onRecall={mutable ? () => window.confirm("撤回这条讨论及其直接回复？其他讨论和已执行的操作会保留。")
+            onRecall={mutable ? async () => await confirmAction({ title: "撤回这条讨论及其直接回复？",
+              description: "其他讨论和已执行的操作会保留。", confirmLabel: "撤回", tone: "danger" })
               ? actions.current.change(m) : false : undefined}>
 
           <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
@@ -99,17 +107,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
                 /{skill.name}
               </span>
             ))}
-            {msgMode && (
-              <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
-                {m.meta?.discussionOnly
-                  ? "分享 · 仅讨论"
-                  : m.meta?.autoSwitchedMode === "task"
-                    ? "自动派活"
-                    : m.meta?.autoSwitchedMode === "chat"
-                      ? "自动讨论"
-                      : msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
-              </span>
-            )}
+            {modeLabel && <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">{modeLabel}</span>}
             <button type="button" className="flex size-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
               title="提炼为群交接" aria-label="提炼为群交接" onClick={() => actions.current.setHandoff({ groupId: m.groupId, initial: m })}><FileText size={12} /></button>
             <span>{relativeTime(m.createdAt)}</span>
@@ -137,7 +135,9 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
     const modelId = typeof m.meta?.modelId === "string" ? m.meta.modelId : "";
     const openThisBot = () => actions.current.inspectMessage(m);
     // 群聊发言里「已生成素材」清单同样渲染成可打开 / 可预览的卡片（素材落在群项目目录）
-    const { body: bodyText, assets: assetViews } = groupAnswer(m.content);
+    const answer = groupAnswer(m.content, m.meta?.reviewVerdict);
+    const { body: bodyText, assets: assetViews } = answer;
+    const review = groupReviewSummary(answer);
     return (
       <div className="gc-bot-message group flex w-full items-start gap-3">
         <button
@@ -177,11 +177,11 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
               <button
                 type="button"
                 className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                onClick={() => actions.current.setReplyTo({ id: m.id, author: bot?.name ?? "机器人", snippet: m.content.slice(0, 120) })}
+                onClick={() => actions.current.setReplyTo({ id: m.id, author: bot?.name ?? "机器人", snippet: (review?.summary ?? bodyText).slice(0, 120) })}
               >
                 <Reply size={11} /> 回复
               </button>
-              {bot && m.meta?.mode === "chat" && m.content.trim() && (
+              {bot && !answer.verdict && m.meta?.mode === "chat" && m.content.trim() && (
                 <button
                   type="button"
                   className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent/10"
@@ -209,7 +209,13 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
           </div>
           <GroupReplyProcess meta={m.meta} />
           <div className="pt-0.5">
-            <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
+            <Markdown text={review?.summary ?? bodyText} className="text-[14px] leading-[1.78] text-fg" />
+            {review && (
+              <details className="mt-2 text-xs text-fg-muted">
+                <summary className="w-fit cursor-pointer py-1 hover:text-fg">查看验收明细</summary>
+                <Markdown text={review.details} className="text-[13px] leading-[1.7] text-fg" />
+              </details>
+            )}
             {bodyText.trim() && <CopyButton text={bodyText} label="复制" className="mt-1 px-1 py-1" />}
             {assetViews.length > 0 && (
               <div className="mt-2">

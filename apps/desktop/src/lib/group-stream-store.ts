@@ -1,3 +1,4 @@
+import type { GroupPlanSnapshot } from "@myagent/protocol-sdk";
 import { createStore, useStore } from "zustand";
 import { mergeGroupMessages, withoutSettledDiscussion } from "./group-recovery";
 import type { GroupMessageView } from "./workspace-types";
@@ -8,6 +9,7 @@ type Tasks = Record<string, GroupTaskStreamItem>;
 type Update<T> = (prev: T) => T;
 
 interface Streams {
+  plans: Record<string, GroupPlanSnapshot>;
   messages: Record<string, GroupMessageView[]>;
   chats: Chats;
   /** Membership changes drive layout. Only individual replies subscribe to their text. */
@@ -18,7 +20,7 @@ interface Streams {
 }
 
 export function createGroupStreamStore() {
-  const store = createStore<Streams>(() => ({ messages: {}, chats: {}, roster: {}, tasks: {}, progress: {} }));
+  const store = createStore<Streams>(() => ({ plans: {}, messages: {}, chats: {}, roster: {}, tasks: {}, progress: {} }));
   function updateChats(update: Update<Chats>) {
     store.setState(state => {
       const chats = update(state.chats);
@@ -35,32 +37,50 @@ export function createGroupStreamStore() {
       return { chats, roster };
     });
   }
-  // Commit a durable receipt and retire its draft in a single render. This
-  // also handles missed "done" frames, partial answers and late history RPCs.
-  function accept(groupId: string, incoming: GroupMessageView[]) {
+  // Apply live transitions and history in the same commit as the message. The history
+  // window may contain no plan messages, and can arrive after newer live events.
+  function accept(threadId: string, incoming: GroupMessageView[], history?: { groupId: string; plan?: GroupPlanSnapshot }) {
     store.setState(state => {
-      const saved = mergeGroupMessages(state.messages[groupId], incoming);
-      const drafts = state.chats[groupId];
+      const previous = state.plans[threadId];
+      let latest = previous;
+      function consider(groupId: string, plan?: GroupPlanSnapshot) {
+        if (!plan || plan.threadId !== threadId || plan.groupId !== groupId ||
+            !Number.isSafeInteger(plan.sourceId) || !Number.isSafeInteger(plan.version) || plan.sourceId < 1 || plan.version < 1) return;
+        if (!latest || (latest.groupId === groupId && (plan.sourceId > latest.sourceId ||
+            (plan.sourceId === latest.sourceId && plan.version > latest.version)))) latest = plan;
+      }
+      if (history) consider(history.groupId, history.plan);
+      for (const m of incoming) {
+        if (m.sender === "system" && m.meta?.planSnapshot && m.meta.sourceMessageId === m.meta.planSnapshot.sourceId &&
+            (!m.threadId || m.threadId === threadId) && (!history || m.groupId === history.groupId)) {
+          consider(m.groupId, m.meta.planSnapshot);
+        }
+      }
+      const saved = mergeGroupMessages(state.messages[threadId], incoming);
+      const drafts = state.chats[threadId];
       const active = drafts && withoutSettledDiscussion(drafts, incoming);
-      if (saved === state.messages[groupId] && active === drafts) return state;
+      if (latest === previous && saved === state.messages[threadId] && active === drafts) return state;
       return {
-        messages: { ...state.messages, [groupId]: saved },
+        ...(latest !== previous ? { plans: { ...state.plans, [threadId]: latest } } : {}),
+        ...(saved !== state.messages[threadId] ? { messages: { ...state.messages, [threadId]: saved } } : {}),
         ...(active && active !== drafts ? {
-          chats: { ...state.chats, [groupId]: active },
-          roster: { ...state.roster, [groupId]: active }
+          chats: { ...state.chats, [threadId]: active },
+          roster: { ...state.roster, [threadId]: active }
         } : {})
       };
     });
   }
-  function forget(groupId: string) {
+  function forget(threadId: string) {
     store.setState(state => {
+      const plans = { ...state.plans };
       const messages = { ...state.messages };
       const chats = { ...state.chats };
       const roster = { ...state.roster };
-      delete messages[groupId];
-      delete chats[groupId];
-      delete roster[groupId];
-      return { messages, chats, roster };
+      delete plans[threadId];
+      delete messages[threadId];
+      delete chats[threadId];
+      delete roster[threadId];
+      return { plans, messages, chats, roster };
     });
   }
   function updateTasks(update: Update<Tasks>) {
