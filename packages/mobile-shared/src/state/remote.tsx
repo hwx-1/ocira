@@ -539,6 +539,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string };
       attachmentIds?: string[];
       requirePlanApproval?: boolean;
+      sandboxMode?: "read-only" | "workspace-write" | "full-access";
     }) => {
       const result = await request<{ taskId: string }>("task.start", {
         prompt: params.prompt.trim(),
@@ -546,7 +547,8 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         isolation: params.isolation,
         ...(params.modelChoice ? { modelChoice: params.modelChoice } : {}),
         ...(params.attachmentIds?.length ? { attachmentIds: params.attachmentIds } : {}),
-        ...(params.requirePlanApproval ? { requirePlanApproval: true } : {})
+        ...(params.requirePlanApproval ? { requirePlanApproval: true } : {}),
+        ...(params.sandboxMode ? { sandboxMode: params.sandboxMode } : {})
       });
       await refresh();
       return result;

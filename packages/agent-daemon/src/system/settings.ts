@@ -5,9 +5,12 @@ import {
   DEFAULT_ENGINE_SETTINGS,
   EngineSettingsSchema,
   resolveEngineSettings,
+  stricterSandboxMode,
   type EngineSettings,
-  type EngineSettingsOverrides
+  type EngineSettingsOverrides,
+  type SandboxMode
 } from "@myagent/protocol-sdk";
+import { taskSandbox } from "../context/task-sandbox.js";
 import type { MemoryPolicyState, MemoryPolicyStore } from "../memory/storage/policy.js";
 import { daemonConfig } from "../config.js";
 
@@ -113,6 +116,7 @@ export class EngineSettingsStore {
   private readonly defaults: EngineSettings;
   private overrides: EngineSettingsOverrides = {};
   private effective: EngineSettings;
+  private scoped?: { base: EngineSettings; mode: SandboxMode; value: EngineSettings };
   private stamp: Stamp = null;
   private rejectedStamp: Stamp = null;
   private lastError: string | null = null;
@@ -260,7 +264,15 @@ export class EngineSettingsStore {
 
   public get(): EngineSettings {
     this.reload();
-    return this.effective;
+    const requested = taskSandbox.current();
+    if (!requested) return this.effective;
+    const mode = stricterSandboxMode(this.effective.sandbox.mode, requested);
+    if (mode === this.effective.sandbox.mode) return this.effective;
+    // 同一全局设置与档位复用同一对象，保持调用方按引用比较权限变化的行为。
+    if (this.scoped?.base === this.effective && this.scoped.mode === mode) return this.scoped.value;
+    const value: EngineSettings = { ...this.effective, sandbox: { ...this.effective.sandbox, mode } };
+    this.scoped = { base: this.effective, mode, value };
+    return value;
   }
 
   public getOverrides(): EngineSettingsOverrides {

@@ -1,7 +1,7 @@
 import { useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
-import { Check, ChevronDown, ChevronUp, Folder, QrCode, Send } from "lucide-react-native";
+import { Check, ChevronDown, ChevronUp, Folder, QrCode, Send, ShieldAlert, ShieldCheck } from "lucide-react-native";
 import { ensureUploadedImages, type PickedImage } from "../media/attachments";
 import { prefs } from "../lib/storage";
 import { useRemote } from "../state/remote";
@@ -13,6 +13,14 @@ import { TaskModelPicker } from "./TaskModelPicker";
 import { Appear, Banner, Button, Field, PressableScale, Segmented, Sheet, Toggle } from "../components/ui";
 
 const LAST_TASK_MODEL_PREF = "last-task-model-id";
+const LAST_TASK_SANDBOX_PREF = "last-task-sandbox-mode";
+type TaskSandboxMode = "read-only" | "workspace-write" | "full-access";
+const SANDBOX_OPTIONS: ReadonlyArray<{ value: TaskSandboxMode | null; label: string; desc: string }> = [
+  { value: null, label: "跟随桌面", desc: "使用电脑端当前的执行权限设置" },
+  { value: "read-only", label: "只读", desc: "只能阅读和分析，不修改任何文件" },
+  { value: "workspace-write", label: "工作区可写", desc: "可在工作区内修改文件，越界与命令操作需审批" },
+  { value: "full-access", label: "完全访问", desc: "可读写本机文件并执行命令（仍受电脑端策略上限约束）" }
+];
 
 export function NewTaskSheet({
   visible, onClose, initialWorkspace, initialPrompt
@@ -30,6 +38,8 @@ export function NewTaskSheet({
   const [isolation, setIsolation] = useState<"local" | "worktree">("worktree");
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [taskModelId, setTaskModelId] = useState<string | null>(null);
+  const [sandboxMode, setSandboxMode] = useState<TaskSandboxMode | null>(null);
+  const [choosingSandbox, setChoosingSandbox] = useState(false);
   const [requirePlanApproval, setRequirePlanApproval] = useState(false);
   const [images, setImages] = useState<PickedImage[]>([]);
   const [busy, setBusy] = useState(false);
@@ -37,6 +47,7 @@ export function NewTaskSheet({
   const [error, setError] = useState<string | null>(null);
   const selected = projects.find((project) => project.path === workspace);
   const taskControl = capabilities.includes("remote.task-control.v1");
+  const sandboxControl = capabilities.includes("remote.task-sandbox.v1");
   const device = useRef(active?.pairingId);
   device.current = active?.pairingId;
   const modelChanged = useRef(false);
@@ -45,6 +56,7 @@ export function NewTaskSheet({
     if (!visible) return;
     setError(null);
     setChoosingWorkspace(false);
+    setChoosingSandbox(false);
     setWorkspace(initialWorkspace ?? "");
     if (initialPrompt) setPrompt(initialPrompt);
   }, [initialPrompt, initialWorkspace, visible]);
@@ -58,6 +70,18 @@ export function NewTaskSheet({
     setImages([]);
     setRequirePlanApproval(false);
   }, [active?.pairingId, initialWorkspace]);
+
+  useEffect(() => {
+    void prefs.get<string>(LAST_TASK_SANDBOX_PREF, "").then((saved) => {
+      if (SANDBOX_OPTIONS.some((option) => option.value === (saved || null))) setSandboxMode((saved || null) as TaskSandboxMode | null);
+    });
+  }, []);
+
+  const chooseSandbox = useCallback((value: TaskSandboxMode | null) => {
+    setSandboxMode(value);
+    setChoosingSandbox(false);
+    void prefs.set(LAST_TASK_SANDBOX_PREF, value ?? "");
+  }, []);
 
   // 直接修改原目录的选择仅适用于当前设备、当前项目和本次打开的任务。
   useEffect(() => {
@@ -100,7 +124,8 @@ export function NewTaskSheet({
         isolation,
         ...(taskModelId ? { modelChoice: { mode: "manual" as const, modelId: taskModelId } } : {}),
         attachmentIds,
-        requirePlanApproval: taskControl && requirePlanApproval
+        requirePlanApproval: taskControl && requirePlanApproval,
+        ...(sandboxControl && sandboxMode ? { sandboxMode } : {})
       });
       setPrompt("");
       setImages([]);
@@ -168,6 +193,36 @@ export function NewTaskSheet({
               </>
             )}
             <TaskModelPicker models={taskModels} value={taskModelId} onChange={chooseModel} disabled={busy} />
+            {sandboxControl ? (
+              <>
+                <PressableScale
+                  accessibilityLabel={`执行权限，${SANDBOX_OPTIONS.find((option) => option.value === sandboxMode)?.label ?? "跟随桌面"}`}
+                  accessibilityState={{ expanded: choosingSandbox }}
+                  onPress={() => { Keyboard.dismiss(); setChoosingSandbox(!choosingSandbox); }}
+                  disabled={busy}
+                  style={[styles.row, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }]}
+                >
+                  {sandboxMode === "full-access" ? <ShieldAlert size={18} color={theme.amber} /> : <ShieldCheck size={18} color={theme.textSecondary} />}
+                  <View style={styles.flex}>
+                    <Text style={[styles.name, { color: sandboxMode === "full-access" ? theme.amber : theme.text }]} numberOfLines={1}>
+                      {SANDBOX_OPTIONS.find((option) => option.value === sandboxMode)?.label ?? "跟随桌面"}
+                    </Text>
+                    <Text style={[styles.path, { color: theme.textSecondary }]} numberOfLines={1}>执行权限 · 仅可收紧电脑端当前权限</Text>
+                  </View>
+                  {choosingSandbox ? <ChevronUp size={16} color={theme.textSecondary} /> : <ChevronDown size={16} color={theme.textSecondary} />}
+                </PressableScale>
+                {choosingSandbox ? (
+                  <Appear offset={4}>
+                    {SANDBOX_OPTIONS.map((option) => (
+                      <ListRow key={option.value ?? "follow"} title={option.label} subtitle={option.desc}
+                        selected={option.value === sandboxMode} disabled={busy}
+                        right={option.value === sandboxMode ? <Check size={18} color={theme.text} /> : undefined}
+                        onPress={() => chooseSandbox(option.value)} />
+                    ))}
+                  </Appear>
+                ) : null}
+              </>
+            ) : null}
             <Text style={[styles.path, { color: theme.textSecondary }]}>执行位置</Text>
             <Segmented
               options={[{ value: "worktree", label: "隔离工作树" }, { value: "local", label: "项目目录" }]}

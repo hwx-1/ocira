@@ -6,7 +6,7 @@ import type { createTranscriptRepository } from "./transcript.js";
 
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
-  context?: Pick<TaskRoundExecution, "desktopOwner" | "skillIds" | "summonedBotId"> & { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
+  context?: Pick<TaskRoundExecution, "desktopOwner" | "skillIds" | "summonedBotId" | "sandboxMode"> & { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
     /** Local desktop only. Not derived from prompts or from client-supplied options. */
     guidanceOwner?: string };
   lastError?: string;
