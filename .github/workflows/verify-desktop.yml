@@ -161,6 +161,19 @@ jobs:
           SIDECAR_TARGET: ${{ matrix.sidecarTarget }}
         run: pnpm build:sidecar
 
+      - name: Test Windows plugin isolation with Node.js
+        if: runner.os == 'Windows'
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win
+        run: pnpm --filter @myagent/daemon exec vitest run src/plugin-runtime/isolation.test.ts
+
+      - name: Test Windows plugin isolation with the packaged runtime
+        if: runner.os == 'Windows'
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-packaged-win
+          OCIRA_TEST_SIDECAR: ${{ github.workspace }}/apps/desktop/src-tauri/binaries/agent-daemon-${{ matrix.sidecarTarget }}.exe
+        run: pnpm --filter @myagent/daemon exec vitest run src/plugin-runtime/isolation.test.ts
+
       - name: Build Tauri installer without publishing a Release
         working-directory: apps/desktop
         run: |
