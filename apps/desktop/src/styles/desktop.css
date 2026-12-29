@@ -499,3 +499,77 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-reduce-motion=true]) .oc-task-notice { animation: oc-dialog .18s var(--oc-ease); }
 }
+
+/* ── 主页面视觉系统（新任务页 / 任务页 / 消息区）─────────────────────────────
+   统一间距节奏、字号层级、卡片与控件规格，并与悬浮执行视图
+   （components/visual/execution-activity.css）共用同一套视觉语言：
+   看板浮窗 22px、紧凑执行卡 20px 圆角，1px --border 描边，柔和的大范围阴影。
+   只改样式层；不改结构、不改行为、不新增依赖。 */
+.oc-desktop {
+  --oc-radius-control: 10px;
+  --oc-radius-panel: 22px;   /* = 悬浮执行看板浮窗的圆角 */
+  /* 卡片阴影：与悬浮执行卡同一光源（向下偏移、大扩散、低不透明度）。 */
+  --oc-card-shadow: 0 1px 2px rgb(17 17 17 / .04), 0 14px 34px rgb(17 17 17 / .07);
+}
+:root[data-theme="dark"] .oc-desktop {
+  --oc-card-shadow: 0 1px 2px rgb(0 0 0 / .3), 0 14px 34px rgb(0 0 0 / .3);
+}
+
+/* 页面顶栏：与悬浮看板标题栏（54px 高、1px 分隔线）同节奏分节。 */
+.oc-stage > .oc-toolbar {
+  padding-inline: 20px;
+  border-bottom: 1px solid var(--border);
+}
+/* 窄舞台沿用原来的紧凑内边距（选择器更具体，需显式恢复）。 */
+@container stage (width < 620px) {
+  .oc-stage > .oc-toolbar { padding-inline: 10px; }
+}
+.oc-stage > .oc-toolbar .oc-crumb { letter-spacing: -.005em; }
+.oc-stage > .oc-toolbar .oc-crumb strong { font-weight: 600; letter-spacing: -.015em; }
+.oc-stage > .oc-toolbar .oc-button--icon { border-radius: var(--oc-radius-control); }
+
+/* 新任务页：标题层级与建议按钮规格统一（内边距/字号仍交给原有响应式规则）。 */
+.oc-home h1 {
+  margin: 18px 0 26px;
+  font-size: clamp(22px, 2.1vw, 29px);
+  line-height: 1.28;
+  font-weight: 650;
+  letter-spacing: -.022em;
+  text-wrap: balance;
+}
+.oc-home .oc-suggestions { margin-top: 24px; gap: 8px; }
+.oc-recipe {
+  border: 1px solid var(--border);
+  border-radius: var(--oc-radius-control);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.oc-recipe svg { color: var(--text-secondary); }
+.oc-recipe:hover:not(:disabled) { background: var(--bg-subtle); border-color: var(--border-strong); }
+.oc-recipe:hover:not(:disabled) svg { color: var(--text-primary); }
+
+/* 输入卡是主页面唯一的主卡片：与悬浮执行卡同一套圆角 / 描边 / 阴影。 */
+.oc-composer, .oc-message-box {
+  border: 1px solid var(--border);
+  border-radius: var(--oc-radius-panel);
+  background: var(--bg-elevated);
+  box-shadow: var(--oc-card-shadow);
+  transition: box-shadow .16s var(--oc-ease), border-color .16s, background-color .16s;
+}
+:is(.oc-composer,.oc-message-box):has(.oc-field-inner:focus) {
+  border-color: var(--border-strong);
+  box-shadow: var(--oc-card-shadow), inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 32%, transparent);
+}
+:is(.oc-composer,.oc-message-box)[data-dragging="true"] {
+  border-color: var(--oc-running);
+  box-shadow: var(--oc-card-shadow), inset 0 0 0 2px var(--oc-running);
+}
+
+/* 任务页标题层级：槽位与栏宽沿用既有实现，只收敛字重与字距。 */
+.oc-thread h1 { font-weight: 620; letter-spacing: -.02em; line-height: 1.35; }
+
+/* 状态标签：主页面与悬浮执行视图共用同一套字号/字重（色值仍走状态变量）。
+   更具体的局部规则（dock 身份行、迷你图内 11px 状态）保持原样。 */
+.oc-status { border-radius: 999px; font-weight: 500; }
+.oc-flow-status { font-size: 12px; font-weight: 500; }
+:is(.oc-thread,.oc-summary) .oc-thread-status { border-radius: 8px; padding: 0; }

@@ -8,19 +8,29 @@
   background: var(--flow-paper);
   animation: oc-activity-in .18s ease-out;
 }
+/* 完整执行视图（看板）是脱离文档流的悬浮浮窗：四周留出边距，
+ * 主内容在浮窗下面保持可见；层级高于主内容（<=60）、低于通知（85）与模态（100+）。 */
 .oc-execution-activity[data-display=board] {
   position: fixed;
-  inset: 0;
+  inset: clamp(10px, 2.6vh, 24px) clamp(10px, 2.6vw, 28px);
+  margin-inline: auto;
+  max-width: 1560px;
   z-index: 80;
   isolation: isolate;
   outline: none;
+  border: 1px solid var(--flow-border);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--flow-paper) 96%, transparent);
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow: 0 28px 70px rgb(15 23 42 / 18%), 0 4px 16px rgb(15 23 42 / 8%);
+  animation: oc-activity-pop .2s ease-out;
+  transition: box-shadow .18s ease;
 }
-/* Keep approval and other-task notices clear of the inspector header. */
-body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
-  right: auto;
-  left: 18px;
-  top: 136px;
+.oc-execution-activity[data-display=board][data-dragging=true] {
+  box-shadow: 0 34px 86px rgb(15 23 42 / 24%), 0 6px 20px rgb(15 23 42 / 12%);
 }
+/* 窄/矮视口退化为几乎贴边但仍悬浮的浮窗。 */
 .oc-flow-titlebar {
   display: grid;
   align-items: center;
@@ -31,7 +41,11 @@ body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
   border-bottom: 1px solid var(--flow-border);
   color: var(--flow-sec);
   user-select: none;
+  cursor: grab;
+  touch-action: none;
 }
+.oc-flow-titlebar > button { cursor: pointer; }
+.oc-flow-titlebar[data-dragging=true], .oc-flow-titlebar[data-dragging=true] > button { cursor: grabbing; }
 .oc-flow-titlebar > div, .oc-flow-titlebar > button {
   display: flex;
   align-items: center;
@@ -47,48 +61,49 @@ body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
 .oc-flow-titlebar > button:first-child { justify-self: start; margin-left: -8px; position: relative; }
 .oc-flow-titlebar > button:last-child { justify-self: end; background: var(--bg-subtle); padding-inline: 16px; }
 .oc-flow-titlebar > button:hover { background: var(--bg-hover); color: var(--flow-ink); }
-:root[data-titlebar-overlay=true] .oc-flow-titlebar > button:first-child { margin-left: calc(76px / var(--ui-zoom, 1)); }
-:root[data-titlebar-overlay=true] .oc-flow-titlebar > button:first-child::before {
-  position: absolute;
-  content: "";
-  left: -6px;
-  height: 20px;
-  width: 1px;
-  background: var(--flow-border);
+/* 浮窗本身已避让系统标题栏，标题栏内不再为红绿灯额外让位。 */
+:root[data-titlebar-overlay=true] .oc-execution-activity[data-display=board] {
+  top: calc(var(--titlebar-inset) + 8px);
+}
+@media (max-width: 760px), (max-height: 560px) {
+  .oc-execution-activity[data-display=board] {
+    inset: 6px;
+    max-width: none;
+    border-radius: 14px;
+  }
+  :root[data-titlebar-overlay=true] .oc-execution-activity[data-display=board] {
+    top: calc(var(--titlebar-inset) + 4px);
+  }
 }
 @media (max-width: 670px) {
   .oc-flow-titlebar { padding: 0 12px; grid-template-columns: 1fr auto; }
   .oc-flow-titlebar > div { display: none; }
 }
-/* The card is in the conversation viewport. Reserve its space instead of
- * covering approvals, the last message, the composer or window controls. */
+/* 紧凑执行卡片悬浮在对话之上：脱离文档流，不再为它腾出固定占位。
+ * 定位相对对话容器（position: relative），因此不会盖住右侧 dock 与侧栏。 */
 .oc-execution-activity[data-display=activity] {
+  position: absolute;
+  right: clamp(12px, 3%, 24px);
+  bottom: clamp(12px, 3%, 24px);
   z-index: 30;
-  width: 490px;
-  max-width: calc(100% - 24px);
+  width: min(490px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
   flex: none;
   border-radius: 20px;
   border: 1px solid var(--flow-border);
-  box-shadow: 0 9px 30px rgb(27 30 34 / 10%), 0 2px 5px rgb(27 30 34 / 5%);
+  background: color-mix(in srgb, var(--flow-paper) 94%, transparent);
+  backdrop-filter: blur(22px) saturate(1.3);
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+  box-shadow: 0 18px 46px rgb(15 23 42 / 16%), 0 2px 8px rgb(15 23 42 / 6%);
+  animation: oc-activity-pop .2s ease-out;
 }
 .oc-execution-activity[data-layout=side] {
-  position: absolute;
   right: clamp(18px, 5%, 120px);
   bottom: clamp(16px, 5%, 54px);
 }
-:has(> .oc-execution-activity[data-layout=side]) > .overflow-y-auto {
-  margin-right: calc(506px + clamp(18px, 5%, 120px));
-}
-:has(> .oc-execution-activity:is([data-layout=stack],[data-layout=slim])) {
-  flex-direction: column;
-}
 .oc-execution-activity:is([data-layout=stack],[data-layout=slim]) {
-  position: relative;
-  order: -1;
-  align-self: flex-end;
-  margin: 10px 12px;
-  max-height: 46%;
-  border-radius: 14px;
+  width: min(460px, calc(100% - 24px));
+  border-radius: 16px;
 }
 .oc-flow-mini-head, .oc-flow-mini-progress, .oc-flow-mini-progress > span, .oc-flow-mini-caption,
 .oc-flow-mini-bottom, .oc-flow-mini-graph, .oc-flow-mini-graph button > span:first-child, .oc-flow-mini-stage li {
@@ -179,9 +194,9 @@ body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
 .oc-flow-mini-bottom { flex: none; height: 66px; justify-content: space-between; padding: 0 19px; }
 .oc-flow-mini-bottom .oc-flow-link { color: var(--flow-sec); }
 .oc-flow-mini-bottom .oc-flow-btn { height: 36px; }
+/* 紧凑卡片已脱离文档流，与电脑小窗不再争抢纵向空间，因此只按自身布局档位收起阶段列表。 */
 .oc-execution-activity[data-layout=stack] .oc-flow-mini-stage,
-.oc-execution-activity[data-layout=slim] :is(.oc-flow-mini-stage, .oc-flow-mini-caption, .oc-flow-mini-bottom),
-:has(> [data-computer-preview]:is([data-mode=normal], [data-mode=expanded])) > .oc-execution-activity[data-display=activity] .oc-flow-mini-stage {
+.oc-execution-activity[data-layout=slim] :is(.oc-flow-mini-stage, .oc-flow-mini-caption, .oc-flow-mini-bottom) {
   display: none;
 }
 .oc-execution-activity[data-layout=stack] .oc-flow-mini-caption { min-height: 36px; }
@@ -189,12 +204,20 @@ body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
 .oc-execution-activity:not([data-layout=side]) :is(.oc-flow-mini-head,.oc-flow-mini-progress) { height: 42px; }
 .oc-execution-activity[data-layout=slim] .oc-flow-mini-head { border-bottom: none; }
 .oc-flow-dock { container: flow-dock / inline-size; margin-inline: -10px; }
+/* 右侧 dock 内的摘要本来就是面板的一部分，保持随文档流排布。 */
 .oc-execution-activity[data-layout=dock] {
+  position: static;
+  inset: auto;
   width: 100%;
   max-width: 100%;
+  max-height: none;
   margin-inline: auto;
   border-radius: 14px;
+  background: var(--flow-paper);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   box-shadow: 0 2px 5px rgb(27 30 34 / 4%);
+  animation: none;
 }
 @container flow-dock (max-width: 450px) {
   .oc-flow-mini-head { padding-inline: 12px 6px; gap: 6px; }
@@ -222,6 +245,14 @@ body:has(.oc-execution-activity[data-display=board]) .oc-task-notices {
 @keyframes oc-activity-in {
   from { opacity: 0; transform: translateY(-3px); }
   to { opacity: 1; transform: translateY(0); }
+}
+@keyframes oc-activity-pop {
+  from { opacity: 0; transform: translateY(6px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .oc-execution-activity[data-display=board],
+  .oc-execution-activity[data-display=activity] { animation: none; }
 }
 @media (forced-colors: active) {
   .oc-execution-activity { outline: 1px solid CanvasText; }

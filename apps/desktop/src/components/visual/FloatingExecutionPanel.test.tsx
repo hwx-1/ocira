@@ -21,6 +21,18 @@ describe("floating execution view", () => {
     expect(render(false)).toBe("");
   });
 
+  it("opens the board as a draggable floating window with collapse controls", () => {
+    const html = renderToStaticMarkup(<FloatingExecutionPanel
+      open task={task} detail={undefined} experts={[]} pendingApprovals={[]}
+      onClose={() => {}} onMinimize={() => {}} />);
+    expect(html).toContain('data-display="board"');
+    expect(html).toContain("oc-flow-titlebar");
+    // 浮窗标题栏用于拖动浮窗本身，不再充当系统窗口拖动区。
+    expect(html).not.toContain("data-tauri-drag-region");
+    expect(html).toContain("收起为小窗");
+    expect(html).toContain("返回对话 (Esc)");
+  });
+
   it("auto-reveals a compact activity summary without mounting the graph or echoing private tool output", () => {
     let detail = applyTaskEvent(emptyDetail(true), {
       type: "dag.plan_created", plan: { nodes: [{ id: "step_1", title: "检查变更" }] }
