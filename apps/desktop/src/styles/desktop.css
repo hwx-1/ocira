@@ -1,16 +1,16 @@
-/* Ocira Desktop V2 — Pure White theme, Black text, Blue progress & focus */
+/* Ocira Desktop V2 — Pure White theme, Orica ink text, neutral progress & focus */
 :root {
-  --oc-coral: #2563eb;
-  --oc-emphasis: #1d4ed8;
-  --oc-warm: #eff6ff;
+  --oc-coral: #1b1e22;
+  --oc-emphasis: #1b1e22;
+  --oc-warm: #f2f3f5;
   --oc-aside: var(--bg-sidebar);
   --oc-lift: 0 4px 16px rgb(17 17 17 / .05), 0 1px 2px rgb(17 17 17 / .04);
   --oc-ease: cubic-bezier(.22,.78,.26,1);
 }
 :root[data-theme="dark"] {
-  --oc-coral: #3b82f6;
-  --oc-emphasis: #60a5fa;
-  --oc-warm: #17243d;
+  --oc-coral: #f3f4f6;
+  --oc-emphasis: #f3f4f6;
+  --oc-warm: #22252b;
   --oc-aside: var(--bg-sidebar);
   --oc-lift: 0 8px 24px rgb(0 0 0 / .32), 0 1px 2px rgb(0 0 0 / .22);
 }
@@ -245,8 +245,8 @@
 }
 .oc-composer:hover, .oc-message-box:hover { border-color: color-mix(in srgb, var(--text-tertiary) 72%, var(--border-strong)); }
 .oc-composer:focus-within, .oc-message-box:focus-within {
-  border-color: color-mix(in srgb, var(--blue) 52%, var(--border-strong));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 11%, transparent), var(--oc-lift);
+  border-color: var(--text-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--text-primary) 9%, transparent), var(--oc-lift);
 }
 .oc-composer-tools { gap: 7px; margin-top: 12px; min-height: 36px; }
 .oc-composer-tools > button:last-child { width: 34px; height: 34px; margin-left: auto; border-radius: 10px; }
