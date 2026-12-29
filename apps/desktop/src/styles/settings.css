@@ -4,9 +4,9 @@
   --settings-gutter: clamp(24px, 4.26cqi, 46px);
   --settings-edge: #e5e7eb;
   --settings-field: #d1d5db;
-  --settings-action: #2563eb;
-  --settings-link: #1d4ed8;
-  --settings-tint: #eff6ff;
+  --settings-action: #1b1e22;
+  --settings-link: #1b1e22;
+  --settings-tint: #f2f3f5;
   --settings-switch: #cbd5e1;
   --settings-subtle: #f6f7f9;
   --settings-rail: #f7f7f8;
@@ -27,9 +27,9 @@
 :root[data-theme="dark"] .oc-settings {
   --settings-edge: #252830;
   --settings-field: #343844;
-  --settings-action: #3b82f6;
-  --settings-link: #60a5fa;
-  --settings-tint: #17243d;
+  --settings-action: #f3f4f6;
+  --settings-link: #f3f4f6;
+  --settings-tint: #22252b;
   --settings-switch: #4b5563;
   --settings-subtle: #1b1d22;
   --settings-rail: #101114;

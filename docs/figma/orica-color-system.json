@@ -1,0 +1,56 @@
+{
+  "name": "Orica / Color",
+  "collections": [
+    {
+      "name": "Orica Color",
+      "modes": [
+        { "name": "Light", "modeId": "light" },
+        { "name": "Dark", "modeId": "dark" }
+      ],
+      "variables": [
+        { "name": "ink/primary", "type": "COLOR", "description": "正文、图标、焦点环；等于品牌黑", "values": { "light": "#1B1E22", "dark": "#F3F4F6" } },
+        { "name": "ink/secondary", "type": "COLOR", "description": "次级文案、说明文字", "values": { "light": "#525866", "dark": "#9CA3AF" } },
+        { "name": "ink/tertiary", "type": "COLOR", "description": "占位符、弱提示", "values": { "light": "#8A909E", "dark": "#6B7280" } },
+        { "name": "surface/canvas", "type": "COLOR", "description": "页面与输入框底色", "values": { "light": "#FFFFFF", "dark": "#101114" } },
+        { "name": "surface/subtle", "type": "COLOR", "description": "输入框静息底、代码块底", "values": { "light": "#F6F7F9", "dark": "#1B1D22" } },
+        { "name": "surface/chip", "type": "COLOR", "description": "胶囊、卡片、次要按钮底", "values": { "light": "#F2F3F5", "dark": "#22252B" } },
+        { "name": "border/default", "type": "COLOR", "description": "分隔线、静息描边", "values": { "light": "#E3E5E8", "dark": "#252830" } },
+        { "name": "border/strong", "type": "COLOR", "description": "悬停描边、控件边界", "values": { "light": "#D1D5DB", "dark": "#343844" } },
+        { "name": "focus/ring", "type": "COLOR", "description": "键盘焦点环与输入框聚焦描边（中性，不用蓝）", "values": { "light": "#1B1E22", "dark": "#F3F4F6" } },
+        { "name": "action/primary", "type": "COLOR", "description": "发送按钮、主按钮底", "values": { "light": "#111111", "dark": "#F3F4F6" } },
+        { "name": "action/primary-fg", "type": "COLOR", "description": "主按钮前景", "values": { "light": "#FFFFFF", "dark": "#111111" } },
+        { "name": "brand/blue", "type": "COLOR", "description": "品牌蓝，只用于 logo 的 i 圆点与波浪下划线", "values": { "light": "#1D6BF5", "dark": "#1D6BF5" } },
+        { "name": "diff/add-bg", "type": "COLOR", "description": "代码新增行底色（+xx 为红）", "values": { "light": "#FBECEB", "dark": "#2A1719" } },
+        { "name": "diff/add-fg", "type": "COLOR", "description": "代码新增行文字（+xx 为红，185,48,44）", "values": { "light": "#B9302C", "dark": "#F08A86" } },
+        { "name": "diff/del-bg", "type": "COLOR", "description": "代码删除行底色（-xx 为绿，230,244,231）", "values": { "light": "#E6F4E7", "dark": "#13281D" } },
+        { "name": "diff/del-fg", "type": "COLOR", "description": "代码删除行文字", "values": { "light": "#1F6B3B", "dark": "#86D9A3" } },
+        { "name": "state/danger", "type": "COLOR", "description": "错误、删除、破坏性动作", "values": { "light": "#B9302C", "dark": "#F08A86" } },
+        { "name": "state/success", "type": "COLOR", "description": "完成态文字（与删除绿同族）", "values": { "light": "#1F6B3B", "dark": "#86D9A3" } }
+      ]
+    }
+  ],
+  "textStyles": [
+    { "name": "Orica/Text/body", "fontSize": 13, "lineHeightPercent": 160, "fontWeight": 400, "description": "聊天正文、输入正文" },
+    { "name": "Orica/Text/label", "fontSize": 12, "lineHeightPercent": 150, "fontWeight": 500, "description": "胶囊、工具条标签" },
+    { "name": "Orica/Text/caption", "fontSize": 11.5, "lineHeightPercent": 150, "fontWeight": 400, "description": "提示、代码差异" }
+  ],
+  "codeSyntax": {
+    "cssCustomProperties": {
+      "ink/primary": "--text-primary",
+      "ink/secondary": "--text-secondary",
+      "ink/tertiary": "--text-tertiary",
+      "surface/canvas": "--bg-main",
+      "surface/subtle": "--bg-subtle",
+      "surface/chip": "--bg-hover",
+      "border/default": "--border",
+      "border/strong": "--border-strong",
+      "focus/ring": "--oc-focus",
+      "action/primary": "--accent",
+      "brand/blue": "--oc-brand-blue",
+      "diff/add-bg": "--diff-add-bg",
+      "diff/add-fg": "--diff-add-fg",
+      "diff/del-bg": "--diff-del-bg",
+      "diff/del-fg": "--diff-del-fg"
+    }
+  }
+}

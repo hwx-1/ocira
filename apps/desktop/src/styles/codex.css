@@ -1,5 +1,14 @@
-/* Ocira Desktop V2 — Pure White theme, crisp Black text, clean Blue progress */
+/* Ocira Desktop V2 — Pure White theme, Orica ink text, brand blue only on the logo */
 :root {
+  /* Orica brand palette */
+  --oc-brand-ink: #1b1e22;      /* 27, 30, 34 — text / icons / focus */
+  --oc-brand-blue: #1d6bf5;     /* logo accent only */
+  --oc-green: #e6f4e7;          /* 230, 244, 231 — diff deletion surface */
+  --oc-red: #b9302c;            /* 185, 48, 44 — diff addition foreground */
+  --diff-add-bg: #fbeceb;
+  --diff-add-fg: var(--oc-red);
+  --diff-del-bg: var(--oc-green);
+  --diff-del-fg: #1f6b3b;
   --bg-canvas: #ffffff;
   --sidebar-base: #f7f7f8;
   --bg-sidebar: var(--sidebar-base);
@@ -8,26 +17,26 @@
   --bg-active: #e8eaee;
   --bg-bubble: #f4f5f7;
   --bg-subtle: #f6f7f9;
-  --bg-thinking: #f4f7fd;
-  --bg-thinking-hover: #eaf0fc;
-  --text-primary: #111111;
+  --bg-thinking: #f6f7f9;
+  --bg-thinking-hover: #eff0f2;
+  --text-primary: var(--oc-brand-ink);
   --text-secondary: #525866;
   --text-tertiary: #8a909e;
-  --text-thinking: #475569;
-  --text-thinking-head: #3b5bdb;
-  --thinking-accent: #2563eb;
-  --border: #e5e7eb;
+  --text-thinking: #525866;
+  --text-thinking-head: var(--oc-brand-ink);
+  --thinking-accent: var(--oc-brand-ink);
+  --border: #e3e5e8;
   --border-strong: #d1d5db;
   --accent: #111111;
   --accent-contrast: #ffffff;
-  --green: #15803d;
-  --green-bg: #eefbf3;
-  --red: #b91c1c;
-  --red-bg: #fef2f2;
-  --amber: #2563eb;
-  --amber-bg: #eff6ff;
-  --amber-border: #bfdbfe;
-  --blue: #2563eb;
+  --green: #1f6b3b;
+  --green-bg: var(--oc-green);
+  --red: var(--oc-red);
+  --red-bg: #fbeceb;
+  --amber: var(--oc-brand-ink);
+  --amber-bg: #f2f3f5;
+  --amber-border: #e3e5e8;
+  --blue: var(--oc-brand-ink);
   /* 代码与 Markdown 语法高亮变量（浅色模式） */
   --syn-keyword: #1d4ed8;
   --syn-string: #15803d;
@@ -664,17 +673,18 @@ button {
   white-space: pre;
   min-width: max-content;
 }
+/* Orica diff semantics: additions are red, deletions are green. */
 .diff-line.add {
-  background: var(--green-bg);
-  color: #116329;
+  background: var(--diff-add-bg);
+  color: var(--diff-add-fg);
 }
 .diff-line.del {
-  background: var(--red-bg);
-  color: #82071e;
+  background: var(--diff-del-bg);
+  color: var(--diff-del-fg);
 }
 .diff-line.hunk {
-  background: #ddf4ff;
-  color: var(--blue);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
 }
 .diff-line.meta {
   color: var(--text-tertiary);
@@ -1747,26 +1757,30 @@ button {
   --bg-active: #2a2e36;
   --bg-bubble: #1e2026;
   --bg-subtle: #1b1d22;
-  --bg-thinking: #171c28;
-  --bg-thinking-hover: #1e2536;
+  --diff-add-bg: #2a1719;
+  --diff-add-fg: #f08a86;
+  --diff-del-bg: #13281d;
+  --diff-del-fg: #86d9a3;
+  --bg-thinking: #1b1d22;
+  --bg-thinking-hover: #22252b;
   --text-primary: #f3f4f6;
   --text-secondary: #9ca3af;
   --text-tertiary: #6b7280;
   --text-thinking: #94a3b8;
-  --text-thinking-head: #60a5fa;
-  --thinking-accent: #3b82f6;
+  --text-thinking-head: #f3f4f6;
+  --thinking-accent: #f3f4f6;
   --border: #252830;
   --border-strong: #343844;
   --accent: #f3f4f6;
   --accent-contrast: #111111;
-  --green: #22c55e;
+  --green: #86d9a3;
   --green-bg: #13281d;
-  --red: #f87171;
+  --red: #f08a86;
   --red-bg: #2a1719;
-  --amber: #60a5fa;
-  --amber-bg: #162238;
-  --amber-border: #27406b;
-  --blue: #3b82f6;
+  --amber: #e5e7eb;
+  --amber-bg: #22252b;
+  --amber-border: #343844;
+  --blue: #1d6bf5;
   /* 代码与 Markdown 语法高亮变量（深色模式） */
   --syn-keyword: #93c5fd;
   --syn-string: #86efac;
