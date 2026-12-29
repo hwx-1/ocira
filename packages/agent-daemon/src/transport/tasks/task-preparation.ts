@@ -15,6 +15,7 @@ import { checkpointTaskGit } from "../../system/task-checkpoint.js";
 import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
 import { buildAttachmentContext, createDocumentOutput } from "../../documents/document-tools.js";
 import { analyzeTurnIntent } from "../../intent/index.js";
+import { taskSandbox } from "../../context/task-sandbox.js";
 import { prepareTaskExecution } from "../../system/execution-preparation.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
 import { runHooks } from "../../system/hooks.js";
@@ -64,6 +65,19 @@ export class TaskPreparation {
   };
 
   async run(input: TaskExecution): Promise<unknown> {
+    // 单任务权限档位：本轮未指定的轮次沿用最近一轮，只能收紧全局设置。
+    return taskSandbox.run(this.sandboxModeOf(input.taskId, input.round), () => this.execute(input));
+  }
+
+  private sandboxModeOf(taskId: string, round: number) {
+    for (let current = round; current >= 1; current--) {
+      const mode = daemonDb.getTaskRound(taskId, current)?.sandboxMode;
+      if (mode) return mode;
+    }
+    return undefined;
+  }
+
+  private async execute(input: TaskExecution): Promise<unknown> {
     const { entry, trace, taskId, round, attachmentIds, extraRoots, modelSelection, expertId } = input;
     const { controller, attemptId } = entry;
     let { executionRoot, prompt } = input;

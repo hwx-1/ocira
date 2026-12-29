@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BotReviewAttemptIdSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { BotReviewAttemptIdSchema, SandboxModeSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -47,6 +47,7 @@ export class TaskCommands {
       const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
       const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
+      const sandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
       const modelSelection: TaskModelSelection | undefined =
         summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
           ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
@@ -91,7 +92,7 @@ export class TaskCommands {
           expertId,
           botId: summonedBot?.id,
           requirePlanApproval,
-          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, expertId, attachmentIds, modelChoice, modelSelection,
+          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, sandboxMode, expertId, attachmentIds, modelChoice, modelSelection,
             desktopOwner: owner, disableDocumentOutput: remote }
         });
         daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
@@ -177,6 +178,7 @@ export class TaskCommands {
       const desktopOwner = task.parentTaskId || task.untrustedEvent || (!task.botId && !task.groupId && (summonedBot || task.workerId))
         ? undefined : guidanceOwner;
       const choice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
+      const requestedSandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
       const override: TaskModelSelection | undefined = !choice && params.preferredModelId
         ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
         : summonedBot?.preferred_model_id && choice?.mode !== "manual" && !params.preferredModelId
@@ -192,8 +194,8 @@ export class TaskCommands {
         const queued = daemonDb.transaction(() => {
           const queued = daemonDb.enqueueFollowUp(taskId, {
             prompt, expertId, attachmentIds, modelChoice: choice,
-            context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || remote || override
-              ? { guidanceOwner, desktopOwner, skillIds, summonedBotId: summonedBot?.id, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: remote, modelSelection: override } : undefined
+            context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || remote || override || requestedSandboxMode
+              ? { guidanceOwner, desktopOwner, skillIds, summonedBotId: summonedBot?.id, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: remote, modelSelection: override, sandboxMode: requestedSandboxMode } : undefined
           });
           admission?.accept({ taskId, queued: true, followUpId: queued.id });
           return queued;
@@ -240,6 +242,7 @@ export class TaskCommands {
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
           prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode,
+          sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
           expertId, attachmentIds, modelChoice, modelSelection,
           desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
           disableDocumentOutput: remote || Boolean(input && previous?.disableDocumentOutput)
@@ -328,6 +331,7 @@ export class TaskCommands {
           disableDocumentOutput: remote || previous.disableDocumentOutput,
           turnIntent,
           turnMode: previous.turnMode,
+          sandboxMode: previous.sandboxMode,
           expertId,
           attachmentIds,
           modelChoice,

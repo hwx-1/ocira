@@ -26,6 +26,7 @@ export const REMOTE_CAPABILITIES = [
   "terminal.mirror.v1",
   "notifications.remote-push.v1",
   "remote.task-control.v1",
+  "remote.task-sandbox.v1",
   "remote.computer.v1",
   "remote.computer.live.v1",
   "remote.attachments.v1",

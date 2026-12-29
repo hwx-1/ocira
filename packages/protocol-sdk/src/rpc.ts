@@ -6,6 +6,7 @@ import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
+import { SandboxModeSchema } from "./settings.js";
 
 /** Captured by the host, never derived from assistant prose or raw stdout. */
 export interface TaskCheckReceipt {
@@ -508,7 +509,9 @@ export const TaskStartParamsSchema = z
     /** 仅对显式开启的任务生效：DAG 生成后等待人工批准计划再执行 */
     requirePlanApproval: z.boolean().optional(),
     /** 显式协作模式（对齐 Codex Collaboration Mode）：auto / plan / clarify / execute */
-    turnMode: TurnCollaborationModeSchema.optional()
+    turnMode: TurnCollaborationModeSchema.optional(),
+    /** 单任务权限档位（可选）：只能在桌面端当前全局档位基础上收紧，不能提升。 */
+    sandboxMode: SandboxModeSchema.optional()
   })
   .passthrough();
 

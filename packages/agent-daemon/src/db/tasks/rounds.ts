@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { TaskModelChoice, TurnCollaborationMode } from "@myagent/protocol-sdk";
+import type { TaskModelChoice, SandboxMode, TurnCollaborationMode } from "@myagent/protocol-sdk";
 import type { TaskTurnIntent } from "../../orchestrator/prompt-intent.js";
 import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
 
@@ -24,6 +24,8 @@ export interface TaskRoundExecution {
   turnIntent?: TaskTurnIntent;
   /** Explicit Codex-aligned collaboration mode requested for this round. */
   turnMode?: TurnCollaborationMode;
+  /** 单任务权限档位：只能在全局档位上收紧，运行时取两者中更严格的一档。 */
+  sandboxMode?: SandboxMode;
   expertId?: string;
   attachmentIds: string[];
   modelChoice?: TaskModelChoice;

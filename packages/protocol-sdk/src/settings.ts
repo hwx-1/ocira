@@ -227,6 +227,17 @@ export const EngineSettingsSchema = z.object({
 
 export type EngineSettings = z.infer<typeof EngineSettingsSchema>;
 export type SandboxMode = z.infer<typeof SandboxModeSchema>;
+
+const SANDBOX_MODE_RANK: Record<SandboxMode, number> = {
+  "read-only": 0,
+  "workspace-write": 1,
+  "full-access": 2
+};
+
+/** 取更严格的一档：单任务/远端只能在此基础上收紧，绝不能提升全局权限。 */
+export function stricterSandboxMode(base: SandboxMode, requested?: SandboxMode): SandboxMode {
+  return requested && SANDBOX_MODE_RANK[requested] < SANDBOX_MODE_RANK[base] ? requested : base;
+}
 export type SandboxNetworkMode = z.infer<typeof SandboxNetworkModeSchema>;
 export type WindowsSandboxBackend = z.infer<typeof WindowsSandboxBackendSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
