@@ -192,13 +192,14 @@ export class GroupDispatch {
     }
   }
 
-  /** 群内正在跑（running / queued）群任务的 Bot：任务板自动派发时据此挑空闲成员，避免重复派发 */
+  /** 群内正在跑（running / queued / waiting_input）群任务的 Bot：任务板自动派发时据此挑空闲成员，避免重复派发 */
   busyGroupBotIds(groupId: string): Set<string> {
     const busy = new Set<string>();
     for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
-      if (!worker.bot_id) continue;
+      if (!worker.bot_id || worker.released_at) continue;
       const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
-      if (task && (task.status === "running" || task.status === "queued" || task.status === "waiting_input")) busy.add(worker.bot_id);
+      if (!task || task.archivedAt) continue;
+      if (task.status === "running" || task.status === "queued" || task.status === "waiting_input") busy.add(worker.bot_id);
     }
     return busy;
   }

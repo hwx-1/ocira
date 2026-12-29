@@ -32,7 +32,7 @@ import {
   FolderGit2,
   Ellipsis
 } from "lucide-react";
-import { defaultGroupThreadId, type GroupPlanOption, type LocalSkillView } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, resolveAutoGroupMode, type GroupPlanOption, type LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
@@ -378,6 +378,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const shownThreadRef = useRef(resolvedThreadId);
   shownThreadRef.current = resolvedThreadId;
   const [text, setTextState] = useState(() => loadDraft("group:none"));
+  const autoMode = useMemo(
+    () => resolveAutoGroupMode(sendMode, text, { autoDispatch: autoDispatchEnabled }),
+    [sendMode, text, autoDispatchEnabled]
+  );
   const setText = React.useCallback(
     (next: React.SetStateAction<string>) => {
       setTextState((prev) => {
@@ -898,7 +902,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
       // A receipt can arrive after switching rooms. Never clear another room or a newer draft.
       const sameDraft = loadDraft(groupDraftKey) === draftAtSend;
       if (sameDraft) clearDraft(groupDraftKey);
-      if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
+      if (sendMode !== "chat" || result.mode !== "chat") void collab.refreshWorkers().catch(() => undefined);
       if (shownGroupRef.current !== activeId || shownThreadRef.current !== threadAtSend) return;
       if (sameDraft) {
         setTextState("");
@@ -2012,7 +2016,8 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                   />
 
                   <GroupComposerActions
-                    task={sendMode === "task"} coordinator={Boolean(coordinator)} automatic={autoDispatchEnabled}
+                    task={sendMode === "task"} effectiveTask={autoMode.mode === "task"} autoSwitched={autoMode.autoSwitched}
+                    coordinator={Boolean(coordinator)} automatic={autoDispatchEnabled}
                     saving={Boolean(daemonSettings.saving)} busy={sending} disabled={disabled} empty={!text.trim()}
                     canMention={activeBots.length > 0} canPick={dispatchMembers.filter(member => member.enabled).length > 1}
                     picking={targetsOpen || dispatchTargets.length > 0} selected={dispatchTargets.length}

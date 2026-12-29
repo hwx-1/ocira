@@ -818,6 +818,50 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     }
   }, [prompt, promptDraftKey, selectedId, updateSummons, returnAttemptId, t, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelChanged, isolation, setAttachments]);
 
+  const handleQuickFollowUp = useCallback(async (nextPrompt: string) => {
+    const text = nextPrompt.trim();
+    if (!text || submitting || !selectedTask || ws.connState !== "open") return;
+    if (!draftMatchesReturn(promptDraftKey, returnAttemptId)) {
+      setSubmitError(t("general.followUp.returnChanged"));
+      return;
+    }
+    setSubmitting(true);
+    setSubmitError(null);
+    setQueueNotice(null);
+    try {
+      const result = await ws.followUp(selectedTask.id, text, {
+        expertId: expertId || undefined,
+        ...taskRouteRequest({
+          modelId, hasModelDirectory: ws.taskModels !== null, followUp: true,
+          changed: modelChanged, summoned: false
+        }),
+        attachmentIds: []
+      });
+      if (modelChanged && !result.queued && ws.taskModels !== null) {
+        const key = "task:" + selectedTask.id;
+        setModelChoices(prev => prev.get(key) === modelId ? withChoice(prev, key, null) : prev);
+      }
+      if (activeDraftKey.current === promptDraftKey) {
+        if (result.steered) setQueueNotice(t("general.followUp.steering"));
+        else if (result.queued) setQueueNotice(t("general.followUp.queued", { position: result.position ?? 1 }));
+      }
+    } catch (err) {
+      if (activeDraftKey.current !== promptDraftKey) return;
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }, [submitting, selectedTask, ws, promptDraftKey, returnAttemptId, t, expertId, modelId, modelChanged]);
+
+  const handleFillFollowUp = useCallback((nextPrompt: string) => {
+    setPrompt(nextPrompt);
+    requestAnimationFrame(() => {
+      const textarea = document.querySelector<HTMLTextAreaElement>(".oc-task-footer textarea");
+      textarea?.focus();
+      if (textarea) textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    });
+  }, [setPrompt]);
+
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
     async ({ root, prompt: instruction, modelId: editorModelId }: { root: string; prompt: string; modelId: string }) => {
@@ -1332,6 +1376,9 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             void Promise.all([ws.ensureDetail(selectedTask.id, true), ws.refreshTasks()])
               .catch(() => setSubmitError("编辑已提交，刷新历史失败，请重新打开对话"));
           }}
+          onSendFollowUp={!closedGroupTask ? handleQuickFollowUp : undefined}
+          onFillFollowUp={!closedGroupTask ? handleFillFollowUp : undefined}
+          followUpDisabled={ws.connState !== "open" || submitting}
           retryChoice={modelChanged && ws.taskModels !== null
             ? modelId ? { mode: "manual", modelId } : { mode: "auto" }
             : undefined}

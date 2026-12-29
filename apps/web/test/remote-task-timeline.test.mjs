@@ -49,3 +49,29 @@ test("a recall keeps earlier answers and prevents a late result from resurfacing
   assert.equal(replay.lastSeq, 4);
   assert.ok(!JSON.stringify(replay).includes("redacted"));
 });
+
+test("preserves stage followUp and waiting_input questions across replay and drops on recall", () => {
+  const followUp = {
+    stage: { title: "阶段 1 完成", completed: ["更新协议"], remaining: "阶段 2：网页端", paused: true },
+    question: "接下来希望先推进哪一步？",
+    nextSteps: [{ label: "继续网页端", prompt: "继续实现网页端阶段卡片", kind: "continue" }]
+  };
+  const input = {
+    requestId: "00000000-0000-4000-8000-000000000001",
+    round: 2,
+    sections: [{ nodeId: "step_1", summary: "阶段完成", completed: ["后端已完成"], questions: [{ question: "继续？", options: ["继续", "暂停"] }] }]
+  };
+  let state = applyTaskEvents(createEmptyTimeline(), [
+    { type: "task.finished", round: 1, status: "completed", finalAnswer: "阶段 1 完成", followUp, seq: 1 },
+    { type: "task.follow_up", round: 2, prompt: "继续", seq: 2 },
+    { type: "task.finished", round: 2, status: "waiting_input", input, seq: 3 }
+  ]);
+  assert.equal(state.followUps[1].stage.title, "阶段 1 完成");
+  assert.equal(state.followUps[1].nextSteps[0].label, "继续网页端");
+  assert.equal(state.input.requestId, input.requestId);
+  assert.equal(state.input.sections[0].completed[0], "后端已完成");
+
+  state = applyTaskEvents(state, [{ type: "task.round_recalled", round: 2, throughRound: 2, seq: 4 }]);
+  assert.equal(state.followUps[1].stage.title, "阶段 1 完成");
+  assert.equal(state.input, undefined);
+});

@@ -1,6 +1,15 @@
 import { daemonDb } from "../db/sqlite.js";
-import { BotMcpSession } from "../mcp/bot-session.js";
+import { BotMcpSession, type McpGrantHandler } from "../mcp/bot-session.js";
+import {
+  MCP_GRANT_PRESETS,
+  mcpPresetDetail,
+  mcpPresetSaveInput,
+  needsFigmaMcpGrant,
+  type McpGrantPreset,
+  type McpGrantPresetConfig
+} from "../mcp/presets.js";
 import type { McpToolEventSink } from "../mcp/types.js";
+import { saveBotMcpServer, saveUserMcpServer } from "../system/bot-mcp.js";
 import { groupWorkerScope } from "../system/group-handoff.js";
 import { mcpAccess, mcpBlocker, mcpReview, mcpSources } from "./mcp-access.js";
 import type { NodeToolSession } from "../orchestrator/workflow/contracts.js";
@@ -26,12 +35,17 @@ interface BotApproval {
   payload: { command?: string; [key: string]: unknown };
 }
 
+interface BotMcpAttemptOptions {
+  presets?: Record<McpGrantPreset, McpGrantPresetConfig>;
+  onBotUpdated?: (botId: string) => void;
+}
+
 /** A desktop task can borrow approved plugins and its own Bot servers. Re-check live
  * ownership and the current round before and after every approval. */
 export function botMcpForAttempt(
   taskId: string, signal: AbortSignal, active: () => BotAttempt | undefined,
   approve: (params: BotApproval, signal?: AbortSignal) => Promise<{ approved: boolean }>,
-  emit: McpToolEventSink, expertId?: string
+  emit: McpToolEventSink, expertId?: string, options?: BotMcpAttemptOptions
 ): NodeToolSession | undefined {
   const entry = active();
   if (!entry?.localWorkspace || entry.controller.signal !== signal || signal.aborted) return;
@@ -51,9 +65,41 @@ export function botMcpForAttempt(
     const bot = botId && daemonDb.getBot(botId);
     return !botId || !!bot && !!bot.enabled && bot.expert_id === role;
   };
+  const round = daemonDb.getTaskRound(taskId, task.round);
   const sources = mcpSources(botId, task.workspacePath, live);
-  if (!sources.servers().length && !sources.shared.tools().length) return;
-  const access = mcpAccess([role, expertId, task.expertId, daemonDb.getTaskRound(taskId, task.round)?.expertId]);
+  const configuredServers = sources.servers();
+  const sharedTools = sources.shared.tools();
+  const requestText = [round?.rawPrompt, round?.prompt, task.prompt].filter(Boolean).join("\n");
+  const canGrant = live() && needsFigmaMcpGrant(requestText, configuredServers, sharedTools);
+  if (!configuredServers.length && !sharedTools.length && !canGrant) return;
+  const access = mcpAccess([role, expertId, task.expertId, round?.expertId]);
+  if (access.allowed?.length === 0) return;
+  const presets = options?.presets ?? MCP_GRANT_PRESETS;
+  const grant: McpGrantHandler | undefined = canGrant ? async (target, grantSignal) => {
+    grantSignal.throwIfAborted();
+    if (!live()) return { granted: false, message: "任务状态或权限已变更，无法申请授权。" };
+    const preset = presets[target];
+    const detail = mcpPresetDetail(preset);
+    const decision = await approve({
+      taskId, actionType: "mcp.tool", riskLevel: "high", requireHuman: true, desktopOnly: true,
+      summary: preset.summary,
+      payload: { command: detail, service: target, attemptId: entry.attemptId, round: task.round }
+    }, grantSignal);
+    grantSignal.throwIfAborted();
+    if (!decision.approved) return { granted: false, message: "用户未授权配置该服务；如需使用可在 Bot 工具或插件中心手动添加。" };
+    if (!live()) return { granted: false, message: "任务状态或权限已变更，未能保存服务。" };
+    const saved = botId
+      ? (() => {
+          const currentBot = daemonDb.getBot(botId);
+          if (!currentBot?.enabled) return undefined;
+          const record = saveBotMcpServer(currentBot, mcpPresetSaveInput(preset, botId));
+          options?.onBotUpdated?.(botId);
+          return record;
+        })()
+      : saveUserMcpServer(mcpPresetSaveInput(preset));
+    if (!saved) return { granted: false, message: "Bot 已停用或不存在，未能保存服务。" };
+    return { granted: true, serverId: saved.id, serverName: saved.name };
+  } : undefined;
   const session = entry.botMcp ??= new BotMcpSession({
     botId: botId ?? "", taskId, signal, cwd: task.worktreePath ?? task.workspacePath, ...sources, emit,
     record: (id, name) => daemonDb.recordToolCall(id, name),
@@ -71,7 +117,9 @@ export function botMcpForAttempt(
   return {
     forNode(trace, allowed, permitted, direct) {
       const ceiling = allowed && access.allowed ? allowed.filter(id => access.allowed!.includes(id)) : allowed ?? access.allowed;
-      return session.forNode(trace, ceiling, () => permitted() && live() && access.current(), { ...access, direct });
+      return session.forNode(trace, ceiling, () => permitted() && live() && access.current(), {
+        ...access, direct, grant: ceiling?.length === 0 ? undefined : grant
+      });
     }
   };
 }

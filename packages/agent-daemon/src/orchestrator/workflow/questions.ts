@@ -21,13 +21,15 @@ export function captureInterviewQuestion(node: RuntimeDagNode, answer: string) {
 export function userQuestionTool(node: RuntimeDagNode) {
   return tool({
     description:
-      "仅在遇到无法从代码自行核实、且会实质改变方向的关键决策（或本轮显式要求访谈）时调用。" +
-      "给出简短、互斥的选项与推荐理由；这是需求澄清，不可索要密码、权限或代替操作审批。调用后本轮暂停；不要重复提问。",
+      "在遇到无法从代码自行核实、且会实质改变方向的关键决策，或复杂多阶段任务完成一个阶段需由用户确认下一阶段方向（或本轮显式要求访谈）时调用。" +
+      "若是阶段暂停，请填写 completed（本阶段已完成条目）与 remaining（后续阶段说明），并给出简短、互斥的选项与推荐理由；这是需求/阶段澄清，不可索要密码、权限或代替操作审批。调用后本轮暂停；不要重复提问。",
     parameters: UserAskSchema,
-    execute: async ({ summary, questions }) => {
+    execute: async ({ summary, completed, remaining, questions }) => {
       node.requestedUserInput = true;
       const formatted = [
         summary?.trim() ? summary.trim() : "",
+        completed?.length ? `已完成：\n${completed.map((item) => `- ${item}`).join("\n")}` : "",
+        remaining?.trim() ? `待继续：${remaining.trim()}` : "",
         ...questions.map((q, idx) => {
           const label = q.id?.trim() || `Q${idx + 1}`;
           const opts = q.options?.length ? `\n选项：${q.options.join(" / ")}` : "";
@@ -35,11 +37,17 @@ export function userQuestionTool(node: RuntimeDagNode) {
           return `${label}: ${q.question}${opts}${rec}`;
         })
       ].filter(Boolean).join("\n\n");
-      (node.inputSections ??= []).push({ nodeId: node.id, summary, questions });
+      (node.inputSections ??= []).push({
+        nodeId: node.id,
+        summary,
+        ...(completed?.length ? { completed } : {}),
+        ...(remaining?.trim() ? { remaining: remaining.trim() } : {}),
+        questions
+      });
       node.askedQuestionsText = [node.askedQuestionsText, formatted].filter(Boolean).join("\n\n");
       return {
         status: "waiting_for_user",
-        message: "已记录待用户确认的问题。请停止继续调用其他工具，清晰整理上述问题和推荐方案后结束本轮回复，等待用户回答。"
+        message: "已记录待用户确认的问题。请停止继续调用其他工具，清晰整理本阶段已完成内容、上述问题和推荐方案后结束本轮回复，等待用户回答。"
       };
     }
   });

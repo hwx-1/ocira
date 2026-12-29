@@ -1,4 +1,4 @@
-import type { ChatMessageView, GroupMessageView, TaskDetail, TaskSummary } from "./workspace-types";
+import { getTurnFollowUp, type ChatMessageView, type GroupMessageView, type TaskDetail, type TaskSummary } from "./workspace-types";
 import { t } from "./i18n";
 
 export interface PromptPrediction {
@@ -27,7 +27,16 @@ function followUp(text: string) {
 export function taskPrediction(task: TaskSummary | null, detail?: TaskDetail): PromptPrediction | null {
   if (!task) return prediction("new", "newThread.readmePrompt", "newThread.testsPrompt", "newThread.reviewPrompt");
   if (task.worktreeState === "discarded" || detail?.input || !detail?.loaded) return null;
-  const turn = `${task.id}:${task.round ?? 1}:${task.status}`;
+  const round = task.round ?? 1;
+  const turn = `${task.id}:${round}:${task.status}`;
+  // Prefer daemon/model contextual next-step prompts over static local templates.
+  if (task.status === "completed" || task.status === "failed") {
+    const dynamic = getTurnFollowUp(detail, round);
+    const prompts = dynamic?.nextSteps.map((step) => step.prompt.trim()).filter(Boolean) ?? [];
+    if (prompts.length > 0) {
+      return { turn, prompts: [...new Set(prompts)] };
+    }
+  }
   if (task.status === "failed") return prediction(turn, "diagnose", "risks", "next");
   if (task.status === "interrupted" || task.status === "cancelled") return prediction(turn, "resume", "next");
   if (task.status !== "completed") return null;

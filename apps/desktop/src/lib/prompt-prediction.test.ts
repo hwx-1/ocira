@@ -44,6 +44,31 @@ describe("local prompt predictions", () => {
     expect(taskPrediction({ ...task, round: 2 }, detail)?.prompts[0]).toContain("回归测试");
   });
 
+  it("prefers dynamic TurnFollowUp nextSteps over static local templates", () => {
+    const detail = emptyDetail(true);
+    detail.roundFollowUps = {
+      1: {
+        stage: { title: "阶段 1 完成", completed: ["新增协议字段"], paused: true },
+        question: "下一步希望怎么推进？",
+        nextSteps: [
+          { label: "继续实现桌面端 UI", prompt: "继续实现桌面端阶段摘要卡片与交互", kind: "continue" },
+          { label: "补充测试", prompt: "为阶段摘要和回放逻辑补充单测", kind: "verify" }
+        ]
+      }
+    };
+    expect(taskPrediction(task, detail)?.prompts).toEqual([
+      "继续实现桌面端阶段摘要卡片与交互",
+      "为阶段摘要和回放逻辑补充单测"
+    ]);
+    // Still suppresses prediction while waiting for a structured user.ask decision
+    detail.input = {
+      requestId: "00000000-0000-4000-8000-000000000001",
+      round: 1,
+      sections: [{ nodeId: "step_1", questions: [{ question: "选哪一个？" }] }]
+    };
+    expect(taskPrediction(task, detail)).toBeNull();
+  });
+
   it("scopes suggestions to committed replies from the active session", () => {
     const run = (row: Partial<ChatMessageView>) => chatPrediction("c1", { ...answer, ...row }, "chat");
     expect(run({})?.prompts[0]).toContain("示例");

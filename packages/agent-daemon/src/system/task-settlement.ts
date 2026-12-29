@@ -1,6 +1,6 @@
 import { validateRunCandidate } from "./run-candidates.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { DagFailure, FileDelivery, TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { DagFailure, FileDelivery, TaskInput, TaskCheckReceipt, TurnFollowUp } from "@myagent/protocol-sdk";
 import { fileMessage } from "../delivery/decision.js";
 import { assessAttemptFiles } from "../delivery/assessment.js";
 import { evaluateFiles, type FileBaseline } from "../delivery/evidence.js";
@@ -27,6 +27,8 @@ interface Attempt {
 
 export interface TurnTranscript {
   content: string;
+  followUp?: TurnFollowUp;
+  followUpStatus?: "completed" | "failed";
   toolSummary?: string;
   sourceNodeId?: string;
   publish?: boolean;
@@ -140,8 +142,16 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
   const { status, error, input, evidence } = intent;
   // Never publish a model's completion claim after the actual delivery failed.
   if (intent.transcript && status !== "completed" && status !== "waiting_input") {
-    intent.transcript = { ...intent.transcript, content: "" };
+    intent.transcript = {
+      ...intent.transcript,
+      content: "",
+      ...(intent.transcript.followUpStatus !== status ? { followUp: undefined, followUpStatus: undefined } : {})
+    };
   }
+  const activeFollowUp =
+    intent.transcript?.followUp && intent.transcript.followUpStatus === status
+      ? intent.transcript.followUp
+      : undefined;
   return db.db.transaction(() => {
     const claim = db.db.prepare(`UPDATE task_attempts SET status = ?, updated_at = ?
       WHERE id = ? AND task_id = ? AND round = ? AND status = 'running'
@@ -161,7 +171,14 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       const { content, toolSummary, sourceNodeId, publish } = intent.transcript;
       db.appendTaskTranscript({ taskId, round, role: "assistant", content, toolSummary, status });
       if (publish && content.trim() && (status === "completed" || status === "waiting_input")) {
-        append({ type: "task.final_answer", status, finalAnswer: content.trim(), ...(sourceNodeId && { sourceNodeId }), timestamp: Date.now() });
+        append({
+          type: "task.final_answer",
+          status,
+          finalAnswer: content.trim(),
+          ...(activeFollowUp ? { followUp: activeFollowUp } : {}),
+          ...(sourceNodeId && { sourceNodeId }),
+          timestamp: Date.now()
+        });
       }
     }
     const projections = persistOutcome(task, attempt.instructionId, status, intent);
@@ -180,6 +197,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       ...operation,
       // 终态回执带上本轮唯一一份最终答案（干净 Markdown），供只消费终态的客户端直接展示。
       ...(intent.transcript?.content.trim() && { finalAnswer: intent.transcript.content.trim() }),
+      ...(activeFollowUp ? { followUp: activeFollowUp } : {}),
       delivery: committed ? "task_branch" : status === "completed" ? "workspace" : "draft",
       ...(status === "interrupted" && { reason: "daemon-restart" })
     };
@@ -193,7 +211,13 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     if (intent.continueNext) {
       // Publish the verdict atomically, without closing the task or triggering
       // task-level reminders before the next queued turn.
-      append({ type: "task.round_settled", status, finalAnswer: receipt.finalAnswer, error });
+      append({
+        type: "task.round_settled",
+        status,
+        finalAnswer: receipt.finalAnswer,
+        ...(activeFollowUp ? { followUp: activeFollowUp } : {}),
+        error
+      });
     } else {
       recordBotReceipt(projections.botRunId, checkpoint);
       const seq = append({ ...receipt, checkpoint, receiptSummary: receiptSummary(checkpoint),

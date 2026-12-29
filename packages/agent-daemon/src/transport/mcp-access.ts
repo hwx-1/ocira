@@ -3,7 +3,7 @@ import { daemonDb } from "../db/sqlite.js";
 import { expertRegistry } from "../experts/loader.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
 import { engineSettings } from "../system/settings.js";
-import { listRunnableBotMcpServers } from "../system/bot-mcp.js";
+import { listRunnableBotMcpServers, listRunnableUserMcpServers } from "../system/bot-mcp.js";
 import type { McpApprovalHandler } from "../mcp/types.js";
 
 export function mcpBlocker() {
@@ -21,11 +21,19 @@ export function mcpAccess(ids: (string | null | undefined)[]) {
   return { ...policy, current: () => JSON.stringify(expertRegistry.mcpPolicy(roles)) === snapshot };
 }
 
+export function mcpBlockerReason(block: ReturnType<typeof mcpBlocker>): string {
+  return block === "never" ? "审批策略为「从不询问」，需要审批的 MCP 服务已禁用；用户需在设置的审批策略中改为「按风险」或「全部询问」。"
+    : block === "read-only" ? "当前沙箱为只读模式，无法连接 MCP；用户需在设置中允许写入。"
+    : block === "offline" ? "当前网络策略禁止 MCP 连接；用户需在设置中放行网络。"
+    : "当前沙箱或本轮操作限制不允许调用 MCP。";
+}
+
 /** Only live trusted registrations in the stable project are discoverable.
  * Re-read the record even after discovery, including on approval completion. */
 export function mcpSources(botId: string | undefined, projectPath: string | undefined, live: () => boolean) {
   const servers = () => {
-    if (!botId || !live()) return [];
+    if (!live()) return [];
+    if (!botId) return listRunnableUserMcpServers();
     const bot = daemonDb.getBot(botId);
     return bot?.enabled ? listRunnableBotMcpServers(bot) : [];
   };

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { stripTurnFollowUpBlock } from "@myagent/protocol-sdk";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -96,6 +97,7 @@ function CodeBlock({
 }
 
 export function MarkdownMessage({ content }: MarkdownMessageProps) {
+  const visible = stripTurnFollowUpBlock(content, true);
   return (
     <div className="text-sm leading-relaxed text-foreground space-y-3 break-words">
       <ReactMarkdown
@@ -131,7 +133,7 @@ export function MarkdownMessage({ content }: MarkdownMessageProps) {
           )
         }}
       >
-        {content}
+        {visible}
       </ReactMarkdown>
     </div>
   );

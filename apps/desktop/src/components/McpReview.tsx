@@ -40,8 +40,8 @@ function Request({ item, clear }: { item: Review; clear: () => void }) {
     ? (en ? "Allow once. Ocira can refocus the approved app. Window screenshots are sent to a vision model."
       : "只允许本次操作。Ocira 可切回已批准的应用。截屏时会将当前窗口发送给视觉模型。")
     : item.kind === "grant"
-    ? (en ? "Allow this Bot to add and use the service below. Later connections and tool calls still ask for review."
-      : "允许该 Bot 添加并使用下面的服务。之后的连接与工具调用仍会逐次确认。")
+    ? (en ? "Allow adding and connecting the service below right away. Individual tool calls still ask for review."
+      : "允许立即自动配置并连接下面的服务（首次远程授权将在浏览器完成登录）。之后的工具调用仍会逐次确认。")
     : item.kind === "settings"
     ? (en ? "Only you can change this in Settings. The Bot cannot grant it itself."
       : "该限制只能由你在设置中调整，Bot 无法自行授予。")

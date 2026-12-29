@@ -101,7 +101,13 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
             ))}
             {msgMode && (
               <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
-                {m.meta?.discussionOnly ? "分享 · 仅讨论" : msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
+                {m.meta?.discussionOnly
+                  ? "分享 · 仅讨论"
+                  : m.meta?.autoSwitchedMode === "task"
+                    ? "自动派活"
+                    : m.meta?.autoSwitchedMode === "chat"
+                      ? "自动讨论"
+                      : msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
               </span>
             )}
             <button type="button" className="flex size-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg opacity-0 group-hover:opacity-100 focus-visible:opacity-100"

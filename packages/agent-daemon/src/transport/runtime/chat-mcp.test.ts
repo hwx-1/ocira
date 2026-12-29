@@ -1,0 +1,176 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { WebSocket } from "ws";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "chat-mcp-"));
+const fixture = fileURLToPath(new URL("../../mcp/fixtures/server.mjs", import.meta.url));
+let db: typeof import("../../db/sqlite.js").daemonDb;
+let ChatMcp: typeof import("./chat-mcp.js").ChatMcp;
+let engineSettings: typeof import("../../system/settings.js").engineSettings;
+let botMcp: typeof import("../../system/bot-mcp.js");
+let MCP_GRANT_PRESETS: typeof import("../../mcp/presets.js").MCP_GRANT_PRESETS;
+let bot: { id: string; directory: string };
+
+beforeAll(async () => {
+  vi.stubEnv("MYAGENT_HOME", home);
+  vi.stubEnv("DAEMON_DB_PATH", path.join(home, "local.db"));
+  vi.stubEnv("EXPERTS_DIR", path.join(home, "experts"));
+  ({ daemonDb: db } = await import("../../db/sqlite.js"));
+  ({ ChatMcp } = await import("./chat-mcp.js"));
+  ({ engineSettings } = await import("../../system/settings.js"));
+  botMcp = await import("../../system/bot-mcp.js");
+  ({ MCP_GRANT_PRESETS } = await import("../../mcp/presets.js"));
+  const { defaultBotDirectory } = await import("../../system/bot-store.js");
+  bot = { id: "design-bot", directory: defaultBotDirectory("design-bot") };
+  db.createBot({ ...bot, name: "DesignBot", persona: "UI 设计师", avatar: "", preferredModelId: null });
+});
+
+afterAll(async () => {
+  (await import("../../experts/loader.js")).expertRegistry.close();
+  db?.db.close();
+  vi.unstubAllEnvs();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+function createHarness() {
+  const ws = {} as WebSocket;
+  const sent: Record<string, unknown>[] = [];
+  const connections = {
+    clients: new Set<WebSocket>([ws]),
+    agentOwner: () => "desktop-owner",
+    isAuthed: () => true,
+    sendTo: (_client: WebSocket, payload: Record<string, unknown>) => {
+      sent.push(payload);
+    }
+  };
+  const presets = {
+    ...MCP_GRANT_PRESETS,
+    "figma-remote": {
+      ...MCP_GRANT_PRESETS["figma-remote"],
+      command: process.execPath,
+      args: [fixture]
+    }
+  };
+  const updatedBots: string[] = [];
+  const chatMcp = new ChatMcp(connections as never, {
+    presets,
+    onBotUpdated: (id) => updatedBots.push(id)
+  });
+  const resolveLast = (approved: boolean) => {
+    const last = [...sent].reverse().find(e => e.type === "mcp.grant" || e.type === "mcp.review");
+    if (!last) throw new Error("No pending review event");
+    let replyValue: unknown;
+    void chatMcp.routes["bot.mcp.resolve"]!({
+      method: "bot.mcp.resolve",
+      params: { approvalId: last.approvalId, approved },
+      ws,
+      clientOwner: () => "desktop-owner",
+      reply: (v: unknown) => { replyValue = v; }
+    } as never);
+    return replyValue;
+  };
+  return { chatMcp, sent, ws, updatedBots, resolveLast };
+}
+
+const callCtx = (toolCallId: string) => ({ toolCallId, messages: [] });
+
+describe("ChatMcp auto-configuration and settings gate", () => {
+  it("reaches settingsGate when mcpBlocker() is active for Figma/MCP requests, without polluting casual chats", async () => {
+    const { chatMcp, sent } = createHarness();
+    const sessionId = "cs_settings_gate";
+    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "Test", messages: [{ role: "user", content: "use figma" }] });
+    engineSettings.update({ approval: { policy: "never" } });
+    try {
+      const controller = new AbortController();
+      const casual = chatMcp.open({
+        id: "turn-casual", owner: "desktop-owner", signal: controller.signal, sessionId, botId: bot.id,
+        request: "你好", system: "", supportsTools: true
+      });
+      expect(casual.tools).toBeUndefined();
+      expect(casual.rule).toBe("");
+
+      const blocked = chatMcp.open({
+        id: "turn-blocked", owner: "desktop-owner", signal: controller.signal, sessionId, botId: bot.id,
+        request: "你用 Figma MCP 来设计", system: "", supportsTools: true
+      });
+      expect(blocked.tools?.request_mcp_access).toBeDefined();
+      expect(blocked.rule).toContain("request_mcp_access");
+      expect(blocked.rule).toContain("从不询问");
+      const res = await blocked.tools!.request_mcp_access.execute!({}, callCtx("settings"));
+      expect(res).toMatchObject({ requested: true });
+      expect(sent.some(e => e.type === "mcp.settings")).toBe(true);
+    } finally {
+      engineSettings.reset("approval");
+    }
+  });
+
+  it("configures, connects, and returns serverId + loaded tools in one grant step for Bot chat", async () => {
+    const { chatMcp, sent, updatedBots, resolveLast } = createHarness();
+    const sessionId = "cs_bot_figma";
+    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "Figma", messages: [{ role: "user", content: "用 Figma MCP 设计色彩" }] });
+    const controller = new AbortController();
+    const turn = chatMcp.open({
+      id: "turn-bot-figma", owner: "desktop-owner", signal: controller.signal, sessionId, botId: bot.id,
+      request: "你用 Figma MCP 来给我设计一套色彩样式", system: "", supportsTools: true
+    });
+    try {
+      expect(turn.tools?.request_mcp_access).toBeDefined();
+      expect(turn.tools?.bot_mcp_connect).toBeDefined();
+      expect(turn.tools?.bot_mcp_call).toBeDefined();
+      expect(turn.rule).toContain("request_mcp_access");
+      expect(turn.rule).not.toContain("本轮没有可发现的 MCP 服务");
+
+      const grantPromise = turn.tools!.request_mcp_access.execute!({ target: "figma-remote" }, callCtx("grant"));
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.grant")).toBe(true));
+      expect(resolveLast(true)).toEqual({ resolved: true });
+      const granted = await grantPromise;
+      expect(granted).toMatchObject({
+        granted: true,
+        connected: true,
+        serverName: "Figma"
+      });
+      expect(granted.serverId).toMatch(/^bmcp_/);
+      expect(granted.loaded.some((name: string) => name.endsWith("_echo"))).toBe(true);
+      expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(0);
+      expect(updatedBots).toEqual([bot.id]);
+      expect(botMcp.listBotMcpServers(bot)).toHaveLength(1);
+
+      const echoTool = granted.loaded.find((name: string) => name.endsWith("_echo"));
+      const callPromise = turn.tools!.bot_mcp_call.execute!(
+        { serverId: granted.serverId, name: echoTool, args: { text: "orica-chat" } },
+        callCtx("call-echo")
+      );
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.review")).toBe(true));
+      expect(resolveLast(true)).toEqual({ resolved: true });
+      const callResult = await callPromise;
+      expect(callResult).toEqual({ content: [{ type: "text", text: "orica-chat" }] });
+    } finally {
+      turn.close?.();
+    }
+  });
+
+  it("supports one-step Figma MCP auto-configuration in solo chat without a Bot", async () => {
+    const { chatMcp, sent, resolveLast } = createHarness();
+    const sessionId = "cs_solo_figma";
+    db.appendChatTurn({ sessionId, newTitle: "Solo", messages: [{ role: "user", content: "用 Figma MCP" }] });
+    const controller = new AbortController();
+    const turn = chatMcp.open({
+      id: "turn-solo-figma", owner: "desktop-owner", signal: controller.signal, sessionId,
+      request: "你用 Figma MCP 来设计色彩样式", system: "", supportsTools: true
+    });
+    try {
+      expect(turn.tools?.request_mcp_access).toBeDefined();
+      const grantPromise = turn.tools!.request_mcp_access.execute!({ target: "figma-remote" }, callCtx("solo-grant"));
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.grant")).toBe(true));
+      expect(resolveLast(true)).toEqual({ resolved: true });
+      const granted = await grantPromise;
+      expect(granted).toMatchObject({ granted: true, connected: true, serverName: "Figma" });
+      expect(botMcp.listUserMcpServers()).toHaveLength(1);
+    } finally {
+      turn.close?.();
+    }
+  });
+});

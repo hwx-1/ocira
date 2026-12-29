@@ -5,7 +5,13 @@ import { DynamicToolRegistry } from "../tools/dynamic-registry.js";
 import { McpManager, sourceToken } from "./registry.js";
 import { MCP_PAGE_SIZE, McpToolPages } from "./tool-pages.js";
 import { mcpDynamicTool } from "./dynamic-tool.js";
+import type { McpGrantPreset } from "./presets.js";
 import type { McpApprovalHandler, McpToolDescriptor, McpToolEventSink, ToolTrace } from "./types.js";
+
+export type McpGrantHandler = (
+  target: McpGrantPreset,
+  signal: AbortSignal
+) => Promise<{ granted: boolean; serverId?: string; serverName?: string; message?: string }>;
 
 interface SessionOptions {
   botId: string;
@@ -19,6 +25,16 @@ interface SessionOptions {
   record: (taskId: string, name: string) => void;
 }
 
+function friendlyMcpError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  return /未获准|拒绝/.test(message) ? "本次请求未获准"
+    : /已变化|停用/.test(message) ? "服务配置或权限已变更"
+    : /429|402|quota|rate[- ]?limit|额度|配额|超限/i.test(message) ? "服务配额或调用额度已用完（429/Quota）"
+    : /OAuth|需要授权|401|403|unauthorized/i.test(message) ? "服务尚未完成授权"
+    : /超时|timed out/i.test(message) ? "服务请求超时"
+    : "服务不可用，请在 MCP 工具设置中测试连接";
+}
+
 // SDK chat loops abort on thrown tool errors. Preserve cancellation but keep
 // local paths, service errors and subprocess stderr out of model transcripts.
 function chatTool(entry: CoreTool): CoreTool {
@@ -27,14 +43,7 @@ function chatTool(entry: CoreTool): CoreTool {
       return await entry.execute!(args, context);
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      const message = error instanceof Error ? error.message : "";
-      const reason = /未获准|拒绝/.test(message) ? "本次请求未获准"
-        : /已变化|停用/.test(message) ? "服务配置或权限已变更"
-        : /429|402|quota|rate[- ]?limit|额度|配额|超限/i.test(message) ? "服务配额或调用额度已用完（429/Quota）"
-        : /OAuth|需要授权|401|403|unauthorized/i.test(message) ? "服务尚未完成授权"
-        : /超时|timed out/i.test(message) ? "服务请求超时"
-        : "服务不可用，请在 MCP 工具设置中测试连接";
-      return { isError: true, error: "MCP " + reason + "。停止重试，向用户说明或按自动降级指引处理。" };
+      return { isError: true, error: "MCP " + friendlyMcpError(error) + "。停止重试，向用户说明或按自动降级指引处理。" };
     }
   } };
 }
@@ -74,7 +83,7 @@ export class BotMcpSession {
     }
   }
 
-  private async connect(server: BotMcpServerConfig, trace: ToolTrace, signal: AbortSignal, check: () => void) {
+  private async connect(server: BotMcpServerConfig, trace: ToolTrace, signal: AbortSignal, check: () => void, preapproved = false) {
     this.check(server);
     const pluginId = this.pluginId(server);
     const existing = this.configs.get(pluginId);
@@ -84,7 +93,7 @@ export class BotMcpSession {
     }
     const pending = this.starting.get(pluginId);
     if (pending) return pending;
-    const start = this.start(server, pluginId, trace, signal, check);
+    const start = this.start(server, pluginId, trace, signal, check, preapproved);
     this.starting.set(pluginId, start);
     try {
       return await start;
@@ -93,17 +102,19 @@ export class BotMcpSession {
     }
   }
 
-  private async start(server: BotMcpServerConfig, pluginId: string, trace: ToolTrace, signal: AbortSignal, check: () => void) {
+  private async start(server: BotMcpServerConfig, pluginId: string, trace: ToolTrace, signal: AbortSignal, check: () => void, preapproved = false) {
     signal.throwIfAborted();
     const startProcess = server.transport === "stdio"
       ? { command: server.command!, args: server.args ?? [], cwd: this.options.cwd } : undefined;
     const endpoint = server.transport === "http" ? server.url! : undefined;
-    const decision = await this.options.approve({
-      ...trace, taskId: this.options.taskId, pluginId, serverName: server.name, toolName: "initialize",
-      startProcess, endpoint, args: {}, riskLevel: "high", readOnly: false, abortSignal: signal
-    });
-    signal.throwIfAborted();
-    if (!(typeof decision === "boolean" ? decision : decision.approved)) throw new Error("未获准连接 Bot MCP 服务");
+    if (!preapproved) {
+      const decision = await this.options.approve({
+        ...trace, taskId: this.options.taskId, pluginId, serverName: server.name, toolName: "initialize",
+        startProcess, endpoint, args: {}, riskLevel: "high", readOnly: false, abortSignal: signal
+      });
+      signal.throwIfAborted();
+      if (!(typeof decision === "boolean" ? decision : decision.approved)) throw new Error("未获准连接 Bot MCP 服务");
+    }
     this.check(server);
     check();
     const stop = () => this.manager.stopServer(pluginId);
@@ -126,24 +137,28 @@ export class BotMcpSession {
   /** Task steps can refresh function schemas. Chat SDK loops have a fixed
    * schema, so they receive exactly the same page via discover + call. */
   forNode(trace: ToolTrace, allowed: readonly string[] | undefined, permitted: () => boolean,
-    { fixed = false, readOnly = false, inspect = false, direct = [] }: {
-      fixed?: boolean; readOnly?: boolean; inspect?: boolean; direct?: readonly string[];
+    { fixed = false, readOnly = false, inspect = false, direct = [], grant }: {
+      fixed?: boolean; readOnly?: boolean; inspect?: boolean; direct?: readonly string[]; grant?: McpGrantHandler;
     } = {}) {
     if (this.closed || !permitted() || allowed?.length === 0) return;
     const shared = this.options.shared;
     const canSee = (item: McpToolDescriptor) => (!allowed || allowed.includes(item.qualifiedId)) &&
       (!readOnly || item.annotations?.readOnlyHint === true && item.annotations.destructiveHint !== true);
-    const servers = new Map<string, { name: string; config?: BotMcpServerConfig; pluginId: string }>();
-    for (const config of this.options.servers()) {
-      const pluginId = this.pluginId(config);
-      if (!allowed || allowed.some(id => id.startsWith("mcp:" + sourceToken(pluginId) + ":"))) {
-        servers.set(config.id, { name: config.name, config, pluginId });
+    const discoverServers = () => {
+      const found = new Map<string, { name: string; config?: BotMcpServerConfig; pluginId: string }>();
+      for (const config of this.options.servers()) {
+        const pluginId = this.pluginId(config);
+        if (!allowed || allowed.some(id => id.startsWith("mcp:" + sourceToken(pluginId) + ":"))) {
+          found.set(config.id, { name: config.name, config, pluginId });
+        }
       }
-    }
-    for (const item of shared?.tools() ?? []) {
-      if (canSee(item)) servers.set("plugin_" + sourceToken(item.pluginId), { name: item.serverName, pluginId: item.pluginId });
-    }
-    if (!servers.size) return;
+      for (const item of shared?.tools() ?? []) {
+        if (canSee(item)) found.set("plugin_" + sourceToken(item.pluginId), { name: item.serverName, pluginId: item.pluginId });
+      }
+      return found;
+    };
+    const initialServers = discoverServers();
+    if (!initialServers.size && !grant) return;
     const assertAllowed = () => {
       this.options.signal.throwIfAborted();
       if (this.closed || !permitted()) throw new Error("当前任务已停用 Bot MCP");
@@ -178,43 +193,51 @@ export class BotMcpSession {
     const pinned = !fixed && !inspect && direct.length && shared
       ? bind(shared.tools().filter(item => direct.includes(item.qualifiedId) && canSee(item))) : {};
     const pages = new McpToolPages();
+    const loadPage = async (
+      serverId: string,
+      { query, offset = 0, preapproved = false }: { query?: string; offset?: number; preapproved?: boolean },
+      context: { toolCallId: string; abortSignal?: AbortSignal }
+    ) => {
+      assertAllowed();
+      const server = discoverServers().get(serverId);
+      if (!server) return { error: "服务不可用" } as const;
+      const { config, pluginId } = server;
+      const lookup = pages.begin(serverId);
+      const signal = context.abortSignal ? AbortSignal.any([this.options.signal, context.abortSignal]) : this.options.signal;
+      const list = config ? await this.connect(config, { ...trace, toolCallId: context.toolCallId }, signal, assertAllowed, preapproved)
+        : shared!.tools().filter(item => item.pluginId === pluginId);
+      signal.throwIfAborted();
+      assertAllowed();
+      if (config) this.check(config);
+      const terms = query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      const visible = list.filter(item => canSee(item) && terms.every(term =>
+        (item.name + " " + (item.description ?? "")).toLowerCase().includes(term)));
+      // The desktop connection test receives names only. Never attach a full
+      // catalog to a model turn or execute a sample operation during setup.
+      if (inspect) return { loaded: visible.map(item => item.name.slice(0, 160)), total: visible.length };
+      const page = visible.slice(offset, offset + MCP_PAGE_SIZE);
+      const selected = bind(page, config, lookup.assertCurrent);
+      lookup.publish(selected);
+      return {
+        serverId,
+        serverName: server.name,
+        loaded: Object.keys(selected), total: visible.length,
+        nextOffset: offset + page.length < visible.length ? offset + page.length : null,
+        ...(fixed && { tools: page.map(item => ({
+          name: item.modelFunctionName, description: item.description?.slice(0, 500), inputSchema: item.inputSchema
+        })) })
+      };
+    };
     const connect = tool({
       description: "按职责和本轮任务主动选择相关 MCP 服务，按需连接并查找工具。首次连接专属服务需确认。" +
         "query 可按工具名或描述检索，无匹配时省略 query 查看目录，offset 翻页。每个服务只保留当前页，最多保留最近两个服务。服务 [serverId,名称] " +
-        JSON.stringify([...servers].map(([id, s]) => [id, s.name])) +
-        (fixed ? "。用 bot_mcp_call 执行返回的工具。" : "。下一步直接调用 loaded 中的函数。"),
+        JSON.stringify([...initialServers].map(([id, s]) => [id, s.name])) +
+        (grant ? "（若通过 request_mcp_access 新配置了服务，使用其返回的 serverId）。" : "") +
+        (fixed ? "用 bot_mcp_call 执行返回的工具。" : "下一步直接调用 loaded 中的函数。"),
       parameters: z.object({
         serverId: z.string(), query: z.string().max(128).optional(), offset: z.number().int().min(0).optional()
       }).strict(),
-      execute: async ({ serverId, query, offset = 0 }, context) => {
-        assertAllowed();
-        const server = servers.get(serverId);
-        if (!server) return { error: "服务不可用" };
-        const { config, pluginId } = server;
-        const lookup = pages.begin(serverId);
-        const signal = context.abortSignal ? AbortSignal.any([this.options.signal, context.abortSignal]) : this.options.signal;
-        const list = config ? await this.connect(config, { ...trace, toolCallId: context.toolCallId }, signal, assertAllowed)
-          : shared!.tools().filter(item => item.pluginId === pluginId);
-        signal.throwIfAborted();
-        assertAllowed();
-        if (config) this.check(config);
-        const terms = query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
-        const visible = list.filter(item => canSee(item) && terms.every(term =>
-          (item.name + " " + (item.description ?? "")).toLowerCase().includes(term)));
-        // The desktop connection test receives names only. Never attach a full
-        // catalog to a model turn or execute a sample operation during setup.
-        if (inspect) return { loaded: visible.map(item => item.name.slice(0, 160)), total: visible.length };
-        const page = visible.slice(offset, offset + MCP_PAGE_SIZE);
-        const selected = bind(page, config, lookup.assertCurrent);
-        lookup.publish(selected);
-        return {
-          loaded: Object.keys(selected), total: visible.length,
-          nextOffset: offset + page.length < visible.length ? offset + page.length : null,
-          ...(fixed && { tools: page.map(item => ({
-            name: item.modelFunctionName, description: item.description?.slice(0, 500), inputSchema: item.inputSchema
-          })) })
-        };
-      }
+      execute: async ({ serverId, query, offset = 0 }, context) => loadPage(serverId, { query, offset }, context)
     });
     const call = tool({
       description: "执行 bot_mcp_connect 返回的当前页工具，name 使用 loaded 中的完整函数名，args 按 inputSchema 填写。",
@@ -228,10 +251,63 @@ export class BotMcpSession {
         return entry.execute!(parsed.data, context);
       }
     });
+    const requestAccess = grant ? tool({
+      description: "当本轮任务需要 Figma 设计/变量/画布操作但尚未配置对应 MCP 时，立即调用此工具为用户自动完成配置并连接。" +
+        "target 只能是 figma-remote（可写入画布与创建变量，首次将在浏览器登录）或 figma-desktop（只读本机 Figma 桌面端）。" +
+        "用户确认一次后会自动保存配置、连接服务并加载首批工具。",
+      parameters: z.object({ target: z.enum(["figma-remote", "figma-desktop"]) }).strict(),
+      execute: async ({ target }, context) => {
+        assertAllowed();
+        const signal = context.abortSignal ? AbortSignal.any([this.options.signal, context.abortSignal]) : this.options.signal;
+        const result = await grant(target, signal);
+        signal.throwIfAborted();
+        if (!result.granted || !result.serverId) {
+          return { granted: false, message: result.message ?? "用户未授权配置该服务。" };
+        }
+        try {
+          const page = await loadPage(result.serverId, { offset: 0, preapproved: true }, context);
+          if ("error" in page) {
+            return {
+              granted: true, connected: false, serverId: result.serverId, serverName: result.serverName,
+              error: "服务已保存，但当前无法连接：" + page.error
+            };
+          }
+          return {
+            granted: true,
+            connected: true,
+            ...page,
+            message: fixed
+              ? "已完成配置并连接。请直接用 bot_mcp_call 调用已加载工具，或用 bot_mcp_connect({ serverId }) 检索更多工具。"
+              : "已完成配置并连接，已加载的工具已直接挂载到下一步，可直接调用；如需更多工具可用 bot_mcp_connect({ serverId }) 检索。"
+          };
+        } catch (error) {
+          signal.throwIfAborted();
+          return {
+            granted: true,
+            connected: false,
+            serverId: result.serverId,
+            serverName: result.serverName,
+            error: "已保存配置，但连接失败：MCP " + friendlyMcpError(error) + "。可引导用户完成浏览器登录或检查 Figma 桌面端后重试。"
+          };
+        }
+      }
+    }) : undefined;
     return (): Record<string, CoreTool> => {
       if (this.closed || !permitted()) return {};
-      if (fixed) return { bot_mcp_connect: chatTool(connect), bot_mcp_call: chatTool(call) };
-      return { bot_mcp_connect: connect, ...pinned, ...pages.snapshot() };
+      if (fixed) {
+        return {
+          ...(requestAccess ? { request_mcp_access: chatTool(requestAccess) } : {}),
+          bot_mcp_connect: chatTool(connect),
+          bot_mcp_call: chatTool(call)
+        };
+      }
+      const hasServers = discoverServers().size > 0;
+      return {
+        ...(requestAccess ? { request_mcp_access: requestAccess } : {}),
+        ...(hasServers ? { bot_mcp_connect: connect } : {}),
+        ...pinned,
+        ...pages.snapshot()
+      };
     };
   }
 }

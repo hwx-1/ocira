@@ -4,12 +4,20 @@ import type { WebSocket } from "ws";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import { daemonDb } from "../../db/sqlite.js";
-import { saveBotMcpServer } from "../../system/bot-mcp.js";
-import { BotMcpSession } from "../../mcp/bot-session.js";
+import { saveBotMcpServer, saveUserMcpServer } from "../../system/bot-mcp.js";
+import { BotMcpSession, type McpGrantHandler } from "../../mcp/bot-session.js";
 import { mcpGuidance } from "../../mcp/guidance.js";
+import {
+  hasFigmaMcp,
+  MCP_GRANT_PRESETS,
+  mcpPresetDetail,
+  mcpPresetSaveInput,
+  type McpGrantPreset,
+  type McpGrantPresetConfig
+} from "../../mcp/presets.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
 import { historySync } from "../../system/history-sync.js";
-import { mcpAccess, mcpBlocker, mcpReview, mcpSources } from "../mcp-access.js";
+import { mcpAccess, mcpBlocker, mcpBlockerReason, mcpReview, mcpSources } from "../mcp-access.js";
 import type { RpcRoutes } from "../rpc/context.js";
 import type { DaemonConnections } from "./connections.js";
 
@@ -30,20 +38,10 @@ interface Turn {
 
 type Pending = { ws: WebSocket; owner: string; finish: (approved: boolean) => void };
 
-// Servers a chat turn may ask the local user to add. Only fixed, reviewed presets
-// are granted; the model can never supply a command, URL or credential.
-const GRANT_PRESETS = {
-  "figma-remote": {
-    name: "Figma", transport: "stdio" as const, command: "npx",
-    args: ["-y", "mcp-remote@0.1.38", "https://mcp.figma.com/mcp"],
-    summary: "添加 Figma 远程 MCP（支持 use_figma 写入画布，首次使用需在浏览器登录）"
-  },
-  "figma-desktop": {
-    name: "Figma Desktop", transport: "http" as const, url: "http://127.0.0.1:3845/mcp",
-    summary: "添加 Figma 桌面端 MCP（只读，需要本机 Figma 已开启桌面服务）"
-  }
-} as const;
-type GrantPreset = keyof typeof GRANT_PRESETS;
+export interface ChatMcpOptions {
+  presets?: Record<McpGrantPreset, McpGrantPresetConfig>;
+  onBotUpdated?: (botId: string) => void;
+}
 
 export interface ChatMcpTurn {
   tools?: Record<string, CoreTool>;
@@ -55,7 +53,13 @@ export interface ChatMcpTurn {
  * local command, tool arguments or approval to the rest of the group. */
 export class ChatMcp {
   private readonly pending = new Map<string, Pending>();
-  constructor(private readonly connections: DaemonConnections) {}
+  private readonly presets: Record<McpGrantPreset, McpGrantPresetConfig>;
+  private readonly onBotUpdated?: (botId: string) => void;
+
+  constructor(private readonly connections: DaemonConnections, options: ChatMcpOptions = {}) {
+    this.presets = options.presets ?? MCP_GRANT_PRESETS;
+    this.onBotUpdated = options.onBotUpdated;
+  }
 
   readonly routes: RpcRoutes = {
     "bot.mcp.inspect": async ({ params, ws, clientOwner, reply }) => {
@@ -128,7 +132,8 @@ export class ChatMcp {
 
   open(turn: Turn): ChatMcpTurn {
     const { owner, botId, groupId, sessionId, projectPath, signal } = turn;
-    const unavailable = (reason?: string) => ({ rule: mcpGuidance(false, turn.system + "\n" + turn.request, reason) });
+    const contextText = turn.system + "\n" + turn.request;
+    const unavailable = (reason?: string) => ({ rule: mcpGuidance(false, contextText, reason) });
     if (!owner || signal.aborted) return unavailable();
     const ws = [...this.connections.clients].find(client => this.connections.agentOwner(client) === owner);
     if (!ws) return unavailable();
@@ -137,8 +142,11 @@ export class ChatMcp {
     const access = mcpAccess([bot?.expert_id, turn.expertId]);
     const initialProject = sessionId ? daemonDb.getChatSession(sessionId)?.projectPath : undefined;
     if (initialProject && (!projectPath || path.resolve(projectPath) !== path.resolve(initialProject))) return unavailable();
-    const live = () => {
-      if (signal.aborted || mcpBlocker() || !access.current() || !this.connections.clients.has(ws) ||
+
+    // Check session/bot/ws liveness separately from mcpBlocker() so settingsGate
+    // is actually reached when sandbox, network, or approval policy blocks MCP.
+    const sessionLive = () => {
+      if (signal.aborted || !access.current() || !this.connections.clients.has(ws) ||
           this.connections.agentOwner(ws) !== owner || !this.connections.isAuthed(ws)) return false;
       if (botId) {
         const current = daemonDb.getBot(botId);
@@ -150,67 +158,91 @@ export class ChatMcp {
       return !!session && !session.archivedAt && !session.groupId && session.projectPath === initialProject &&
         historySync.canUseConversation(session.id, session.createdAt);
     };
-    if (!live()) return unavailable();
+    if (!sessionLive()) return unavailable();
+    const live = () => !mcpBlocker() && sessionLive();
     const label = [groupId && "群聊 · " + daemonDb.getGroup(groupId)?.name, bot?.name ?? "对话"].filter(Boolean).join(" · ");
-
-    // Mounting is deferred so an approved access request can enable the very
-    // same turn with a fresh session bound to the newly saved server.
-    const mount = (): { tools: Record<string, CoreTool>; close: () => void } | undefined => {
-      const sources = mcpSources(botId, projectPath, live);
-      const current = mcpAccess([bot?.expert_id, turn.expertId]);
-      const session = new BotMcpSession({
-        taskId: turn.id, botId: botId ?? "", signal, cwd: projectPath ?? bot?.directory ?? process.cwd(), ...sources,
-        approve: async request => {
-          if (!live()) return false;
-          const { command, summary } = mcpReview(request);
-          turn.progress?.();
-          const result = await this.review(ws, owner, label, summary, command ?? JSON.stringify(request.args, null, 2),
-            request.abortSignal ?? signal);
-          turn.progress?.();
-          return result && live();
-        },
-        record: () => {}, // Chat turns have no task statistics row.
-        emit: event => {
-          turn.progress?.();
-          this.connections.sendTo(ws, { type: "mcp.progress", id: turn.id, label,
-            serverName: event.serverName, toolName: event.toolName, phase: event.phase });
-        }
-      });
-      const tools = session.forNode({ nodeId: turn.id }, current.allowed, live, { fixed: true, readOnly: current.readOnly })?.();
-      if (!tools?.bot_mcp_connect) {
-        session.close();
-        return undefined;
-      }
-      return { tools, close: session.close };
-    };
 
     const block = mcpBlocker();
     if (block || taskToolRestrictions(turn.request).noTerminal) {
-      const reason = block === "never" ? "审批策略为「从不询问」，需要审批的 MCP 服务已禁用；用户需在设置的审批策略中改为「按风险」或「全部询问」。"
-        : block === "read-only" ? "当前沙箱为只读模式，无法连接 MCP；用户需在设置中允许写入。"
-        : block === "offline" ? "当前网络策略禁止 MCP 连接；用户需在设置中放行网络。"
-        : "当前沙箱或本轮操作限制不允许调用 MCP。";
-      return this.settingsGate(turn, ws, owner, label, signal, reason);
+      return /mcp|figma/i.test(contextText)
+        ? this.settingsGate(turn, ws, owner, label, signal, mcpBlockerReason(block))
+        : unavailable();
     }
     if (access.allowed?.length === 0) {
-      return this.settingsGate(turn, ws, owner, label, signal,
-        "当前专家的工具权限未包含 MCP（或专家已停用）；用户需在专家的能力/工具权限中允许 MCP，或为该 Bot 更换专家。");
+      return /mcp|figma/i.test(contextText)
+        ? this.settingsGate(turn, ws, owner, label, signal,
+            "当前专家的工具权限未包含 MCP（或专家已停用）；用户需在专家的能力/工具权限中允许 MCP，或为该 Bot 更换专家。")
+        : unavailable();
     }
+
     const sources = mcpSources(botId, projectPath, live);
-    const visibleServer = sources.servers().length > 0 || sources.shared.tools().some(item =>
+    const configuredServers = sources.servers();
+    const visibleShared = sources.shared.tools().filter(item =>
       (!access.allowed || access.allowed.includes(item.qualifiedId)) &&
       (!access.readOnly || item.annotations?.readOnlyHint === true && item.annotations?.destructiveHint !== true));
-    if (!visibleServer) {
-      return botId ? this.installGate(turn, ws, owner, label, signal, mount) : unavailable();
+    const visibleServer = configuredServers.length > 0 || visibleShared.length > 0;
+    const canGrant = !hasFigmaMcp(configuredServers, visibleShared) && /figma/i.test(contextText);
+
+    if (!visibleServer && !canGrant) return unavailable();
+
+    const grant: McpGrantHandler | undefined = canGrant ? async (target, grantSignal) => {
+      grantSignal.throwIfAborted();
+      if (!live()) return { granted: false, message: "会话或权限已变化，无法申请授权。" };
+      const preset = this.presets[target];
+      const detail = mcpPresetDetail(preset);
+      turn.progress?.();
+      const approved = await this.review(ws, owner, label, preset.summary, detail, grantSignal, "mcp.grant", { service: target });
+      turn.progress?.();
+      if (!approved) return { granted: false, message: "用户未授权配置该服务；如需使用可在 Bot 工具或插件中心手动添加。" };
+      if (!live()) return { granted: false, message: "会话或 Bot 配置已变化，未能保存服务。" };
+      const saved = botId
+        ? (() => {
+            const currentBot = daemonDb.getBot(botId);
+            if (!currentBot?.enabled) return undefined;
+            const record = saveBotMcpServer(currentBot, mcpPresetSaveInput(preset, botId));
+            this.onBotUpdated?.(botId);
+            return record;
+          })()
+        : saveUserMcpServer(mcpPresetSaveInput(preset));
+      if (!saved) return { granted: false, message: "Bot 已停用或不存在，未能保存服务。" };
+      return { granted: true, serverId: saved.id, serverName: saved.name };
+    } : undefined;
+
+    const session = new BotMcpSession({
+      taskId: turn.id, botId: botId ?? "", signal, cwd: projectPath ?? bot?.directory ?? process.cwd(), ...sources,
+      approve: async request => {
+        if (!live()) return false;
+        const { command, summary } = mcpReview(request);
+        turn.progress?.();
+        const result = await this.review(ws, owner, label, summary, command ?? JSON.stringify(request.args, null, 2),
+          request.abortSignal ?? signal);
+        turn.progress?.();
+        return result && live();
+      },
+      record: () => {}, // Chat turns have no task statistics row.
+      emit: event => {
+        turn.progress?.();
+        this.connections.sendTo(ws, { type: "mcp.progress", id: turn.id, label,
+          serverName: event.serverName, toolName: event.toolName, phase: event.phase });
+      }
+    });
+    const tools = session.forNode({ nodeId: turn.id }, access.allowed, live, {
+      fixed: true, readOnly: access.readOnly, grant
+    })?.();
+    if (!tools) {
+      session.close();
+      return unavailable();
     }
-    const mounted = mount();
-    if (!mounted) return unavailable();
-    return { tools: mounted.tools, rule: mcpGuidance(true, ""), close: mounted.close };
+    return {
+      tools,
+      rule: mcpGuidance(visibleServer, contextText, undefined, { canGrant }),
+      close: session.close
+    };
   }
 
   /** Settings and role restrictions can only be lifted by the local user.
    * Expose a tool that surfaces a settings entry instead of only failing. */
-  private settingsGate(turn: Turn, ws: WebSocket, owner: string, label: string, signal: AbortSignal, reason: string): ChatMcpTurn {
+  private settingsGate(turn: Turn, ws: WebSocket, _owner: string, label: string, signal: AbortSignal, reason: string): ChatMcpTurn {
     const request = tool({
       description: "当 MCP 工具因审批策略、沙箱、网络或专家权限不可用时调用：向用户显示当前限制和设置入口。",
       parameters: z.object({}).strict(),
@@ -223,66 +255,7 @@ export class ChatMcp {
     });
     return {
       tools: { request_mcp_access: request },
-      rule: mcpGuidance(false, turn.system + "\n" + turn.request,
-        reason + "可调用 request_mcp_access 向用户显示设置入口；用户调整前不得声称已执行。")
-    };
-  }
-
-  /** No MCP server exists yet. Let the model ask for a fixed Figma preset;
-   * approval saves it and mounts the tools in this same turn. */
-  private installGate(turn: Turn, ws: WebSocket, owner: string, label: string, signal: AbortSignal,
-    mount: () => { tools: Record<string, CoreTool>; close: () => void } | undefined): ChatMcpTurn {
-    const { botId } = turn;
-    let active: { tools: Record<string, CoreTool>; close: () => void } | undefined;
-    const ensure = () => {
-      if (!active) active = mount();
-      return active?.tools;
-    };
-    const request = tool({
-      description: "当本轮任务需要 Figma 设计/画布操作但当前 Bot 尚未配置对应 MCP 时调用，向用户申请授权。" +
-        "target 只能是 figma-remote（可写入画布，首次需浏览器登录）或 figma-desktop（只读本机 Figma 桌面端）。" +
-        "用户同意后服务会自动添加，随后用 bot_mcp_connect 连接。",
-      parameters: z.object({ target: z.enum(["figma-remote", "figma-desktop"]) }).strict(),
-      execute: async ({ target }) => {
-        signal.throwIfAborted();
-        if (!botId || !daemonDb.getBot(botId)?.enabled) return { granted: false, message: "Bot 已停用或配置已变化，无法申请授权。" };
-        const preset = GRANT_PRESETS[target];
-        const detail = "command" in preset ? JSON.stringify([preset.command, ...preset.args]) : preset.url;
-        const approved = await this.review(ws, owner, label, preset.summary, detail, signal, "mcp.grant", { service: target });
-        if (!approved) return { granted: false, message: "用户未授权添加该服务；向用户说明需要时可在 Bot 工具设置中手动添加。" };
-        const bot = daemonDb.getBot(botId);
-        if (!bot) return { granted: false, message: "Bot 已不存在。" };
-        saveBotMcpServer(bot, { botId, name: preset.name, transport: preset.transport,
-          ...("command" in preset ? { command: preset.command, args: [...preset.args] } : { url: preset.url }), enabled: true });
-        const tools = ensure();
-        return tools?.bot_mcp_connect
-          ? { granted: true, message: "已获授权并添加服务。下一步调用 bot_mcp_connect 连接并按返回定义调用工具。" }
-          : { granted: false, message: "服务已保存，但当前仍无法启用 MCP；向用户说明需要检查设置。" };
-      }
-    });
-    const connect = tool({
-      description: "连接已授权的 MCP 服务并加载工具；需先获得用户授权。",
-      parameters: z.object({ serverId: z.string(), query: z.string().max(128).optional(), offset: z.number().int().min(0).optional() }).strict(),
-      execute: async (args, context) => {
-        const entry = ensure()?.bot_mcp_connect?.execute;
-        if (!entry) return { error: "尚未获得 MCP 授权，请先调用 request_mcp_access。" };
-        return entry(args as never, context);
-      }
-    });
-    const call = tool({
-      description: "执行 bot_mcp_connect 返回的当前页工具；需先获得用户授权。",
-      parameters: z.object({ serverId: z.string(), name: z.string(), args: z.record(z.unknown()) }).strict(),
-      execute: async (args, context) => {
-        const entry = ensure()?.bot_mcp_call?.execute;
-        if (!entry) return { error: "尚未获得 MCP 授权，请先调用 request_mcp_access。" };
-        return entry(args as never, context);
-      }
-    });
-    return {
-      tools: { request_mcp_access: request, bot_mcp_connect: connect, bot_mcp_call: call },
-      rule: mcpGuidance(false, turn.system + "\n" + turn.request,
-        "当前 Bot 尚未配置 Figma MCP；如任务需要 Figma 或设计服务，调用 request_mcp_access 申请授权。"),
-      close: () => active?.close()
+      rule: mcpGuidance(false, turn.system + "\n" + turn.request, reason, { canRequestSettings: true })
     };
   }
 }

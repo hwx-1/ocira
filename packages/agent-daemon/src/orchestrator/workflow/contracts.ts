@@ -1,6 +1,6 @@
 import type { ProtectedRun } from "../run-contract.js";
 import type { CoreMessage, CoreTool } from "ai";
-import type { TaskInput, DagFailure, DagExecutionPlan, DagNodeStatus, PlannedDagNode, SystemToolName } from "@myagent/protocol-sdk";
+import type { TaskInput, TurnFollowUp, DagFailure, DagExecutionPlan, DagNodeStatus, PlannedDagNode, SystemToolName } from "@myagent/protocol-sdk";
 import type { ModelConnectionError } from "../../model-pool/model-retry.js";
 import type { ContextSource } from "../../context/sources.js";
 import type { ConversationCollaborators } from "../conversation-collaborators.js";
@@ -81,6 +81,7 @@ export interface DagEngineHooks {
     status: "completed" | "waiting_input" | "failed";
     /** 本轮唯一的用户可见最终答案（干净 Markdown，已剔除内部编排元信息） */
     assistantOutput: string;
+    followUp?: TurnFollowUp;
     sourceNodeId?: string;
     input?: TaskInput;
     toolSummary?: string;

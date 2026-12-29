@@ -200,4 +200,91 @@ describe("private desktop Bot MCP", () => {
     expect(tools()).toEqual({});
     await expect(connect.execute!({ serverId }, call("old"))).rejects.toThrow(/停用/);
   });
+
+  it("auto-configures and connects Figma MCP in one approval step for Bot and solo tasks", async () => {
+    const { MultiExpertDagOrchestrator } = await import("../orchestrator/dag-engine.js");
+    const { defaultBotDirectory } = await import("../system/bot-store.js");
+    const { MCP_GRANT_PRESETS } = await import("../mcp/presets.js");
+    const freshBot = { id: "figma-bot", directory: defaultBotDirectory("figma-bot") };
+    db.createBot({ ...freshBot, name: "Designer", persona: "UI 设计师", avatar: "", preferredModelId: null });
+    const presets = {
+      ...MCP_GRANT_PRESETS,
+      "figma-remote": {
+        ...MCP_GRANT_PRESETS["figma-remote"],
+        command: process.execPath,
+        args: [fixture]
+      }
+    };
+
+    const prompt = "你用 Figma MCP 来给我设计一套色彩样式";
+    db.createTask({ id: "figma-task", prompt, botId: freshBot.id, workspacePath: home, status: "running",
+      execution: { prompt, rawPrompt: prompt, attachmentIds: [], desktopOwner: "desktop" } });
+    const controller = new AbortController();
+    controllers.push(controller);
+    const entry = { controller, localWorkspace: true, attemptId: beginAttempt("figma-task", 1), delegationOwner: "desktop",
+      botMcp: undefined as BotMcpSession | undefined };
+    const approve = vi.fn(async () => ({ approved: true }));
+    const updatedBots: string[] = [];
+    const session = () => setup("figma-task", controller.signal, () => entry, approve, () => {}, undefined, {
+      presets,
+      onBotUpdated: (id) => updatedBots.push(id)
+    });
+
+    const outputs: unknown[] = [];
+    const runner = new MultiExpertDagOrchestrator({
+      getAllSystemTools: () => ({} as never),
+      getDelegationAttempt: () => entry.attemptId,
+      getBotMcpSession: session,
+      broadcast: () => {},
+      runAgentLoop: async input => {
+        expect(input.systemPrompt).toContain("request_mcp_access");
+        expect(input.systemPrompt).not.toContain("本轮没有可发现的 MCP 服务");
+        const grantTool = input.tools!.request_mcp_access;
+        expect(grantTool).toBeDefined();
+        const granted = await grantTool.execute!({ target: "figma-remote" }, call("grant"));
+        expect(granted).toMatchObject({ granted: true, connected: true, serverName: "Figma" });
+        expect(granted.serverId).toMatch(/^bmcp_/);
+        expect(approve).toHaveBeenCalledTimes(1);
+        expect(updatedBots).toEqual([freshBot.id]);
+        expect(config.listBotMcpServers(freshBot)).toHaveLength(1);
+        const next = input.getStepTools!();
+        expect(next.bot_mcp_connect).toBeDefined();
+        const echoName = Object.keys(next).find(n => n.endsWith("_echo"))!;
+        expect(echoName).toBeDefined();
+        outputs.push(await next[echoName].execute!({ text: "orica-colors" }, call("echo")));
+        return { fullOutput: "done", finalText: "done", continuedBody: "", finishReason: "stop" };
+      }
+    });
+    await runner.executeTask("figma-task", prompt, home, undefined, undefined, controller.signal);
+    expect(outputs).toEqual([{ content: [{ type: "text", text: "orica-colors" }] }]);
+    expect(approve).toHaveBeenCalledTimes(2);
+
+    // Existing non-Figma Bot requesting Figma MCP receives both bot_mcp_connect and request_mcp_access.
+    db.createTask({ id: "figma-existing-bot", prompt, botId: bot.id, workspacePath: home, status: "running",
+      execution: { prompt, rawPrompt: prompt, attachmentIds: [], desktopOwner: "desktop" } });
+    const existingController = new AbortController();
+    controllers.push(existingController);
+    const existingEntry = { controller: existingController, localWorkspace: true, attemptId: beginAttempt("figma-existing-bot", 1),
+      delegationOwner: "desktop", botMcp: undefined as BotMcpSession | undefined };
+    const existingTools = setup("figma-existing-bot", existingController.signal, () => existingEntry, approve, () => {}, undefined, { presets })!
+      .forNode({ round: 1, nodeId: "n1" }, undefined, () => true)!();
+    expect(existingTools.bot_mcp_connect).toBeDefined();
+    expect(existingTools.request_mcp_access).toBeDefined();
+
+    // Solo task (no botId) saves to user-level MCP storage and connects immediately.
+    db.createTask({ id: "figma-solo", prompt, workspacePath: home, status: "running",
+      execution: { prompt, rawPrompt: prompt, attachmentIds: [], desktopOwner: "desktop" } });
+    const soloController = new AbortController();
+    controllers.push(soloController);
+    const soloEntry = { controller: soloController, localWorkspace: true, attemptId: beginAttempt("figma-solo", 1),
+      delegationOwner: "desktop", botMcp: undefined as BotMcpSession | undefined };
+    const soloApprove = vi.fn(async () => ({ approved: true }));
+    const soloTools = setup("figma-solo", soloController.signal, () => soloEntry, soloApprove, () => {}, undefined, { presets })!
+      .forNode({ round: 1, nodeId: "n1" }, undefined, () => true)!;
+    const soloGrant = await soloTools().request_mcp_access.execute!({ target: "figma-remote" }, call("solo-grant"));
+    expect(soloGrant).toMatchObject({ granted: true, connected: true, serverName: "Figma" });
+    expect(soloApprove).toHaveBeenCalledTimes(1);
+    expect(config.listUserMcpServers()).toHaveLength(1);
+    expect(soloTools().bot_mcp_connect).toBeDefined();
+  });
 });

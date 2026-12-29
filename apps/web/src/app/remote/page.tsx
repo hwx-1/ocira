@@ -377,6 +377,19 @@ export default function RemotePage() {
     }
   };
 
+  const replyTaskInput = async (taskId: string, inputReply: import("@myagent/protocol-sdk").TaskInputReply) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setError(null);
+    try {
+      await client.request("task.followUp", { taskId, inputReply });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  };
+
   const resolveApproval = async (approvalId: string, approved: boolean, feedback?: string) => {
     const client = clientRef.current;
     if (!client) return;
@@ -440,6 +453,7 @@ export default function RemotePage() {
           }}
           onLoadOlder={() => void loadOlderHistory()}
           onFollowUp={(text) => followUpTask(selectedTask.id, text)}
+          onReplyInput={(inputReply) => replyTaskInput(selectedTask.id, inputReply)}
           onCancel={() => cancelTask(selectedTask.id)}
           onResolveApproval={resolveApproval}
         />

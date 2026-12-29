@@ -5,6 +5,7 @@ import { assessOutcome } from "../assess-outcome.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
 import { nodeFailure, unresolvedNodes } from "../dag-failure.js";
 import { composeFinalAnswer } from "../final-answer.js";
+import { resolveTurnFollowUp } from "../turn-follow-up.js";
 import { checkDelivery } from "./delivery.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import { throwIfAborted } from "./failure-policy.js";
@@ -98,9 +99,20 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
     const notice = await host.hooks.finalizeDocuments?.(taskId, assistantOutput, abortSignal);
     if (notice) assistantOutput = [assistantOutput, notice].filter(Boolean).join("\n\n");
   }
+  const taskRecord = host.services.tasks.getTask(taskId);
+  const interactiveTask = !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId;
+  const followUp = interactiveTask
+    ? resolveTurnFollowUp({
+        status: outcome.status,
+        nodes,
+        sourceNodeId: answer.sourceNodeId,
+        finalAnswer: assistantOutput,
+        intent: run.turn.intent
+      })
+    : undefined;
   throwIfAborted(abortSignal);
   host.hooks.onTurnCompleted?.({
-    taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, sourceNodeId: answer.sourceNodeId,
+    taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, followUp, sourceNodeId: answer.sourceNodeId,
     input: outcome.status === "waiting_input" ? outcome.input : undefined,
     toolSummary: summarizeToolLedger(nodes.flatMap(n => n.toolLedger ?? []))
   });
@@ -119,7 +131,7 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
     });
   }
   if (!host.hooks.deferFinalAnswer) {
-    emitFinalAnswer(host, taskId, round, outcome.status, assistantOutput, answer.sourceNodeId, delegationAttemptId);
+    emitFinalAnswer(host, taskId, round, outcome.status, assistantOutput, answer.sourceNodeId, delegationAttemptId, followUp);
   }
   if (outcome.status === "failed") throw outcome.error;
   if (outcome.status === "waiting_input") return outcome.status;

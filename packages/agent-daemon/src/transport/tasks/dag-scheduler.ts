@@ -62,7 +62,8 @@ export class DagScheduler {
       getBotMcpSession: (taskId, signal, expertId) => botMcpForAttempt(
         taskId, signal, () => this.tasks.state.activeTasks.get(taskId),
         (request, abort) => this.tasks.approvals.requestApproval(request, abort),
-        event => this.host.broadcast({ type: "plugin.tool", ...event }), expertId
+        event => this.host.broadcast({ type: "plugin.tool", ...event }), expertId,
+        { onBotUpdated: (botId) => this.host.broadcast({ type: "bot.updated", botId }) }
       ),
       getDelegationAttempt: (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);
@@ -88,13 +89,19 @@ export class DagScheduler {
       },
       fileAccess: (id, signal) => this.tasks.approvals.fileAccess(daemonDb.getTask(id), signal),
       deferFinalAnswer: true,
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, sourceNodeId, toolSummary, input, signal }) => {
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, followUp, sourceNodeId, toolSummary, input, signal }) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
         active.reported = status;
         if (status === "waiting_input" && input?.round === round) active.input = input;
-        if (assistantOutput.trim() || toolSummary?.trim()) {
-          active.transcript = { content: assistantOutput.trim(), sourceNodeId, publish: true, toolSummary: toolSummary?.trim() || undefined };
+        if (assistantOutput.trim() || toolSummary?.trim() || followUp) {
+          active.transcript = {
+            content: assistantOutput.trim(),
+            ...(followUp && (status === "completed" || status === "failed") ? { followUp, followUpStatus: status } : {}),
+            sourceNodeId,
+            publish: true,
+            toolSummary: toolSummary?.trim() || undefined
+          };
         }
       },
       consumePeerReplies: (taskId, signal) => {

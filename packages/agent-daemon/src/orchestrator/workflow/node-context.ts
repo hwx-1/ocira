@@ -84,7 +84,12 @@ export function buildNodeContext(services: Pick<WorkflowServices, "botPrompt" | 
     ? `${botPersonaPrompt}\n\n【底层能力角色参考（仅工具权限与交付风格参考，优先遵循上述 Bot 身份与职责）】\n${expert.systemPrompt}`
     : compact ? compactRole : expert.systemPrompt)
     + `${swarmGuide}\n\n${describeRoots(workspaceRoot, extraRoots)}`
-    + "\n" + (toolNames.some(name => /^mcp[:_]/.test(name)) ? "" : mcpGuidance(toolNames.includes("bot_mcp_connect"), botPersonaPrompt + node.instruction))
+    + "\n" + (toolNames.some(name => /^mcp[:_]/.test(name)) ? "" : mcpGuidance(
+      toolNames.includes("bot_mcp_connect"),
+      botPersonaPrompt + node.instruction,
+      undefined,
+      { canGrant: toolNames.includes("request_mcp_access") }
+    ))
     + (toolNames.some(name => /^computer[._]/.test(name)) ? "\n" + COMPUTER_GUIDANCE + (compact ? "缺少工具时先用 tools_select({profile:\"computer\"})。" : "") : "")
     + (compact ? "" : "\n调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。")
     + (() => {

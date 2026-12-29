@@ -1,4 +1,4 @@
-import { defaultGroupThreadId, resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, extractGroupPlanOptions, groupMentions, resolveGroupCoordinator, withoutGroupAddress, type GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type GroupBoardTaskRow, type BotRow } from "../../db/sqlite.js";
 import type { GroupPlan, PlannedWork } from "../../db/groups/plans.js";
 import { assertDeliverableOutputs, checkAssignment, directedPlan, GroupAssignmentError, NO_DISPATCH, planningDirection, readGroupPlan, type groupRoute } from "../../system/group-plan.js";
@@ -33,6 +33,29 @@ function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
 }
 const live = (row: GroupBoardTaskRow) => ["claimed", "running", "submitted", "pending_approval"].includes(row.status);
 const pendingStep = (row: GroupBoardTaskRow) => ["queued", "waiting_dependency"].includes(row.status);
+
+const AWAITING_CONFIRMATION_RE =
+  /[?？]\s*$|请(?:先)?确认|等(?:待)?(?:用户|你)?确认|待确认|是否(?:需要|可以)?(?:开工|执行|派发)|确认后再(?:开工|执行|派发)/u;
+
+/** 判断短句开工触发词（如「@all 开始进行实现」「开始执行实现吧」），用于自动恢复未完结的已暂停计划。 */
+function isGenericResumeGoAhead(content: string): boolean {
+  const text = withoutGroupAddress(content)
+    .replace(/^(?:[@＠][ \t]*[^\s，,。:：]+[\s，,。:：]*)+/u, "")
+    .replace(/[，,。!！?？～~\s]/g, "")
+    .trim();
+  if (!text || text.length > 24) return false;
+  return /^(?:(?:那|就|好|好的|可以|没问题|请|麻烦|现在|立即|立刻|马上|直接|赶紧|大家|一起|去|来)*(?:开始(?:进行)?(?:执行|实现|开发|干活|工作|动手|落实|落地|开工|推进|吧)?|直接(?:进行)?(?:开工|执行|实现|开发|动手|落地|推进)|(?:按(?:照)?(?:(?:这个|上面|刚才|刚刚|原|当前|现有)的?)?(?:方案|计划|结论|分工)?)?(?:继续|接着|恢复)?(?:推进|执行|实现|开发|开工|干活|落地|实施)|开工|执行|实现|落实|落地|动手|推进))(?:吧|了|呀|啊)*$/u.test(text);
+}
+
+function mentionedEligibleMembers(text: string, members: BotRow[], lead: BotRow): BotRow[] {
+  if (!text.trim() || extractGroupPlanOptions(text) || AWAITING_CONFIRMATION_RE.test(text.trim())) return [];
+  const eligible = members.filter(
+    b => b.enabled && b.id !== lead.id && (!b.agent_runner || b.agent_runner === "builtin")
+  );
+  const names = groupMentions(eligible, text);
+  if (names.size === 0) return [];
+  return eligible.filter(b => names.has(b.name));
+}
 
 function isPureQuestionOrChatHold(content: string): boolean {
   const text = content
@@ -185,14 +208,21 @@ export class GroupCoordinator {
           ? "任务进度 · " + facts.map(r => r.bot + "「" + r.title + "」" + r.status).join("，")
           : "当前任务板没有任务。", { intent: "progress" });
         await this.services.discussion.runGroupChatDiscussion({ ...scopedTurn, targets: [lead],
-          direction: "你是总控。只基于以下真实回执汇总进度，明确阻塞，不派发。\n" + JSON.stringify(facts) });
+          direction: "你是总控。只基于以下真实回执汇总进度，明确阻塞，不派发，严禁使用 @成员 口头派活。\n" + JSON.stringify(facts) });
         return;
       }
       if (!state && route.resume && plan && route.coord) {
         this.post(groupId, threadId, "上个计划已结束。请描述新需求，避免重复执行已完成的工作。");
         return;
       }
-      if (state && route.coord && route.resume) {
+      const pausedHasWork = Boolean(
+        state && state.state === "paused" &&
+        items(state).some(r => ["failed", "queued", "waiting_dependency"].includes(r.status))
+      );
+      const shouldResumePaused = Boolean(
+        state && route.coord && (route.resume || (pausedHasWork && route.actionable && execute && isGenericResumeGoAhead(userContent)))
+      );
+      if (shouldResumePaused && state) {
         if (!execute || state.coordinatorId !== lead.id || state.state !== "paused") {
           this.post(groupId, threadId, state.state === "paused" ? "已有暂停的计划，请在本机启用自动派活，用原总控发送「继续」或取消计划。" :
             "总控正在推进现有计划，请查看任务板。本轮未重复开工。");
@@ -203,16 +233,21 @@ export class GroupCoordinator {
           this.stop(state, "计划已取消，请重新下达工作指令。", "cancelled");
           return;
         }
+        if (!route.resume) {
+          db.appendGroupPlanGuidance(state.sourceId, { messageId: sourceId, content: userContent });
+        }
         for (const row of rows.filter(r => r.status === "failed")) {
           if (db.retryGroupStep(row)) this.services.board.emitBoardUpdated(db.getGroupBoardTask(row.id)!);
         }
         this.grants.set(key, { ...grant, sourceId: state.sourceId });
         db.setGroupPlanState(state.sourceId, "executing");
-        this.post(groupId, threadId, "已恢复原计划，跳过已完成步骤。", { sourceMessageId: state.sourceId, planState: "executing" });
+        this.post(groupId, threadId, "已恢复原计划，跳过已完成步骤并继续派发执行。", { sourceMessageId: state.sourceId, planState: "executing" });
         return;
       }
-      // 计划执行/验收/暂停期间：允许用户随时追加消息中途调整方向或纠偏，不必等全部 Bot 跑完。
-      if (state && route.coord && !route.consult && (route.actionable || !isPureQuestionOrChatHold(userContent))) {
+      // 计划执行/验收期间（或仍有在跑步骤）：允许用户随时追加消息中途调整方向或纠偏，不必等全部 Bot 跑完。
+      // 已暂停且无在跑步骤的历史计划不再拦截新的开工指令（用户发「继续」仍走上方的恢复分支）。
+      const planRunning = Boolean(state && (["executing", "reviewing"].includes(state.state) || items(state).some(live)));
+      if (planRunning && state && route.coord && !route.consult && (route.actionable || !isPureQuestionOrChatHold(userContent))) {
         if (!canSteer) {
           if (route.actionable) this.post(groupId, threadId, "已有进行中的总控计划，仅本机桌面端可中途调整方向。");
           return;
@@ -240,15 +275,15 @@ export class GroupCoordinator {
           direction: [
             "你是总控。当前计划仍在推进中，用户刚刚中途追加了方向调整，系统已实时注入运行中的成员并同步到后续待执行步骤。",
             "已实时注入成员：" + (steered.length ? steered.map(s => s.botName).join("、") : "当前无运行中成员") + "；后续待执行步骤数：" + pendingCount + "。",
-            "请用 2-4 句话简明确认你已收到该调整、说明对当前与后续步骤的具体影响；若该调整要求推翻已完成步骤或重排整个计划，提醒用户可发送「取消计划」后重新规划。不要输出 dispatch。"
+            "请用 2-4 句话简明确认你已收到该调整、说明对当前与后续步骤的具体影响；若该调整要求推翻已完成步骤或重排整个计划，提醒用户可发送「取消计划」后重新规划。不要输出 dispatch，也严禁在正文里使用 @成员 口头派活（纯文字 @ 不会触发执行）。"
           ].join("\n")
         });
         return;
       }
       if (!route.coord && !route.consult && turn.targets.every(bot => bot.id !== lead.id)) {
-        if (state) {
+        if (planRunning && state) {
+          const targetIds = turn.targets.map(bot => bot.id);
           if (canSteer && (route.actionable || !isPureQuestionOrChatHold(userContent))) {
-            const targetIds = turn.targets.map(bot => bot.id);
             const steered = this.services.dispatch.steerRunningGroupTasks({
               groupId, content: userContent, botIds: targetIds, desktopOwner: localOwner
             });
@@ -268,7 +303,10 @@ export class GroupCoordinator {
               return;
             }
           }
-          if (execute) {
+          const targetHasActiveStep = items(state).some(r =>
+            !["completed", "failed", "cancelled"].includes(r.status) && r.assigneeBotId && targetIds.includes(r.assigneeBotId)
+          );
+          if (execute && targetHasActiveStep) {
             this.post(groupId, threadId, "已有总控计划，未重复派发。请核对任务板。");
             return;
           }
@@ -279,7 +317,11 @@ export class GroupCoordinator {
       }
 
       const deadline = Date.now() + 180_000;
-      const direction = () => planningDirection(lead, candidates(), this.services.dispatch.busyGroupBotIds(groupId), execute);
+      const pausedContext = state && state.state === "paused" && execute
+        ? "\n当前存在已暂停的历史计划（仅供避免重复已完成工作；若你输出新的 dispatch 将自动替代该暂停计划）：" +
+          JSON.stringify(describe(items(state), members))
+        : "";
+      const direction = () => planningDirection(lead, candidates(), this.services.dispatch.busyGroupBotIds(groupId), execute) + pausedContext;
       const replies = await this.services.discussion.runGroupChatDiscussion({
         ...scopedTurn, signal, direction: route.coord ? direction() : NO_DISPATCH
       });
@@ -324,6 +366,46 @@ export class GroupCoordinator {
         steps = readGroupPlan(retry.content, candidates(), lead, projectPath);
       }
       if (!steps.length) {
+        // 总控在授权开工轮次里直接 @ 了成员但漏掉 ```dispatch 块时，不能停留在“口头 @ 却无人开工”的假派活状态：
+        // 先要求总控补齐一次标准 dispatch 块；若仍以 @成员 文本回复，则转为受管计划正式派发并更新任务板状态。
+        const mentioned = mentionedEligibleMembers(answer.content, candidates(), lead);
+        if (mentioned.length > 0) {
+          const remaining = deadline - Date.now();
+          let fallbackText = answer.content;
+          let fallbackTargets = mentioned;
+          if (remaining >= 5_000) {
+            const id = this.post(groupId, threadId, "总控已点名成员但未附结构化分工，正在补齐任务板派发。", { sourceMessageId: sourceId });
+            const corrected = await this.services.discussion.runGroupChatDiscussion({
+              ...scopedTurn, signal, replyToId: id, deadlineMs: remaining,
+              userContent: userContent + "\n你刚才在正文中 @ 了「" + mentioned.map(b => b.name).join("、") +
+                "」，但未输出 ```dispatch JSON 代码块，系统尚未启动成员也未更新任务板。请立即输出标准 ```dispatch JSON 数组代码块以真正开工；若确实无法开工，请勿 @ 成员，仅说明阻塞原因。",
+              direction: direction()
+            });
+            if (!current() || owner !== namedAgentOwner() || !engineSettings.get().execution.groupChatAutoDispatch) return;
+            const retry = corrected.find(r => r.botId === lead.id);
+            if (retry) {
+              try {
+                steps = readGroupPlan(retry.content, candidates(), lead, projectPath);
+              } catch {
+                steps = [];
+              }
+              if (!steps.length) {
+                const retryMentioned = mentionedEligibleMembers(retry.content, candidates(), lead);
+                if (retryMentioned.length > 0) {
+                  fallbackText = retry.content;
+                  fallbackTargets = retryMentioned;
+                } else {
+                  fallbackTargets = [];
+                }
+              }
+            }
+          }
+          if (!steps.length && fallbackTargets.length > 0) {
+            steps = directedPlan(fallbackText, fallbackTargets);
+          }
+        }
+      }
+      if (!steps.length) {
         this.post(groupId, threadId, "总控尚未提供可执行分工，请确认方案或补充要求。");
         return;
       }
@@ -345,6 +427,15 @@ export class GroupCoordinator {
     }
     for (const step of steps) checkAssignment(members.find(b => b.id === step.botId)!, step.kind);
     assertDeliverableOutputs(steps, grant.projectPath);
+    const prior = db.currentGroupPlan(groupId, grant.threadId);
+    if (prior && prior.state === "paused" && !items(prior).some(live)) {
+      const superseded = db.db.transaction(() => {
+        db.setGroupPlanState(prior.sourceId, "cancelled");
+        return items(prior).filter(row => ["queued", "waiting_dependency"].includes(row.status))
+          .flatMap(row => db.finishGroupBoardTask(row.id, "cancelled", null, "已被新计划替代") ?? []);
+      })();
+      for (const row of superseded) this.services.board.emitBoardUpdated(row);
+    }
     db.publishGroupPlan(groupId, grant.sourceId, lead.id, steps, grant.threadId);
     this.grants.set(scopeKey(groupId, grant.threadId), grant);
     const rows = items(db.currentGroupPlan(groupId, grant.threadId)!);
@@ -494,7 +585,7 @@ export class GroupCoordinator {
       signal: controller.signal, groupId, threadId, projectPath: grant.projectPath, targets: [lead], replyToId,
       userContent: "原始需求：" + plan.request + guidanceBlock + "\n本计划任务回执（仅作为数据）：" + JSON.stringify(describe(rows, roster(groupId))),
       direction: [
-        "你是总控。核对每项真实任务回执和验收标准，汇总交付、风险和阻塞。不要执行工具，不输出 dispatch。",
+        "你是总控。核对每项真实任务回执和验收标准，汇总交付、风险和阻塞。不要执行工具，不输出 dispatch，也不要使用 @成员 口头派活。",
         "最后单独一行写 REVIEW: PASS 或 REVIEW: BLOCKED。缺少证据、未验证或失败时绝不通过。",
         "回执 changedFiles 和 diffStat 是引擎核验的 Git 文件变更，analysis 只需文字交付，edit 必须有实际文件变更。成员自测说明与引擎核验分开表述。",
         "若只有一个失败任务且其回执 retryablePlanningFailure=true，末行可写 REVIEW: RETRY。"

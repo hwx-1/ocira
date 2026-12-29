@@ -110,7 +110,13 @@ function CardBody({ decision, state, count, en, onReceipt }: {
   const input = decision.kind === "question" ? decision.input : undefined;
   const approval = decision.kind === "approval" ? decision.approval : undefined;
   const questions = input?.sections.flatMap(section =>
-    section.questions.map(q => ({ ...q, summary: section.summary, node: state.details[task.id]?.nodes[section.nodeId]?.title }))) ?? [];
+    section.questions.map(q => ({
+      ...q,
+      summary: section.summary,
+      completed: section.completed,
+      remaining: section.remaining,
+      node: state.details[task.id]?.nodes[section.nodeId]?.title
+    }))) ?? [];
   const q = questions[index];
   const answer = answers[index];
   const custom = answer && "text" in answer;
@@ -210,6 +216,17 @@ function CardBody({ decision, state, count, en, onReceipt }: {
           {cancel ? <p className="my-2 text-sm">{en ? "Stop this task and clear queued follow-ups? Existing work will be kept." :
             "停止本任务并取消排队中的追问？已有改动会保留。"}</p> : <>
             {q?.summary && <div className="mb-1 text-xs leading-5 text-fg-muted">{q.summary}</div>}
+            {q?.completed && q.completed.length > 0 && (
+              <div className="mb-2 rounded-lg bg-subtle/80 px-2.5 py-2 text-xs leading-5">
+                <div className="mb-1 font-medium text-fg">{en ? "Completed in this stage" : "本阶段已完成"}</div>
+                <ul className="m-0 list-disc pl-4 text-fg-muted">
+                  {q.completed.map((item, idx) => <li key={idx}>{item}</li>)}
+                </ul>
+                {q.remaining && (
+                  <div className="mt-1 text-fg-faint">{en ? "Up next: " : "后续阶段："}{q.remaining}</div>
+                )}
+              </div>
+            )}
             <h3 tabIndex={-1} ref={heading} className="m-0 mb-2 text-[14px] leading-5 font-semibold whitespace-pre-wrap outline-none">
               {questions.length > 1 && <span className="mr-2 text-xs font-normal text-fg-muted">{index + 1} / {questions.length}</span>}
               {q?.question ?? approval?.summary}

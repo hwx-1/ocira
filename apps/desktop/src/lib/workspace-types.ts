@@ -4,7 +4,7 @@ export type { FinalAnswerView } from "./task-answer";
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
  */
-import { FileDeliverySchema, TaskInputSchema, type FileDelivery, type TaskInput } from "@myagent/protocol-sdk";
+import { FileDeliverySchema, TaskInputSchema, TurnFollowUpSchema, type FileDelivery, type TaskInput, type TurnFollowUp } from "@myagent/protocol-sdk";
 import { mergeComputerAction } from "./computer-preview";
 import type { AttachmentDisplay } from "./document-attachments";
 import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
@@ -243,6 +243,11 @@ export function getFinalAnswer(detail: TaskDetail | undefined, round: number): s
   return entry.text.replace(VERIFY_MARKER_RE, "").trim();
 }
 
+/** 读取某一轮由 daemon 下发的阶段完成摘要与下一步问题提示。 */
+export function getTurnFollowUp(detail: TaskDetail | undefined, round: number): TurnFollowUp | undefined {
+  return detail?.roundFollowUps?.[round];
+}
+
 export type TurnEndStatus = Exclude<TaskSummary["status"], "running" | "queued">;
 
 export function turnEndStatus(value: unknown): TurnEndStatus {
@@ -390,6 +395,8 @@ export interface TaskDetail {
   computerRound?: number;
   /** 按对话轮次存一份最终答案（daemon 的 task.final_answer / task.finished.finalAnswer） */
   finalAnswers?: Record<number, FinalAnswerView>;
+  /** 按对话轮次存阶段完成摘要与上下文下一步提示（daemon 的 followUp 字段） */
+  roundFollowUps?: Record<number, TurnFollowUp>;
 }
 
 export function emptyDetail(loaded = false): TaskDetail {
@@ -421,17 +428,23 @@ function currentRound(detail: TaskDetail): number {
   return round;
 }
 
-/** 某一轮被编辑 / 撤回覆盖后，丢弃该轮及之后的最终答案（旧答案已不对应当前时间线） */
-function dropAnswersFrom(
-  answers: Record<number, FinalAnswerView> | undefined,
+/** 某一轮被编辑 / 撤回覆盖后，丢弃该轮及之后的按轮缓存（旧答案 / 下一步提示已不对应当前时间线） */
+function dropFromRound<T>(
+  map: Record<number, T> | undefined,
   round: unknown
-): Record<number, FinalAnswerView> | undefined {
-  if (!answers) return answers;
+): Record<number, T> | undefined {
+  if (!map) return map;
   const from = typeof round === "number" && round > 0 ? round : 1;
-  const kept = Object.entries(answers).filter(([key]) => Number(key) < from);
-  if (kept.length === Object.keys(answers).length) return answers;
+  const kept = Object.entries(map).filter(([key]) => Number(key) < from);
+  if (kept.length === Object.keys(map).length) return map;
   if (kept.length === 0) return undefined;
-  return Object.fromEntries(kept) as Record<number, FinalAnswerView>;
+  return Object.fromEntries(kept) as Record<number, T>;
+}
+
+function parseTurnFollowUp(raw: unknown): TurnFollowUp | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const parsed = TurnFollowUpSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** 记录一条临时 Agent 协调动作；同一任务/Agent 的同一动作只保留一次（重放与实时共用）。 */
@@ -917,7 +930,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "task.turn_edited":
       next.input = undefined;
       next.activeAttemptId = undefined;
-      next.finalAnswers = dropAnswersFrom(next.finalAnswers, ev.round);
+      next.finalAnswers = dropFromRound(next.finalAnswers, ev.round);
+      next.roundFollowUps = dropFromRound(next.roundFollowUps, ev.round);
       break;
     case "task.final_answer": {
       if (next.finished) break;
@@ -925,11 +939,15 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       if (round < currentRound(next)) break;
       const proposed = proposeRoundAnswer(next.finalAnswers?.[round], round, ev);
       if (proposed) next.finalAnswers = { ...next.finalAnswers, [round]: proposed };
+      const followUp = parseTurnFollowUp(ev.followUp);
+      if (followUp) next.roundFollowUps = { ...next.roundFollowUps, [round]: followUp };
       break;
     }
     case "task.round_settled": {
       const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
       next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, turnEndStatus(ev.status), ev.finalAnswer, attemptId);
+      const followUp = parseTurnFollowUp(ev.followUp);
+      if (followUp) next.roundFollowUps = { ...next.roundFollowUps, [round]: followUp };
       next.activeAttemptId = undefined;
       break;
     }
@@ -1040,6 +1058,13 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         }
       } else {
         next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, status, ev.finalAnswer, attemptId);
+      }
+      const terminalFollowUp = parseTurnFollowUp(ev.followUp);
+      if (terminalFollowUp && (status === "completed" || status === "failed")) {
+        next.roundFollowUps = { ...next.roundFollowUps, [round]: terminalFollowUp };
+      } else if (status !== "completed" && next.roundFollowUps?.[round]) {
+        next.roundFollowUps = { ...next.roundFollowUps };
+        delete next.roundFollowUps[round];
       }
       // Older recordings may have a terminal event without individual expiry events.
       next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired

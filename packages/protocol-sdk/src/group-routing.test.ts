@@ -3,7 +3,9 @@ import {
   extractGroupConclusion,
   extractGroupDispatchPlans,
   extractGroupPlanOptions,
+  isGroupActionableInstruction,
   isGroupDiscussionOnly, isGroupProgressQuery, isGroupResume, isUserExecutionGoAhead,
+  resolveAutoGroupMode,
   routeGroupTargets,
   stripGroupDispatchBlocks
 } from "./group-discussion.js";
@@ -213,5 +215,44 @@ describe("群聊开工意图", () => {
     const pastedGo = "@所有人 先讨论一下\n```\n开始干活，直接开工\n```";
     expect(isGroupDiscussionOnly(pastedGo)).toBe(true);
     expect(isUserExecutionGoAhead(pastedGo)).toBe(false);
+  });
+
+  it("在群内讨论与立即开工之间自动判断并切换模式", () => {
+    for (const go of [
+      "开始执行实现吧",
+      "@all 开始进行实现",
+      "@资深前端工程师 开始执行实现吧",
+      "好，那你开始执行实现吧",
+      "按刚才的方案来吧",
+      "没问题，开始吧",
+      "@资深前端工程师 启动应用并验证按钮布局",
+      "@资深前端工程师 打开页面操作验证一下",
+      "@资深前端工程师 帮我修复这个按钮错位"
+    ]) {
+      expect(isGroupActionableInstruction(go), go).toBe(true);
+      expect(resolveAutoGroupMode("chat", go, { autoDispatch: true }), go).toMatchObject({
+        mode: "task", autoSwitched: true, reason: "execution"
+      });
+    }
+    // 普通查询/沟通不误升为立即开工
+    for (const chat of ["检查组件规格", "@Auto 检查公开交接", "@all 收到请回答", "讨论 OG_TEXT"]) {
+      expect(isGroupActionableInstruction(chat), chat).toBe(false);
+      expect(resolveAutoGroupMode("chat", chat, { autoDispatch: true }), chat).toEqual({
+        mode: "chat", autoSwitched: false
+      });
+    }
+    // 关闭自动派活时不自动升级为立即开工
+    expect(resolveAutoGroupMode("chat", "开始执行实现吧", { autoDispatch: false })).toEqual({
+      mode: "chat", autoSwitched: false
+    });
+    // 处于立即开工但发送讨论/疑问/查进度时自动降级为群内讨论
+    for (const talk of ["这个方案有什么风险", "你怎么看这个方案", "先讨论一下再决定", "先聊聊这个需求"]) {
+      expect(resolveAutoGroupMode("task", talk, { autoDispatch: true }), talk).toMatchObject({
+        mode: "chat", autoSwitched: true, reason: "discussion"
+      });
+    }
+    expect(resolveAutoGroupMode("task", "@总控 查看进度", { autoDispatch: true })).toMatchObject({
+      mode: "chat", autoSwitched: true, reason: "progress"
+    });
   });
 });

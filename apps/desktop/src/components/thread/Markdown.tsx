@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { stripTurnFollowUpBlock } from "@myagent/protocol-sdk";
 import { Check, Copy } from "lucide-react";
 import { openSmartUrl } from "../../lib/browser";
 import { highlightCode, SYNTAX_TOKEN_CLASS, type SyntaxToken } from "../../lib/code-highlight";
@@ -566,10 +567,11 @@ interface MarkdownProps {
 }
 
 function MarkdownView({ text, className = "", trailing, streaming = false }: MarkdownProps) {
+  const visibleText = useMemo(() => stripTurnFollowUpBlock(text, streaming), [text, streaming]);
   const last = useRef<StreamMarkdown | null>(null);
-  const frame = useMemo(() => streaming ? streamMarkdown(text, last.current) : null, [text, streaming]);
+  const frame = useMemo(() => streaming ? streamMarkdown(visibleText, last.current) : null, [visibleText, streaming]);
   useLayoutEffect(() => { last.current = frame; }, [frame]);
-  const content = useMemo(() => frame?.content ?? renderBlocks(parseBlocks(text), "md"), [frame, text]);
+  const content = useMemo(() => frame?.content ?? renderBlocks(parseBlocks(visibleText), "md"), [frame, visibleText]);
   return (
     <div className={`flex min-w-0 flex-col gap-2.5 break-words ${className}`}>
       {content}

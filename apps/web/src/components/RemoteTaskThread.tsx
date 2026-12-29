@@ -4,24 +4,32 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeft,
+  ArrowRight,
   Brain,
   Check,
   ChevronDown,
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  CircleHelp,
   CircleSlash,
+  Compass,
   FileImage,
   GitBranch,
+  Lightbulb,
   Loader2,
   ListChecks,
+  PauseCircle,
+  PencilLine,
   RotateCw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Terminal
 } from "lucide-react";
+import type { TaskInputReply } from "@myagent/protocol-sdk";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { Button } from "@/components/ui/button";
 import type { PendingApproval, RemoteTask } from "@/lib/remote-client";
@@ -30,13 +38,17 @@ import {
   extractTurnResult,
   getFinalAnswer,
   getNodeResultText,
+  getTurnFollowUp,
   groupTimelineTurns,
   isSystemNodeId,
   isTurnFinished,
   normalizeTurnStatus,
   type TaskTimelineState,
   type TimelineItem,
+  type TimelineNextStep,
   type TimelineNode,
+  type TimelineTaskInput,
+  type TimelineTurnFollowUp,
   type TimelineTurnGroup
 } from "@/lib/remote-task-timeline";
 
@@ -53,6 +65,7 @@ interface RemoteTaskThreadProps {
   onRefresh: () => void;
   onLoadOlder: () => void;
   onFollowUp: (prompt: string) => Promise<void>;
+  onReplyInput?: (inputReply: TaskInputReply) => Promise<void>;
   onCancel: () => Promise<void>;
   onResolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
 }
@@ -108,6 +121,7 @@ export function RemoteTaskThread({
   onRefresh,
   onLoadOlder,
   onFollowUp,
+  onReplyInput,
   onCancel,
   onResolveApproval
 }: RemoteTaskThreadProps) {
@@ -131,6 +145,34 @@ export function RemoteTaskThread({
     () => groupTimelineTurns(task.prompt, timeline.items),
     [task.prompt, timeline.items]
   );
+  const latestTurn = turns[turns.length - 1];
+  const latestFollowUp = latestTurn ? getTurnFollowUp(timeline, latestTurn.round) : undefined;
+  const composerPlaceholder = isActive
+    ? "执行中追加：本轮结束后排队续跑…"
+    : latestFollowUp?.nextSteps[0]?.prompt
+      ? `建议下一步：${latestFollowUp.nextSteps[0].label}`
+      : "继续对话或给电脑下发新指令…";
+
+  const handleQuickFollowUp = async (nextPrompt: string) => {
+    const text = nextPrompt.trim();
+    if (!text || sending || !peerOnline) return;
+    setSending(true);
+    try {
+      await onFollowUp(text);
+      pinnedRef.current = true;
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleFillFollowUp = (nextPrompt: string) => {
+    setPrompt(nextPrompt);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      el?.focus();
+      if (el) el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -287,9 +329,13 @@ export function RemoteTaskThread({
                 taskStatus={task.status}
                 timeline={timeline}
                 pendingById={pendingById}
-                busy={busy}
+                peerOnline={peerOnline}
+                busy={busy || sending}
                 taskTerminal={!isActive}
                 onResolveApproval={onResolveApproval}
+                onSendFollowUp={handleQuickFollowUp}
+                onFillFollowUp={handleFillFollowUp}
+                onReplyInput={onReplyInput}
               />
             ))}
           </div>
@@ -328,7 +374,7 @@ export function RemoteTaskThread({
             }}
             rows={1}
             disabled={!peerOnline || sending}
-            placeholder={isActive ? "执行中追加：本轮结束后排队续跑…" : "继续对话或给电脑下发新指令…"}
+            placeholder={composerPlaceholder}
             className="max-h-36 min-h-[24px] flex-1 resize-none bg-transparent text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
           <Button
@@ -352,18 +398,26 @@ function TurnSection({
   taskStatus,
   timeline,
   pendingById,
+  peerOnline,
   busy,
   taskTerminal,
-  onResolveApproval
+  onResolveApproval,
+  onSendFollowUp,
+  onFillFollowUp,
+  onReplyInput
 }: {
   turn: TimelineTurnGroup;
   isLastTurn: boolean;
   taskStatus: string;
   timeline: TaskTimelineState;
   pendingById: Map<string, PendingApproval>;
+  peerOnline: boolean;
   busy: boolean;
   taskTerminal: boolean;
   onResolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
+  onSendFollowUp: (prompt: string) => Promise<void>;
+  onFillFollowUp: (prompt: string) => void;
+  onReplyInput?: (inputReply: TaskInputReply) => Promise<void>;
 }) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
 
@@ -503,6 +557,18 @@ function TurnSection({
   }, [workNodes.length, allPhases.length, activeThinking, processItems, allNodes]);
 
   const showProcess = isRunning || hasSubstantiveProcess || (!timeline.loaded && isLastTurn);
+  const turnFollowUp = useMemo(() => getTurnFollowUp(timeline, turn.round), [timeline, turn.round]);
+  const activeInput = isLastTurn && rawStatus === "waiting_input" && timeline.input?.round === turn.round
+    ? timeline.input
+    : undefined;
+  const showFollowUpCard = Boolean(
+    isFinished &&
+    turnFollowUp &&
+    rawStatus !== "waiting_input" &&
+    rawStatus !== "cancelled" &&
+    rawStatus !== "interrupted" &&
+    !(isLastTurn && (pendingItems.length > 0 || activeInput))
+  );
 
   return (
     <section className="flex flex-col gap-3">
@@ -633,7 +699,13 @@ function TurnSection({
         <div className="break-words text-xs tabular-nums text-muted-foreground">{finishItem.receiptSummary}</div>
       )}
 
-      {turnStatus === "waiting_input" ? (
+      {activeInput && onReplyInput ? (
+        <RemoteInputCard
+          input={activeInput}
+          disabled={!peerOnline || busy}
+          onSubmit={onReplyInput}
+        />
+      ) : turnStatus === "waiting_input" ? (
         <div className="text-center text-xs text-muted-foreground">{isLastTurn ? "等待你的回答" : "已提出问题"}</div>
       ) : finishItem && (!finalResult || finishItem.status !== "completed") && (
         <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
@@ -654,6 +726,18 @@ function TurnSection({
                   : "任务执行失败，请展开过程查看详情"}
           </span>
         </div>
+      )}
+
+      {/* 阶段完成摘要与上下文下一步提示（Codex 风格） */}
+      {showFollowUpCard && turnFollowUp && (
+        <RemoteStageFollowUpCard
+          followUp={turnFollowUp}
+          turnStatus={turnStatus}
+          interactive={isLastTurn}
+          disabled={!peerOnline || busy}
+          onSend={onSendFollowUp}
+          onFill={onFillFollowUp}
+        />
       )}
 
       {/* 排队中的追问 */}
@@ -915,5 +999,287 @@ function WebNodeCard({ node }: { node: TimelineNode }) {
         </div>
       )}
     </div>
+  );
+}
+
+function RemoteStepIcon({ kind, sending }: { kind?: TimelineNextStep["kind"]; sending: boolean }) {
+  if (sending) return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />;
+  switch (kind) {
+    case "verify":
+      return <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
+    case "question":
+      return <CircleHelp className="h-3.5 w-3.5 shrink-0 text-amber-600" />;
+    case "explore":
+      return <Compass className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />;
+    default:
+      return <ArrowRight className="h-3.5 w-3.5 shrink-0 text-primary" />;
+  }
+}
+
+function RemoteStageFollowUpCard({
+  followUp,
+  turnStatus,
+  interactive,
+  disabled,
+  onSend,
+  onFill
+}: {
+  followUp: TimelineTurnFollowUp;
+  turnStatus: string;
+  interactive: boolean;
+  disabled: boolean;
+  onSend: (prompt: string) => Promise<void>;
+  onFill: (prompt: string) => void;
+}) {
+  const [sendingIdx, setSendingIdx] = useState<number | null>(null);
+  const { stage, question, nextSteps } = followUp;
+  const showStage = Boolean(stage && (interactive || stage.paused || stage.completed.length > 0));
+  const showSteps = interactive && nextSteps.length > 0;
+  if (!showStage && !showSteps) return null;
+
+  const handleClick = async (step: TimelineNextStep, idx: number) => {
+    if (disabled || sendingIdx !== null) return;
+    setSendingIdx(idx);
+    try {
+      await onSend(step.prompt);
+    } finally {
+      setSendingIdx(null);
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-2.5 rounded-2xl border border-border bg-surface/75 px-3.5 py-3">
+      {showStage && stage && (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {stage.paused ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                <PauseCircle className="h-3 w-3" />
+                阶段完成 · 待确认下一步
+              </span>
+            ) : turnStatus === "failed" ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
+                当前阶段受阻
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                <CircleCheck className="h-3 w-3" />
+                阶段已完成
+              </span>
+            )}
+            <span className="min-w-0 truncate font-medium text-foreground">{stage.title}</span>
+          </div>
+          {stage.completed.length > 0 && (
+            <ul className="m-0 flex list-none flex-col gap-1 p-0">
+              {stage.completed.map((item, idx) => (
+                <li key={idx} className="flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
+                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  <span className="min-w-0 break-words">{item}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {stage.remaining && (
+            <div className="text-xs text-muted-foreground">
+              <span className="font-medium text-foreground/80">后续阶段：</span>
+              {stage.remaining}
+            </div>
+          )}
+        </div>
+      )}
+
+      {showSteps && (
+        <div className={showStage ? "flex flex-col gap-1.5 border-t border-border/70 pt-2.5" : "flex flex-col gap-1.5"}>
+          <div className="text-xs font-medium text-muted-foreground">
+            {question || "接下来希望怎么推进？"}
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {nextSteps.map((step, idx) => {
+              const rowDisabled = disabled || sendingIdx !== null;
+              const subtitle = step.hint || (step.prompt !== step.label && step.prompt.length <= 100 ? step.prompt : undefined);
+              return (
+                <div
+                  key={`${step.label}_${idx}`}
+                  className="flex min-w-0 items-center gap-1 rounded-xl border border-border/70 bg-background/90 transition-colors hover:border-border hover:bg-background"
+                >
+                  <button
+                    type="button"
+                    disabled={rowDisabled}
+                    onClick={() => void handleClick(step, idx)}
+                    title={step.prompt}
+                    className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2 text-left disabled:opacity-50"
+                  >
+                    <span className="mt-0.5">
+                      <RemoteStepIcon kind={step.kind} sending={sendingIdx === idx} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-xs font-medium text-foreground">{step.label}</span>
+                      {subtitle && (
+                        <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{subtitle}</span>
+                      )}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={rowDisabled}
+                    onClick={() => onFill(step.prompt)}
+                    title="填入输入框编辑"
+                    aria-label={`填入输入框编辑：${step.label}`}
+                    className="mr-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface hover:text-foreground disabled:opacity-40"
+                  >
+                    <PencilLine className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RemoteInputCard({
+  input,
+  disabled,
+  onSubmit
+}: {
+  input: TimelineTaskInput;
+  disabled: boolean;
+  onSubmit: (reply: TaskInputReply) => Promise<void>;
+}) {
+  const questions = useMemo(
+    () =>
+      input.sections.flatMap((section) =>
+        section.questions.map((q) => ({
+          ...q,
+          summary: section.summary,
+          completed: section.completed,
+          remaining: section.remaining
+        }))
+      ),
+    [input]
+  );
+  const [answers, setAnswers] = useState<Record<number, { choice?: number; text?: string }>>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  const allAnswered =
+    questions.length > 0 &&
+    questions.every((q, idx) => {
+      const ans = answers[idx];
+      if (!ans) return false;
+      if (typeof ans.choice === "number" && q.options?.[ans.choice]) return true;
+      return Boolean(ans.text?.trim());
+    });
+
+  const handleSend = async () => {
+    if (!allAnswered || disabled || submitting) return;
+    setSubmitting(true);
+    try {
+      const payload: TaskInputReply = {
+        requestId: input.requestId,
+        round: input.round,
+        answers: questions.map((_, idx) => {
+          const ans = answers[idx]!;
+          if (typeof ans.choice === "number") return { choice: ans.choice };
+          return { text: ans.text!.trim() };
+        })
+      };
+      await onSubmit(payload);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-3 rounded-2xl border border-primary/30 bg-surface p-3.5">
+      <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+        <CircleHelp className="h-4 w-4 text-primary" />
+        <span>需要你确认下一步</span>
+      </div>
+      {questions.map((q, qIdx) => {
+        const current = answers[qIdx];
+        const useCustom = !q.options?.length || (current !== undefined && current.choice === undefined);
+        return (
+          <div key={qIdx} className="flex flex-col gap-2">
+            {q.summary && <div className="text-xs leading-relaxed text-muted-foreground">{q.summary}</div>}
+            {q.completed && q.completed.length > 0 && (
+              <div className="rounded-lg bg-background/80 px-2.5 py-2 text-xs">
+                <div className="mb-1 font-medium text-foreground">本阶段已完成</div>
+                <ul className="m-0 list-disc pl-4 text-muted-foreground">
+                  {q.completed.map((item, i) => <li key={i}>{item}</li>)}
+                </ul>
+                {q.remaining && <div className="mt-1 text-muted-foreground">后续阶段：{q.remaining}</div>}
+              </div>
+            )}
+            <div className="text-xs font-medium leading-relaxed text-foreground">
+              {questions.length > 1 ? `${qIdx + 1}/${questions.length} · ` : ""}{q.question}
+            </div>
+            {q.recommendation && (
+              <div className="flex items-start gap-1.5 text-xs text-muted-foreground">
+                <Lightbulb className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>建议：{q.recommendation}</span>
+              </div>
+            )}
+            {q.options && q.options.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                {q.options.map((opt, optIdx) => {
+                  const selected = current?.choice === optIdx;
+                  return (
+                    <button
+                      key={optIdx}
+                      type="button"
+                      disabled={disabled || submitting}
+                      onClick={() => setAnswers((prev) => ({ ...prev, [qIdx]: { choice: optIdx } }))}
+                      className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
+                        selected
+                          ? "border-primary bg-primary/10 font-medium text-foreground"
+                          : "border-border bg-background hover:bg-surface"
+                      }`}
+                    >
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-current text-[10px]">
+                        {selected ? <Check className="h-2.5 w-2.5" /> : optIdx + 1}
+                      </span>
+                      <span className="min-w-0 flex-1 whitespace-pre-wrap">{opt}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={disabled || submitting}
+                  onClick={() => setAnswers((prev) => ({ ...prev, [qIdx]: { text: prev[qIdx]?.text ?? "" } }))}
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
+                    useCustom
+                      ? "border-primary bg-primary/10 font-medium text-foreground"
+                      : "border-border bg-background hover:bg-surface"
+                  }`}
+                >
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-current text-[10px]">
+                    {q.options.length + 1}
+                  </span>
+                  <span>其他回答</span>
+                </button>
+              </div>
+            )}
+            {useCustom && (
+              <textarea
+                rows={2}
+                disabled={disabled || submitting}
+                value={current?.text ?? ""}
+                onChange={(e) => setAnswers((prev) => ({ ...prev, [qIdx]: { text: e.target.value } }))}
+                placeholder="输入你的回答…"
+                className="w-full resize-none rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              />
+            )}
+          </div>
+        );
+      })}
+      <div className="flex justify-end">
+        <Button size="sm" disabled={!allAnswered || disabled || submitting} onClick={() => void handleSend()}>
+          {submitting ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+          提交回答并继续
+        </Button>
+      </div>
+    </section>
   );
 }

@@ -1,3 +1,5 @@
+import { extractTurnFollowUpBlock } from "@myagent/protocol-sdk";
+
 /**
  * 面向用户的「最终答案」（对齐 Codex 呈现规范）。
  *
@@ -185,7 +187,7 @@ function stripBannerPrefixes(line: string): BannerPrefixStrip {
  */
 export function sanitizeFinalAnswer(raw: string | undefined | null): string {
   if (!raw) return "";
-  const source = String(raw).replace(/\r\n?/gu, "\n");
+  const source = extractTurnFollowUpBlock(String(raw)).text.replace(/\r\n?/gu, "\n");
   const kept: string[] = [];
   let fenced = false;
   let droppedPrev = false;

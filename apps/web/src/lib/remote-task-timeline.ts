@@ -89,10 +89,53 @@ export interface TimelineFinalAnswer {
   sourceNodeId?: string;
 }
 
+export interface TimelineNextStep {
+  label: string;
+  prompt: string;
+  kind?: "continue" | "question" | "verify" | "explore";
+  hint?: string;
+}
+
+export interface TimelineStageProgress {
+  title: string;
+  completed: string[];
+  remaining?: string;
+  paused?: boolean;
+}
+
+export interface TimelineTurnFollowUp {
+  stage?: TimelineStageProgress;
+  question?: string;
+  nextSteps: TimelineNextStep[];
+}
+
+export interface TimelineTaskInputQuestion {
+  id?: string;
+  question: string;
+  recommendation?: string;
+  options?: string[];
+}
+
+export interface TimelineTaskInputSection {
+  nodeId: string;
+  summary?: string;
+  completed?: string[];
+  remaining?: string;
+  questions: TimelineTaskInputQuestion[];
+}
+
+export interface TimelineTaskInput {
+  requestId: string;
+  round: number;
+  sections: TimelineTaskInputSection[];
+}
+
 export interface TaskTimelineState {
   items: TimelineItem[];
   nodes: Record<string, TimelineNode>;
   finalAnswers?: Record<number, TimelineFinalAnswer>;
+  followUps?: Record<number, TimelineTurnFollowUp>;
+  input?: TimelineTaskInput;
   lastSeq: number;
   loaded: boolean;
   finished?: string;
@@ -127,6 +170,7 @@ const HANDLED_TYPES = new Set([
   "job.started",
   "job.finished",
   "task.final_answer",
+  "task.round_settled",
   "task.finished",
   "task.follow_up",
   "task.round_recalled",
@@ -156,6 +200,87 @@ export function getNodeResultText(node: TimelineNode): string {
 /** 读取本轮由 daemon 收口的唯一最终答案（无则返回空串，由调用方回退到旧节点提取） */
 export function getFinalAnswer(state: TaskTimelineState | undefined, round: number): string {
   return state?.finalAnswers?.[round]?.text.trim() ?? "";
+}
+
+/** 读取本轮由 daemon 下发的阶段完成摘要与下一步问题提示。 */
+export function getTurnFollowUp(state: TaskTimelineState | undefined, round: number): TimelineTurnFollowUp | undefined {
+  return state?.followUps?.[round];
+}
+
+function parseTimelineFollowUp(raw: unknown): TimelineTurnFollowUp | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.nextSteps)) return undefined;
+  const nextSteps: TimelineNextStep[] = [];
+  for (const item of obj.nextSteps) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const label = typeof rec.label === "string" ? rec.label.trim() : "";
+    const prompt = typeof rec.prompt === "string" ? rec.prompt.trim() : "";
+    if (!label || !prompt) continue;
+    const kind = rec.kind === "continue" || rec.kind === "question" || rec.kind === "verify" || rec.kind === "explore"
+      ? rec.kind
+      : undefined;
+    const hint = typeof rec.hint === "string" && rec.hint.trim() ? rec.hint.trim() : undefined;
+    nextSteps.push({ label, prompt, ...(kind ? { kind } : {}), ...(hint ? { hint } : {}) });
+    if (nextSteps.length >= 4) break;
+  }
+  if (nextSteps.length === 0) return undefined;
+  let stage: TimelineStageProgress | undefined;
+  if (obj.stage && typeof obj.stage === "object") {
+    const rec = obj.stage as Record<string, unknown>;
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    const completed = Array.isArray(rec.completed)
+      ? rec.completed.filter((v): v is string => typeof v === "string" && Boolean(v.trim())).map((v) => v.trim())
+      : [];
+    const remaining = typeof rec.remaining === "string" && rec.remaining.trim() ? rec.remaining.trim() : undefined;
+    const paused = typeof rec.paused === "boolean" ? rec.paused : undefined;
+    if (title) stage = { title, completed, ...(remaining ? { remaining } : {}), ...(paused !== undefined ? { paused } : {}) };
+  }
+  const question = typeof obj.question === "string" && obj.question.trim() ? obj.question.trim() : undefined;
+  return { ...(stage ? { stage } : {}), ...(question ? { question } : {}), nextSteps };
+}
+
+function parseTimelineInput(raw: unknown): TimelineTaskInput | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const requestId = typeof obj.requestId === "string" ? obj.requestId.trim() : "";
+  const round = typeof obj.round === "number" && obj.round > 0 ? obj.round : 0;
+  if (!requestId || !round || !Array.isArray(obj.sections)) return undefined;
+  const sections: TimelineTaskInputSection[] = [];
+  for (const sec of obj.sections) {
+    if (!sec || typeof sec !== "object") continue;
+    const rec = sec as Record<string, unknown>;
+    const nodeId = typeof rec.nodeId === "string" ? rec.nodeId.trim() : "";
+    if (!nodeId || !Array.isArray(rec.questions)) continue;
+    const questions: TimelineTaskInputQuestion[] = [];
+    for (const q of rec.questions) {
+      if (!q || typeof q !== "object") continue;
+      const qr = q as Record<string, unknown>;
+      const question = typeof qr.question === "string" ? qr.question.trim() : "";
+      if (!question) continue;
+      const id = typeof qr.id === "string" && qr.id.trim() ? qr.id.trim() : undefined;
+      const recommendation = typeof qr.recommendation === "string" && qr.recommendation.trim() ? qr.recommendation.trim() : undefined;
+      const options = Array.isArray(qr.options)
+        ? qr.options.filter((v): v is string => typeof v === "string" && Boolean(v.trim())).map((v) => v.trim())
+        : undefined;
+      questions.push({ ...(id ? { id } : {}), question, ...(recommendation ? { recommendation } : {}), ...(options?.length ? { options } : {}) });
+    }
+    if (questions.length === 0) continue;
+    const summary = typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim() : undefined;
+    const completed = Array.isArray(rec.completed)
+      ? rec.completed.filter((v): v is string => typeof v === "string" && Boolean(v.trim())).map((v) => v.trim())
+      : undefined;
+    const remaining = typeof rec.remaining === "string" && rec.remaining.trim() ? rec.remaining.trim() : undefined;
+    sections.push({
+      nodeId,
+      ...(summary ? { summary } : {}),
+      ...(completed?.length ? { completed } : {}),
+      ...(remaining ? { remaining } : {}),
+      questions
+    });
+  }
+  return sections.length > 0 ? { requestId, round, sections } : undefined;
 }
 
 /**
@@ -304,7 +429,8 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
         ...state,
         items: [...state.items],
         nodes: { ...state.nodes },
-        ...(state.finalAnswers ? { finalAnswers: { ...state.finalAnswers } } : {})
+        ...(state.finalAnswers ? { finalAnswers: { ...state.finalAnswers } } : {}),
+        ...(state.followUps ? { followUps: { ...state.followUps } } : {})
       };
     }
     return draft;
@@ -339,6 +465,10 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
       for (const key of Object.keys(current.finalAnswers ?? {})) {
         if (Number(key) >= first) delete current.finalAnswers![Number(key)];
       }
+      for (const key of Object.keys(current.followUps ?? {})) {
+        if (Number(key) >= first) delete current.followUps![Number(key)];
+      }
+      delete current.input;
       delete current.finished;
       current.planPending = false;
       continue;
@@ -583,6 +713,27 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
           [round]: { round, text, status, ...(sourceNodeId ? { sourceNodeId } : {}) }
         };
       }
+      const followUp = parseTimelineFollowUp(event.followUp);
+      if (followUp) {
+        current.followUps = { ...(current.followUps ?? {}), [round]: followUp };
+      }
+      continue;
+    }
+
+    if (type === "task.round_settled") {
+      const round = readRound(event.round) ?? latestRound(current.items) ?? 1;
+      const text = readString(event.finalAnswer).trim();
+      const status = readString(event.status) || "completed";
+      if (text && !current.finalAnswers?.[round]) {
+        current.finalAnswers = {
+          ...(current.finalAnswers ?? {}),
+          [round]: { round, text, status }
+        };
+      }
+      const followUp = parseTimelineFollowUp(event.followUp);
+      if (followUp) {
+        current.followUps = { ...(current.followUps ?? {}), [round]: followUp };
+      }
       continue;
     }
 
@@ -598,6 +749,13 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
           [round]: { round, text: terminalAnswer, status }
         };
       }
+      const followUp = parseTimelineFollowUp(event.followUp);
+      if (followUp && (status === "completed" || status === "failed")) {
+        current.followUps = { ...(current.followUps ?? {}), [round]: followUp };
+      } else if (status !== "completed" && current.followUps?.[round]) {
+        delete current.followUps[round];
+      }
+      current.input = status === "waiting_input" ? parseTimelineInput(event.input) : undefined;
       const key = `finished:${round}`;
       const idx = current.items.findIndex((it) => it.kind === "finished" && it.key === key);
       if (idx >= 0) {

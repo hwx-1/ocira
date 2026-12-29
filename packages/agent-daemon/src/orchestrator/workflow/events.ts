@@ -1,5 +1,5 @@
 import { nodeFailure } from "../dag-failure.js";
-import type { ModelRetryEvent } from "@myagent/protocol-sdk";
+import type { ModelRetryEvent, TurnFollowUp } from "@myagent/protocol-sdk";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 
 /**
@@ -15,7 +15,8 @@ export function emitFinalAnswer(host: Pick<WorkflowHost, "hooks" | "services">,
   status: "completed" | "failed" | "waiting_input",
   finalAnswer: string,
   sourceNodeId?: string,
-  attemptId?: string
+  attemptId?: string,
+  followUp?: TurnFollowUp
 ) {
   const content = finalAnswer.trim();
   if (!content) return;
@@ -26,6 +27,7 @@ export function emitFinalAnswer(host: Pick<WorkflowHost, "hooks" | "services">,
     round,
     status,
     finalAnswer: content,
+    ...(followUp ? { followUp } : {}),
     ...(sourceNodeId ? { sourceNodeId } : {}),
     timestamp: Date.now()
   });

@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BotMcpServerConfig, SaveBotMcpServerInput } from "@myagent/protocol-sdk";
 import type { BotRow } from "../db/sqlite.js";
+import { daemonConfig } from "../config.js";
 import { assertNoSecretInMemory } from "../memory/privacy.js";
 import { resolveBotDirectory } from "./bot-directory.js";
 
@@ -22,6 +23,21 @@ function mcpFilePath(bot: Pick<BotRow, "id" | "directory">): string {
   try {
     const stat = fs.lstatSync(file);
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("Bot MCP 配置不能是符号链接");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return file;
+}
+
+function userMcpFilePath(): string {
+  const dir = path.resolve(daemonConfig.homeDir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const realDir = fs.realpathSync(dir);
+  const file = path.resolve(realDir, "mcp-servers.json");
+  if (path.dirname(file) !== realDir) throw new Error("非法用户 MCP 路径");
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("用户 MCP 配置不能是符号链接");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
@@ -100,15 +116,7 @@ function validateServerInput(input: SaveBotMcpServerInput): {
   return { name, transport, command, args, url: null, enabled, description };
 }
 
-export function listBotMcpServers(bot: Pick<BotRow, "id" | "directory">): BotMcpServerConfig[] {
-  return readRawList(mcpFilePath(bot));
-}
-
-export function saveBotMcpServer(
-  bot: Pick<BotRow, "id" | "directory">,
-  input: SaveBotMcpServerInput
-): BotMcpServerConfig {
-  const file = mcpFilePath(bot);
+function saveMcpServerToFile(file: string, input: SaveBotMcpServerInput): BotMcpServerConfig {
   const list = readRawList(file);
   const validated = validateServerInput(input);
   const now = Date.now();
@@ -141,6 +149,30 @@ export function saveBotMcpServer(
   return record;
 }
 
+function filterRunnableMcpServers(list: BotMcpServerConfig[], botId: string): BotMcpServerConfig[] {
+  return list.slice(0, MAX_MCP_SERVERS_PER_BOT).flatMap(item => {
+    if (item.enabled !== true || !["stdio", "http"].includes(item.transport) || !/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.id)) return [];
+    try {
+      const config = validateServerInput({ ...item, botId });
+      if (config.args.some(arg => arg.includes("\0"))) return [];
+      return [{ id: item.id, ...config, createdAt: item.createdAt, updatedAt: item.updatedAt }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+export function listBotMcpServers(bot: Pick<BotRow, "id" | "directory">): BotMcpServerConfig[] {
+  return readRawList(mcpFilePath(bot));
+}
+
+export function saveBotMcpServer(
+  bot: Pick<BotRow, "id" | "directory">,
+  input: SaveBotMcpServerInput
+): BotMcpServerConfig {
+  return saveMcpServerToFile(mcpFilePath(bot), input);
+}
+
 export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: string): boolean {
   const file = mcpFilePath(bot);
   const list = readRawList(file);
@@ -152,16 +184,19 @@ export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: st
 
 /** The file can be edited outside the UI. Validate again at the process boundary. */
 export function listRunnableBotMcpServers(bot: Pick<BotRow, "id" | "directory">): BotMcpServerConfig[] {
-  return listBotMcpServers(bot).slice(0, MAX_MCP_SERVERS_PER_BOT).flatMap(item => {
-    if (item.enabled !== true || !["stdio", "http"].includes(item.transport) || !/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.id)) return [];
-    try {
-      const config = validateServerInput({ ...item, botId: bot.id });
-      if (config.args.some(arg => arg.includes("\0"))) return [];
-      return [{ id: item.id, ...config, createdAt: item.createdAt, updatedAt: item.updatedAt }];
-    } catch {
-      return [];
-    }
-  });
+  return filterRunnableMcpServers(listBotMcpServers(bot), bot.id);
+}
+
+export function listUserMcpServers(): BotMcpServerConfig[] {
+  return readRawList(userMcpFilePath());
+}
+
+export function saveUserMcpServer(input: Omit<SaveBotMcpServerInput, "botId"> & { botId?: string }): BotMcpServerConfig {
+  return saveMcpServerToFile(userMcpFilePath(), { ...input, botId: input.botId ?? "" });
+}
+
+export function listRunnableUserMcpServers(): BotMcpServerConfig[] {
+  return filterRunnableMcpServers(listUserMcpServers(), "");
 }
 
 export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): string {

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { GroupChange, GroupShare, defaultGroupThreadId, groupMentions, isGroupDiscussionOnly, mentionsAll, routeGroupTargets, type GroupSendResult } from "@myagent/protocol-sdk";
 import { publicGroupSource } from "../../system/group-handoff.js";
+import { engineSettings } from "../../system/settings.js";
 import { daemonDb, groupProjectPaths, type BotRow } from "../../db/sqlite.js";
 import { requireSummonedSkillsPrompt } from "../../skills/local-skills.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
@@ -90,6 +91,7 @@ export class GroupSendRpc {
       if (boardItems && !boardItems.some(item => item.status === "open")) {
         throw new Error("没有待认领任务；请检查前置任务、审批或执行状态");
       }
+      const requestedMode = mode;
       const command = !share && mode !== "board" && /^(?:[@＠][^\s，,:：]+[\s，,:：]+)?(暂停|停止|取消)(?:当前|总控)?计划[！!。]*$/.exec(content);
       const control = command ? (command[1] === "暂停" ? "pause" : "cancel") : undefined;
       if (control && !clientOwner()) throw new Error("仅本机桌面端可以控制群计划");
@@ -111,15 +113,44 @@ export class GroupSendRpc {
           : "这条消息的 Bot 已暂停，请先启用");
 
       const runningIds = this.services.dispatch.runningGroupBotIds(groupId);
+      const activePlan = daemonDb.currentGroupPlan(groupId, threadId);
+      const planLive = Boolean(activePlan && ["executing", "reviewing"].includes(activePlan.state));
+      const terminalStepStatuses = new Set(["completed", "failed", "cancelled"]);
+      const livePlanSteps = planLive && activePlan
+        ? daemonDb.listGroupBoardTasks(groupId).filter(step => step.planSourceId === activePlan.sourceId)
+        : [];
+      const hasUnfinishedPlanStep = (botId: string) =>
+        livePlanSteps.some(step => step.assigneeBotId === botId && !terminalStepStatuses.has(step.status));
+      const explicitAddress = Boolean(targetBotIds?.length || replyTarget?.botId || (!mentionsAll(content) && groupMentions(bots, content).size > 0));
+
+      // 停留在「群内讨论」但明确发出开工/执行/操作意图时，自动切为「立即开工」(task) 直接派发到 worktree，
+      // 避免成员仍在无终端/无写文件能力的讨论模式回复“本轮仅讨论”。
+      // 保留安全与编排边界：远程、分享、关闭自动派活、总控编排/恢复、以及命中执行中计划未完结前置步骤时均不强切。
+      const canAutoPromote = mode === "chat"
+        && !share
+        && !control
+        && Boolean(route?.actionable)
+        && !route?.coord
+        && !route?.consult
+        && !route?.resume
+        && !route?.progress
+        && !route?.hold
+        && Boolean(clientOwner())
+        && engineSettings.get().execution.groupChatAutoDispatch;
+      const blockedByLivePlanStep = planLive && targets.some(bot => !runningIds.has(bot.id) && hasUnfinishedPlanStep(bot.id));
+      const deferToRunningSteer = !route?.lead?.enabled && !explicitAddress && runningIds.size > 0;
+      if (canAutoPromote && !blockedByLivePlanStep && !deferToRunningSteer) {
+        mode = "task";
+      }
+      const autoSwitchedMode = (requestedMode === "chat" && mode === "task") || (requestedMode === "task" && mode === "chat")
+        ? mode : undefined;
+
       // The manual fast path must not duplicate a worker or skip a lead's prerequisites.
       // Targets that are already running may receive live mid-run steering instead of being blocked.
-      if (mode === "task") {
-        const active = daemonDb.currentGroupPlan(groupId, threadId);
-        if (active && !["completed", "cancelled"].includes(active.state) &&
-          daemonDb.listGroupBoardTasks(groupId).some(step => step.planSourceId === active.sourceId &&
-            targets.some(bot => bot.id === step.assigneeBotId && !runningIds.has(bot.id)))) {
-          throw new Error("所选成员已在当前计划中，请核对任务板，避免重复开工或跳过前置任务。");
-        }
+      // Only unfinished steps in an actively executing/reviewing plan should block; completed/failed/cancelled
+      // steps or paused plans must not trap idle members.
+      if (mode === "task" && blockedByLivePlanStep) {
+        throw new Error("所选成员已在当前计划中，请核对任务板，避免重复开工或跳过前置任务。");
       }
       const replyAuthor = replyTarget
         ? replyTarget.sender === "user"
@@ -133,6 +164,7 @@ export class GroupSendRpc {
       const editable = intent === "discussion" && !control && !route?.resume && !route?.actionable;
       const userMeta: Record<string, unknown> = {
         ...(share ? { discussionOnly: true } : {}),
+        ...(autoSwitchedMode ? { autoSwitchedMode } : {}),
         mode, intent, revision: 1, editState: !editable ? "protected" : clientOwner() ? "discussion" : "readonly",
         ...(requestHash ? { requestHash } : {})
       };
@@ -176,7 +208,6 @@ export class GroupSendRpc {
         // 无总控的群聊在 Bot 执行期间收到追加方向消息时，实时注入运行中的 Bot，不必等所有 Bot 结束。
         const desktopOwner = share ? undefined : clientOwner();
         const isQuestion = /[?？]\s*$/.test(content) || isGroupDiscussionOnly(content);
-        const explicitAddress = Boolean(targetBotIds?.length || replyTarget?.botId || (!mentionsAll(content) && groupMentions(bots, content).size > 0));
         let steered: Array<{ botId: string; botName: string; taskId: string; workerId: string }> = [];
         let chatTargets = targets;
         if (!route?.lead?.enabled && !share && !route?.progress && !isQuestion && desktopOwner && runningIds.size > 0) {

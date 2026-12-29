@@ -26,6 +26,19 @@ describe("群聊工作区控件", () => {
     }
     expect(html).toContain("工作区可写");
     expect(html).toContain("成员 2");
+
+    const autoTask = renderToStaticMarkup(<GroupComposerActions task={false} effectiveTask autoSwitched coordinator automatic saving={false}
+      canMention canPick picking={false} selected={0} busy={false} disabled={false} empty={false}
+      permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
+      onPick={vi.fn()} onInsert={vi.fn()} onSend={vi.fn()} />);
+    expect(autoTask).toContain("立即开工 · 自动");
+    expect(autoTask).toContain('aria-pressed="true"');
+
+    const autoChat = renderToStaticMarkup(<GroupComposerActions task effectiveTask={false} autoSwitched coordinator={false} automatic saving={false}
+      canMention canPick picking={false} selected={0} busy={false} disabled={false} empty={false}
+      permissions={null} onMode={vi.fn()} onAuto={vi.fn()}
+      onPick={vi.fn()} onInsert={vi.fn()} onSend={vi.fn()} />);
+    expect(autoChat).toContain("群内讨论 · 自动");
   });
 
   it("待确认卡可以从团队进度定位，已完成的回执不会重复出现操作按钮", () => {

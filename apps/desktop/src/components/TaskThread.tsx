@@ -38,6 +38,7 @@ import {
   baseName,
   getFinalAnswer,
   getNodeResultText,
+  getTurnFollowUp,
   isSystemNodeId,
   swarmForRound,
   type ApprovalItem,
@@ -60,6 +61,7 @@ import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { AssistantReply } from "./thread/AssistantReply";
+import { StageFollowUpCard } from "./thread/StageFollowUpCard";
 import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { MessageControls } from "./thread/MessageControls";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
@@ -94,6 +96,11 @@ interface TaskThreadProps {
   onOpenFiles?: () => void;
   onDiscardWorktree?: () => void;
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
+  /** 点击阶段提示卡中的下一步建议，直接发送为下一轮追问 */
+  onSendFollowUp?: (prompt: string) => Promise<void> | void;
+  /** 点击编辑图标，把建议填入底部输入框便于二次修改 */
+  onFillFollowUp?: (prompt: string) => void;
+  followUpDisabled?: boolean;
   retryChoice?: TaskModelChoice;
   computerWindowNonce?: number;
   /** 对话内悬浮执行面板 */
@@ -203,6 +210,9 @@ export function TaskThread(props: TaskThreadProps) {
     onOpenChanges,
     onDiscardWorktree,
     onEditPrompt,
+    onSendFollowUp,
+    onFillFollowUp,
+    followUpDisabled,
     retryChoice,
     computerWindowNonce,
     executionOpen,
@@ -500,6 +510,9 @@ export function TaskThread(props: TaskThreadProps) {
                   onResolve={onResolve}
                   onOpenChanges={onOpenChanges}
                   onOpenVisual={openVisualForNode}
+                  onSendFollowUp={onSendFollowUp}
+                  onFillFollowUp={onFillFollowUp}
+                  followUpDisabled={followUpDisabled}
                 />
               ))}
               {/* 仅在对话完成后，在对话流末尾自然展示本次对话的修改文件汇总（去边框轻色块） */}
@@ -647,7 +660,10 @@ function TurnSection({
   onRecallTurn,
   onResolve,
   onOpenChanges,
-  onOpenVisual
+  onOpenVisual,
+  onSendFollowUp,
+  onFillFollowUp,
+  followUpDisabled
 }: {
   turn: TurnGroup;
   isFirstTurn: boolean;
@@ -668,6 +684,9 @@ function TurnSection({
   onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
+  onSendFollowUp?: (prompt: string) => Promise<void> | void;
+  onFillFollowUp?: (prompt: string) => void;
+  followUpDisabled?: boolean;
 }) {
   const [manualProcessOpen, setManualProcessOpen] = useState<boolean | null>(null);
 
@@ -874,6 +893,15 @@ function TurnSection({
     ...fallbackArtifacts.map((file) => [file.id, file] as const),
     ...turn.items.flatMap((item) => item.kind === "artifact" ? [[item.artifact.id, item.artifact] as const] : [])
   ]).values());
+  const turnFollowUp = useMemo(() => getTurnFollowUp(detail, turn.round), [detail, turn.round]);
+  const showFollowUpCard = Boolean(
+    isFinished &&
+    turnFollowUp &&
+    turnStatus !== "waiting_input" &&
+    turnStatus !== "cancelled" &&
+    turnStatus !== "interrupted" &&
+    !(isLastTurn && (pendingApprovalItems.length > 0 || detail?.input))
+  );
 
   return (
     <div className="flex flex-col gap-3">
@@ -1013,6 +1041,17 @@ function TurnSection({
           <CircleSlash size={14} className="text-fg-faint" />
           <span>{turnStatus === "interrupted" ? "任务已中断" : "任务已取消"}</span>
         </div>
+      )}
+
+      {showFollowUpCard && turnFollowUp && (
+        <StageFollowUpCard
+          followUp={turnFollowUp}
+          turnStatus={turnStatus === "failed" ? "failed" : "completed"}
+          interactive={isLastTurn && task.worktreeState !== "discarded"}
+          disabled={followUpDisabled}
+          onSend={onSendFollowUp}
+          onFill={onFillFollowUp}
+        />
       )}
     </div>
   );

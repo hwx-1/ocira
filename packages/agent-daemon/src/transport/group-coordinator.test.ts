@@ -420,3 +420,78 @@ it("steers running workers directly in non-coordinator groups while keeping ques
   expect(hub.tasks.state.activeTasks.get(taskId)?.groupSteering).toEqual(["顺便加上深色主题支持"]);
   expect(answer).toHaveBeenCalledOnce();
 });
+
+it("does not block idle members whose steps in a paused or executing plan are already finished", async () => {
+  const { hub, send, tasks } = fixture("finished-member");
+  await send("@all 开始干活", "start");
+  const [one, two] = tasks();
+  expect(one?.assigneeBotId).toBe("dev");
+  expect(two?.assigneeBotId).toBe("qa");
+
+  // Complete dev's step while qa is still waiting/running -> dev is now idle and can be @-dispatched directly.
+  finish(one!.id, "dev finished");
+  db.finishGroupBoardTask(two!.id, "failed", null, "验证失败");
+  await hub.autoDispatch.coordinator.pump("finished-member");
+  expect(db.currentGroupPlan("finished-member")?.state).toBe("paused");
+
+  // Even though dev & qa appear on the paused plan with completed/failed steps, neither is working.
+  const devDirect = await send("@dev 修复按钮布局", "dev-after-pause", "desktop", { mode: "task" });
+  expect(devDirect.mode).toBe("task");
+  expect(devDirect.dispatches[0]?.taskId).toBeTruthy();
+
+  // Staying in chat mode and issuing an explicit execution command auto-switches to task mode.
+  const qaAuto = await send("@qa 启动应用并验证按钮布局", "qa-auto-task", "desktop", { mode: "chat" });
+  expect(qaAuto.mode).toBe("task");
+  expect(qaAuto.dispatches[0]?.botId).toBe("qa");
+  expect(qaAuto.dispatches[0]?.taskId).toBeTruthy();
+});
+
+it("auto-switches between discussion and immediate execution and supersedes stale paused plans", async () => {
+  const { hub, send, tasks, answer } = fixture("auto-mode-switch");
+  // Non-coordinator group: staying in chat mode and saying "开始执行实现吧" auto-promotes to task mode.
+  db.db.prepare("UPDATE groups SET coordinator_id = '' WHERE id = ?").run("auto-mode-switch");
+  answer.mockClear();
+
+  const promoted = await send("@dev 开始执行实现吧", "auto-go", "desktop", { mode: "chat" });
+  expect(promoted.mode).toBe("task");
+  expect(promoted.dispatches[0]).toMatchObject({ botId: "dev", taskId: expect.any(String) });
+  expect(answer).not.toHaveBeenCalled();
+
+  // Staying in task mode and asking a discussion question auto-downgrades to chat mode.
+  const downgraded = await send("@qa 这个方案有什么风险", "auto-chat", "desktop", { mode: "task" });
+  expect(downgraded.mode).toBe("chat");
+  expect(answer).toHaveBeenCalledOnce();
+
+  // Remote or autoDispatch=false never auto-promotes chat to task.
+  const remoteChat = await send("@pm 开始执行实现吧", "remote-go", "", { mode: "chat" });
+  expect(remoteChat.mode).toBe("chat");
+  settings.update({ execution: { groupChatAutoDispatch: false } });
+  const offChat = await send("@pm 开始执行实现吧", "off-go", "desktop", { mode: "chat" });
+  expect(offChat.mode).toBe("chat");
+  settings.update({ execution: { groupChatAutoDispatch: true } });
+
+  // Coordinator group with a stale paused plan (has failed + waiting steps): "@all 开始进行实现" auto-resumes it without repeating completed work.
+  db.db.prepare("UPDATE groups SET coordinator_id = 'lead' WHERE id = ?").run("auto-mode-switch");
+  await send("@all 开始干活", "plan-1");
+  const firstStep = tasks()[0]!;
+  db.finishGroupBoardTask(firstStep.id, "failed", null, "失败");
+  await hub.autoDispatch.coordinator.pump("auto-mode-switch");
+  expect(db.currentGroupPlan("auto-mode-switch")?.state).toBe("paused");
+
+  await send("@all 开始进行实现", "plan-2");
+  expect(db.currentGroupPlan("auto-mode-switch")?.state).toBe("executing");
+  expect(tasks().filter(t => t.status === "claimed")).toHaveLength(1);
+});
+
+it("materializes coordinator @member prose dispatch into real board tasks and live execution", async () => {
+  const { send, tasks, answer } = fixture("coord-mention-dispatch");
+  // Coordinator forgets ```dispatch block on both initial reply and retry, and writes prose "@dev 请优先完成..."
+  answer.mockResolvedValue([
+    { botId: "lead", botName: "总控", messageId: 40, content: "@dev 请优先完成归属规则确认并推进实现，不重复已完成设计。" }
+  ]);
+  await send("@all 开始进行实现", "go-prose");
+  expect(answer).toHaveBeenCalledTimes(2);
+  expect(db.currentGroupPlan("coord-mention-dispatch")?.state).toBe("executing");
+  expect(tasks()).toMatchObject([{ assigneeBotId: "dev", status: "claimed" }]);
+  expect(tasks()[0]?.taskId).toBeTruthy();
+});

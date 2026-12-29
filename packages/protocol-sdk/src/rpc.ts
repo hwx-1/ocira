@@ -1,7 +1,7 @@
 import type { GuardianApprovalReviewStatus } from "./vendor/GuardianApprovalReviewStatus.js";
 import { z } from "zod";
 import type { ComputerActionType } from "./plugin-tool-ids.js";
-import { TurnCollaborationModeSchema, type TaskInput, type TurnCollaborationMode } from "./task-input.js";
+import { TurnCollaborationModeSchema, type TaskInput, type TurnCollaborationMode, type TurnFollowUp } from "./task-input.js";
 import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
@@ -748,6 +748,8 @@ export type DaemonEvent = (
       round?: number;
       status: "completed" | "failed" | "waiting_input";
       finalAnswer: string;
+      /** 本阶段完成摘要与上下文相关的下一步问题/行动提示（Codex 式阶段引导）。 */
+      followUp?: TurnFollowUp;
       /** 产出该答案的节点 ID：内部诊断字段，客户端不得展示。 */
       sourceNodeId?: string;
       timestamp: number;
@@ -760,6 +762,7 @@ export type DaemonEvent = (
       attemptId: string;
       status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
       finalAnswer?: string;
+      followUp?: TurnFollowUp;
       error?: string;
     }
   | {
@@ -788,6 +791,8 @@ export type DaemonEvent = (
        * 干净 Markdown，不含内部编排元信息；多节点场景下只有一份答案，不是节点输出拼接。
        */
       finalAnswer?: string;
+      /** 本阶段完成摘要与上下文相关的下一步问题/行动提示（可随历史事件回放）。 */
+      followUp?: TurnFollowUp;
       input?: TaskInput;
     }
   | {
@@ -1872,6 +1877,8 @@ export interface GroupMessageMeta {
   coordinatorBotId?: string;
   /** 自动派活元数据 */
   autoDispatchFromChat?: boolean;
+  /** 引擎根据消息意图在「群内讨论 ↔ 立即开工」间自动切换后的实际模式 */
+  autoSwitchedMode?: "chat" | "task";
   /** 中途纠偏 / 方向调整确认元数据 */
   planSteer?: boolean;
   groupSteer?: boolean;
