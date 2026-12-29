@@ -27,6 +27,7 @@ import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { ExecutionPermissions } from "./ExecutionPermissions";
+import { ContextUsageEntry } from "./ContextUsageEntry";
 
 import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentDraftChip } from "./thread/DocumentCards";
@@ -154,7 +155,8 @@ export function Composer(props: ComposerProps) {
   const { prefs } = usePrefs();
   const sendShortcut = prefs.sendShortcut;
   const [dragOver, setDragOver] = useState(false);
-  const [contextTokens, setContextTokens] = useState<number | null>(null);
+  /** 当前任务的用量明细（usage.stats，按 taskId 过滤）；null 表示不展示或尚未取到 */
+  const [contextUsage, setContextUsage] = useState<UsageStats | null>(null);
   const [voiceState, setVoiceState] = useState<VoiceState>(getVoiceState());
   const [voiceError, setVoiceError] = useState<string | null>(null);
   /** 点击缩略图预览大图时的附件 id（Esc / 点击遮罩关闭） */
@@ -204,17 +206,17 @@ export function Composer(props: ComposerProps) {
   // 设置页「显示上下文用量」：按任务 id 查本机 usage_logs，任务状态变化时刷新
   useEffect(() => {
     if (!prefs.showContextUsage || !taskId || disabled) {
-      setContextTokens(null);
+      setContextUsage(null);
       return;
     }
     let cancelled = false;
     void daemonRpc
       .request<UsageStats>("usage.stats", { days: 365, taskId })
       .then((stats) => {
-        if (!cancelled) setContextTokens(stats.totals.inputTokens + stats.totals.outputTokens);
+        if (!cancelled) setContextUsage(stats);
       })
       .catch(() => {
-        if (!cancelled) setContextTokens(null);
+        if (!cancelled) setContextUsage(null);
       });
     return () => {
       cancelled = true;
@@ -246,6 +248,10 @@ export function Composer(props: ComposerProps) {
     return () => window.removeEventListener("keydown", onKey);
   }, [previewId]);
   const selectedModel = taskModels?.find((model) => model.id === modelId);
+  /** 上下文窗口上限：优先取个人通道声明的窗口，否则回落到逻辑模型的声明窗口；都没有则不显示 */
+  const contextWindow =
+    selectedModel?.personal?.contextWindow ??
+    models.find((model) => model.id === (selectedModel?.logicalModelId ?? modelId))?.contextWindow;
   const autoAvailable = taskModels?.some((model) =>
     ((model.source === "official" && model.priceTier !== "premium") || model.providerId) && !modelUnavailableReason(model, hasImages));
   const autoUnavailable = hasImages ? "暂无可自动选择的识图模型，请手动选择" : "暂无可自动选择的模型，请手动选择或添加模型";
@@ -777,14 +783,7 @@ export function Composer(props: ComposerProps) {
 
         <div className="flex-1" />
 
-        {contextTokens !== null && (
-          <span
-            className="shrink-0 rounded-full px-2 text-[11px] text-fg-faint"
-            title="当前任务已消耗的上下文（输入 + 输出 token）"
-          >
-            上下文 {contextTokens.toLocaleString()} tokens
-          </span>
-        )}
+        {contextUsage && <ContextUsageEntry usage={contextUsage} contextWindow={contextWindow} />}
 
         <button
           type="button"
