@@ -27,7 +27,7 @@ export function SettingsOverview({ displayName, accountLabel, version, notice, d
     <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
       <Appear style={compact ? styles.compactStack : styles.stack}>
         <View style={[styles.account, compact && styles.compactAccount,
-          { backgroundColor: theme.mode === "dark" ? "#373581" : "#514BDB" }]}>
+          { backgroundColor: theme.mode === "dark" ? "#1A1A1A" : "#111111" }]}>
           {orbitWidth >= 100 ? (
             <View pointerEvents="none" style={styles.orbit}>
               <ProfileOrbit width={orbitWidth} />
@@ -53,9 +53,9 @@ export function SettingsOverview({ displayName, accountLabel, version, notice, d
             style={styles.usageButton}
             onPress={() => show("usage")}
           >
-            <ChartNoAxesColumn size={16} strokeWidth={2.5} color="#413BB6" />
+            <ChartNoAxesColumn size={16} strokeWidth={2.5} color="#111111" />
             <Text style={styles.usageLabel}>用量与套餐</Text>
-            <ChevronRight size={15} color="#413BB6" />
+            <ChevronRight size={15} color="#111111" />
           </PressableScale>
         </View>
 
@@ -173,13 +173,13 @@ const styles = StyleSheet.create({
   identity: { gap: spacing.xs, minHeight: 52, justifyContent: "center" },
   nameLine: { flexDirection: "row", gap: spacing.s, alignItems: "center" },
   name: { ...typeScale.title, color: "#FFFFFF", flexShrink: 1 },
-  accountLabel: { ...typeScale.callout, color: "#EBEAFF" },
+  accountLabel: { ...typeScale.callout, color: "#D4D4D8" },
   usageTarget: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center", marginRight: 20 },
   usageButton: {
     borderRadius: radius.pill, paddingLeft: spacing.m, paddingRight: spacing.s, minHeight: 34,
     backgroundColor: "#FFFFFF", flexDirection: "row", alignItems: "center", gap: 6
   },
-  usageLabel: { ...typeScale.footnote, fontWeight: "600", color: "#413BB6", flexShrink: 1 },
+  usageLabel: { ...typeScale.footnote, fontWeight: "600", color: "#111111", flexShrink: 1 },
   section: { gap: spacing.m },
   heading: { ...typeScale.headline, paddingLeft: spacing.xs },
   rows: { borderRadius: radius.l, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },

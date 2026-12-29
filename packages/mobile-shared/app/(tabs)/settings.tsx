@@ -218,13 +218,13 @@ export default function ProfileScreen() {
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
           {panel === "usage" && (usage ? (
             <View>
-              <View style={[styles.balance, { backgroundColor: theme.mode === "dark" ? "#373581" : "#514BDB" }]}>
+              <View style={[styles.balance, { backgroundColor: theme.mode === "dark" ? "#1A1A1A" : "#111111" }]}>
                 <View style={styles.profileCopy}>
-                  <Text style={[typeScale.footnote, { color: "#EEEDFF" }]}>剩余积分</Text>
+                  <Text style={[typeScale.footnote, { color: "#D4D4D8" }]}>剩余积分</Text>
                   <Text style={[typeScale.largeTitle, { color: "#FFF" }]}>{usage.balance.toLocaleString()}</Text>
                 </View>
                 <View style={styles.planName}>
-                  <Text style={[typeScale.footnote, { color: "#EEEDFF" }]}>当前套餐</Text>
+                  <Text style={[typeScale.footnote, { color: "#D4D4D8" }]}>当前套餐</Text>
                   <Text style={[typeScale.headline, { color: "#FFDC78" }]}>{usage.plan.name}</Text>
                 </View>
               </View>

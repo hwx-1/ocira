@@ -10,13 +10,13 @@ export function Sky({ horizon = true }: { horizon?: boolean }) {
   const { theme } = useTheme();
   const dark = theme.mode === "dark";
   const id = "sky" + useId().replace(/[^a-z0-9]/gi, "");
-  const end = horizon ? dark ? "#725995" : "#FFE7C7" : theme.bg;
+  const end = horizon ? dark ? "#1F1F1F" : "#E4E4E7" : theme.bg;
   return <View pointerEvents="none" style={StyleSheet.absoluteFill} accessibilityElementsHidden>
     <Svg width="100%" height="100%" viewBox="0 0 400 210" preserveAspectRatio="none" accessible={false}>
       <Defs>
         <LinearGradient id={id} x1="0%" y1="0%" x2="12%" y2="100%">
-          <Stop offset="0" stopColor={dark ? "#292758" : "#D7DEFF"} />
-          <Stop offset=".57" stopColor={dark ? "#3B3775" : "#EAE4FF"} />
+          <Stop offset="0" stopColor={dark ? "#0A0A0A" : "#FAFAFA"} />
+          <Stop offset=".57" stopColor={dark ? "#141414" : "#F0F0F1"} />
           <Stop offset="1" stopColor={end} />
         </LinearGradient>
       </Defs>
@@ -27,13 +27,13 @@ export function Sky({ horizon = true }: { horizon?: boolean }) {
         <Path fill={dark ? "#FFEAB4" : "#FFCF67"} d="M376 108a34 34 0 1 1-68 0 34 34 0 1 1 68 0"/>
         <Path fill={dark ? "#FFFFFF" : "#FFFEFC"} opacity={dark ? .26 : .96}
           d="M238 150q0-11 13-12c4-27 42-25 46 0q13-6 20 12Zm101-33q2-9 13-10 11-31 38-11l12-3v24Z"/>
-        <Path fill={dark ? "#514590" : "#C5BCFF"}
+        <Path fill={dark ? "#262626" : "#E4E4E7"}
           d="M0 161Q39 142 99 179T216 164Q249 143 283 158T353 148Q379 133 400 138V212H0Z"/>
-        <Path fill={dark ? "#383471" : "#A39BF9"}
+        <Path fill={dark ? "#1F1F1F" : "#D4D4D8"}
           d="M0 175Q62 153 150 187T297 174Q344 151 400 165V212H0Z"/>
-        <Path fill={dark ? "#242544" : "#7871EC"}
+        <Path fill={dark ? "#171717" : "#A1A1AA"}
           d="M0 206Q79 173 170 206Q249 223 318 192T400 187V212H0Z"/>
-        <Path fill="none" stroke={dark ? "#9A92EF" : "#FFF"} strokeWidth="1.6" opacity=".78"
+        <Path fill="none" stroke={dark ? "#52525B" : "#FFF"} strokeWidth="1.6" opacity=".78"
           d="M-8 185Q81 167 170 199M243 195Q321 149 417 182"/>
       </>}
     </Svg>

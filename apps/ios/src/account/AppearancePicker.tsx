@@ -6,8 +6,8 @@ import { useTheme } from "@/theme/ThemeProvider";
 import { typeScale } from "@/theme/tokens";
 
 const modes = [
-  { id: "light", label: "浅色", Icon: Sun },
-  { id: "dark", label: "深色", Icon: Moon },
+  { id: "light", label: "白色", Icon: Sun },
+  { id: "dark", label: "黑色", Icon: Moon },
   { id: "system", label: "跟随系统", Icon: SunMoon }
 ] as const;
 

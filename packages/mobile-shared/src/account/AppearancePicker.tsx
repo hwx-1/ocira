@@ -5,8 +5,8 @@ import { darkTheme, lightTheme, radius, spacing, typeScale, type Theme } from "@
 import { PressableScale } from "../components/ui";
 
 const options = [
-  { value: "light", label: "浅色" },
-  { value: "dark", label: "深色" },
+  { value: "light", label: "白色" },
+  { value: "dark", label: "黑色" },
   { value: "system", label: "跟随系统" }
 ] as const;
 

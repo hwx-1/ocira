@@ -2,9 +2,9 @@ import Svg, { Path } from "react-native-svg";
 
 // Small ink illustrations for navigation, decision dialogs and form headers.
 // The paper, ink and shadow are part of the illustration in both themes.
-const ink = "#222344";
-const iris = "#807BFF";
-const lilac = "#D0CFFF";
+const ink = "#18181B";
+const iris = "#52525B";
+const lilac = "#E4E4E7";
 const apricot = "#FF805D";
 const gold = "#FFCE58";
 const paper = "#FFFEF7";

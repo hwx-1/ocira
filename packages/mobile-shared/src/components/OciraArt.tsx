@@ -4,8 +4,8 @@ import Svg, { Path } from "react-native-svg";
 import { useTheme } from "../theme/ThemeProvider";
 import { useMotionPreference } from "./ui";
 
-const ink = "#1B1D36";
-const iris = "#6963F6";
+const ink = "#111111";
+const iris = "#52525B";
 const coral = "#FF704D";
 const pen = { stroke: ink, strokeWidth: 3, strokeLinecap: "round", strokeLinejoin: "round" } as const;
 
@@ -41,9 +41,9 @@ export function ProfileOrbit({ width }: { width: number }) {
   return <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
     style={{ width, height }}>
     <Svg {...stage}>
-      <Path stroke={dark ? "#5756A1" : "#7774F7"} fill="none" strokeWidth={1.4}
+      <Path stroke={dark ? "#A1A1AA" : "#71717A"} fill="none" strokeWidth={1.4}
         d="M12 133C12 86 80 13 119 8M34 139C40 99 115 22 172 18" />
-      <Path fill="none" stroke="#C6C4FF" strokeWidth={1.6} strokeDasharray={[3, 6]} strokeLinecap="round"
+      <Path fill="none" stroke="#D4D4D8" strokeWidth={1.6} strokeDasharray={[3, 6]} strokeLinecap="round"
         d="M5 64Q26 67 48 43T83 6M129 140q21-30 43-41" />
       <Path fill="#FFF" d="M26 27q1 8 9 9-8 1-9 10-1-9-9-10 8-1 9-9ZM147 93q1 8 9 9-8 1-9 9-1-8-9-9 8-1 9-9ZM67 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0M15 130a2 2 0 1 0 4 0 2 2 0 1 0-4 0M164 70a2 2 0 1 0 4 0 2 2 0 1 0-4 0" />
       <Path {...pen} strokeWidth={2.4} fill={theme.sun} d={dark
@@ -72,7 +72,7 @@ export function ProfileOrbit({ width }: { width: number }) {
 export function DeskScene({ width, animate = false }: { width: number; animate?: boolean }) {
   const { theme } = useTheme();
   const dark = theme.mode === "dark";
-  const line = dark ? "#DBDDFF" : ink;
+  const line = dark ? "#FAFAFA" : ink;
   const preference = useMotionPreference();
   const [time] = useState(() => new Animated.Value(0));
   const moving = animate && preference === false;
@@ -91,9 +91,9 @@ export function DeskScene({ width, animate = false }: { width: number; animate?:
   const stage = { width, height: 234 * unit, viewBox: "0 0 340 234", accessible: false };
   return <View pointerEvents="none" style={{ width, height: stage.height }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
     <Svg {...stage}>
-      <Path fill={dark ? "#262842" : "#EEEEFF"} d="M42 156C11 79 78 35 137 49 217 68 201 14 263 41 317 65 324 123 282 171 249 209 64 218 42 156Z" />
-      <Path fill={dark ? "#343653" : "#DCDDF8"} d="M24 203c2-16 280-20 287-3 6 15-277 22-287 3Z" />
-      <Path fill="none" stroke={dark ? "#ACAEED" : "#827FCB"} strokeDasharray={[4, 6]} strokeWidth={2} strokeLinecap="round"
+      <Path fill={dark ? "#27272A" : "#F4F4F5"} d="M42 156C11 79 78 35 137 49 217 68 201 14 263 41 317 65 324 123 282 171 249 209 64 218 42 156Z" />
+      <Path fill={dark ? "#3F3F46" : "#E4E4E7"} d="M24 203c2-16 280-20 287-3 6 15-277 22-287 3Z" />
+      <Path fill="none" stroke={dark ? "#A1A1AA" : "#71717A"} strokeDasharray={[4, 6]} strokeWidth={2} strokeLinecap="round"
         d="M36 153C-6 125 1 80 36 91c32 10-11 36-9-2C31 30 186-7 227 52c27 38-37 43-20 8 8-16 27-21 49-24" />
       <Path {...pen} fill={theme.sun} d="M68 33q1 14 14 18-15 1-20 16 0-15-14-19 15-1 20-15Z" />
       <Path {...pen} strokeWidth={2} fill={coral} d="M297 104q2 10 12 12-10 2-12 13-3-11-13-12 10-3 13-13Z" />
@@ -117,9 +117,9 @@ export function DeskScene({ width, animate = false }: { width: number; animate?:
     </Animated.View>
     <View style={StyleSheet.absoluteFill}>
       <Svg {...stage}>
-        <Path {...pen} fill="#BDBBFF" d="M61 190h187q10 0 5 7-5 8-15 8H73q-13 0-12-15Z" />
-        <Path {...pen} fill="#8884EB" d="M56 119h125q7 0 10 9l17 67H77Z" />
-        <Path {...pen} fill="#D1D1FF" d="M52 119h122q8 0 10 9l17 67H64l-19-66q-3-10 7-10Z" />
+        <Path {...pen} fill="#D4D4D8" d="M61 190h187q10 0 5 7-5 8-15 8H73q-13 0-12-15Z" />
+        <Path {...pen} fill="#A1A1AA" d="M56 119h125q7 0 10 9l17 67H77Z" />
+        <Path {...pen} fill="#E4E4E7" d="M52 119h122q8 0 10 9l17 67H64l-19-66q-3-10 7-10Z" />
         <Path stroke="#FFF" strokeWidth={3} strokeLinecap="round" fill="none" d="m54 134-1-5q-1-3 3-3h107" />
         <Path {...pen} strokeWidth={2.4} fill="#FFFAEF" d="M118 142q5 12 17 14-12 3-13 14-5-10-17-13 11-2 13-15Z" />
         <Path {...pen} fill={coral} d="M226 166q0-4 5-4h35q5 0 4 5l-3 28q-1 9-11 9h-17q-10 0-10-9Zm44 4q17-4 15 8-1 10-17 11" />
@@ -162,7 +162,7 @@ export function ConnectionArt({ team = false, width = 212 }: { team?: boolean; w
     </> : <>
       <Path {...pen} fill={iris} d="M28 110V55q0-12 12-12h93q12 0 12 12v55Z" />
       <Path {...pen} fill="#FFFDF6" d="M38 101V57q0-4 4-4h89q4 0 4 4v44Z" />
-      <Path {...pen} fill="#C1BEFF" d="M17 110h139q-2 13-16 13H33q-15 0-16-13Z" />
+      <Path {...pen} fill="#D4D4D8" d="M17 110h139q-2 13-16 13H33q-15 0-16-13Z" />
       <Path fill={ink} d="M68 60h15v15H68Zm22 0h15v15H90ZM68 81h15v14H68Zm22 0h6v6h-6Zm9 0h6v14h-6ZM87 90h9v5h-9Z" />
       <Path {...pen} fill={coral} d="M152 52h29q10 0 10 10v56q0 10-10 10h-29q-10 0-10-10V62q0-10 10-10Z" />
       <Path {...pen} fill="#FFFDF6" d="M148 63h37v52h-37Z" />

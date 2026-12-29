@@ -31,6 +31,6 @@ export const WELCOME_LETTERING: readonly BrushLine[] = [
   }
 ];
 
-export const BRUSH_LIGHT = ["#4741CB", "#7461DB", "#DB513E"] as const;
-export const BRUSH_DARK = ["#A7AEFF", "#C6ABFF", "#FF977F"] as const;
+export const BRUSH_LIGHT = ["#111111", "#3F3F46", "#DB513E"] as const;
+export const BRUSH_DARK = ["#FAFAFA", "#A1A1AA", "#FF977F"] as const;
 export const WELCOME_COPY = "welcome to ocira";
