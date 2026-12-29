@@ -53,3 +53,14 @@ design/ocira-v2-figma-plugin/**
 
 # AI 对话生成的素材落盘目录（图片 / 图标 / PDF 等，属于运行时产物，不入库）
 myagent-assets/
+
+# apps/mobile 预构建产物（expo prebuild 生成的 android/ios 原生工程保留源码，
+# 只忽略构建输出与签名文件；规则锚定到 apps/mobile 下，避免影响其它包）
+apps/mobile/.expo/
+apps/mobile/android/**/build/
+apps/mobile/android/.gradle/
+apps/mobile/android/local.properties
+apps/mobile/ios/Pods/
+apps/mobile/ios/build/
+apps/mobile/**/*.keystore
+apps/mobile/**/*.jks
