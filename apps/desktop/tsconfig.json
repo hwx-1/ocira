@@ -15,7 +15,10 @@
     "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
-    "strict": true
+    "strict": true,
+    "paths": {
+      "@myagent/protocol-sdk": ["../../packages/protocol-sdk/src/index.ts"]
+    }
   },
   "include": [
     "src"

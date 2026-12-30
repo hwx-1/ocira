@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RemoteEventRecovery } from "@myagent/protocol-sdk";
-import { ChevronRight, Loader2, MessageSquareText, PlugZap, Send, ShieldCheck, Square } from "lucide-react";
+import { ChevronRight, GitBranch, Loader2, MessageSquareText, PlugZap, Send, ShieldCheck, Square } from "lucide-react";
 import { AuthDialog } from "@/components/AuthDialog";
 import { RemoteTaskThread } from "@/components/RemoteTaskThread";
+import { RemoteGitCollabSection } from "@/components/remote/RemoteGitCollabSection";
+import { createRemoteGitCollabAdapter } from "@/components/remote/remote-git-collab-model";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -60,6 +62,10 @@ function describeEvent(event: Record<string, unknown>): string | null {
       return `节点 ${String(event.title ?? event.nodeId ?? "")}：${String(event.status ?? "")}`;
     case "task.follow_up_queued":
       return `追问已排队（${taskId}）`;
+    case "collab.changed":
+      return `Git 协同状态更新：${String(event.reason ?? "refresh")}`;
+    case "git.operation":
+      return `Git 操作 ${String(event.action ?? "")}：${String(event.state ?? "")}`;
     default:
       return null;
   }
@@ -90,6 +96,11 @@ export default function RemotePage() {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [nextBeforeSeq, setNextBeforeSeq] = useState<number | null>(null);
+  const [activeTab, setActiveTab] = useState<"tasks" | "git">("tasks");
+  const [remoteAllowGitWrite, setRemoteAllowGitWrite] = useState(false);
+  const [gitRefreshSignal, setGitRefreshSignal] = useState(0);
+  const [gitBadge, setGitBadge] = useState<{ conflicts: number; inaccessible: number }>({ conflicts: 0, inaccessible: 0 });
+  const [gitApprovalAck, setGitApprovalAck] = useState<Record<string, boolean>>({});
 
   const clientRef = useRef<RemoteEngineClient | null>(null);
   const snapshotIdRef = useRef<string | undefined>(undefined);
@@ -221,6 +232,17 @@ export default function RemotePage() {
       setProjects(projectList ?? []);
       setWorkspace(prev => projectList?.some(project => project.path === prev) ? prev : projectList?.[0]?.path ?? "");
       setLocalFolder(prev => projectList?.some(project => project.path === prev) ? prev : "");
+      setRemoteAllowGitWrite(client.capabilities.includes("remote.git.write.v1"));
+      void client
+        .request<{ remote?: { allowGitWrite?: boolean } }>("settings.get", {})
+        .then((cfg) => {
+          if (client === clientRef.current && typeof cfg?.remote?.allowGitWrite === "boolean") {
+            setRemoteAllowGitWrite(cfg.remote.allowGitWrite);
+          }
+        })
+        .catch(() => {
+          /* 若远端未暴露 settings.get，保持 capability / 默认只读判断 */
+        });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -321,6 +343,9 @@ export default function RemotePage() {
         }
       }
       if (replay) return;
+      if (type === "collab.changed" || type === "git.changed" || type === "git.operation") {
+        setGitRefreshSignal((n) => n + 1);
+      }
       if (type.startsWith("task.") || type.startsWith("approval.") || type === "plan.review_expired" || type === "remote.rows_changed") void refresh();
     };
     const offEvent = client.onEvent(event => {
@@ -428,6 +453,16 @@ export default function RemotePage() {
       setActive(null);
     }
   };
+
+  const gitAdapter = useMemo(
+    () =>
+      active
+        ? createRemoteGitCollabAdapter({
+            request: (m, p) => clientRef.current!.request(m, p as Record<string, unknown> | undefined)
+          })
+        : null,
+    [active]
+  );
 
   const selectedTask = useMemo(
     () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null),
@@ -601,6 +636,66 @@ export default function RemotePage() {
             </CardContent>
           </Card>
 
+          {/* 主机连接卡下紧凑分段切换：任务与审批 / Git 协同 */}
+          <div
+            role="tablist"
+            aria-label="远程操作分区"
+            className="grid grid-cols-2 gap-1.5 rounded-xl border border-border bg-surface p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "tasks"}
+              onClick={() => setActiveTab("tasks")}
+              className={`flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors ${
+                activeTab === "tasks"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>任务与审批</span>
+              {approvals.length > 0 && (
+                <span className="rounded-full bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10px] text-[var(--warning-fg)] tabular-nums">
+                  {approvals.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "git"}
+              onClick={() => setActiveTab("git")}
+              className={`flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors ${
+                activeTab === "git"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Git 协同</span>
+              {(gitBadge.conflicts > 0 || gitBadge.inaccessible > 0) && (
+                <span className="rounded-full bg-[var(--danger-bg)] px-1.5 py-0.5 text-[10px] text-[var(--danger-fg)] tabular-nums">
+                  {gitBadge.conflicts + gitBadge.inaccessible}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {activeTab === "git" ? (
+            <RemoteGitCollabSection
+              hostName={active.hostName}
+              peerOnline={peerOnline}
+              projects={projects}
+              selectedProjectPath={workspace}
+              onSelectProjectPath={setWorkspace}
+              remoteAllowGitWrite={remoteAllowGitWrite}
+              adapter={gitAdapter}
+              refreshSignal={gitRefreshSignal}
+              onSummaryChange={setGitBadge}
+            />
+          ) : (
+            <>
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-sm">
@@ -610,22 +705,105 @@ export default function RemotePage() {
             </CardHeader>
             <CardContent className="flex flex-col gap-2">
               {approvals.length === 0 && <p className="text-xs text-muted-foreground">暂无待审批</p>}
-              {approvals.map((item) => (
-                <div key={item.approvalId} className="rounded-lg border border-border p-3 text-xs">
-                  <div className="font-medium">{item.summary}</div>
-                  {item.payload?.command && (
-                    <pre className="mt-1 overflow-x-auto rounded bg-muted px-2 py-1 font-code text-[11px]">{item.payload.command}</pre>
-                  )}
-                  <div className="mt-2 flex gap-2">
-                    <Button size="sm" variant="success" onClick={() => void resolveApproval(item.approvalId, true)}>
-                      允许
-                    </Button>
-                    <Button size="sm" variant="outline" onClick={() => void resolveApproval(item.approvalId, false)}>
-                      拒绝
-                    </Button>
+              {approvals.map((item) => {
+                const isGitApproval = item.actionType.startsWith("git.");
+                const needsSecond = Boolean(
+                  isGitApproval && item.payload?.targets?.some((t) => t.requiresSecondConfirm || t.targetProtected)
+                );
+                const expired = Boolean(item.payload?.expiresAt && Date.now() > item.payload.expiresAt);
+                const acked = Boolean(gitApprovalAck[item.approvalId]);
+                const remoteDiscardBlocked = item.actionType === "git.discard";
+                return (
+                  <div key={item.approvalId} className="rounded-lg border border-border p-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <span>{item.summary}</span>
+                      {isGitApproval && (
+                        <span className="rounded bg-secondary px-1.5 py-0.5 text-[10.5px] font-normal text-foreground-secondary">
+                          {item.actionType === "git.commit"
+                            ? "本地提交（不推送）"
+                            : item.actionType === "git.merge"
+                              ? "本地合并（不推送）"
+                              : item.actionType === "git.push"
+                                ? "远程推送（禁用 --force）"
+                                : "Git 协同审批"}
+                        </span>
+                      )}
+                    </div>
+                    {isGitApproval && (
+                      <div className="mt-1.5 space-y-1 rounded bg-surface p-2 text-[11px] text-foreground-secondary">
+                        {item.payload?.repoName && (
+                          <div>
+                            仓库：<strong className="text-foreground">{item.payload.repoName}</strong>
+                            {item.payload?.botName ? ` · 由 @${item.payload.botName} 请求` : ""}
+                          </div>
+                        )}
+                        {item.payload?.targets?.map((t, i) => (
+                          <div key={t.targetKey ?? i} className="font-mono">
+                            {t.sourceBranch && t.targetBranch
+                              ? `${t.sourceBranch} → ${t.targetBranch}`
+                              : t.remote && t.remoteBranch
+                                ? `${t.branch ?? ""} → ${t.remote}/${t.remoteBranch}`
+                                : t.branch ?? t.worktreePath ?? "目标"}
+                            {t.targetProtected ? "（受保护分支）" : ""}
+                          </div>
+                        ))}
+                        {item.payload?.excludesSummary && <div>不会处理：{item.payload.excludesSummary}</div>}
+                        {item.payload?.planFingerprint && (
+                          <div className="font-mono text-muted-foreground">
+                            快照指纹：{item.payload.planFingerprint.slice(0, 12)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {item.payload?.command && (
+                      <pre className="mt-1 overflow-x-auto rounded bg-muted px-2 py-1 font-code text-[11px]">{item.payload.command}</pre>
+                    )}
+                    {remoteDiscardBlocked && (
+                      <p role="alert" className="mt-1.5 text-[11px] text-[var(--danger-fg)]">
+                        远程设备永久禁止批准「丢弃改动」，请在桌面端本机处理。
+                      </p>
+                    )}
+                    {expired && (
+                      <p role="alert" className="mt-1.5 text-[11px] text-[var(--warning-fg)]">
+                        该审批已过期，无法允许，请拒绝并在桌面端重新发起。
+                      </p>
+                    )}
+                    {needsSecond && !remoteDiscardBlocked && !expired && (
+                      <label className="mt-2 flex min-h-10 cursor-pointer items-center gap-2 rounded bg-[var(--warning-bg)] px-2 py-1.5 text-[11px] text-[var(--warning-fg)]">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4"
+                          checked={acked}
+                          onChange={(e) =>
+                            setGitApprovalAck((prev) => ({ ...prev, [item.approvalId]: e.target.checked }))
+                          }
+                        />
+                        <span>我已知晓涉及受保护分支或外部工作树，确认本次操作</span>
+                      </label>
+                    )}
+                    <div className="mt-2 flex gap-2">
+                      <Button
+                        size="sm"
+                        variant="success"
+                        className="min-h-10 flex-1 sm:flex-none"
+                        disabled={busy || remoteDiscardBlocked || expired || (needsSecond && !acked)}
+                        onClick={() => void resolveApproval(item.approvalId, true)}
+                      >
+                        允许
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="min-h-10 flex-1 sm:flex-none"
+                        disabled={busy}
+                        onClick={() => void resolveApproval(item.approvalId, false)}
+                      >
+                        拒绝
+                      </Button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </CardContent>
           </Card>
 
@@ -686,6 +864,8 @@ export default function RemotePage() {
               ))}
             </CardContent>
           </Card>
+            </>
+          )}
         </>
       )}
 

@@ -1,9 +1,10 @@
 import { ChoiceField } from "../Controls";
 import React, { useEffect, useMemo, useState } from "react";
-import { GitBranch, GitMerge, Loader2, Play, Square, Trash2, Eye, MessageSquare } from "lucide-react";
+import { GitBranch, GitMerge, Loader2, Play, Square, Trash2, Eye, MessageSquare, FolderGit2 } from "lucide-react";
 import type { ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import { taskModelName } from "../../lib/task-models";
 import type { ProjectInfo, TaskDetail, TaskSummary } from "../../lib/workspace-types";
+import { useShell } from "../../store/shell";
 
 export interface DispatchJob {
   prompt: string;
@@ -298,6 +299,15 @@ export function WorktreesView({
                     >
                       <Eye size={12} />
                       审阅变更
+                    </button>
+                    <button
+                      type="button"
+                      className="flex items-center gap-1 rounded px-2 py-1 text-xs text-fg-muted hover:bg-hover"
+                      onClick={() => useShell.getState().openDockTab("git")}
+                      title="在 Git 协同管理中心查看该工作树与分支状态"
+                    >
+                      <FolderGit2 size={12} />
+                      在 Git 协同中查看
                     </button>
                     <div className="flex-1" />
                     {active ? (

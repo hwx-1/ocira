@@ -80,6 +80,35 @@ export interface ApprovalItem {
     clicks?: 1 | 2 | 3;
     mode?: "view" | "control";
     durationMinutes?: number;
+    planId?: string;
+    planFingerprint?: string;
+    action?: "commit" | "merge" | "push" | "discard" | "integrate";
+    repoId?: string;
+    repoName?: string;
+    repoPath?: string;
+    botName?: string;
+    gitPlan?: import("@myagent/protocol-sdk").GitOperationPlan;
+    targets?: Array<{
+      targetKey?: string;
+      worktreePath?: string;
+      branch?: string;
+      sourceBranch?: string;
+      targetBranch?: string;
+      remote?: string;
+      remoteBranch?: string;
+      source?: string;
+      filesCount?: number;
+      untrackedCount?: number;
+      requiresSecondConfirm?: boolean;
+      targetProtected?: boolean;
+    }>;
+    excludesSummary?: string;
+    expiresAt?: number;
+    stale?: boolean;
+    clarification?: {
+      reason: "multiple_repos" | "ambiguous_scope" | "target_missing" | "target_inaccessible";
+      candidates: Array<{ repoId: string; label: string; subtitle?: string }>;
+    };
   };
   createdAt?: number;
 }
