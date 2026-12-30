@@ -18,6 +18,7 @@
 
 ```sh
 pnpm --filter @myagent/protocol-sdk build
+pnpm audit:skills
 pnpm --filter @myagent/protocol-sdk test
 pnpm --filter @myagent/daemon test
 pnpm --filter @myagent/desktop test

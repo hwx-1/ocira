@@ -100,7 +100,27 @@ export class CloudApi {
 
   /** 启动时读回服务器地址与已登录会话 */
   public async hydrate(): Promise<void> {
-    const saved = await prefs.get<string>(SERVER_URL_PREF, DEFAULT_SERVER_URL);
+    // 冷启动时钥匙串可能尚不可读。只重试读取异常，正常的空记录立即放行。
+    const delays = Platform.OS === "ios" ? [150, 500] : [];
+    for (const delay of delays) {
+      try {
+        await this.restoreSession();
+        return;
+      } catch {
+        await new Promise<void>(resolve => setTimeout(resolve, delay));
+      }
+    }
+    await this.restoreSession();
+  }
+
+  private async restoreSession(): Promise<void> {
+    const options = { throwOnError: Platform.OS === "ios" };
+    const saved = await prefs.get<string>(SERVER_URL_PREF, DEFAULT_SERVER_URL, options)
+      .catch(error => {
+        // 损坏的配置按无效网关处理，不能把自定义网关的凭据带到默认网关。
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      });
     const restored = typeof saved === "string" ? normalizeServerUrl(saved) : null;
     this.baseUrl = restored ?? DEFAULT_SERVER_URL;
     if (!restored) {
@@ -108,7 +128,7 @@ export class CloudApi {
       await secure.remove(SESSION_KEY);
       return;
     }
-    const raw = await secure.get(SESSION_KEY);
+    const raw = await secure.get(SESSION_KEY, options);
     if (raw) {
       const parsed = safeJson(raw) as CloudSession | null;
       if (parsed && typeof parsed.accessToken === "string" && parsed.accessToken

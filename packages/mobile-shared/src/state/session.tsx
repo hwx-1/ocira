@@ -8,6 +8,7 @@ import type { CloudSession } from "../lib/types";
 interface SessionContextValue {
   /** 启动时的存储读取是否已完成 */
   ready: boolean;
+  retryRestore: (() => void) | null;
   session: CloudSession | null;
   api: CloudApi;
   sendCode: (email: string) => Promise<void>;
@@ -26,19 +27,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const api = apiRef.current;
   const [ready, setReady] = useState(false);
   const [session, setSession] = useState<CloudSession | null>(null);
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const retryRestore = useCallback(() => setRestoreFailed(false), []);
 
   useEffect(() => {
+    if (restoreFailed) {
+      const subscription = AppState.addEventListener("change", state => {
+        if (state === "active") retryRestore();
+      });
+      return () => subscription.remove();
+    }
     let active = true;
     const off = api.onSessionChange(setSession);
     void api
       .hydrate()
       .then(() => {
-        if (active) setSession(api.getSession());
+        if (!active) return;
+        setSession(api.getSession());
+        setReady(true);
       })
-      .catch(() => { if (active) setSession(null); })
-      .finally(() => { if (active) setReady(true); });
+      .catch(() => {
+        if (!active) return;
+        if (Platform.OS === "ios") setRestoreFailed(true);
+        else setReady(true);
+      });
     return () => { active = false; off(); };
-  }, [api]);
+  }, [api, restoreFailed, retryRestore]);
 
   const sendCode = useCallback((email: string) => api.sendLoginCode(email), [api]);
   const login = useCallback(
@@ -113,8 +127,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<SessionContextValue>(
-    () => ({ ready, session, api, sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, logout }),
-    [ready, session, api, sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, logout]
+    () => ({ ready, retryRestore: restoreFailed ? retryRestore : null, session, api, sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, logout }),
+    [ready, restoreFailed, retryRestore, session, api, sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, logout]
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

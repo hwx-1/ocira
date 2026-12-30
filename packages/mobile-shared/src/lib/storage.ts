@@ -9,12 +9,15 @@ import * as SecureStore from "expo-secure-store";
 
 const PREF_PREFIX = "myagent.pref.";
 
+type StorageOptions = { throwOnError?: boolean };
+
 export const prefs = {
-  async get<T>(key: string, fallback: T): Promise<T> {
+  async get<T>(key: string, fallback: T, options?: StorageOptions): Promise<T> {
     try {
       const raw = await AsyncStorage.getItem(`${PREF_PREFIX}${key}`);
       return raw === null ? fallback : (JSON.parse(raw) as T);
-    } catch {
+    } catch (error) {
+      if (options?.throwOnError) throw error;
       return fallback;
     }
   },
@@ -28,20 +31,22 @@ export const prefs = {
 };
 
 export const secure = {
-  async get(key: string): Promise<string | null> {
+  async get(key: string, options?: StorageOptions): Promise<string | null> {
     try {
       return await SecureStore.getItemAsync(key);
-    } catch {
+    } catch (error) {
+      if (options?.throwOnError) throw error;
       return null;
     }
   },
   async set(key: string, value: string): Promise<void> {
     await SecureStore.setItemAsync(key, value);
   },
-  async remove(key: string): Promise<void> {
+  async remove(key: string, options?: StorageOptions): Promise<void> {
     try {
       await SecureStore.deleteItemAsync(key);
-    } catch {
+    } catch (error) {
+      if (options?.throwOnError) throw error;
       // 条目本就不存在时忽略
     }
   }

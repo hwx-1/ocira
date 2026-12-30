@@ -1,10 +1,11 @@
 import { useRootNavigationState, useRouter, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Platform, View } from "react-native";
+import { ActivityIndicator, Platform, Text, View } from "react-native";
 import * as Notifications from "expo-notifications";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { routeNotificationData } from "@/notifications/notification-navigation";
+import { Button } from "@/components/ui";
 import { PermissionSheet } from "@/media/PermissionSheet";
 import { WelcomeOverlay } from "@/welcome/WelcomeOverlay";
 import { dismissWelcome, INITIAL_WELCOME, syncWelcomeAccount } from "@/welcome/welcome-transition";
@@ -36,7 +37,7 @@ export default function RootLayout() {
 
 function RootNavigator() {
   const { theme } = useTheme();
-  const { ready, session } = useSession();
+  const { ready, retryRestore, session } = useSession();
   const segments = useSegments();
   const router = useRouter();
   const rootKey = useRootNavigationState()?.key;
@@ -87,7 +88,14 @@ function RootNavigator() {
   if (!ready) {
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: theme.bg }}>
-        <ActivityIndicator color={theme.textSecondary} />
+        {retryRestore ? (
+          <View style={{ padding: 24, gap: 16 }}>
+            <Text accessibilityRole="alert" style={{ color: theme.text, textAlign: "center" }}>
+              暂时无法读取本机登录信息，请解锁设备后重试。
+            </Text>
+            <Button label="重试" onPress={retryRestore} />
+          </View>
+        ) : <ActivityIndicator color={theme.textSecondary} />}
       </View>
     );
   }

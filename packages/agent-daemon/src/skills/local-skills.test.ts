@@ -6,6 +6,7 @@ import {
   buildSummonedSkillsPrompt,
   requireSummonedSkillsPrompt,
   readLocalSkillByIdOrName,
+  readLocalSkillContent,
   scopedSkillOptions,
   scanLocalSkills
 } from "./local-skills.js";
@@ -149,5 +150,42 @@ describe("scanLocalSkills 本机已安装 Skills 发现", () => {
     expect(skills[0].name).toBe("release-flow");
     expect(skills[0].scope).toBe("bot");
     expect(skills[0].sourceLabel).toBe("Bot · 发布助手");
+  });
+
+  it("根目录单文件声明式 Skill 不把 README.md 识别为技能", () => {
+    const root = path.join(homeDir, ".agents", "skills");
+    write(path.join(root, "README.md"), "---\nname: readme\ndescription: 目录说明\n---\n\n说明\n");
+    write(path.join(root, "guide.md"), "---\nname: guide\ndescription: 单文件声明式技能\n---\n\nSingle file body.\n");
+
+    const names = scanLocalSkills({ home: homeDir, myagentHome }).map((s) => s.name);
+    expect(names).toContain("guide");
+    expect(names).not.toContain("readme");
+  });
+
+  it("目录层级上限为 3：更深的 SKILL.md 不会被扫描", () => {
+    const root = path.join(homeDir, ".agents", "skills");
+    write(path.join(root, "a", "b", "c", "SKILL.md"), "---\nname: depth-three\ndescription: 三层\n---\n");
+    write(path.join(root, "x", "y", "z", "w", "SKILL.md"), "---\nname: depth-four\ndescription: 四层\n---\n");
+
+    const names = scanLocalSkills({ home: homeDir, myagentHome }).map((s) => s.name);
+    expect(names).toContain("depth-three");
+    expect(names).not.toContain("depth-four");
+  });
+
+  it("readLocalSkillContent 拒绝越界路径、超过 1MB 与二进制文件", () => {
+    const root = path.join(homeDir, ".agents", "skills", "guarded");
+    write(path.join(root, "SKILL.md"), "---\nname: guarded\ndescription: fixture\n---\n\nbody\n");
+    const outside = path.join(tempDir, "outside.md");
+    write(outside, "---\nname: outside\ndescription: fixture\n---\n");
+    expect(() => readLocalSkillContent({ filePath: outside, rootDir: root })).toThrow(/越界/);
+
+    const big = path.join(root, "big", "SKILL.md");
+    write(big, "---\nname: big\ndescription: fixture\n---\n" + "x".repeat(1024 * 1024));
+    expect(() => readLocalSkillContent({ filePath: big, rootDir: root })).toThrow(/1MB/);
+
+    const binary = path.join(root, "blob", "SKILL.md");
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.writeFileSync(binary, Buffer.concat([Buffer.from("---\nname: blob\n---\n"), Buffer.from([0, 1, 0])]));
+    expect(() => readLocalSkillContent({ filePath: binary, rootDir: root })).toThrow(/二进制/);
   });
 });

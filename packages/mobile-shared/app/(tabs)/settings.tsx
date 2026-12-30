@@ -1,5 +1,6 @@
 import { useSheetExit } from "@/navigation/useSheetExit";
 import { requireHttpsGateway } from "@/network/cloud-api";
+import { retainPairingsOnLogout } from "@/remote/pairings";
 import Constants from "expo-constants";
 import * as Haptics from "expo-haptics";
 import { useRouter } from "expo-router";
@@ -55,7 +56,7 @@ export default function ProfileScreen() {
   const { session, logout, api } = useSession();
   const { open: openChat, refresh: refreshChats } = useChat();
   const {
-    pairings, active, state, peerOnline, protocol, capabilities, connect, disconnect, forget, pushState, enablePush
+    pairings, pairingWarning, retryPairings, active, state, peerOnline, protocol, capabilities, connect, disconnect, forget, pushState, enablePush
   } = useRemote();
 
   // Single modal owns all transient actions; confirmation replaces sheet contents instead of stacking.
@@ -79,8 +80,9 @@ export default function ProfileScreen() {
   const connecting = state === "connecting" || state === "handshaking" || state === "reconnecting";
   const connectionLabel = online ? `加密连接 v${protocol}` : connecting ? "连接中" : "离线";
   const hasDevices = pairings.length > 0;
+  const deviceWarning = retainPairingsOnLogout ? pairingWarning : null;
   const deviceStatus = active ? (online ? "已连接" : connecting ? "连接中" : "离线")
-    : hasDevices ? `${pairings.length} 台已配对` : "扫码配对";
+    : hasDevices ? `${pairings.length} 台已配对` : deviceWarning ? "重试读取" : "扫码配对";
   const pushSummary = permission === "granted"
     ? pushState.remote ? "在线和离线" : "已允许通知"
     : permission === "channel-blocked" ? "任务与审批通知已关闭"
@@ -212,7 +214,9 @@ export default function ProfileScreen() {
     : panel === "clear"
       ? { action: "永久清空", message: "所有云端会话、消息和长期记忆都将永久删除。此操作无法撤销。" }
       : panel === "logout"
-        ? { action: "退出登录", message: "本机的登录信息和远程配对凭证会被清除。下次登录后需要重新配对设备。" }
+        ? { action: "退出登录", message: retainPairingsOnLogout
+          ? "将断开桌面连接，并在本机保留配对。用同一账号登录原网关后可恢复设备。"
+          : "本机的登录信息和远程配对凭证会被清除。下次登录后需要重新配对设备。" }
         : null;
 
   if (!user) return <Screen><View /></Screen>;
@@ -224,7 +228,7 @@ export default function ProfileScreen() {
         notice={notice} dismissNotice={() => setNotice(null)} tapVersion={tapVersion} show={show}
         host={active?.hostName} deviceStatus={deviceStatus} pushSummary={pushSummary}
         deviceColor={online ? theme.green : connecting ? theme.amber : hasDevices ? theme.textSecondary : theme.accent}
-        openDevices={() => hasDevices ? show("devices") : router.push("/pair")}
+        openDevices={() => hasDevices || deviceWarning ? show("devices") : router.push("/pair")}
         openMemories={() => router.push("/memories")} />
 
       <Sheet art={panel ? PANEL_ART[panel] : "account"} centered={!!confirmation} page={panel === "device" || panel === "search"}
@@ -317,7 +321,9 @@ export default function ProfileScreen() {
                 placeholder="https://gateway.example.com"
               />
               <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>
-                切换网关会退出当前账号并清空本机配对。请只使用你信任的服务器。
+                {retainPairingsOnLogout
+                  ? "切换网关会退出当前账号。已配对设备仅在原网关和原账号下可用。请只使用你信任的服务器。"
+                  : "切换网关会退出当前账号并清空本机配对。请只使用你信任的服务器。"}
               </Text>
               <Button
                 label="切换并重新登录"
@@ -338,7 +344,7 @@ export default function ProfileScreen() {
               <ListRow
                 icon={LogOut}
                 title="退出登录"
-                subtitle="移除本机的登录信息和配对凭证"
+                subtitle={retainPairingsOnLogout ? "断开连接，保留本机的桌面配对" : "移除本机的登录信息和配对凭证"}
                 chevron
                 hideBorder={false}
                 onPress={() => show("logout")}
@@ -405,6 +411,12 @@ export default function ProfileScreen() {
           ) : null}
           {panel === "devices" ? (
             <>
+              {deviceWarning ? (
+                <>
+                  <Banner text={deviceWarning} tone="amber" />
+                  <Button label="重试读取配对" variant="secondary" onPress={retryPairings} />
+                </>
+              ) : null}
               {pairings.map((pairing) => {
                 const isActive = pairing.pairingId === active?.pairingId;
                 if (theme.monochrome) return <ListRow key={pairing.pairingId} title={pairing.hostName}

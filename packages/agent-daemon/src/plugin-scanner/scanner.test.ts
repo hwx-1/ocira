@@ -194,6 +194,35 @@ describe("PluginScanner 只读发现", () => {
     }
     expect(result.diagnostics.filter((d) => d.code === "INVALID_SKILL")).toHaveLength(0);
   }, 30_000);
+
+  it("缺少 name 或 description 时登记为无效并报告 INVALID_SKILL，frontmatter 超限时报告 FRONTMATTER_TRUNCATED", async () => {
+    write(path.join(home, ".agents", "skills", "nameless", "SKILL.md"), "---\ndescription: 仅描述\n---\n\n# nameless\n");
+    write(
+      path.join(home, ".agents", "skills", "long-frontmatter", "SKILL.md"),
+      `---\nname: long-frontmatter\ndescription: ${"很长".repeat(600)}\n---\n\n# body\n`
+    );
+
+    const result = await scanner({ frontmatterBytes: 256 }).scan();
+    const invalid = result.diagnostics.find((d) => d.code === "INVALID_SKILL" && d.path?.includes("nameless"));
+    expect(invalid).toBeTruthy();
+    expect(result.plugins.find((p) => p.manifestId === "nameless")?.manifest.metadata.valid).toBe(false);
+    expect(result.diagnostics.some((d) => d.code === "FRONTMATTER_TRUNCATED")).toBe(true);
+  }, 20_000);
+
+  it("Skill 扫描深度上限为 5 层，已定位 SKILL.md 的目录不再向下作为独立 Skill 来源", async () => {
+    const base = path.join(".agents", "skills");
+    skill(home, path.join(base, "a", "b", "c", "d", "e"), "depth-five");
+    skill(home, path.join(base, "x", "y", "z", "w", "v", "u"), "depth-six");
+    skill(home, path.join(base, "outer"), "outer");
+    skill(home, path.join(base, "outer", "inner"), "inner-skill");
+
+    const result = await scanner().scan();
+    const names = result.plugins.filter((p) => p.kinds.includes("skill")).map((p) => p.name);
+    expect(names).toContain("depth-five");
+    expect(names).not.toContain("depth-six");
+    expect(names).toContain("outer");
+    expect(names).not.toContain("inner-skill");
+  }, 20_000);
 });
 
 it("扫描 Provider 仅登记公开 HTTPS 端点，实际主机必须事先声明", async () => {

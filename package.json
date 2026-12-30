@@ -42,7 +42,8 @@
     "mobile:setup": "npm --prefix packages/mobile-shared ci && npm --prefix apps/ios ci && npm --prefix apps/android ci && npm --prefix apps/harmony/web ci",
     "mobile:typecheck": "npm --prefix packages/mobile-shared run typecheck && pnpm ios:typecheck && pnpm android:typecheck && pnpm harmony:typecheck",
     "mobile:test": "npm --prefix packages/mobile-shared test && pnpm ios:test && pnpm android:test && pnpm harmony:test && node --test scripts/diagnostics/mobile-parity.test.mjs && node scripts/diagnostics/mobile-parity.mjs",
-    "test": "turbo run test"
+    "test": "turbo run test",
+    "audit:skills": "node scripts/diagnostics/skill-rules-audit.mjs"
   },
   "devDependencies": {
     "turbo": "^2.4.0",

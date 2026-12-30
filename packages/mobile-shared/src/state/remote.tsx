@@ -5,7 +5,10 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { AppState, Platform } from "react-native";
 import { RemoteEventRecovery } from "../../../protocol-sdk/src/event-recovery";
 import { describeEvent, eventTone, type Tone } from "../lib/format";
-import { loadPairings, removePairings, savePairing, type PairingIdentity } from "../remote/pairings";
+import {
+  forgetPairing, leavePairingAccount, loadPairings, preferredPairing, rememberPairing, retainPairingsOnLogout,
+  savePairing, type PairingIdentity
+} from "../remote/pairings";
 import { createRemoteSnapshots } from "../remote/remote-snapshots";
 import { refreshesSnapshots } from "../remote/event-refresh";
 import {
@@ -100,7 +103,6 @@ interface RemoteContextValue {
 
 const RemoteContext = createContext<RemoteContextValue | null>(null);
 
-const ACTIVE_PAIRING_PREF = "remote-active-pairing";
 const REFRESH_DEBOUNCE_MS = 300;
 const LOG_LIMIT = 60;
 
@@ -375,11 +377,10 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     void (async () => {
       const { records, unverified } = await loadPairings(owner, () => api.listPairingProofs(), current);
       if (!current()) return;
-      const savedId = await prefs.get<string>(ACTIVE_PAIRING_PREF, "");
+      const found = await preferredPairing(owner, records, current);
       if (!current()) return;
       setPairings(records);
       if (unverified) setPairingWarning("部分旧配对尚未通过当前账号验证，已暂时隐藏。联网后可重试或重新扫码配对。");
-      const found = records.find((item) => item.pairingId === savedId);
       if (found) setActive(previous => previous ?? found);
     })().catch(() => {
       if (current()) setPairingWarning("读取已配对设备失败，请重试。");
@@ -407,12 +408,19 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       setPairingWarning(null);
       setPairings([]);
       setActive(null);
-      void removePairings(previous).catch(() => undefined);
-      void prefs.set(ACTIVE_PAIRING_PREF, "");
+      void leavePairingAccount(previous).catch(() => undefined);
     }
     if (owner) retryPairings();
     return () => { ++pairingLoadRef.current; };
   }, [owner, clearData, releasePush, retryPairings]);
+
+  useEffect(() => {
+    if (!retainPairingsOnLogout || !pairingWarning) return;
+    const subscription = AppState.addEventListener("change", status => {
+      if (status === "active") retryPairings();
+    });
+    return () => subscription.remove();
+  }, [pairingWarning, retryPairings]);
 
   // A pairing change invalidates both snapshot cursors and event high-water
   // marks. Automatic reconnects within the same pairing keep stream state.
@@ -510,14 +518,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     if (!saved) return;
     ++pairingLoadRef.current;
     setActive({ ...saved });
-    void prefs.set(ACTIVE_PAIRING_PREF, pairing.pairingId);
+    void rememberPairing(owner, pairing.pairingId);
   }, [owner, pairings]);
 
   const disconnect = useCallback(() => {
-    if (owner !== accountRef.current) return;
+    if (!owner || owner !== accountRef.current) return;
     ++pairingLoadRef.current;
     setActive(null);
-    void prefs.set(ACTIVE_PAIRING_PREF, "");
+    void rememberPairing(owner, "");
   }, [owner]);
 
   const addPairing = useCallback(async (record: RemotePairingRecord) => {
@@ -528,7 +536,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     setPairings(previous => [record, ...previous.filter(item => item.pairingId !== record.pairingId)]);
     if (generation !== pairingLoadRef.current) return;
     setActive(record);
-    await prefs.set(ACTIVE_PAIRING_PREF, record.pairingId);
+    await rememberPairing(owner, record.pairingId);
   }, [owner]);
 
   const forget = useCallback(async (pairingId: string) => {
@@ -536,12 +544,12 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     ++pairingLoadRef.current;
     await releasePush(pairingId);
     if (owner !== accountRef.current) return;
-    await removePairings(owner, pairingId);
+    await forgetPairing(owner, pairingId);
     if (owner !== accountRef.current) return;
     setPairings(previous => previous.filter(item => item.pairingId !== pairingId));
     if (streamRef.current.pairingId === pairingId) {
       setActive(null);
-      await prefs.set(ACTIVE_PAIRING_PREF, "");
+      await rememberPairing(owner, "");
     }
   }, [owner, releasePush]);
 
