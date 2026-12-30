@@ -38,6 +38,25 @@ export interface PendingApproval {
     unifiedDiff?: string;
     plan?: { goalSummary?: string; nodes?: Array<{ id: string; title?: string; expertId?: string }> };
     round?: number;
+    planId?: string;
+    planFingerprint?: string;
+    action?: "commit" | "merge" | "push" | "discard" | "integrate";
+    repoName?: string;
+    repoPath?: string;
+    botName?: string;
+    targets?: Array<{
+      targetKey?: string;
+      worktreePath?: string;
+      branch?: string;
+      sourceBranch?: string;
+      targetBranch?: string;
+      remote?: string;
+      remoteBranch?: string;
+      targetProtected?: boolean;
+      requiresSecondConfirm?: boolean;
+    }>;
+    excludesSummary?: string;
+    expiresAt?: number;
   };
   createdAt: number;
 }

@@ -6,6 +6,7 @@ import { completeAnswer, decisionQueue, reviewable, type Answer, type Decision, 
 import type { ApprovalItem, TaskDetail } from "../../lib/workspace-types";
 import { DiffView } from "../DiffView";
 import { ApprovalBoundary, ApprovalOnceNote } from "./ApprovalBoundary";
+import { GitDecisionCardBody, isGitDecisionAction } from "./GitDecisionCardBody";
 import "./decision-card.css";
 
 interface DecisionState {
@@ -69,6 +70,27 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
   return (
     <div className="mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
       <ApprovalBoundary approval={approval} />
+      {isGitDecisionAction(actionType) && (
+        <GitDecisionCardBody
+          actionType={actionType}
+          en={en}
+          payload={{
+            planId: payload.planId,
+            planFingerprint: payload.planFingerprint,
+            action: payload.action,
+            repoId: payload.repoId,
+            repoName: payload.repoName,
+            repoPath: payload.repoPath,
+            botName: payload.botName,
+            plan: payload.gitPlan,
+            targets: payload.targets,
+            excludesSummary: payload.excludesSummary,
+            expiresAt: payload.expiresAt,
+            stale: payload.stale,
+            clarification: payload.clarification
+          }}
+        />
+      )}
       {actionType === "terminal.complete" && <div className="break-all rounded-lg bg-subtle p-2 font-code">
         {payload.workerId} · {payload.branch}<br />
         {en ? "Parent" : "父提交"} {payload.parent?.slice(0, 12)} · {en ? "Tree" : "文件树"} {payload.tree?.slice(0, 12)}
