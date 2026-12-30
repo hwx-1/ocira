@@ -233,6 +233,8 @@ export function checkWorktreeAccess(entry: WorktreeListEntry, expectedCommonDir?
 }
 
 export interface DiscoverWorktreesOptions {
+  /** Refuse out-of-scope entries before probing their contents. */
+  permits?: (realPath: string) => boolean;
   /** 仓库身份（commonDir 用于归属核对） */
   repoId: string;
   commonDir: string;
@@ -265,6 +267,7 @@ export function discoverWorktrees(repoRoot: string, options: DiscoverWorktreesOp
   const checkedAt = now();
   const worktrees: GitWorktreeView[] = [];
   entries.forEach((entry, index) => {
+    if (options.permits?.(entry.worktreePath) === false) throw new GitCollabError("PROJECT_OUT_OF_SCOPE", "工作树不在允许范围内");
     const task = options.taskByWorktree?.get(entry.worktreePath);
     const manual = options.manualByWorktree?.get(entry.worktreePath);
     const source: WorktreeSource = task

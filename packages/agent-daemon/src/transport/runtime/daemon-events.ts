@@ -144,7 +144,7 @@ export class DaemonEvents {
       if (client.readyState !== WebSocket.OPEN || !this.services.connections.isAuthed(client)) continue;
       const pairingId = this.services.connections.remotePairingIds.get(client);
       const desktopComputer = type === "computer.action" || type === "approval.required" &&
-        event.desktopOnly && String(event.actionType).startsWith("computer.");
+        event.desktopOnly && (String(event.actionType).startsWith("computer.") || String(event.actionType).startsWith("git."));
       if (desktopComputer && (pairingId || !this.services.connections.isStdio(client))) continue;
       if (pairingId) {
         if (projection === null) projection = new RemotePolicy().event(event);

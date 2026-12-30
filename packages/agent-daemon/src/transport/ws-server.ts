@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
-import { AUTH_RPC_ERRORS, NOT_IMPLEMENTED_RPC_ERROR, RpcRequestSchema, RpcError, type RpcFailure } from "@myagent/protocol-sdk";
+import { AUTH_RPC_ERRORS, GIT_COLLAB_METHOD_NAMES, NOT_IMPLEMENTED_RPC_ERROR, RpcRequestSchema, RpcError, type RpcFailure } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "./named-agent-runtime.js";
 import { AuthRpcError, authService } from "../auth/service.js";
 import { daemonConfig } from "../config.js";
@@ -300,7 +300,7 @@ export class DaemonControlHub {
       }
 
       const parsedMethod = RpcRequestSchema.shape.method.safeParse(method);
-      if (!parsedMethod.success) return fail({ code: -32601, message: unknownMethodMessage(method) });
+      if (!parsedMethod.success && !GIT_COLLAB_METHOD_NAMES.includes(method)) return fail({ code: -32601, message: unknownMethodMessage(method) });
       const handle = this.runtime.routes.get(method);
       if (!handle) return fail({ code: NOT_IMPLEMENTED_RPC_ERROR, message: "当前引擎暂不支持此方法" });
       if (remote) {
@@ -308,7 +308,7 @@ export class DaemonControlHub {
         if (denial) return fail({ code: -32001, message: denial });
       }
       await handle({
-        method: parsedMethod.data, params, ws, localClient,
+        method: method as RpcContext["method"], params, ws, localClient,
         stdio: ws instanceof StdioClient,
         remote,
         pairingId: this.remotePairingIds.get(ws),
