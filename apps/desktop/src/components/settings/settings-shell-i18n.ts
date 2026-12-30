@@ -50,9 +50,10 @@ export function settingsText(lang: Language, key: keyof typeof settingsChrome.en
 /** Search by the setting inside a tab as well as by its parent route. */
 const destinations: Record<string, Array<[string, string, string]>> = {
   general: [
-    ["permissions", "general.permission", "执行权限 沙箱 网络 并发 速度 权限 sandbox permissions network concurrency speed"],
-    ["files", "general.terminalAndFiles", "终端 文件 工作目录 terminal shell files workspace"],
-    ["interface", "general.interface", "语言 输入 隔离 发送 休眠 追问 更新 素材 language isolation send follow-up sleep update"]
+    ["permissions", "general.permission", "执行权限 权限预设 完全访问 只读 permissions access"],
+    ["execution", "general.execution", "任务与执行 沙箱 网络 代理 并发 速度 沙箱隔离 sandbox network concurrency speed"],
+    ["files", "general.inputFiles", "终端 文件 工作目录 输入 隔离 发送 休眠 追问 素材 terminal shell files workspace isolation send follow-up sleep input"],
+    ["interface", "general.interface", "语言 更新 界面 language update"]
   ],
   appearance: [
     ["colors", "appearance.customize", "自定义配色 背景色 文字颜色 对比度 光标 减少动态效果 复制主题 colors background contrast cursor motion copy"],
@@ -67,6 +68,11 @@ const destinations: Record<string, Array<[string, string, string]>> = {
     ["permissions", "browser.permissions", "网站访问权限 网站权限 域名 弹窗 javascript site permissions domains popups"],
     ["history", "browser.history", "历史记录 history"],
     ["general", "browser.general", "下载 书签 缓存 downloads bookmarks cache"]
+  ],
+  plugins: [["mcp", "plugins.mcp", "mcp MCP 连接服务器"]],
+  computerUse: [
+    ["system", "computerUse.permissions", "辅助功能 录屏 屏幕录制 截图测试 系统权限 screen recording accessibility"],
+    ["apps", "computerUse.apps", "应用 授权应用 Bundle ID app allowlist"]
   ],
   configuration: [
     ["models", "configuration.models", "模型筛选 模型过滤 模型可见性 models visibility"],

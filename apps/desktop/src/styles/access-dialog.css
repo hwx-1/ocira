@@ -20,9 +20,9 @@
 .access-dialog dt { font-weight: 600; display: flex; align-items: start; gap: 11px; }
 .access-dialog dt svg { color: var(--text-secondary); flex: none; margin-top: 3px; }
 .access-dialog dd { margin: 0; color: var(--text-secondary); }
-.access-dialog dl > div:last-child { margin-top: 11px; border-top: 1px solid var(--line); padding-bottom: 4px; }
+.access-dialog dl > div:last-child { margin-top: 11px; border-top: 1px solid var(--border); padding-bottom: 4px; }
 .access-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding: 24px var(--access-pad); }
-.access-dialog footer button { min-width: 76px; min-height: 36px; border-radius: 8px; font-size: 13px; border: 1px solid var(--line); }
+.access-dialog footer button { min-width: 76px; min-height: 36px; border-radius: 8px; font-size: 13px; border: 1px solid var(--border); }
 .access-dialog footer .access-confirm { min-width: 140px; background: #ba302b; border-color: transparent; color: white; }
 .access-dialog footer .access-confirm:enabled:hover { background: #a12621; }
 @media (width < 550px) {

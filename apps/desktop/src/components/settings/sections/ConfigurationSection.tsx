@@ -6,9 +6,10 @@ import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
 import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
 import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
+import { ApprovalOptions } from "./PermissionOptions";
 import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
-import { Button, Card, DangerConfirm, Loading, Note, Row, SectionDescription, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
+import { Button, Card, DangerConfirm, Loading, Note, Row, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
 import { updateVisibility, useRuntimeSettingsWrite, visibilityRows, visibilityState } from "./runtime-settings";
 
 interface Diagnostics {
@@ -147,7 +148,6 @@ export function ConfigurationSection() {
 
   return (
     <div>
-      <SectionDescription desc={t("configuration.desc")} />
       {!connected && <Note>{isEn ? "Connect the local engine to edit these settings." : "连接本机引擎后可修改这些设置。"}</Note>}
       {connected && daemon.ready === false && !daemon.loading && !daemon.saving && (
         <Row label={isEn ? "Engine settings not loaded" : "引擎设置尚未读取"}
@@ -160,24 +160,12 @@ export function ConfigurationSection() {
 
       <SettingsTabs label={t("configuration.title")}>
         <SettingsTab value="approval" label={t("configuration.approval")}>
-          <Card title={t("configuration.approval")}>
+          <ApprovalOptions disabled={write.blocked} onChange={changePolicy} />
+          <div className="permission-extras">
+          <Card title={isEn ? "Related settings" : "相关设置"}>
             {fullAccess && !activePermissionPreset(sandbox.mode, approval.policy) && (
               <Note tone="warn">{t("composer.permission.customShellHint", { policy: t(approvalLabelKey[approval.policy]) })}</Note>
             )}
-            {approval.policy === "workspace-auto" && sandbox.mode === "workspace-write" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
-            {approval.policy === "local-auto" && <Note>{t(fullAccess
-              ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>}
-            <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
-              <Segmented<ApprovalPolicy>
-                value={approval.policy} disabled={write.blocked}
-                options={[
-                  ["always", t("configuration.policy.always")],
-                  fullAccess ? ["local-auto", t("configuration.policy.localAuto")] : ["by-risk", t("configuration.policy.byRisk")],
-                  ["never", t("configuration.policy.never")]
-                ]}
-                onChange={changePolicy}
-              />
-            </Row>
             <FullAccessConfirmDialog open={pendingPolicy === "local-auto" && fullAccess && connected}
               policy={approval.policy} confirmDisabled={write.blocked} onCancel={() => setPendingPolicy(null)}
               onConfirm={() => {
@@ -198,11 +186,6 @@ export function ConfigurationSection() {
                 void write.run(() => daemon.update({ approval: { policy: "never" } }));
               }}
             />
-            <Row label={t("configuration.reviewer")} desc={t("configuration.reviewerDesc")}>
-              <Switch label={t("configuration.reviewer")} checked={approval.reviewer === "codex-guardian"}
-                disabled={write.blocked || ((approval.policy !== "by-risk" || daemon.settings.sandbox.mode !== "workspace-write") && approval.reviewer !== "codex-guardian")}
-                onChange={(enabled) => void write.run(() => daemon.update({ approval: { reviewer: enabled ? "codex-guardian" : "human" } }))} />
-            </Row>
             <Row label={t("general.mode")} desc={t("general.modeDesc")}>
               <Button disabled={write.blocked} onClick={() => onNavigate("general", "permissions")}>{t("configuration.openSandbox")}</Button>
             </Row>
@@ -210,6 +193,11 @@ export function ConfigurationSection() {
               <Select label={t("configuration.timeout")} value={String(approval.timeoutMs)} options={timeoutOptions}
                 disabled={write.blocked || armedNever}
                 onChange={(value) => void write.run(() => daemon.update({ approval: { timeoutMs: Number(value) } }))} />
+            </Row>
+            <Row label={t("configuration.reviewer")} desc={t("configuration.reviewerDesc")}>
+              <Switch label={t("configuration.reviewer")} checked={approval.reviewer === "codex-guardian"}
+                disabled={write.blocked || ((approval.policy !== "by-risk" || sandbox.mode !== "workspace-write") && approval.reviewer !== "codex-guardian")}
+                onChange={(enabled) => void write.run(() => daemon.update({ approval: { reviewer: enabled ? "codex-guardian" : "human" } }))} />
             </Row>
             <details className="my-2">
               <summary className="cursor-pointer py-2 text-[13px] font-medium text-fg">
@@ -232,6 +220,7 @@ export function ConfigurationSection() {
             </details>
             <Note>{t("configuration.auditNote")}</Note>
           </Card>
+          </div>
         </SettingsTab>
         <SettingsTab value="models" label={t("configuration.models")}>
           <Card title={isEn ? "Task model visibility" : "任务模型可见性"} right={

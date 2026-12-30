@@ -3,11 +3,12 @@ import { ShieldAlert } from "lucide-react";
 import { SPEED_PRESETS, type SandboxMode, type SandboxNetworkMode, type Speed, type WindowsSandboxBackend } from "@myagent/protocol-sdk";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatKeys } from "../../../lib/shortcuts";
+import { PermissionOptions, ReturnToMcp } from "./PermissionOptions";
 import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
 import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
-import { activePermissionPreset, approvalLabelKey, permissionPresetPatch, permissionPresets } from "../../../lib/permission-presets";
-import { Button, Card, Note, Row, SectionDescription, Segmented, Select, Switch, TextInput } from "../primitives";
+import { activePermissionPreset, approvalLabelKey, permissionPresetPatch } from "../../../lib/permission-presets";
+import { Button, Card, Note, Row, Segmented, Select, Switch, TextInput } from "../primitives";
 import { executionPreset, useRuntimeSettingsWrite } from "./runtime-settings";
 
 const slots: Array<[string, string]> = Array.from({ length: 16 }, (_, i) => [String(i + 1), String(i + 1)]);
@@ -58,7 +59,7 @@ function CommitInput({ value, onCommit, placeholder, disabled, label }: {
 export function GeneralSection() {
   const { lang } = useI18n();
   const isEn = lang === "en";
-  const { daemon, prefs, updatePrefs, connected, onNavigate } = useSettings();
+  const { daemon, prefs, updatePrefs, connected, tabRequest } = useSettings();
   const sandbox = daemon.settings.sandbox;
   const policy = daemon.settings.approval.policy;
   const permissionPreset = activePermissionPreset(sandbox.mode, policy);
@@ -69,7 +70,7 @@ export function GeneralSection() {
   const [armedFullAccess, setArmedFullAccess] = useState(false);
   const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
   const preset = executionPreset(execution);
-  useEffect(() => { if (!connected) setArmedFullAccess(false); }, [connected]);
+  useEffect(() => { setArmedFullAccess(false); }, [connected, policy, sandbox.mode]);
 
   const setSpeed = (speed: Speed) => {
     if (speed !== preset) void write.run(() => daemon.update({ execution: { speed, ...SPEED_PRESETS[speed] } }));
@@ -88,7 +89,6 @@ export function GeneralSection() {
 
   return (
     <div>
-      <SectionDescription desc={t("general.desc")} />
       {!connected && <Note>{isEn ? "The local engine is disconnected. Device preferences are still editable." : "本机引擎未连接，仍可修改设备偏好。"}</Note>}
       {connected && daemon.ready === false && !daemon.loading && !daemon.saving && (
         <Row label={isEn ? "Engine settings not loaded" : "引擎设置尚未读取"}
@@ -100,99 +100,8 @@ export function GeneralSection() {
       {write.error && <div role="alert"><Note tone="err">{write.error}</Note></div>}
 
       <SettingsTabs label={t("general.title")}>
-        <SettingsTab value="interface" label={t("general.interface")}>
-          <Card title={t("general.ui")}>
-            <Row label={t("general.language")}>
-              <Select
-                label={t("general.language")}
-                value={prefs.language}
-                options={[
-                  ["system", t("general.language.system")],
-                  ["zh", t("general.language.zh")],
-                  ["en", t("general.language.en")]
-                ]}
-                onChange={(language) => updatePrefs({ language: language as typeof prefs.language })}
-              />
-            </Row>
-            <Row label={t("general.showContextUsage")} desc={t("general.showContextUsageDesc")}>
-              <Switch
-                label={t("general.showContextUsage")}
-                checked={prefs.showContextUsage}
-                onChange={(showContextUsage) => updatePrefs({ showContextUsage })}
-              />
-            </Row>
-            <Row label={t("general.autoUpdate")} desc={t("general.autoUpdateDesc")}>
-              <Switch label={t("general.autoUpdate")} checked={prefs.autoCheckUpdate} onChange={(autoCheckUpdate) => updatePrefs({ autoCheckUpdate })} />
-            </Row>
-          </Card>
-
-          <Card title={t("general.conversations")}>
-            <Row label={t("general.sendShortcut")}>
-              <Select
-                label={t("general.sendShortcut")}
-                value={prefs.sendShortcut}
-                options={[
-                  ["enter", t("general.sendShortcut.enter")],
-                  ["modEnterMultiline", t("general.sendShortcut.multiline", { modifier })],
-                  ["modEnter", t("general.sendShortcut.modEnter", { modifier })]
-                ]}
-                onChange={(sendShortcut) => updatePrefs({ sendShortcut: sendShortcut as typeof prefs.sendShortcut })}
-              />
-            </Row>
-            <Row label={t("general.followUp")} desc={isEn
-              ? { queue: "Send after the current turn.", steer: "Send between tool calls when possible, or queue for later.", interrupt: "You can send a follow-up when the turn ends." }[daemon.settings.followUp.mode]
-              : { queue: "本轮结束后自动发送。", steer: "优先在工具调用之间发送，无法插入时排队。", interrupt: "本轮结束前无法发送追问。" }[daemon.settings.followUp.mode]}>
-              <Segmented
-                value={daemon.settings.followUp.mode}
-                disabled={write.blocked}
-                options={[
-                  ["queue", t("general.followUp.queue")],
-                  ["steer", t("general.followUp.steer")],
-                  ["interrupt", t("general.followUp.interrupt")]
-                ]}
-                onChange={(mode) => { if (mode !== daemon.settings.followUp.mode) void write.run(() => daemon.update({ followUp: { mode } })); }}
-              />
-            </Row>
-            <Row label={t("general.autoSaveChatAssets")} desc={t("general.autoSaveChatAssetsDesc")}>
-              <Switch
-                label={t("general.autoSaveChatAssets")}
-                checked={sandbox.autoSaveChatAssets === true}
-                disabled={write.blocked || armedFullAccess || (sandbox.mode === "read-only" && !sandbox.autoSaveChatAssets)}
-                onChange={(autoSaveChatAssets) => void write.run(() => daemon.update({ sandbox: { autoSaveChatAssets } }))}
-              />
-            </Row>
-            <Row label={t("general.keepAwakeWhileRunning")} desc={t(wakeSupported
-              ? "general.keepAwakeWhileRunningDesc"
-              : "general.keepAwakeUnsupported")}>
-              <Switch
-                label={t("general.keepAwakeWhileRunning")}
-                checked={daemon.settings.connection.keepAwakeWhileRunning}
-                disabled={write.blocked || !wakeSupported || daemon.settings.connection.keepAwakeAlways}
-                onChange={(keepAwakeWhileRunning) => void write.run(() => daemon.update({ connection: { keepAwakeWhileRunning } }))}
-              />
-            </Row>
-            <Row label={t("general.defaultIsolation")}>
-              <Segmented
-                value={prefs.defaultIsolation}
-                options={[
-                  ["worktree", t("general.defaultIsolation.worktree")],
-                  ["local", t("general.defaultIsolation.local")]
-                ]}
-                onChange={(defaultIsolation) => updatePrefs({ defaultIsolation })}
-              />
-            </Row>
-          </Card>
-        </SettingsTab>
         <SettingsTab value="permissions" label={t("general.permission")}>
-          <Card title={t("general.permission")}>
-            <Row label={t("general.mode")} desc={t("general.modeDesc")}>
-              <Segmented<SandboxMode | "">
-                value={permissionPreset}
-                disabled={write.blocked}
-                options={permissionPresets.map(([value, key]) => [value, t(`general.permission.${key}`)])}
-                onChange={(mode) => { if (mode) setSandboxMode(mode); }}
-              />
-            </Row>
+          <PermissionOptions disabled={write.blocked} onChange={setSandboxMode} />
             {sandbox.mode === "full-access" && !permissionPreset && (
               <Note tone="warn">{t("composer.permission.customShellHint", { policy: t(approvalLabelKey[policy]) })}</Note>
             )}
@@ -204,12 +113,10 @@ export function GeneralSection() {
                 setArmedFullAccess(false);
                 void write.run(() => daemon.update(patch));
               }} />
-            <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
-              <Button disabled={write.blocked} onClick={() => onNavigate("configuration")}>
-                {t(approvalLabelKey[daemon.settings.approval.policy])}
-              </Button>
-            </Row>
-            <Note>{t("composer.permission.platformLimits")}</Note>
+        </SettingsTab>
+        <SettingsTab value="execution" label={t("general.execution")}>
+          {tabRequest?.from === "plugins" && <div className="mb-3"><ReturnToMcp /></div>}
+          <Card title={isEn ? "Sandbox" : "沙箱设置"}>
             <Row
               label={isEn ? "Network access" : "沙箱网络策略"}
               desc={isEn
@@ -276,6 +183,10 @@ export function GeneralSection() {
                 />
               </Row>
             )}
+            <details className="mt-3">
+              <summary className="cursor-pointer text-[13px] text-fg-muted">{isEn ? "System sandbox requirements" : "系统沙箱要求"}</summary>
+              <Note>{t("composer.permission.platformLimits")}</Note>
+            </details>
             {sandbox.mode === "full-access" && (
               <Note tone="warn">
                 <span className="inline-flex items-center gap-1">
@@ -353,7 +264,63 @@ export function GeneralSection() {
             </Row>
           </Card>
         </SettingsTab>
-        <SettingsTab value="files" label={t("general.terminalAndFiles")}>
+        <SettingsTab value="files" label={t("general.inputFiles")}>
+          <Card title={t("general.conversations")}>
+            <Row label={t("general.sendShortcut")}>
+              <Select
+                label={t("general.sendShortcut")}
+                value={prefs.sendShortcut}
+                options={[
+                  ["enter", t("general.sendShortcut.enter")],
+                  ["modEnterMultiline", t("general.sendShortcut.multiline", { modifier })],
+                  ["modEnter", t("general.sendShortcut.modEnter", { modifier })]
+                ]}
+                onChange={(sendShortcut) => updatePrefs({ sendShortcut: sendShortcut as typeof prefs.sendShortcut })}
+              />
+            </Row>
+            <Row label={t("general.followUp")} desc={isEn
+              ? { queue: "Send after the current turn.", steer: "Send between tool calls when possible, or queue for later.", interrupt: "You can send a follow-up when the turn ends." }[daemon.settings.followUp.mode]
+              : { queue: "本轮结束后自动发送。", steer: "优先在工具调用之间发送，无法插入时排队。", interrupt: "本轮结束前无法发送追问。" }[daemon.settings.followUp.mode]}>
+              <Segmented
+                value={daemon.settings.followUp.mode}
+                disabled={write.blocked}
+                options={[
+                  ["queue", t("general.followUp.queue")],
+                  ["steer", t("general.followUp.steer")],
+                  ["interrupt", t("general.followUp.interrupt")]
+                ]}
+                onChange={(mode) => { if (mode !== daemon.settings.followUp.mode) void write.run(() => daemon.update({ followUp: { mode } })); }}
+              />
+            </Row>
+            <Row label={t("general.autoSaveChatAssets")} desc={t("general.autoSaveChatAssetsDesc")}>
+              <Switch
+                label={t("general.autoSaveChatAssets")}
+                checked={sandbox.autoSaveChatAssets === true}
+                disabled={write.blocked || armedFullAccess || (sandbox.mode === "read-only" && !sandbox.autoSaveChatAssets)}
+                onChange={(autoSaveChatAssets) => void write.run(() => daemon.update({ sandbox: { autoSaveChatAssets } }))}
+              />
+            </Row>
+            <Row label={t("general.keepAwakeWhileRunning")} desc={t(wakeSupported
+              ? "general.keepAwakeWhileRunningDesc"
+              : "general.keepAwakeUnsupported")}>
+              <Switch
+                label={t("general.keepAwakeWhileRunning")}
+                checked={daemon.settings.connection.keepAwakeWhileRunning}
+                disabled={write.blocked || !wakeSupported || daemon.settings.connection.keepAwakeAlways}
+                onChange={(keepAwakeWhileRunning) => void write.run(() => daemon.update({ connection: { keepAwakeWhileRunning } }))}
+              />
+            </Row>
+            <Row label={t("general.defaultIsolation")}>
+              <Segmented
+                value={prefs.defaultIsolation}
+                options={[
+                  ["worktree", t("general.defaultIsolation.worktree")],
+                  ["local", t("general.defaultIsolation.local")]
+                ]}
+                onChange={(defaultIsolation) => updatePrefs({ defaultIsolation })}
+              />
+            </Row>
+          </Card>
           <Card title={t("general.terminalAndFiles")}>
             <Row label={t("general.terminalPosition")}>
               <Segmented
@@ -389,6 +356,32 @@ export function GeneralSection() {
                 placeholder="~/.myagent/workspaces/…"
                 onCommit={(defaultWorkspace) => { updatePrefs({ defaultWorkspace }); return true; }}
               />
+            </Row>
+          </Card>
+        </SettingsTab>
+        <SettingsTab value="interface" label={t("general.interface")}>
+          <Card title={t("general.ui")}>
+            <Row label={t("general.language")}>
+              <Select
+                label={t("general.language")}
+                value={prefs.language}
+                options={[
+                  ["system", t("general.language.system")],
+                  ["zh", t("general.language.zh")],
+                  ["en", t("general.language.en")]
+                ]}
+                onChange={(language) => updatePrefs({ language: language as typeof prefs.language })}
+              />
+            </Row>
+            <Row label={t("general.showContextUsage")} desc={t("general.showContextUsageDesc")}>
+              <Switch
+                label={t("general.showContextUsage")}
+                checked={prefs.showContextUsage}
+                onChange={(showContextUsage) => updatePrefs({ showContextUsage })}
+              />
+            </Row>
+            <Row label={t("general.autoUpdate")} desc={t("general.autoUpdateDesc")}>
+              <Switch label={t("general.autoUpdate")} checked={prefs.autoCheckUpdate} onChange={(autoCheckUpdate) => updatePrefs({ autoCheckUpdate })} />
             </Row>
           </Card>
         </SettingsTab>

@@ -64,7 +64,7 @@ export function SettingsShell(props: SettingsShellProps) {
   const palette = themePalette(prefs, mode);
   const [active, setActive] = useState<SectionId>(() => resolveSettingRoute(props.initialSection, SECTION_IDS, "account"));
   const [expanded, setExpanded] = useState(() => initialGroups(active));
-  const [tabRequest, setTabRequest] = useState<{ value: string }>();
+  const [tabRequest, setTabRequest] = useState<{ value: string; from?: string }>();
   const lastNonce = useRef(props.routeNonce);
   const [query, setQuery] = useState("");
   const [navOpen, setNavOpen] = useState(false);
@@ -179,7 +179,7 @@ export function SettingsShell(props: SettingsShellProps) {
       window.requestAnimationFrame(() => contentRef.current?.focus({ preventScroll: true }));
       return;
     }
-    setTabRequest(tab ? { value: tab } : undefined);
+    setTabRequest(tab ? { value: tab, from: active } : undefined);
     setActive(section.id);
     props.onSectionChange?.(section.id);
   }, [active, props.onSectionChange]);
