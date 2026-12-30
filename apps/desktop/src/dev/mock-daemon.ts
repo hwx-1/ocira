@@ -27,6 +27,7 @@ import {
   PROJECT_CONVERSATION_ARCHIVE_FORMAT, PROJECT_CONVERSATION_ARCHIVE_VERSION,
   type ProjectConversationArchive, type ProjectConversationSnapshot
 } from "@myagent/protocol-sdk";
+import { mockReview } from "./mock-review";
 import { createMockEditorMigration } from "./mock-editor-migration";
 import { replacementOptions, type ManagedMemory } from "../lib/memory-manager";
 
@@ -1830,6 +1831,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "worktree.discarded", taskId: task.id, branch: task.branchName });
       return { discarded: true };
     }
+    case "collab.status":
+    case "collab.branches":
+    case "collab.plan":
+    case "git.pushPlan":
+    case "git.mergePlan":
+    case "git.reviewTargets":
     case "git.status":
     case "git.changes":
     case "git.fileDiff":
@@ -1837,35 +1844,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "git.unstage":
     case "git.discard":
     case "git.prStatus":
-    case "worktree.fileDiff": {
-      // 变更页开发预览：使用与真实协议一致的最小数据集，不触碰磁盘或真实 Git。
-      const files = [
-        { status: " M", indexStatus: " ", worktreeStatus: "M", staged: false, unstaged: true, path: "apps/desktop/src/components/ChatView.tsx", additions: 42, deletions: 12 },
-        { status: "M ", indexStatus: "M", worktreeStatus: " ", staged: true, unstaged: false, path: "packages/protocol-sdk/src/git.ts", additions: 28, deletions: 4 },
-        { status: "??", indexStatus: "?", worktreeStatus: "?", untracked: true, staged: false, unstaged: false, path: "apps/desktop/src/components/changes/ChangesWorkspace.tsx", additions: 320, deletions: 0 },
-        { status: " D", indexStatus: " ", worktreeStatus: "D", staged: false, unstaged: true, path: "apps/desktop/src/components/OldPanel.tsx", additions: 0, deletions: 86 },
-        { status: "R ", indexStatus: "R", worktreeStatus: " ", staged: true, unstaged: false, path: "apps/desktop/src/components/editor/NewEditor.tsx", oldPath: "apps/desktop/src/components/editor/OldEditor.tsx", additions: 15, deletions: 8 }
-      ];
-      if (method === "git.status") {
-        return { repoRoot: "/tmp/mock-repo", branch: "main", dirty: true, files, remoteUrl: "https://github.com/example/demo.git", ahead: 2, behind: 0 };
-      }
-      if (method === "git.changes") {
-        const scope = String(params.scope ?? "working");
-        const visible = scope === "staged" ? files.filter((file) => file.staged) : files;
-        return { repoRoot: "/tmp/mock-repo", branch: "main", scope, files: visible, totalAdditions: visible.reduce((n, f) => n + f.additions, 0), totalDeletions: visible.reduce((n, f) => n + f.deletions, 0), generatedAt: Date.now() };
-      }
-      if (method === "git.prStatus") return { available: false, reason: "预览模式未安装 gh CLI", pr: null, checks: [], reviewComments: [], comments: [], failing: 0 };
-      if (method === "git.stage" || method === "git.unstage" || method === "git.discard") return { ok: true, affected: params.paths ?? [], status: { repoRoot: "/tmp/mock-repo", branch: "main", dirty: true, files, remoteUrl: null } };
-      const filePath = String(params.path ?? files[0].path);
-      const oldText = "import React from 'react';\n\nexport function Example() {\n  return <div>old</div>;\n}\n";
-      const newText = "import React, { useMemo } from 'react';\n\nexport function Example() {\n  const value = useMemo(() => 42, []);\n  return <div className=\"new\">{value}</div>;\n}\n";
-      return {
-        repoRoot: "/tmp/mock-repo", path: filePath, oldPath: filePath.includes("NewEditor") ? "apps/desktop/src/components/editor/OldEditor.tsx" : undefined,
-        status: " M", scope: "working", oldText, newText,
-        patch: "@@ -1,6 +1,7 @@\n-import React from 'react';\n+import React, { useMemo } from 'react';\n \n export function Example() {\n-  return <div>old</div>;\n+  const value = useMemo(() => 42, []);\n+  return <div className=\"new\">{value}</div>;\n }\n",
-        binary: false, truncated: false, additions: 3, deletions: 2, oldLineCount: 5, newLineCount: 6
-      };
-    }
+    case "worktree.fileDiff": return mockReview(method, params);
     case "project.activity": {
       const path = params.projectPath;
       const rows = [
