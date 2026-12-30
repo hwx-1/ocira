@@ -1,5 +1,6 @@
 import React from "react";
 import type { ProjectInfo, TaskSummary } from "../../lib/workspace-types";
+import { useShell } from "../../store/shell";
 import { GitCollabWorkspace } from "./GitCollabWorkspace";
 
 interface GitPanelProps {
@@ -35,8 +36,10 @@ export function GitPanel({
   onExpand,
   expanded
 }: GitPanelProps) {
+  const destination = useShell(state => state.gitDestination);
   return (
     <GitCollabWorkspace
+      destination={destination ?? undefined}
       connected={connected}
       projects={projects}
       tasks={tasks}
@@ -47,7 +50,7 @@ export function GitPanel({
       compact={compact}
       active={active}
       reviewOnly={reviewOnly}
-      defaultPath={defaultPath}
+      defaultPath={destination?.cwd ?? defaultPath}
       onExpand={onExpand}
       expanded={expanded}
     />

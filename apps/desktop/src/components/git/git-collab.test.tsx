@@ -10,6 +10,9 @@ vi.mock("../changes/ChangesWorkspace", () => ({
 import type { ApprovalItem } from "../../lib/workspace-types";
 import { DecisionCard, DecisionContext } from "../visual/DecisionCard";
 import { GitCollabWorkspace } from "./GitCollabWorkspace";
+import { WorktreeBranchList } from "./WorktreeBranchList";
+import { GitDetailActions } from "./GitDetailActions";
+import { RepoOverviewHeader } from "./RepoOverviewHeader";
 import { GitConflictBanner } from "./GitConflictBanner";
 import { GitExecutionProgress } from "./GitExecutionProgress";
 import { GitPlanDrawer } from "./GitPlanDrawer";
@@ -34,6 +37,18 @@ import {
 } from "./git-collab-model";
 
 const projects = [{ path: "/Users/dev/ocira", name: "ocira", createdAt: 0 }];
+
+function renderBranchTab(status: ReturnType<typeof createMockCollabStatus>) {
+  return renderToStaticMarkup(
+    <WorktreeBranchList
+      tab="branches" setTab={vi.fn()} worktrees={status.worktrees} branches={status.branches}
+      totalTrees={status.worktrees.length} totalBranches={status.branches.length}
+      defaultMergeTarget="main" protectedBranches={status.repo.protectedBranches} readOnly={false}
+      filter="all" onClearFilter={vi.fn()} checkedWorktrees={new Set()} onToggleCheck={vi.fn()}
+      onSelectWorktree={vi.fn()} onSelectBranch={vi.fn()} onRetryAccess={vi.fn()}
+    />
+  );
+}
 
 describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
   it("加载态展示骨架占位与只读扫描提示", () => {
@@ -96,10 +111,27 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
       />
     );
 
-    // 三个独立动作入口：提交 ≠ 合并 ≠ 推送
-    expect(html).toContain("统一提交…");
-    expect(html).toContain("集成合并…");
-    expect(html).toContain("远程推送…");
+    // 概览只显示选择框，批量提交在选中工作树后出现，单个分支操作位于详情。
+    expect(html).toContain('aria-label="选择工作树 主工作树"');
+    expect(html).not.toContain("统一提交…");
+    expect(html).not.toContain("提交改动…");
+    expect(html).not.toContain("远程推送…");
+    const selected = renderToStaticMarkup(
+      <RepoOverviewHeader options={[]} selectedRepoPath={projects[0].path} status={status}
+        connected loading={false} refreshing={false} onRefresh={vi.fn()} onSelectRepo={vi.fn()}
+        filter="all" filterCounts={{ all: 6, dirty: 3, unpushed: 3, conflict: 0, inaccessible: 1 }}
+        onFilterChange={vi.fn()} selectedBatchCount={2} onClearBatchSelection={vi.fn()}
+        onOpenCommitPlan={vi.fn()} onOpenHistory={vi.fn()} onOpenParallel={vi.fn()} />
+    );
+    expect(selected).toContain("已选 2 个工作树");
+    expect(selected).toContain("统一提交…");
+    const detail = renderToStaticMarkup(
+      <GitDetailActions worktree={status.worktrees[1]} branch={status.branches[1]} target="main"
+        readOnly={false} commit={vi.fn()} merge={vi.fn()} push={vi.fn()} notify={vi.fn()} />
+    );
+    expect(detail).toContain("提交改动…");
+    expect(detail).toContain('aria-label="分支操作"');
+    expect(canMergeBranch(status.branches[1], "main", { repoIsolated: false }).allowed).toBe(true);
 
     // 五类状态独立计数与语义
     expect(html).toContain("未提交 3"); // main: staged 1 + unstaged 2（绝不含 untracked 1）
@@ -114,16 +146,16 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
     expect(html).toContain("外部工具工作树");
     expect(html).toContain("受保护");
 
-    // 不可访问工作树：诚实展示、提供重试定位与移除登记
+    // 不可访问工作树：提供重试定位，不显示未实现的移除登记操作
     expect(html).toContain("无法访问");
     expect(html).toContain("目录已被移走或删除");
     expect(html).toContain("重试定位");
-    expect(html).toContain("移除登记");
+    expect(html).not.toContain("移除登记");
 
-    // 无工作树本地分支分组 + 已合并标无新改动 + 跨克隆提示
-    expect(html).toContain("本地分支（无工作树）");
-    expect(html).toContain("无工作树 · 仅分支引用");
-    expect(html).toContain("无新改动");
+    const branches = renderBranchTab(status);
+    expect(branches).toContain("deepseek/orphan-fix");
+    expect(branches).toContain(" · 无工作树");
+    expect(branches).toContain("已合入 main");
     expect(html).toContain("独立克隆仓库（非共享 worktree）无法直接本地合并");
 
     // 筛选纯函数核验
@@ -192,7 +224,7 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
     ).toBe(true);
   });
 
-  it("远端追踪分支（refs/remotes/*）不混入本地分支列表，默认折叠展示短名且不伪报未设上游", () => {
+  it("远端追踪分支（refs/remotes/*）不混入本地分支列表，在分支页展示短名且不伪报未设上游", () => {
     const base = createMockCollabStatus();
     const withRemoteRefs = {
       ...base,
@@ -238,7 +270,13 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
       />
     );
     expect(html).not.toContain("refs/remotes/origin/fix/app-login-filter");
-    expect(html).toContain("远端分支");
+    expect(html).not.toContain("origin/fix/app-login-filter");
+    const branches = renderBranchTab({ ...withRemoteRefs, branches: remoteBranches(withRemoteRefs.branches) });
+    expect(branches).not.toContain("refs/remotes/");
+    expect(branches).toContain("origin/fix/app-login-filter");
+    expect(branches).toContain("origin/kiros/store-release-1.0.1");
+    expect(branches.match(/>远端分支</g)).toHaveLength(2);
+    expect(branches).not.toContain("未设上游");
   });
 
   it("放大/缩小按钮根据 expanded 状态切换图标与无障碍标签，避免放大后无法缩小", () => {
@@ -318,7 +356,8 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
         initialLoadPhase="ready"
       />
     );
-    expect(html).toContain("全部干净");
+    expect(html).toContain("没有待提交或待推送的改动");
+    expect(html).toContain("无新改动");
     expect(html).not.toContain(">未设上游<");
     expect(html).not.toContain("查看差异");
   });

@@ -119,6 +119,8 @@ interface ShellState {
   dockTabs: DockTab[];
   changesPage: ChangesPage;
   gitDestination: GitDestination | null;
+  returnFromGit: () => void;
+  gitWasMaximized: boolean;
   openGitPage: (destination: Omit<GitDestination, "nonce">) => void;
   dockTab: DockTab | null;
   dockWidth: number;
@@ -238,9 +240,21 @@ export const useShell = create<ShellState>((set, get) => ({
   dockTabs: initialDockPrefs.tabs,
   changesPage: "review",
   gitDestination: null,
+  gitWasMaximized: false,
   openGitPage(destination) {
-    get().openDockTab("git");
-    set({ gitDestination: { ...destination, nonce: Date.now() } });
+    const state = get();
+    const gitWasMaximized = state.changesPage === "review" ? state.dockMaximized : state.gitWasMaximized;
+    set({
+      dockOpen: true, dockTab: "changes", changesPage: "git", dockMaximized: true, gitWasMaximized,
+      dockTabs: state.dockTabs.includes("changes") ? state.dockTabs : [...state.dockTabs, "changes"],
+      gitDestination: { ...destination, nonce: Date.now() }
+    });
+    persistDockPrefs(get());
+  },
+  returnFromGit() {
+    const state = get();
+    set({ dockTab: "changes", changesPage: "review", dockMaximized: state.gitWasMaximized, gitDestination: null });
+    persistDockPrefs(get());
   },
   dockTab: initialDockPrefs.tab,
   dockWidth: initialDockPrefs.width,
@@ -268,12 +282,13 @@ export const useShell = create<ShellState>((set, get) => ({
   },
 
   openDockTab(route, restorePage = false) {
+    if (route === "git") { get().openGitPage({}); return; }
     const tab = dockTabId(route);
     set((state) => ({
       dockOpen: true,
       dockTabs: state.dockTabs.includes(tab) ? state.dockTabs : [...state.dockTabs, tab],
       dockTab: tab,
-      ...(tab === "changes" && !(restorePage && state.dockTabs.includes(tab)) ? { changesPage: route === "git" || route === "worktrees" ? route : "review" as const, gitDestination: null } : {})
+      ...(tab === "changes" && !(restorePage && state.dockTabs.includes(tab)) ? { changesPage: route === "worktrees" ? route : "review" as const, gitDestination: null } : {})
     }));
     persistDockPrefs(get());
   },

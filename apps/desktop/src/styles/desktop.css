@@ -518,6 +518,8 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 #right-tools-dock[data-dock-mode="split"] { border-left: 1px solid var(--border); }
 .oc-tool-tab[data-selected=true] { background: var(--bg-subtle); }
 .oc-tool-tab { min-height: 34px; }
+.oc-tool-header [data-compact=false] .oc-tool-tab { min-width: 110px; }
+.oc-tool-header [data-compact=false] .oc-tool-tab:has(#dock-tab-summary) { min-width: 135px; }
 .oc-tool-tab [role=tab] { font-size: 13px; }
 .oc-tool-tab[data-selected=true] .oc-tool-tab-close { opacity: 1; }
 .oc-tool-tab .oc-tool-tab-close { opacity: 0; }

@@ -35,11 +35,11 @@ function requestList(cwd: string, range: GitReviewRange) {
   return promise;
 }
 
-export function useRepoChanges(source: ChangesSource | null, active = true, { listOnly = false } = {}) {
+export function useRepoChanges(source: ChangesSource | null, active = true, { listOnly = false, startRange }: { listOnly?: boolean; startRange?: GitReviewRange } = {}) {
   const { kind, cwd = "", taskId, baseRef } = source ?? {};
-  const sourceKey = JSON.stringify([kind, cwd, taskId, baseRef]);
-  const initialRange = useMemo<GitReviewRange>(() => kind === "worktree" && baseRef ?
-    { scope: "base", baseRef } : { scope: "working" }, [kind, baseRef]);
+  const sourceKey = JSON.stringify([kind, cwd, taskId, baseRef, startRange]);
+  const initialRange = useMemo<GitReviewRange>(() => startRange ?? (kind === "worktree" && baseRef ?
+    { scope: "base", baseRef } : { scope: "working" }), [kind, baseRef, startRange]);
   const [choice, setChoice] = useState({ sourceKey, range: initialRange });
   if (choice.sourceKey !== sourceKey) setChoice({ sourceKey, range: initialRange });
   const range = choice.sourceKey === sourceKey ? choice.range : initialRange;

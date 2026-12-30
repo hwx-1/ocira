@@ -104,7 +104,6 @@ export interface GitCollabClient {
   }): Promise<GitOperationReceipt>;
   reconcile(operationId: string, expectedPlanFingerprint?: string): Promise<GitOperationReceipt>;
   cancelApproval(params: { approvalId?: string; operationId?: string }): Promise<{ cancelled: boolean }>;
-  forgetWorktree(repoId: string, worktreePath: string): Promise<{ removed: boolean }>;
 }
 
 export class GitCollabRpcError extends Error {
@@ -214,9 +213,6 @@ export function createDaemonGitCollabClient(): GitCollabClient {
     },
     async cancelApproval(params) {
       return daemonRpc.request<{ cancelled: boolean }>(GIT_COLLAB_RPC_METHODS.approvalCancel, params);
-    },
-    async forgetWorktree(repoId, worktreePath) {
-      return daemonRpc.request<{ removed: boolean }>("collab.worktreeForget", { repoId, worktreePath });
     }
   };
 }
@@ -336,6 +332,7 @@ export function worktreeIsClean(wt: GitWorktreeView): boolean {
 export function canSelectForBatchCommit(wt: GitWorktreeView, repoIsolated: boolean): { allowed: boolean; reason?: string } {
   if (repoIsolated || wt.isolated) return { allowed: false, reason: "隔离环境仅支持只读查看" };
   if (wt.access !== "ok") return { allowed: false, reason: `工作树不可访问：${accessReasonLabel(wt)}` };
+  if (wt.stale) return { allowed: false, reason: "工作树状态待核实，请先刷新" };
   if (wt.busy) return { allowed: false, reason: "工作树正在执行任务或 Git 写操作" };
   if (wt.counts.conflict > 0 || wt.mergeInProgress) return { allowed: false, reason: "存在未解决的冲突，需先解决冲突" };
   if (worktreeTrackedDirtyCount(wt) === 0 && wt.counts.untracked === 0) {
@@ -404,7 +401,7 @@ export function worktreeHasUnpushed(wt: GitWorktreeView): boolean {
   if (wt.access !== "ok" || !wt.branch) return false;
   if ((wt.counts.unpushed ?? 0) > 0) return true;
   if (wt.upstream === null) {
-    return wt.counts.committed === null || wt.counts.committed > 0;
+    return (wt.counts.committed ?? 0) > 0;
   }
   return false;
 }
@@ -617,7 +614,7 @@ export function formatFourPartError(error: GitOperationError): FourPartNotice {
         what: "目标工作树不可访问",
         scope: error.message || "目录不存在、权限不足或符号链接越界",
         sideEffect: "已排除出本次操作，未对其他工作树产生副作用",
-        nextStep: "请点击「重试定位」或「移除登记」（不删除本地分支），已提交改动仍可从分支查看",
+        nextStep: "请点击「重试定位」，已提交改动仍可从分支查看",
         tone: "danger"
       };
     case "GIT_LOCKED":

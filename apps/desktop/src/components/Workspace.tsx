@@ -1852,9 +1852,9 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
               selectedTaskId={dockTask?.id ?? null}
               defaultPath={contextProjectPath}
               active={dockVisible && dockTab === "changes" && changesPage === "git"}
+              onSelectTask={id => { handleSelect(id); setDockTab("changes"); }}
               compact={!toolsLayout.focused}
               expanded={dockMaximized}
-              onExpand={toolsLayout.narrow ? undefined : () => setDockMaximized(!dockMaximized)}
               onFollowUp={async (taskId, prompt) => {
                 await ws.followUp(taskId, prompt, { attachmentIds: [] });
               }}

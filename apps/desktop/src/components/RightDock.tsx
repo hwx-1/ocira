@@ -87,6 +87,7 @@ export function RightDock(props: RightDockProps) {
   const stripLimit = useShell((state) => state.dockTabStripLimit);
   const setStripLimit = useShell((state) => state.setDockTabStripLimit);
   const changesPage = useShell(state => state.changesPage);
+  const management = active === "changes" && changesPage !== "review";
   const [visitedPages, setVisitedPages] = useState(() => new Set([changesPage]));
   useEffect(() => {
     if (!allTabs.includes("changes")) setVisitedPages(prev => prev.size ? new Set() : prev);
@@ -101,7 +102,7 @@ export function RightDock(props: RightDockProps) {
   const tabList = useRef<HTMLDivElement>(null);
   const stripSlot = useRef<HTMLDivElement>(null);
   const [stripAvailable, setStripAvailable] = useState(Math.max(0, layout.width - 140));
-  const naturalWidth = tabs.reduce((w, id) => w + (id === "summary" ? 130 : 110), 0) + 4;
+  const naturalWidth = tabs.reduce((w, id) => w + (id === "summary" ? 139 : 114), 0);
   const stripRendered = Math.min(stripLimit ?? naturalWidth, Math.max(0, stripAvailable - 9));
   const compactTabs = (stripLimit !== null && stripLimit <= TAB_STRIP_TIGHT_WIDTH) || stripRendered / Math.max(1, tabs.length) < 82;
   const stripDrag = useRef<{ startX: number; initial: number; width: number } | null>(null);
@@ -123,7 +124,7 @@ export function RightDock(props: RightDockProps) {
     const observer = new ResizeObserver(measure);
     observer.observe(header);
     return () => observer.disconnect();
-  }, [open, tabs.length, layout.focused, layout.narrow]);
+  }, [open, tabs.length, layout.focused, layout.narrow, management]);
   const tabRefs = useRef<Partial<Record<DockTab, HTMLButtonElement | null>>>({});
   const drag = useRef<{ startX: number; startWidth: number; liveWidth: number } | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -132,14 +133,14 @@ export function RightDock(props: RightDockProps) {
     onMenuOpenChange?.(open && menuOpen);
   }, [open, menuOpen, onMenuOpenChange]);
   useEffect(() => {
-    if (!open) setMenuOpen(false);
+    if (!open || management) setMenuOpen(false);
     // Collapse and tab switches keep live panes; an explicitly closed tab must release them.
     setVisited((previous) => {
       const next = new Set([...previous].filter(id => allTabs.includes(id)));
       if (open && active) next.add(active);
       return next.size === previous.size && [...next].every(id => previous.has(id)) ? previous : next;
     });
-  }, [open, active, allTabs]);
+  }, [open, active, allTabs, management]);
   useLayoutEffect(() => {
     if (open && active) {
       const list = tabList.current;
@@ -226,16 +227,6 @@ export function RightDock(props: RightDockProps) {
       (visitedPages.has(page) || changesPage === page) && (
         <div key={page} data-changes-page={page} hidden={changesPage !== page}
           className={changesPage === page ? "flex h-full min-h-0 flex-col" : "hidden"}>
-          {page !== "review" && <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
-            <button type="button" className="oc-button oc-button--compact gap-1.5 text-xs" onClick={() => openTab("changes")}>
-              <ArrowLeft size={14} /> 返回变更
-            </button>
-            <span className="text-xs text-fg-muted">{page === "git" ? "工作树与分支" : "并行任务"}</span>
-            <button type="button" className="oc-button oc-button--compact ml-auto text-xs"
-              onClick={() => openTab(page === "git" ? "worktrees" : "git")}>
-              {page === "git" ? "并行任务" : "工作树与分支"}
-            </button>
-          </div>}
           <div className="min-h-0 flex-1">{page === "review" ? props.changesPane : page === "git" ? props.gitPane : props.worktreesPane}</div>
         </div>
       )),
@@ -274,6 +265,13 @@ export function RightDock(props: RightDockProps) {
         className={`${open ? "flex" : "hidden"} ${layout.focused ? "flex-1" : "shrink-0"} h-full min-h-0 min-w-0 flex-col bg-surface`}
         style={open && !layout.focused ? { width: layout.width } : undefined}>
         <header className="oc-tool-header flex shrink-0 items-center gap-1" data-tauri-drag-region>
+          {management && <>
+            <button type="button" className="oc-button oc-button--compact gap-2 px-2 text-[13px]"
+              onClick={() => useShell.getState().returnFromGit()} aria-label="返回变更"><ArrowLeft size={15} />变更</button>
+            <span className="px-1 text-fg-faint">›</span>
+            <strong className="min-w-0 truncate pl-1.5 text-[13px] font-semibold">{changesPage === "git" ? "工作树与分支" : "并行任务"}</strong>
+          </>}
+          {!management && <>
           {layout.focused && <button type="button" className={ICON_BTN} title="返回对话" aria-label="返回对话" onClick={collapse}><ArrowLeft size={15} /></button>}
           {tabs.length > 0 ? (
             <div ref={stripSlot} className="flex min-w-0 items-center" style={{width: (stripLimit ?? naturalWidth) + 9}}>
@@ -376,6 +374,7 @@ export function RightDock(props: RightDockProps) {
               </div>
             )}
           </div>
+          </>}
           <div className="flex-1" data-tauri-drag-region />
           {!layout.narrow && (
             <button type="button" className={ICON_BTN} title={layout.focused ? "恢复分栏视图" : "最大化工作面板"}
@@ -383,7 +382,7 @@ export function RightDock(props: RightDockProps) {
               {layout.focused ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
             </button>
           )}
-          {!layout.focused && <button type="button" className={ICON_BTN} title="收起右侧工作面板" aria-label="收起右侧工作面板" onClick={collapse}>
+          {(!layout.focused || management) && <button type="button" className={ICON_BTN} title="收起右侧工作面板" aria-label="收起右侧工作面板" onClick={collapse}>
             <PanelRightClose size={15} />
           </button>}
         </header>
