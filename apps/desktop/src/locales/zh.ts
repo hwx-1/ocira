@@ -1456,6 +1456,7 @@ export const zh: Record<string, string> = {
   "update.ready": "v{version} 已安装",
   "update.readyHint": "重启后生效",
   "update.restart": "立即重启",
+  "update.restarting": "正在重启…",
   "update.error": "检查更新失败",
   "update.error.network": "无法连接更新服务器，请检查网络或代理后重试",
   "update.retry": "重试",

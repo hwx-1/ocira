@@ -1456,6 +1456,7 @@ export const en: Record<string, string> = {
   "update.ready": "v{version} installed",
   "update.readyHint": "Restart to finish updating",
   "update.restart": "Restart now",
+  "update.restarting": "Restarting…",
   "update.error": "Update check failed",
   "update.error.network": "Couldn't reach the update server. Check your network or proxy and try again.",
   "update.retry": "Retry",

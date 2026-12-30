@@ -9,7 +9,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{ipc::Channel, Manager, ResourceId, Webview};
+use tauri::{ipc::Channel, AppHandle, Manager, ResourceId, Webview};
 use tauri_plugin_updater::Update;
 
 const CONNECTIONS: usize = 4;
@@ -18,6 +18,7 @@ const MAX_SIZE: usize = 512 * 1024 * 1024;
 
 #[tauri::command]
 pub async fn install_desktop_update(
+    app: AppHandle,
     webview: Webview,
     rid: ResourceId,
     progress: Channel<(usize, Option<u64>)>,
@@ -58,7 +59,10 @@ pub async fn install_desktop_update(
             if let Some(bytes) = parallel_download(&client, url, &report).await {
                 // Update::install verifies the signature before installing. Never
                 // retry installation or suppress a verification error.
-                return update.install(bytes).map_err(|e| e.to_string());
+                update.install(bytes).map_err(|e| e.to_string())?;
+                let launch_ctx = app.state::<crate::app_relaunch::LaunchContext>();
+                crate::app_relaunch::refresh_installed_bundle(&launch_ctx);
+                return Ok(());
             }
         }
     }
@@ -74,7 +78,10 @@ pub async fn install_desktop_update(
             || {},
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let launch_ctx = app.state::<crate::app_relaunch::LaunchContext>();
+    crate::app_relaunch::refresh_installed_bundle(&launch_ctx);
+    Ok(())
 }
 
 type Report<'a> = dyn Fn(usize, usize) + Sync + 'a;

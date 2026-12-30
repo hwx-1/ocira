@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { ArrowUpCircle, CheckCircle2, Loader2, RefreshCw, X } from "lucide-react";
 import { t, useI18n } from "../lib/i18n";
 import { loadPrefs } from "../lib/prefs";
@@ -25,6 +24,13 @@ interface UpdateLike {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** 触发底层原生重启命令（由 Rust 侧等待旧进程退出并释放 macOS Dock 占用后再拉起新版） */
+export async function requestDesktopRelaunch(
+  call: (cmd: string) => Promise<void> = (cmd) => invoke<void>(cmd),
+): Promise<void> {
+  await call("relaunch_desktop_app");
+}
 
 /** 更新源在部分网络下不可达（GitHub Releases），把底层报错转成可读文案 */
 function updateErrorMessage(err: unknown): string {
@@ -63,9 +69,12 @@ export function UpdateBanner() {
   const [percent, setPercent] = useState(0);
   const [transfer, setTransfer] = useState<{ done: number; total: number; speed: number; etaSeconds: number | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [restartError, setRestartError] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   /** 下载安装期间不允许重新触发检查，否则会丢掉正在进行的下载 */
   const installingRef = useRef(false);
+  const restartingRef = useRef(false);
 
   useEffect(() => () => {
     void update?.close?.().catch(() => {});
@@ -73,10 +82,11 @@ export function UpdateBanner() {
 
   const doCheck = useCallback(async (manualCheck = false) => {
     if (!isTauri && !isMockPreview) return;
-    if (installingRef.current) return;
+    if (installingRef.current || restartingRef.current) return;
     setManual(manualCheck);
     setPhase("checking");
     setError(null);
+    setRestartError(null);
     setDismissed(false);
     try {
       if (isMockPreview) {
@@ -168,11 +178,21 @@ export function UpdateBanner() {
   };
 
   const restart = async () => {
+    if (restartingRef.current) return;
     if (isMockPreview) {
       window.location.reload();
       return;
     }
-    await relaunch();
+    restartingRef.current = true;
+    setRestarting(true);
+    setRestartError(null);
+    try {
+      await requestDesktopRelaunch();
+    } catch (err) {
+      restartingRef.current = false;
+      setRestarting(false);
+      setRestartError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   // 静默检查（启动时）不显示「检查中」，避免每次启动都闪一下卡片
@@ -257,10 +277,18 @@ export function UpdateBanner() {
             <>
               <div className="text-[13px] font-semibold">{t("update.ready", { version: update?.version ?? "" })}</div>
               <div className="mt-0.5 text-[12px] text-fg-muted">{t("update.readyHint")}</div>
+              {restartError && (
+                <div className="mt-1 text-[12px] leading-[1.5] break-words text-red">{restartError}</div>
+              )}
               <div className="mt-2.5 flex items-center gap-1.5">
-                <button type="button" className={primaryBtn} onClick={() => void restart()}>
-                  <RefreshCw size={13} />
-                  {t("update.restart")}
+                <button
+                  type="button"
+                  className={`${primaryBtn} disabled:opacity-60`}
+                  disabled={restarting}
+                  onClick={() => void restart()}
+                >
+                  {restarting ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                  {restarting ? t("update.restarting") : t("update.restart")}
                 </button>
               </div>
             </>
@@ -288,7 +316,7 @@ export function UpdateBanner() {
           )}
         </div>
 
-        {phase !== "downloading" && (
+        {phase !== "downloading" && !restarting && (
           <button
             type="button"
             className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md text-fg-faint hover:bg-hover hover:text-fg"

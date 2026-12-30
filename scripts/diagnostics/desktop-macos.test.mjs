@@ -176,3 +176,162 @@ test("a different build can silently read the first build's isolated Keychain it
     }
     assert.equal(list(), original);
   });
+
+test("desktop relaunch bypasses tauri-plugin-process and never spawns macOS open -n", () => {
+  const root = new URL("../../apps/desktop/", import.meta.url);
+  const read = rel => fs.readFileSync(new URL(rel, root), "utf8");
+  const pkg = JSON.parse(read("package.json"));
+  const caps = JSON.parse(read("src-tauri/capabilities/default.json"));
+  const cargoToml = read("src-tauri/Cargo.toml");
+  const mainRs = read("src-tauri/src/main.rs");
+  const libRs = read("src-tauri/src/lib.rs");
+  const relaunchRs = read("src-tauri/src/app_relaunch.rs");
+  const updateRs = read("src-tauri/src/update_download.rs");
+
+  assert.equal(pkg.dependencies["@tauri-apps/plugin-process"], undefined);
+  assert.ok(!caps.permissions.includes("process:allow-restart"));
+  assert.doesNotMatch(cargoToml, /tauri-plugin-process/);
+  assert.doesNotMatch(libRs, /tauri_plugin_process/);
+  assert.match(mainRs, /maybe_run_relaunch_helper[\s\S]*myagent_desktop_lib::run/);
+  assert.match(updateRs, /refresh_installed_bundle/);
+  assert.match(relaunchRs, /Command::new\("\/usr\/bin\/open"\)\s*\.arg\(bundle\)/);
+  assert.doesNotMatch(relaunchRs, /Command::new\("\/usr\/bin\/open"\)[\s\S]{0,120}"-n"/);
+  assert.match(relaunchRs, /LSRegisterURL/);
+  assert.match(relaunchRs, /EVFILT_PROC/);
+});
+
+test("macos relaunch FFI constants match Darwin SDK on arm64 and x86_64 and helper stays invisible to Dock",
+  { skip: process.platform !== "darwin" }, t => {
+    const relaunchRs = fs.readFileSync(new URL("../../apps/desktop/src-tauri/src/app_relaunch.rs", import.meta.url), "utf8");
+    const extract = name => {
+      const m = new RegExp(`const ${name}:\\s*[a-z0-9_]+\\s*=\\s*([^;]+);`).exec(relaunchRs);
+      assert.ok(m, `Missing constant ${name} in app_relaunch.rs`);
+      return m[1].replaceAll("_", "");
+    };
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-relaunch-abi-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    // 1. Verify every hardcoded Darwin ABI constant & struct layout against Apple SDK headers on both architectures.
+    const abiSource = `
+      #include <stddef.h>
+      #include <stdint.h>
+      #include <sys/types.h>
+      #include <sys/event.h>
+      #include <sys/time.h>
+      #include <sys/stat.h>
+      #include <fcntl.h>
+      #include <errno.h>
+      #include <CoreFoundation/CoreFoundation.h>
+      #include <CoreServices/CoreServices.h>
+
+      _Static_assert(sizeof(struct kevent) == 32, "kevent size");
+      _Static_assert(offsetof(struct kevent, ident) == 0 && sizeof(((struct kevent*)0)->ident) == 8, "ident");
+      _Static_assert(offsetof(struct kevent, filter) == 8 && sizeof(((struct kevent*)0)->filter) == 2, "filter");
+      _Static_assert(offsetof(struct kevent, flags) == 10 && sizeof(((struct kevent*)0)->flags) == 2, "flags");
+      _Static_assert(offsetof(struct kevent, fflags) == 12 && sizeof(((struct kevent*)0)->fflags) == 4, "fflags");
+      _Static_assert(offsetof(struct kevent, data) == 16 && sizeof(((struct kevent*)0)->data) == 8, "data");
+      _Static_assert(offsetof(struct kevent, udata) == 24 && sizeof(((struct kevent*)0)->udata) == 8, "udata");
+      _Static_assert(sizeof(struct timespec) == 16, "timespec size");
+      _Static_assert(EVFILT_PROC == (${extract("EVFILT_PROC")}), "EVFILT_PROC");
+      _Static_assert(EV_ADD == (${extract("EV_ADD")}), "EV_ADD");
+      _Static_assert(EV_ENABLE == (${extract("EV_ENABLE")}), "EV_ENABLE");
+      _Static_assert(EV_ONESHOT == (${extract("EV_ONESHOT")}), "EV_ONESHOT");
+      _Static_assert(NOTE_EXIT == (${extract("NOTE_EXIT")}u), "NOTE_EXIT");
+      _Static_assert(F_SETFD == (${extract("F_SETFD")}), "F_SETFD");
+      _Static_assert(FD_CLOEXEC == (${extract("FD_CLOEXEC")}), "FD_CLOEXEC");
+      _Static_assert(AT_FDCWD == (${extract("AT_FDCWD")}), "AT_FDCWD");
+      _Static_assert(ESRCH == (${extract("ESRCH")}), "ESRCH");
+      _Static_assert(EINTR == (${extract("EINTR")}), "EINTR");
+      _Static_assert(sizeof(Boolean) == 1 && sizeof(OSStatus) == 4 && sizeof(CFIndex) == 8, "CF/LS types");
+      int main(void) { return 0; }
+    `;
+    const abiFile = path.join(root, "abi.c");
+    const abiBin = path.join(root, "abi");
+    fs.writeFileSync(abiFile, abiSource);
+    for (const arch of ["arm64", "x86_64"]) {
+      execFileSync("/usr/bin/clang", ["-arch", arch, "-framework", "CoreFoundation", "-framework", "CoreServices", abiFile, "-o", abiBin]);
+    }
+
+    // 2. Verify a bundled binary linking AppKit+WebKit+CoreServices stays completely invisible to
+    //    LaunchServices/Dock when running the early kqueue+LSRegisterURL helper path before NSApplication init.
+    const app = path.join(root, "Ocira.app");
+    const macos = path.join(app, "Contents", "MacOS");
+    fs.mkdirSync(macos, { recursive: true });
+    const plist = path.join(app, "Contents", "Info.plist");
+    fs.writeFileSync(plist, JSON.stringify({
+      CFBundlePackageType: "APPL", CFBundleIdentifier: "com.myagent.desktop.relaunch-test",
+      CFBundleShortVersionString: config.version, CFBundleExecutable: "myagent-desktop"
+    }));
+    execFileSync("/usr/bin/plutil", ["-convert", "xml1", plist]);
+    const helperBin = path.join(macos, "myagent-desktop");
+    const helperC = `
+      #include <stdio.h>
+      #include <stdlib.h>
+      #include <string.h>
+      #include <unistd.h>
+      #include <fcntl.h>
+      #include <sys/event.h>
+      #include <sys/stat.h>
+      #include <CoreFoundation/CoreFoundation.h>
+      #include <CoreServices/CoreServices.h>
+
+      extern void *objc_getClass(const char *);
+      int main(int argc, char **argv) {
+        if (argc == 99) printf("%p", objc_getClass("NSApplication"));
+        if (argc != 4) return 2;
+        pid_t parent = (pid_t)atoi(argv[1]);
+        const char *bundle = argv[2];
+        const char *marker = argv[3];
+        int kq = kqueue();
+        if (kq < 0) return 3;
+        fcntl(kq, F_SETFD, FD_CLOEXEC);
+        struct kevent ch;
+        EV_SET(&ch, parent, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(kq, &ch, 1, NULL, 0, NULL) < 0) return 4;
+        printf("OCIRA_RELAUNCH_ARMED %d\\n", (int)getpid());
+        fflush(stdout);
+        struct kevent ev;
+        struct timespec ts = { 5, 0 };
+        if (kevent(kq, NULL, 0, &ev, 1, &ts) <= 0 || !(ev.fflags & NOTE_EXIT)) return 5;
+        utimensat(AT_FDCWD, bundle, NULL, 0);
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8*)bundle, (CFIndex)strlen(bundle), 1);
+        if (url) { LSRegisterURL(url, 1); CFRelease(url); }
+        FILE *f = fopen(marker, "w");
+        if (!f) return 6;
+        fprintf(f, "launched-after-%d\\n", (int)parent);
+        fclose(f);
+        return 0;
+      }
+    `;
+    execFileSync("/usr/bin/clang", [
+      "-framework", "AppKit", "-framework", "WebKit",
+      "-framework", "CoreFoundation", "-framework", "CoreServices",
+      "-x", "c", "-", "-o", helperBin
+    ], { input: helperC });
+
+    const marker = path.join(root, "relaunched.txt");
+    const sleeper = spawnSync("/bin/sh", ["-c", `
+      /bin/sleep 10 &
+      target=$!
+      trap 'kill "$target" 2>/dev/null || true' EXIT
+      "${helperBin}" "$target" "${app}" "${marker}" > "${root}/handshake.txt" &
+      helper=$!
+      for i in $(seq 1 100); do
+        [ -s "${root}/handshake.txt" ] && break
+        /bin/sleep 0.05
+      done
+      hpid=$(awk '{print $2}' "${root}/handshake.txt")
+      [ -n "$hpid" ] || { echo "NO_HANDSHAKE"; exit 8; }
+      lsinfo=$(/usr/bin/lsappinfo find "pid=$hpid")
+      printf '%s' "$lsinfo" > "${root}/lsinfo.txt"
+      # Verify marker does NOT exist while target is still alive
+      if [ -e "${marker}" ]; then echo "EARLY_LAUNCH"; exit 9; fi
+      kill "$target" 2>/dev/null || true
+      wait "$target" 2>/dev/null || true
+      wait "$helper"
+    `], { encoding: "utf8" });
+    assert.equal(sleeper.status, 0, sleeper.stderr || sleeper.stdout);
+    assert.match(fs.readFileSync(path.join(root, "handshake.txt"), "utf8"), /^OCIRA_RELAUNCH_ARMED \d+/);
+    assert.equal(fs.readFileSync(path.join(root, "lsinfo.txt"), "utf8").trim(), "");
+    assert.match(fs.readFileSync(marker, "utf8"), /^launched-after-\d+/);
+  });

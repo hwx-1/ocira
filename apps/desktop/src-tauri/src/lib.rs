@@ -1,3 +1,4 @@
+mod app_relaunch;
 mod engine_startup;
 mod platform;
 mod update_download;
@@ -40,6 +41,7 @@ struct EngineState {
     // Serialize generation validation + state transitions. Never held over an await.
     lifecycle: Mutex<()>,
     child: Mutex<Option<CommandChild>>,
+    child_pid: Mutex<Option<u32>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
     alive: Mutex<bool>,
@@ -65,6 +67,7 @@ impl Default for EngineState {
         Self {
             lifecycle: Mutex::new(()),
             child: Mutex::new(None),
+            child_pid: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             alive: Mutex::new(false),
@@ -384,6 +387,7 @@ fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
     push_engine_log(app, format!("[host] stage=host.spawn phase=ok elapsedMs={} gen={gen} attempt={attempt}", started.elapsed().as_millis()));
     {
         let state = app.state::<EngineState>();
+        *state.child_pid.lock().unwrap() = Some(child.pid());
         *state.child.lock().unwrap() = Some(child);
     }
 
@@ -426,6 +430,7 @@ fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
                     let was_ready = *state.alive.lock().unwrap();
                     set_alive(&handle, false);
                     *state.child.lock().unwrap() = None;
+                    *state.child_pid.lock().unwrap() = None;
                     reject_all_pending(&handle, "本机引擎已退出");
                     let exit_msg = format!("引擎进程已退出（exit code={:?}）", payload.code);
                     let diagnostic = engine_startup::exit_diagnostic(was_ready, payload.code, lock_marker);
@@ -496,22 +501,44 @@ fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
 }
 
 fn stop_engine(app: &AppHandle, shutting_down: bool) {
-    let state = app.state::<EngineState>();
-    let _guard = state.lifecycle.lock().unwrap();
-    stop_engine_locked(app, shutting_down);
+    let _ = stop_engine_returning_pid(app, shutting_down);
 }
 
-fn stop_engine_locked(app: &AppHandle, shutting_down: bool) {
+fn stop_engine_returning_pid(app: &AppHandle, shutting_down: bool) -> Option<u32> {
+    let state = app.state::<EngineState>();
+    let _guard = state.lifecycle.lock().unwrap();
+    stop_engine_locked(app, shutting_down)
+}
+
+fn stop_engine_locked(app: &AppHandle, shutting_down: bool) -> Option<u32> {
     let state = app.state::<EngineState>();
     if shutting_down {
         state.shutting_down.store(true, Ordering::SeqCst);
     }
     state.generation.fetch_add(1, Ordering::SeqCst);
+    let pid = state.child_pid.lock().unwrap().take();
     if let Some(child) = state.child.lock().unwrap().take() {
         let _ = child.kill();
     }
     set_alive(app, false);
     reject_all_pending(app, "本机引擎已停止");
+    pid
+}
+
+/// Persist window state and wait briefly for the sidecar engine to release
+/// `engine.lock` before `app.exit(0)` hands off to the relaunch helper.
+pub(crate) async fn shutdown_for_relaunch(app: &AppHandle) {
+    save_window_state_now(app);
+    if let Some(pid) = stop_engine_returning_pid(app, true) {
+        let _ = tokio::task::spawn_blocking(move || {
+            app_relaunch::wait_for_pid_gone(pid, Duration::from_secs(2));
+        })
+        .await;
+    }
+}
+
+pub fn maybe_run_relaunch_helper() -> Option<i32> {
+    app_relaunch::maybe_run_helper_from_env()
 }
 
 /// 前端统一入口：一次 JSON-RPC 调用（替代原先的 ws://127.0.0.1:9527）
@@ -1151,13 +1178,15 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
         .manage(WindowStateTracker::default())
+        .manage(app_relaunch::LaunchContext::capture())
+        .manage(app_relaunch::RelaunchGate::default())
         .invoke_handler(tauri::generate_handler![
+            app_relaunch::relaunch_desktop_app,
             update_download::install_desktop_update,
             daemon_rpc,
             platform::platform_login,
