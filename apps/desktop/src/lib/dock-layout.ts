@@ -1,5 +1,5 @@
 export const DOCK_MIN_WIDTH = 320;
-export const DOCK_DEFAULT_WIDTH = 440;
+export const DOCK_DEFAULT_WIDTH = 585;
 /** Layout properties expressed in client/CSS pixels (after UI zoom). */
 const CHAT_MIN_WIDTH = 360;
 const DIVIDER_WIDTH = 5;

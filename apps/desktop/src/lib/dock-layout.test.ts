@@ -13,13 +13,29 @@ describe("工具面板分栏", () => {
     expect(dockLayout(685, 600, false)).toMatchObject({ narrow: false, width: 320 });
     expect(dockLayout(684, 600, false)).toMatchObject({ narrow: true, focused: true, width: 684 });
     expect(dockLayout(990, 440, true)).toMatchObject({ narrow: false, focused: true, width: 990 });
-    expect(normalizeDockWidth(Number.NaN)).toBe(440);
+    expect(normalizeDockWidth(Number.NaN)).toBe(585);
   });
 });
 
 describe("工具标签状态", () => {
   const initial = useShell.getState();
   afterEach(() => useShell.setState(initial, true));
+
+  it("工作树和分支共用变更标签，关闭后清理二级页面", () => {
+    const state = useShell.getState();
+    state.openDockTab("changes");
+    state.openDockTab("git");
+    state.openDockTab("worktrees");
+    expect(useShell.getState()).toMatchObject({ dockTabs: ["changes"], dockTab: "changes", changesPage: "worktrees" });
+    state.openGitPage({ cwd: "/project", action: "history" });
+    state.openDockTab("files");
+    state.closeDockTab("files");
+    expect(useShell.getState()).toMatchObject({ dockTab: "changes", changesPage: "git", gitDestination: { action: "history" } });
+    state.openDockTab("changes");
+    expect(useShell.getState()).toMatchObject({ changesPage: "review", gitDestination: null });
+    state.closeDockTab("changes");
+    expect(useShell.getState().dockTabs).toEqual([]);
+  });
 
   it("标签栏缩放与主体宽度相互独立，恢复自动扩展不更改标签", () => {
     const state = useShell.getState();

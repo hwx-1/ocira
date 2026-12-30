@@ -514,7 +514,12 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 #right-tools-dock:has(#dock-pane-summary:not([hidden])) .oc-tool-header, .oc-summary {
   background: color-mix(in srgb, var(--bg-main) 62%, var(--oc-aside));
 }
-.oc-tool-header { padding-inline: 10px; height: var(--oc-bar); }
+.oc-tool-header { padding-inline: 10px 14px; height: var(--oc-bar); border-bottom: 1px solid var(--border); }
+#right-tools-dock[data-dock-mode="split"] { border-left: 1px solid var(--border); }
+.oc-tool-tab[data-selected=true] { background: var(--bg-subtle); }
+.oc-tool-tab { min-height: 34px; }
+.oc-tool-tab [role=tab] { font-size: 13px; }
+.oc-tool-tab[data-selected=true] .oc-tool-tab-close { opacity: 1; }
 .oc-tool-tab .oc-tool-tab-close { opacity: 0; }
 .oc-tool-tab:hover .oc-tool-tab-close, .oc-tool-tab:focus-within .oc-tool-tab-close { opacity: 1; }
 .oc-tool-tab:only-child [role=tab] { font-size: 13px; }

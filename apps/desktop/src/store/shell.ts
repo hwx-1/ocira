@@ -9,6 +9,13 @@ import { DOCK_DEFAULT_WIDTH, normalizeDockWidth, normalizeTabStripLimit, TAB_STR
 export type PaneKind = "terminal" | "editor" | "diff" | "browser";
 export type DockTab = "summary" | "files" | "browser" | "changes" | "terminal" | "git" | "worktrees";
 
+/** Legacy routes stay callable, but all three occupy one persistent Changes tab. */
+export function dockTabId(tab: DockTab): DockTab {
+  return tab === "git" || tab === "worktrees" ? "changes" : tab;
+}
+export type ChangesPage = "review" | "git" | "worktrees";
+export type GitDestination = { cwd?: string; action?: "commit" | "history"; taskId?: string; nonce: number };
+
 const VALID_DOCK_TABS = new Set<DockTab>(["summary", "files", "browser", "changes", "terminal", "git", "worktrees"]);
 function isDockTab(value: unknown): value is DockTab {
   return typeof value === "string" && VALID_DOCK_TABS.has(value as DockTab);
@@ -61,12 +68,12 @@ function loadDockPrefs(): DockPrefs {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<Omit<DockPrefs, "tab" | "tabs">> & { tab?: unknown; tabs?: unknown };
     const tabs: DockTab[] = Array.isArray(parsed.tabs)
-      ? Array.from(new Set(parsed.tabs.filter(isDockTab)))
+      ? Array.from(new Set(parsed.tabs.filter(isDockTab).map(dockTabId)))
       : isDockTab(parsed.tab)
-        ? [parsed.tab]
+        ? [dockTabId(parsed.tab)]
         : [];
-    const tab = isDockTab(parsed.tab) && tabs.includes(parsed.tab)
-      ? parsed.tab
+    const tab = isDockTab(parsed.tab) && tabs.includes(dockTabId(parsed.tab))
+      ? dockTabId(parsed.tab)
       : (tabs[0] ?? null);
     const width = Number(parsed.width);
     return {
@@ -110,6 +117,9 @@ interface ShellState {
   dockOpen: boolean;
   hideTaskSummary: () => void;
   dockTabs: DockTab[];
+  changesPage: ChangesPage;
+  gitDestination: GitDestination | null;
+  openGitPage: (destination: Omit<GitDestination, "nonce">) => void;
   dockTab: DockTab | null;
   dockWidth: number;
   dockMaximized: boolean;
@@ -117,7 +127,7 @@ interface ShellState {
   setDockTabStripLimit: (width: number | null, persist?: boolean) => void;
   toggleDockTabStrip: () => void;
   setDockOpen: (open: boolean) => void;
-  openDockTab: (tab: DockTab) => void;
+  openDockTab: (tab: DockTab, restorePage?: boolean) => void;
   closeDockTab: (tab: DockTab) => void;
   setDockTab: (tab: DockTab) => void;
   toggleDock: (tab?: DockTab) => void;
@@ -226,6 +236,12 @@ export const useShell = create<ShellState>((set, get) => ({
   focusedPaneId: null,
   dockOpen: initialDockPrefs.open,
   dockTabs: initialDockPrefs.tabs,
+  changesPage: "review",
+  gitDestination: null,
+  openGitPage(destination) {
+    get().openDockTab("git");
+    set({ gitDestination: { ...destination, nonce: Date.now() } });
+  },
   dockTab: initialDockPrefs.tab,
   dockWidth: initialDockPrefs.width,
   dockMaximized: initialDockPrefs.maximized,
@@ -251,16 +267,19 @@ export const useShell = create<ShellState>((set, get) => ({
     persistDockPrefs(get());
   },
 
-  openDockTab(tab) {
+  openDockTab(route, restorePage = false) {
+    const tab = dockTabId(route);
     set((state) => ({
       dockOpen: true,
       dockTabs: state.dockTabs.includes(tab) ? state.dockTabs : [...state.dockTabs, tab],
-      dockTab: tab
+      dockTab: tab,
+      ...(tab === "changes" && !(restorePage && state.dockTabs.includes(tab)) ? { changesPage: route === "git" || route === "worktrees" ? route : "review" as const, gitDestination: null } : {})
     }));
     persistDockPrefs(get());
   },
 
-  closeDockTab(tab) {
+  closeDockTab(route) {
+    const tab = dockTabId(route);
     set((state) => {
       const index = state.dockTabs.indexOf(tab);
       if (index === -1) return state;
@@ -269,7 +288,8 @@ export const useShell = create<ShellState>((set, get) => ({
         state.dockTab === tab
           ? (nextTabs[Math.min(index, nextTabs.length - 1)] ?? null)
           : state.dockTab;
-      return { dockTabs: nextTabs, dockTab: nextTab, dockMaximized: nextTab !== null && state.dockMaximized };
+      return { dockTabs: nextTabs, dockTab: nextTab, dockMaximized: nextTab !== null && state.dockMaximized,
+        ...(tab === "changes" ? { changesPage: "review" as const, gitDestination: null } : {}) };
     });
     persistDockPrefs(get());
   },
@@ -286,7 +306,8 @@ export const useShell = create<ShellState>((set, get) => ({
       persistDockPrefs(get());
       return;
     }
-    if (state.dockOpen && state.dockTab === tab) {
+    if (state.dockOpen && state.dockTab === dockTabId(tab) &&
+        (dockTabId(tab) !== "changes" || (tab === "changes" ? "review" : tab) === state.changesPage)) {
       set({ dockOpen: false, dockMaximized: false });
       persistDockPrefs(get());
       return;

@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowLeftFromLine, ArrowRightFromLine, Check, FolderGit2, FolderOpen, GitCompareArrows, GitPullRequest,
+  ArrowLeft, Check, FolderOpen, GitCompareArrows,
   Globe, ListTodo, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, Search, Terminal, X
 } from "lucide-react";
 import { DOCK_DEFAULT_WIDTH, DOCK_MIN_WIDTH, dockLayout, TAB_STRIP_MIN_WIDTH, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
@@ -25,13 +25,11 @@ interface RightDockProps {
 }
 
 const FEATURES = [
-  { id: "browser", label: "浏览器", desc: "打开网页、验证本地预览", icon: Globe },
-  { id: "changes", label: "代码审查", desc: "检查工作区或任务工作树的差异", icon: GitCompareArrows },
+  { id: "changes", label: "变更", desc: "审阅改动、提交记录与分支", icon: GitCompareArrows },
   { id: "files", label: "文件", desc: "浏览、查找和编辑项目文件", icon: FolderOpen },
   { id: "terminal", label: "终端", desc: "保留当前命令行会话", icon: Terminal },
-  { id: "summary", label: "任务详情", desc: "查看执行进度、待办和关联文件", icon: ListTodo },
-  { id: "git", label: "Git 协同", desc: "多工作树与分支协同、统一提交、集成合并与推送审批", icon: GitPullRequest },
-  { id: "worktrees", label: "工作树", desc: "管理分支和并行任务", icon: FolderGit2 }
+  { id: "browser", label: "浏览器", desc: "打开网页、验证本地预览", icon: Globe },
+  { id: "summary", label: "任务详情", desc: "查看执行进度、待办和关联文件", icon: ListTodo }
 ] as const satisfies readonly { id: DockTab; label: string; desc: string; icon: typeof Globe }[];
 const FEATURE_BY_ID = Object.fromEntries(FEATURES.map((item) => [item.id, item])) as Record<DockTab, typeof FEATURES[number]>;
 const ICON_BTN = "oc-button oc-button--icon oc-button--compact h-8 w-8 shrink-0";
@@ -66,7 +64,7 @@ export function DesktopToolbar(props: { project?: string; title: string } | { ch
         const previous = shell.dockTab === "summary" && !task
           ? shell.dockTabs.slice().reverse().find(id => id !== "summary")
           : shell.dockTab;
-        shell.openDockTab(previous ?? (task ? "summary" : "files"));
+        shell.openDockTab(previous ?? (task ? "summary" : "files"), true);
       }}>
       <PanelRightOpen size={17} aria-hidden />
     </button>
@@ -88,15 +86,23 @@ export function RightDock(props: RightDockProps) {
   const toggleMaximized = useShell((state) => state.toggleDockMaximized);
   const stripLimit = useShell((state) => state.dockTabStripLimit);
   const setStripLimit = useShell((state) => state.setDockTabStripLimit);
-  const toggleStrip = useShell((state) => state.toggleDockTabStrip);
+  const changesPage = useShell(state => state.changesPage);
+  const [visitedPages, setVisitedPages] = useState(() => new Set([changesPage]));
+  useEffect(() => {
+    if (!allTabs.includes("changes")) setVisitedPages(prev => prev.size ? new Set() : prev);
+    else if (open && active === "changes") {
+      setVisitedPages(prev => prev.has(changesPage) ? prev : new Set([...prev, changesPage]));
+    }
+  }, [open, active, allTabs, changesPage]);
   const [visited, setVisited] = useState<Set<DockTab>>(() => new Set(open && active ? [active] : []));
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const tabList = useRef<HTMLDivElement>(null);
   const stripSlot = useRef<HTMLDivElement>(null);
-  const [stripAvailable, setStripAvailable] = useState(Math.max(0, layout.width - 96));
-  const stripRendered = Math.min(stripLimit ?? Infinity, Math.max(0, stripAvailable - 9));
+  const [stripAvailable, setStripAvailable] = useState(Math.max(0, layout.width - 140));
+  const naturalWidth = tabs.reduce((w, id) => w + (id === "summary" ? 130 : 110), 0) + 4;
+  const stripRendered = Math.min(stripLimit ?? naturalWidth, Math.max(0, stripAvailable - 9));
   const compactTabs = (stripLimit !== null && stripLimit <= TAB_STRIP_TIGHT_WIDTH) || stripRendered / Math.max(1, tabs.length) < 82;
   const stripDrag = useRef<{ startX: number; initial: number; width: number } | null>(null);
   const setRenderedStrip = (width: number, persist = false) => {
@@ -111,12 +117,13 @@ export function RightDock(props: RightDockProps) {
   useLayoutEffect(() => {
     const el = stripSlot.current;
     if (!el || !open || !tabs.length) return;
-    const measure = () => setStripAvailable(el.clientWidth);
+    const header = el.parentElement!;
+    const measure = () => setStripAvailable(Math.max(0, header.clientWidth - (layout.focused && layout.narrow ? 96 : layout.focused ? 132 : 132)));
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(el);
+    observer.observe(header);
     return () => observer.disconnect();
-  }, [open, tabs.length]);
+  }, [open, tabs.length, layout.focused, layout.narrow]);
   const tabRefs = useRef<Partial<Record<DockTab, HTMLButtonElement | null>>>({});
   const drag = useRef<{ startX: number; startWidth: number; liveWidth: number } | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -190,7 +197,7 @@ export function RightDock(props: RightDockProps) {
     });
   };
   const select = (id: DockTab, focus = false) => {
-    openTab(id);
+    openTab(id, true);
     if (focus) requestAnimationFrame(() => tabRefs.current[id]?.focus());
   };
   const remove = (id: DockTab) => {
@@ -215,7 +222,24 @@ export function RightDock(props: RightDockProps) {
   const badgeOf = (id: DockTab) => id === "files" ? props.filesBadge : id === "changes" ? props.changesBadge : undefined;
   const panes: Record<DockTab, React.ReactNode> = {
     summary: props.summaryPane, files: props.filesPane, browser: props.browserPane,
-    changes: props.changesPane, terminal: props.terminalPane, git: props.gitPane, worktrees: props.worktreesPane
+    changes: (["review", "git", "worktrees"] as const).map(page =>
+      (visitedPages.has(page) || changesPage === page) && (
+        <div key={page} data-changes-page={page} hidden={changesPage !== page}
+          className={changesPage === page ? "flex h-full min-h-0 flex-col" : "hidden"}>
+          {page !== "review" && <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+            <button type="button" className="oc-button oc-button--compact gap-1.5 text-xs" onClick={() => openTab("changes")}>
+              <ArrowLeft size={14} /> 返回变更
+            </button>
+            <span className="text-xs text-fg-muted">{page === "git" ? "工作树与分支" : "并行任务"}</span>
+            <button type="button" className="oc-button oc-button--compact ml-auto text-xs"
+              onClick={() => openTab(page === "git" ? "worktrees" : "git")}>
+              {page === "git" ? "并行任务" : "工作树与分支"}
+            </button>
+          </div>}
+          <div className="min-h-0 flex-1">{page === "review" ? props.changesPane : page === "git" ? props.gitPane : props.worktreesPane}</div>
+        </div>
+      )),
+    terminal: props.terminalPane, git: null, worktrees: null
   };
 
   return (
@@ -252,7 +276,7 @@ export function RightDock(props: RightDockProps) {
         <header className="oc-tool-header flex shrink-0 items-center gap-1" data-tauri-drag-region>
           {layout.focused && <button type="button" className={ICON_BTN} title="返回对话" aria-label="返回对话" onClick={collapse}><ArrowLeft size={15} /></button>}
           {tabs.length > 0 ? (
-            <div ref={stripSlot} className="flex min-w-0 flex-1 items-center">
+            <div ref={stripSlot} className="flex min-w-0 items-center" style={{width: (stripLimit ?? naturalWidth) + 9}}>
               <div ref={tabList} role="tablist" aria-label="工作面板标签" data-compact={compactTabs}
                 style={{ width: stripRendered }}
                 className="no-scrollbar flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto px-0.5 py-0.5">
@@ -260,7 +284,7 @@ export function RightDock(props: RightDockProps) {
                 const { icon: Icon, label } = FEATURE_BY_ID[id];
                 const selected = active === id;
                 return <div key={id} role="presentation" data-selected={selected}
-                  className={`oc-tool-tab group flex flex-none items-center rounded-lg pr-0.5 ${selected && tabs.length > 1 ? "bg-active" : "hover:bg-hover"}`}>
+                  className={`oc-tool-tab group flex flex-none items-center rounded-lg pr-0.5 ${selected ? "bg-active" : "hover:bg-hover"}`}>
                   <button ref={(node) => { tabRefs.current[id] = node; }} type="button" role="tab" id={`dock-tab-${id}`}
                     aria-label={label} title={label} aria-selected={selected} aria-controls={`dock-pane-${id}`} tabIndex={selected ? 0 : -1}
                     className={`oc-button oc-button--compact flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md pl-2 pr-1 text-xs whitespace-nowrap focus-visible:outline-offset-[-2px]! ${selected ? "font-medium text-fg" : "text-fg-muted"}`}
@@ -315,12 +339,14 @@ export function RightDock(props: RightDockProps) {
           )}
           <div ref={menuRef} className="relative shrink-0">
             <button ref={menuButton} type="button" className={`${ICON_BTN} ${menuOpen ? "bg-active text-fg" : ""}`}
-              title="添加功能标签" aria-label="添加功能标签" aria-expanded={menuOpen} aria-controls="dock-tool-menu"
+              title="添加页面" aria-label="添加页面" aria-expanded={menuOpen} aria-controls="dock-tool-menu"
               onClick={() => setMenuOpen((prev) => !prev)}>
               <Plus size={16} />
             </button>
             {menuOpen && (
-              <div id="dock-tool-menu" role="group" aria-label="所有工具" className="oc-popover absolute right-0 top-full z-[70] mt-1.5 max-h-[calc(100vh-80px)] w-52 overflow-y-auto p-1.5"
+              <div id="dock-tool-menu" role="group" aria-label="添加页面" className="oc-popover absolute top-full z-[70] mt-1.5 max-h-[calc(100vh-80px)] w-[218px] overflow-y-auto p-1.5"
+                style={{ left: Math.min(0, (menuRef.current?.closest("header")?.getBoundingClientRect().right ?? 0) -
+                  (menuRef.current?.getBoundingClientRect().left ?? 0) - 228) }}
                 onKeyDown={e => {
                   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
                   e.preventDefault();
@@ -340,31 +366,21 @@ export function RightDock(props: RightDockProps) {
                     {tabs.includes(id) && <Check size={13} className="text-fg-faint" aria-hidden />}
                   </button>
                 ))}
-                {props.onQuickOpenFile && <div className="mt-1 pt-1">
+                {props.onQuickOpenFile && <div className="mt-1 border-t border-line pt-1">
                   <button data-tool-menu type="button" className="oc-button flex w-full items-center justify-start gap-2 px-2.5 py-2 text-left text-xs"
                     onClick={() => { setMenuOpen(false); props.onQuickOpenFile?.(); }}>
                     <Search size={14} className="text-fg-muted" /><span className="flex-1">快速打开文件</span>
                     <kbd className="text-[10px] text-fg-faint">{IS_MAC ? "⌘P" : "Ctrl+P"}</kbd>
                   </button>
                 </div>}
-                {tabs.length > 0 && <button data-tool-menu type="button"
-                  className="oc-button flex w-full justify-start gap-2 px-2.5 py-2 text-xs"
-                  onClick={() => { setMenuOpen(false); toggleStrip(); menuButton.current?.focus(); }}>
-                  {stripLimit === null ? <ArrowLeftFromLine size={14} /> : <ArrowRightFromLine size={14} />}
-                  {stripLimit === null ? "缩短顶部标签栏" : "展开顶部标签栏"}
-                </button>}
-                {!layout.narrow && <button data-tool-menu type="button"
-                  className="oc-button flex w-full justify-start gap-2 px-2.5 py-2 text-xs"
-                  onClick={() => { setMenuOpen(false); toggleMaximized(); menuButton.current?.focus(); }}>
-                  {layout.focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-                  {layout.focused ? "恢复分栏视图" : "最大化工作面板"}
-                </button>}
               </div>
             )}
           </div>
-          {!layout.narrow && layout.focused && (
-            <button type="button" className={ICON_BTN} title="恢复分栏视图" aria-label="恢复分栏视图" onClick={toggleMaximized}>
-              <Minimize2 size={15} />
+          <div className="flex-1" data-tauri-drag-region />
+          {!layout.narrow && (
+            <button type="button" className={ICON_BTN} title={layout.focused ? "恢复分栏视图" : "最大化工作面板"}
+              aria-label={layout.focused ? "恢复分栏视图" : "最大化工作面板"} onClick={toggleMaximized}>
+              {layout.focused ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
             </button>
           )}
           {!layout.focused && <button type="button" className={ICON_BTN} title="收起右侧工作面板" aria-label="收起右侧工作面板" onClick={collapse}>

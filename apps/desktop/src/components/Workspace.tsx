@@ -204,6 +204,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
+  const changesPage = useShell(state => state.changesPage);
   const dockWidth = useShell((state) => state.dockWidth);
   const dockMaximized = useShell((state) => state.dockMaximized);
   const setDockTab = useShell((state) => state.setDockTab);
@@ -233,7 +234,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   }, []);
   const toolsLayout = dockLayout(toolsAvailableWidth, dockWidth, dockMaximized);
   const dockSplit = dockOpen && !toolsLayout.focused;
-  const changesOpen = dockOpen && dockTab === "changes" && view === "tasks";
+  const changesOpen = dockOpen && dockTab === "changes" && changesPage === "review" && view === "tasks";
   const [groupProjectPath, setGroupProjectPath] = useState<string | null>(null);
   const [browserRequest, setBrowserRequest] = useState<{ id: number; url: string }>();
   /** Git / 完整审阅页请求打开的文件；nonce 保证同一路径再次点击也能触发 */
@@ -1787,7 +1788,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
                     baseRefOverride={detail?.worktree?.baseRef}
                     compact={!toolsLayout.focused}
                     connected={ws.connState === "open"}
-                    active={dockVisible && dockTab === "changes"}
+                    active={dockVisible && dockTab === "changes" && changesPage === "review"}
                     focusFileRequest={focusChangeFile}
                     onExpand={() => setDockMaximized(true)}
                     onFollowUp={async (taskId, prompt) => {
@@ -1830,7 +1831,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
               <GitPanel
                 reviewOnly
                 defaultPath={contextProjectPath}
-                active={dockVisible && dockTab === "changes"}
+                active={dockVisible && dockTab === "changes" && changesPage === "review"}
                 connected={ws.connState === "open"}
                 projects={ws.projects}
                 tasks={ws.tasks}
@@ -1854,7 +1855,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
               tasks={ws.tasks}
               selectedTaskId={dockTask?.id ?? null}
               defaultPath={contextProjectPath}
-              active={dockVisible && dockTab === "git"}
+              active={dockVisible && dockTab === "changes" && changesPage === "git"}
               compact={!toolsLayout.focused}
               expanded={dockMaximized}
               onExpand={toolsLayout.narrow ? undefined : () => setDockMaximized(!dockMaximized)}
