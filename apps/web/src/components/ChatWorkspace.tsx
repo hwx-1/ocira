@@ -9,6 +9,7 @@ import type { SendShortcutPref } from "@/lib/prefs";
 import type { useCloudChat } from "@/lib/use-cloud-chat";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { ModelPicker } from "@/components/ModelPicker";
+import { hasLocalGitWriteIntent } from "@/components/remote/remote-git-collab-model";
 import { Button } from "@/components/ui/button";
 
 function ImageAttachments({ attachments }: { attachments?: CloudAttachmentView[] }) {
@@ -311,6 +312,22 @@ export function ChatWorkspace({
         className="mx-auto w-full max-w-3xl px-4 pb-4"
       >
         <div className="rounded-2xl border border-input bg-background p-2 shadow-popover focus-within:ring-2 focus-within:ring-ring">
+          {hasLocalGitWriteIntent(input) && (
+            <div
+              role="status"
+              className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2 text-xs text-[var(--warning-fg)]"
+            >
+              <span>
+                云端对话工作台无法直接访问本地 Git 仓库或执行多分支提交/合并/推送。请使用桌面端「Git 协同」或前往已配对的远程控制页。
+              </span>
+              <Link
+                href="/remote"
+                className="shrink-0 font-medium underline underline-offset-4 hover:opacity-80"
+              >
+                前往 /remote
+              </Link>
+            </div>
+          )}
           {queuedMessages.length > 0 && (
             <div className="mb-1.5 space-y-1 rounded-xl border border-border bg-surface px-2 py-1.5">
               <p className="text-[11px] text-muted-foreground">等待发送 · 本轮结束后自动发出（点停止会立即发出）</p>

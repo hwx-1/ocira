@@ -130,7 +130,11 @@ export const EngineSettingsSchema = z.object({
     branchTemplate: z.string().min(1).default("myagent/{taskId}"),
     mergeStrategy: MergeStrategySchema.default("squash"),
     /** 创建 PR 后尝试开启自动合并（需要 gh 且仓库允许） */
-    prAutoMerge: z.boolean().default(false)
+    prAutoMerge: z.boolean().default(false),
+    /** 受保护分支：合并/推送计划需二次确认（§4.6） */
+    protectedBranches: z.array(z.string().min(1)).default(["main", "master"]),
+    /** 额外隔离前缀（位于这些前缀下的仓库只读）；os.tmpdir() 始终隔离 */
+    isolatedPrefixes: z.array(z.string()).default([])
   }).default({}),
 
   plugins: z.object({
@@ -218,6 +222,8 @@ export const EngineSettingsSchema = z.object({
     allowedProjects: z.array(z.string()).default([]),
     /** 允许远端镜像交互终端并（凭输入租约）写入 */
     allowTerminal: z.boolean().default(true),
+    /** 允许远端 Git 写操作（提交/合并/推送；默认关闭，开启后仍需 allowDispatch + 每次审批） */
+    allowGitWrite: z.boolean().default(false),
     /**
      * 端到端加密模式：off = 配对只发 v1 静态密钥；on = 新配对走 v2 握手（已配对的 v1 设备仍可用）；
      * only = 锁定 v2，拒绝一切 v1 帧（需在两个客户端都发版后再打开）

@@ -1,3 +1,4 @@
+import { migrateGitCollab } from "./schema/git-collab.js";
 import type Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
@@ -51,6 +52,7 @@ export class DaemonDatabase {
       backupBeforePluginMigration(this.db, dbPath, daemonConfig.homeDir);
       this.db.pragma("journal_mode = WAL");
       this.pluginRegistry = this.transaction(() => initializeSchema(this.db, daemonConfig.homeDir));
+      this.transaction(() => migrateGitCollab(this.db));
       this.memory = new MemoryStore(this.db, undefined, memoryOwner, requireMemoryPolicy);
       this.repositories = createRepositories(this.db, this.memory);
       attachDatabaseMethods(this, this.repositories);

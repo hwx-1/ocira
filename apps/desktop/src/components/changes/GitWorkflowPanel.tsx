@@ -1,10 +1,18 @@
 import { ChoiceCheck } from "../Controls";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, GitCommitHorizontal, Loader2, Send, Sparkles, Upload } from "lucide-react";
-import type { GitStatusResult, PrStatusResult } from "@myagent/protocol-sdk";
+import { ChevronDown, ChevronRight, GitCommitHorizontal, Loader2, Send, ShieldCheck, Sparkles, Upload } from "lucide-react";
+import {
+  GIT_COLLAB_RPC_METHODS,
+  type GitCollabResponse,
+  type GitOperationPlan,
+  type GitOperationReceipt,
+  type GitStatusResult,
+  type PrStatusResult
+} from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { buildPrFeedback } from "../../lib/pr-feedback";
 import type { TaskSummary } from "../../lib/workspace-types";
+import { isCommitTarget, isPushTarget, planFingerprintOf } from "../git/git-collab-model";
 
 interface GitWorkflowPanelProps {
   cwd: string;
@@ -24,7 +32,9 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
   const [open, setOpen] = useState(Boolean(defaultOpen));
   const [tab, setTab] = useState<"commit" | "pr">("commit");
   const [message, setMessage] = useState("");
-  const [commitAll, setCommitAll] = useState(true);
+  const [includeUntracked, setIncludeUntracked] = useState(false);
+  const [pendingPlan, setPendingPlan] = useState<GitOperationPlan | null>(null);
+  const [secondaryAck, setSecondaryAck] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,10 +64,102 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
 
   useEffect(() => {
     setMessage("");
+    setPendingPlan(null);
+    setSecondaryAck(false);
     setNotice(null);
     setError(null);
     setPr(null);
   }, [cwd]);
+
+  const unwrapPlan = (raw: GitCollabResponse<GitOperationPlan> | GitOperationPlan): GitOperationPlan => {
+    if ("ok" in raw) {
+      if (raw.ok) return raw.result;
+      throw new Error(raw.error.message);
+    }
+    return raw;
+  };
+
+  const requestCommitPlan = () =>
+    void run("commitPlan", async () => {
+      const raw = await daemonRpc.request<GitCollabResponse<GitOperationPlan> | GitOperationPlan>(
+        GIT_COLLAB_RPC_METHODS.plan,
+        {
+          cwd,
+          intent: {
+            action: "commit",
+            targets: [{ worktreePath: cwd, branch: status?.branch ?? undefined }],
+            includeUntracked,
+            message: message.trim()
+          }
+        }
+      );
+      setPendingPlan(unwrapPlan(raw));
+      setSecondaryAck(false);
+      return "已生成本地提交计划，请确认后执行（不合并、不推送）";
+    });
+
+  const requestPushPlan = () =>
+    void run("pushPlan", async () => {
+      const raw = await daemonRpc.request<GitCollabResponse<GitOperationPlan> | GitOperationPlan>(
+        GIT_COLLAB_RPC_METHODS.pushPlan,
+        { cwd, branch: status?.branch ?? undefined, setUpstream: true }
+      );
+      setPendingPlan(unwrapPlan(raw));
+      setSecondaryAck(false);
+      return "已生成远端推送计划，请核对提交列表后确认（禁用 --force）";
+    });
+
+  const executePendingPlan = () => {
+    if (!pendingPlan) return;
+    if (pendingPlan.action === "commit") {
+      const target = pendingPlan.targets.find(isCommitTarget);
+      if (!target) return;
+      const paths = target.files
+        .filter((f) => f.group !== "conflict" && (f.group === "untracked" ? includeUntracked : f.selected))
+        .map((f) => f.path);
+      void run("commit", async () => {
+        const res = await daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.commitExecute, {
+          planId: pendingPlan.planId,
+          planFingerprint: planFingerprintOf(pendingPlan),
+          targets: [{ targetKey: target.targetKey, paths }],
+          message: message.trim(),
+          confirmToken: target.requiresSecondConfirm ? target.secondConfirmToken : undefined,
+          origin: "desktop"
+        });
+        const item = res.targets[0];
+        if (res.state !== "done" || item?.status !== "done") {
+          throw new Error(item?.error?.message ?? "提交未完成");
+        }
+        setPendingPlan(null);
+        setMessage("");
+        return `已本地提交 ${item.afterSha?.slice(0, 7) ?? ""}（${item.files ?? paths.length} 个文件，未推送）`;
+      });
+      return;
+    }
+    if (pendingPlan.action === "push") {
+      const target = pendingPlan.targets.find(isPushTarget);
+      if (!target) return;
+      void run("push", async () => {
+        const res = await daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.pushExecute, {
+          planId: pendingPlan.planId,
+          planFingerprint: planFingerprintOf(pendingPlan),
+          targetKey: target.targetKey,
+          confirmToken: target.requiresSecondConfirm ? target.secondConfirmToken : undefined,
+          origin: "desktop"
+        });
+        const item = res.targets[0];
+        if (res.state === "uncertain") {
+          setPendingPlan(null);
+          return "推送结果待核实，请在 Git 协同面板刷新核对（系统未重复推送）";
+        }
+        if (res.state !== "done" || item?.status !== "done") {
+          throw new Error(item?.error?.message ?? "推送被拒绝");
+        }
+        setPendingPlan(null);
+        return `已推送 ${target.localBranch} → ${target.remote}/${target.remoteBranch}（${item.pushedCommits ?? target.commits.length} 个提交）`;
+      });
+    }
+  };
 
   const run = async (kind: string, fn: () => Promise<string>) => {
     setError(null);
@@ -126,37 +228,92 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
               {busy === "message" ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
               AI 生成提交信息
             </button>
-            <label className="flex items-center gap-1 text-[11px] text-fg-faint" title="关闭后只提交已暂存内容">
-              <ChoiceCheck checked={commitAll} onChange={setCommitAll} />
-              提交全部变更
+            <label className="flex items-center gap-1 text-[11px] text-fg-faint" title="默认仅提交已跟踪改动，开启后才纳入未跟踪文件">
+              <ChoiceCheck checked={includeUntracked} onChange={setIncludeUntracked} />
+              包含未跟踪文件
             </label>
             <div className="flex-1" />
             <button
               type="button"
               className="oc-button oc-button--compact gap-1 px-2.5 text-[11.5px]"
               disabled={!connected || busy !== null}
-              onClick={() => void run("push", async () => {
-                const res = await daemonRpc.request<{ branch: string }>("git.push", { cwd });
-                return `已推送 ${res.branch}`;
-              })}
-              title="推送到 origin 当前分支（绝不 force push）"
+              onClick={requestPushPlan}
+              title="预览远程推送计划并单独确认（绝不 force push）"
             >
-              {busy === "push" ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />} 推送
+              {busy === "pushPlan" ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />} 推送…
             </button>
             <button
               type="button"
               className="oc-button oc-button--primary gap-1 px-3 text-xs"
               disabled={!connected || busy !== null || !message.trim() || !status?.dirty}
-              onClick={() => void run("commit", async () => {
-                const res = await daemonRpc.request<{ sha: string; files: number; branch: string }>("git.commit", { cwd, message, all: commitAll });
-                setMessage("");
-                return `已提交 ${res.sha}（${res.files} 个文件）到 ${res.branch}`;
-              })}
+              onClick={requestCommitPlan}
             >
-              {busy === "commit" ? <Loader2 size={12} className="animate-spin" /> : <GitCommitHorizontal size={13} />}
-              {commitAll ? "提交全部变更" : "提交已暂存"}
+              {busy === "commitPlan" ? <Loader2 size={12} className="animate-spin" /> : <GitCommitHorizontal size={13} />}
+              生成提交确认卡…
             </button>
           </div>
+
+          {pendingPlan && (
+            <div className="mt-2.5 rounded-lg border border-line bg-surface p-2.5 text-xs">
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <ShieldCheck size={13} className="text-amber" aria-hidden />
+                <span>
+                  {pendingPlan.action === "commit"
+                    ? "确认本地提交（不会合并、不会推送）"
+                    : "确认远程推送（离开本机，已禁用 --force）"}
+                </span>
+              </div>
+              <div className="mt-1 text-[11px] text-fg-muted">
+                仓库：{pendingPlan.repo.name} · 快照 <code className="font-code">{pendingPlan.planId.slice(0, 10)}</code>
+                {pendingPlan.action === "commit" && (() => {
+                  const t = pendingPlan.targets.find(isCommitTarget);
+                  if (!t) return null;
+                  const tracked = t.files.filter((f) => f.group !== "untracked").length;
+                  const untracked = t.files.filter((f) => f.group === "untracked").length;
+                  return ` · 分支 ${t.branch} · 已跟踪 ${tracked} 个，未跟踪 ${untracked} 个（${includeUntracked ? "已勾选纳入" : "默认不含"}）`;
+                })()}
+                {pendingPlan.action === "push" && (() => {
+                  const t = pendingPlan.targets.find(isPushTarget);
+                  if (!t) return null;
+                  return ` · ${t.localBranch} → ${t.remote}/${t.remoteBranch} · ${t.commits.length} 个提交`;
+                })()}
+              </div>
+              {pendingPlan.targets[0]?.blockReason && (
+                <div role="alert" className="mt-1.5 rounded bg-red-bg px-2 py-1 text-[11px] text-red">
+                  预检阻断：{pendingPlan.targets[0].blockReason.message}
+                </div>
+              )}
+              {pendingPlan.requiresSecondConfirm && (
+                <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] text-amber">
+                  <ChoiceCheck checked={secondaryAck} onChange={setSecondaryAck} />
+                  <span>我已知晓目标涉及受保护分支/新建远端分支/外部工作树，确认执行</span>
+                </label>
+              )}
+              <div className="mt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  className="oc-button oc-button--compact px-2.5 text-[11.5px]"
+                  disabled={busy !== null}
+                  onClick={() => setPendingPlan(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="oc-button oc-button--primary oc-button--compact gap-1 px-2.5 text-[11.5px]"
+                  disabled={
+                    busy !== null ||
+                    Boolean(pendingPlan.targets[0]?.blockReason) ||
+                    (pendingPlan.requiresSecondConfirm && !secondaryAck)
+                  }
+                  onClick={executePendingPlan}
+                >
+                  {busy === "commit" || busy === "push" ? <Loader2 size={12} className="animate-spin" /> : null}
+                  {pendingPlan.action === "commit" ? "确认提交（不推送）" : "确认推送至远端"}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

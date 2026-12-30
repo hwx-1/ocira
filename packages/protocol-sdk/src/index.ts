@@ -15,6 +15,7 @@ export * from "./remote-groups.js";
 export * from "./remote-e2ee.js";
 export * from "./remote-sync.js";
 export * from "./git.js";
+export * from "./git-collab.js";
 export * from "./settings.js";
 export * from "./browser.js";
 export * from "./bots.js";

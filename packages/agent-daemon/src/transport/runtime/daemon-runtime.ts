@@ -1,3 +1,4 @@
+import { GitCollabRpc } from "../rpc/git-collab.js";
 import type { WebSocket } from "ws";
 import { daemonConfig } from "../../config.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -148,7 +149,8 @@ export class DaemonRuntime {
       this.account.routes,
       new MigrationRpc().routes,
       new RemoteRpc().routes,
-      new GitRpc(this).routes
+      new GitRpc(this).routes,
+      new GitCollabRpc(this.events).routes
     ]);
   }
 

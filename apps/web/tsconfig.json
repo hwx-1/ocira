@@ -25,6 +25,9 @@
     "paths": {
       "@/*": [
         "./src/*"
+      ],
+      "@myagent/protocol-sdk": [
+        "../../packages/protocol-sdk/src/index.ts"
       ]
     }
   },

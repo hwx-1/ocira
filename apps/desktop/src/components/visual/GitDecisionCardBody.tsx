@@ -1,0 +1,386 @@
+import React, { useState } from "react";
+import {
+  AlertTriangle,
+  ExternalLink,
+  GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  ShieldAlert,
+  Trash2,
+  Upload
+} from "lucide-react";
+import type { GitAction, GitOperationPlan } from "@myagent/protocol-sdk";
+import { ChoiceCheck } from "../Controls";
+import {
+  actionTitle,
+  compactPathSuffix,
+  isCommitTarget,
+  isMergeTarget,
+  isPushTarget,
+  sourceLabel
+} from "../git/git-collab-model";
+
+export interface GitApprovalPayload {
+  planId?: string;
+  planFingerprint?: string;
+  action?: GitAction;
+  repoId?: string;
+  repoName?: string;
+  repoPath?: string;
+  botName?: string;
+  plan?: GitOperationPlan;
+  targets?: Array<{
+    targetKey?: string;
+    worktreePath?: string;
+    branch?: string;
+    sourceBranch?: string;
+    targetBranch?: string;
+    remote?: string;
+    remoteBranch?: string;
+    source?: string;
+    filesCount?: number;
+    untrackedCount?: number;
+    requiresSecondConfirm?: boolean;
+    targetProtected?: boolean;
+  }>;
+  excludesSummary?: string;
+  expiresAt?: number;
+  stale?: boolean;
+  clarification?: {
+    reason: "multiple_repos" | "ambiguous_scope" | "target_missing" | "target_inaccessible";
+    candidates: Array<{ repoId: string; label: string; subtitle?: string }>;
+  };
+}
+
+interface GitDecisionCardBodyProps {
+  actionType: string;
+  payload: GitApprovalPayload;
+  en?: boolean;
+  onSelectRepoCandidate?: (repoId: string) => void;
+  onConfirmScope?: (selectedTargetKeys: string[], includeUntracked: boolean) => void;
+}
+
+function ActionBadge({ action }: { action?: GitAction }) {
+  switch (action) {
+    case "commit":
+      return (
+        <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-fg">
+          <GitCommitHorizontal size={11} aria-hidden />
+          仅本地提交（不合并、不推送）
+        </span>
+      );
+    case "merge":
+      return (
+        <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-fg">
+          <GitMerge size={11} aria-hidden />
+          仅本地合并（不推送）
+        </span>
+      );
+    case "push":
+      return (
+        <span className="inline-flex items-center gap-1 rounded border border-amber-border bg-amber-bg px-1.5 py-0.5 text-[11px] font-medium text-amber">
+          <Upload size={11} aria-hidden />
+          远程推送（禁用 --force）
+        </span>
+      );
+    case "discard":
+      return (
+        <span className="inline-flex items-center gap-1 rounded border border-red/35 bg-red-bg px-1.5 py-0.5 text-[11px] font-medium text-red">
+          <Trash2 size={11} aria-hidden />
+          永久丢弃改动（不可撤销）
+        </span>
+      );
+    default:
+      return (
+        <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-fg">
+          <GitBranch size={11} aria-hidden />
+          Git 协同操作
+        </span>
+      );
+  }
+}
+
+export function isGitDecisionAction(actionType: string): boolean {
+  return (
+    actionType === "git.commit" ||
+    actionType === "git.merge" ||
+    actionType === "git.push" ||
+    actionType === "git.discard" ||
+    actionType === "git.commitPlan" ||
+    actionType === "git.mergePlan" ||
+    actionType === "git.pushPlan" ||
+    actionType === "git.discardPlan" ||
+    actionType === "git.clarify"
+  );
+}
+
+function inferAction(actionType: string, payload: GitApprovalPayload): GitAction {
+  if (payload.action) return payload.action;
+  if (payload.plan?.action) return payload.plan.action;
+  if (actionType.includes("merge")) return "merge";
+  if (actionType.includes("push")) return "push";
+  if (actionType.includes("discard")) return "discard";
+  return "commit";
+}
+
+/**
+ * 挂载在 DecisionCard 内的 Git 自然语言歧义澄清、计划确认与群内 Bot 人工审批内容体。
+ * 非模态、不抢占 Composer 焦点（UX §4.4 / §4.5）。
+ */
+export function GitDecisionCardBody({
+  actionType,
+  payload,
+  onSelectRepoCandidate,
+  onConfirmScope
+}: GitDecisionCardBodyProps) {
+  const action = inferAction(actionType, payload);
+  const plan = payload.plan;
+  const expired = Boolean((payload.expiresAt ?? plan?.expiresAt) && Date.now() > (payload.expiresAt ?? plan!.expiresAt));
+  const stale = Boolean(payload.stale);
+
+  // 多项目歧义（默认绝不预选任何项目，AC-09）
+  const [selectedRepo, setSelectedRepo] = useState<string | null>(null);
+  // 范围歧义澄清：未跟踪文件默认关闭（AC-08）
+  const [includeUntracked, setIncludeUntracked] = useState(false);
+  const [pickedTargets, setPickedTargets] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const t of payload.targets ?? []) {
+      if (t.targetKey) initial.add(t.targetKey);
+    }
+    return initial;
+  });
+
+  if (payload.clarification?.reason === "multiple_repos") {
+    return (
+      <div className="space-y-2 text-xs leading-5">
+        <div className="font-medium text-fg">请选择要操作的共享仓库（默认不预选，不跨项目合并处理）：</div>
+        <div role="radiogroup" aria-label="候选仓库" className="space-y-1">
+          {payload.clarification.candidates.map((cand) => {
+            const chosen = selectedRepo === cand.repoId;
+            return (
+              <label
+                key={cand.repoId}
+                className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 ${
+                  chosen ? "border-accent bg-hover" : "border-line bg-subtle/35 hover:bg-hover/50"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="git-clarify-repo"
+                  checked={chosen}
+                  onChange={() => {
+                    setSelectedRepo(cand.repoId);
+                    onSelectRepoCandidate?.(cand.repoId);
+                  }}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-fg">{cand.label}</div>
+                  {cand.subtitle && <div className="truncate font-code text-[11px] text-fg-faint">{cand.subtitle}</div>}
+                </div>
+              </label>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  if (payload.clarification?.reason === "target_missing" || payload.clarification?.reason === "target_inaccessible") {
+    return (
+      <div role="alert" className="rounded-lg border border-amber-border bg-amber-bg p-2.5 text-xs leading-5 text-amber">
+        <div className="font-semibold">
+          {payload.clarification.reason === "target_missing" ? "未找到指定的分支或工作树" : "指定的工作树当前不可访问"}
+        </div>
+        <div className="mt-1">影响范围：本次请求未匹配到可执行目标；副作用状态：未影响任何仓库；下一步：请刷新 Git 协同面板核对后再发起。</div>
+      </div>
+    );
+  }
+
+  const targets = plan?.targets ?? [];
+  const rawTargets = payload.targets ?? [];
+
+  return (
+    <div className="mb-2 space-y-2 text-xs leading-5">
+      {/* 动作边界声明 + Bot 来源标识 */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <ActionBadge action={action} />
+        {payload.botName && (
+          <span className="inline-flex items-center gap-1 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] font-medium text-amber">
+            <ShieldAlert size={11} aria-hidden />
+            由 @{payload.botName} 请求 · 需人工审批
+          </span>
+        )}
+        {(payload.repoName || plan?.repo.name) && (
+          <span className="text-[11px] text-fg-muted">
+            仓库：<strong className="font-medium text-fg">{payload.repoName ?? plan?.repo.name}</strong>
+            {(payload.repoPath ?? plan?.repo.primaryWorktree) && (
+              <span className="ml-1 font-code text-fg-faint">
+                ({compactPathSuffix((payload.repoPath ?? plan?.repo.primaryWorktree)!, 2)})
+              </span>
+            )}
+          </span>
+        )}
+      </div>
+
+      {/* 审批失效 / 并发过期横幅 */}
+      {(stale || expired) && (
+        <div role="alert" className="rounded-lg border border-amber-border bg-amber-bg px-2.5 py-2 text-[11.5px] text-amber">
+          <div className="font-semibold">
+            {stale ? "目标仓库快照已变化，当前审批已作废" : "该审批已过期，未执行任何操作"}
+          </div>
+          <div>请拒绝此旧审批并重新生成最新计划确认卡（系统不会自动重放）。</div>
+        </div>
+      )}
+
+      {/* 范围歧义澄清（如「提交所有分支修改的代码」） */}
+      {payload.clarification?.reason === "ambiguous_scope" && (
+        <div className="space-y-2 rounded-lg border border-line bg-subtle/40 p-2.5">
+          <div className="rounded bg-amber-bg px-2 py-1 text-[11.5px] font-medium text-amber">
+            本次仅执行本地提交：不会合并到其他分支，不会推送到远端。
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-fg">
+            <ChoiceCheck
+              checked={includeUntracked}
+              onChange={(checked) => {
+                setIncludeUntracked(checked);
+                onConfirmScope?.([...pickedTargets], checked);
+              }}
+            />
+            <span>包含未跟踪文件（默认关闭）</span>
+          </label>
+        </div>
+      )}
+
+      {/* 逐项作用对象 */}
+      {targets.length > 0 ? (
+        <ul className="m-0 divide-y divide-line rounded-lg border border-line bg-subtle/30 pl-0 list-none">
+          {targets.map((target) => {
+            if (isCommitTarget(target)) {
+              const tracked = target.files.filter((f) => f.group !== "untracked").length;
+              const untracked = target.files.filter((f) => f.group === "untracked").length;
+              return (
+                <li key={target.targetKey} className="px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-code font-medium text-fg">{target.branch}</span>
+                    <span className="rounded bg-subtle px-1.5 py-0.5 text-[10.5px] text-fg-muted">
+                      {sourceLabel(target.source)}
+                    </span>
+                    {target.source === "external" && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-amber-bg px-1.5 py-0.5 text-[10.5px] text-amber">
+                        <ExternalLink size={10} aria-hidden />
+                        外部工作树
+                      </span>
+                    )}
+                    <span className="text-[11px] text-fg-muted">
+                      已跟踪 {tracked} · 未跟踪 {untracked}
+                    </span>
+                  </div>
+                </li>
+              );
+            }
+            if (isMergeTarget(target)) {
+              return (
+                <li key={target.targetKey} className="px-2.5 py-1.5">
+                  <div className="font-code font-medium text-fg">
+                    {target.sourceBranch} ({target.sourceSha.slice(0, 7)}) → {target.targetBranch} ({target.targetSha.slice(0, 7)})
+                  </div>
+                  <div className="text-[11px] text-fg-muted">
+                    {target.commits.length} 个提交 · 影响 {target.changedFiles} 个文件
+                    {target.targetProtected ? " · 目标为受保护分支" : ""}
+                    {target.wouldConflict ? ` · 预检冲突 ${target.conflicts.length} 个文件` : ""}
+                  </div>
+                </li>
+              );
+            }
+            if (isPushTarget(target)) {
+              return (
+                <li key={target.targetKey} className="px-2.5 py-1.5">
+                  <div className="font-code font-medium text-fg">
+                    {target.localBranch} → {target.remote}/{target.remoteBranch}
+                  </div>
+                  <div className="text-[11px] text-fg-muted">
+                    将推送 {target.commits.length} 个提交
+                    {target.createsRemoteBranch ? " · 新建远端分支" : ""}
+                    {target.targetProtected ? " · 受保护分支" : ""}
+                    {" · "}已禁用 --force
+                  </div>
+                </li>
+              );
+            }
+            return (
+              <li key={target.targetKey} className="px-2.5 py-1.5">
+                <div className="font-code font-medium text-red">
+                  {target.branch} · 恢复 {target.trackedRestore.length} · 永久删除 {target.untrackedDelete.length}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : rawTargets.length > 0 ? (
+        <ul className="m-0 divide-y divide-line rounded-lg border border-line bg-subtle/30 pl-0 list-none">
+          {rawTargets.map((t, idx) => {
+            const key = t.targetKey ?? String(idx);
+            const checked = pickedTargets.has(key);
+            return (
+              <li key={key} className="flex items-start gap-2 px-2.5 py-1.5">
+                {payload.clarification?.reason === "ambiguous_scope" && (
+                  <ChoiceCheck
+                    checked={checked}
+                    onChange={(next) => {
+                      const copy = new Set(pickedTargets);
+                      if (next) copy.add(key);
+                      else copy.delete(key);
+                      setPickedTargets(copy);
+                      onConfirmScope?.([...copy], includeUntracked);
+                    }}
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5 font-code font-medium text-fg">
+                    {t.sourceBranch && t.targetBranch ? (
+                      <span>
+                        {t.sourceBranch} → {t.targetBranch}
+                      </span>
+                    ) : t.remote && t.remoteBranch ? (
+                      <span>
+                        {t.branch ?? ""} → {t.remote}/{t.remoteBranch}
+                      </span>
+                    ) : (
+                      <span>{t.branch ?? compactPathSuffix(t.worktreePath ?? "目标")}</span>
+                    )}
+                    {t.targetProtected && (
+                      <span className="rounded bg-amber-bg px-1.5 py-0.5 font-sans text-[10.5px] text-amber">
+                        受保护分支
+                      </span>
+                    )}
+                  </div>
+                  {t.worktreePath && (
+                    <div className="truncate font-code text-[11px] text-fg-faint">{compactPathSuffix(t.worktreePath, 3)}</div>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <div className="flex items-center gap-1.5 rounded-lg bg-subtle/40 px-2.5 py-1.5 text-[11px] text-fg-muted">
+          <AlertTriangle size={12} aria-hidden />
+          <span>{actionTitle(action, 1)}</span>
+        </div>
+      )}
+
+      {/* 排除说明与指纹标识 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-faint">
+        <span>
+          {payload.excludesSummary ??
+            (plan?.excludes.length
+              ? `明确不处理：${plan.excludes.map((e) => e.label).join("、")}`
+              : "未列出的其他分支、工作树与远端均不受影响")}
+        </span>
+        {(payload.planFingerprint ?? plan?.planId) && (
+          <span className="font-code">指纹 {(payload.planFingerprint ?? plan?.planId)!.slice(0, 10)}</span>
+        )}
+      </div>
+    </div>
+  );
+}

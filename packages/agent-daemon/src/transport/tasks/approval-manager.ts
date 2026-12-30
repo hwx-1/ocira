@@ -513,6 +513,15 @@ export class ApprovalManager {
     "approval.resolve": async rpc => {
       const { params, remote, stdio, reply } = rpc;
       if (typeof params.approved !== "boolean") throw new Error("审批决定必须为布尔值");
+      // Git confirmations never resume a task or trigger an execution.
+      const gitId = String(params.approvalId);
+      if (gitId.startsWith("git_") && daemonDb.getApproval(gitId)?.actionType.startsWith("git.")) {
+        if (!stdio || remote) throw new Error("Git 交付只能在本机桌面端人工批准");
+        const resolved = daemonDb.resolveApproval(gitId, params.approved, "client");
+        if (resolved) this.host.broadcast({ type: "approval.resolved", approvalId: gitId, approved: params.approved });
+        reply({ resolved });
+        return;
+      }
       const pending = this.pendingApprovals.get(String(params.approvalId));
       const always = params.scope === "conversation";
       if (params.scope !== undefined && !always && params.scope !== "once") throw new Error("无效的审批范围");
@@ -544,7 +553,7 @@ export class ApprovalManager {
     "approval.list": ({ remote, stdio, clientOwner, reply }) => {
       // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
       const policy = remote ? new RemotePolicy() : undefined;
-      const approvals = daemonDb.listPendingApprovals().filter(item => !policy ||
+      const approvals = daemonDb.listPendingApprovals().filter(item => !item.approvalId.startsWith("git_") || (stdio && !remote)).filter(item => !policy ||
         policy.taskEvent({ ...item, type: "approval.required" }, item.taskId));
       const owner = stdio && !remote && clientOwner();
       reply(owner ? approvals.map(item => {

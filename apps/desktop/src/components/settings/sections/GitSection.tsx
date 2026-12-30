@@ -4,6 +4,7 @@ import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
+import { StringList } from "../StringList";
 import { useSettingsDraft } from "../use-settings-draft";
 import { Button, Card, Note, Row, SectionDescription, Segmented, Switch, TextInput } from "../primitives";
 
@@ -54,6 +55,23 @@ export function GitSection() {
         <GitBranch size={20} className="shrink-0" aria-hidden />
         <div>{t("git.example")}<code className="mt-1 block font-code text-xs text-fg-muted">{next.replaceAll("{taskId}", "task-1042")}</code></div>
       </div>}
+
+      <Card title={lang === "zh" ? "受保护分支" : "Protected branches"}>
+        <Row
+          label={lang === "zh" ? "分支保护名单" : "Protected branch names"}
+          desc={lang === "zh"
+            ? "合并或推送到这些分支时，系统将强制弹出二次确认，且始终禁止强制推送（默认包含 main、master）。"
+            : "Merging or pushing to these branches requires secondary confirmation, and force push is always blocked."}
+          stacked
+        >
+          <StringList
+            items={git.protectedBranches ?? ["main", "master"]}
+            placeholder="release/prod"
+            disabled={blocked}
+            onChange={(protectedBranches) => void save({ protectedBranches })}
+          />
+        </Row>
+      </Card>
 
       <Card title={t("git.merge")}>
         <Row label={t("git.mergeStrategy")} desc={t("git.mergeStrategyDesc")}>

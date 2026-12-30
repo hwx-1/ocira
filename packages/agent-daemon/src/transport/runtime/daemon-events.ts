@@ -154,7 +154,7 @@ export class DaemonEvents {
         if (!grant) continue;
       }
       const desktopComputer = type === "computer.action" || type === "approval.required" &&
-        event.desktopOnly && String(event.actionType).startsWith("computer.");
+        event.desktopOnly && (String(event.actionType).startsWith("computer.") || String(event.actionType).startsWith("git."));
       if (desktopComputer && (pairingId || !this.services.connections.isStdio(client))) continue;
       if (pairingId) {
         if (projection === null) projection = new RemotePolicy().event(shared);

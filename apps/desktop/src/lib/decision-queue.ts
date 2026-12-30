@@ -8,7 +8,21 @@ export type Decision = { key: string; task: DecisionTask; round: number } & (
 );
 
 const pending = new Set(["running", "awaiting_approval", "waiting_approval", "queued"]);
-const supported = new Set(["fs.writeFile", "plan.review", "pty.execCommand", "terminal.complete"]);
+const supported = new Set([
+  "fs.writeFile",
+  "plan.review",
+  "pty.execCommand",
+  "terminal.complete",
+  "git.commit",
+  "git.merge",
+  "git.push",
+  "git.discard",
+  "git.commitPlan",
+  "git.mergePlan",
+  "git.pushPlan",
+  "git.discardPlan",
+  "git.clarify"
+]);
 export const isDockApproval = (approval: ApprovalItem) => supported.has(approval.actionType);
 export const canGrantConversation = (approval: ApprovalItem) =>
   approval.canAlwaysAllow === true && !approval.payload.externalOutput &&
@@ -49,6 +63,11 @@ export function reviewable({ actionType, payload }: ApprovalItem) {
     const hash = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
     return Boolean(payload.workerId && payload.branch && payload.round && payload.instructionId &&
       hash.test(payload.parent ?? "") && hash.test(payload.tree ?? ""));
+  }
+  if (actionType.startsWith("git.")) {
+    const expired = Boolean(payload.expiresAt && Date.now() > payload.expiresAt);
+    if (payload.stale || expired) return false;
+    return Boolean(payload.planId || payload.planFingerprint || payload.gitPlan || payload.targets?.length || payload.clarification);
   }
   return actionType === "pty.execCommand" && Boolean(payload.command?.trim());
 }

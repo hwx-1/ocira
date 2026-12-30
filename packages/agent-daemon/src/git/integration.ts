@@ -601,7 +601,7 @@ export interface GitCommitResult {
   files: number;
 }
 
-export function gitCommit(cwd: string, message: string, options?: { all?: boolean }): GitCommitResult {
+export function gitCommit(cwd: string, message: string, options?: { all?: boolean; noVerify?: boolean }): GitCommitResult {
   const repoRoot = requireRepo(cwd);
   const text = message.trim();
   if (!text) throw new Error("提交信息不能为空");
@@ -609,7 +609,9 @@ export function gitCommit(cwd: string, message: string, options?: { all?: boolea
   const staged = git(repoRoot, ["diff", "--cached", "--name-only"]);
   if (!staged) throw new Error("没有可提交的变更");
   const files = staged.split("\n").filter(Boolean).length;
-  git(repoRoot, ["commit", "-m", text, "--no-verify"]);
+  // RFC-001 §5.1：手动提交（noVerify:false）需要真实执行 pre-commit 钩子；旧调用默认保持 --no-verify。
+  const verifyArgs = options?.noVerify === false ? [] : ["--no-verify"];
+  git(repoRoot, ["commit", "-m", text, ...verifyArgs]);
   return { committed: true, sha: git(repoRoot, ["rev-parse", "--short", "HEAD"]), branch: git(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]), files };
 }
 

@@ -396,6 +396,19 @@ export function ConnectionSection() {
                   onChange={(allowApprovals) => void update({ remote: { allowApprovals } })}
                 />
               </Row>
+              <Row
+                label={en ? "Allow remote Git writes (commit / merge / push)" : "允许远程 Git 写操作（提交 / 合并 / 推送）"}
+                desc={en
+                  ? "Disabled by default. Requires remote dispatch and allowedProjects scope. Remote discard is always disabled."
+                  : "默认关闭；开启后已配对设备可在允许项目白名单内逐次确认提交、合并与推送，远程始终不允许「丢弃改动」。"}
+              >
+                <Switch
+                  label={en ? "Allow remote Git writes" : "允许远程 Git 写操作"}
+                  checked={remote.allowGitWrite === true}
+                  disabled={!connected || busy || daemon.loading || !remote.allowDispatch}
+                  onChange={(allowGitWrite) => void update({ remote: { allowGitWrite } })}
+                />
+              </Row>
               <Row label={t("connection.remoteAllowGroupRead")} desc={t("connection.remoteAllowGroupReadDesc")}>
                 <Switch
                   checked={remote.allowGroupRead === true}

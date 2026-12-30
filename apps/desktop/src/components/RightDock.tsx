@@ -30,7 +30,7 @@ const FEATURES = [
   { id: "files", label: "文件", desc: "浏览、查找和编辑项目文件", icon: FolderOpen },
   { id: "terminal", label: "终端", desc: "保留当前命令行会话", icon: Terminal },
   { id: "summary", label: "任务详情", desc: "查看执行进度、待办和关联文件", icon: ListTodo },
-  { id: "git", label: "Git", desc: "管理提交、推送和 Pull Request", icon: GitPullRequest },
+  { id: "git", label: "Git 协同", desc: "多工作树与分支协同、统一提交、集成合并与推送审批", icon: GitPullRequest },
   { id: "worktrees", label: "工作树", desc: "管理分支和并行任务", icon: FolderGit2 }
 ] as const satisfies readonly { id: DockTab; label: string; desc: string; icon: typeof Globe }[];
 const FEATURE_BY_ID = Object.fromEntries(FEATURES.map((item) => [item.id, item])) as Record<DockTab, typeof FEATURES[number]>;

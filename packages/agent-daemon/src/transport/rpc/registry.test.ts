@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { MemoryV2Contracts, RpcRequestSchema } from "@myagent/protocol-sdk";
+import { GIT_COLLAB_METHOD_NAMES, MemoryV2Contracts, RpcRequestSchema } from "@myagent/protocol-sdk";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { RpcContext } from "./context.js";
@@ -28,7 +28,7 @@ afterAll(() => {
 });
 
 it("covers every SDK method except the five connection authentication calls", () => {
-  const methods = new Set<string>(RpcRequestSchema.shape.method.options);
+  const methods = new Set<string>([...RpcRequestSchema.shape.method.options, ...GIT_COLLAB_METHOD_NAMES]);
   for (const method of ["auth.status", "auth.setup", "auth.login", "auth.verify", "auth.logout"]) {
     expect(methods.delete(method)).toBe(true);
   }
@@ -119,4 +119,24 @@ it("limits Platform account management to the local desktop transport", async ()
     }
   }
   expect(reply).not.toHaveBeenCalled();
+});
+
+it('validates frozen Git RPC requests, scope and local-only approval without running Git delivery', async () => {
+  const routes = createTestRuntime().routes;
+  const call = async (name: string, params: RpcContext['params'], remote = false) => {
+    const reply = vi.fn();
+    await routes.get(name)!({method:name as RpcContext['method'],params,remote,stdio:!remote,localClient:!remote,
+      ws:{} as WebSocket,clientOwner:()=>undefined,reply,fail:vi.fn(),notify:vi.fn()});
+    return reply.mock.calls[0][0];
+  };
+  expect(await call('collab.status', {})).toMatchObject({ok:false,error:{code:'INVALID_PARAMS'}});
+  expect(await call('collab.status', {cwd:home})).toMatchObject({ok:false,error:{code:'PROJECT_OUT_OF_SCOPE'}});
+  expect(await call('git.pushPlan', {cwd:home,force:true})).toMatchObject({ok:false,error:{code:'INVALID_PARAMS'}});
+  const cwd=path.join(home,'collab');fs.mkdirSync(cwd);execFileSync('git',['init','-q','-b','main'],{cwd});db.addProject(cwd,'collab');
+  expect(await call('collab.status',{cwd})).toMatchObject({ok:true,result:{repo:{isolated:true}}});
+  expect(await call('collab.plan',{cwd,intent:{action:'commit'}})).toMatchObject({ok:false,error:{code:'ISOLATED_REPO'}});
+  const approvalId='git_registry';db.createApproval({id:approvalId,taskId:'git:registry',actionType:'git.merge',summary:'test',payload:{}});
+  await expect(call('approval.resolve',{approvalId,approved:true},true)).rejects.toThrow('本机');
+  expect(await call('approval.resolve',{approvalId,approved:true})).toEqual({resolved:true});
+  expect(db.getApproval(approvalId)?.status).toBe('approved');
 });

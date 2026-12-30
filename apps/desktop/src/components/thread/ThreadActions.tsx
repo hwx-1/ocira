@@ -2,6 +2,7 @@ import React, { useCallback, useRef, useState } from "react";
 import { ArrowLeft, Brain, ChevronDown, Cloud, ExternalLink, FolderOpen, GitBranch, GitCompareArrows, RefreshCw } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useI18n } from "../../lib/i18n";
+import { useShell } from "../../store/shell";
 import { ChangeCounts } from "../../lib/file-icons";
 import { TaskCloudHistory } from "../TaskCloudHistory";
 import { ThreadMemoryPanel } from "../ThreadMemoryControls";
@@ -30,6 +31,7 @@ export function ThreadActions({ taskId, title, project, branch, metadata, change
   const [open, setOpen] = useState(false);
   const grant = useConversationApproval(open ? { kind: "task", id: taskId } : undefined);
   const [view, setView] = useState<View>("actions");
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => { setOpen(false); setView("actions"); }, []);
   const show = (next: View) => {
@@ -41,7 +43,7 @@ export function ThreadActions({ taskId, title, project, branch, metadata, change
   const label = t("thread.actions.title");
   return (
     <Popover.Root open={open} onOpenChange={value => { if (value) setOpen(true); else close(); }}>
-      <Popover.Trigger type="button" className="oc-thread-title" title={title} aria-label={title + " · " + label}>
+      <Popover.Trigger ref={triggerRef} type="button" className="oc-thread-title" title={title} aria-label={title + " · " + label}>
         <span className="truncate">{title}</span><ChevronDown size={14} aria-hidden />
       </Popover.Trigger>
       <Popover.Portal>
@@ -58,7 +60,16 @@ export function ThreadActions({ taskId, title, project, branch, metadata, change
               <div>{metadata}</div>
               {(project || branch) && <div className="flex min-w-0 items-center gap-1.5">
                 {project && <><FolderOpen size={14} className="shrink-0" aria-hidden /><span className="max-w-[42%] truncate" title={project}>{project}</span></>}
-                {branch && <><GitBranch size={13} className="ml-1 shrink-0" aria-hidden /><span className="truncate" title={branch}>{branch}</span></>}
+                {branch && <button type="button" className="oc-button oc-button--compact min-w-0 gap-1 px-1 text-xs"
+                  title={branch} aria-label={lang === "en" ? `Open Git collaboration for ${branch}` : `当前分支 ${branch}，打开 Git 协同管理中心`}
+                  onClick={() => {
+                    const shell = useShell.getState();
+                    if (!shell.dockOpen && triggerRef.current) triggerRef.current.dataset.toolsOpener = "true";
+                    close();
+                    shell.openDockTab("git");
+                  }}>
+                  <GitBranch size={13} className="shrink-0" aria-hidden /><span className="truncate">{branch}</span>
+                </button>}
               </div>}
             </div>
             {grant && <RestoreApprovals scope={grant} onDone={close} />}

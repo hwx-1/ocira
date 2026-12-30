@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
+import { listWorktreesDetailed as listWorktreeEntries } from "../git/worktrees.js";
 import {
   commitWorktreeChanges,
   extractGitErrorDetail,
@@ -406,21 +407,39 @@ export interface WorktreeListItem {
   branch: string | null;
 }
 
+export interface WorktreeDetailItem extends WorktreeListItem {
+  /** realpath 后的工作树路径（原始输出保留在 rawPath） */
+  realWorktreePath: string;
+  /** git 原始输出路径 */
+  rawPath: string;
+  headSha: string | null;
+  detached: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
 /** 仓库当前登记的全部工作树（git worktree list --porcelain） */
 export function listWorktrees(repoRoot: string): WorktreeListItem[] {
-  const out = git(repoRoot, ["worktree", "list", "--porcelain"]);
-  const items: WorktreeListItem[] = [];
-  let current: WorktreeListItem | null = null;
-  for (const line of out.split("\n")) {
-    if (line.startsWith("worktree ")) {
-      if (current) items.push(current);
-      current = { worktreePath: line.slice("worktree ".length).trim(), branch: null };
-    } else if (line.startsWith("branch ") && current) {
-      current.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
-    }
-  }
-  if (current) items.push(current);
-  return items;
+  return listWorktreesDetailed(repoRoot).map(({ worktreePath, branch }) => ({ worktreePath, branch }));
+}
+
+/**
+ * 扩展枚举（RFC-001 §4.2）：在原有路径/分支基础上补充 HEAD、detached、bare、locked、prunable。
+ * 只读；`worktreePath` 保持 git 原始路径以兼容既有调用方，`realWorktreePath` 为 realpath。
+ */
+export function listWorktreesDetailed(repoRoot: string): WorktreeDetailItem[] {
+  return listWorktreeEntries(repoRoot).entries.map(entry => ({
+    worktreePath: entry.rawPath,
+    branch: entry.branch,
+    realWorktreePath: entry.worktreePath,
+    rawPath: entry.rawPath,
+    headSha: entry.headSha,
+    detached: entry.detached,
+    bare: entry.bare,
+    locked: entry.locked,
+    prunable: entry.prunable
+  }));
 }
 
 /** 只删工作树目录、保留分支（自动清理 / 归档用：分支里的提交仍可恢复） */

@@ -170,6 +170,12 @@ export class RemotePolicy {
   denial(method: string, p: Fields): string | null {
     const s = this.scope;
     if (!s.enabled) return "桌面端未开放远程操作";
+    if (["collab.status", "collab.worktrees", "collab.branches", "collab.plan", "git.mergePlan", "git.pushPlan"].includes(method)) return this.repository(p.cwd ?? p.projectPath);
+    // These use opaque IDs; the service re-authorizes the stored repository and worktrees.
+    if (method === "collab.operation" || method === "collab.reconcile") return null;
+    if (["git.commitExecute", "git.mergeExecute", "git.pushExecute"].includes(method)) {
+      return s.allowGitWrite && s.allowDispatch ? null : "未开放远程 Git 写入";
+    }
     if (method.startsWith("group.") || method === "bot.list") return this.groups.denial(method, p);
     if (method === "task.reviewBotResult") {
       if (!s.allowBotReview) return "桌面端未开放手机验收";
