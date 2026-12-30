@@ -1,5 +1,5 @@
 import os from "node:os";
-import { tool } from "ai";
+import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import { DEFAULT_GENERAL_EXPERT_ID, TaskInputSchema } from "@myagent/protocol-sdk";
 import { expect, it, vi } from "vitest";
@@ -91,10 +91,30 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
     instruction: options.coordinatedStep ? "核对结果" : "检查结果", dependsOn: [],
     isVerificationStep: !!options.verify
   }] });
-  return { events, onTurnCompleted, upsertDagNode, run: () => orchestrator.executeTask("test", "核对结果", os.homedir()) };
+  return { orchestrator, events, onTurnCompleted, upsertDagNode, run: () => orchestrator.executeTask("test", "核对结果", os.homedir()) };
 }
 
 const answer = (text: string) => ({ fullOutput: text, finalText: text, continuedBody: "", finishReason: "stop" });
+
+it.each([true, false])("preserves citation evidence and only suggests lookup when search is available (%s)", async enabled => {
+  const prompts: string[] = [];
+  const table = "|编号|证据|\n|---|---|\n|1|https://example.org/record|";
+  const tools: Record<string, CoreTool> = enabled
+    ? { "browser.search": tool({ parameters: z.object({}), execute: async () => [] }) } : {};
+  const engine = harness(async ({ prompt }) => {
+    prompts.push(prompt);
+    return answer(prompts.length === 1 ? "前".repeat(1600) + "\n" + table + "\n" + "后".repeat(1600) : "已汇总");
+  }, { resolveTools: () => ({ tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools) }) });
+  const lookup = { id: "lookup", title: "核验文献", instruction: "逐条检索题录", expertId: DEFAULT_GENERAL_EXPERT_ID,
+    dependsOn: [], isVerificationStep: false };
+  vi.mocked(engine.orchestrator.planDag).mockResolvedValue({ goalSummary: "核验", nodes: [
+    lookup, { ...lookup, id: "report", title: "汇总文献", instruction: "汇总核验结果", dependsOn: ["lookup"] }
+  ] });
+  await engine.run();
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]).toContain(table);
+  for (const prompt of prompts) expect(prompt.includes("入口受限不能证明未收录")).toBe(enabled);
+});
 
 it("leaves next steps to the coordinator while preserving interactive follow-ups for direct tasks", async () => {
   const run = async (coordinatedStep: boolean) => {

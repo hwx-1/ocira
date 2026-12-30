@@ -207,8 +207,32 @@ export function validateDagDependencies(plan: DagExecutionPlan): void {
 }
 
 const MAX_DEPENDENCY_CONTEXT = 8_000;
-export const excerptHandoff = (text: string, limit: number) => text.length <= limit ? text :
-  `${text.slice(0, Math.floor(limit / 2) - 12)}\n…已节选…\n${text.slice(-Math.floor(limit / 2))}`;
+const OMISSION = "\n…已节选…\n";
+
+/** Keep the main results table together with its citations. A shorter table
+ * describing failed attempts may precede the actual results. */
+export function excerptHandoff(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  if (limit <= OMISSION.length) return OMISSION.slice(0, Math.max(0, limit));
+  let table = "";
+  let start = 0;
+  for (const match of text.matchAll(/^[ \t]*\|[^\n]*\n[ \t]*\|[ \t]*:?-[ \t:|-]*\r?(?:\n[ \t]*\|[^\n]*)+/gm)) {
+    if (match[0].length > table.length) {
+      table = match[0];
+      start = match.index;
+    }
+  }
+  const spare = limit - table.length - 2 * OMISSION.length;
+  if (table && spare >= 0) {
+    const end = start + table.length;
+    const head = Math.min(start, Math.max(Math.floor(spare / 2), spare - (text.length - end)));
+    const tail = Math.min(text.length - end, spare - head);
+    return text.slice(0, head) + (head < start ? OMISSION : "") + table +
+      (end + tail < text.length ? OMISSION : "") + text.slice(text.length - tail);
+  }
+  const available = limit - OMISSION.length;
+  return text.slice(0, Math.floor(available / 2)) + OMISSION + text.slice(-Math.ceil(available / 2));
+}
 
 /** Deterministic, bounded, one entry per direct upstream. No extra model round. */
 export function formatDependencyHandoffs(records: readonly DependencyHandoff[]): string {

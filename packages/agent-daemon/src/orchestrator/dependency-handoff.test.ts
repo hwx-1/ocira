@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assessVerification, classifyToolReceipt, formatDependencyHandoffs, isValidationCommand,
+import { assessVerification, classifyToolReceipt, excerptHandoff, formatDependencyHandoffs, isValidationCommand,
   normalizePlannerIds, validateDagDependencies } from "./dependency-handoff.js";
 import { workspaceWritePathDenied } from "../sandbox/workspace-write-path.js";
 
@@ -23,6 +23,34 @@ it("renames reserved planner steps and their references without accepting invali
   for (const nodes of [[step(fix), step(fix)], [step(fix, "step_1")], [step(fix, fix)], [step("fix_/bad")]]) {
     expect(() => validateDagDependencies(normalizePlannerIds({ ...plan, nodes }))).toThrow();
   }
+});
+
+describe("research handoffs", () => {
+  it("keeps the main evidence table, including middle links, across three parallel lookups", () => {
+    const attempts = "|入口|状态|\n|---|---|\n|https://example.org/search|需要验证|";
+    const batches = ["a", "b", "c"].map(id => {
+      const rows = Array.from({ length: 6 }, (_, i) =>
+        `| [${i + 1}] | ${"证据".repeat(114)} | ${id === "c" ? "" : "https://"}example.org/${id}/${i} |`);
+      const table = ["|编号|核对结果|来源|", "|---|---|---|", ...rows].join("\n");
+      const deliverable = [`主站受限-${id}`, attempts, "前".repeat(1400), table, "后".repeat(1400), `仅为佐证-${id}`].join("\n");
+      return { id, title: "核对题录", table, deliverable };
+    });
+    const handoff = formatDependencyHandoffs(batches);
+    expect(handoff.length).toBeLessThanOrEqual(8000);
+    for (const { id, table } of batches) {
+      expect(handoff).toContain(table);
+      expect(handoff).toContain(`主站受限-${id}`);
+      expect(handoff).toContain(`仅为佐证-${id}`);
+    }
+  });
+
+  it("keeps short text intact and marks omissions even when a table alone exceeds the budget", () => {
+    const table = "|编号|链接|\n|---|---|\n" + "|1|https://example.org/paper|\n".repeat(100);
+    expect(excerptHandoff(table, table.length)).toBe(table);
+    const excerpt = excerptHandoff("开始\n" + table + "结束", 151);
+    expect(excerpt).toMatch(/^开始[\s\S]*已节选[\s\S]*结束$/);
+    expect(excerpt.length).toBeLessThanOrEqual(151);
+  });
 });
 
 describe("verification requires observed evidence", () => {
