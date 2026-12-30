@@ -185,7 +185,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           ? "本轮还没有发起指定命令。历史记录不能证明本轮结果。请在当前权限内通过 pty_execCommand 单独核验本步指定的命令，按需请求审批，不得重做已完成的步骤或读取凭据。若无法执行，请说明原因。"
           : verdict.reason === "缺少独立的验证结果标记"
           ? "验证命令回执已记录，但回复缺少独立的验证标记。请简短总结并在最后单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
-          : "尚未观察到受识别的通过验证命令（如 pnpm typecheck、pnpm test、npx tsc --noEmit、vitest run 等；不要用 || true 或管道屏蔽退出码）。请直接调用 pty_execCommand 运行实际验证命令，并在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。";
+          : "尚未取得可核验的检查回执。用 pty_execCommand 单独执行相关测试或类型检查，如 cd 目录 && node --import tsx --test 测试文件。保留原始退出码，不追加 echo、管道或 || true。不要重复提交、推送或其他写入操作。结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。";
         emitNodeStatus(host, taskId, node, `\n↪ [补充验证] ${verdict.reason}，正在本节点内补齐真实检查…\n`);
         const previous = missingInvocation ? "" : `\n\n【上一次回复摘录】\n${finalText.slice(-2000)}`;
         const retryResult = await runAttempt(`${promptWithContext}${previous}\n\n【补充验证要求】${retryHint}`);

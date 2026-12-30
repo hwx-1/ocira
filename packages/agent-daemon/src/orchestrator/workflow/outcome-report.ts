@@ -9,8 +9,13 @@ export function failureReport(nodes: readonly RuntimeDagNode[], origin: RuntimeD
   const skipped = nodes.filter(n => n.skipped && !n.skippedByUser);
   const writes = nodes.flatMap(n => n.toolLedger ?? []).filter(e => e.workspaceWriteApplied).length;
   const verified = done.filter(n => n.verification).length;
-  const problem = latestTerminals(origin.toolLedger ?? []).reverse()
-    .find(entry => describeTerminalIssue(entry));
+  const terminals = latestTerminals(origin.toolLedger ?? []).reverse();
+  // Match the verification gate: an early PATH probe can be superseded by a real passing check.
+  const lastPass = origin.isVerificationStep && origin.verificationKind !== "operation"
+    ? terminals.findIndex(entry => entry.evidence === "validation-command" && entry.status === "ok")
+    : -1;
+  const problem = terminals.find((entry, index) =>
+    !(entry.terminal.issue === "unavailable" && lastPass >= 0 && index > lastPass) && describeTerminalIssue(entry));
   const summary = nodeFailure(origin).summary;
   const detail = problem && summary !== operationProblems.mismatch && describeTerminalIssue(problem);
   return [

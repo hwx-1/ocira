@@ -174,6 +174,17 @@ describe("operation evidence", () => {
     expect(restoreWorkflow([{ ...snapshot.steps[0], plan: node }], 1, node.instruction, false).uncertain).toEqual(["apply"]);
   });
 
+  it("does not blame a superseded PATH probe for a later verification failure", () => {
+    const failed: RuntimeDagNode = { id: "check", title: "测试", expertId: "general-assistant", dependsOn: [],
+      instruction: "运行测试", isVerificationStep: true, status: "failed", retryCount: 0,
+      toolLedger: [run("node -v", 127)], error: "没有观察到通过的验证命令或符合要求的静态检查" };
+    expect(failureReport([failed], failed)).toContain("127");
+    failed.toolLedger!.push(run("cd apps/ios && node --import tsx --test test/*.test.ts"));
+    expect(failureReport([failed], failed)).not.toContain("127");
+    failed.toolLedger!.push(run("pnpm ios:typecheck", 127));
+    expect(failureReport([failed], failed)).toContain("127");
+  });
+
   it("reports concrete failures without passing provider payloads, argv or secrets into history", () => {
     const secret = "private-marker";
     const command = "registry install --token " + secret;

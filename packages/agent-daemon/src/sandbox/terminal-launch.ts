@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { daemonConfig } from "../config.js";
 import { buildSandboxEnv } from "./env-policy.js";
 import { linuxSandboxEnv, wrapWithLinuxSandbox } from "./linux-sandbox.js";
@@ -42,6 +44,33 @@ function configuredShell(platform: NodeJS.Platform) {
   return process.env.SHELL?.trim() || (platform === "darwin" ? "/bin/zsh" : "/bin/sh");
 }
 
+// A macOS GUI launch may not inherit the NVM setup from an interactive shell.
+// Use the user's numeric default only. Never source startup scripts or replace an existing Node.
+function terminalEnv(env: Record<string, string>, platform: NodeJS.Platform) {
+  if (platform !== "darwin" || !env.HOME || !env.PATH) return env;
+  const root = env.NVM_DIR || path.join(env.HOME, ".nvm");
+  if (!path.isAbsolute(root) || root.includes(":")) return env;
+  const dirs = env.PATH.split(":");
+  if (dirs.some(dir => path.isAbsolute(dir) && fs.existsSync(path.join(dir, "node")))) return env;
+  try {
+    const alias = path.join(root, "alias", "default");
+    const info = fs.lstatSync(alias);
+    if (!info.isFile() || info.size > 64) return env;
+    const version = fs.readFileSync(alias, "utf8").trim().replace(/^v/, "");
+    if (!/^\d+(?:\.\d+){0,2}$/.test(version)) return env;
+    const versions = path.join(root, "versions", "node");
+    const selected = fs.readdirSync(versions)
+      .filter(v => /^v\d+\.\d+\.\d+$/.test(v) && (v === "v" + version || v.startsWith("v" + version + ".")))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))[0];
+    if (!selected) return env;
+    const bin = path.join(versions, selected, "bin");
+    fs.accessSync(path.join(bin, "node"), fs.constants.X_OK);
+    return { ...env, PATH: env.PATH + ":" + bin };
+  } catch {
+    return env;
+  }
+}
+
 /** Expose only known shell names. Never inject a user-supplied path into a prompt. */
 export function terminalSessionHint() {
   if (process.platform !== "darwin") return "";
@@ -63,7 +92,7 @@ export function prepareTerminalLaunch(
     const windows = backends.platform === "win32";
     return {
       file: windows ? "powershell.exe" : shell, args: [windows ? "-Command" : "-lc", command],
-      env: backends.childEnv(), pipeOnly: false, cleanup: () => {}
+      env: terminalEnv(backends.childEnv(), backends.platform), pipeOnly: false, cleanup: () => {}
     };
   }
   if (isolation === "unrestricted") throw new Error(TERMINAL_ISOLATION_UNAVAILABLE);
@@ -105,7 +134,7 @@ export function prepareTerminalLaunch(
       baseEnv: wrapped.envOverride ?? (isolation === "linux" ? backends.linuxEnv() : undefined),
       backend: wrapped.backend, mode: profile.mode, networkMode, managedProxyUrl: proxy?.proxyUrl
     });
-    return { ...wrapped, env, pipeOnly: isolation !== "seatbelt" };
+    return { ...wrapped, env: isolation === "seatbelt" ? terminalEnv(env, backends.platform) : env, pipeOnly: isolation !== "seatbelt" };
   } catch (error) {
     wrapped?.cleanup();
     if (error instanceof Error && error.message === TERMINAL_ISOLATION_UNAVAILABLE) throw error;

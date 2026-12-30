@@ -96,6 +96,30 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
 
 const answer = (text: string) => ({ fullOutput: text, finalText: text, continuedBody: "", finishReason: "stop" });
 
+it.each([0, 1])("gates the dependent step on the actual test exit after fixing PATH (exit %i)", async exitCode => {
+  const downstream = vi.fn();
+  const engine = harness(async ({ node }) => {
+    if (node.id === "publish") {
+      downstream();
+      return answer("已回读远端状态。");
+    }
+    node.toolEventsObservable = true;
+    node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "node -v", { exitCode: 127 }),
+      classifyToolReceipt("pty_execCommand",
+        "export PATH=$HOME/.nvm/versions/node/v22.19.0/bin:$PATH; cd apps/ios && node --import tsx --test test/*.test.ts",
+        { exitCode }));
+    return answer("测试通过。\n[VERIFY_PASSED]");
+  });
+  const check = { id: "tests", title: "核验测试", instruction: "运行相关测试", expertId: DEFAULT_GENERAL_EXPERT_ID,
+    dependsOn: [], isVerificationStep: true };
+  vi.mocked(engine.orchestrator.planDag).mockResolvedValue({ goalSummary: "测试后推送", nodes: [
+    check, { ...check, id: "publish", title: "推送", instruction: "推送并回读", dependsOn: ["tests"], isVerificationStep: false }
+  ] });
+  if (exitCode) await expect(engine.run()).rejects.toThrow();
+  else await engine.run();
+  expect(downstream).toHaveBeenCalledTimes(exitCode ? 0 : 1);
+});
+
 it.each([true, false])("preserves citation evidence and only suggests lookup when search is available (%s)", async enabled => {
   const prompts: string[] = [];
   const table = "|编号|证据|\n|---|---|\n|1|https://example.org/record|";

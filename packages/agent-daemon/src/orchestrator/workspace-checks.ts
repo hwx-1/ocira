@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { TaskCheckReason, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { isReadOnlyTool } from "./agent/receipts.js";
-import { classifyToolReceipt, isValidationCommand } from "./dependency-handoff.js";
+import { classifyToolReceipt, validationRunner } from "./dependency-handoff.js";
 import { snapshotWorkspace, type SnapshotFailureCode, type SnapshotOptions } from "./workspace-evidence.js";
 
 export interface JobStatusProbe {
@@ -110,19 +110,19 @@ export class WorkspaceChecks {
   async observe<T>(name: string, args: Record<string, unknown>, execute: () => Promise<T>): Promise<T> {
     const normalized = name.replaceAll("_", ".");
     const command = normalized === "pty.execCommand" && typeof args?.command === "string" ? args.command.trim() : undefined;
-    const isValidation = Boolean(command && isValidationCommand(command));
-    const mutates = !isNonMutatingTool(normalized, isValidation);
+    const runner = validationRunner(command);
+    const mutates = !isNonMutatingTool(normalized, !!runner);
     if (mutates) this.mutationSeq++;
 
     let tracked = (normalized === "job.status" || normalized === "job.output") && typeof args?.jobId === "string"
       ? this.jobs.get(args.jobId) : undefined;
-    if (command && isValidation) {
+    if (command && runner) {
       const key = createHash("sha256").update(command).digest("hex");
       const previous = this.latest.get(key);
       if (previous?.receipt.jobId) this.jobs.delete(previous.receipt.jobId);
       const receipt: TaskCheckReceipt = {
         key,
-        runner: command.split(/\s+/u)[0].slice(0, 80),
+        runner,
         status: "pending",
         reason: "still_running"
       };

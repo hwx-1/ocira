@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { prepareTerminalLaunch } from "./terminal-launch.js";
 
@@ -10,6 +13,41 @@ const fixture = () => ({
   seatbelt: vi.fn(() => null),
   windows: vi.fn(() => ({ ...launcher("codex.exe"), backend: "windows-restricted-token" as const, env: { CODEX_HOME: "fixture" }, envOverride: { CODEX_HOME: "fixture" } })),
   childEnv: vi.fn(() => ({ PATH: "/host" }))
+});
+
+it.skipIf(process.platform === "win32")("fills a missing macOS GUI Node path from NVM in both terminal modes", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-nvm-"));
+  try {
+    const root = path.join(home, ".nvm");
+    const alias = path.join(root, "alias", "default");
+    fs.mkdirSync(path.dirname(alias), { recursive: true });
+    const makeBin = (version: string) => {
+      const bin = path.join(root, "versions", "node", version, "bin");
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(path.join(bin, "node"), "", { mode: 0o755 });
+      return bin;
+    };
+    const inherited = makeBin("v24.0.0");
+    const expected = makeBin("v22.19.0");
+    makeBin("v22.9.0");
+    const env = { HOME: home, PATH: path.join(home, "bin") };
+    const b = { ...fixture(), platform: "darwin" as const, childEnv: () => env,
+      seatbelt: () => ({ ...launcher("fixture"), backend: "seatbelt" as const, envOverride: env }) };
+    const launch = () => prepareTerminalLaunch("unrestricted", full, home, [], "node --version", false, b);
+    fs.writeFileSync(alias, "22\n");
+    expect(launch().env.PATH).toBe(env.PATH + ":" + expected);
+    expect(prepareTerminalLaunch("seatbelt", read, home, [], "test", true, b).env)
+      .toMatchObject({ PATH: env.PATH + ":" + expected, OCIRA_SANDBOX: "seatbelt", NO_PROXY: "*" });
+    fs.writeFileSync(alias, "v22.9.0");
+    expect(launch().env.PATH).toMatch(/v22\.9\.0\/bin$/);
+    fs.writeFileSync(alias, "../../bad");
+    expect(launch().env.PATH).toBe(env.PATH);
+    fs.writeFileSync(alias, "22");
+    env.PATH = inherited;
+    expect(launch().env.PATH).toBe(inherited);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 it("does not prepare a raw shell when isolation is required or has disappeared", () => {

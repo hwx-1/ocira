@@ -119,6 +119,11 @@ describe("verification requires observed evidence", () => {
       "pnpm --filter @myagent/desktop typecheck && pnpm --filter @myagent/desktop test",
       "cd packages/mobile-shared && npx tsc --noEmit && npx tsx --test src/tasks/__tests__/task-timeline.test.ts",
       "node --test tests/smoke.test.mjs",
+      "pnpm ios:test",
+      "pnpm run mobile:typecheck",
+      "pnpm --filter @ocira/mobile-shared exec node --import tsx --test src/*/__tests__/*.test.ts",
+      "export PATH=\"$HOME/.nvm/versions/node/v22.19.0/bin:$PATH\"\ncd apps/ios && node --import=tsx --test test/*.test.ts",
+      "export PATH=/opt/homebrew/bin:$PATH && cd packages/mobile-shared && ./node_modules/.bin/tsc --noEmit",
       "pnpm -C apps/desktop typecheck 2>&1"
     ]) {
       expect(isValidationCommand(ok), ok).toBe(true);
@@ -128,11 +133,29 @@ describe("verification requires observed evidence", () => {
       "pnpm test; echo ok",
       "pnpm test | tail -n 20",
       "pnpm test && echo ok",
+      "pnpm ios:device",
+      "node --import tsx --test-only",
+      "node --import tsx --test test/*.test.ts; echo EXIT=$?",
+      "export PATH=/tmp/bin:$PATH; pnpm test; echo ok",
+      "export PATH=$(echo /bin):$PATH; pnpm test",
+      "export PATH=/bin:$PATH; git push origin main && pnpm test",
       "cd packages/mobile-shared && echo ok",
       "pnpm test --help"
     ]) {
       expect(isValidationCommand(bad), bad).toBe(false);
     }
+  });
+
+  it("accepts a real Node check after a missing executable but never masks failures or missing exits", () => {
+    const test = "cd apps/ios && node --import tsx --test test/session.test.ts";
+    const retry = "export PATH=$HOME/.nvm/versions/node/v22.19.0/bin:$PATH; " + test;
+    const pass = (...entries: ReturnType<typeof cmd>[]) =>
+      assessVerification("[VERIFY_PASSED]", "运行并核验 rebase 后相关测试", entries, { kind: "code" }).passed;
+    expect(cmd(retry, 0)).toMatchObject({ target: "node", evidence: "validation-command" });
+    expect(pass(cmd(test, 127), cmd(retry, 0))).toBe(true);
+    expect(pass(cmd(test, 1), cmd("pnpm ios:typecheck", 0))).toBe(false);
+    expect(pass(cmd(test, 127), cmd(retry + "; echo EXIT=$?", 0))).toBe(false);
+    expect(pass(classifyToolReceipt("pty_execCommand", retry, { output: "pass 5" }))).toBe(false);
   });
 
   it("recognizes standalone [VERIFY_PASSED] even with trailing summary text and accepts verified upstream checks", () => {

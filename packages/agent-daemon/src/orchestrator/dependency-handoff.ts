@@ -31,20 +31,23 @@ export interface DependencyHandoff {
 
 const normalizeName = (name: string) => name.replaceAll("_", ".");
 const ENV_ASSIGNMENT_PREFIX = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"$`\\]*"|[^\s"'`$;&|<>]+)\s+)+/u;
+// Only discard a leading PATH setup, never the command's exit status or a trailing shell list.
+const PATH_SETUP = /^(?:export[ \t]+)?PATH=("?)(?:\$HOME|\$NVM_DIR|~)?\/[\w./+-]+:\$PATH\1[ \t]*(?:;|&&|\r?\n)[ \t]*/u;
 const SAFE_CD_SEGMENT = /^cd\s+(?:--\s+)?(?:'[^'\r\n;&|<>`$]+'|"[^"\r\n;&|<>`$]+"|[^\s'"\r\n;&|<>`$]+)$/u;
 const TRAILING_STDERR_REDIRECT = /(?:\s+(?:2>&1|1>&2))+$/u;
 const PKG_MANAGER_FLAGS = "(?:--(?:filter(?:=|\\s+)\\S+|dir(?:=|\\s+)\\S+|prefix(?:=|\\s+)\\S+|cwd(?:=|\\s+)\\S+|workspace(?:=|\\s+)\\S+|silent|quiet|recursive)|-[CF](?:\\s+\\S+)?|-[wqr])";
 const CHECK_RUNNER_BIN = "(?:tsc|vue-tsc|svelte-check|vitest|jest|eslint|biome|oxlint|mocha|ava|playwright|cypress|prettier|pytest|mypy|ruff|flake8|pylint|pyright|swiftlint)";
+const NODE_TEST = String.raw`(?:node(?:\s+--import(?:=|\s+)tsx)?|tsx)\s+--test(?=\s|$)`;
 const CHECK_COMMAND = new RegExp(
   [
     // npm / pnpm / yarn / bun scripts & exec
-    `^(?:npm|pnpm|yarn|bun)(?:\\s+${PKG_MANAGER_FLAGS})*\\s+(?:run\\s+)?(?:(?:test|lint|typecheck|type-check|check|build|verify|smoke|format:check)(?=[:\\s]|$)|exec\\s+(?:${CHECK_RUNNER_BIN}\\b|(?:tsx|node)\\s+--test\\b|astro\\s+check\\b)|dlx\\s+${CHECK_RUNNER_BIN}\\b|${CHECK_RUNNER_BIN}\\b)`,
+    `^(?:npm|pnpm|yarn|bun)(?:\\s+${PKG_MANAGER_FLAGS})*\\s+(?:run\\s+)?(?:(?:[\\w.-]+:)?(?:test|lint|typecheck|type-check|check|build|verify|smoke|format:check)(?=[:\\s]|$)|exec\\s+(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)|dlx\\s+${CHECK_RUNNER_BIN}\\b|${CHECK_RUNNER_BIN}\\b)`,
     // npx / bunx / pnpx
-    `^(?:npx|bunx|pnpx)\\s+(?:--(?:no-install|yes)\\s+|-[yn]\\s+)*(?:${CHECK_RUNNER_BIN}\\b|tsx\\s+--test\\b|astro\\s+check\\b)`,
+    `^(?:npx|bunx|pnpx)\\s+(?:--(?:no-install|yes)\\s+|-[yn]\\s+)*(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)`,
     // Direct test / lint / typecheck binaries
     `^(?:\\.\\/node_modules\\/\\.bin\\/)?${CHECK_RUNNER_BIN}\\b`,
     // Node / tsx / Deno built-in test & check runners
-    `^(?:node|tsx)\\s+--test\\b`,
+    `^${NODE_TEST}`,
     `^deno\\s+(?:test|check|lint)\\b`,
     // Python / Rust / Go / Swift / Xcode / JVM / .NET / Dart / Make / Git
     `^python(?:3|\\.\\d+)?\\s+-m\\s+(?:pytest|unittest|mypy|ruff|flake8|py_compile|compileall)\\b`,
@@ -59,36 +62,41 @@ const CHECK_COMMAND = new RegExp(
   "i"
 );
 
-function isSingleValidationSegment(rawSegment: string): boolean {
+function validationSegmentRunner(rawSegment: string): string | undefined {
   const cleaned = rawSegment.trim().replace(TRAILING_STDERR_REDIRECT, "").trim();
-  if (!cleaned) return false;
-  if (/[<>|;`\r\n]|\$\(/u.test(cleaned)) return false;
+  if (!cleaned) return undefined;
+  if (/[<>|;`\r\n]|\$\(/u.test(cleaned)) return undefined;
   if (/(?:^|\s)(?:--(?:help|version|listTests|list|showConfig|init|dry-run|noEmitOnError=false)(?:\s|$|=)|-h(?:\s|$))/iu.test(cleaned)) {
-    return false;
+    return undefined;
   }
   const withoutEnv = cleaned.replace(ENV_ASSIGNMENT_PREFIX, "").trim();
-  return CHECK_COMMAND.test(withoutEnv);
+  return CHECK_COMMAND.test(withoutEnv) ? withoutEnv.match(/^[-./\w]+(?=\s|$)/u)?.[0] : undefined;
 }
 
 /**
  * Reject trivial shell success masks (`|| true`, `;`, pipelines) and arbitrary commands as verification evidence,
  * while accepting real-world `&&`-chained validation commands, leading `cd <dir>`, env prefixes, and safe `2>&1`.
  */
-export function isValidationCommand(command?: string): boolean {
-  if (!command) return false;
-  const trimmed = command.trim();
-  if (!trimmed) return false;
+export function validationRunner(command?: string): string | undefined {
+  if (!command) return undefined;
+  const trimmed = command.trim().replace(PATH_SETUP, "");
+  if (!trimmed) return undefined;
   // Disallow newlines, semicolons, OR-chains, pipes, backticks, subshells, and background `&` (only `&&` allowed).
-  if (/[\r\n;|`]|\$\(|\|\||(?<![&>])&(?!&)/u.test(trimmed)) return false;
+  if (/[\r\n;|`]|\$\(|\|\||(?<![&>])&(?!&)/u.test(trimmed)) return undefined;
   const segments = trimmed.split(/\s*&&\s*/u).map((s) => s.trim());
-  if (segments.some((s) => !s)) return false;
-  let sawCheck = false;
+  if (segments.some((s) => !s)) return undefined;
+  let runner: string | undefined;
   for (const segment of segments) {
     if (SAFE_CD_SEGMENT.test(segment)) continue;
-    if (!isSingleValidationSegment(segment)) return false;
-    sawCheck = true;
+    const current = validationSegmentRunner(segment);
+    if (!current) return undefined;
+    runner ??= current;
   }
-  return sawCheck;
+  return runner;
+}
+
+export function isValidationCommand(command?: string): boolean {
+  return validationRunner(command) !== undefined;
 }
 
 export function toolTargetFromArgs(args: unknown): string | undefined {
@@ -124,7 +132,8 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const status = rejected ? "rejected" : failed ? "error" : pending ? "pending" : "ok";
   const command = name === "pty.execCommand" ? obj?.code === "ALREADY_DISPATCHED" ? undefined : target
     : isJob ? trackedJobCommand : undefined;
-  const marker = isValidationCommand(command)
+  const runner = validationRunner(command);
+  const marker = runner
     ? "validation-command"
     : status === "ok" && target && (completeBatch || sourceReads.has(name) && typeof (obj?.content ?? obj?.diff ?? result) === "string")
       ? "source-read" : undefined;
@@ -137,9 +146,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   // Do not forward command arguments, search queries or URLs to other workers:
   // these may contain credentials. A known validation runner is enough for a downstream check.
   const sanitized = command
-    ? (marker === "validation-command"
-      ? command.replace(/^(?:cd\s+\S+\s*&&\s*)*/u, "").replace(ENV_ASSIGNMENT_PREFIX, "").match(/^[-./\w]+/u)?.[0]
-      : undefined)
+    ? runner
     : /^(?:fs\.(?:readFiles?|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
   const workspaceWrite = isWorkspaceWriteTool(name);
   const workspaceWritePathDenied = failed && workspaceWrite && obj?.code === WORKSPACE_WRITE_PATH_DENIED;
