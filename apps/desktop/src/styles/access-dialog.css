@@ -1,0 +1,38 @@
+.access-dialog {
+  width: min(562px, 100%); max-height: min(90vh, calc(100dvh - 32px)); display: flex;
+  flex-direction: column; overflow: hidden; user-select: text; border-radius: 19px;
+  --access-pad: clamp(18px, 4vw, 28px);
+}
+.access-dialog header { display: flex; gap: 14px; align-items: flex-start; padding: 26px var(--access-pad) 20px; }
+.access-symbol, .access-dismiss { display: grid; flex: none; place-items: center; border-radius: 12px; }
+.access-symbol { width: 42px; height: 42px; margin-top: 2px; color: var(--amber); background: var(--amber-bg); }
+.access-dialog h2 { margin: 0; font-size: 20px; font-weight: 620; line-height: 1.35; }
+.access-dialog p { margin: 4px 0 0; font-size: 13.5px; color: var(--text-secondary); line-height: 1.6; }
+.access-dismiss { width: 30px; height: 30px; margin: -8px -9px 0 auto; color: var(--text-secondary); }
+.access-dismiss:hover { background: var(--bg-hover); }
+.access-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 var(--access-pad); }
+.access-shift { display: flex; gap: 9px; flex-wrap: wrap; align-items: center; padding: 14px 15px;
+  background: var(--bg-subtle); border-radius: 10px; font-size: 13px; color: var(--text-secondary); }
+.access-shift > :first-child { margin-right: auto; font-weight: 510; }
+.access-shift strong { color: var(--text-primary); font-weight: 580; }
+.access-dialog dl { margin: 14px 0 0; }
+.access-dialog dl > div { display: grid; align-items: start; grid-template-columns: minmax(100px, 20%) 1fr; gap: 14px; padding: 15px 1px; font-size: 13px; line-height: 1.72; }
+.access-dialog dt { font-weight: 600; display: flex; align-items: start; gap: 11px; }
+.access-dialog dt svg { color: var(--text-secondary); flex: none; margin-top: 3px; }
+.access-dialog dd { margin: 0; color: var(--text-secondary); }
+.access-dialog dl > div:last-child { margin-top: 11px; border-top: 1px solid var(--line); padding-bottom: 4px; }
+.access-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding: 24px var(--access-pad); }
+.access-dialog footer button { min-width: 76px; min-height: 36px; border-radius: 8px; font-size: 13px; border: 1px solid var(--line); }
+.access-dialog footer .access-confirm { min-width: 140px; background: #ba302b; border-color: transparent; color: white; }
+.access-dialog footer .access-confirm:enabled:hover { background: #a12621; }
+@media (width < 550px) {
+  .access-dialog dl > div { grid-template-columns: 1fr; gap: 4px; }
+  .access-dialog header { padding-block: 18px 14px; gap: 9px; }
+  .access-dialog h2 { font-size: 17px; }
+  .access-dialog footer { padding-block: 16px; }
+  .access-symbol { width: 30px; height: 30px; }
+}
+@media (height < 470px) {
+  .access-dialog { overflow-y: auto; }
+  .access-scroll { overflow: visible; }
+}

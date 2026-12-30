@@ -2,7 +2,8 @@ import React, { useId } from "react";
 import { createPortal } from "react-dom";
 import type { ApprovalPolicy } from "@myagent/protocol-sdk";
 import { useDialogFocus } from "../lib/dialog-focus";
-import { ShieldAlert, X } from "lucide-react";
+import { ArrowRight, FolderOpen, LockKeyhole, Monitor, ShieldAlert, SquareTerminal, X } from "lucide-react";
+import "../styles/access-dialog.css";
 import { useI18n } from "../lib/i18n";
 import { approvalLabelKey } from "../lib/permission-presets";
 
@@ -25,6 +26,13 @@ export function FullAccessConfirmDialog({ open, policy, resumeCurrentTask, confi
 
   if (!open) return null;
 
+  const rows = [
+    [SquareTerminal, "Terminal", "Risk1"],
+    [FolderOpen, "Files", "Policy"],
+    [Monitor, "Computer", "Risk3"],
+    [LockKeyhole, "Manual", "StillAsk"]
+  ] as const;
+
   const dialog = (
     <div
       className="oc-dialog-backdrop fixed inset-0 z-[220] flex items-center justify-center p-4"
@@ -35,63 +43,46 @@ export function FullAccessConfirmDialog({ open, policy, resumeCurrentTask, confi
     >
       <div
         ref={dialogRef}
-        role="dialog"
+        role="alertdialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={introId}
-        className="oc-dialog-surface flex max-h-[90vh] w-[460px] max-w-full select-text flex-col overflow-y-auto"
+        className="oc-dialog-surface access-dialog"
       >
-        <div className="flex items-start justify-between px-6 pt-5 pb-1">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-bg text-amber">
-              <ShieldAlert size={17} />
-            </span>
-            <h2 id={titleId} className="m-0 text-[16px] font-semibold tracking-[-0.01em] text-fg">
-              {t("composer.permission.fullAccessDialogTitle")}
-            </h2>
+        <header>
+          <span className="access-symbol"><ShieldAlert size={22} aria-hidden /></span>
+          <div>
+            <h2 id={titleId}>{t("composer.permission.fullAccessDialogTitle")}</h2>
+            <p id={introId}>
+              {t("composer.permission.fullAccessDialogIntro")}
+              {resumeCurrentTask && <> {t("composer.permission.fullAccessDialogResume")}</>}
+            </p>
           </div>
-          <button
-            type="button"
-            className="-mr-1.5 -mt-1 flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-            title={t("common.close")}
-            aria-label={t("common.close")}
-            onClick={onCancel}
-          >
-            <X size={17} />
+          <button type="button" className="access-dismiss" aria-label={t("common.close")} onClick={onCancel}>
+            <X size={17} aria-hidden />
           </button>
+        </header>
+        <div className="access-scroll">
+          <div className="access-shift">
+            <span>{t("configuration.policy")}</span>
+            {policy !== "local-auto" && <><span>{t(approvalLabelKey[policy])}</span><ArrowRight size={15} aria-hidden /></>}
+            <strong>{t(approvalLabelKey["local-auto"])}</strong>
+          </div>
+          <dl>
+            {rows.map(([Icon, label, copy]) => <div key={label}>
+              <dt><Icon size={17} aria-hidden />{t("composer.permission.fullAccessDialog" + label)}</dt>
+              <dd>{t("composer.permission.fullAccessDialog" + copy)}</dd>
+            </div>)}
+          </dl>
         </div>
-
-        <div className="px-6 pt-3.5 pb-5">
-          <p id={introId} className="m-0 text-[13px] leading-[1.65] text-fg-muted">
-            {t("composer.permission.fullAccessDialogIntro")}
-            {resumeCurrentTask && <> {t("composer.permission.fullAccessDialogResume")}</>}
-          </p>
-          <ul className="mt-3 mb-0 space-y-2 rounded-lg bg-amber-bg px-4 py-3 text-[12.5px] leading-[1.6] text-fg">
-            <li>• {t("composer.permission.fullAccessDialogRisk1")}</li>
-            <li>• {t("composer.permission.fullAccessDialogPolicy")}</li>
-            {policy !== "local-auto" && <li>• {t("composer.permission.fullAccessDialogReplace", { policy: t(approvalLabelKey[policy]) })}</li>}
-            <li>• {t("composer.permission.fullAccessDialogRisk3")}</li>
-          </ul>
-        </div>
-
-        <div className="flex items-center justify-end gap-2 px-6 pb-4">
-          <button
-            type="button"
-            data-safe-cancel
-            className="oc-button oc-button--subtle px-3.5 py-1.5 text-[12.5px]"
-            onClick={onCancel}
-          >
+        <footer>
+          <button type="button" data-safe-cancel className="oc-button" onClick={onCancel}>
             {t("common.cancel")}
           </button>
-          <button
-            type="button"
-            className="oc-button bg-amber-bg px-3.5 py-1.5 text-[12.5px] text-amber disabled:opacity-50"
-            disabled={confirmDisabled}
-            onClick={onConfirm}
-          >
+          <button type="button" className="oc-button access-confirm" disabled={confirmDisabled} onClick={onConfirm}>
             {t("composer.permission.fullAccessDialogConfirm")}
           </button>
-        </div>
+        </footer>
       </div>
     </div>
   );
