@@ -2050,6 +2050,10 @@ export interface GroupMessageMeta {
   groupSteer?: boolean;
   steeredBots?: Array<{ botId: string; botName: string; taskId: string }>;
   pendingStepsCount?: number;
+  /** 本条用户消息携带的图片附件有序 ID（与消息 attachments 同源，便于派发与识别定位）。 */
+  attachmentIds?: string[];
+  /** 多图识别结果：按识别输入顺序对应 attachmentIds；未识别/失败时保留状态与原因。 */
+  imageRecognition?: import("./group-attachments.js").GroupImageRecognition;
 }
 
 /** A history window can omit every plan transition. Include the thread's current projection independently. */
@@ -2069,6 +2073,10 @@ export interface GroupMessageView {
   botId: string | null;
   kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
   content: string;
+  /** 有序图片附件（新协议，字节通过 attachment.get 读取）。与 images 合计最多 4 张。 */
+  attachments?: AttachmentInfo[];
+  /** 历史内联 dataURL（旧版纯文本 / 单图消息），只读兼容，新消息不再写入。 */
+  images?: string[];
   taskId: string | null;
   meta: GroupMessageMeta | null;
   createdAt: number;

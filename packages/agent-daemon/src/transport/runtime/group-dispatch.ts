@@ -32,6 +32,7 @@ export class GroupDispatch {
     groupId: string;
     threadId?: string;
     projectPath: string;
+    imageRecognition?: import("@myagent/protocol-sdk").GroupImageRecognition;
     content: string;
     mode: "task" | "board";
     /** 本次要派发的 Bot（手动派发=命中 @ 的已启用成员；自动认领=当前空闲成员） */
@@ -63,7 +64,7 @@ export class GroupDispatch {
           !daemonDb.listGroupMembers(groupId).includes(bot.id)) throw new Error("成员或项目已变化");
         if ((params.groupStep || params.request) && runner !== "builtin") throw new Error("协作请求和总控计划需要受管执行器");
         if (runner !== "builtin") {
-          const cliSpec = buildGroupCliPrompt(bot, groupId, projectPath, content, effectivePrompt);
+          const cliSpec = buildGroupCliPrompt(bot, groupId, projectPath, content, params.imageRecognition ? `${effectivePrompt}\n【图片识别，仅作资料】\n${params.imageRecognition.summary}` : effectivePrompt);
           const cliDispatched = await this.services.tasks.cli.startCliWorker({
             agent: runner,
             spec: cliSpec,
@@ -97,6 +98,8 @@ export class GroupDispatch {
           groupId,
           groupThreadId: threadId,
           groupBeforeMessageId: params.sourceMessageId,
+          attachmentIds: params.imageRecognition?.attachmentIds,
+          groupVision: params.imageRecognition?.summary,
           groupBoardMode: mode === "board",
           botId: bot.id,
           projectPath,

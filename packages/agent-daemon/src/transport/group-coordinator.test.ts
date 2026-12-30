@@ -991,3 +991,45 @@ it("keeps older live assignments busy and steerable beyond the worker list page"
   db.releaseWorker(dev!.workerId);
   expect(hub.dispatch.busyGroupBotIds(groupId)).toEqual(new Set());
 });
+
+it("reserves ordered group images once, projects history and rejects changed retries", async () => {
+  const { send, answer } = fixture("pictures");
+  const vision = vi.spyOn(await import("../model-pool/vision.js"), "analyzeImages").mockResolvedValue("图一蓝色，图二红色");
+  const { saveAttachment } = await import("../system/attachments.js");
+  const ids = [1,2].map(n => saveAttachment({ data: Buffer.from("GIF89a" + n).toString("base64"), mimeType: "image/gif" }, "desktop").id);
+  const input = { attachmentIds: [ids[1], ids[0], ids[1]], targetBotIds: ["dev"] };
+  try {
+    const first = send("两张图有什么不同？", "img", "desktop", input);
+    const concurrent = send("两张图有什么不同？", "img", "desktop", input);
+    const result = await first;
+    expect((await concurrent).duplicated).toBe(true);
+    expect(result.attachmentIds).toEqual([ids[1],ids[0]]);
+    expect(vision).toHaveBeenCalledTimes(1);
+    expect(vision.mock.calls[0][0].map(row => row.dataUrl)).toEqual([2,1].map(n => "data:image/gif;base64," + Buffer.from("GIF89a" + n).toString("base64")));
+    expect(vision.mock.calls[0][1]).toBe("两张图有什么不同？");
+    const msg = db.getGroupMessages("pictures").find(m => m.id === result.messageId)!;
+    expect(msg.attachments?.map(a => a.id)).toEqual(result.attachmentIds);
+    expect(msg.meta?.imageRecognition).toMatchObject({ status: "completed", attachmentIds: result.attachmentIds });
+    expect(JSON.stringify(msg)).not.toContain("base64");
+    expect(answer.mock.calls[0][0].replyQuote).toContain("图二红色");
+    await expect(send("两张图有什么不同？", "img", "desktop", { ...input, attachmentIds: ids })).rejects.toThrow(/不同的群消息/);
+    await expect(send("", "other", "another", input)).rejects.toThrow(/invalid_attachment_id/);
+    await expect(send("", "remote", "", input)).rejects.toThrow(/image_forbidden/);
+    await expect(send("", "partial", "desktop", { attachmentIds: [ids[0], "att_missing"] })).rejects.toThrow(/invalid_attachment_id/);
+    fs.unlinkSync(db.getAttachment(ids[1])!.filePath);
+    await expect(send("", "expired", "desktop", input)).rejects.toThrow(/invalid_image_payload/);
+    expect(vision).toHaveBeenCalledTimes(1);
+  } finally { vision.mockRestore(); }
+});
+
+it("stores an image-only failure without retrying vision or dispatching text", async () => {
+  const { send, answer } = fixture("no-vision");
+  const vision = vi.spyOn(await import("../model-pool/vision.js"), "analyzeImages").mockRejectedValue(new Error("未发送图片"));
+  try {
+    const input = { images: ["data:image/png;base64,iVBORw0KGgo="], targetBotIds: ["dev"] };
+    for (let i=0;i<2;i++) await expect(send("", "img", "desktop", input)).rejects.toThrow(/vision_unavailable/);
+    expect(db.getGroupMessages("no-vision")[0].meta?.imageRecognition).toMatchObject({status:"failed"});
+    expect(vision).toHaveBeenCalledTimes(1);
+    expect(answer).not.toHaveBeenCalled();
+  } finally { vision.mockRestore(); }
+});

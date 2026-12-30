@@ -56,6 +56,10 @@ export interface GroupSendInput {
   targetBotIds?: string[];
   /** 同一次发送重试必须沿用此值。 */
   requestId?: string;
+  /** 有序图片/文档附件 ID（先走 attachment.upload）。与 images 合计最多 4 张图片，顺序即展示与识别顺序。 */
+  attachmentIds?: string[];
+  /** 历史兼容的内联图片 dataURL 列表（旧客户端）；新客户端请使用 attachmentIds。 */
+  images?: string[];
 }
 
 export interface GroupSendResult {
@@ -67,6 +71,9 @@ export interface GroupSendResult {
   boardTaskId?: string;
   duplicated?: boolean;
   dispatchUnknown?: boolean;
+  /** 本条消息实际落库的有序附件 ID；历史内联图片以 images 回传。 */
+  attachmentIds?: string[];
+  images?: string[];
   dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string; error?: string }[];
 }
 

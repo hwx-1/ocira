@@ -99,7 +99,7 @@ export class BotRunsRpc {
       attachmentIds: z.array(z.string().min(1).max(128)).max(4).optional(),
       skillIds: z.array(z.string().min(1)).max(12).optional()
     }).parse(params);
-    const attachmentIds = parseTaskAttachmentIds(input.attachmentIds);
+    const attachmentIds = parseTaskAttachmentIds(input.attachmentIds, desktopOwner);
     if (!input.prompt && !attachmentIds.length) throw new Error("请输入任务要求");
     if (!input.prompt) input.prompt = "请阅读并总结附件。";
     const bot = this.services.bots.requireBot(input.botId);

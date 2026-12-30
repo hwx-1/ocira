@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { MAX_TASK_ATTACHMENTS, type AttachmentInfo } from "@myagent/protocol-sdk";
@@ -40,10 +40,15 @@ function identifyDocument(name: unknown) {
   return Object.hasOwn(documents, extension) ? { extension, mime: documents[extension][1], format: documents[extension][0] } : null;
 }
 
-function persistAttachment(bytes: Uint8Array, name: string, mimeType: string, extension: string, kind: NonNullable<AttachmentInfo["kind"]>): AttachmentInfo {
+function ownerDir(owner: string) {
+  return path.join(uploadsDir, createHash("sha256").update(owner).digest("hex"));
+}
+
+function persistAttachment(bytes: Uint8Array, name: string, mimeType: string, extension: string, kind: NonNullable<AttachmentInfo["kind"]>, owner?: string): AttachmentInfo {
   const id = `att_${randomUUID()}`;
-  fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
-  const filePath = path.join(uploadsDir, `${id}${extension}`);
+  const dir = owner ? ownerDir(owner) : uploadsDir;
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const filePath = path.join(dir, `${id}${extension}`);
   fs.writeFileSync(filePath, bytes, { flag: "wx", mode: 0o600 });
   try {
     daemonDb.createAttachment({ id, name, mimeType, size: bytes.length, filePath, kind });
@@ -97,11 +102,12 @@ const uploadsDir = path.join(daemonConfig.homeDir, "uploads");
  * 保存客户端上传的图片附件（base64 / dataURL），落盘 ~/.myagent/uploads 并登记 DB。
  * 任务派发与对话识图均以附件 id 引用，避免大 payload 在 RPC 间反复传输。
  */
-export function saveAttachment(input: { name?: string; mimeType?: string; data: string }): AttachmentInfo {
+export function saveAttachment(input: { name?: string; mimeType?: string; data: string }, owner?: string): AttachmentInfo {
   let mimeType = String(input.mimeType ?? "").trim().toLowerCase();
   let base64 = String(input.data ?? "").trim();
   const dataUrl = /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]*)$/s.exec(base64);
   if (dataUrl) {
+    if (mimeType && mimeType !== dataUrl[1].toLowerCase() && isImageAttachment({ mimeType })) throw new Error("invalid_image_payload: 图片类型不一致");
     mimeType = mimeType || dataUrl[1].toLowerCase();
     base64 = dataUrl[2];
   }
@@ -114,7 +120,7 @@ export function saveAttachment(input: { name?: string; mimeType?: string; data: 
   const max = imageExt ? MAX_BYTES : MAX_DOCUMENT_BYTES;
   if (base64.length === 0) throw new Error(`${label}内容为空`);
   if (base64.length > Math.ceil(max / 3) * 4) throw new Error(`${label}超过 ${max / 1024 / 1024}MB 上限`);
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+  if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
     throw new Error(`${label}数据不是规范的 Base64 编码`);
   }
   const buf = Buffer.from(base64, "base64");
@@ -136,11 +142,30 @@ export function saveAttachment(input: { name?: string; mimeType?: string; data: 
   const extension = imageExt ?? document!.extension;
   const provided = String(input.name ?? label);
   const display = provided.toLowerCase().endsWith(extension) ? provided.slice(0, -extension.length) : provided;
-  return persistAttachment(buf, `${safeName(display, label)}${extension}`, document?.mime ?? mimeType, extension, imageExt ? "image" : "document");
+  return persistAttachment(buf, `${safeName(display, label)}${extension}`, document?.mime ?? mimeType, extension, imageExt ? "image" : "document", imageExt ? owner : undefined);
+}
+
+export function canReadUpload(row: AttachmentRow, owner?: string) {
+  const dir = path.dirname(row.filePath);
+  return dir === uploadsDir || (!!owner && dir === ownerDir(owner));
+}
+
+/** Group sends require positive ownership, not merely knowledge of a legacy ID. */
+export function groupImageSnapshot(id: string, owner: string) {
+  const row = daemonDb.getAttachment(id);
+  if (!row || path.dirname(row.filePath) !== ownerDir(owner)) throw new Error("invalid_attachment_id: 附件不存在或无权访问");
+  if (!isImageAttachment(row) || row.kind !== "image") throw new Error("unsupported_image_type: 仅可发送图片");
+  try {
+    const stat = fs.lstatSync(row.filePath);
+    if (!stat.isFile() || stat.size !== row.size || stat.size > MAX_BYTES || !stat.size) throw new Error();
+    const bytes = fs.readFileSync(row.filePath);
+    if (bytes.length !== row.size || !IMAGE_SIGNATURES[row.mimeType](bytes)) throw new Error();
+    return { ...row, dataUrl: `data:${row.mimeType};base64,${bytes.toString("base64")}` };
+  } catch { throw new Error("invalid_image_payload: 图片已失效，请重新上传"); }
 }
 
 /** 每轮最多 4 份附件：去重后校验归属记录，避免重复 ID 绕过数量与视觉上下文膨胀。 */
-export function parseTaskAttachmentIds(value: unknown): string[] {
+export function parseTaskAttachmentIds(value: unknown, owner?: string): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error("attachmentIds 必须是字符串数组");
   const ids = value.map((id) => {
@@ -151,7 +176,9 @@ export function parseTaskAttachmentIds(value: unknown): string[] {
   if (unique.length > MAX_TASK_ATTACHMENTS) {
     throw new Error(`每轮最多添加 ${MAX_TASK_ATTACHMENTS} 份附件`);
   }
-  if (unique.length > 0) requireAttachments(unique);
+  if (requireAttachments(unique).some(row => !canReadUpload(row, owner))) {
+    throw new Error("invalid_attachment_id: 无权使用附件");
+  }
   return unique;
 }
 

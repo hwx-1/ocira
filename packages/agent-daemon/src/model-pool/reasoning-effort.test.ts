@@ -83,11 +83,12 @@ describe("Bot reasoning effort", () => {
       modelPool.registerEndpoint({ endpointId: "ep-" + id, logicalModelId: id, providerType: "openai-compatible",
         baseUrl: "https://api.openai.com/v1", actualModelName: "gpt-6.3-astra", apiKey: "personal-fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
     }
-    const images = [{ filePath: "fixture", name: "fixture.png", mimeType: "image/png" }];
+    const images = ["AQID", "BAUG"].map(data => ({ filePath: "fixture", name: "fixture.png", mimeType: "image/png", dataUrl: "data:image/png;base64," + data }));
     await expect(analyzeImages(images, "help", undefined, modelPool.selectBotModel("text-only", "high"))).rejects.toThrow(/未发送图片/);
     expect(requests).toHaveLength(0);
     await expect(analyzeImages(images, "help", undefined, modelPool.selectBotModel("vision-test", "max"))).resolves.toBe("ok");
     expect(requests).toHaveLength(1);
+    expect(JSON.stringify(requests[0].body)).toMatch(/help.*AQID.*BAUG/);
     expect(requests[0]).toMatchObject({
       url: "https://api.openai.com/v1/responses", auth: "Bearer personal-fixture",
       body: { model: "gpt-6.3-astra", reasoning: { effort: "max" }, store: false, include: ["reasoning.encrypted_content"] }
