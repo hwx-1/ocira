@@ -699,6 +699,35 @@ export function CloudTaskHistoryPanel({ signedIn, onRequireAuth }: CloudTaskHist
                     </div>
                   )}
                 </dl>
+                {(selected.branchName || events.some((ev) => String(ev.event.type ?? "").startsWith("git.") || String(ev.event.type ?? "") === "collab.changed")) && (
+                  <div className="mt-2.5 rounded-lg border border-border bg-surface px-2.5 py-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-medium text-foreground">Git 协同同步摘要（只读）</span>
+                      <span className="text-muted-foreground">云端历史页不提供提交 / 合并 / 推送 / 审批按钮</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-foreground-secondary">
+                      {selected.branchName && (
+                        <span>
+                          任务分支：<code className="font-mono text-foreground">{selected.branchName}</code>
+                        </span>
+                      )}
+                      {(() => {
+                        const gitEvents = events.filter(
+                          (ev) => String(ev.event.type ?? "") === "git.operation" || String(ev.event.type ?? "") === "git.changed"
+                        );
+                        const latest = gitEvents.at(-1);
+                        if (!latest) return null;
+                        const action = scalarText(latest.event.action) ?? scalarText(latest.event.kind) ?? "变更";
+                        const state = scalarText(latest.event.state) ?? "已记录";
+                        return (
+                          <span>
+                            最近回执：{action} · {state}（{fmtTime(latest.createdAt)}）
+                          </span>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                )}
               </Section>
 
               <Section

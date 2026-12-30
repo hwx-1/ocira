@@ -30,7 +30,7 @@ const FEATURES = [
   { id: "files", label: "文件", desc: "浏览、查找和编辑项目文件", icon: FolderOpen },
   { id: "terminal", label: "终端", desc: "保留当前命令行会话", icon: Terminal },
   { id: "summary", label: "任务详情", desc: "查看执行进度、待办和关联文件", icon: ListTodo },
-  { id: "git", label: "Git", desc: "管理提交、推送和 Pull Request", icon: GitPullRequest },
+  { id: "git", label: "Git 协同", desc: "多工作树与分支协同、统一提交、集成合并与推送审批", icon: GitPullRequest },
   { id: "worktrees", label: "工作树", desc: "管理分支和并行任务", icon: FolderGit2 }
 ] as const satisfies readonly { id: DockTab; label: string; desc: string; icon: typeof Globe }[];
 const FEATURE_BY_ID = Object.fromEntries(FEATURES.map((item) => [item.id, item])) as Record<DockTab, typeof FEATURES[number]>;
@@ -58,7 +58,21 @@ export function DesktopToolbar({ project, title, branch, task }: {
       {project && <><FolderOpen size={15} /><span title={project}>{project}</span></>}
       {project && !task && <span aria-hidden className="text-fg-faint">/</span>}
       {(!task || !project) && <strong title={title}>{title}</strong>}
-      {branch && <span className="oc-branch-pill" title={branch}><GitBranch size={11} aria-hidden /><span className="truncate">{branch}</span></span>}
+      {branch && (
+        <button
+          type="button"
+          className="oc-branch-pill cursor-pointer border-0 hover:bg-hover"
+          title={`${branch} · 点击打开 Git 协同管理中心`}
+          aria-label={`当前分支 ${branch}，打开 Git 协同管理中心`}
+          onClick={(e) => {
+            markOpener(e.currentTarget);
+            useShell.getState().openDockTab("git");
+          }}
+        >
+          <GitBranch size={11} aria-hidden />
+          <span className="truncate">{branch}</span>
+        </button>
+      )}
     </div>
     <button type="button" className="oc-button oc-button--icon" style={dockOpen ? { display: "none" } : undefined} title={details} aria-label={details}
       aria-controls="right-tools-dock" aria-expanded={dockOpen}
