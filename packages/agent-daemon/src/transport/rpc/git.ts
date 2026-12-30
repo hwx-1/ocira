@@ -1,9 +1,43 @@
+import fs from "node:fs";
+import type { GitReviewRange } from "@myagent/protocol-sdk";
+import { daemonDb } from "../../db/sqlite.js";
+import { historySync } from "../../system/history-sync.js";
+import { readCheckpoint } from "../../system/task-checkpoint.js";
+import { turnChanges, turnFileDiff } from "../../git/turn-review.js";
 import {
   draftCommitMessage, draftPullRequest, gitChanges, gitCommit, gitDiffText, gitDiscard, gitFileDiff,
-  gitPush, gitStage, gitStatus, gitUnstage, prCreate, prStatus
+  gitPush, gitReviewTargets, gitStage, gitStatus, gitUnstage, prCreate, prStatus
 } from "../../git/integration.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
-import { routeGroup, type RpcRoutes } from "./context.js";
+import { routeGroup, type RpcContext, type RpcRoutes } from "./context.js";
+
+function reviewRange({ params, remote, localClient }: RpcContext): GitReviewRange {
+  const scope = params.scope ?? "working";
+  if (scope !== "working" && scope !== "staged" && scope !== "base") {
+    if (scope !== "unstaged" && scope !== "turn" && scope !== "commit" && scope !== "branch") throw Error("未知的变更范围");
+    if (remote || !localClient) throw Error("请在本机桌面端查看此范围");
+  }
+  return { scope, baseRef: typeof params.baseRef === "string" ? params.baseRef : undefined,
+    headRef: typeof params.headRef === "string" ? params.headRef : undefined };
+}
+
+function completedTurn(ctx: RpcContext, cwd: string) {
+  const owner = ctx.clientOwner();
+  const taskId = String(ctx.params.taskId ?? "");
+  const task = owner && daemonDb.getTask(taskId);
+  if (!task || !owner || task.archivedAt != null || task.untrustedEvent || !historySync.canUseTask(taskId, task.createdAt)) {
+    throw Error("无法查看该任务的本地快照");
+  }
+  const root = task.isolation === "worktree" ? task.worktreePath : task.workspacePath;
+  const round = task.round - Number(task.status === "running" || task.status === "queued");
+  const point = round > 0 ? readCheckpoint(taskId, round) : undefined;
+  if (!root || !cwd || fs.realpathSync(root) !== fs.realpathSync(cwd) ||
+      !point || point.status !== "completed" || daemonDb.getTaskRound(taskId, round)?.desktopOwner !== owner ||
+      (ctx.params.turnId != null && ctx.params.turnId !== point.attemptId)) {
+    throw Error("这一轮没有可用的本地快照，请切换到「未提交」查看当前工作区。");
+  }
+  return { cwd: fs.realpathSync(root), owner, taskId, turnId: point.attemptId };
+}
 
 export class GitRpc {
   constructor(private readonly services: Pick<DaemonRuntime, "events">) {}
@@ -12,21 +46,26 @@ export class GitRpc {
     "git.status": ({ params, reply }) => {
       reply(gitStatus(String(params.cwd || "")));
     },
-    "git.changes": ({ params, reply }) => {
-      const scope = params.scope === "staged" || params.scope === "base" ? params.scope : "working";
-      reply(gitChanges(String(params.cwd || ""), {
-        scope,
-        baseRef: typeof params.baseRef === "string" ? params.baseRef : undefined
-      }));
+    "git.reviewTargets": ({ params, remote, localClient, reply }) => {
+      if (remote || !localClient) throw Error("请在本机桌面端选择变更范围");
+      reply(gitReviewTargets(String(params.cwd || "")));
     },
-    "git.fileDiff": ({ params, reply }) => {
-      const scope = params.scope === "staged" || params.scope === "base" ? params.scope : "working";
-      reply(gitFileDiff(String(params.cwd || ""), {
-        path: String(params.path || ""),
-        scope,
-        baseRef: typeof params.baseRef === "string" ? params.baseRef : undefined
-      }));
-    },
+    ...routeGroup(["git.changes", "git.fileDiff"], async ctx => {
+      const cwd = String(ctx.params.cwd || "");
+      const path = String(ctx.params.path || "");
+      const range = reviewRange(ctx);
+      if (range.scope === "turn") {
+        const identity = completedTurn(ctx, cwd);
+        const result = ctx.method === "git.changes" ? await turnChanges(identity) : await turnFileDiff(identity, path);
+        // A task can be rewound, replaced or signed out while Git is reading blobs.
+        if (completedTurn(ctx, cwd).turnId !== identity.turnId || ctx.clientOwner() !== identity.owner) {
+          throw Error("当前轮次已变化，请重新加载");
+        }
+        ctx.reply(result);
+        return;
+      }
+      ctx.reply(ctx.method === "git.changes" ? gitChanges(cwd, range) : gitFileDiff(cwd, { ...range, path }));
+    }),
     "git.diff": ({ params, reply }) => {
       reply({ diff: gitDiffText(String(params.cwd || "")) });
     },

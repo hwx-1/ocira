@@ -294,6 +294,7 @@ export const RpcRequestSchema = z.object({
     "terminal.claimInput",
     "terminal.releaseInput",
     "git.status",
+    "git.reviewTargets",
     "git.changes",
     "git.fileDiff",
     "git.diff",

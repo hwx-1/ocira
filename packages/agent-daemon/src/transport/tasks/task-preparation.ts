@@ -12,6 +12,7 @@ import type { TurnTiming } from "../../context/turn-timing.js";
 import { analyzeImages } from "../../model-pool/vision.js";
 import type { DagEngineHooks, TaskModelSelection } from "../../orchestrator/dag-engine.js";
 import { checkpointTaskGit } from "../../system/task-checkpoint.js";
+import { startTurnReview } from "../../git/turn-review.js";
 import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
 import { buildAttachmentContext, createDocumentOutput } from "../../documents/document-tools.js";
 import { analyzeTurnIntent } from "../../intent/index.js";
@@ -152,6 +153,13 @@ export class TaskPreparation {
       }
       // A consultation has no project scripts, write authority or automatic commit.
       if (request?.kind === "question") return;
+      // Capture only after plan approval, on the task's actual execution root.
+      if (entry.localWorkspace && current && !entry.contextOnly && !entry.preparationStarted &&
+          !current.untrustedEvent && !current.botId && !current.groupId && !current.workerId &&
+          entry.delegationOwner === namedAgentOwner() && historySync.canUseTask(taskId, current.createdAt)) {
+        entry.finishReview = await startTurnReview(cwd, controller.signal);
+        controller.signal.throwIfAborted();
+      }
       entry.preparationStarted = true;
       // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
       const env = await runProjectEnv(cwd, taskRecord?.workspacePath, controller.signal);

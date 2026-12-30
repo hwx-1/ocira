@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   gitChanges,
+  gitReviewTargets,
   gitDiscard,
   gitFileDiff,
   gitStage,
@@ -45,6 +46,55 @@ afterEach(() => {
   if (repo.startsWith(os.tmpdir()) && path.basename(repo).startsWith("myagent-git-changes-")) {
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+describe("review ranges", () => {
+  it("keeps the index separate from later edits and new files", () => {
+    write("tracked.txt", "one\nindex\n");
+    write("delete.txt", "index only\n");
+    git("add", "-A");
+    write("tracked.txt", "one\non disk\n");
+    write("loose.txt", "new\n");
+    const staged = gitChanges(repo, { scope: "staged" });
+    const loose = gitChanges(repo, { scope: "unstaged" });
+    expect(staged.files.map(f => f.path).sort()).toEqual(["delete.txt", "tracked.txt"]);
+    expect(loose.files.map(f => f.path).sort()).toEqual(["loose.txt", "tracked.txt"]);
+    expect(loose).toMatchObject({ totalAdditions: 2, totalDeletions: 1 });
+    expect(gitFileDiff(repo, { path: "tracked.txt", scope: "unstaged" })).toMatchObject({
+      oldText: "one\nindex\n", newText: "one\non disk\n", patch: expect.stringContaining("-index")
+    });
+    git("mv", "old name.txt", "new name.txt");
+    write("new name.txt", "renamed then edited\n");
+    expect(gitFileDiff(repo, { path: "new name.txt", scope: "unstaged" })).toMatchObject({
+      oldText: "rename me\n", newText: "renamed then edited\n"
+    });
+  });
+  it("compares immutable commits, including the initial commit, without consuming local edits", () => {
+    const first = git("rev-parse", "HEAD");
+    const initial = gitChanges(repo, { scope: "commit", headRef: first });
+    expect(initial.files).toHaveLength(3);
+    expect(gitFileDiff(repo, { path: "tracked.txt", scope: "commit", headRef: first })).toMatchObject({
+      oldText: "", newText: "one\ntwo\n"
+    });
+    git("branch", "review-base");
+    write("tracked.txt", "changed\n");
+    git("commit", "-qam", "change one file");
+    const selection = gitReviewTargets(repo);
+    expect(selection.branches.map(f => f.name)).toContain("review-base");
+    expect(selection.commits.map(c => c.subject)).toEqual(["change one file", "initial"]);
+    const list = gitChanges(repo, { scope: "branch", headRef: "HEAD", baseRef: "refs/heads/review-base" });
+    expect(list.files.map(f => f.path)).toEqual(["tracked.txt"]);
+    expect(list).toMatchObject({ totalAdditions: 1, totalDeletions: 2, baseRef: first, headRef: selection.commits[0].sha });
+    git("branch", "-f", "review-base", "HEAD");
+    write("tracked.txt", "personal\n");
+    write("loose.txt", "new\n");
+    expect(gitFileDiff(repo, { scope: "branch", path: "tracked.txt", baseRef: list.baseRef, headRef: list.headRef }))
+      .toMatchObject({ oldText: "one\ntwo\n", newText: "changed\n" });
+    expect(gitChanges(repo, { scope: "commit", headRef: list.headRef }).files).toHaveLength(1);
+    expect(() => gitChanges(repo, { scope: "commit", headRef: "HEAD~" })).toThrow();
+    expect(() => gitChanges(repo, { scope: "branch", baseRef: "--stat" })).toThrow();
+    expect(read("tracked.txt")).toBe("personal\n");
+  });
 });
 
 describe("git changes", () => {

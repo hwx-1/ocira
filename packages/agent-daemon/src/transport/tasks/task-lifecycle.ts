@@ -145,6 +145,11 @@ export class TaskLifecycle {
             if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
             if (controller.signal.aborted) status = "cancelled";
           }
+          if (status === "completed" && entry.finishReview && entry.delegationOwner === namedAgentOwner()) {
+            await entry.finishReview({ taskId, round, turnId: entry.attemptId, owner: entry.delegationOwner });
+            if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
+            if (controller.signal.aborted) status = "cancelled";
+          }
           const settled = this.finishTask(taskId, status);
           this.host.publishTiming("task", trace, settled === "completed" ? "done"
             : settled === "waiting_input" ? "waiting" : settled === "cancelled" ? "cancelled" : "error");

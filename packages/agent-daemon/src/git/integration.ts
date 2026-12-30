@@ -5,6 +5,8 @@ import path from "node:path";
 import { createTwoFilesPatch } from "diff";
 import type {
   GitChangesResult,
+  GitReviewRange,
+  GitReviewTargets,
   GitDiffScope,
   GitFileChange,
   GitFileDiffResult,
@@ -256,12 +258,57 @@ function parseStatusPorcelainZ(output: string): GitFileChange[] {
   return files;
 }
 
+type DiffOptions = Partial<GitReviewRange>;
 interface DiffRevision {
   oldRev: string | null;
+  newRev?: string;
   args: string[];
 }
 
-function resolveDiffRevision(repoRoot: string, scope: GitDiffScope, baseRef?: string): DiffRevision {
+/** Selectors only read local refs. Never fetch or check out a branch to review it. */
+export function gitReviewTargets(cwd: string): GitReviewTargets {
+  const repo = requireRepo(cwd);
+  const branch = currentBranch(repo);
+  let upstream = null;
+  try { upstream = git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]); } catch { /* no tracking branch */ }
+  const rows = gitRaw(repo, ["for-each-ref", "--sort=-committerdate", "--count=1001",
+    "--format=%(refname)%00%(objectname)%00%(symref)", "refs/heads/", "refs/remotes/"]).trimEnd().split("\n");
+  const branches = rows.slice(0, 1000).flatMap(line => {
+    const [ref, sha, symbolic] = line.split("\0");
+    return ref && sha && !symbolic ? [{ ref, name: ref.replace(/^refs\/(heads|remotes)\//, ""), sha, remote: ref.startsWith("refs/remotes/") }] : [];
+  });
+  const log = resolveHead(repo) ? gitRaw(repo, ["log", "--no-show-signature", "--format=%H%x00%ct%x00%s", "-n", "80", "HEAD", "--"]) : "";
+  const commits = log.split("\n").filter(Boolean).map(line => {
+    const [sha, time, subject] = line.split("\0");
+    return { sha, timestamp: Number(time) * 1000, subject: (subject ?? "").slice(0, 240) };
+  });
+  return { branch, upstream, branches, commits, truncated: rows.length > 1000 };
+}
+
+const fullSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i;
+function reviewRef(repo: string, name?: string) {
+  if (!name || !(name === "HEAD" || fullSha.test(name) ||
+    (/^refs\/(heads|remotes)\/.+/.test(name) && !/[\s:^~?*\[\\]|\.\.|@\{/.test(name)))) {
+    throw new Error("请选择有效的本地分支或远程跟踪分支");
+  }
+  return resolveRevision(repo, name);
+}
+
+function resolveDiffRevision(repoRoot: string, scope: GitDiffScope, baseRef?: string, headRef?: string): DiffRevision {
+  if (scope === "turn") throw new Error("请从任务的轮次快照读取变更");
+  if (scope === "unstaged") return { oldRev: ":0", args: [] };
+  if (scope === "branch") {
+    const oldRev = reviewRef(repoRoot, baseRef);
+    const newRev = reviewRef(repoRoot, headRef ?? "HEAD");
+    return { oldRev, newRev, args: [oldRev, newRev] };
+  }
+  if (scope === "commit") {
+    if (!headRef || !fullSha.test(headRef)) throw new Error("请选择有效的提交");
+    const newRev = resolveRevision(repoRoot, headRef);
+    const parent = git(repoRoot, ["show", "-s", "--no-show-signature", "--format=%P", newRev, "--"]).split(" ")[0];
+    const oldRev = parent || null;
+    return { oldRev, newRev, args: [oldRev ?? git(repoRoot, ["hash-object", "-t", "tree", "--stdin"]), newRev] };
+  }
   if (scope === "base") {
     if (!baseRef?.trim()) throw new Error("base 范围必须提供 baseRef");
     const oldRev = resolveRevision(repoRoot, baseRef);
@@ -277,10 +324,18 @@ function resolveDiffRevision(repoRoot: string, scope: GitDiffScope, baseRef?: st
 }
 
 function scopeFiles(repoRoot: string, scope: GitDiffScope, revision: DiffRevision): GitFileChange[] {
+  if (revision.newRev) {
+    return parseNameStatus(gitText(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-M", "-z", ...revision.args, "--"]));
+  }
   const untracked = scope === "staged" ? "--untracked-files=no" : "--untracked-files=all";
   const status = parseStatusPorcelainZ(gitRaw(repoRoot, ["status", "--porcelain=v1", "-z", "-M", untracked]));
   if (scope === "staged") return status.filter(file => file.staged);
   if (scope === "working") return status;
+  if (scope === "unstaged") {
+    // For a staged rename followed by edits, the index already uses the new name.
+    return status.filter(file => file.unstaged || file.untracked || file.conflict).map(file =>
+      file.oldPath && file.indexStatus === "R" ? { ...file, oldPath: undefined } : file);
+  }
 
   // 先找基线以来的重命名，再限定路径。只查询新文件名会把重命名误判为新增。
   const entries = parseNameStatus(gitText(repoRoot, ["diff", "--name-status", "-M", "-z", ...revision.args, "--"]));
@@ -309,7 +364,7 @@ function attachStats(repoRoot: string, files: GitFileChange[], revision: DiffRev
   const byOldPath = new Map(files.filter(file => file.oldPath).map(file => [file.oldPath, file]));
   if (files.some(file => !file.untracked)) {
     try {
-      const output = gitText(repoRoot, ["--literal-pathspecs", "diff", "--numstat", "-M", "-z", ...revision.args, "--", ...paths]);
+      const output = gitText(repoRoot, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "-z", ...revision.args, "--", ...paths]);
       for (const entry of parseNumstat(output)) {
         const file = byPath.get(entry.path) ?? byOldPath.get(entry.path);
         if (!file) continue;
@@ -381,15 +436,16 @@ export function gitStatus(cwd: string): GitStatusResult {
   };
 }
 
-export function gitChanges(cwd: string, options?: { scope?: GitDiffScope; baseRef?: string }): GitChangesResult {
+export function gitChanges(cwd: string, options?: DiffOptions): GitChangesResult {
   const repoRoot = requireRepo(cwd);
   const scope = options?.scope ?? "working";
-  const revision = resolveDiffRevision(repoRoot, scope, options?.baseRef);
+  const revision = resolveDiffRevision(repoRoot, scope, options?.baseRef, options?.headRef);
   const { files, truncated } = listChanges(repoRoot, scope, revision);
   return {
     repoRoot,
     branch: currentBranch(repoRoot),
-    baseRef: scope === "base" ? revision.oldRev ?? undefined : undefined,
+    baseRef: scope === "base" || revision.newRev ? revision.oldRev ?? undefined : undefined,
+    headRef: revision.newRev,
     scope,
     files,
     totalAdditions: files.reduce((sum, file) => sum + (file.additions ?? 0), 0),
@@ -407,11 +463,11 @@ function resolveRevision(repoRoot: string, revision: string): string {
 }
 
 /** 单文件的文本、统计和补丁使用同一基线，且不加载其他文件的内容。 */
-export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffScope; baseRef?: string }): GitFileDiffResult {
+export function gitFileDiff(cwd: string, input: DiffOptions & { path: string }): GitFileDiffResult {
   const repoRoot = requireRepo(cwd);
   const relPath = normalizeRepoPath(input.path);
   const scope = input.scope ?? "working";
-  const revision = resolveDiffRevision(repoRoot, scope, input.baseRef);
+  const revision = resolveDiffRevision(repoRoot, scope, input.baseRef, input.headRef);
   // 只从索引读取暂存版本。磁盘上的同名文件可能已经再次编辑、变成二进制或被删除。
   const file = scopeFiles(repoRoot, scope, revision).find(item => item.path === relPath);
   const oldPath = file?.oldPath;
@@ -419,7 +475,7 @@ export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffS
   const oldRead = revision.oldRev
     ? readRevisionText(repoRoot, revision.oldRev, oldPath ?? relPath)
     : { text: "", binary: false, truncated: false };
-  const newRead = scope === "staged"
+  const newRead = revision.newRev ? readRevisionText(repoRoot, revision.newRev, relPath) : scope === "staged"
     ? readRevisionText(repoRoot, ":0", relPath)
     : readWorktreeText(repoRoot, relPath);
   if (file && !file.untracked) attachStats(repoRoot, [file], revision, paths);
@@ -430,7 +486,7 @@ export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffS
   // 即使开启 literal-pathspecs，目录名仍会选中其下全部路径。
   if (file && !binary && !truncated) {
     try {
-      patch = gitText(repoRoot, ["--literal-pathspecs", "diff", ...revision.args, "-M", "--", ...paths]);
+      patch = gitText(repoRoot, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", ...revision.args, "-M", "--", ...paths]);
     } catch (err) {
       // git diff 正常返回 0；这里不因为单文件 patch 失败而丢掉已读到的文本。
       const stdout = (err as { stdout?: Buffer | string }).stdout;
@@ -457,7 +513,7 @@ export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffS
     indexStatus: file?.indexStatus,
     worktreeStatus: file?.worktreeStatus,
     scope,
-    baseRef: scope === "base" ? input.baseRef : undefined,
+    baseRef: scope === "base" ? input.baseRef : revision.newRev ? revision.oldRev ?? undefined : undefined,
     oldText: oldRead.text,
     newText: newRead.text,
     patch,

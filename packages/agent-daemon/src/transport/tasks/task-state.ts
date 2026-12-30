@@ -27,6 +27,7 @@ export interface ActiveTask {
   collaboratorOwner?: string;
   /** An interactive desktop dispatch for this round, including Bot/group workspaces. */
   localWorkspace?: boolean;
+  finishReview?: Awaited<ReturnType<typeof import("../../git/turn-review.js").startTurnReview>>;
   externalOutput?: boolean;
   /** Only IDs live here. SQLite owns the editable pending text until consumption. */
   steeringIds?: Set<number>;

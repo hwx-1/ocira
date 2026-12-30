@@ -47,14 +47,38 @@ export interface GitStatusResult {
  * 变更读取范围：
  * - working：HEAD → 工作区（含已暂存与未暂存；无 HEAD 时为空树 → 工作区）
  * - staged：HEAD → index
+ * - unstaged：index → 工作区，含未跟踪文件
+ * - commit：首个父提交 → 指定提交（初始提交相对空树）
+ * - branch：指定基准分支 → 待审分支，不含本地脏文件
+ * - turn：同一任务最近一轮的前后快照
  * - base：显式基线 → 工作区，用于 worktree 相对任务基线
  */
-export type GitDiffScope = "working" | "staged" | "base";
+export type GitDiffScope = "working" | "unstaged" | "staged" | "commit" | "branch" | "turn" | "base";
+
+export interface GitReviewRange {
+  scope: GitDiffScope;
+  baseRef?: string;
+  headRef?: string;
+  taskId?: string;
+  /** Pin the list and each file to the same completed attempt. */
+  turnId?: string;
+}
+
+export interface GitReviewTargets {
+  branch: string;
+  upstream: string | null;
+  branches: { ref: string; name: string; sha: string; remote: boolean }[];
+  commits: { sha: string; subject: string; timestamp: number }[];
+  truncated?: boolean;
+}
 
 export interface GitChangesResult {
   repoRoot: string;
   branch: string;
   baseRef?: string;
+  headRef?: string;
+  turnId?: string;
+  round?: number;
   scope: GitDiffScope;
   files: GitFileChange[];
   totalAdditions: number;
