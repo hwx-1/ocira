@@ -18,7 +18,7 @@ export class WorkerInstructions {
     if (!prompt) throw new Error("指令内容不能为空");
     // 缺省沿用 worker 所属 bot 的专家：续跑轮次与首轮保持同一条执行路径（不退回主控规划器）
     const bot = worker.bot_id ? daemonDb.getBot(worker.bot_id) : undefined;
-    const attachmentIds = parseTaskAttachmentIds(input.attachmentIds);
+    const attachmentIds = parseTaskAttachmentIds(input.attachmentIds, input.desktopOwner);
     const expertId = input.expertId ?? bot?.expert_id ?? null;
     const source = input.source ?? "user";
     const task = input.followUpTaskId && source === "user" ? daemonDb.getTask(input.followUpTaskId) : undefined;

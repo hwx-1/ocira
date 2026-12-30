@@ -33,6 +33,7 @@ interface WorkerLaunch {
   effectivePrompt: string;
   skillPrompt?: string;
   attachmentIds?: string[];
+  groupVision?: string;
   expertId?: string;
   modelSelection?: TaskModelSelection;
   runId?: string | null;
@@ -136,6 +137,9 @@ export class WorkerTasks {
           modelSelection: params.modelSelection
         }
       });
+      if (params.groupVision && params.attachmentIds) {
+        daemonDb.saveTaskVision({ taskId, round: 1, summary: params.groupVision, attachmentIds: params.attachmentIds });
+      }
       if (params.groupStep) daemonDb.bindGroupStep(params.groupStep, params.groupId!, params.botId!, taskId);
       if (params.request) bindRequest(params.request.mailId, taskId, workerId, params.request.owner, params.request.note);
       if (params.gitHubRunId) linkCheckTask(params.gitHubRunId, taskId);

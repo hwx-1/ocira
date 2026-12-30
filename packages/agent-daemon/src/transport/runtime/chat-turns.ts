@@ -39,7 +39,7 @@ export class ChatTurns {
     }
     const sessionProject = existing?.projectPath ?? chosenProject;
     const last = input.messages.at(-1);
-    const attached = requireAttachments(parseTaskAttachmentIds(input.attachmentIds));
+    const attached = requireAttachments(parseTaskAttachmentIds(input.attachmentIds, desktopOwner));
     if (this.services.connections.remotePairingIds.has(ws) && attached.some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
     if (attached.length > 0 && last?.role !== "user") throw new Error("附件必须随用户消息发送");
     if (bot && (last?.role !== "user" || (!chatTextOf(last.content).trim() && !chatImagesOf(last.content).length && !attached.length))) {

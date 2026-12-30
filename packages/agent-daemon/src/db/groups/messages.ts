@@ -1,10 +1,12 @@
 import type Database from "better-sqlite3";
 import type { GroupPlan } from "./plans.js";
-import { parseGroupCommand, COMMAND_CONFLICT, RpcError, defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
+import { normalizeGroupMessageMedia, type AttachmentInfo, type GroupImageRecognition, parseGroupCommand, COMMAND_CONFLICT, RpcError, defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
 import { TASK_SELECT, type TaskRow } from "../tasks/records.js";
 import type { createGroupThreadsRepository } from "./threads.js";
 
 export interface GroupMessageRow {
+  attachments?: AttachmentInfo[];
+  images?: string[];
   id: number;
   groupId: string;
   threadId: string;
@@ -15,6 +17,11 @@ export interface GroupMessageRow {
   taskId: string | null;
   meta: Record<string, unknown> | null;
   createdAt: number;
+}
+
+function projectMedia(meta?: Record<string, unknown> | null) {
+  const { attachments, images } = normalizeGroupMessageMedia({ meta });
+  return { ...(attachments.length && { attachments }), ...(images.length && { images }) };
 }
 
 export function createGroupMessagesRepository(
@@ -55,6 +62,7 @@ export function createGroupMessagesRepository(
       kind: row.kind,
       content: row.content,
       taskId: row.taskId,
+      ...projectMedia(row.meta),
       meta: row.meta ?? null,
       createdAt: now
     };
@@ -67,6 +75,7 @@ export function createGroupMessagesRepository(
     if (!row) return undefined;
     const meta = JSON.parse(row.meta);
     if (meta.requestHash !== hash) throw new RpcError(COMMAND_CONFLICT, "同一 requestId 不能用于不同的群消息", { requestId });
+    if (meta.imageRecognition?.status === "failed") throw new Error(meta.imageRecognition.error.message);
     const result = row.send_result ? JSON.parse(row.send_result) : {
       groupId, threadId: row.threadId ?? defaultGroupThreadId(groupId), messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: [], dispatchUnknown: true
     };
@@ -102,6 +111,13 @@ export function createGroupMessagesRepository(
     return rows.filter(row => row.command || !["start", "resume"].includes(parseGroupCommand(row.content).kind));
   }
 
+  function recordGroupVision(groupId: string, id: number, recognition: GroupImageRecognition) {
+    const result = db.prepare(`UPDATE group_messages SET meta=json_set(meta,'$.imageRecognition',json(?))
+      WHERE group_id=? AND id=? AND sender='user' AND json_extract(meta,'$.imageRecognition') IS NULL`)
+      .run(JSON.stringify(recognition), groupId, id);
+    if (!result.changes) throw new Error("群图片消息已失效");
+  }
+
   function saveGroupSendResult(result: GroupSendResult) {
     db.prepare("UPDATE group_messages SET send_result = ? WHERE id = ? AND group_id = ? AND send_result IS NULL")
       .run(JSON.stringify(result), result.messageId, result.groupId);
@@ -123,7 +139,7 @@ export function createGroupMessagesRepository(
     return rows.reverse().map(({ author, meta: raw, ...row }) => {
       const meta = raw ? JSON.parse(raw) as Record<string, unknown> : null;
       if (viewer && meta?.editState === "discussion" && (!author || author !== viewer.owner)) meta.editState = "readonly";
-      return { ...row, meta };
+      return { ...row, meta, ...projectMedia(meta) };
     });
   }
 
@@ -150,7 +166,7 @@ export function createGroupMessagesRepository(
   }
 
   return {
-    appendGroupMessage, getGroupMessageThreadId, hasNewerGroupInstruction, subsequentGroupRequests, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
+    recordGroupVision, appendGroupMessage, getGroupMessageThreadId, hasNewerGroupInstruction, subsequentGroupRequests, replayGroupSend, saveGroupSendResult, hasDiscussionDispatch, getGroupMessages,
     latestGroupTask, latestGroupDiscussions
   };
 }

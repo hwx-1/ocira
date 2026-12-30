@@ -10,7 +10,7 @@ import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
  * 无可用视觉通道时抛出友好错误，由上层决定降级或报错。
  */
 export async function analyzeImages(
-  attachments: { filePath: string; mimeType: string; name: string }[],
+  attachments: { filePath: string; mimeType: string; name: string; dataUrl?: string }[],
   userPrompt: string,
   abortSignal?: AbortSignal,
   modelSelection?: TaskModelSelection
@@ -20,13 +20,13 @@ export async function analyzeImages(
       type: "text",
       text:
         `用户的工程任务指令：${userPrompt}\n\n` +
-        `请逐张分析以下 ${attachments.length} 张图片，输出对执行任务最有用的信息：` +
+        `请按输入顺序编号、逐张分析并结合用户问题比较以下 ${attachments.length} 张图片，输出对执行任务最有用的信息：` +
         "界面截图请描述布局、组件、文案与视觉规格；报错截图请提取完整错误文本与堆栈；设计稿请给出可实现的样式参数。" +
         "用简洁的中文分条输出，不要臆测图片中不存在的内容。"
     },
     ...attachments.map((a) => ({
       type: "image" as const,
-      image: attachmentDataURL(a),
+      image: a.dataUrl ?? attachmentDataURL(a),
       mimeType: a.mimeType
     }))
   ];

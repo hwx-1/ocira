@@ -44,7 +44,7 @@ export class TaskCommands {
       if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
       const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
       const skillIds = this.host.parseSkillIds(params.skillIds);
-      const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
+      const attachmentIds = parseTaskAttachmentIds(params.attachmentIds, clientOwner());
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
       const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
       const sandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
@@ -124,7 +124,7 @@ export class TaskCommands {
       const admission = online ?? admissions.get(connection);
       const autoWorkflow = stdio && !remote && params.autoWorkflow === true;
       const taskId = String(params.taskId || "");
-      const followUpAttachmentIds = parseTaskAttachmentIds(params.attachmentIds);
+      const followUpAttachmentIds = parseTaskAttachmentIds(params.attachmentIds, clientOwner());
       if (remote && requireAttachments(followUpAttachmentIds).some((row) => !isImageAttachment(row))) {
         throw new Error("文档附件仅支持本机桌面端");
       }
@@ -304,7 +304,7 @@ export class TaskCommands {
         throw new Error("隔离工作树目录已不存在（可能被手动清理），无法重新执行");
       }
       const guidanceOwner = clientOwner();
-      const attachmentIds = parseTaskAttachmentIds(params.attachmentIds ?? previous.attachmentIds);
+      const attachmentIds = parseTaskAttachmentIds(params.attachmentIds ?? previous.attachmentIds, clientOwner());
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
       const { modelChoice, modelSelection } = await followUpRoute(previous, attachmentIds);
       assertIdle(requireTaskTurn(params).task);
