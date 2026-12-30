@@ -384,6 +384,41 @@ export function canMergeBranch(
   return { allowed: true };
 }
 
+export function isRemoteBranch(branch: Pick<GitBranchView, "name">): boolean {
+  return branch.name.startsWith("refs/remotes/");
+}
+
+export function formatBranchDisplayName(name: string): string {
+  return name.replace(/^refs\/(?:remotes|heads)\//, "");
+}
+
+export function localBranches(branches: GitBranchView[]): GitBranchView[] {
+  return branches.filter((b) => !isRemoteBranch(b));
+}
+
+export function remoteBranches(branches: GitBranchView[]): GitBranchView[] {
+  return branches.filter((b) => isRemoteBranch(b));
+}
+
+export function worktreeHasUnpushed(wt: GitWorktreeView): boolean {
+  if (wt.access !== "ok" || !wt.branch) return false;
+  if ((wt.counts.unpushed ?? 0) > 0) return true;
+  if (wt.upstream === null) {
+    return wt.counts.committed === null || wt.counts.committed > 0;
+  }
+  return false;
+}
+
+export function localBranchHasUnpushed(branch: GitBranchView, defaultMergeTarget?: string | null): boolean {
+  if (isRemoteBranch(branch)) return false;
+  if ((branch.ahead ?? 0) > 0) return true;
+  if (branch.upstream === null) {
+    if (defaultMergeTarget && branch.mergedInto?.[defaultMergeTarget]) return false;
+    return true;
+  }
+  return false;
+}
+
 export function filterWorktrees(worktrees: GitWorktreeView[], filter: WorktreeFilter): GitWorktreeView[] {
   switch (filter) {
     case "all":
@@ -393,9 +428,7 @@ export function filterWorktrees(worktrees: GitWorktreeView[], filter: WorktreeFi
         (wt) => wt.access === "ok" && (wt.counts.staged > 0 || wt.counts.unstaged > 0 || wt.counts.untracked > 0)
       );
     case "unpushed":
-      return worktrees.filter(
-        (wt) => wt.access === "ok" && ((wt.counts.unpushed ?? 0) > 0 || (wt.upstream === null && Boolean(wt.branch)))
-      );
+      return worktrees.filter((wt) => worktreeHasUnpushed(wt));
     case "conflict":
       return worktrees.filter((wt) => wt.counts.conflict > 0 || wt.mergeInProgress);
     case "inaccessible":
@@ -404,16 +437,20 @@ export function filterWorktrees(worktrees: GitWorktreeView[], filter: WorktreeFi
 }
 
 export function orphanBranches(branches: GitBranchView[]): GitBranchView[] {
-  return branches.filter((b) => b.worktrees.length === 0);
+  return localBranches(branches).filter((b) => b.worktrees.length === 0);
 }
 
-export function filterOrphanBranches(branches: GitBranchView[], filter: WorktreeFilter): GitBranchView[] {
+export function filterOrphanBranches(
+  branches: GitBranchView[],
+  filter: WorktreeFilter,
+  defaultMergeTarget?: string | null
+): GitBranchView[] {
   const orphans = orphanBranches(branches);
   switch (filter) {
     case "all":
       return orphans;
     case "unpushed":
-      return orphans.filter((b) => (b.ahead ?? 0) > 0 || b.upstream === null);
+      return orphans.filter((b) => localBranchHasUnpushed(b, defaultMergeTarget));
     case "dirty":
     case "conflict":
     case "inaccessible":

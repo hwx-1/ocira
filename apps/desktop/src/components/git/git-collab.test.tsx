@@ -26,8 +26,11 @@ import {
   createMockPushPlan,
   filterOrphanBranches,
   filterWorktrees,
+  formatBranchDisplayName,
   formatFourPartError,
-  receiptSummary
+  localBranches,
+  receiptSummary,
+  remoteBranches
 } from "./git-collab-model";
 
 const projects = [{ path: "/Users/dev/ocira", name: "ocira", createdAt: 0 }];
@@ -187,6 +190,137 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
     expect(
       canPushBranchLike("myagent/task_fe01", null, null, 2, { repoIsolated: false, accessOk: true }).allowed
     ).toBe(true);
+  });
+
+  it("远端追踪分支（refs/remotes/*）不混入本地分支列表，默认折叠展示短名且不伪报未设上游", () => {
+    const base = createMockCollabStatus();
+    const withRemoteRefs = {
+      ...base,
+      branches: [
+        ...base.branches,
+        {
+          name: "refs/remotes/origin/fix/app-login-filter",
+          sha: "15eecf31234567890abcdef1234567890abcdef1",
+          upstream: null,
+          ahead: null,
+          behind: null,
+          worktrees: [],
+          protected: false,
+          mergedInto: { main: true }
+        },
+        {
+          name: "refs/remotes/origin/kiros/store-release-1.0.1",
+          sha: "329f6f61234567890abcdef1234567890abcdef1",
+          upstream: null,
+          ahead: null,
+          behind: null,
+          worktrees: [],
+          protected: false,
+          mergedInto: { main: true }
+        }
+      ]
+    };
+
+    expect(localBranches(withRemoteRefs.branches)).toHaveLength(base.branches.length);
+    expect(remoteBranches(withRemoteRefs.branches)).toHaveLength(2);
+    expect(filterOrphanBranches(withRemoteRefs.branches, "all")).toHaveLength(2);
+    expect(formatBranchDisplayName("refs/remotes/origin/fix/app-login-filter")).toBe("origin/fix/app-login-filter");
+
+    const html = renderToStaticMarkup(
+      <GitCollabWorkspace
+        connected={true}
+        projects={projects}
+        tasks={[]}
+        selectedTaskId={null}
+        onFollowUp={vi.fn()}
+        initialStatus={withRemoteRefs}
+        initialLoadPhase="ready"
+      />
+    );
+    expect(html).not.toContain("refs/remotes/origin/fix/app-login-filter");
+    expect(html).toContain("远端分支");
+  });
+
+  it("放大/缩小按钮根据 expanded 状态切换图标与无障碍标签，避免放大后无法缩小", () => {
+    const status = createMockCollabStatus();
+    const collapsedHtml = renderToStaticMarkup(
+      <GitCollabWorkspace
+        connected={true}
+        projects={projects}
+        tasks={[]}
+        selectedTaskId={null}
+        onFollowUp={vi.fn()}
+        onExpand={vi.fn()}
+        expanded={false}
+        initialStatus={status}
+        initialLoadPhase="ready"
+      />
+    );
+    expect(collapsedHtml).toContain('aria-label="放大 Git 协同面板"');
+    expect(collapsedHtml).toContain('aria-pressed="false"');
+
+    const expandedHtml = renderToStaticMarkup(
+      <GitCollabWorkspace
+        connected={true}
+        projects={projects}
+        tasks={[]}
+        selectedTaskId={null}
+        onFollowUp={vi.fn()}
+        onExpand={vi.fn()}
+        expanded={true}
+        initialStatus={status}
+        initialLoadPhase="ready"
+      />
+    );
+    expect(expandedHtml).toContain('aria-label="缩小 Git 协同面板"');
+    expect(expandedHtml).toContain('aria-pressed="true"');
+  });
+
+  it("干净的零提交工作树即使未设上游也不误报未推送或产生黄色未设上游噪音", () => {
+    const base = createMockCollabStatus();
+    const cleanOnly = {
+      ...base,
+      worktrees: [
+        {
+          ...base.worktrees[1],
+          worktreePath: "/Users/dev/ocira/.git/myagent-worktrees/task_clean",
+          branch: "myagent/task_clean",
+          taskId: "task_clean",
+          taskTitle: "干净空工作树",
+          upstream: null,
+          counts: { staged: 0, unstaged: 0, untracked: 0, conflict: 0, committed: 0, unpushed: null, behind: null }
+        }
+      ],
+      branches: [
+        {
+          name: "myagent/task_clean",
+          sha: "1111111111111111111111111111111111111111",
+          upstream: null,
+          ahead: null,
+          behind: null,
+          worktrees: ["/Users/dev/ocira/.git/myagent-worktrees/task_clean"],
+          protected: false,
+          mergedInto: { main: true }
+        }
+      ],
+      summary: { worktrees: 1, branches: 1, pendingTracked: 0, unpushedBranches: 0, conflicts: 0, inaccessible: 0 }
+    };
+
+    expect(filterWorktrees(cleanOnly.worktrees, "unpushed")).toHaveLength(0);
+    const html = renderToStaticMarkup(
+      <GitCollabWorkspace
+        connected={true}
+        projects={projects}
+        tasks={[]}
+        selectedTaskId={null}
+        onFollowUp={vi.fn()}
+        initialStatus={cleanOnly}
+        initialLoadPhase="ready"
+      />
+    );
+    expect(html).toContain("全部干净");
+    expect(html).not.toContain(">未设上游<");
+    expect(html).not.toContain("查看差异");
   });
 });
 

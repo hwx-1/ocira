@@ -57,18 +57,100 @@ export interface GroupAggregatedFile {
   status: ChangeStatus;
   totalAdditions: number;
   totalDeletions: number;
-  /** 同一文件被多个待应用（active）沙箱同时修改时标记潜在冲突 */
+  /** 同一文件被多个待应用（active）工作树同时修改时标记跨分支重叠 */
   hasConflict: boolean;
   touches: GroupAggregatedFileTouch[];
+}
+
+export interface GroupWorktreeSummary {
+  key: string;
+  taskId: string;
+  workerId: string;
+  botId: string | null;
+  botName: string;
+  branch: string | null;
+  round: number;
+  worktreeState: string;
+  workerState: WorkerInfo["state"];
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+  overlapPaths: string[];
+  snapshot: GroupWorkerDiffSnapshot;
 }
 
 export interface GroupChangesSummary {
   totalFiles: number;
   totalAdditions: number;
   totalDeletions: number;
+  activeWorktreeCount: number;
+  /** @deprecated 请优先使用 activeWorktreeCount */
   activeSandboxCount: number;
   conflictFileCount: number;
   files: GroupAggregatedFile[];
+}
+
+export function worktreeKeyOf(snap: Pick<GroupWorkerDiffSnapshot, "taskId"> & { worker: Pick<WorkerInfo, "id"> }): string {
+  return `${snap.taskId}:${snap.worker.id}`;
+}
+
+export function computeWorktreeOverlap(
+  target: GroupWorkerDiffSnapshot,
+  allSnapshots: readonly GroupWorkerDiffSnapshot[]
+): string[] {
+  if (target.worktreeState !== "active") return [];
+  const otherPaths = new Set<string>();
+  for (const snap of allSnapshots) {
+    if (snap.worktreeState !== "active" || snap.taskId === target.taskId) continue;
+    for (const file of snap.parsedFiles) otherPaths.add(file.path);
+  }
+  return target.parsedFiles.map((file) => file.path).filter((filePath) => otherPaths.has(filePath));
+}
+
+/**
+ * 列出群内有文件改动的工作树分支列表（Codex 分支级交付模型）：
+ * - 待应用（active）优先于历史已应用/已丢弃；
+ * - 同状态按最近更新时间与轮次降序；
+ * - 计算每个活跃工作树与其他活跃工作树的重叠文件路径。
+ */
+export function listGroupWorktrees(
+  snapshots: readonly GroupWorkerDiffSnapshot[],
+  options: { includeApplied?: boolean; botFilter?: string | "all" } = {}
+): GroupWorktreeSummary[] {
+  const includeApplied = options.includeApplied === true;
+  const botFilter = options.botFilter ?? "all";
+  const visible = snapshots.filter((snap) => {
+    if (snap.parsedFiles.length === 0) return false;
+    if (!includeApplied && snap.worktreeState !== "active") return false;
+    if (botFilter !== "all" && snap.botId !== botFilter) return false;
+    return true;
+  });
+  return visible
+    .map((snap): GroupWorktreeSummary => ({
+      key: worktreeKeyOf(snap),
+      taskId: snap.taskId,
+      workerId: snap.worker.id,
+      botId: snap.botId,
+      botName: snap.botName,
+      branch: snap.branch,
+      round: snap.worker.round,
+      worktreeState: snap.worktreeState,
+      workerState: snap.worker.state,
+      changedFiles: snap.changedFiles,
+      additions: snap.additions,
+      deletions: snap.deletions,
+      overlapPaths: computeWorktreeOverlap(snap, snapshots),
+      snapshot: snap
+    }))
+    .sort((a, b) => {
+      const aActive = a.worktreeState === "active" ? 1 : 0;
+      const bActive = b.worktreeState === "active" ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      const aTime = a.snapshot.worker.updatedAt ?? a.snapshot.worker.createdAt;
+      const bTime = b.snapshot.worker.updatedAt ?? b.snapshot.worker.createdAt;
+      if (aTime !== bTime) return bTime - aTime;
+      return b.round - a.round;
+    });
 }
 
 function inferFileStatus(file: ChangeFile): ChangeStatus {
@@ -136,36 +218,44 @@ export function buildWorkerDiffSnapshot(
 }
 
 /**
- * 聚合并筛选群内所有 Bot 沙箱的修改文件：
- * - 支持按「仅待应用 / 全部含已应用」、指定 Bot、文件路径关键词过滤；
- * - 同一文件若被多个 active 沙箱改动，自动标出潜在合并冲突（hasConflict）。
+ * 聚合并筛选群内各成员独立工作树分支的修改文件：
+ * - 支持按具体工作树分支（worktreeKey）、成员（botFilter）、状态（仅待应用 / 全部）、路径/分支关键词过滤；
+ * - 同一文件若被多个 active 工作树改动，自动标出跨分支重叠（hasConflict）。
  */
 export function aggregateGroupChanges(
   snapshots: GroupWorkerDiffSnapshot[],
   options: {
     botFilter?: string | "all";
+    worktreeKey?: string | "all";
     includeApplied?: boolean;
     query?: string;
   } = {}
 ): GroupChangesSummary {
   const botFilter = options.botFilter ?? "all";
+  const worktreeKey = options.worktreeKey ?? "all";
   const includeApplied = options.includeApplied === true;
   const query = (options.query ?? "").trim().toLowerCase();
 
   const visibleSnapshots = snapshots.filter((snap) => {
     if (snap.parsedFiles.length === 0) return false;
     if (!includeApplied && snap.worktreeState !== "active") return false;
+    if (worktreeKey !== "all" && worktreeKeyOf(snap) !== worktreeKey) return false;
     if (botFilter !== "all" && snap.botId !== botFilter) return false;
     return true;
   });
 
   const byPath = new Map<string, GroupAggregatedFile>();
-  const activeSandboxes = new Set<string>();
+  const activeWorktrees = new Set<string>();
 
   for (const snap of visibleSnapshots) {
-    if (snap.worktreeState === "active") activeSandboxes.add(snap.taskId);
+    if (snap.worktreeState === "active") activeWorktrees.add(snap.taskId);
     for (const file of snap.parsedFiles) {
-      if (query && !file.path.toLowerCase().includes(query) && !snap.botName.toLowerCase().includes(query)) {
+      if (
+        query &&
+        !file.path.toLowerCase().includes(query) &&
+        !snap.botName.toLowerCase().includes(query) &&
+        !(snap.branch ?? "").toLowerCase().includes(query)
+      ) {
         continue;
       }
       const touch: GroupAggregatedFileTouch = {
@@ -183,7 +273,7 @@ export function aggregateGroupChanges(
       };
       const existing = byPath.get(file.path);
       if (existing) {
-        // Different sandboxes can add and remove the same path.
+        // Different worktrees can add and remove the same path.
         if (existing.status !== inferFileStatus(file)) {
           existing.status = file.status === "!" || existing.status === "!" ? "!" : "M";
         }
@@ -234,7 +324,8 @@ export function aggregateGroupChanges(
     totalFiles: files.length,
     totalAdditions,
     totalDeletions,
-    activeSandboxCount: activeSandboxes.size,
+    activeWorktreeCount: activeWorktrees.size,
+    activeSandboxCount: activeWorktrees.size,
     conflictFileCount,
     files
   };

@@ -21,8 +21,8 @@ describe("群派活分屏的真实状态", () => {
       dispatch("研发", { status: "failed", taskId: "", workerId: "", error: "工作区不可用" })
     ]);
     expect(markup).toContain("工作区不可用");
-    expect(markup).toContain("打开 产品 的沙箱详情");
-    expect(markup).not.toContain("打开 研发 的沙箱详情");
+    expect(markup).toContain("打开 产品 的工作树详情");
+    expect(markup).not.toContain("打开 研发 的工作树详情");
     expect(markup).toContain("1 失败");
     expect(markup).toContain('aria-valuenow="50"');
   });

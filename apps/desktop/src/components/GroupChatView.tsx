@@ -214,6 +214,7 @@ interface GroupChatViewProps {
   onResolve: (approvalId: string, approved: boolean) => void;
   initialGroupId?: string | null;
   onOpenTask: (taskId: string) => void;
+  onOpenGitCenter?: () => void;
   disabled: boolean;
   /** 右侧工具/变更面板展开时收窄，与对话、任务详情保持同一栏宽 */
   dockOpen?: boolean;
@@ -309,7 +310,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, onAddProject, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, onFileReviewScope, permissions: permissionsFor }: GroupChatViewProps) {
+export function GroupChatView({ collab, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, onAddProject, approvals, approvalBusy, onResolve, onOpenTask, onOpenGitCenter, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, onFileReviewScope, permissions: permissionsFor }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -1793,15 +1794,15 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       type="button"
                       className="gc-icon relative"
                       onClick={() => setWorkersOpen(v => !v)}
-                      aria-label="独立沙箱" aria-expanded={workersOpen}
-                      title={`独立沙箱 · ${activeWorkers.length} 个活跃，共 ${groupWorkers.length} 个`}>
+                      aria-label="成员工作树" aria-expanded={workersOpen}
+                      title={`成员工作树 · ${activeWorkers.length} 个活跃，共 ${groupWorkers.length} 个`}>
                       <Cpu size={17} />
                       {activeWorkers.length > 0 && <span className="absolute right-1 top-1 size-1.5 rounded-full bg-green" />}
                     </button>
                     {workersOpen && (
                       <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] oc-popover rounded-2xl p-1.5">
                         <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-fg-faint">
-                          <span>Bot 独立沙箱（点击查看过程与变更）</span>
+                          <span>成员独立工作树（点击查看过程与变更）</span>
                           <span>{groupWorkers.length} 个</span>
                         </div>
                         <div className="max-h-[240px] overflow-y-auto">
@@ -1914,6 +1915,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                   onInspectSandbox={(botId, workerId) => inspectBot(botId, { workerId })}
                   onOpenTask={onOpenTask}
                   onRefreshWorkers={() => collab.refreshWorkers(active.id)}
+                  onOpenGitCenter={onOpenGitCenter}
+                  onInstructWorker={async (workerId, prompt) => {
+                    await collab.instructWorker(workerId, prompt);
+                  }}
                 />
               ) : groupView === "visual" ? (
                 <GroupVisualBoard

@@ -362,6 +362,11 @@ export function RightDock(props: RightDockProps) {
               </div>
             )}
           </div>
+          {!layout.narrow && layout.focused && (
+            <button type="button" className={ICON_BTN} title="恢复分栏视图" aria-label="恢复分栏视图" onClick={toggleMaximized}>
+              <Minimize2 size={15} />
+            </button>
+          )}
           {!layout.focused && <button type="button" className={ICON_BTN} title="收起右侧工作面板" aria-label="收起右侧工作面板" onClick={collapse}>
             <PanelRightClose size={15} />
           </button>}

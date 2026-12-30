@@ -2,16 +2,14 @@ import React, { useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Cloud,
   GitBranch,
-  GitMerge,
   Info,
-  Shield,
-  Upload
+  Shield
 } from "lucide-react";
 import type { GitBranchView, GitWorktreeView } from "@myagent/protocol-sdk";
 import {
-  canMergeBranch,
-  canPushBranchLike,
+  formatBranchDisplayName,
   isProtectedBranch,
   type WorktreeFilter
 } from "./git-collab-model";
@@ -21,6 +19,7 @@ interface WorktreeBranchListProps {
   worktrees: GitWorktreeView[];
   allBranches: GitBranchView[];
   orphanBranches: GitBranchView[];
+  remoteBranches?: GitBranchView[];
   defaultMergeTarget: string | null;
   protectedBranches: readonly string[];
   repoIsolated: boolean;
@@ -47,6 +46,7 @@ export function WorktreeBranchList({
   worktrees,
   allBranches,
   orphanBranches,
+  remoteBranches = [],
   defaultMergeTarget,
   protectedBranches,
   repoIsolated,
@@ -70,6 +70,7 @@ export function WorktreeBranchList({
 }: WorktreeBranchListProps) {
   const [wtExpanded, setWtExpanded] = useState(true);
   const [orphanExpanded, setOrphanExpanded] = useState(true);
+  const [remoteExpanded, setRemoteExpanded] = useState(false);
 
   const branchByName = new Map(allBranches.map((b) => [b.name, b]));
   const totalVisible = worktrees.length + orphanBranches.length;
@@ -91,17 +92,17 @@ export function WorktreeBranchList({
       <section aria-label="工作树列表">
         <button
           type="button"
-          className="flex w-full items-center gap-1.5 border-b border-line bg-sidebar/35 px-3 py-1.5 text-left text-[11.5px] font-medium text-fg-muted hover:text-fg"
+          className="flex w-full items-center gap-1.5 border-b border-line/70 bg-sidebar/30 px-3 py-1.5 text-left text-[11px] font-medium text-fg-muted hover:text-fg"
           aria-expanded={wtExpanded}
           onClick={() => setWtExpanded((v) => !v)}
         >
-          {wtExpanded ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+          {wtExpanded ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
           <span>工作树</span>
           <span className="tabular-nums text-fg-faint">{worktrees.length}</span>
         </button>
 
         {wtExpanded && (
-          <div role="list" className="divide-y divide-line">
+          <div role="list" className="divide-y divide-line/60">
             {worktrees.map((wt) => (
               <WorktreeRow
                 key={wt.worktreePath}
@@ -129,118 +130,109 @@ export function WorktreeBranchList({
         )}
       </section>
 
-      {/* 分组 B：本地分支（无工作树，PRD Q2） */}
+      {/* 分组 B：仅真正本地分支（无工作树），严格排除 refs/remotes/* */}
       {orphanBranches.length > 0 && (
         <section aria-label="无工作树的本地分支" className="border-t border-line">
           <button
             type="button"
-            className="flex w-full items-center gap-1.5 border-b border-line bg-sidebar/35 px-3 py-1.5 text-left text-[11.5px] font-medium text-fg-muted hover:text-fg"
+            className="flex w-full items-center gap-1.5 border-b border-line/70 bg-sidebar/30 px-3 py-1.5 text-left text-[11px] font-medium text-fg-muted hover:text-fg"
             aria-expanded={orphanExpanded}
             onClick={() => setOrphanExpanded((v) => !v)}
           >
-            {orphanExpanded ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+            {orphanExpanded ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
             <span>本地分支（无工作树）</span>
             <span className="tabular-nums text-fg-faint">{orphanBranches.length}</span>
           </button>
 
           {orphanExpanded && (
-            <div role="list" className="divide-y divide-line">
+            <div role="list" className="divide-y divide-line/60">
               {orphanBranches.map((branch) => {
                 const isSelected = selectedKey === `branch:${branch.name}`;
                 const branchProtected = isProtectedBranch(branch.name, protectedBranches);
                 const alreadyMerged = Boolean(defaultMergeTarget && branch.mergedInto?.[defaultMergeTarget]);
-                const mergeRule = canMergeBranch(branch, defaultMergeTarget, { repoIsolated });
-                const pushRule = canPushBranchLike(branch.name, branch.ahead, branch.upstream, null, {
-                  repoIsolated,
-                  accessOk: true
-                });
+                return (
+                  <button
+                    key={branch.name}
+                    type="button"
+                    role="listitem"
+                    aria-current={isSelected ? "true" : undefined}
+                    onClick={() => onSelectBranch(branch)}
+                    className={`relative flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors ${
+                      isSelected ? "bg-active/70" : "hover:bg-hover/50"
+                    }`}
+                  >
+                    {isSelected && <span aria-hidden className="absolute inset-y-1 left-0 w-[2px] rounded-r bg-accent" />}
+                    <div className="flex items-center gap-1.5">
+                      <GitBranch size={11} className="shrink-0 text-fg-muted" aria-hidden />
+                      <span className="min-w-0 flex-1 truncate font-code text-[12px] font-medium text-fg">
+                        {branch.name}
+                      </span>
+                      {branchProtected && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-bg px-1 py-0.5 text-[10px] text-amber">
+                          <Shield size={9} aria-hidden />
+                          受保护
+                        </span>
+                      )}
+                      {(branch.ahead ?? 0) > 0 && (
+                        <span className="shrink-0 text-[10.5px] font-medium text-green tabular-nums">
+                          领先远端 {branch.ahead}
+                        </span>
+                      )}
+                      {(branch.behind ?? 0) > 0 && (
+                        <span className="shrink-0 text-[10.5px] text-amber tabular-nums">
+                          落后远端 {branch.behind}
+                        </span>
+                      )}
+                      {alreadyMerged && (
+                        <span className="shrink-0 text-[10.5px] text-fg-faint">无新改动</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 pl-4 text-[10.5px] text-fg-faint tabular-nums">
+                      <span>无工作树 · 仅分支引用</span>
+                      <span className="font-code">{branch.sha.slice(0, 7)}</span>
+                      {branch.upstream === null && !alreadyMerged && (
+                        <span className="text-amber">未设上游</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 分组 C：远端追踪分支（默认折叠、只读短名，不混入本地分支） */}
+      {filter === "all" && remoteBranches.length > 0 && (
+        <section aria-label="远端分支" className="border-t border-line">
+          <button
+            type="button"
+            className="flex w-full items-center gap-1.5 border-b border-line/70 bg-sidebar/30 px-3 py-1.5 text-left text-[11px] font-medium text-fg-muted hover:text-fg"
+            aria-expanded={remoteExpanded}
+            onClick={() => setRemoteExpanded((v) => !v)}
+          >
+            {remoteExpanded ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+            <Cloud size={11} className="shrink-0 text-fg-faint" aria-hidden />
+            <span>远端分支</span>
+            <span className="tabular-nums text-fg-faint">{remoteBranches.length}</span>
+          </button>
+
+          {remoteExpanded && (
+            <div role="list" className="divide-y divide-line/50">
+              {remoteBranches.map((branch) => {
+                const displayName = formatBranchDisplayName(branch.name);
                 return (
                   <div
                     key={branch.name}
                     role="listitem"
-                    aria-current={isSelected ? "true" : undefined}
-                    className={`relative px-3 py-2.5 transition-colors ${
-                      isSelected ? "bg-hover/80" : "hover:bg-hover/40"
-                    }`}
+                    title={displayName}
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] text-fg-muted"
                   >
-                    {isSelected && <span aria-hidden className="absolute inset-y-1.5 left-0 w-[2px] rounded-r bg-accent" />}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        className="inline-flex min-w-0 items-center gap-1 font-code text-xs font-medium text-fg hover:underline"
-                        onClick={() => onSelectBranch(branch)}
-                      >
-                        <GitBranch size={12} className="shrink-0 text-fg-muted" aria-hidden />
-                        <span className="truncate">{branch.name}</span>
-                      </button>
-                      <span className="font-code text-[11px] text-fg-faint">{branch.sha.slice(0, 7)}</span>
-                      <span className="rounded bg-subtle px-1.5 py-0.5 text-[10.5px] text-fg-muted">
-                        无工作树 · 仅分支引用
-                      </span>
-                      {branchProtected && (
-                        <span className="inline-flex items-center gap-0.5 rounded border border-amber-border bg-amber-bg px-1.5 py-0.5 text-[10.5px] text-amber">
-                          <Shield size={10} aria-hidden />
-                          受保护
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
-                      {branch.upstream === null ? (
-                        <span className="rounded bg-amber-bg px-1.5 py-0.5 text-amber">未设上游</span>
-                      ) : (
-                        <>
-                          {(branch.ahead ?? 0) > 0 && (
-                            <span className="rounded bg-green-bg px-1.5 py-0.5 font-medium text-green">
-                              领先远端 {branch.ahead}
-                            </span>
-                          )}
-                          {(branch.behind ?? 0) > 0 && (
-                            <span className="rounded bg-amber-bg px-1.5 py-0.5 text-amber">
-                              落后远端 {branch.behind}
-                            </span>
-                          )}
-                        </>
-                      )}
-                      {alreadyMerged && (
-                        <span className="rounded bg-subtle px-1.5 py-0.5 text-fg-faint">无新改动</span>
-                      )}
-                    </div>
-
-                    {/* 无工作树分支仅允许查看提交差异、合并、推送；不展示提交/丢弃（Q2） */}
-                    <div className="mt-2 flex flex-wrap items-center gap-1">
-                      <button
-                        type="button"
-                        className="oc-button oc-button--compact min-h-[28px] px-2 text-[11.5px]"
-                        onClick={() => onSelectBranch(branch)}
-                      >
-                        查看提交差异
-                      </button>
-                      {!repoIsolated && (
-                        <>
-                          <button
-                            type="button"
-                            className="oc-button oc-button--compact min-h-[28px] gap-1 px-2 text-[11.5px]"
-                            disabled={!connected || !mergeRule.allowed}
-                            title={mergeRule.reason ?? "生成本地合并计划（不推送）"}
-                            onClick={() => onOpenMerge(branch.name)}
-                          >
-                            <GitMerge size={12} aria-hidden />
-                            合并…
-                          </button>
-                          <button
-                            type="button"
-                            className="oc-button oc-button--compact min-h-[28px] gap-1 px-2 text-[11.5px]"
-                            disabled={!connected || !pushRule.allowed}
-                            title={pushRule.reason ?? "生成独立远程推送计划（禁用 --force）"}
-                            onClick={() => onOpenPush(branch.name)}
-                          >
-                            <Upload size={12} aria-hidden />
-                            推送…
-                          </button>
-                        </>
-                      )}
-                    </div>
+                    <GitBranch size={11} className="shrink-0 text-fg-faint" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate font-code">{displayName}</span>
+                    <span className="shrink-0 font-code text-[10.5px] text-fg-faint tabular-nums">
+                      {branch.sha.slice(0, 7)}
+                    </span>
                   </div>
                 );
               })}
@@ -251,9 +243,9 @@ export function WorktreeBranchList({
 
       {/* 跨克隆提示行（AC-22） */}
       {crossCloneHint && (
-        <div className="border-t border-line bg-subtle/40 px-3 py-2 text-[11.5px] leading-5 text-fg-muted">
+        <div className="border-t border-line bg-subtle/35 px-3 py-2 text-[11px] leading-5 text-fg-muted">
           <div className="flex items-start gap-1.5">
-            <Info size={13} className="mt-0.5 shrink-0 text-fg-faint" aria-hidden />
+            <Info size={12} className="mt-0.5 shrink-0 text-fg-faint" aria-hidden />
             <span>{crossCloneHint}</span>
           </div>
         </div>

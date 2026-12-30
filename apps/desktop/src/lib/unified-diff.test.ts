@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDiffAnnotationsPrompt, parseUnifiedDiff } from "./unified-diff";
+import { buildSideBySideRows, formatDiffAnnotationsPrompt, parseUnifiedDiff } from "./unified-diff";
 
 describe("unified-diff 解析与行级批注构造", () => {
   it("按文件解析 hunk、增删行号与统计", () => {
@@ -59,4 +59,23 @@ it("decodes quoted Git paths without treating hunk content as file headers", () 
     "--- title", "+++ title"
   ].join("\n"));
   expect(files).toMatchObject([{ path: "src/测试.ts", additions: 1, deletions: 1 }]);
+});
+
+it("pairs deletions and additions cleanly for side-by-side diff rows", () => {
+  const [file] = parseUnifiedDiff([
+    "diff --git a/src/a.ts b/src/a.ts",
+    "@@ -1,3 +1,4 @@",
+    " const x = 1;",
+    "-const y = 2;",
+    "+const y = 3;",
+    "+const z = 4;",
+    " return x;"
+  ].join("\n"));
+  const rows = buildSideBySideRows(file.lines);
+  expect(rows).toHaveLength(5);
+  expect(rows[0]).toMatchObject({ kind: "meta" });
+  expect(rows[1]).toMatchObject({ kind: "pair", left: { kind: "ctx", oldLine: 1 }, right: { kind: "ctx", newLine: 1 } });
+  expect(rows[2]).toMatchObject({ kind: "pair", left: { kind: "del", text: "const y = 2;" }, right: { kind: "add", text: "const y = 3;" } });
+  expect(rows[3]).toMatchObject({ kind: "pair", left: null, right: { kind: "add", text: "const z = 4;" } });
+  expect(rows[4]).toMatchObject({ kind: "pair", left: { kind: "ctx", oldLine: 3 }, right: { kind: "ctx", newLine: 4 } });
 });

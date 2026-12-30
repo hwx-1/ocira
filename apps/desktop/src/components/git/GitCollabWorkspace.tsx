@@ -1,11 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Copy,
   FolderGit2,
+  FolderOpen,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
+  MessageSquare,
+  MoreHorizontal,
   RefreshCw,
+  Shield,
+  Trash2,
   Upload
 } from "lucide-react";
 import type {
@@ -24,12 +30,23 @@ import { ChangesWorkspace } from "../changes/ChangesWorkspace";
 import { GitConflictBanner } from "./GitConflictBanner";
 import { GitExecutionProgress } from "./GitExecutionProgress";
 import {
+  canCommitWorktree,
+  canMergeBranch,
+  canPushBranchLike,
+  compactPathSuffix,
   createDaemonGitCollabClient,
   extractGitCollabError,
   filterOrphanBranches,
   filterWorktrees,
   formatFourPartError,
+  isProtectedBranch,
+  localBranches,
+  localBranchHasUnpushed,
   planFingerprintOf,
+  remoteBranches,
+  sourceLabel,
+  worktreeHasUnpushed,
+  worktreeTrackedDirtyCount,
   type CollabLoadPhase,
   type ExecutionPhase,
   type GitCollabClient,
@@ -61,6 +78,8 @@ export interface GitCollabWorkspaceProps {
   onOpenFile?: (absolutePath: string) => void;
   onSelectTask?: (taskId: string) => void;
   onExpand?: () => void;
+  /** 右侧面板当前是否处于放大/最大化状态 */
+  expanded?: boolean;
   defaultPath?: string;
   compact?: boolean;
   active?: boolean;
@@ -85,6 +104,7 @@ export function GitCollabWorkspace({
   onOpenFile,
   onSelectTask,
   onExpand,
+  expanded = false,
   defaultPath,
   compact = false,
   active = true,
@@ -280,14 +300,30 @@ export function GitCollabWorkspace({
 
   const worktrees = status?.worktrees ?? [];
   const allBranches = status?.branches ?? [];
-  const filteredWorktrees = useMemo(() => filterWorktrees(worktrees, filter), [worktrees, filter]);
-  const filteredOrphans = useMemo(() => filterOrphanBranches(allBranches, filter), [allBranches, filter]);
+  const localOnlyBranches = useMemo(() => localBranches(allBranches), [allBranches]);
+  const remoteOnlyBranches = useMemo(() => remoteBranches(allBranches), [allBranches]);
 
   const defaultMergeTarget = useMemo(() => {
     const protectedList = status?.repo.protectedBranches ?? ["main", "master"];
-    const preferred = allBranches.find((b) => protectedList.includes(b.name))?.name;
-    return preferred ?? worktrees[0]?.branch ?? allBranches[0]?.name ?? null;
-  }, [status?.repo.protectedBranches, allBranches, worktrees]);
+    const preferred = localOnlyBranches.find((b) => protectedList.includes(b.name))?.name;
+    return preferred ?? worktrees[0]?.branch ?? localOnlyBranches[0]?.name ?? null;
+  }, [status?.repo.protectedBranches, localOnlyBranches, worktrees]);
+
+  const filteredWorktrees = useMemo(() => filterWorktrees(worktrees, filter), [worktrees, filter]);
+  const filteredOrphans = useMemo(
+    () => filterOrphanBranches(localOnlyBranches, filter, defaultMergeTarget),
+    [localOnlyBranches, filter, defaultMergeTarget]
+  );
+
+  const filterCounts = useMemo<Record<WorktreeFilter, number>>(() => ({
+    all: worktrees.length + filterOrphanBranches(localOnlyBranches, "all", defaultMergeTarget).length,
+    dirty: filterWorktrees(worktrees, "dirty").length,
+    unpushed:
+      filterWorktrees(worktrees, "unpushed").length +
+      filterOrphanBranches(localOnlyBranches, "unpushed", defaultMergeTarget).length,
+    conflict: filterWorktrees(worktrees, "conflict").length,
+    inaccessible: filterWorktrees(worktrees, "inaccessible").length
+  }), [worktrees, localOnlyBranches, defaultMergeTarget]);
 
   const selectedWorktree: GitWorktreeView | null = useMemo(() => {
     if (!selectedItemKey?.startsWith("wt:")) return null;
@@ -298,8 +334,8 @@ export function GitCollabWorkspace({
   const selectedOrphanBranch: GitBranchView | null = useMemo(() => {
     if (!selectedItemKey?.startsWith("branch:")) return null;
     const name = selectedItemKey.slice(7);
-    return allBranches.find((b) => b.name === name) ?? null;
-  }, [selectedItemKey, allBranches]);
+    return localOnlyBranches.find((b) => b.name === name) ?? null;
+  }, [selectedItemKey, localOnlyBranches]);
 
   // 复用 ChangesWorkspace 的控制器（仅针对可访问的工作树）
   const changesSource = useMemo<ChangesSource | null>(() => {
@@ -367,11 +403,11 @@ export function GitCollabWorkspace({
   const openMergePlan = useCallback(
     async (sourceBranch?: string, targetBranch?: string, allowTempIntegration = false) => {
       if (!effectiveRepoPath || !status || status.repo.isolated) return;
-      const tgt = targetBranch ?? defaultMergeTarget ?? allBranches[0]?.name;
+      const tgt = targetBranch ?? defaultMergeTarget ?? localOnlyBranches[0]?.name;
       const src =
         sourceBranch ??
-        allBranches.find((b) => b.name !== tgt)?.name ??
-        allBranches[0]?.name;
+        localOnlyBranches.find((b) => b.name !== tgt)?.name ??
+        localOnlyBranches[0]?.name;
       if (!src || !tgt) return;
 
       const run = async () => {
@@ -398,7 +434,7 @@ export function GitCollabWorkspace({
       };
       void run();
     },
-    [effectiveRepoPath, status, defaultMergeTarget, allBranches, client]
+    [effectiveRepoPath, status, defaultMergeTarget, localOnlyBranches, client]
   );
 
   const openPushPlan = useCallback(
@@ -406,7 +442,7 @@ export function GitCollabWorkspace({
       if (!effectiveRepoPath || !status || status.repo.isolated) return;
       const targetBranch =
         branch ??
-        allBranches.find((b) => (b.ahead ?? 0) > 0 || b.upstream === null)?.name ??
+        localOnlyBranches.find((b) => localBranchHasUnpushed(b, defaultMergeTarget))?.name ??
         worktrees[0]?.branch ??
         undefined;
       if (!targetBranch) return;
@@ -435,7 +471,7 @@ export function GitCollabWorkspace({
       };
       void run();
     },
-    [effectiveRepoPath, status, allBranches, worktrees, client]
+    [effectiveRepoPath, status, localOnlyBranches, defaultMergeTarget, worktrees, client]
   );
 
   const openDiscardPlan = useCallback(
@@ -658,21 +694,31 @@ export function GitCollabWorkspace({
     (wt) => wt.access === "ok" && !wt.busy && wt.counts.conflict === 0 && (wt.counts.staged + wt.counts.unstaged + wt.counts.untracked > 0)
   );
   const hasAnyUnpushed =
-    worktrees.some((wt) => wt.access === "ok" && ((wt.counts.unpushed ?? 0) > 0 || (wt.upstream === null && Boolean(wt.branch)))) ||
-    allBranches.some((b) => (b.ahead ?? 0) > 0 || b.upstream === null);
-  const hasAnyMergeable = allBranches.length > 1;
-  const allClean =
-    Boolean(status) &&
-    worktrees.length > 0 &&
-    worktrees.every(
-      (wt) =>
-        wt.access === "ok" &&
-        wt.counts.staged === 0 &&
-        wt.counts.unstaged === 0 &&
-        wt.counts.untracked === 0 &&
-        wt.counts.conflict === 0 &&
-        (wt.counts.unpushed ?? 0) === 0
-    );
+    worktrees.some((wt) => worktreeHasUnpushed(wt)) ||
+    localOnlyBranches.some((b) => localBranchHasUnpushed(b, defaultMergeTarget));
+  const hasAnyMergeable = localOnlyBranches.length > 1;
+  const [selectedMenuOpen, setSelectedMenuOpen] = useState(false);
+  const selectedMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!selectedMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (selectedMenuRef.current && !selectedMenuRef.current.contains(e.target as Node)) setSelectedMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectedMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [selectedMenuOpen]);
+
+  useEffect(() => {
+    setSelectedMenuOpen(false);
+  }, [selectedItemKey]);
 
   // 空数据态：未添加任何项目
   if (repoOptions.length === 0 && !status) {
@@ -696,7 +742,7 @@ export function GitCollabWorkspace({
             connected={connected}
             planError={panelMode.error}
             staleError={panelMode.staleError}
-            branches={allBranches}
+            branches={localOnlyBranches}
             onRecomputeMergePlan={(src, tgt, temp) => void openMergePlan(src, tgt, temp)}
             onRecomputePushPlan={(br, rem, up) => void openPushPlan(br, rem, up)}
             onDraftCommitMessage={
@@ -808,28 +854,40 @@ export function GitCollabWorkspace({
                 该本地分支当前没有关联工作树（可能外部编辑器已移除工作树目录）。已提交历史仍完整保留在当前共享仓库中（HEAD{" "}
                 <code className="font-code text-fg">{selectedOrphanBranch.sha.slice(0, 12)}</code>），不支持「提交」或「丢弃」，但可发起本地合并或远程推送。
               </p>
-              {!status?.repo.isolated && (
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    className="oc-button oc-button--compact gap-1 px-3 text-xs"
-                    disabled={!connected}
-                    onClick={() => void openMergePlan(selectedOrphanBranch.name)}
-                  >
-                    <GitMerge size={13} aria-hidden />
-                    集成合并…
-                  </button>
-                  <button
-                    type="button"
-                    className="oc-button oc-button--compact gap-1 px-3 text-xs"
-                    disabled={!connected}
-                    onClick={() => void openPushPlan(selectedOrphanBranch.name)}
-                  >
-                    <Upload size={13} aria-hidden />
-                    远程推送…
-                  </button>
-                </div>
-              )}
+              {!status?.repo.isolated && (() => {
+                const mergeRule = canMergeBranch(selectedOrphanBranch, defaultMergeTarget, { repoIsolated: false });
+                const pushRule = canPushBranchLike(
+                  selectedOrphanBranch.name,
+                  selectedOrphanBranch.ahead,
+                  selectedOrphanBranch.upstream,
+                  null,
+                  { repoIsolated: false, accessOk: true }
+                );
+                return (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className="oc-button oc-button--compact gap-1 px-3 text-xs"
+                      disabled={!connected || !mergeRule.allowed}
+                      title={mergeRule.reason ?? "生成本地合并计划（不推送）"}
+                      onClick={() => void openMergePlan(selectedOrphanBranch.name)}
+                    >
+                      <GitMerge size={13} aria-hidden />
+                      集成合并…
+                    </button>
+                    <button
+                      type="button"
+                      className="oc-button oc-button--compact gap-1 px-3 text-xs"
+                      disabled={!connected || !pushRule.allowed}
+                      title={pushRule.reason ?? "生成独立远程推送计划（禁用 --force）"}
+                      onClick={() => void openPushPlan(selectedOrphanBranch.name)}
+                    >
+                      <Upload size={13} aria-hidden />
+                      远程推送…
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
           ) : selectedWorktree && selectedWorktree.access !== "ok" ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-fg-muted">
@@ -848,29 +906,250 @@ export function GitCollabWorkspace({
                 重试定位
               </button>
             </div>
-          ) : changesSource ? (
-            <ChangesWorkspace
-              controller={changesController}
-              source={changesSource}
-              connected={connected}
-              tasks={tasks}
-              selectedTaskId={selectedTaskId}
-              reviewTaskId={selectedWorktree?.taskId ?? null}
-              reviewOnly={reviewOnly || Boolean(status?.repo.isolated)}
-              onFollowUp={onFollowUp}
-              onOpenFile={onOpenFile}
-              compact={layoutMode !== "wide"}
-              defaultShowWorkflow={false}
-              worktree={
-                selectedWorktree
-                  ? {
-                      branch: selectedWorktree.branch,
-                      baseRef: selectedWorktree.baseRef,
-                      running: selectedWorktree.busy
-                    }
-                  : undefined
-              }
-            />
+          ) : changesSource && selectedWorktree ? (
+            <>
+              {/* 聚焦工作树顶部操作栏（把原本重复在每一行的操作收敛到当前选中的工作树） */}
+              {(() => {
+                const wt = selectedWorktree;
+                const isolated = Boolean(status?.repo.isolated) || wt.isolated;
+                const protectedList = status?.repo.protectedBranches ?? ["main", "master"];
+                const branchProtected = isProtectedBranch(wt.branch, protectedList);
+                const branchView = wt.branch ? localOnlyBranches.find((b) => b.name === wt.branch) : undefined;
+                const trackedDirty = worktreeTrackedDirtyCount(wt);
+                const commitRule = canCommitWorktree(wt, Boolean(status?.repo.isolated));
+                const mergeRule = canMergeBranch(branchView, defaultMergeTarget, {
+                  repoIsolated: isolated,
+                  hasConflict: wt.counts.conflict > 0 || wt.mergeInProgress,
+                  busy: wt.busy
+                });
+                const pushRule = canPushBranchLike(
+                  wt.branch,
+                  wt.counts.unpushed,
+                  wt.upstream,
+                  wt.counts.committed,
+                  {
+                    repoIsolated: isolated,
+                    accessOk: wt.access === "ok",
+                    busy: wt.busy,
+                    hasConflict: wt.counts.conflict > 0 || wt.mergeInProgress
+                  }
+                );
+                const canDiscard = !isolated && !wt.busy && (trackedDirty > 0 || wt.counts.untracked > 0);
+                const branchLabel = wt.branch ?? `HEAD@${wt.headSha?.slice(0, 7) ?? "detached"}`;
+                const hasActionableLocalWork =
+                  trackedDirty > 0 || wt.counts.untracked > 0 || (wt.counts.committed ?? 0) > 0;
+                return (
+                  <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-sidebar/20 px-3 py-1.5 text-xs">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span
+                        className="inline-flex min-w-0 max-w-[220px] items-center gap-1 font-code text-[12px] font-medium text-fg"
+                        title={`${branchLabel}\n${wt.worktreePath}`}
+                      >
+                        <GitBranch size={12} className="shrink-0 text-fg-muted" aria-hidden />
+                        <span className="truncate">{branchLabel}</span>
+                      </span>
+                      {branchProtected && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-bg px-1.5 py-0.5 text-[10.5px] font-medium text-amber">
+                          <Shield size={10} aria-hidden />
+                          受保护
+                        </span>
+                      )}
+                      {wt.source === "orica_task" && wt.taskId && onSelectTask ? (
+                        <button
+                          type="button"
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-subtle px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-active hover:text-fg"
+                          onClick={() => onSelectTask(wt.taskId!)}
+                          title={wt.taskTitle ? `打开关联任务：${wt.taskTitle}` : "打开关联任务"}
+                        >
+                          <MessageSquare size={10} aria-hidden />
+                          {sourceLabel(wt.source, wt.taskId)}
+                        </button>
+                      ) : (
+                        <span
+                          className="shrink-0 text-[11px] text-fg-muted"
+                          title={wt.worktreePath}
+                        >
+                          {sourceLabel(wt.source, wt.taskId)}
+                        </span>
+                      )}
+                      <span
+                        className="hidden max-w-[180px] truncate font-code text-[11px] text-fg-faint xl:inline"
+                        title={wt.worktreePath}
+                      >
+                        {compactPathSuffix(wt.worktreePath, 2)}
+                      </span>
+                      {wt.counts.committed !== null && wt.counts.committed > 0 && (
+                        <span className="rounded bg-subtle px-1.5 py-0.5 text-[10.5px] text-fg-muted tabular-nums">
+                          已提交 {wt.counts.committed}
+                        </span>
+                      )}
+                      {(wt.counts.unpushed ?? 0) > 0 && (
+                        <span className="rounded bg-green-bg px-1.5 py-0.5 text-[10.5px] font-medium text-green tabular-nums">
+                          领先远端 {wt.counts.unpushed}
+                        </span>
+                      )}
+                      {(wt.counts.behind ?? 0) > 0 && (
+                        <span className="rounded bg-amber-bg px-1.5 py-0.5 text-[10.5px] text-amber tabular-nums">
+                          落后远端 {wt.counts.behind}
+                        </span>
+                      )}
+                      {wt.upstream === null && hasActionableLocalWork && (
+                        <span className="rounded bg-amber-bg px-1.5 py-0.5 text-[10.5px] text-amber">
+                          未设上游
+                        </span>
+                      )}
+                    </div>
+
+                    {!isolated && (
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          className={`oc-button oc-button--compact h-7 gap-1 px-2 text-[11.5px] ${
+                            connected && commitRule.allowed ? "oc-button--primary" : "oc-button--subtle"
+                          }`}
+                          disabled={!connected || !commitRule.allowed}
+                          title={commitRule.reason ?? "提交当前工作树改动（仅本地，不推送）"}
+                          onClick={() => void openCommitPlan([wt])}
+                        >
+                          <GitCommitHorizontal size={12} aria-hidden />
+                          提交…
+                        </button>
+                        <button
+                          type="button"
+                          className="oc-button oc-button--subtle oc-button--compact h-7 gap-1 px-2 text-[11.5px]"
+                          disabled={!connected || !mergeRule.allowed || !wt.branch}
+                          title={mergeRule.reason ?? "将当前分支合并到目标分支（仅本地，不推送）"}
+                          onClick={() => wt.branch && void openMergePlan(wt.branch)}
+                        >
+                          <GitMerge size={12} aria-hidden />
+                          合并…
+                        </button>
+                        <button
+                          type="button"
+                          className="oc-button oc-button--subtle oc-button--compact h-7 gap-1 px-2 text-[11.5px]"
+                          disabled={!connected || !pushRule.allowed || !wt.branch}
+                          title={pushRule.reason ?? "将当前分支推送到远端（禁用 --force）"}
+                          onClick={() => wt.branch && void openPushPlan(wt.branch)}
+                        >
+                          <Upload size={12} aria-hidden />
+                          推送…
+                        </button>
+
+                        <div ref={selectedMenuRef} className="relative">
+                          <button
+                            type="button"
+                            className="oc-button oc-button--icon oc-button--compact h-7 w-7"
+                            aria-label="当前工作树更多操作"
+                            aria-expanded={selectedMenuOpen}
+                            aria-haspopup="menu"
+                            onClick={() => setSelectedMenuOpen((v) => !v)}
+                          >
+                            <MoreHorizontal size={13} aria-hidden />
+                          </button>
+                          {selectedMenuOpen && (
+                            <div
+                              role="menu"
+                              className="oc-popover absolute right-0 top-8 z-30 min-w-[164px] p-1 text-xs shadow-lg"
+                            >
+                              {onOpenFile && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-fg hover:bg-hover"
+                                  onClick={() => {
+                                    setSelectedMenuOpen(false);
+                                    onOpenFile(wt.worktreePath);
+                                  }}
+                                >
+                                  <FolderOpen size={12} aria-hidden />
+                                  在编辑器中打开
+                                </button>
+                              )}
+                              {wt.taskId && onSelectTask && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-fg hover:bg-hover"
+                                  onClick={() => {
+                                    setSelectedMenuOpen(false);
+                                    onSelectTask(wt.taskId!);
+                                  }}
+                                >
+                                  <MessageSquare size={12} aria-hidden />
+                                  打开关联任务
+                                </button>
+                              )}
+                              {wt.branch && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-fg hover:bg-hover"
+                                  onClick={() => {
+                                    setSelectedMenuOpen(false);
+                                    void navigator.clipboard?.writeText(wt.branch ?? "");
+                                  }}
+                                >
+                                  <Copy size={12} aria-hidden />
+                                  复制分支名
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-fg hover:bg-hover"
+                                onClick={() => {
+                                  setSelectedMenuOpen(false);
+                                  void navigator.clipboard?.writeText(wt.worktreePath);
+                                }}
+                              >
+                                <Copy size={12} aria-hidden />
+                                复制工作树路径
+                              </button>
+                              <div className="my-1 h-px bg-line" />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={!connected || !canDiscard}
+                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-red hover:bg-red-bg disabled:opacity-40"
+                                onClick={() => {
+                                  setSelectedMenuOpen(false);
+                                  void openDiscardPlan(wt);
+                                }}
+                              >
+                                <Trash2 size={12} aria-hidden />
+                                丢弃改动…
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              <div className="min-h-0 flex-1">
+                <ChangesWorkspace
+                  controller={changesController}
+                  source={changesSource}
+                  connected={connected}
+                  tasks={tasks}
+                  selectedTaskId={selectedTaskId}
+                  reviewTaskId={selectedWorktree.taskId ?? null}
+                  reviewOnly={reviewOnly || Boolean(status?.repo.isolated)}
+                  hideWorkflow
+                  hideBranchBadge
+                  onFollowUp={onFollowUp}
+                  onOpenFile={onOpenFile}
+                  compact={layoutMode !== "wide"}
+                  defaultShowWorkflow={false}
+                  worktree={{
+                    branch: selectedWorktree.branch,
+                    baseRef: selectedWorktree.baseRef,
+                    running: selectedWorktree.busy
+                  }}
+                />
+              </div>
+            </>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-fg-muted">
               <GitCommitHorizontal size={22} className="text-fg-faint" aria-hidden />
@@ -936,51 +1215,45 @@ export function GitCollabWorkspace({
           })()}
         </div>
       ) : (
-        <>
-          {allClean && (
-            <div className="shrink-0 border-b border-line bg-subtle/40 px-3 py-1.5 text-[11.5px] text-fg-muted">
-              所有工作树均干净，暂无待提交或待推送改动。
-            </div>
-          )}
-          <WorktreeBranchList
-            worktrees={filteredWorktrees}
-            allBranches={allBranches}
-            orphanBranches={filteredOrphans}
-            defaultMergeTarget={defaultMergeTarget}
-            protectedBranches={status?.repo.protectedBranches ?? ["main", "master"]}
-            repoIsolated={Boolean(status?.repo.isolated)}
-            connected={connected}
-            filter={filter}
-            onClearFilter={() => setFilter("all")}
-            selectedKey={selectedItemKey}
-            checkedWorktrees={checkedWorktrees}
-            onToggleCheck={(wtPath, next) =>
-              setCheckedWorktrees((prev) => {
-                const copy = new Set(prev);
-                if (next) copy.add(wtPath);
-                else copy.delete(wtPath);
-                return copy;
-              })
-            }
-            onSelectWorktree={(wt) => {
-              setSelectedItemKey(`wt:${wt.worktreePath}`);
-              if (panelMode.kind === "diff") setNarrowView("diff");
-            }}
-            onSelectBranch={(br) => {
-              setSelectedItemKey(`branch:${br.name}`);
-              if (panelMode.kind === "diff") setNarrowView("diff");
-            }}
-            onOpenCommit={(wt) => void openCommitPlan([wt])}
-            onOpenMerge={(br) => void openMergePlan(br)}
-            onOpenPush={(br) => void openPushPlan(br)}
-            onOpenDiscard={(wt) => void openDiscardPlan(wt)}
-            onRetryAccess={() => void loadCollabStatus(true)}
-            onForgetWorktree={(wtPath) => void handleForgetWorktree(wtPath)}
-            onOpenTask={onSelectTask}
-            onOpenInEditor={onOpenFile}
-            crossCloneHint={crossCloneHint}
-          />
-        </>
+        <WorktreeBranchList
+          worktrees={filteredWorktrees}
+          allBranches={localOnlyBranches}
+          orphanBranches={filteredOrphans}
+          remoteBranches={remoteOnlyBranches}
+          defaultMergeTarget={defaultMergeTarget}
+          protectedBranches={status?.repo.protectedBranches ?? ["main", "master"]}
+          repoIsolated={Boolean(status?.repo.isolated)}
+          connected={connected}
+          filter={filter}
+          onClearFilter={() => setFilter("all")}
+          selectedKey={selectedItemKey}
+          checkedWorktrees={checkedWorktrees}
+          onToggleCheck={(wtPath, next) =>
+            setCheckedWorktrees((prev) => {
+              const copy = new Set(prev);
+              if (next) copy.add(wtPath);
+              else copy.delete(wtPath);
+              return copy;
+            })
+          }
+          onSelectWorktree={(wt) => {
+            setSelectedItemKey(`wt:${wt.worktreePath}`);
+            if (panelMode.kind === "diff") setNarrowView("diff");
+          }}
+          onSelectBranch={(br) => {
+            setSelectedItemKey(`branch:${br.name}`);
+            if (panelMode.kind === "diff") setNarrowView("diff");
+          }}
+          onOpenCommit={(wt) => void openCommitPlan([wt])}
+          onOpenMerge={(br) => void openMergePlan(br)}
+          onOpenPush={(br) => void openPushPlan(br)}
+          onOpenDiscard={(wt) => void openDiscardPlan(wt)}
+          onRetryAccess={() => void loadCollabStatus(true)}
+          onForgetWorktree={(wtPath) => void handleForgetWorktree(wtPath)}
+          onOpenTask={onSelectTask}
+          onOpenInEditor={onOpenFile}
+          crossCloneHint={crossCloneHint}
+        />
       )}
     </div>
   );
@@ -1006,9 +1279,13 @@ export function GitCollabWorkspace({
           setRefreshing(false);
         }}
         onExpand={onExpand}
+        expanded={expanded}
         filter={filter}
         onFilterChange={setFilter}
+        filterCounts={filterCounts}
+        localBranchCount={localOnlyBranches.length}
         selectedBatchCount={checkedWorktrees.size}
+        onClearBatchSelection={() => setCheckedWorktrees(new Set())}
         hasAnyDirty={hasAnyDirty}
         hasAnyUnpushed={hasAnyUnpushed}
         hasAnyMergeable={hasAnyMergeable}
@@ -1057,10 +1334,10 @@ export function GitCollabWorkspace({
         </div>
       )}
 
-      {/* 宽屏 / 最大化（≥840px）：左右双栏 */}
+      {/* 宽屏 / 最大化（≥840px）：左右双栏（左栏保持 Codex 紧凑比例） */}
       {layoutMode === "wide" && (
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <div className="flex w-[360px] min-w-[320px] max-w-[420px] shrink-0 flex-col border-r border-line">
+          <div className="flex w-[280px] min-w-[248px] max-w-[320px] shrink-0 flex-col border-r border-line">
             {listPane}
           </div>
           {detailPane}

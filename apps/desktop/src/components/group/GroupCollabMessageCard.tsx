@@ -84,7 +84,7 @@ export function GroupCollabMessageCard({
           <button
             type="button"
             className="inline-flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 font-medium text-fg transition-colors hover:bg-hover"
-            title={`查看 ${fromBot.name} 的独立沙箱`}
+            title={`查看 ${fromBot.name} 的独立工作树`}
             onClick={() => onInspectBot?.(fromBot.id)}
           >
             <BotAvatar avatar={fromBot.avatar} size="xs" />
@@ -97,7 +97,7 @@ export function GroupCollabMessageCard({
             <button
               type="button"
               className="inline-flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 font-medium text-fg transition-colors hover:bg-hover"
-              title={`查看 ${toBot.name} 的独立沙箱`}
+              title={`查看 ${toBot.name} 的独立工作树`}
               onClick={() => onInspectBot?.(toBot.id)}
             >
               <BotAvatar avatar={toBot.avatar} size="xs" />

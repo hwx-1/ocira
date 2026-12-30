@@ -1375,6 +1375,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
               approvalBusy={approvalBusy}
               onResolve={(id, approved) => void handleResolve(id, approved)}
               onOpenTask={handleSelect}
+              onOpenGitCenter={() => useShell.getState().openDockTab("git")}
               disabled={ws.connState !== "open"}
               dockOpen={dockSplit}
               onGroupNameChange={setGroupName}
@@ -1835,7 +1836,8 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
                 tasks={ws.tasks}
                 selectedTaskId={null}
                 compact={!toolsLayout.focused}
-                onExpand={() => setDockMaximized(true)}
+                expanded={dockMaximized}
+                onExpand={toolsLayout.narrow ? undefined : () => setDockMaximized(!dockMaximized)}
                 onFollowUp={async (taskId, prompt) => { await ws.followUp(taskId, prompt, { attachmentIds: [] }); }}
                 onOpenFile={openFileInDock}
               />
@@ -1854,7 +1856,8 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
               defaultPath={contextProjectPath}
               active={dockVisible && dockTab === "git"}
               compact={!toolsLayout.focused}
-              onExpand={() => setDockMaximized(true)}
+              expanded={dockMaximized}
+              onExpand={toolsLayout.narrow ? undefined : () => setDockMaximized(!dockMaximized)}
               onFollowUp={async (taskId, prompt) => {
                 await ws.followUp(taskId, prompt, { attachmentIds: [] });
               }}

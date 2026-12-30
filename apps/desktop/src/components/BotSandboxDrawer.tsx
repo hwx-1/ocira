@@ -49,7 +49,7 @@ import { ActivityLog } from "./thread/ActivityLog";
 const STATE_LABEL: Record<WorkerState, string> = {
   idle: "空闲",
   queued: "排队中",
-  running: "沙箱运行中",
+  running: "工作中",
   awaiting_approval: "待审批",
   completed: "已完成",
   failed: "失败",
@@ -255,13 +255,13 @@ export function BotSandboxDrawer({
             </span>
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-faint">
-            <span className="truncate">{worker?.branchName ? `沙箱分支：${worker.branchName}` : "独立沙箱与运行记录"}</span>
+            <span className="truncate">{worker?.branchName ? `任务分支：${worker.branchName}` : "独立工作树与运行记录"}</span>
           </div>
         </div>
         <button
           type="button"
           className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-          title="关闭沙箱面板"
+          title="关闭工作树面板"
           onClick={onClose}
         >
           <X size={14} />
@@ -296,7 +296,7 @@ export function BotSandboxDrawer({
         </div>
       )}
 
-      {/* 三栏切换：思考与运行过程 / 沙箱代码变更 / 沙箱控制 */}
+      {/* 三栏切换：思考与运行过程 / 工作树代码变更 / 工作树控制 */}
       <div className="flex items-center gap-1 px-3 py-1.5 text-[11.5px]">
         <button
           type="button"
@@ -329,7 +329,7 @@ export function BotSandboxDrawer({
           onClick={() => setTab("control")}
         >
           <SlidersHorizontal size={12} />
-          <span>沙箱控制</span>
+          <span>工作树控制</span>
         </button>
       </div>
 
@@ -384,7 +384,7 @@ export function BotSandboxDrawer({
                 </div>
               ) : (
                 <div className="rounded-xl bg-surface/70 px-3 py-3 text-[11.5px] text-fg-faint">
-                  该 Bot 尚未启动独立沙箱任务（自动派活、立即开工或任务板认领时会自动为其创建隔离 Git worktree 沙箱）。
+                  该成员尚未启动独立工作树任务（自动派活、立即开工或任务板认领时会自动为其创建隔离 Git 工作树）。
                 </div>
               )}
             </section>
@@ -452,13 +452,13 @@ export function BotSandboxDrawer({
           <div className="flex flex-col gap-3">
             {!worker?.taskId ? (
               <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs text-fg-faint">
-                该 Bot 还没有独立工作树分支。在群聊自动派活或立即开工让它改代码后，可在此检视沙箱 Diff 并一键合并。
+                该成员还没有独立工作树分支。在群聊自动派活或立即开工让它改代码后，可在此检视分支 Diff 并应用到本地。
               </div>
             ) : (
               <>
                 {worker.state === "failed" && diff && diff.changedFiles > 0 && diff.state === "active" && (
                   <div className="rounded-lg border border-amber-border/70 bg-amber-bg/50 px-2.5 py-2 text-[11.5px] leading-[1.55] text-amber">
-                    本轮任务未能自动收尾，但沙箱工作树草稿仍完整保留。你可以先提交到任务分支保存快照，或直接应用到主工作区。
+                    本轮任务未能自动收尾，但工作树草稿仍完整保留。你可以先提交到任务分支保存快照，或直接应用到本地工作区。
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-2">
@@ -502,19 +502,19 @@ export function BotSandboxDrawer({
                             await daemonRpc.request("worktree.apply", { taskId: worker.taskId });
                             await loadDiff();
                             await collab.refreshWorkerDetail(worker.id);
-                            setNotice("已将沙箱改动应用到主工作区");
+                            setNotice("已将分支改动应用到本地工作区");
                           })
                         }
                       >
                         {busy === "apply" ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
-                        <span>应用到主工作区 ({diff.changedFiles} 文件)</span>
+                        <span>应用到本地 ({diff.changedFiles} 文件)</span>
                       </button>
                     </>
                   )}
                   {diff && diff.state === "applied" && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-2.5 py-1 text-[11px] font-medium text-green">
                       <Check size={11} />
-                      已应用到主工作区
+                      已应用到本地
                     </span>
                   )}
                 </div>
@@ -529,7 +529,7 @@ export function BotSandboxDrawer({
                         type="button"
                         className="inline-flex items-center gap-1 rounded-full bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
                         disabled={busy !== null || isReleased}
-                        title={isReleased ? "该沙箱已释放，无法继续接收修订指令" : "把行级批注发回该 Bot 工作树继续修订"}
+                        title={isReleased ? "该工作树已释放，无法继续接收修订指令" : "把行级批注发回该成员工作树继续修订"}
                         onClick={() =>
                           void runAction("send-notes", async () => {
                             const feedbackPrompt = formatDiffAnnotationsPrompt(annotations);
@@ -702,13 +702,13 @@ export function BotSandboxDrawer({
                       </div>
                     ) : (
                       <pre className="max-h-[420px] overflow-auto rounded-lg bg-subtle/50 p-2 font-code text-[11px] leading-[1.55] whitespace-pre-wrap text-fg-muted">
-                        {diff.diff || "（沙箱工作树当前无代码变更）"}
+                        {diff.diff || "（工作树当前无代码变更）"}
                       </pre>
                     )}
                   </div>
                 ) : (
                   <div className="py-6 text-center text-xs text-fg-faint">
-                    {diffLoading ? "正在读取沙箱代码变更…" : "点击上方按钮加载代码变更"}
+                    {diffLoading ? "正在读取分支代码变更…" : "点击上方按钮加载代码变更"}
                   </div>
                 )}
               </>
@@ -720,16 +720,16 @@ export function BotSandboxDrawer({
           <div className="flex flex-col gap-3">
             {!worker ? (
               <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs text-fg-faint">
-                该 Bot 暂无活跃沙箱实例。
+                该成员暂无活跃工作树实例。
               </div>
             ) : (
               <>
                 <div className="rounded-xl bg-subtle/45 p-3">
-                  <div className="mb-1.5 text-xs font-semibold text-fg">向此 Bot 沙箱定向下发补充指令</div>
+                  <div className="mb-1.5 text-xs font-semibold text-fg">向此成员工作树定向下发补充指令</div>
                   <textarea
                     rows={3}
                     className="oc-field w-full resize-none rounded-lg px-2.5 py-1.5 text-xs text-fg"
-                    placeholder="给该 Bot 独立沙箱追加或覆盖指令…"
+                    placeholder="给该成员独立工作树追加或覆盖指令…"
                     value={prompt}
                     disabled={isReleased || busy !== null}
                     onChange={(e) => setPrompt(e.target.value)}
@@ -772,7 +772,7 @@ export function BotSandboxDrawer({
                     disabled={isReleased || busy !== null}
                     onClick={() => void runAction("keep", () => collab.setWorkerKeepOpen(worker.id, !worker.keepOpen))}
                   >
-                    <Play size={12} /> {worker.keepOpen ? "关闭常驻" : "保持沙箱常驻"}
+                    <Play size={12} /> {worker.keepOpen ? "关闭常驻" : "保持工作树常驻"}
                   </button>
                   <button
                     type="button"
@@ -788,7 +788,7 @@ export function BotSandboxDrawer({
                     disabled={isReleased || busy !== null}
                     onClick={() => void runAction("release", () => collab.releaseWorker(worker.id))}
                   >
-                    <Trash2 size={12} /> 释放沙箱
+                    <Trash2 size={12} /> 释放工作树
                   </button>
                 </div>
               </>

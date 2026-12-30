@@ -16,6 +16,7 @@ interface GitPanelProps {
   reviewOnly?: boolean;
   defaultPath?: string;
   onExpand?: () => void;
+  expanded?: boolean;
 }
 
 /** Git 协同管理中心宿主（保留 GitPanel 导出以兼容 Workspace.tsx 与 DockToolPanes.tsx）。 */
@@ -31,7 +32,8 @@ export function GitPanel({
   active = true,
   reviewOnly = false,
   defaultPath,
-  onExpand
+  onExpand,
+  expanded
 }: GitPanelProps) {
   return (
     <GitCollabWorkspace
@@ -47,6 +49,7 @@ export function GitPanel({
       reviewOnly={reviewOnly}
       defaultPath={defaultPath}
       onExpand={onExpand}
+      expanded={expanded}
     />
   );
 }

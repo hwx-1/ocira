@@ -69,6 +69,10 @@ interface ChangesWorkspaceProps {
   /** 顶部额外的仓库/任务选择器 */
   repositoryPicker?: React.ReactNode;
   defaultShowWorkflow?: boolean;
+  /** 隐藏底部旧版 GitWorkflowPanel（当宿主如 GitCollabWorkspace 已有统一提交/合并/推送流时） */
+  hideWorkflow?: boolean;
+  /** 隐藏顶部重复的分支标签（当宿主顶部已渲染当前工作树上下文栏时） */
+  hideBranchBadge?: boolean;
   reviewOnly?: boolean;
   noSourceMessage?: string;
   compact?: boolean;
@@ -541,12 +545,14 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         <div className="flex min-w-[140px] flex-1 items-center gap-1.5 overflow-hidden text-[12px]">
           <GitCompareArrows size={14} className="shrink-0 text-fg-muted" />
           {props.repositoryPicker ? <div className="min-w-0 shrink [&>select]:w-full [&>select]:min-w-0">{props.repositoryPicker}</div> : null}
-          <span className="flex min-w-0 items-center gap-1 font-code text-fg">
-            <GitBranch size={12} className="shrink-0 text-fg-muted" />
-            <span className={`min-w-0 truncate ${props.compact ? "max-w-[88px]" : "max-w-[180px]"}`} title={branchLabel}>
-              {branchLabel}
+          {!props.hideBranchBadge && (
+            <span className="flex min-w-0 items-center gap-1 font-code text-fg">
+              <GitBranch size={12} className="shrink-0 text-fg-muted" />
+              <span className={`min-w-0 truncate ${props.compact ? "max-w-[88px]" : "max-w-[180px]"}`} title={branchLabel}>
+                {branchLabel}
+              </span>
             </span>
-          </span>
+          )}
           {c.isWorktree ? (
             <span
               className={`min-w-0 shrink truncate rounded-full bg-active px-2 py-0.5 text-[10.5px] text-fg-muted ${props.compact ? "max-w-[132px]" : "max-w-[240px]"}`}
@@ -781,7 +787,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         </div>
       )}
 
-      {!props.reviewOnly && !c.isWorktree && source && (
+      {!props.reviewOnly && !props.hideWorkflow && !c.isWorktree && source && (
         <GitWorkflowPanel
           cwd={source.cwd}
           connected={connected}

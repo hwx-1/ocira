@@ -416,8 +416,8 @@ function BatchPane({
           <button
             type="button"
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-            title="在独立沙箱中查看完整运行过程、思考与代码变更"
-            aria-label={`打开 ${name} 的沙箱详情`}
+            title="在独立工作树中查看完整运行过程、思考与代码变更"
+            aria-label={`打开 ${name} 的工作树详情`}
             onClick={onInspect}
           >
             <Terminal size={12} />
@@ -547,7 +547,7 @@ function BatchPane({
             <button
               type="button"
               className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber-bg/60"
-              title="查看并恢复该 Bot 沙箱工作树中保留的代码草稿"
+              title="查看并恢复该成员工作树中保留的代码草稿"
               onClick={onInspect}
             >
               <GitBranch size={10} /> 检视沙箱草稿

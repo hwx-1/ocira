@@ -361,3 +361,43 @@ export function formatDiffAnnotationsPrompt(annotations: readonly DiffLineAnnota
     ...items
   ].join("\n");
 }
+
+export type SideBySideDiffRow =
+  | { kind: "meta"; text: string }
+  | { kind: "pair"; left: ParsedDiffLine | null; right: ParsedDiffLine | null };
+
+/**
+ * 将 unified diff 行序列转换为双栏并排（Side-by-Side）视图行：
+ * - hunk 头（meta）保持通栏展示；
+ * - 上下文行（ctx）左右对齐；
+ * - 连续的删除块与新增块按行配对，缺失侧用 null 补位。
+ */
+export function buildSideBySideRows(lines: readonly ParsedDiffLine[]): SideBySideDiffRow[] {
+  const rows: SideBySideDiffRow[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.kind === "meta") {
+      rows.push({ kind: "meta", text: line.text });
+      i++;
+      continue;
+    }
+    if (line.kind === "ctx") {
+      rows.push({ kind: "pair", left: line, right: line });
+      i++;
+      continue;
+    }
+    const dels: ParsedDiffLine[] = [];
+    const adds: ParsedDiffLine[] = [];
+    while (i < lines.length && (lines[i].kind === "del" || lines[i].kind === "add")) {
+      if (lines[i].kind === "del") dels.push(lines[i]);
+      else adds.push(lines[i]);
+      i++;
+    }
+    const count = Math.max(dels.length, adds.length);
+    for (let k = 0; k < count; k++) {
+      rows.push({ kind: "pair", left: dels[k] ?? null, right: adds[k] ?? null });
+    }
+  }
+  return rows;
+}

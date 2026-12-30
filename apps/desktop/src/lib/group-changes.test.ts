@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { aggregateGroupChanges, buildWorkerDiffSnapshot, selectDiffCandidateWorkers } from "./group-changes";
+import {
+  aggregateGroupChanges,
+  buildWorkerDiffSnapshot,
+  computeWorktreeOverlap,
+  listGroupWorktrees,
+  selectDiffCandidateWorkers,
+  worktreeKeyOf
+} from "./group-changes";
 import type { WorkerInfo } from "./workspace-types";
 
 function makeWorker(overrides: Partial<WorkerInfo>): WorkerInfo {
@@ -75,6 +82,7 @@ describe("group-changes 集中变更聚合", () => {
     const activeOnly = aggregateGroupChanges([snapFe, snapBe, snapApplied]);
     expect(activeOnly.totalFiles).toBe(2);
     expect(activeOnly.conflictFileCount).toBe(1);
+    expect(activeOnly.activeWorktreeCount).toBe(2);
     expect(activeOnly.activeSandboxCount).toBe(2);
     // 冲突文件优先排在第一位
     expect(activeOnly.files[0].path).toBe("apps/desktop/src/App.tsx");
@@ -83,12 +91,28 @@ describe("group-changes 集中变更聚合", () => {
     expect(activeOnly.files[1].path).toBe("packages/agent-daemon/src/index.ts");
     expect(activeOnly.files[1].status).toBe("A");
 
+    // 列出工作树分支清单并计算跨分支重叠文件
+    const worktrees = listGroupWorktrees([snapFe, snapBe, snapApplied]);
+    expect(worktrees).toHaveLength(2);
+    expect(worktrees[0].overlapPaths).toEqual(["apps/desktop/src/App.tsx"]);
+    expect(computeWorktreeOverlap(snapFe, [snapFe, snapBe, snapApplied])).toEqual(["apps/desktop/src/App.tsx"]);
+
+    // 按指定工作树分支聚焦过滤（Codex 单分支审阅模式）
+    const byBranch = aggregateGroupChanges([snapFe, snapBe, snapApplied], { worktreeKey: worktreeKeyOf(snapBe) });
+    expect(byBranch.totalFiles).toBe(2);
+    expect(byBranch.activeWorktreeCount).toBe(1);
+    expect(byBranch.files.every((f) => f.touches.every((t) => t.taskId === "task_be"))).toBe(true);
+
+    // 支持按分支名关键词筛选
+    const byBranchQuery = aggregateGroupChanges([snapFe, snapBe, snapApplied], { query: "myagent/be" });
+    expect(byBranchQuery.totalFiles).toBe(2);
+
     // 按 Bot 筛选
     const feOnly = aggregateGroupChanges([snapFe, snapBe, snapApplied], { botFilter: "bot_fe" });
     expect(feOnly.totalFiles).toBe(1);
     expect(feOnly.files[0].hasConflict).toBe(false);
 
-    // 包含已应用沙箱
+    // 包含已应用工作树
     const withApplied = aggregateGroupChanges([snapFe, snapApplied], { includeApplied: true });
     expect(withApplied.files[0].touches).toHaveLength(2);
     expect(withApplied.files[0].hasConflict).toBe(false);
