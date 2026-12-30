@@ -21,6 +21,7 @@ export * from "./bots.js";
 export * from "./bot-avatars.js";
 export * from "./mcp-catalog.js";
 export * from "./cloud-bots.js";
+export * from "./group-attachments.js";
 export * from "./group-discussion.js";
 export * from "./group-handoff.js";
 export * from "./plugin-kernel.js";
