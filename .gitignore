@@ -7,7 +7,7 @@ dist/
 *.db-wal
 *.db-shm
 .env
-.env.local
+.env.*
 .DS_Store
 
 # Rust / Tauri build artifacts
@@ -18,6 +18,8 @@ apps/desktop/src-tauri/binaries/
 *.p12
 *.pfx
 *.keychain-db
+*.pem
+*.key
 
 # Bun build temp files
 *.bun-build
