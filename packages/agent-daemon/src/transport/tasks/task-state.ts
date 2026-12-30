@@ -13,6 +13,8 @@ export interface ActiveTask {
   attemptId: string;
   started: boolean;
   preparationStarted?: boolean;
+  /** History/log-only turns have no project setup, tools or automatic commit. */
+  contextOnly?: boolean;
   fileBaseline?: import("../../delivery/evidence.js").FileBaseline;
   input?: TaskInput;
   remember?: { round: number; text: string; revision?: number };

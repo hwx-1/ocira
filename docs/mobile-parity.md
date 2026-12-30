@@ -4,7 +4,9 @@
 
 ## 路由清单
 
-相对路径基于 `packages/mobile-shared`。**待验**指该平台安装后的整条路径尚未实测；打包成功、组件存在或模拟桥接测试均不能改成「通过」。入口包括 14 个页面和 2 个布局。字母编号对应下方回归步骤。
+相对路径基于 `packages/mobile-shared`。**待验**指该平台安装后的整条路径尚未实测。共同入口包括 14 个页面和 2 个布局。字母编号对应下方回归步骤。
+
+iOS 的群聊列表 `apps/ios/app/(tabs)/groups.tsx` 和对话页 `apps/ios/app/group/[id].tsx` 使用本端实现。对话页的 `Room` 组件负责消息编辑和方案确认。iOS 另有变更详情 `apps/ios/app/changes/[id].tsx` 和新建群聊 `apps/ios/app/group-create.tsx`。打包检查会核对这些页面和键盘组件复用的共享模块。真机验收需另行完成。
 
 | 编号 | 共享源码 | 入口与关键结果 | Android 真机 | NEXT 真机 |
 | --- | --- | --- | --- | --- |

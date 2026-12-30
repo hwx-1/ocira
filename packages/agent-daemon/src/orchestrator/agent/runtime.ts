@@ -42,6 +42,7 @@ export interface AgentRun {
     governed?(decision: Exclude<GovernorDecision, { action: "continue" }>): void;
   };
   question?(): string | undefined;
+  shouldSummarizeReceipt?(): boolean;
   followUp?: { kind: "revise" | "append"; pending(): boolean; take(): CoreMessage | undefined };
 }
 
@@ -95,7 +96,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
   let extensions = 0;
   let introRetried = false;
   let toolRounds = 0;
-  let closing: "summary" | "missing-call" | undefined;
+  let closing: "summary" | "receipt" | "missing-call" | undefined;
   let executionStop: ExecutionStopSummary | undefined;
   let observable = false;
 
@@ -104,6 +105,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
     abortSignal?.throwIfAborted();
     const followUp = closing === "missing-call" ? undefined : run.followUp?.take();
     if (followUp) {
+      if (closing === "receipt") closing = undefined;
       messages.push(followUp);
       // Preserve the working transcript and receipts, but deliver only the new answer.
       output.fullOutput = continuedBody = "";
@@ -192,6 +194,11 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       continuedBody = "";
       messages.push(...capture.messages);
       const steering = request.takeSteering?.();
+      if (!steering && run.shouldSummarizeReceipt?.()) {
+        closing = "receipt";
+        messages.push({ role: "user", content: "指定命令已有最终回执。仅根据本次退出码和输出简洁报告实际结果，保留关键输出，不推测额外操作。末行单独写 [VERIFY_PASSED] 或 [VERIFY_FAILED]。" });
+        continue;
+      }
       if (limits.summarizeAfter !== undefined && ++toolRounds >= limits.summarizeAfter) {
         closing = "summary";
         executionStop = governor.stopSummary("step-limit", "达到单节点工具步数上限");

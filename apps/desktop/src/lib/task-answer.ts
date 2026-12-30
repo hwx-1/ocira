@@ -32,12 +32,26 @@ export function settleRoundAnswer(
   answers: Record<number, FinalAnswerView> | undefined,
   round: number,
   status: TurnEndStatus,
-  finalAnswer: unknown,
-  attemptId?: string
+  event: Record<string, unknown>,
+  attemptId?: string,
+  files?: { outcome: string }
 ) {
   const answer = answers?.[round];
   const prior = attemptId && answer?.attemptId && attemptId !== answer.attemptId ? undefined : answer;
-  const terminal = typeof finalAnswer === "string" ? finalAnswer.trim() : "";
+  const terminal = typeof event.finalAnswer === "string" ? event.finalAnswer.trim() : "";
+  const report = status === "failed" && event.finalAnswerKind === "failure_report";
+  if (report && terminal) {
+    // This is a separate host summary. Do not inherit the draft's source or text.
+    return { ...answers, [round]: { round, text: terminal, status, ...(attemptId && { attemptId }) } };
+  }
+  if (status === "failed" && (report || files || event.error) || files?.outcome === "uncertain") {
+    // Legacy hosts sometimes repeated an error in finalAnswer. A failed
+    // delivery must never promote a pending model success to the final answer.
+    if (!answer) return answers;
+    const next = { ...answers };
+    delete next[round];
+    return next;
+  }
   const stopped = status === "cancelled" || status === "interrupted";
   const text = (!stopped && terminal) || prior?.text;
   if (!text) return answers;

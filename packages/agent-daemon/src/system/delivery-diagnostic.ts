@@ -105,6 +105,8 @@ function describeStopReason(stop: ExecutionStopSummary): string {
       return "连续重复相同工具调用触发执行熔断";
     case "tool-select-churn":
       return "连续切换工具未执行实质操作触发执行熔断";
+    case "blocked-tools":
+      return "终端执行多次被拒绝，已停止重复尝试";
     case "stalled-no-action": {
       const parts = [
         `累计探索 ${stop.nonMutatingSteps} 步仍未写入文件触发执行熔断`,

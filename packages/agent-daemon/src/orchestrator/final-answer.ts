@@ -24,6 +24,7 @@ export interface FinalAnswerNode {
   requestedUserInput?: boolean;
   clarification?: boolean;
   isVerificationStep?: boolean;
+  verification?: "command" | "static" | "operation";
   dependsOn: readonly string[];
 }
 
@@ -240,7 +241,9 @@ function terminalCandidates<T extends { node: FinalAnswerNode }>(
   entries: readonly T[],
   completed: readonly FinalAnswerNode[]
 ): readonly T[] {
-  const work: readonly T[] = entries.filter((entry) => !entry.node.isVerificationStep);
+  // The result of an explicitly requested operation is itself a deliverable.
+  const work: readonly T[] = entries.filter((entry) =>
+    !entry.node.isVerificationStep || entry.node.verification === "operation");
   const pool: readonly T[] = work.length > 0 ? work : entries;
   const leaves = pool.filter(
     (entry) => !completed.some((other) => other.id !== entry.node.id && other.dependsOn.includes(entry.node.id))

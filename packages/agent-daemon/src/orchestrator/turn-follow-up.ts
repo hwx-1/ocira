@@ -9,6 +9,7 @@ import { isWorkspaceWriteTool } from "../sandbox/workspace-write-path.js";
 import type { ToolLedgerEntry } from "./dependency-handoff.js";
 import type { TaskTurnIntent } from "./prompt-intent.js";
 import type { RuntimeDagNode } from "./workflow/contracts.js";
+import { CONTINUE_WORKFLOW, SUMMARIZE_WORKFLOW } from "./workflow/resume.js";
 
 function shortFileName(target: string): string {
   const norm = target.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -137,6 +138,7 @@ export interface ResolveTurnFollowUpInput {
   finalAnswer: string;
   /** The live desktop graph already owns its stage summary and completion actions. */
   generatedWorkflow?: boolean;
+  resumableWorkflow?: boolean;
   intent?: TaskTurnIntent;
 }
 
@@ -241,14 +243,15 @@ export function resolveTurnFollowUp(input: ResolveTurnFollowUpInput): TurnFollow
 
   // status === "failed": provide targeted recovery prompts grounded in the failure state.
   const failedNode = nodes.find((n) => n.status === "failed" && !n.skipped);
-  if (input.generatedWorkflow && nodes.some(n => n.skippedByUser || (n.autoSkipped && !n.recoveredBy))) {
+  if (input.resumableWorkflow || input.generatedWorkflow && nodes.some(n => n.skippedByUser || (n.autoSkipped && !n.recoveredBy))) {
     const omitted = nodes.filter(n => n.skippedByUser);
     const skipped = nodes.filter(n => n.skipped && !n.skippedByUser);
     const done = nodes.filter(n => n.status === "completed" && !n.requestedUserInput);
     const failed = nodes.filter(n => n.status === "failed" && !n.skipped && !n.recoveredBy);
     const remaining = [
       omitted.length && "按你的设置跳过了「" + omitted.map(n => n.title).join("」、「") + "」",
-      failed.length && "失败后已自动跳过「" + failed.map(n => n.title).join("」、「") + "」",
+      failed.length && (failed.every(n => n.autoSkipped) ? "失败后已自动跳过「" : "未完成「") +
+        failed.map(n => n.title).join("」、「") + "」",
       skipped.length && "因缺少前置结果已跳过「" + skipped.map(n => n.title).join("」、「") + "」"
     ].filter(Boolean).join("。");
     return {
@@ -260,9 +263,9 @@ export function resolveTurnFollowUp(input: ResolveTurnFollowUpInput): TurnFollow
       question: "本轮已结束，可以从已有进度继续。",
       nextSteps: [
         ...(!omitted.length ? [{ label: "继续未完成的步骤", kind: "continue" as const, hint: "先核对已有结果，避免重复执行",
-          prompt: "继续上轮未完成的工作。保留已完成部分，先核对实际结果和失败原因，在原授权范围内修复并验证。不要重复结果不明的写入、提交或发送，前置条件满足后再执行依赖它的步骤。" }] : []),
+          prompt: CONTINUE_WORKFLOW }] : []),
         { label: "汇总已有结果", kind: "explore", hint: "只读查看已完成、失败和跳过的步骤",
-          prompt: "只读汇总上一轮的已有结果和未完成项，说明哪些步骤缺少前置条件。不要重试操作或修改文件。" }
+          prompt: SUMMARIZE_WORKFLOW }
       ]
     };
   }

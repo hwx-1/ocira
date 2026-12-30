@@ -4,7 +4,8 @@ import { isReadOnlyTool } from "./receipts.js";
 import type { StreamObserver } from "./stream.js";
 
 /** Translate execution observations to desktop events. Keep timers out of model replay. */
-export function nodeReporter({ taskId, node, expert, broadcast }: AgentLoopInput): StreamObserver {
+export function nodeReporter({ taskId, node, expert, broadcast }:
+  Pick<AgentLoopInput, "taskId" | "node" | "broadcast"> & { expert: Pick<AgentLoopInput["expert"], "id"> }): StreamObserver {
   const emit = (fields: Record<string, unknown>) => broadcast({
     type: "dag.node_update", taskId, nodeId: node.id, expertId: expert.id,
     title: node.title, status: "running", ...fields
@@ -29,13 +30,19 @@ export function nodeReporter({ taskId, node, expert, broadcast }: AgentLoopInput
     thinking() { flush(); emit({ thinkingChunk: "正在推理…" }); },
     replace(removeChars, text) { flush(); emit({ textCorrection: { removeChars, text } }); },
     call(name, args, id) {
-      if (!isReadOnlyTool(name)) node.mayHaveSideEffects = true;
+      if (!isReadOnlyTool(name)) {
+        node.mayHaveSideEffects = true;
+        (node.pendingEffects ??= new Set()).add(id ?? "");
+      }
       flush();
       emit({ phase: describeToolCall(name, args), ...(id ? { toolCallId: id } : {}), timestamp: Date.now() });
     },
     result(toolCallId, receipt) {
       flush();
-      if (receipt) node.toolLedger?.push(receipt);
+      if (receipt) {
+        if (toolCallId) node.pendingEffects?.delete(toolCallId);
+        node.toolLedger?.push(receipt);
+      }
       if (toolCallId) emit({
         toolCallId, timestamp: Date.now(),
         toolStatus: receipt?.status === "ok" || receipt?.status === "pending" ? "completed" : "failed"

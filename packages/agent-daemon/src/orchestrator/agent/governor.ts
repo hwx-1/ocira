@@ -41,6 +41,7 @@ export interface GovernorThresholds {
 export type ExecutionStopReason =
   | "duplicate-loop"
   | "tool-select-churn"
+  | "blocked-tools"
   | "stalled-no-action"
   | "step-limit";
 
@@ -65,7 +66,7 @@ export type GovernorDecision =
   | { action: "continue" }
   | { action: "fallback"; plan: FallbackPlan }
   | { action: "nudge"; reason: "duplicate-loop" | "tool-select-churn" | "blocked-tools" | "stalled-exploration" | "final-action-warning"; message: string }
-  | { action: "stop"; reason: "duplicate-loop" | "tool-select-churn" | "stalled-no-action"; message: string };
+  | { action: "stop"; reason: Exclude<ExecutionStopReason, "step-limit">; message: string };
 
 interface ObservedCall {
   toolCallId: string;
@@ -237,6 +238,7 @@ export class AgentExecutionGovernor {
   private rejectedToolSteps = 0;
   private emptySearchSteps = 0;
   private consecutiveBlockedSteps = 0;
+  private deniedShellSteps = 0;
   private stepsSinceLastNudge = 0;
   private consecutiveSelectOnlySteps = 0;
   private consecutiveDuplicateSteps = 0;
@@ -276,6 +278,7 @@ export class AgentExecutionGovernor {
     this.rejectedToolSteps = 0;
     this.emptySearchSteps = 0;
     this.consecutiveBlockedSteps = 0;
+    this.deniedShellSteps = 0;
     this.stepsSinceLastNudge = 0;
     this.consecutiveSelectOnlySteps = 0;
     this.consecutiveDuplicateSteps = 0;
@@ -331,6 +334,7 @@ export class AgentExecutionGovernor {
     let sawDelegation = false;
     let sawAsk = false;
     let sawShell = false;
+    let deniedShell = false;
     let sawNovelDiscovery = false;
     let sawRejected = false;
     let sawFailed = false;
@@ -357,6 +361,7 @@ export class AgentExecutionGovernor {
         this.successfulDocuments++;
       }
       const rejected = isRejectedToolResult(rawResult);
+      if (rejected && normalized === "pty.execCommand") deniedShell = true;
       const failed = isFailedToolResult(rawResult);
       const emptySearch = isEmptySearchResult(call.toolName, rawResult);
       if (rejected) sawRejected = true;
@@ -388,6 +393,21 @@ export class AgentExecutionGovernor {
     if (sawRejected) this.rejectedToolSteps++;
     if (sawFailed) this.failedToolSteps++;
     if (sawEmptySearch) this.emptySearchSteps++;
+
+    // Changing argv cannot resolve a denied authorization. Apply this limit to
+    // verification and read-only tasks as well, independently of write progress.
+    if (!allUnproductive && !allSelect) this.deniedShellSteps = 0;
+    if (deniedShell && allUnproductive) {
+      this.deniedShellSteps++;
+      if (this.deniedShellSteps >= 4) return {
+        action: "stop", reason: "blocked-tools",
+        message: "终端操作已连续多次被拒绝。停止调用工具，说明权限阻塞、已核实结果和未完成的步骤，不得声称验证已通过。"
+      };
+      if (this.deniedShellSteps === 2) return {
+        action: "nudge", reason: "blocked-tools",
+        message: "终端执行连续被拒绝，请勿更换命令写法重复尝试。仅在已有权限内核对其他证据，无法继续时请明确汇报阻塞原因。"
+      };
+    }
 
     // 1. tools_select churn: selecting tools repeatedly without invoking any working tool.
     if (allSelect) {

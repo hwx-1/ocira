@@ -13,12 +13,13 @@ import type { WorkflowServices } from "./services.js";
 import type { WorkflowEdits } from "./revisions.js";
 import type { SuggestionSource } from "./suggestion.js";
 import type { planDag, PlanArguments } from "./planner.js";
+import type { ResumedWorkflow, WorkflowSnapshot } from "./resume.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
   status: DagNodeStatus;
   output?: string;
   deliverable?: string;
-  verification?: "command" | "static";
+  verification?: "command" | "static" | "operation";
   error?: string;
   connectionError?: ModelConnectionError;
   retryCount: number;
@@ -34,9 +35,16 @@ export interface RuntimeDagNode extends PlannedDagNode {
   autoSkipped?: boolean;
   clarification?: boolean;
   requestedUserInput?: boolean;
+  waitingForSetup?: boolean;
+  inspectOnly?: boolean;
   askedQuestionsText?: string;
   inputSections?: TaskInput["sections"];
   mayHaveSideEffects?: boolean;
+  /** Outstanding non-read tool calls. A disconnected stream can lose their receipts. */
+  pendingEffects?: Set<string>;
+  /** Bound from the current user request, not from prior tool output. */
+  requestedCommand?: string;
+  steered?: boolean;
   canWriteWorkspace?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: ToolLedgerEntry[];
@@ -80,6 +88,7 @@ export interface DagEngineHooks {
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;
   /** Same host-only continuation as the executing root. Never used for routing or authorisation. */
   getResumeContext?: (taskId: string, round: number) => string | undefined;
+  getPriorWorkflow?: (taskId: string, round: number, signal?: AbortSignal) => ResumedWorkflow | undefined;
   /** Local desktop origin checked by the host, independent of historical memory. */
   getProjectGuidance?: (taskId: string, round: number, cwd: string) => readonly ContextSource[];
   /** 可选：为多轮续跑提供结构化的历史 user/assistant 消息数组（对标 Codex 线程上下文） */
@@ -97,6 +106,9 @@ export interface DagEngineHooks {
     status: "completed" | "waiting_input" | "failed";
     /** 本轮唯一的用户可见最终答案（干净 Markdown，已剔除内部编排元信息） */
     assistantOutput: string;
+    /** Host-authored receipt only. Never a fallback to the executor's proposal. */
+    failureReport?: string;
+    workflow?: WorkflowSnapshot;
     followUp?: TurnFollowUp;
     sourceNodeId?: string;
     input?: TaskInput;
@@ -123,7 +135,7 @@ export interface DagEngineHooks {
     workspaceRoot: string;
     extraRoots: string[];
     abortSignal?: AbortSignal;
-  }) => Promise<{ workspaceRoot?: string; extraRoots?: string[]; promptPrefix?: string } | void>;
+  }) => Promise<{ workspaceRoot?: string; extraRoots?: string[]; promptPrefix?: string; contextOnly?: boolean } | void>;
 }
 
 export interface WorkflowInput {

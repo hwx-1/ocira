@@ -4,7 +4,9 @@ import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import { ModelConnectionError } from "../../model-pool/model-retry.js";
 import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import { assessNodeOutput, describeNodeOutputProblem } from "../output-guards.js";
-import { assessVerification, type ToolLedgerEntry } from "../dependency-handoff.js";
+import { assessVerification, extractVerificationMarker, type ToolLedgerEntry } from "../dependency-handoff.js";
+import { describeTerminalIssue, latestTerminals, operationProblems, requestedCommandSettled, sessionVersionResult } from "../operation-evidence.js";
+import { singleTerminalCommand } from "../../intent/terminal-request.js";
 import { buildNodeContext } from "./node-context.js";
 import { executeAgentLoop } from "../agent/execution.js";
 import type { DagEngineHooks, RuntimeDagNode, WorkflowHost } from "./contracts.js";
@@ -16,6 +18,7 @@ import type { PreparedWorkflow } from "./prepare.js";
 import { resolveDependency } from "./dependencies.js";
 import { captureInterviewQuestion } from "./questions.js";
 import { prepareNodeTools } from "./node-tools.js";
+import { requestLocalSetup } from "./outcome-report.js";
 
 export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkflow,
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
@@ -52,6 +55,13 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       ? host.hooks.getConversationMessages?.(taskId, round, promptWithContext)
       : undefined;
     node.canWriteWorkspace = controls.canWriteWorkspace;
+    const criteria = node.verificationKind === "operation" && !run.generated && nodeMap.size === 1
+      ? run.roundRecord?.rawPrompt ?? node.instruction : node.instruction;
+    const requestedCommand = node.requestedCommand ?? (node.verificationKind === "operation" && singleTerminalCommand(criteria));
+    const canPauseForSetup = run.roundRecord?.autoWorkflow && !run.coordinatedStep &&
+      !taskRecord?.groupId && !taskRecord?.botId && !taskRecord?.workerId && !taskRecord?.parentTaskId &&
+      !taskRecord?.untrustedEvent && !host.hooks.getRunContract?.(taskId) && !run.turn.analysis.constraints.questionOnly &&
+      !run.turn.analysis.constraints.diagnosisOnly && controls.available("user_ask");
     const execute: NonNullable<DagEngineHooks["runAgentLoop"]> = host.hooks.runAgentLoop ?? (input => executeAgentLoop(input, host.services.models));
     // All attempts share the original ceiling, including plugin hooks and verification retries.
     const runAttempt = (prompt: string, history?: typeof structuredHistory) => execute({
@@ -61,8 +71,14 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       get allowWrite() { return controls.cliWritable(); },
       readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
       systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: controls.getStepTools(),
+      checkPrerequisite: canPauseForSetup && node.verificationKind === "operation"
+        ? () => requestLocalSetup(node) : undefined,
+      shouldSummarizeReceipt: node.verificationKind === "operation" ? () => !node.steered && !run.edits?.hasChanges &&
+        (requestedCommand ? requestedCommandSettled(node.toolLedger ?? [], requestedCommand)
+          : sessionVersionResult(node.toolLedger ?? [], criteria) !== undefined) : undefined,
       getStepTools: controls.getStepTools,
       onSteering(updates) {
+        node.steered = true;
         if (run.edits) run.turn.policy.restrict(updates);
         controls.onSteering(updates);
       },
@@ -112,7 +128,25 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     }
 
     captureInterviewQuestion(node, continuedBody + finalText);
+    const marker = extractVerificationMarker(finalText);
+    const lastTerminal = latestTerminals(node.toolLedger).at(-1);
+    if (node.inspectOnly && !node.requestedUserInput && (marker !== "VERIFY_PASSED" ||
+        !node.toolLedger.some(entry => entry.evidence === "source-read" && entry.status === "ok"))) {
+      node.status = "failed";
+      node.error = "上轮操作结果不明，尚未核实，未重复执行";
+      reportFailure(node.error + "\n");
+      return;
+    }
+    if (canPauseForSetup && (node.verificationKind === "operation" || !node.isVerificationStep)) requestLocalSetup(node);
     if (!node.requestedUserInput) requireScopedDelivery(node.writePaths, node.toolLedger);
+    if (!node.requestedUserInput && !node.isVerificationStep && lastTerminal &&
+        (marker === "VERIFY_FAILED" || node.executionStop?.reason === "blocked-tools")) {
+      node.status = "failed";
+      node.output = fullOutput;
+      node.error = describeTerminalIssue(lastTerminal) ?? operationProblems.failed;
+      reportFailure(node.error + "\n");
+      return;
+    }
     if (node.isVerificationStep && !node.requestedUserInput) {
       // 收集直接上游节点在最后一次写入之后实际观测到的验证命令回执（不含已过时的写前检查）
       const upstreamChecks: ToolLedgerEntry[] = [];
@@ -130,22 +164,31 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           if (entry.evidence === "validation-command") upstreamChecks.push(entry);
         }
       }
-      let verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? [], { upstreamChecks });
-      // 当验证节点具备终端工具、却漏跑可识别验证命令或漏写独立标记时，在节点内自动补齐 1 次（对齐 Codex 闭环自愈）
+      const verification = { upstreamChecks, kind: node.verificationKind ?? "code" as const, requestedCommand: node.requestedCommand };
+      let verdict = assessVerification(finalText, criteria, node.toolLedger ?? [], verification);
+      // A model may answer from the previous round without calling any tool.
+      // Prompt once only when the host can prove no dispatch took place. Keep
+      // the same gated tool instance and never replay an observed operation.
+      const missingInvocation = node.verificationKind === "operation" && !!node.requestedCommand &&
+        !verdict.passed && verdict.reason === operationProblems.unknown && node.toolLedger.length === 0 &&
+        !node.inspectOnly && !node.steered && !run.edits?.hasChanges && !node.executionStop &&
+        !node.mayHaveSideEffects && !node.pendingEffects?.size;
       const canRetryVerification =
+        (missingInvocation || node.verificationKind !== "operation" && marker !== "VERIFY_FAILED") &&
         !verdict.passed &&
         !verdict.recoverableFailure &&
         node.toolEventsObservable === true &&
         controls.available("pty_execCommand") &&
         !(node.toolLedger ?? []).some((entry) => entry.workspaceWritePathDenied || entry.status === "rejected" || entry.executionBlocked);
       if (canRetryVerification) {
-        const retryHint = verdict.reason === "缺少独立的验证结果标记"
+        const retryHint = missingInvocation
+          ? "本轮还没有发起指定命令。历史记录不能证明本轮结果。请在当前权限内通过 pty_execCommand 单独核验本步指定的命令，按需请求审批，不得重做已完成的步骤或读取凭据。若无法执行，请说明原因。"
+          : verdict.reason === "缺少独立的验证结果标记"
           ? "验证命令回执已记录，但回复缺少独立的验证标记。请简短总结并在最后单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
           : "尚未观察到受识别的通过验证命令（如 pnpm typecheck、pnpm test、npx tsc --noEmit、vitest run 等；不要用 || true 或管道屏蔽退出码）。请直接调用 pty_execCommand 运行实际验证命令，并在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。";
         emitNodeStatus(host, taskId, node, `\n↪ [补充验证] ${verdict.reason}，正在本节点内补齐真实检查…\n`);
-        const retryResult = await runAttempt(
-          `${promptWithContext}\n\n【上一次回复摘录】\n${finalText.slice(-2000)}\n\n【补充验证要求】${retryHint}`
-        );
+        const previous = missingInvocation ? "" : `\n\n【上一次回复摘录】\n${finalText.slice(-2000)}`;
+        const retryResult = await runAttempt(`${promptWithContext}${previous}\n\n【补充验证要求】${retryHint}`);
         throwIfAborted(abortSignal);
         const retryAssessment = assessNodeOutput(retryResult.finalText, { finishReason: retryResult.finishReason ?? "interrupted" });
         if (retryAssessment.ok) {
@@ -155,7 +198,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           finishReason = retryResult.finishReason;
           node.executionStop = retryResult.executionStop ?? node.executionStop;
           node.executionTelemetry = retryResult.executionTelemetry ?? node.executionTelemetry;
-          verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? [], { upstreamChecks });
+          verdict = assessVerification(finalText, criteria, node.toolLedger ?? [], verification);
         }
       }
       if (!verdict.passed && !node.requestedUserInput) {

@@ -5,6 +5,7 @@ import { daemonDb } from "../../db/sqlite.js";
 import { MultiExpertDagOrchestrator, type TaskModelSelection } from "../../orchestrator/dag-engine.js";
 import { pendingAttemptId } from "../../system/task-settlement.js";
 import { recordNodeProgress } from "../../system/task-checkpoint.js";
+import { recordWorkflow } from "../../system/workflow-checkpoint.js";
 import { declinesDocuments } from "../../documents/document-intent.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
 import { createCoreHarness } from "../../plugin-kernel/defaults.js";
@@ -100,16 +101,20 @@ export class DagScheduler {
       },
       fileAccess: (id, signal) => this.tasks.approvals.fileAccess(daemonDb.getTask(id), signal),
       deferFinalAnswer: true,
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, followUp, sourceNodeId, toolSummary, input, signal, executionStop, executionTelemetry }) => {
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, failureReport, workflow, followUp, sourceNodeId, toolSummary, input, signal, executionStop, executionTelemetry }) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
         active.reported = status;
+        if (workflow && active.localWorkspace && active.guidanceOwner) {
+          recordWorkflow(taskId, round, { owner: active.guidanceOwner, attemptId: active.attemptId }, workflow);
+        }
         active.executionStop = executionStop;
         active.executionTelemetry = executionTelemetry;
         if (status === "waiting_input" && input?.round === round) active.input = input;
         if (assistantOutput.trim() || toolSummary?.trim() || followUp) {
           active.transcript = {
             content: assistantOutput.trim(),
+            ...(status === "failed" && failureReport && { failureReport }),
             ...(followUp && (status === "completed" || status === "failed") ? { followUp, followUpStatus: status } : {}),
             sourceNodeId,
             publish: true,

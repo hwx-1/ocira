@@ -258,6 +258,7 @@ const HANDLED_TYPES = new Set([
   "job.started",
   "job.finished",
   "task.final_answer",
+  "task.round_settled",
   "task.finished",
   "task.follow_up",
   "task.round_recalled",
@@ -501,13 +502,18 @@ function applyEvent(
     return;
   }
 
-  if (type === "task.finished") {
+  if (type === "task.finished" || type === "task.round_settled") {
     const status = readString(event.status) || "finished";
     const error = readOptionalNonEmptyString(event.error);
     const receiptSummary = readOptionalNonEmptyString(event.receiptSummary);
     const round = readRound(event.round) ?? latestRound(state.items) ?? 1;
     const terminalAnswer = readString(event.finalAnswer).trim();
-    if (terminalAnswer && !state.finalAnswers?.[round]) {
+    // A host failure report replaces earlier model text. A failed delivery
+    // without a report cannot retain an unconfirmed completion claim.
+    const report = status === "failed" && event.finalAnswerKind === "failure_report";
+    if (status === "failed" && !report && (error || event.files) || report && !terminalAnswer) {
+      if (state.finalAnswers) delete state.finalAnswers[round];
+    } else if (terminalAnswer && (report || !state.finalAnswers?.[round])) {
       state.finalAnswers = {
         ...(state.finalAnswers ?? {}),
         [round]: { round, text: terminalAnswer, status }
@@ -527,6 +533,7 @@ function applyEvent(
     } else {
       state.items.push({ kind: "finished", key, status, error, ...(receiptSummary && { receiptSummary }), seq });
     }
+    if (type === "task.round_settled") return;
     state.finished = status;
     // 任务已到终局时不可能再处理人工决策；即使旧宿主漏发 expired，也不能保留可点击的“待批准”。
     expirePendingDecisions(state, "task-finished");

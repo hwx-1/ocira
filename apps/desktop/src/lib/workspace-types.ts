@@ -1029,7 +1029,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     }
     case "task.round_settled": {
       const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
-      next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, turnEndStatus(ev.status), ev.finalAnswer, attemptId);
+      next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, turnEndStatus(ev.status), ev, attemptId);
       const followUp = parseTurnFollowUp(ev.followUp);
       if (followUp) next.roundFollowUps = { ...next.roundFollowUps, [round]: followUp };
       next.activeAttemptId = undefined;
@@ -1138,16 +1138,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const checkpoint = ev.checkpoint && typeof ev.checkpoint === "object" ? ev.checkpoint as Record<string, unknown> : undefined;
       const parsedFiles = FileDeliverySchema.safeParse(ev.files ?? checkpoint?.files);
       const files = parsedFiles.success ? parsedFiles.data : undefined;
-      // A host error supersedes a model's proposed answer for the same attempt.
-      // Older engines also repeated the error in finalAnswer.
-      if (status === "failed" && (files || ev.error) || files?.outcome === "uncertain") {
-        if (next.finalAnswers?.[round]) {
-          next.finalAnswers = { ...next.finalAnswers };
-          delete next.finalAnswers[round];
-        }
-      } else {
-        next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, status, ev.finalAnswer, attemptId);
-      }
+      next.finalAnswers = settleRoundAnswer(next.finalAnswers, round, status, ev, attemptId, files);
       const terminalFollowUp = parseTurnFollowUp(ev.followUp);
       if (terminalFollowUp && (status === "completed" || status === "failed")) {
         next.roundFollowUps = { ...next.roundFollowUps, [round]: terminalFollowUp };

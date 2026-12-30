@@ -32,8 +32,11 @@
 | 暂停和恢复 | `orchestrator/workflow/control.ts` 管理版本号和暂停状态。全部执行者停下后，`transport/tasks/task-lifecycle.ts` 归还并发名额与防休眠引用，恢复时重新排队。 |
 | 处理失败 | `scheduler.ts` 继续运行独立分支。建议只返回待审阅的文字。重试沿用原步骤和写入范围，旧凭据仅用于追溯。结束重试会跳过依赖未满足的步骤。 |
 | 回放和切换轮次 | 桌面 `apps/desktop/src/lib/workflow-state.ts` 按同一规则处理实时事件和 SQLite 回放。历史轮次只读，已落库的执行标识不能授权新的操作。 |
+| 验收操作 | `verificationKind` 区分命令操作和代码检查。`orchestrator/operation-evidence.ts` 核对目标、退出码和后台任务终态。命令回执不能代替测试。配置变更与新会话验收分开调度。 |
+| 失败和认证 | `orchestrator/workflow/outcome-report.ts` 使用引擎回执生成进展与阻塞说明。失败仍以失败状态结算。需要本机认证时等待用户选择继续核验或只汇总。 |
+| 跨轮继续 | `system/workflow-checkpoint.ts` 记录步骤引用和摘要，校验会话归属、工作区、轮次及原始步骤。`orchestrator/workflow/resume.ts` 只调度未完成的步骤，结果不明的操作先只读核对。旧批准和验证证据不会转入新轮次。 |
 
-用 `src/transport/task-workflow-stdio.test.ts` 验证从本机 RPC 到模型适配、调度和事件回放的完整路径。测试在临时目录启动引擎，模型响应由本地 HTTP 服务提供。设置 `OCIRA_TEST_SIDECAR` 可以复测打包后的引擎。
+用 `src/transport/task-workflow-stdio.test.ts` 和 `src/transport/workflow-recovery-stdio.test.ts` 验证从本机 RPC 到模型适配、调度、跨轮恢复和事件回放的完整路径。测试在临时目录启动引擎，模型响应由本地 HTTP 服务提供。设置 `OCIRA_TEST_SIDECAR` 可以复测打包后的引擎。
 
 ## 群聊总控
 

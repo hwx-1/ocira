@@ -14,6 +14,8 @@ import type { TaskModelSelection } from "../agent/contracts.js";
 import type { DagEngineHooks } from "./contracts.js";
 import type { WorkflowServices } from "./services.js";
 import { describeRoots, GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
+import { freshSessionCondition, operationVerification, singleTerminalCommand } from "../../intent/terminal-request.js";
+import { isValidationCommand } from "../dependency-handoff.js";
 
 export async function planDag(
   host: { services: WorkflowServices; hooks: DagEngineHooks },
@@ -91,8 +93,24 @@ export async function planDag(
     const expertId = forcedExpertId ?? (match && match.score > 0 ? match.expert.id : DEFAULT_GENERAL_EXPERT_ID);
     const title = simplifyTaskTitle(roundRecord?.rawPrompt ?? (round === 1 ? taskRecord?.prompt : "") ?? "", 36)
       || (intent === "edit" ? "完成修改并验证" : "分析任务要求");
+    const command = routing.autoWorkflow && !routing.groupId && !routing.workerId && !routing.parentTaskId &&
+      !routing.untrustedEvent && !forcedExpertId && intent === "default" && !analysis.constraints.noTools &&
+      !analysis.constraints.noTerminal && singleTerminalCommand(rawPrompt);
+    const code = !!command && isValidationCommand(command);
+    const operation = !!command && !code && operationVerification(rawPrompt, "operation");
+    const condition = operation && freshSessionCondition(rawPrompt);
+    if (condition) {
+      return { goalSummary: title, nodes: [
+        { id: "step_1", title: "执行请求的设置", expertId, instruction: "执行 " + command,
+          dependsOn: [], isVerificationStep: true, verificationKind: "operation" },
+        { id: "step_2", title: "核对新会话中的实际结果", expertId, dependsOn: ["step_1"],
+          instruction: "在新会话中只读核验以下预期，用当前默认 shell 新开交互会话直接查询实际值。只需核验一次，不重复设置或追加无关检查。" + condition,
+          isVerificationStep: true, verificationKind: "operation" }
+      ] };
+    }
     return { goalSummary: title, nodes: [
-      { id: "step_1", title, expertId, instruction: userPrompt, dependsOn: [], isVerificationStep: false }
+      { id: "step_1", title, expertId, instruction: userPrompt, dependsOn: [], isVerificationStep: code || operation,
+        ...(operation && { verificationKind: "operation" as const }), ...(code && { verificationKind: "code" as const }) }
     ] };
   };
   if (decision.strategy !== "structured_dag") return direct();
@@ -147,10 +165,10 @@ expertId 必须匹配目录。写代码需要 code 能力，运行命令需要 t
   const textOnly = routing.autoWorkflow && analysis.constraints.noTools && intent === "default"
     && !analysis.deliverables.workspaceWrite && !routing.requirePlanApproval && !routing.untrustedEvent && !routing.groupId;
   const steps = routing.autoWorkflow ? [
-    "为桌面执行视图生成可直接调度的工作流。按本次任务的实际交付顺序拆成 2–6 个可核验步骤（最多 8 个）。只有确实不可再分的单次操作才用 1 步。",
+    "为桌面执行视图生成可直接调度的工作流。单一目标优先用 1 步，完成操作并在同一步核对结果。仅有独立交付物或确需分阶段时拆为多步（最多 8 个）。",
     "每步用简短的动词和具体对象命名。instruction 写清本步要做的动作、输入、范围、交给下游的结果和完成条件。禁止用笼统的整轮标题、虚构路径、工具或执行结果。",
     "dependsOn 只填写缺少其结果就无法安全执行的直接前置步骤，不要仅因展示顺序添加依赖。独立分支并行，最后合并成一个交付节点，汇总各分支的实际结果。不得将同一次有副作用的操作分给多步。",
-    "仅查阅项目文件的步骤明确写只读并填 writePaths: []。调用 MCP、浏览器或终端的步骤省略 writePaths。验证节点仅用于实际运行代码检查或明确的静态审计，标记 isVerificationStep: true。",
+    "仅查阅项目文件的步骤明确写只读并填 writePaths: []。调用 MCP、浏览器或终端的步骤省略 writePaths。独立验收才标记 isVerificationStep: true。代码测试、构建和静态审计标 verificationKind: code，命令执行或环境验收标 operation。禁止要求重复安装、写入或发送来证明上一步完成。",
     "内容核对、计算、写报告和汇总交付的 isVerificationStep 一律为 false。指令描述操作和验收标准，不能提前写出计算结果或代替执行者完成报告。",
     ...(textOnly ? ["本轮用户禁止调用任何工具。每个节点仅处理已提供的文本，省略 writePaths，isVerificationStep 必须为 false。"] : [])
   ] : [
@@ -158,7 +176,7 @@ expertId 必须匹配目录。写代码需要 code 能力，运行命令需要 t
     "相互独立的节点可并行。多分支集成验收或独立复核可设 isVerificationStep: true。问答、文档或调研不追加代码验证步骤。",
     "每个节点的 instruction 自包含，写清交付物、范围与验收标准。"
   ];
-  plannerSystem = [plannerSystem, ...steps, plannerDirectives].join("\n");
+  plannerSystem = [plannerSystem, ...steps, "缺少外部前提时交付已有诊断，等待用户在本机处理。不得将汇总放在必须安装或修复成功才能运行的步骤之后。", plannerDirectives].join("\n");
 
   const generate = () => host.services.models.generateStructuredWithFallback({
     traceId: taskId,

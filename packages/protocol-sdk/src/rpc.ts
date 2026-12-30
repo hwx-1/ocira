@@ -919,6 +919,8 @@ export type DaemonEvent = (
       attemptId: string;
       status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
       finalAnswer?: string;
+      /** Host-authored partial progress. Never set on a model proposal. */
+      finalAnswerKind?: "failure_report";
       followUp?: TurnFollowUp;
       error?: string;
     }
@@ -948,6 +950,8 @@ export type DaemonEvent = (
        * 干净 Markdown，不含内部编排元信息；多节点场景下只有一份答案，不是节点输出拼接。
        */
       finalAnswer?: string;
+      /** Host-authored partial progress that can accompany a failed receipt. */
+      finalAnswerKind?: "failure_report";
       /** 本阶段完成摘要与上下文相关的下一步问题/行动提示（可随历史事件回放）。 */
       followUp?: TurnFollowUp;
       input?: TaskInput;

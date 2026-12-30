@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import type { TaskCheckpoint, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import { isDecisionReply } from "../orchestrator/prompt-intent.js";
+import { resumeSelection, type WorkflowSnapshot } from "../orchestrator/workflow/resume.js";
 import { gitResumeNotice, sampleTaskGit, type GitSnapshot } from "./task-git-checkpoint.js";
 import { checkForTask } from "./github-check.js";
 
 interface Step {
   status: string;
-  verification?: "command" | "static";
+  verification?: "command" | "static" | "operation";
   requestedUserInput?: boolean;
   mayHaveSideEffects?: boolean;
 }
@@ -22,7 +23,7 @@ function scope(task: TaskRow) {
 /** Local-only, opaque references; never duplicate transcript text or command arguments.
  * Revalidate each referenced attempt against the editable checkpoint before use. */
 type Ref = { round: number; attemptId: string };
-type Continuity = { owner: string; goal: Ref; checked?: Ref; uncertain?: Ref; git?: GitSnapshot };
+type Continuity = { owner: string; goal: Ref; checked?: Ref; uncertain?: Ref; git?: GitSnapshot; workflow?: WorkflowSnapshot };
 function ref(point: TaskCheckpoint): Ref { return { round: point.round, attemptId: point.attemptId }; }
 
 function continuity(point: TaskCheckpoint, owner: string): Continuity | undefined {
@@ -42,7 +43,8 @@ function nextContinuity(task: TaskRow, round: number, attemptId: string, owner?:
   if (!current?.rawPrompt || current.expertId || current.disableDocumentOutput) return;
   const prior = round > 1 ? readCheckpoint(task.id, round - 1) : undefined;
   const previous = prior && prior.status !== "running" && prior.status !== "queued" ? continuity(prior, owner) : undefined;
-  const goal = previous && prior?.status !== "cancelled" && isDecisionReply(current.rawPrompt)
+  const continuation = prior && previous?.workflow && resumeSelection(current.rawPrompt, prior.status);
+  const goal = previous && prior?.status !== "cancelled" && (continuation || isDecisionReply(current.rawPrompt))
     ? previous.goal : { round, attemptId };
   if (!previous || !prior) return { owner, goal };
   return { owner, goal,

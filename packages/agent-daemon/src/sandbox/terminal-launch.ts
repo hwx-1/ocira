@@ -38,13 +38,26 @@ const nativeBackends = {
   seatbelt: wrapWithSeatbelt, windows: wrapWithWindowsSandbox, childEnv: buildChildEnv
 };
 
+function configuredShell(platform: NodeJS.Platform) {
+  return process.env.SHELL?.trim() || (platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+}
+
+/** Expose only known shell names. Never inject a user-supplied path into a prompt. */
+export function terminalSessionHint() {
+  if (process.platform !== "darwin") return "";
+  const shell = configuredShell(process.platform).split("/").at(-1);
+  return shell === "zsh" || shell === "bash"
+    ? `本机工具使用 ${shell} -lc。核验新交互终端时使用相同的 ${shell} -lic 运行一条只读查询，勿切换到其他 shell。`
+    : "";
+}
+
 /** Only this function translates the selected policy into executable arguments. */
 export function prepareTerminalLaunch(
   isolation: TerminalIsolation, profile: TerminalProfile, workspaceRoot: string, extraRoots: string[],
   command: string, requireConfinement = false, backends = nativeBackends, proxy?: TerminalProxy
 ): TerminalLaunch {
   if (isolation === "unavailable") throw new Error(terminalIsolationUnavailableMessage(profile, backends.platform));
-  const shell = process.env.SHELL?.trim() || (backends.platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+  const shell = configuredShell(backends.platform);
   if (profile.mode === "full-access") {
     if (isolation !== "unrestricted" || requireConfinement) throw new Error(TERMINAL_ISOLATION_UNAVAILABLE);
     const windows = backends.platform === "win32";

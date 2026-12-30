@@ -29,7 +29,10 @@ export const PlannedDagNodeSchema = z.object({
     z.array(z.string().min(1).max(512)).max(16).optional()
   ).describe("仅并行写入拆分子任务时填写主项目内相对文件或目录。单步任务、需要运行终端命令的节点以及 isVerificationStep=true 的验证节点必须省略此字段。空数组表示只读，会禁用编辑和终端。"),
   dependsOn: z.array(z.string()).default([]).describe("前置依赖的节点ID列表，无依赖则为空数组实现并行"),
-  isVerificationStep: z.boolean().default(false).describe("是否为运行测试/编译/审计的验证节点")
+  isVerificationStep: z.boolean().default(false).describe("是否需要独立的验收证据"),
+  verificationKind: z.preprocess(value => value === null ? undefined : value,
+    z.enum(["code", "operation"]).optional()
+  ).describe("仅独立验收节点填写。代码测试、构建或静态审计为 code，环境、安装、命令结果核验为 operation")
 });
 
 export const DagExecutionPlanSchema = z.object({

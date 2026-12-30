@@ -47,8 +47,12 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
     tools: input.getStepTools ?? (() => input.tools),
     allowWrite: () => input.allowWrite,
     expectation: input.expectation,
+    shouldSummarizeReceipt: input.shouldSummarizeReceipt,
     fallback: input.fallback,
-    question: () => node.requestedUserInput ? node.askedQuestionsText : undefined,
+    question: () => {
+      input.checkPrerequisite?.();
+      return node.requestedUserInput ? node.askedQuestionsText : undefined;
+    },
     // Also cover a change that arrived during the last, text-only response.
     followUp: input.revision && {
       kind: "revise",
@@ -72,7 +76,9 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
         decision.action === "fallback"
           ? decision.plan.progressNotice
           : decision.action === "stop"
-            ? decision.reason === "stalled-no-action"
+            ? decision.reason === "blocked-tools"
+              ? "\n🛑 [执行受阻] 终端执行多次被拒绝，正在汇总权限阻塞和已有结果。\n"
+              : decision.reason === "stalled-no-action"
               ? "\n🛑 [执行熔断] 探索步数已达上限且尚未开始写入修改，正在收敛并汇总阻塞原因...\n"
               : "\n🛑 [执行熔断] 检测到持续空转或重复调用，正在收敛并汇总当前结果...\n"
             : decision.reason === "blocked-tools"

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkMetroSources, sharedPrefix } from "./metro-sources.mjs";
+import { checkMetroSources, iosAdditionalRoutes, iosGroupRoutes, isLocalRoute, sharedPrefix } from "./metro-sources.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = path => readFileSync(path, "utf8");
@@ -18,6 +18,10 @@ const layouts = routes.filter(file => file.endsWith("/_layout.tsx"));
 const doc = read(join(root, "docs/mobile-parity.md"));
 const documented = [...doc.matchAll(/^\| [A-Z]\d\d \| `(app\/[^\x60]+)` \|/gm)].map(match => match[1]);
 assert.deepEqual(documented.sort(), routes, "Update the route matrix for the shared app");
+const iosRoutes = [...routes, ...iosAdditionalRoutes].sort();
+for (const path of [...iosGroupRoutes, ...iosAdditionalRoutes]) {
+  assert(doc.includes("`apps/ios/" + path + "`"), "Document iOS route " + path);
+}
 
 const platforms = ["ios", "android"];
 for (const platform of platforms) {
@@ -26,17 +30,21 @@ for (const platform of platforms) {
   assert.deepEqual(config.platforms, [platform]);
   assert(config[platform] && !config[platform === "ios" ? "android" : "ios"]);
   assert.equal(json(join(app, "package.json")).main, "expo-router/entry");
-  assert.deepEqual(sources(app, "app"), routes, platform + ": route mismatch");
-  for (const route of routes) {
+  const expected = platform === "ios" ? iosRoutes : routes;
+  assert.deepEqual(sources(app, "app"), expected, platform + ": route mismatch");
+  for (const route of expected) {
     const entry = read(join(app, route));
-    assert(entry.includes('"@shared/' + route.slice(0, -4) + '"'), platform + ": wrong screen " + route);
+    if (isLocalRoute(platform, route)) {
+      assert.match(entry, /export default function\s+\w+\s*\(/, platform + ": missing local screen " + route);
+      assert(!entry.includes("@shared/app/"), platform + ": unexpected shared route " + route);
+    } else assert(entry.includes('"@shared/' + route.slice(0, -4) + '"'), platform + ": wrong screen " + route);
   }
 }
 const entry = ["main.tsx", "router.tsx"].map(file => read(join(web, "src", file))).join("\n");
 const linked = [...entry.matchAll(/^import\s+\w+\s+from\s+["']@shared\/(app\/[^"']+)["']/gm)]
   .map(match => match[1] + ".tsx");
 assert.deepEqual(linked.sort(), routes, "Harmony must import all and only the shared routes");
-console.log(`Routes: ${routes.length - layouts.length} screens, ${layouts.length} layouts on iOS, Android and Harmony.`);
+console.log(`Routes: ${routes.length - layouts.length} common screens, ${layouts.length} layouts, ${iosAdditionalRoutes.length} additional iOS screens.`);
 
 const dir = process.argv[2];
 if (!dir) {
@@ -59,7 +67,8 @@ if (!dir) {
   }
   for (const [platform, map] of maps) {
     const local = sources(join(root, "apps", platform), "src");
-    checkMetroSources(root, platform, new Set([...inventory, ...local, "src/notifications/expo-push.ts"]), map);
+    const extras = platform === "ios" ? iosAdditionalRoutes : [];
+    checkMetroSources(root, platform, new Set([...inventory, ...extras, ...local, "src/notifications/expo-push.ts"]), map);
     console.log(platform + ": checked route entries, " + local.length + " platform modules and shared sources.");
   }
 

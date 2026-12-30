@@ -243,7 +243,7 @@ export class TaskCommands {
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
           prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode,
-          autoWorkflow,
+          autoWorkflow: input ? stdio && !remote && previous?.autoWorkflow : autoWorkflow,
           sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
           expertId, attachmentIds, modelChoice, modelSelection,
           desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,

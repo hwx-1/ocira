@@ -8,6 +8,8 @@ import { composeFinalAnswer } from "../final-answer.js";
 import { resolveTurnFollowUp } from "../turn-follow-up.js";
 import type { ExecutionStopSummary, ExecutionTelemetry } from "../agent/governor.js";
 import { checkDelivery } from "./delivery.js";
+import { failureReport } from "./outcome-report.js";
+import { workflowSnapshot } from "./resume.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import { throwIfAborted } from "./failure-policy.js";
 import { emitFinalAnswer, emitNodeStatus } from "./events.js";
@@ -123,7 +125,7 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
         !checkRetried &&
         host.hooks.verifyWorkspaceChecks &&
         !run.edits?.hasChanges &&
-        !run.turn.policy.limits.noTerminal &&
+        !run.turn.policy.limits.noTerminal && !run.turn.policy.limits.noTools &&
         Boolean(run.allSystemTools["pty.execCommand"])
       ) {
         const checks = await host.hooks.verifyWorkspaceChecks(taskId, abortSignal);
@@ -199,17 +201,22 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   const outcome = await resolveOutcome(host, run, retryDelivery);
   const { taskId, round, abortSignal, delegationAttemptId, nid } = run;
   const nodes = [...run.nodeMap.values()];
-  const answer = composeFinalAnswer(nodes);
+  const answer = composeFinalAnswer(outcome.status === "waiting_input" ? nodes.filter(n => n.requestedUserInput) : nodes);
   let assistantOutput = answer.finalAnswer;
   if (outcome.status === "failed") {
     // A failed evidence check must not publish the model's unsupported success claim.
-    assistantOutput = outcome.origin ? assistantOutput || outcome.origin.error || "本轮执行未完成" : outcome.error.message;
+    assistantOutput = outcome.origin ? failureReport(nodes, outcome.origin) : outcome.error.message;
+    delete answer.sourceNodeId;
   } else if (outcome.status === "completed" && !run.turn.policy.limits.noWrite) {
     const notice = await host.hooks.finalizeDocuments?.(taskId, assistantOutput, abortSignal);
     if (notice) assistantOutput = [assistantOutput, notice].filter(Boolean).join("\n\n");
   }
   const taskRecord = host.services.tasks.getTask(taskId);
   const interactiveTask = !run.coordinatedStep && !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId;
+  const workflow = interactiveTask && outcome.status !== "completed" && run.roundRecord?.autoWorkflow &&
+    !taskRecord?.requirePlanApproval && !run.edits?.hasChanges && !run.resumed?.reportOnly &&
+    (run.generated || nodes.some(n => n.verificationKind === "operation"))
+    ? workflowSnapshot(nodes, run.resumed?.previousRound) : undefined;
   const followUp = interactiveTask
     ? resolveTurnFollowUp({
         status: outcome.status,
@@ -217,6 +224,7 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
         sourceNodeId: answer.sourceNodeId,
         finalAnswer: assistantOutput,
         generatedWorkflow: run.generated && run.roundRecord?.autoWorkflow === true,
+        resumableWorkflow: !!workflow,
         intent: run.turn.intent
       })
     : undefined;
@@ -224,6 +232,8 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   const { executionStop, executionTelemetry } = aggregateTelemetry(nodes);
   host.hooks.onTurnCompleted?.({
     taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, followUp, sourceNodeId: answer.sourceNodeId,
+    ...(outcome.status === "failed" && interactiveTask && { failureReport: assistantOutput }),
+    ...(workflow && { workflow }),
     input: outcome.status === "waiting_input" ? outcome.input : undefined,
     toolSummary: summarizeToolLedger(nodes.flatMap(n => [...n.previousLedger ?? [], ...n.toolLedger ?? []])),
     ...(executionStop ? { executionStop } : {}),

@@ -6,6 +6,59 @@ import { expect, it, vi } from "vitest";
 import { MultiExpertDagOrchestrator, type DagEngineHooks } from "../dag-engine.js";
 import { engineSettings } from "../../system/settings.js";
 import type { WorkflowServices } from "./services.js";
+import { singleInvocation } from "./node-tools.js";
+import { assessVerification, classifyToolReceipt } from "../dependency-handoff.js";
+import { interactiveRetry, requestedCommandSettled } from "../operation-evidence.js";
+
+it("reserves a requested action before approval and keeps duplicate refusals out of its evidence", async () => {
+  const invoke = vi.fn(async (_args: { command: string }) => ({ output: "done", exitCode: 0 }));
+  const terminal = singleInvocation(tool({ parameters: z.object({ command: z.string() }), execute: invoke }), "./apply");
+  const call = (command: string) => terminal.execute!({ command }, { toolCallId: "t", messages: [] });
+  expect(await call("./apply; echo $?")).toMatchObject({ code: "COMMAND_SCOPE" });
+  expect(await call("./apply || true")).toMatchObject({ code: "COMMAND_SCOPE" });
+  expect(invoke).not.toHaveBeenCalled();
+  const [first, second] = await Promise.all([call("./apply"), call("./apply")]);
+  expect(invoke).toHaveBeenCalledOnce();
+  expect(second).toMatchObject({ code: "ALREADY_DISPATCHED" });
+  const receipts = [first, second].map(result => classifyToolReceipt("pty_execCommand", "./apply", result));
+  expect(assessVerification("[VERIFY_PASSED]", "执行 ./apply", receipts, { kind: "operation" }).passed).toBe(true);
+});
+
+it("allows an initialized shell to resolve an unavailable command without replaying a rejected execution", async () => {
+  const invoke = vi.fn().mockResolvedValueOnce({ exitCode: 127, output: "zsh: command not found: tool" })
+    .mockResolvedValueOnce({ exitCode: -1, status: "rejected" });
+  const terminal = singleInvocation(tool({ parameters: z.object({ command: z.string() }), execute: invoke }), "tool setup");
+  const call = (command: string) => terminal.execute!({ command }, { toolCallId: "t", messages: [] });
+  const first = await call("tool setup");
+  expect(first).toMatchObject({ exitCode: 127, shellRetry: true, retryCommand: "zsh -lic 'tool setup'" });
+  const receipts = [classifyToolReceipt("pty_execCommand", "tool setup", first)];
+  expect(requestedCommandSettled(receipts, "tool setup")).toBe(false);
+  expect(await call("tool setup")).toMatchObject({ code: "COMMAND_SCOPE" });
+  expect(await call("source other && tool setup")).toMatchObject({ code: "COMMAND_SCOPE" });
+  const wrapper = "zsh -lic 'tool setup'";
+  const rejected = await call(wrapper);
+  expect(rejected).toMatchObject({ status: "rejected" });
+  receipts.push(classifyToolReceipt("pty_execCommand", wrapper, rejected));
+  expect(requestedCommandSettled(receipts, "tool setup")).toBe(true);
+  expect(await call("tool setup")).toMatchObject({ code: "ALREADY_DISPATCHED" });
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("distinguishes a missing requested executable from a script that already ran and failed internally", async () => {
+  const retry = (output: string, cmd = "tool setup") => interactiveRetry(cmd, { output, exitCode: 127 });
+  expect(retry("zsh:1: command not found: tool\r\n")).toBe("zsh -lic 'tool setup'");
+  expect(retry("/bin/bash: line 1: tool: command not found")).toBe("bash -lic 'tool setup'");
+  expect(retry("zsh:1: command not found: dependency")).toBeUndefined();
+  expect(retry("changed files\nzsh:1: command not found: tool")).toBeUndefined();
+  expect(retry("zsh:1: command not found: tool", "tool setup; echo ok")).toBeUndefined();
+  const invoke = vi.fn().mockResolvedValue({ exitCode: 127, output: "zsh:1: command not found: dependency" });
+  const terminal = singleInvocation(tool({ parameters: z.object({ command: z.string() }), execute: invoke }), "tool setup");
+  const call = (command: string) => terminal.execute!({ command }, { toolCallId: "t", messages: [] });
+  const failed = await call("tool setup");
+  expect(requestedCommandSettled([classifyToolReceipt("pty_execCommand", "tool setup", failed)], "tool setup")).toBe(true);
+  expect(await call("zsh -lic 'tool setup'")).toMatchObject({ code: "ALREADY_DISPATCHED" });
+  expect(invoke).toHaveBeenCalledOnce();
+});
 
 function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
   clarify?: boolean; verify?: boolean; coordinatedStep?: boolean; resolveTools?: WorkflowServices["resolveTools"];

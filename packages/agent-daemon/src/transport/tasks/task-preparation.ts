@@ -15,6 +15,7 @@ import { checkpointTaskGit } from "../../system/task-checkpoint.js";
 import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
 import { buildAttachmentContext, createDocumentOutput } from "../../documents/document-tools.js";
 import { analyzeTurnIntent } from "../../intent/index.js";
+import { reportRequested, resumeSelection } from "../../orchestrator/workflow/resume.js";
 import { taskSandbox } from "../../context/task-sandbox.js";
 import { prepareTaskExecution } from "../../system/execution-preparation.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
@@ -41,7 +42,7 @@ interface TaskExecution {
 export class TaskPreparation {
   constructor(
     private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady">,
-    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals" | "tools">
+    private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals" | "tools" | "context">
   ) {}
 
   /** Resolve scope and workspace after plan review, before any project hook runs. */
@@ -52,6 +53,8 @@ export class TaskPreparation {
     }
     const task = daemonDb.getTask(taskId);
     if (!task) return;
+    const active = this.tasks.state.activeTasks.get(taskId);
+    if (active?.contextOnly && active.controller.signal === abortSignal) return { contextOnly: true };
     if (task.groupId && task.botId && !task.untrustedEvent && !groupWorkerScope(task)) {
       throw new Error("审批期间群聊成员或工作区已变化，已停止执行。");
     }
@@ -116,7 +119,14 @@ export class TaskPreparation {
         disableDocumentOutput: execution?.disableDocumentOutput
       }
     }) : undefined;
-    const plan = turnAnalysis?.deliverables.documentPlan;
+    // Resolve a read-only report *before* project setup. Hooks can change
+    // files, and preparing a worktree also opts it into automatic commit.
+    const ordinary = taskRecord && !taskRecord.groupId && !taskRecord.workerId && !taskRecord.botId &&
+      !taskRecord.parentTaskId && !taskRecord.untrustedEvent && !request && !expertId && !attachmentIds.length;
+    entry.contextOnly = !!ordinary && !!(turnAnalysis?.constraints.noTools && turnAnalysis.constraints.diagnosisOnly ||
+      reportRequested(rawPrompt) || round > 1 && resumeSelection(rawPrompt, "failed") &&
+      this.tasks.context.getPriorWorkflow(taskId, round, controller.signal)?.reportOnly);
+    const plan = !entry.contextOnly && turnAnalysis?.deliverables.documentPlan;
     if (plan) {
       const documents = createDocumentOutput(plan, (artifact) => {
         daemonDb.linkTaskArtifact(taskId, round, artifact.id);
@@ -195,7 +205,7 @@ export class TaskPreparation {
     });
 
     controller.signal.throwIfAborted();
-    if (taskRecord?.isolation === "worktree" && !taskRecord.worktreePath && !deferPreparation) {
+    if (!entry.contextOnly && taskRecord?.isolation === "worktree" && !taskRecord.worktreePath && !deferPreparation) {
       executionRoot = this.tasks.worktrees.materializeTaskWorktree(taskRecord).worktreePath;
     }
     if (modelSelection?.source === "official") await modelPool.syncOfficialModels();
@@ -206,7 +216,7 @@ export class TaskPreparation {
         modelId: modelSelection.actualModelName
       });
     }
-    const prepared = await prepare();
+    const prepared = entry.contextOnly ? { prompt, beforeTools: undefined } : await prepare();
     let launchPrompt = prepared.prompt;
     if (entry.groupSteering?.length) {
       const updates = entry.groupSteering.splice(0, entry.groupSteering.length);

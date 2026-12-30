@@ -40,6 +40,19 @@ test("consumes task.final_answer and falls back to task.finished.finalAnswer", (
   assert.equal(getFinalAnswer(state, 2), "第二轮兜底答案");
 });
 
+test("uses host progress on failed turns and never reuses an earlier success after delivery failed", () => {
+  const start = applyTaskEvent(createEmptyTimeline(), event(1, "task.final_answer",
+    { round: 1, status: "completed", finalAnswer: "已完成" }));
+  for (const type of ["task.finished", "task.round_settled"]) {
+    const failed = { round: 1, status: "failed", error: "检查失败", finalAnswer: "上游已完成，检查退出码 9" };
+    const report = applyTaskEvent(start, event(2, type, { ...failed, finalAnswerKind: "failure_report" }));
+    assert.equal(getFinalAnswer(report, 1), failed.finalAnswer);
+    assert.equal(report.finished, type === "task.finished" ? "failed" : undefined);
+    assert.equal(getFinalAnswer(applyTaskEvent(start, event(2, type, failed)), 1), "");
+    assert.equal(getFinalAnswer(start, 1), "已完成");
+  }
+});
+
 function event(
   seq: number,
   type: string,

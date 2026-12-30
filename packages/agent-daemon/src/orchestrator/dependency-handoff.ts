@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import type { DagExecutionPlan } from "@myagent/protocol-sdk";
 import { isWorkspaceWriteTool, WORKSPACE_WRITE_PATH_DENIED } from "../sandbox/workspace-write-path.js";
 import { denialReason, type FileIssue } from "../delivery/decision.js";
+import { describeTerminalIssue, evaluateOperation, latestTerminals, observeTerminal, operationProblems,
+  type TerminalObservation } from "./operation-evidence.js";
+import { operationVerification } from "../intent/terminal-request.js";
 
 export interface ToolLedgerEntry {
   toolName: string;
@@ -10,6 +13,7 @@ export interface ToolLedgerEntry {
   status: "ok" | "error" | "rejected" | "pending";
   /** Locally observed evidence, not a claim taken from assistant prose. */
   evidence?: "source-read" | "validation-command";
+  terminal?: TerminalObservation;
   checkKey?: string;
   executionBlocked?: boolean;
   workspaceWritePathDenied?: boolean;
@@ -22,7 +26,7 @@ export interface DependencyHandoff {
   title: string;
   deliverable?: string;
   receipts?: readonly ToolLedgerEntry[];
-  verification?: "command" | "static";
+  verification?: "command" | "static" | "operation";
 }
 
 const normalizeName = (name: string) => name.replaceAll("_", ".");
@@ -118,7 +122,8 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const pending = statusLabel === "running" || statusLabel === "terminating" ||
     ((name === "pty.execCommand" || isJob) && exit === undefined && !failed);
   const status = rejected ? "rejected" : failed ? "error" : pending ? "pending" : "ok";
-  const command = name === "pty.execCommand" ? target : isJob ? trackedJobCommand : undefined;
+  const command = name === "pty.execCommand" ? obj?.code === "ALREADY_DISPATCHED" ? undefined : target
+    : isJob ? trackedJobCommand : undefined;
   const marker = isValidationCommand(command)
     ? "validation-command"
     : status === "ok" && target && (completeBatch || sourceReads.has(name) && typeof (obj?.content ?? obj?.diff ?? result) === "string")
@@ -143,6 +148,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
       statusLabel === "denied" && typeof obj?.code === "string" ? denialReason(obj.code) : undefined;
   const workspaceWriteApplied = workspaceWrite && obj?.externalOutput !== true && status === "ok" && statusLabel === "applied";
   return { toolName, ...(sanitized && !workspaceWritePathDenied && obj?.externalOutput !== true ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
+    ...(command && { terminal: observeTerminal(command, status, exit, obj, isJob ? target : undefined) }),
     ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}),
     ...(workspaceWritePathDenied ? { workspaceWritePathDenied: true } : {}),
     ...(fileIssue && { fileIssue }),
@@ -212,6 +218,7 @@ export function formatDependencyHandoffs(records: readonly DependencyHandoff[]):
   return unique.map((record) => {
     const title = `【前置节点 ${clean(record.id).slice(0, 64)}：${clean(record.title).slice(0, 96)}】`;
     const verification = record.verification === "command" ? "\n检查证据：已观察到验证命令成功退出。"
+      : record.verification === "operation" ? "\n操作证据：已核对终端执行结果。此凭据不代表代码测试通过。"
       : record.verification === "static" ? "\n检查证据：已观察到源码读取，仅为静态核查。" : "";
     const useful = (record.receipts ?? []).filter((r) => r.evidence || /^fs[_.](?:writeFile|editFile)$/u.test(r.toolName));
     const labels = [...new Set(useful.map(({ toolName, target, status }) =>
@@ -227,7 +234,7 @@ export function formatDependencyHandoffs(records: readonly DependencyHandoff[]):
 const STATUS_LINE = /^(?:\s*(?:\*\*)?)\[(VERIFY_PASSED|VERIFY_FAILED)\](?:\*\*)?(?:$|[\s:：])/u;
 const STATIC_ONLY = /(?:仅|只做|只进行)(?:做|进行)?(?:静态|源码审查|代码审查)|(?:静态(?:核[查验]|审[核查计]|分析)|只读审查)(?:为主|即可|，不运行|，无需构建)|\bstatic[- ](?:only|review|analysis)\b|\bread[- ]only (?:audit|review)\b/iu;
 
-function extractVerificationMarker(result: string): "VERIFY_PASSED" | "VERIFY_FAILED" | undefined {
+export function extractVerificationMarker(result: string): "VERIFY_PASSED" | "VERIFY_FAILED" | undefined {
   let fenced = false;
   let found: "VERIFY_PASSED" | "VERIFY_FAILED" | undefined;
   for (const rawLine of result.replace(/\r\n?/gu, "\n").split("\n")) {
@@ -248,9 +255,9 @@ export function assessVerification(
   result: string,
   instruction: string,
   entries: readonly ToolLedgerEntry[],
-  options?: { upstreamChecks?: readonly ToolLedgerEntry[] }
+  options?: { upstreamChecks?: readonly ToolLedgerEntry[]; kind?: "operation" | "code"; requestedCommand?: string }
 ): {
-  passed: boolean; evidence?: "command" | "static"; recoverableFailure?: boolean; reason?: string;
+  passed: boolean; evidence?: "command" | "static" | "operation"; recoverableFailure?: boolean; reason?: string;
 } {
   const marker = extractVerificationMarker(result);
   const checks = entries.filter((entry) => entry.evidence === "validation-command");
@@ -271,6 +278,11 @@ export function assessVerification(
       recoverableFailure: false
     };
   }
+  if (operationVerification(instruction, options?.kind)) {
+    const reason = evaluateOperation(entries.slice(correctedWrite + 1), instruction, marker, options?.requestedCommand);
+    if (reason) return { passed: false, reason, recoverableFailure: false };
+    return { passed: true, evidence: "operation" };
+  }
   const checksAfterCorrection = correctedWrite < 0 ? checks : entries.slice(correctedWrite + 1)
     .filter((entry) => entry.evidence === "validation-command");
   const checkedAfterCorrection = checksAfterCorrection.some((entry) => entry.status === "ok");
@@ -290,9 +302,11 @@ export function assessVerification(
     return false;
   });
   if (marker === "VERIFY_FAILED") {
+    const observed = latestTerminals(entries).reverse().find(entry => describeTerminalIssue(entry));
     return {
-      passed: false, reason: hadFailures ? "验证命令失败" : "报告验证失败，但未观察到对应的失败命令",
-      recoverableFailure: hadFailures && !outstanding &&
+      passed: false, reason: observed?.terminal.issue ? describeTerminalIssue(observed) :
+        hadFailures ? "验证命令失败" : observed ? describeTerminalIssue(observed) : operationProblems.failed,
+      recoverableFailure: hadFailures && !outstanding && !observed?.terminal.issue &&
         checksAfterCorrection.some((entry) => entry.status === "error" && !entry.executionBlocked)
     };
   }

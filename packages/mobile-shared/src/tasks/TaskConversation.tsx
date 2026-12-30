@@ -174,8 +174,8 @@ function TurnSection({
 
   const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.id)), [allNodes]);
   const finalResult = useMemo(
-    () => getFinalAnswer(timeline, turn.round) || extractTurnResult(workNodes).plain,
-    [timeline, turn.round, workNodes]
+    () => getFinalAnswer(timeline, turn.round) || (turnStatus === "failed" ? "" : extractTurnResult(workNodes).plain),
+    [timeline, turn.round, turnStatus, workNodes]
   );
   const errorSummary = useMemo(
     () => (rawStatus === "failed" ? finishItem?.error || extractTurnError(allNodes) : ""),

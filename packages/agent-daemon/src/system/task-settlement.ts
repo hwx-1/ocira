@@ -30,6 +30,8 @@ interface Attempt {
 
 export interface TurnTranscript {
   content: string;
+  /** Separate from the model answer. Only set by the host after an observed workflow failure. */
+  failureReport?: string;
   followUp?: TurnFollowUp;
   followUpStatus?: "completed" | "failed";
   toolSummary?: string;
@@ -209,7 +211,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
   if (intent.transcript && status !== "completed" && status !== "waiting_input") {
     intent.transcript = {
       ...intent.transcript,
-      content: "",
+      content: status === "failed" && intent.transcript.failureReport || "",
       ...(intent.transcript.followUpStatus !== status ? { followUp: undefined, followUpStatus: undefined } : {})
     };
   }
@@ -235,7 +237,8 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     if (intent.transcript) {
       const { content, toolSummary, sourceNodeId, publish } = intent.transcript;
       db.appendTaskTranscript({ taskId, round, role: "assistant", content, toolSummary, status });
-      if (publish && content.trim() && (status === "completed" || status === "waiting_input")) {
+      if (publish && content.trim() && (status === "completed" || status === "waiting_input" ||
+          status === "failed" && intent.transcript.failureReport)) {
         append({
           type: "task.final_answer",
           status,
@@ -252,6 +255,8 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
         .run(attempt.id, projections.board.id, taskId);
     }
     const operation = intent.operationId ? { operationId: intent.operationId } : {};
+    const report = status === "failed" && intent.transcript?.failureReport?.trim()
+      ? { finalAnswerKind: "failure_report" as const } : {};
     if (committed) append({ type: "worktree.committed", branch: task.branchName, ...operation, ...committed });
     const receipt = {
       type: "task.finished", status, ...(evidence && { evidence }), ...(input && { input }),
@@ -263,6 +268,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       ...operation,
       // 终态回执带上本轮唯一一份最终答案（干净 Markdown），供只消费终态的客户端直接展示。
       ...(intent.transcript?.content.trim() && { finalAnswer: intent.transcript.content.trim() }),
+      ...report,
       ...(activeFollowUp ? { followUp: activeFollowUp } : {}),
       delivery: committed ? "task_branch" : status === "completed" ? "workspace" : "draft",
       ...(status === "interrupted" && { reason: "daemon-restart" })
@@ -282,6 +288,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
         type: "task.round_settled",
         status,
         finalAnswer: receipt.finalAnswer,
+        ...report,
         ...(activeFollowUp ? { followUp: activeFollowUp } : {}),
         error
       });

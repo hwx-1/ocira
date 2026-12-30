@@ -32,6 +32,19 @@ describe("workspace-types task timeline reducer", () => {
     const nonFile = applyTaskEvent(proposal, { ...failure, receiptSummary: "检查通过 1/2" });
     expect(nonFile.items.at(-1)).toMatchObject({ receiptSummary: "检查通过 1/2" });
   });
+  it.each(["task.finished", "task.round_settled"])("keeps only the host failure report when replaying %s", type => {
+    const proposal = applyTaskEvent(emptyDetail(true), { type: "task.final_answer", round: 1, status: "completed",
+      finalAnswer: "已成功", sourceNodeId: "old" });
+    const terminal = { type, round: 1, status: "failed", error: "验证失败", finalAnswerKind: "failure_report",
+      finalAnswer: "完成了第一步，后续命令退出码 9。" };
+    for (const initial of [proposal, emptyDetail(true)]) {
+      const state = applyTaskEvent(initial, terminal);
+      expect(state.finalAnswers?.[1]).toEqual({ round: 1, text: terminal.finalAnswer, status: "failed" });
+      expect(getFinalAnswer(applyTaskEvent(initial, { ...terminal, finalAnswer: "" }), 1)).toBe("");
+      expect(getFinalAnswer(applyTaskEvent(initial, { ...terminal, finalAnswerKind: undefined }), 1)).toBe("");
+    }
+  });
+
   it("replays a Guardian review as a single non-interactive item and settles interrupted reviews", () => {
     const base = { taskId: "t", approvalId: "g1", reviewedPath: "docs/notes.md", round: 1, reviewer: "codex-guardian" };
     const started = { ...base, type: "approval.review_started", reviewStatus: "inProgress", seq: 1 };

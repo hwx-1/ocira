@@ -37,10 +37,10 @@ function live(state: TaskState, taskId: string, round: number) {
 }
 
 function writeInput(taskId: string, node: RuntimeDagNode, instruction: string, status = node.status) {
-  const { id, title, expertId, dependsOn, writePaths, isVerificationStep } = node;
+  const { id, title, expertId, dependsOn, writePaths, isVerificationStep, verificationKind } = node;
   daemonDb.upsertDagNode({
     id: taskId + ":" + id, taskId, expertId, status,
-    inputPayload: JSON.stringify({ id, title, expertId, dependsOn, writePaths, isVerificationStep, instruction })
+    inputPayload: JSON.stringify({ id, title, expertId, dependsOn, writePaths, isVerificationStep, verificationKind, instruction })
   });
 }
 

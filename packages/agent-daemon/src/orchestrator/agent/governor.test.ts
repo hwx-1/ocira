@@ -13,6 +13,25 @@ function stepMessages(toolName: string, args: unknown, result: unknown = { ok: t
 }
 
 describe("AgentExecutionGovernor", () => {
+  it("bounds different rejected commands even without write expectations and resets after progress", () => {
+    for (const expectation of [{}, { verification: true }, { workspaceWrite: true }]) {
+      const governor = new AgentExecutionGovernor(expectation);
+      const tools = ["pty_execCommand", "fs_readFile"];
+      let seq = 0;
+      const denied = () => governor.evaluate(stepMessages("pty_execCommand", { command: "tool " + ++seq },
+        { exitCode: -1, status: "rejected" }), tools);
+      expect(denied().action).toBe("continue");
+      expect(denied()).toMatchObject({ action: "nudge", reason: "blocked-tools" });
+      governor.evaluate(stepMessages("fs_readFile", { filePath: "a" }, { content: "ok" }), tools);
+      expect(denied().action).toBe("continue");
+      expect(denied()).toMatchObject({ action: "nudge", reason: "blocked-tools" });
+      expect(denied().action).not.toBe("stop");
+      expect(denied()).toMatchObject({ action: "stop", reason: "blocked-tools" });
+      governor.reset();
+      expect(denied().action).toBe("continue");
+    }
+  });
+
   it("detects repeated identical shell commands and escalates from nudge to circuit-breaker stop", () => {
     const governor = new AgentExecutionGovernor({ workspaceWrite: true });
     const tools = ["fs_readFile", "fs_editFile", "fs_writeFile", "pty_execCommand"];

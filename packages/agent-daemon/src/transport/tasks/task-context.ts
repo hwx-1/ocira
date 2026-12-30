@@ -7,6 +7,7 @@ import { buildFollowUpTurn, buildVisionContext, stripRecordedHistory } from "../
 import { buildTurnConversationMessages } from "../../orchestrator/turn-history.js";
 import { settledCheckpoint } from "../../system/task-history-reader.js";
 import { resumeContext } from "../../system/task-checkpoint.js";
+import { priorWorkflow } from "../../system/workflow-checkpoint.js";
 import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
 import { historySync } from "../../system/history-sync.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -65,7 +66,16 @@ export class TaskContext {
     }
   }
 
-  hooks(): Pick<DagEngineHooks, "getProjectGuidance" | "getTurnIntent" | "getResumeContext" | "getConversationMessages"> {
+  readonly getPriorWorkflow: NonNullable<DagEngineHooks["getPriorWorkflow"]> = (taskId, round, signal) => {
+    const active = this.tasks.state.activeTasks.get(taskId);
+    const task = daemonDb.getTask(taskId);
+    if (task && active?.localWorkspace && active.controller.signal === signal && !signal.aborted &&
+        active.guidanceOwner && active.guidanceOwner === namedAgentOwner() && historySync.canUseTask(taskId, task.createdAt)) {
+      return priorWorkflow(taskId, round, { owner: active.guidanceOwner, attemptId: active.attemptId });
+    }
+  };
+
+  hooks(): Pick<DagEngineHooks, "getProjectGuidance" | "getTurnIntent" | "getResumeContext" | "getConversationMessages" | "getPriorWorkflow"> {
     return {
       getProjectGuidance: (taskId, round, cwd) => {
         const owner = this.tasks.state.activeTasks.get(taskId)?.guidanceOwner;
@@ -80,6 +90,7 @@ export class TaskContext {
       },
       getTurnIntent: (taskId, round) => daemonDb.getTaskRound(taskId, round)?.turnIntent,
       getResumeContext: (taskId, round) => this.taskContinuation(taskId, round),
+      getPriorWorkflow: this.getPriorWorkflow,
       getConversationMessages: (taskId, round, currentTurnPrompt) => {
         if (round <= 1) return undefined;
         const task = daemonDb.getTask(taskId);

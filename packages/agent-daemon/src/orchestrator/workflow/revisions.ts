@@ -26,6 +26,7 @@ export class WorkflowEdits {
 
   private apply(node: RuntimeDagNode, instruction: string) {
     node.instruction = instruction;
+    delete node.requestedCommand;
     const policy = this.policies.get(node.id);
     if (policy) policy.restrict([instruction]);
     else this.beforeDispatch.set(node.id, [...this.beforeDispatch.get(node.id) ?? [], instruction]);

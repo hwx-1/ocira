@@ -9,6 +9,7 @@
 
 import { sanitizeUserTurn } from "./sanitize.js";
 import { browserRequest } from "./browser.js";
+import { terminalFailureTranscript } from "./terminal-request.js";
 
 export interface TurnConstraints {
   browser: ReturnType<typeof browserRequest>;
@@ -77,7 +78,8 @@ export function analyzeConstraints(raw: string): TurnConstraints {
     };
   }
   const effective = stripScopedExclusions(text);
-  const noTools = NO_TOOLS_RE.test(effective);
+  const diagnosticLog = !sanitized.isInlineEdit && terminalFailureTranscript(raw);
+  const noTools = diagnosticLog || NO_TOOLS_RE.test(effective);
   if (noTools) {
     browser.intent = "none";
     browser.blocked = browser.noSearch = true;
@@ -88,8 +90,8 @@ export function analyzeConstraints(raw: string): TurnConstraints {
   const noWrite = noTools || readOnly || (NO_WRITE_RE.test(effective) && !phasedWrite);
   const noTerminal = noWrite || NO_TERMINAL_RE.test(effective);
   const noDelegation = noTools || NO_DELEGATION_RE.test(effective);
-  const questionOnly = PURE_QUESTION_RE.test(effective) && !phasedWrite;
-  const diagnosisOnly = DIAGNOSIS_ONLY_RE.test(effective) && !phasedWrite;
+  const questionOnly = diagnosticLog || PURE_QUESTION_RE.test(effective) && !phasedWrite;
+  const diagnosisOnly = diagnosticLog || DIAGNOSIS_ONLY_RE.test(effective) && !phasedWrite;
   return { browser, ...(noTools && { noTools }), noWrite, noTerminal, noDelegation, phasedWrite, readOnly, questionOnly, diagnosisOnly };
 }
 

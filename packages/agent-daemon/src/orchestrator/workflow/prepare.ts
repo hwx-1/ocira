@@ -1,6 +1,6 @@
 import { preflightWriteScope } from "../../sandbox/write-scope.js";
 import { DEFAULT_GENERAL_EXPERT_ID, DagExecutionPlanSchema, type DagExecutionPlan } from "@myagent/protocol-sdk";
-import { normalizePlannerIds, validateDagDependencies } from "../dependency-handoff.js";
+import { isValidationCommand, normalizePlannerIds, validateDagDependencies } from "../dependency-handoff.js";
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
 import { retryStatus } from "../agent/progress.js";
@@ -10,6 +10,8 @@ import { throwIfAborted } from "./failure-policy.js";
 import { normalizePlanRoutes } from "./plan-routing.js";
 import { loadWorkflowContext } from "./turn-context.js";
 import { suggestionSource } from "./suggestion.js";
+import { reportRequested } from "./resume.js";
+import { commandForStep, operationVerification, singleTerminalCommand } from "../../intent/terminal-request.js";
 
 export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, nid: (id: string) => string, onPreparing?: () => void) {
   const { taskId, userPrompt, forcedExpertId, modelSelection, abortSignal, round, beforeTools } = input;
@@ -30,7 +32,12 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   let guidance = initialGuidance;
   // A durable Run already owns the graph and the exact host-validated boundary.
   const contract = host.hooks.getRunContract?.(taskId);
-  const rawPlan = contract ? {
+  const ordinary = !contract && !forcedExpertId && !taskRecord?.untrustedEvent &&
+    !taskRecord?.groupId && !taskRecord?.parentTaskId && !taskRecord?.workerId && !taskRecord?.botId &&
+    roundRecord?.autoWorkflow;
+  const resumed = ordinary && !taskRecord?.requirePlanApproval && round > 1
+    ? host.hooks.getPriorWorkflow?.(taskId, round, abortSignal) : undefined;
+  const rawPlan = resumed ? resumed.plan : contract ? {
     goalSummary: contract.kind === "candidate" ? "生成并验证隔离候选" : "在隔离工作树复验组合结果",
     nodes: [{ id: "step_1", title: contract.kind === "candidate" ? "交付候选" : "组合验收",
       instruction: userPrompt, expertId: forcedExpertId ?? DEFAULT_GENERAL_EXPERT_ID, dependsOn: [], isVerificationStep: false }]
@@ -43,7 +50,32 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const parsedPlan = DagExecutionPlanSchema.parse(rawPlan);
   const normalizedPlan = structured ? normalizePlannerIds(parsedPlan) : parsedPlan;
   validateDagDependencies(normalizedPlan);
-  const routeNotes = normalizePlanRoutes(host, normalizedPlan, userPrompt, forcedExpertId);
+  // Bind explicit command steps before route normalization and plan approval.
+  // A planner may omit the evidence flag or mistakenly declare a file-only step.
+  const requested = new Map<string, string>();
+  if (ordinary && !analysis.constraints.noTerminal && !resumed?.reportOnly) {
+    const original = resumed?.originalRequest ?? roundRecord.rawPrompt ?? userPrompt;
+    for (const node of normalizedPlan.nodes) {
+      if (node.writePaths?.length || resumed?.uncertain.includes(node.id)) continue;
+      const command = !structured && !resumed && normalizedPlan.nodes.length === 1 && node.verificationKind === "operation"
+        ? singleTerminalCommand(original) : commandForStep(original, node.title, node.instruction);
+      if (!command || node.verificationKind === "code" || isValidationCommand(command) ||
+          !operationVerification(node.title + "\n" + node.instruction, "operation")) continue;
+      node.isVerificationStep = true;
+      node.verificationKind = "operation";
+      requested.set(nid(node.id), command);
+    }
+  }
+  // A previously approved scope may be narrowed but never re-inferred or widened.
+  const routeNotes = resumed ? [] : normalizePlanRoutes(host, normalizedPlan, userPrompt, forcedExpertId);
+  if (resumed) {
+    for (const node of normalizedPlan.nodes) {
+      if (resumed.uncertain.includes(node.id)) node.writePaths = [];
+      if (node.expertId !== DEFAULT_GENERAL_EXPERT_ID && !host.services.experts.getExpert(node.expertId)) {
+        throw new Error("原步骤的专家已不可用，请重新确认执行计划");
+      }
+    }
+  }
   const plan: DagExecutionPlan =
     round > 1
       ? {
@@ -59,7 +91,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   host.hooks.broadcast({
     type: "dag.plan_created",
     taskId,
-    source: fallback ? "fallback" : structured ? "agent" : "direct",
+    source: fallback ? "fallback" : structured || resumed ? "agent" : "direct",
     timestamp: Date.now(),
     plan
   });
@@ -95,12 +127,14 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     }
   }
 
-  let executionContextPrefix = "";
+  let executionContextPrefix = resumed?.context ?? "";
   const nodeMap = new Map<string, RuntimeDagNode>();
   for (const n of plan.nodes) {
     // FIX: 显式兜底 dependsOn / isVerificationStep，避免 zod default() 推断出的 optional 与 RuntimeDagNode 必填冲突
     const runtimeNode: RuntimeDagNode = {
       ...n,
+      requestedCommand: requested.get(n.id),
+      ...(resumed?.uncertain.some(id => nid(id) === n.id) && { inspectOnly: true }),
       clarification: intent === "clarify",
       dependsOn: n.dependsOn ?? [],
       isVerificationStep: n.isVerificationStep ?? false,
@@ -118,11 +152,13 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   }
 
   onPreparing?.();
+  let contextOnly = resumed?.reportOnly || reportRequested(roundRecord?.rawPrompt ?? "");
   if (host.hooks.prepareExecution) {
     const prepared = await host.hooks.prepareExecution({ taskId, workspaceRoot, extraRoots, abortSignal });
+    contextOnly ||= !!prepared?.contextOnly;
     if (prepared?.workspaceRoot) workspaceRoot = prepared.workspaceRoot;
     if (prepared?.extraRoots) extraRoots = prepared.extraRoots;
-    if (prepared?.promptPrefix) executionContextPrefix = prepared.promptPrefix;
+    if (prepared?.promptPrefix) executionContextPrefix = [prepared.promptPrefix, executionContextPrefix].filter(Boolean).join("\n\n");
     throwIfAborted(abortSignal);
   }
   const beforeToolsResult = await beforeTools?.(workspaceRoot);
@@ -135,11 +171,19 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   for (const source of guidance) if (source.kind === "project-policy") source.assertActive?.();
   if (workspaceRoot !== input.workspaceRoot) guidance = host.hooks.getProjectGuidance?.(taskId, round, workspaceRoot) ?? [];
   const evidenceRoots = [workspaceRoot, ...extraRoots];
-  const evidenceBefore = !contract && (intent === "edit" || intent === "resume_edit")
+  // A continuation containing just checks/read-only reports must not replay an
+  // already completed writer to satisfy a new workspace-diff requirement.
+  const verificationOnly = resumed && plan.nodes.every(n => n.isVerificationStep || n.writePaths?.length === 0);
+  const evidenceBefore = !contract && !contextOnly && !verificationOnly && (intent === "edit" || intent === "resume_edit")
     ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
   const allSystemTools = host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
   const maxConcurrent = Math.max(4, host.services.settings.get().execution.maxNodesPerTask * 2);
   const policy = ToolPolicy.fromConstraints(analysis.constraints, roundRecord?.groupStepKind === "analysis");
+  if (resumed) policy.restrict([resumed.originalRequest]);
+  if (contextOnly) {
+    // Honor a stop choice even when the previous graph can no longer be loaded.
+    Object.assign(policy.limits, { noTools: true, noTerminal: true, noWrite: true });
+  }
   const turn = { userPrompt, intent, analysis, policy };
   for (const node of nodeMap.values()) {
     if (node.writePaths) node.writePaths = preflightWriteScope(workspaceRoot, node.writePaths);
@@ -156,9 +200,9 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const collaborators = eligible ? host.collaborators.begin(taskId, JSON.stringify([
     owner, taskRecord.createdAt, workspaceRoot, extraRoots, forcedExpertId, modelSelection, turn.policy.limits
   ]), round, () => !abortSignal?.aborted && host.hooks.getCollaboratorOwner?.(taskId, abortSignal) === owner) : undefined;
-  const generated = structured && !fallback;
+  const generated = !!resumed || structured && !fallback;
   return {
-    taskId, round, abortSignal, workspaceRoot, extraRoots, userPrompt, forcedExpertId, modelSelection, generated,
+    taskId, round, abortSignal, workspaceRoot, extraRoots, userPrompt, forcedExpertId, modelSelection, generated, resumed,
     edits: !contract && intent !== "clarify" && !taskRecord?.requirePlanApproval
       ? host.hooks.registerWorkflow?.(taskId, abortSignal, round, nodeMap, {
           generated, suggest: suggestionSource(host.services.models, taskId, modelSelection)

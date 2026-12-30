@@ -12,6 +12,7 @@ import { detectSandboxDenial } from "./denial-detector.js";
 import { resolveEffectiveNetworkMode } from "./protected-subpaths.js";
 import { sameTerminalProfile, terminalIsolation, terminalIsolationUnavailableMessage } from "./terminal-isolation.js";
 import { runTerminalProcess } from "./terminal-process.js";
+import { terminalSessionHint } from "./terminal-launch.js";
 import { captureTerminalRoots, TERMINAL_POLICY_CHANGED, withTerminalSession, type TerminalRequest } from "./terminal-session.js";
 import type { BackgroundJobManager } from "./background-jobs.js";
 
@@ -101,6 +102,8 @@ export class PtySandboxRunner {
     return tool({
       description:
         "在项目目录下执行 Shell 终端命令（用于运行测试、构建、安装依赖或检查环境）。" +
+        "每次都是独立的非交互会话，临时环境变更不会跨调用保留。命令找不到时先检查 PATH 和初始化方式，不能据此断定未安装。" +
+        terminalSessionHint() +
         (allowDetached ? "长命令可传 background=true，返回 jobId 供 job.status / job.output / job.kill 使用。"
           : "子任务只允许前台命令；请用 timeoutSec 设置所需的超时时间。"),
       parameters: z.object({

@@ -44,6 +44,9 @@ export interface AgentLoopInput {
   expectation?: ExecutionExpectation;
   fallback?: FallbackRuntimeContext;
   onSteering?: (updates: string[]) => void;
+  /** Host-only gate at a settled tool boundary. Never supplied by the model. */
+  checkPrerequisite?: () => void;
+  shouldSummarizeReceipt?: () => boolean;
   revision?: { pending(): boolean; take(): string | undefined };
   beforeStep?: (kind?: "tool") => Promise<void>;
   node: {
@@ -51,6 +54,7 @@ export interface AgentLoopInput {
     title: string;
     toolEventsObservable?: boolean;
     mayHaveSideEffects?: boolean;
+    pendingEffects?: Set<string>;
     toolLedger?: ToolLedgerEntry[];
     requestedUserInput?: boolean;
     askedQuestionsText?: string;
