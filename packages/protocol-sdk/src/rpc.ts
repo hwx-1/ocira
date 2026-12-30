@@ -9,6 +9,7 @@ import type { GroupCommandKind } from "./group-command.js";
 import type { GroupPlanSnapshot, GroupPlanState, GroupReviewVerdict } from "./group-plan.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 import { SandboxModeSchema } from "./settings.js";
+import { GIT_COLLAB_READ_METHODS, GIT_COLLAB_RPC_METHODS, GIT_COLLAB_WRITE_METHODS } from "./git-collab.js";
 
 /** Captured by the host, never derived from assistant prose or raw stdout. */
 export interface TaskCheckReceipt {
@@ -186,6 +187,18 @@ export interface DelegatedTaskDetail {
   nextBeforeSeq: number | null;
   historyIncomplete: boolean;
 }
+
+/**
+ * Git 协同（RFC-001）新增 RPC 方法名清单（阶段 0 登记）。
+ * 注意：`RpcRequestSchema.method` 枚举在阶段 1 挂载路由时一并加入——传输层与
+ * `registry.test.ts` 要求「公开方法表 == 已注册路由」，提前加入会让旧测试变红。
+ */
+export const GIT_COLLAB_METHOD_NAMES: readonly string[] = [
+  ...GIT_COLLAB_READ_METHODS,
+  ...GIT_COLLAB_WRITE_METHODS,
+  GIT_COLLAB_RPC_METHODS.reconcile,
+  GIT_COLLAB_RPC_METHODS.approvalCancel
+];
 
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
