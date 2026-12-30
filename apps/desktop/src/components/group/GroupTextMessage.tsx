@@ -2,7 +2,9 @@ import { useConfirmAction } from "../ConfirmAction";
 import { useGroupModelName } from "./GroupModelNames";
 import React from "react";
 import { AtSign, FileText, Reply, Terminal, Zap } from "lucide-react";
+import { groupMessageImageCount, normalizeGroupMessageMedia } from "@myagent/protocol-sdk";
 import { groupAnswer, groupReviewSummary } from "../../lib/group-presentation";
+import { groupMessageReplySnippet, toGroupMessageMediaSource } from "../../lib/group-image-queue";
 import type { DiscussionFocus, GroupDiscussionThread } from "../../lib/group-discussion";
 import type { GroupStreamStore } from "../../lib/group-stream-store";
 import { relativeTime, type BotInfo, type GroupMessageView } from "../../lib/workspace-types";
@@ -11,6 +13,7 @@ import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
 import { MessageControls } from "../thread/MessageControls";
 import { CopyButton, Markdown } from "../thread/Markdown";
 import { GroupDiscussionSplit, type GroupDiscussionSplitProps } from "./GroupDiscussionSplit";
+import { GroupMessageImages } from "./GroupMessageImages";
 import { GroupReplyProcess } from "./GroupReplyProcess";
 
 /** 用户气泡最大宽度：与单聊一致，超过后换行，不再撑满整栏 */
@@ -68,6 +71,13 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
     const msgSkills = Array.isArray(m.meta?.skills)
       ? (m.meta.skills as Array<{ id?: string; name?: string }>).filter((s) => typeof s?.name === "string")
       : [];
+    const media = normalizeGroupMessageMedia(toGroupMessageMediaSource(m));
+    const hasImages = media.attachments.length > 0 || media.images.length > 0;
+    const hasText = m.content.trim().length > 0;
+    const replySnippet = groupMessageReplySnippet(m);
+    const recallHandler = mutable ? async () => await confirmAction({ title: "撤回这条讨论及其直接回复？",
+      description: "其他讨论和已执行的操作会保留。", confirmLabel: "撤回", tone: "danger" })
+      ? actions.current.change(m) : false : undefined;
     return (
       <>
         <div id={`group-message-${m.id}`} className="gc-user-message group flex w-full flex-col items-end gap-1">
@@ -77,28 +87,47 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
               <span className="line-clamp-1">{metaReply.snippet}</span>
             </div>
           )}
+          {hasImages && hasText && <GroupMessageImages message={m} align="end" />}
           <MessageControls text={m.content} version={JSON.stringify([m.groupId, m.id, m.meta?.revision])}
             hint="原消息的直接回复将移除。只保存修改，不会派发任务" saveLabel="保存修改"
             blocked={replying ? "等待回复结束" : m.meta?.editState === "protected" ? "执行记录，请引用补充" :
               m.meta?.editState === "readonly" ? "请在原账号操作" : !m.meta?.revision ? "旧记录，请引用更正" : undefined}
-            onEdit={mutable ? value => actions.current.change(m, value) : undefined}
-            onRecall={mutable ? async () => await confirmAction({ title: "撤回这条讨论及其直接回复？",
-              description: "其他讨论和已执行的操作会保留。", confirmLabel: "撤回", tone: "danger" })
-              ? actions.current.change(m) : false : undefined}>
+            onEdit={mutable && hasText ? value => actions.current.change(m, value) : undefined}
+            onRecall={recallHandler}>
 
-          <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
-            <button
-              type="button"
-              className="absolute -left-7 bottom-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 hover:bg-hover hover:text-fg"
-              title="引用回复"
-              onClick={() => actions.current.setReplyTo({ id: m.id, author: "我", snippet: m.content.slice(0, 120) })}
-            >
-              <Reply size={12} />
-            </button>
-            <div className={`gc-bubble rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
-              {renderMentionText(m.content)}
+          {hasText ? (
+            <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
+              <button
+                type="button"
+                className="absolute -left-7 bottom-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 hover:bg-hover hover:text-fg"
+                title="引用回复"
+                onClick={() => actions.current.setReplyTo({ id: m.id, author: "我", snippet: replySnippet })}
+              >
+                <Reply size={12} />
+              </button>
+              <div className={`gc-bubble rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
+                {renderMentionText(m.content)}
+              </div>
             </div>
-          </div>
+          ) : hasImages ? (
+            <div className="relative flex items-end justify-end max-w-full">
+              <button
+                type="button"
+                className="mr-1 mb-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 hover:bg-hover hover:text-fg"
+                title="引用回复"
+                onClick={() => actions.current.setReplyTo({ id: m.id, author: "我", snippet: replySnippet })}
+              >
+                <Reply size={12} />
+              </button>
+              <GroupMessageImages message={m} align="end" />
+            </div>
+          ) : (
+            <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
+              <div className={`gc-bubble rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
+                {renderMentionText(m.content)}
+              </div>
+            </div>
+          )}
           </MessageControls>
           <div className="flex flex-wrap items-center justify-end gap-1.5 pr-1 text-[10.5px] text-fg-faint">
             {m.meta?.editedAt && <span>已编辑</span>}
@@ -208,6 +237,11 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
             </div>
           </div>
           <GroupReplyProcess meta={m.meta} />
+          {groupMessageImageCount(toGroupMessageMediaSource(m)) > 0 && (
+            <div className="mb-2 pt-0.5">
+              <GroupMessageImages message={m} align="start" />
+            </div>
+          )}
           <div className="pt-0.5">
             <Markdown text={review?.summary ?? bodyText} className="text-[14px] leading-[1.78] text-fg" />
             {review && (

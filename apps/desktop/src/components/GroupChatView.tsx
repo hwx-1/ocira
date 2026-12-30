@@ -8,8 +8,21 @@ import { GroupNavigation, GroupTabs, type GroupView } from "./group/GroupNavigat
 import { GroupHistorySearch } from "./group/GroupHistorySearch";
 import { GroupActivityRail } from "./group/GroupActivityRail";
 import { GroupComposerActions } from "./group/GroupComposerActions";
+import { GroupAttachmentQueue } from "./group/GroupAttachmentQueue";
 import { PromptTextarea } from "./PromptTextarea";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { seedAttachmentPreviews } from "../lib/attachment-cache";
+import {
+  GROUP_IMAGE_ACCEPT,
+  GROUP_IMAGE_MAX_COUNT,
+  enqueueGroupImageFiles,
+  extractClipboardImageFiles,
+  getGroupComposerSubmitState,
+  patchGroupImageItem,
+  readImageFileAsDataUrl,
+  removeGroupImageItem,
+  type GroupImageQueueItem
+} from "../lib/group-image-queue";
 import { groupPrediction } from "../lib/prompt-prediction";
 import { groupAnswer, groupPlanDisplay } from "../lib/group-presentation";
 import { DecisionCard } from "./visual/DecisionCard";
@@ -35,7 +48,7 @@ import {
   FolderGit2,
   Ellipsis
 } from "lucide-react";
-import { defaultGroupThreadId, resolveAutoGroupMode, type GroupPlanOption, type LocalSkillView } from "@myagent/protocol-sdk";
+import { defaultGroupThreadId, resolveAutoGroupMode, type AttachmentInfo, type GroupPlanOption, type LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
@@ -146,6 +159,7 @@ const STATE_CHIP: Record<GroupMemberState, string> = {
 /** worker 状态在群成员状态机之上多一个 released */
 const EMPTY_MESSAGES: GroupMessageView[] = [];
 const EMPTY_STREAMS: GroupChatStreamItem[] = [];
+const EMPTY_IMAGE_QUEUE: GroupImageQueueItem[] = [];
 
 const WORKER_STATE_LABEL: Record<WorkerState, string> = { ...STATE_LABEL, released: "已释放" };
 const WORKER_STATE_DOT: Record<WorkerState, string> = { ...STATE_DOT, released: "bg-fg-faint" };
@@ -427,9 +441,160 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const pendingGroupSends = useRef(new Map<string, { key: string; requestId: string }>());
   const [sendError, setSendError] = useState<string | null>(null);
   const [sendNotice, setSendNotice] = useState<string | null>(null);
+  const [imageDrafts, setImageDrafts] = useState<Record<string, GroupImageQueueItem[]>>({});
+  const imageDraftsRef = useRef(imageDrafts);
+  imageDraftsRef.current = imageDrafts;
+  const [imageNotices, setImageNotices] = useState<Record<string, string>>({});
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const removedImageIdsRef = useRef<Set<string>>(new Set());
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const workersMenuRef = useRef<HTMLDivElement>(null);
+
+  const imageQueue = imageDrafts[groupDraftKey] ?? EMPTY_IMAGE_QUEUE;
+  const imageNotice = imageNotices[groupDraftKey] || null;
+  const submitState = useMemo(
+    () => getGroupComposerSubmitState({ text, queue: imageQueue, disabled, busy: sending || stoppingPlan }),
+    [text, imageQueue, disabled, sending, stoppingPlan]
+  );
+
+  const updateImageQueue = React.useCallback(
+    (draftKey: string, updater: (prev: GroupImageQueueItem[]) => GroupImageQueueItem[]) => {
+      setImageDrafts((prev) => {
+        const current = prev[draftKey] ?? EMPTY_IMAGE_QUEUE;
+        const next = updater(current);
+        if (next === current) return prev;
+        if (next.length === 0) {
+          if (!(draftKey in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[draftKey];
+          return rest;
+        }
+        return { ...prev, [draftKey]: next };
+      });
+    },
+    []
+  );
+
+  const uploadImageQueueItem = React.useCallback(
+    async (draftKey: string, item: GroupImageQueueItem) => {
+      if (removedImageIdsRef.current.has(item.localId)) return;
+      try {
+        let dataURL = item.previewUrl;
+        if (!dataURL) {
+          if (!item.file) throw new Error("原图片已失效，请重新选择或粘贴");
+          updateImageQueue(draftKey, (prev) =>
+            patchGroupImageItem(prev, item.localId, { status: "reading", progress: 10, error: undefined })
+          );
+          dataURL = await readImageFileAsDataUrl(item.file, item.mimeType, (pct) => {
+            if (removedImageIdsRef.current.has(item.localId)) return;
+            updateImageQueue(draftKey, (prev) =>
+              patchGroupImageItem(prev, item.localId, { status: "reading", progress: pct })
+            );
+          });
+          if (removedImageIdsRef.current.has(item.localId)) return;
+          updateImageQueue(draftKey, (prev) =>
+            patchGroupImageItem(prev, item.localId, { previewUrl: dataURL, status: "uploading", progress: 60 })
+          );
+        } else {
+          updateImageQueue(draftKey, (prev) =>
+            patchGroupImageItem(prev, item.localId, { status: "uploading", progress: 60, error: undefined })
+          );
+        }
+
+        const info = await daemonRpc.request<AttachmentInfo>("attachment.upload", {
+          name: item.name,
+          mimeType: item.mimeType,
+          data: dataURL
+        });
+        if (removedImageIdsRef.current.has(item.localId)) return;
+        seedAttachmentPreviews([{ ...info, kind: "image", dataUrl: dataURL }]);
+        updateImageQueue(draftKey, (prev) =>
+          patchGroupImageItem(prev, item.localId, {
+            status: "uploaded",
+            progress: 100,
+            attachment: info,
+            previewUrl: dataURL,
+            error: undefined
+          })
+        );
+      } catch (err) {
+        if (removedImageIdsRef.current.has(item.localId)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        updateImageQueue(draftKey, (prev) =>
+          patchGroupImageItem(prev, item.localId, {
+            status: "error",
+            progress: 0,
+            error: message || "图片上传失败"
+          })
+        );
+      }
+    },
+    [updateImageQueue]
+  );
+
+  const appendImageFiles = React.useCallback(
+    async (files: File[]) => {
+      if (disabled || sendingRef.current || stoppingPlan || !activeId || files.length === 0) return;
+      const targetKey = groupDraftKey;
+      const current = imageDraftsRef.current[targetKey] ?? EMPTY_IMAGE_QUEUE;
+      const { queue, added, errors } = enqueueGroupImageFiles(current, files);
+      if (added.length > 0) {
+        imageDraftsRef.current = { ...imageDraftsRef.current, [targetKey]: queue };
+        updateImageQueue(targetKey, () => queue);
+      }
+      setImageNotices((prev) => {
+        const message = errors.join(" ");
+        if (!message) {
+          if (!(targetKey in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[targetKey];
+          return rest;
+        }
+        return { ...prev, [targetKey]: message };
+      });
+      for (const item of added) {
+        await uploadImageQueueItem(targetKey, item);
+      }
+    },
+    [activeId, disabled, groupDraftKey, stoppingPlan, updateImageQueue, uploadImageQueueItem]
+  );
+
+  const removeImageFromQueue = React.useCallback(
+    (localId: string) => {
+      removedImageIdsRef.current.add(localId);
+      const targetKey = groupDraftKey;
+      updateImageQueue(targetKey, (prev) => removeGroupImageItem(prev, localId));
+      setImageNotices((prev) => {
+        if (!(targetKey in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[targetKey];
+        return rest;
+      });
+    },
+    [groupDraftKey, updateImageQueue]
+  );
+
+  const retryImageInQueue = React.useCallback(
+    (localId: string) => {
+      if (disabled || sendingRef.current || stoppingPlan) return;
+      const targetKey = groupDraftKey;
+      const current = imageDraftsRef.current[targetKey] ?? EMPTY_IMAGE_QUEUE;
+      const target = current.find((item) => item.localId === localId);
+      if (!target || target.status !== "error") return;
+      removedImageIdsRef.current.delete(localId);
+      void uploadImageQueueItem(targetKey, target);
+    },
+    [disabled, groupDraftKey, stoppingPlan, uploadImageQueueItem]
+  );
+
+  const handleComposerPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedImages = extractClipboardImageFiles(event.clipboardData);
+    if (pastedImages.length === 0) return;
+    event.preventDefault();
+    void appendImageFiles(pastedImages);
+  };
 
   const activeProjectPaths = useMemo(
     () => (active ? resolveGroupProjectPaths(active) : []),
@@ -902,12 +1067,26 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   };
 
   const submit = async () => {
-    if (!activeId || !text.trim() || sendingRef.current || disabled) return;
+    if (!activeId || sendingRef.current || disabled) return;
+    const draftAtSend = text;
+    const draftKeyAtSend = groupDraftKey;
+    const queueAtSend = imageDraftsRef.current[draftKeyAtSend] ?? EMPTY_IMAGE_QUEUE;
+    const currentSubmitState = getGroupComposerSubmitState({
+      text: draftAtSend,
+      queue: queueAtSend,
+      disabled,
+      busy: sendingRef.current || stoppingPlan
+    });
+    if (!currentSubmitState.canSend) {
+      if (currentSubmitState.disabledReason) setSendError(currentSubmitState.disabledReason);
+      return;
+    }
+    const localIdsAtSend = queueAtSend.map((item) => item.localId);
+    const attachmentIds = currentSubmitState.attachmentIds;
     sendingRef.current = true;
     setSending(true);
     setSendError(null);
     setSendNotice(null);
-    const draftAtSend = text;
     const threadAtSend = resolvedThreadId;
     const scopeKeyAtSend = `${activeId}:${threadAtSend ?? ""}`;
     try {
@@ -915,22 +1094,45 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
       const skillIds = [...new Set([...turnSkillIds, ...inline.skills.map((s) => s.id)])];
       const content = inline.skills.length > 0 ? inline.cleanedText : draftAtSend.trim();
       const targetBotIds = resolveDispatchTargetIds(sendMode, dispatchTargets, dispatchMembers);
-      const key = JSON.stringify([content, sendMode, replyTo?.id, skillIds, targetBotIds, threadAtSend]);
+      if (attachmentIds.length > 0) {
+        seedAttachmentPreviews(
+          queueAtSend.flatMap((item) =>
+            item.attachment && item.previewUrl
+              ? [{ ...item.attachment, kind: "image" as const, dataUrl: item.previewUrl }]
+              : []
+          )
+        );
+      }
+      const key = JSON.stringify([content, sendMode, replyTo?.id, skillIds, targetBotIds, attachmentIds, threadAtSend]);
       const pending = pendingGroupSends.current.get(scopeKeyAtSend);
       const requestId = pending?.key === key ? pending.requestId : globalThis.crypto.randomUUID();
       pendingGroupSends.current.set(scopeKeyAtSend, { key, requestId });
       const result = await collab.sendGroupMessage(activeId, content, {
         threadId: threadAtSend ?? undefined,
         mode: sendMode, replyToId: replyTo?.id, skillIds, requestId,
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
         ...(targetBotIds.length > 0 ? { targetBotIds } : {})
       });
       pendingGroupSends.current.delete(scopeKeyAtSend);
       // A receipt can arrive after switching rooms. Never clear another room or a newer draft.
-      const sameDraft = loadDraft(groupDraftKey) === draftAtSend;
-      if (sameDraft) clearDraft(groupDraftKey);
+      const sameDraft = loadDraft(draftKeyAtSend) === draftAtSend;
+      const latestQueue = imageDraftsRef.current[draftKeyAtSend] ?? EMPTY_IMAGE_QUEUE;
+      const sameImages =
+        latestQueue.length === localIdsAtSend.length &&
+        latestQueue.every((item, idx) => item.localId === localIdsAtSend[idx]);
+      if (sameDraft) clearDraft(draftKeyAtSend);
+      if (sameImages) {
+        updateImageQueue(draftKeyAtSend, () => EMPTY_IMAGE_QUEUE);
+        setImageNotices((prev) => {
+          if (!(draftKeyAtSend in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[draftKeyAtSend];
+          return rest;
+        });
+      }
       if (sendMode !== "chat" || result.mode !== "chat" || result.intent === "direct") void collab.refreshWorkers().catch(() => undefined);
       if (shownGroupRef.current !== activeId || shownThreadRef.current !== threadAtSend) return;
-      if (sameDraft) {
+      if (sameDraft && sameImages) {
         setTextState("");
         setDispatchTargets([]);
         setTargetsOpen(false);
@@ -1912,7 +2114,37 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                   />
                 )}
 
-                <div className="gc-composer">
+                <div
+                  className="gc-composer"
+                  data-dragging={composerDragOver || undefined}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes("Files")) {
+                      e.preventDefault();
+                      setComposerDragOver(true);
+                    }
+                  }}
+                  onDragLeave={() => setComposerDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setComposerDragOver(false);
+                    const dropped = Array.from(e.dataTransfer.files ?? []);
+                    if (dropped.length > 0) void appendImageFiles(dropped);
+                  }}
+                >
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept={GROUP_IMAGE_ACCEPT}
+                    multiple
+                    className="hidden"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files ?? []);
+                      if (picked.length > 0) void appendImageFiles(picked);
+                      e.target.value = "";
+                    }}
+                  />
                   {(coordinator || runningBots.length > 0) && (
                     <div className="mb-2 flex items-center gap-2 border-b border-line/60 pb-2 text-[11.5px] text-fg-muted">
                       {coordinator && (
@@ -1970,11 +2202,26 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       </button>
                     </div>
                   )}
+                  <GroupAttachmentQueue
+                    items={imageQueue}
+                    notice={imageNotice}
+                    disabled={disabled || sending || stoppingPlan}
+                    onRemove={removeImageFromQueue}
+                    onRetry={retryImageInQueue}
+                    onDismissNotice={() =>
+                      setImageNotices((prev) => {
+                        if (!(groupDraftKey in prev)) return prev;
+                        const rest = { ...prev };
+                        delete rest[groupDraftKey];
+                        return rest;
+                      })
+                    }
+                  />
 
                   <PromptTextarea
                     fieldRef={textareaRef}
                     prediction={!reviewBlocked && !sending && !stoppingPlan && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
-                      !skillTrigger && !turnSkillIds.length && !streamingList.length && !runningBots.length &&
+                      !skillTrigger && !turnSkillIds.length && !imageQueue.length && !streamingList.length && !runningBots.length &&
                       !statuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
                         ? groupPrediction(active.id, messages.at(-1)) : null}
                     onAccept={(prompt) => { setText(prompt); setCursorPos(prompt.length); }}
@@ -1991,10 +2238,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                             : continuation === "verify" ? "发送「开始」只复测未通过项…"
                             : "发送「开始」处理剩余问题…"
                           : sendMode === "task"
-                            ? "描述任务，@ 指定执行成员…"
+                            ? "描述任务，@ 指定执行成员，可粘贴或添加图片…"
                             : coordinator
-                              ? "输入需求，或用 @ 指定成员…"
-                              : "输入消息，@ 提及成员，/ 调用技能"
+                              ? "输入需求，@ 指定成员，或直接粘贴截图/图片…"
+                              : "输入消息，@ 提及成员，/ 调用技能，支持粘贴图片"
                     }
                     value={text}
                     disabled={disabled}
@@ -2003,6 +2250,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       setText(e.target.value);
                       setCursorPos(e.target.selectionStart ?? e.target.value.length);
                     }}
+                    onPaste={handleComposerPaste}
                     onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
                     onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
                     onKeyDown={(e) => {
@@ -2067,9 +2315,14 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                     task={sendMode === "task"} effectiveTask={autoMode.mode === "task"} autoSwitched={autoMode.autoSwitched}
                     coordinator={Boolean(coordinator)} automatic={autoDispatchEnabled}
                     saving={Boolean(daemonSettings.saving)} busy={sending} stoppingPlan={stoppingPlan} canStopPlan={canStopPlan}
-                    disabled={disabled} empty={!text.trim()}
+                    disabled={disabled} empty={!submitState.canSend && !submitState.disabledReason}
+                    sendDisabledReason={submitState.disabledReason}
+                    imageCount={imageQueue.length}
+                    imageMax={GROUP_IMAGE_MAX_COUNT}
+                    uploadingImages={submitState.uploadingCount > 0}
                     canMention={activeBots.length > 0} canPick={dispatchMembers.filter(member => member.enabled).length > 1}
                     picking={targetsOpen || dispatchTargets.length > 0} selected={dispatchTargets.length}
+                    onAttachImages={() => imageInputRef.current?.click()}
                     onMode={() => setSendMode(mode => mode === "task" ? "chat" : "task")}
                     onAuto={toggleAutoDispatch} onInsert={insertTrigger} onStopPlan={() => void stopPlan()} onSend={() => void submit()}
                     onPick={() => {
