@@ -974,3 +974,12 @@ export function matchMainstreamMcpServer(server: {
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+/** A display-name/keyword match is useful for icons, never for selecting a
+ * credential destination or an automatic endpoint change. */
+export function figmaConnectionKind(server?: { transport: string; url?: string | null }) {
+  if (!server?.url || server.transport !== "http") return;
+  const endpoint = server.url.trim().replace(/\/$/, "");
+  if (endpoint === MAINSTREAM_MCP_BY_ID["figma-remote"].url) return "figma-remote" as const;
+  if (endpoint === MAINSTREAM_MCP_BY_ID["figma-desktop"].url) return "figma-desktop" as const;
+}

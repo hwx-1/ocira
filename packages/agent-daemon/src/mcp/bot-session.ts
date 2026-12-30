@@ -1,6 +1,6 @@
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
-import type { BotMcpServerConfig } from "@myagent/protocol-sdk";
+import { figmaConnectionKind, type BotMcpServerConfig } from "@myagent/protocol-sdk";
 import { DynamicToolRegistry } from "../tools/dynamic-registry.js";
 import { McpManager, sourceToken } from "./registry.js";
 import { MCP_PAGE_SIZE, McpToolPages } from "./tool-pages.js";
@@ -110,6 +110,7 @@ export class BotMcpSession {
     const startProcess = server.transport === "stdio"
       ? { command: server.command!, args: server.args ?? [], cwd: this.options.cwd } : undefined;
     const endpoint = server.transport === "http" ? server.url! : undefined;
+    const desktop = figmaConnectionKind(server) === "figma-desktop";
     if (!preapproved) {
       const decision = await this.options.approve({
         ...trace, taskId: this.options.taskId, pluginId, serverName: server.name, toolName: "initialize",
@@ -133,16 +134,17 @@ export class BotMcpSession {
         ...(env && Object.keys(env).length ? { env } : {}),
         ...(startProcess ? { hostProcess: true } : {}),
         url: endpoint,
-        useAuthStore: Boolean(endpoint),
+        // The desktop connector must never receive a credential saved for the hosted server.
+        useAuthStore: Boolean(endpoint) && !desktop,
         openBrowser:
-          endpoint && this.options.openBrowser
+          endpoint && !desktop && this.options.openBrowser
             ? async (authUrl) => {
                 oauthOpened = true;
                 await this.options.openBrowser!({ serverName: server.name, url: authUrl, endpoint });
               }
             : undefined,
         // Interactive OAuth browser login or first npx/uvx fetch needs a generous budget.
-        timeoutMs: startProcess ? 120_000 : this.options.openBrowser ? 200_000 : 20_000
+        timeoutMs: desktop ? 8000 : startProcess ? 120_000 : this.options.openBrowser ? 200_000 : 20_000
       });
       signal.throwIfAborted();
       this.check(server);
@@ -233,7 +235,11 @@ export class BotMcpSession {
       assertAllowed();
       if (config) this.check(config);
       const terms = query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
-      const visible = list.filter(item => canSee(item) && terms.every(term =>
+      const desktop = figmaConnectionKind(config) === "figma-desktop";
+      const visible = list.filter(item => canSee(item) &&
+        (!desktop || (item.annotations?.destructiveHint !== true && (item.annotations?.readOnlyHint === true ||
+          /^(get_design_context|get_metadata|get_screenshot|get_variable_defs|get_code_connect_map|get_figjam|whoami)$/.test(item.name)))) &&
+        terms.every(term =>
         (item.name + " " + (item.description ?? "")).toLowerCase().includes(term)));
       // The desktop connection test receives names only. Never attach a full
       // catalog to a model turn or execute a sample operation during setup.

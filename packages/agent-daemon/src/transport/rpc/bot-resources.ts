@@ -105,7 +105,7 @@ export class BotResourcesRpc {
         })
       );
       const runtime = listUserMcpStatuses(servers.map(srv => srv.id));
-      reply({ servers, auth, runtime, blocker: mcpBlocker() });
+      reply({ servers, auth, runtime, blocker: mcpBlocker(), supportsFigmaSwitch: true });
     },
     "user.mcp.save": ({ params, reply }) => {
       const server = saveUserMcpServer({
@@ -118,9 +118,8 @@ export class BotResourcesRpc {
         enabled: params.enabled !== false,
         description: typeof params.description === "string" ? params.description : undefined
       });
-      if (!server.enabled) {
-        clearUserMcpStatus(server.id);
-      }
+      // A result from before this save no longer describes the edited configuration.
+      clearUserMcpStatus(server.id);
       this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       reply(server);
     },
@@ -158,6 +157,7 @@ export class BotResourcesRpc {
             )
           : undefined;
       const status = saveMcpStaticCredentials(key, {
+        replaceHttpAuth: params.replaceHttpAuth === true,
         ...(params.bearerToken !== undefined
           ? { bearerToken: params.bearerToken === null ? null : String(params.bearerToken) }
           : {}),

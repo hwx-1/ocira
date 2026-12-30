@@ -4,6 +4,7 @@ import type { WebSocket } from "ws";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import {
+  figmaConnectionKind,
   findMainstreamMcpById,
   matchMainstreamMcpServer,
   mcpCatalogSaveInput
@@ -12,7 +13,7 @@ import { daemonDb } from "../../db/sqlite.js";
 import { listUserMcpServers, saveBotMcpServer, saveUserMcpServer } from "../../system/bot-mcp.js";
 import { BotMcpSession, type McpGrantHandler } from "../../mcp/bot-session.js";
 import { getMcpAuthStatus, mcpAuthKey } from "../../mcp/oauth-store.js";
-import { setUserMcpStatus } from "../../mcp/user-mcp-status.js";
+import { clearUserMcpStatus, getUserMcpStatus, setUserMcpStatus } from "../../mcp/user-mcp-status.js";
 import { mcpGuidance } from "../../mcp/guidance.js";
 import {
   detectRequestedMcpPresets,
@@ -119,9 +120,11 @@ export class ChatMcp {
       const block = mcpBlocker();
       if (block) throw new Error(mcpBlockerReason(block));
       const signal = AbortSignal.timeout(240_000);
-      const live = () => !signal.aborted && !mcpBlocker() && this.connections.clients.has(ws) && clientOwner() === owner;
       const serverId = String(params.id);
-      setUserMcpStatus(serverId, { state: "connecting", updatedAt: Date.now() });
+      if (!listUserMcpServers().some(row => row.id === serverId && row.enabled)) throw new Error("请先启用 MCP 服务");
+      const ticket = setUserMcpStatus(serverId, { state: "connecting", updatedAt: Date.now() });
+      const live = () => getUserMcpStatus(serverId) === ticket && !signal.aborted && !mcpBlocker() &&
+        this.connections.clients.has(ws) && clientOwner() === owner;
       this.onUserMcpUpdated?.();
       const session = new BotMcpSession({
         botId: "", taskId: randomUUID(), signal, cwd: process.cwd(),
@@ -144,11 +147,12 @@ export class ChatMcp {
         if (!connect?.execute) throw new Error("未找到可用的全局 MCP 服务");
         const result = await connect.execute({ serverId }, { toolCallId: "inspect", messages: [], abortSignal: signal });
         if (result.error) throw new Error(result.error);
+        if (!live()) throw new Error("服务状态已变化，请重新检查");
         setUserMcpStatus(serverId, { state: "connected", toolCount: result.total, tools: result.loaded, updatedAt: Date.now() });
         this.onUserMcpUpdated?.();
         reply({ count: result.total, tools: result.loaded });
       } catch (err) {
-        setUserMcpStatus(serverId, {
+        if (getUserMcpStatus(serverId) === ticket) setUserMcpStatus(serverId, {
           state: "error",
           lastError: err instanceof Error ? err.message : String(err),
           updatedAt: Date.now()
@@ -172,6 +176,17 @@ export class ChatMcp {
 
       const existingServers = listUserMcpServers();
       let existing = rawId ? existingServers.find((item) => item.id === rawId) : undefined;
+      if (rawId && !existing) throw new Error("服务已移除，请刷新列表");
+      const switching = params.switchFigma === true;
+      if (switching) {
+        if (!existing || !figmaConnectionKind(existing) || !preset || !figmaConnectionKind(preset) ||
+            !existing.enabled || params.previousUrl !== existing.url || params.previousUpdatedAt !== existing.updatedAt) {
+          throw new Error("连接配置已变化，请重新打开 Figma 设置");
+        }
+        if (existingServers.some(row => row.id !== rawId && figmaConnectionKind(row) === preset.id)) {
+          throw new Error("已配置此连接方式，请直接管理已有服务");
+        }
+      }
       if (!existing && preset) {
         existing = existingServers.find(
           (item) => matchMainstreamMcpServer({ name: item.name, url: item.url, args: item.args })?.id === preset.id
@@ -181,8 +196,10 @@ export class ChatMcp {
 
       const resolvedPreset =
         preset ?? (existing ? matchMainstreamMcpServer({ name: existing.name, url: existing.url, args: existing.args }) : undefined);
-      const targetTransport = existing?.transport ?? resolvedPreset!.transport;
-      const targetUrl = existing?.url ?? resolvedPreset?.url ?? null;
+      const targetTransport = switching ? "http" : existing?.transport ?? resolvedPreset!.transport;
+      const targetUrl = switching ? preset!.url! : existing?.url ?? resolvedPreset?.url ?? null;
+      if (preset && !switching && !rawId && existing && figmaConnectionKind(preset) &&
+          figmaConnectionKind(existing) !== preset.id) throw new Error("同名服务的地址不同，请核对设置后手动连接");
 
       // Pre-flight credentials check for token/env-required MCP presets before persisting or spawning.
       const preflightAuthKey =
@@ -213,7 +230,7 @@ export class ChatMcp {
       }
 
       // Persist or re-enable server automatically on desktop toggle-on.
-      const server = existing
+      let server = existing
         ? existing.enabled
           ? existing
           : saveUserMcpServer({
@@ -228,14 +245,22 @@ export class ChatMcp {
             })
         : saveUserMcpServer(mcpCatalogSaveInput(resolvedPreset!));
 
+      // Probe a switch against an in-memory candidate. A failed probe leaves the
+      // previous configuration and the remote credentials in their original scopes.
+      const candidate = switching ? { ...server, url: targetUrl, description: preset!.descriptionZh } : undefined;
+      const prior = getUserMcpStatus(server.id);
+      const ticket = setUserMcpStatus(server.id, { state: "connecting", updatedAt: Date.now() });
       const signal = AbortSignal.timeout(240_000);
-      const live = () => !signal.aborted && !mcpBlocker() && this.connections.clients.has(ws) && clientOwner() === owner;
-      setUserMcpStatus(server.id, { state: "connecting", updatedAt: Date.now() });
+      const live = () => getUserMcpStatus(server.id) === ticket && !signal.aborted && !mcpBlocker() &&
+        this.connections.clients.has(ws) && clientOwner() === owner;
+      const sources = mcpSources(undefined, undefined, live);
+      const servers = () => candidate
+        ? sources.servers().flatMap(row => row.id === server.id && row.url === server.url &&
+          row.updatedAt === server.updatedAt ? [candidate] : [])
+        : sources.servers();
       this.onUserMcpUpdated?.();
-
       const session = new BotMcpSession({
-        botId: "", taskId: randomUUID(), signal, cwd: process.cwd(),
-        servers: mcpSources(undefined, undefined, live).servers,
+        botId: "", taskId: randomUUID(), signal, cwd: process.cwd(), servers,
         approve: async request => {
           const { summary, command } = mcpReview(request);
           return !!command && live() && this.review(ws, owner, "全局 MCP", summary, command, signal);
@@ -257,6 +282,14 @@ export class ChatMcp {
         if (!connect?.execute) throw new Error("未找到可用的全局 MCP 服务");
         const result = await connect.execute({ serverId: server.id }, { toolCallId: "connect", messages: [], abortSignal: signal });
         if (result.error) throw new Error(result.error);
+        if (!live()) throw new Error("服务状态已变化，请重新检查");
+        if (candidate) {
+          if (!servers().length || listUserMcpServers().some(row => row.id !== server.id && figmaConnectionKind(row) === preset!.id)) {
+            throw new Error("连接配置已变化，请刷新列表");
+          }
+          if (!result.total) throw new Error("未发现可用的 Figma 工具，原连接已保留");
+          if (server.url !== candidate.url) server = saveUserMcpServer(candidate);
+        }
         const status = setUserMcpStatus(server.id, {
           state: "connected",
           toolCount: result.total,
@@ -276,11 +309,16 @@ export class ChatMcp {
           auth: getMcpAuthStatus(authKey)
         });
       } catch (err) {
-        setUserMcpStatus(server.id, {
-          state: "error",
-          lastError: err instanceof Error ? err.message : String(err),
-          updatedAt: Date.now()
-        });
+        if (getUserMcpStatus(server.id) === ticket) {
+          if (candidate && candidate.url !== server.url) {
+            if (prior && prior.state !== "connecting") setUserMcpStatus(server.id, prior);
+            else clearUserMcpStatus(server.id);
+          } else setUserMcpStatus(server.id, {
+            state: "error",
+            lastError: err instanceof Error ? err.message : String(err),
+            updatedAt: Date.now()
+          });
+        }
         this.onUserMcpUpdated?.();
         throw err;
       } finally {

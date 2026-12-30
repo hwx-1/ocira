@@ -129,6 +129,7 @@ export function saveMcpOAuthTokens(key: string, oauth: StoredMcpOAuthTokens): vo
 export function saveMcpStaticCredentials(
   key: string,
   patch: {
+    replaceHttpAuth?: boolean;
     bearerToken?: string | null;
     clientId?: string | null;
     clientSecret?: string | null;
@@ -139,6 +140,17 @@ export function saveMcpStaticCredentials(
   const prev: StoredMcpAuthRecord = all[key] ?? { updatedAt: Date.now() };
   const next: StoredMcpAuthRecord = { ...prev, updatedAt: Date.now() };
 
+  // Explicit account changes must not silently reuse a cached token or a
+  // different OAuth client's secret. Validate before the single vault write.
+  if (patch.replaceHttpAuth) {
+    if (!key.startsWith("url:") || (!patch.bearerToken?.trim() && !patch.clientId?.trim())) {
+      throw new Error("请选择有效的 HTTP 凭证");
+    }
+    delete next.oauth;
+    delete next.bearerToken;
+    delete next.clientId;
+    delete next.clientSecret;
+  }
   if (patch.bearerToken !== undefined) {
     const trimmed = (patch.bearerToken ?? "").trim();
     if (!trimmed) {
