@@ -268,7 +268,9 @@ export class DagTools {
           const intent = task && daemonDb.getTaskRound(taskId, task.round)?.turnIntent;
           const requireWorkspaceChecks = task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit";
           if (entry.memoryCandidate || requireWorkspaceChecks) {
-            entry.checks = new WorkspaceChecks([primary, ...extra], abortSignal);
+            entry.checks = new WorkspaceChecks([primary, ...extra], abortSignal, {
+              inspectJob: (jobId) => daemonDb.getJob(jobId)
+            });
             entry.checksForMemoryOnly = !requireWorkspaceChecks;
           }
         }

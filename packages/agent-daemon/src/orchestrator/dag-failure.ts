@@ -6,7 +6,7 @@ import { describeNodeOutputProblem, type NodeOutputProblem } from "./output-guar
 const publicFailures = new Set([
   ...(["empty", "intro-only", "step-limit", "length", "content-filter", "interrupted"] as NodeOutputProblem[])
     .map(describeNodeOutputProblem),
-  "仍有未成功完成的下发任务", "任务已取消"
+  "仍有未成功完成的下发任务", "任务已取消", "验证命令失败"
 ]);
 
 // Return fixed descriptions so that structured failures never echo upstream payloads.
@@ -38,7 +38,8 @@ export function nodeFailure(node: RuntimeDagNode): DagFailure {
   return {
     nodeId: node.id,
     stage: node.recoveryStage ?? (node.isVerificationStep ? "verification" : "execution"),
-    summary: node.skipped ? "前置依赖未完成，此步骤未执行" : summarizeDagError(node.error)
+    summary: node.skippedByUser ? "已按你的设置跳过这一步，未执行" :
+      node.skipped ? "前置依赖未完成，此步骤未执行" : summarizeDagError(node.error)
   };
 }
 

@@ -89,6 +89,11 @@ export class DagScheduler {
         const task = daemonDb.getTask(taskId);
         if (task?.workerId) return executionContract(task);
       },
+      verifyWorkspaceChecks: async (taskId, signal) => {
+        const active = this.tasks.state.activeTasks.get(taskId);
+        if (!active || active.controller.signal !== signal || !active.checks?.size || active.checksForMemoryOnly) return;
+        return active.checks.verify();
+      },
       finalizeDocuments: (taskId, reply, signal) => {
         if (this.tasks.state.activeTasks.get(taskId)?.controller.signal !== signal) return;
         return this.tasks.state.taskDocuments.get(taskId)?.finish(reply);

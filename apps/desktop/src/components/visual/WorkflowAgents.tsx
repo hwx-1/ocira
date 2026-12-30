@@ -2,7 +2,8 @@ import React from "react";
 import { ChevronRight } from "lucide-react";
 import type { VisualNodeItem, VisualOverview } from "./agent-visual-model";
 import { ordinal, primaryStep, stepSummary, type WorkflowView } from "./workflow-view";
-import { StepGlyph, StepState } from "./WorkflowParts";
+import { StepState } from "./WorkflowParts";
+import { ExecutionAvatar } from "./ExecutionAvatar";
 
 /** A planned role and an ephemeral worker claim have different owners. Keep
  * the real claim tree separate, and group the plan by executor in this round. */
@@ -22,7 +23,7 @@ export function WorkflowAgents({ items, view, overview, onSelect }: {
       {[...groups].map(([id, steps]) => {
         const active = primaryStep(steps)!;
         return <div className="oc-flow-agent-row" key={id}>
-          <div><StepGlyph item={active} size={20} /><strong title={active.agentName}>{active.agentName}</strong></div>
+          <div><ExecutionAvatar id={id} size={26} /><strong title={active.agentName}>{active.agentName}</strong></div>
           <div>{steps.map(step => <button type="button" key={step.nodeId} onClick={() => onSelect(step.nodeId)}>
             <StepState item={step} view={view} iconOnly />
             <span>{ordinal(view.positions.get(step.nodeId)!)}　{step.title}</span>

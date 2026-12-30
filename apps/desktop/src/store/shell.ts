@@ -108,7 +108,6 @@ interface ShellState {
   focusedPaneId: string | null;
   /** 右侧工作面板：与中央对话并排，所有功能标签在右侧多开与切换，不覆盖对话区 */
   dockOpen: boolean;
-  syncInitialSummary: (show: boolean) => void;
   hideTaskSummary: () => void;
   dockTabs: DockTab[];
   dockTab: DockTab | null;
@@ -242,19 +241,6 @@ export const useShell = create<ShellState>((set, get) => ({
     state.setDockTabStripLimit(state.dockTabStripLimit === null ? TAB_STRIP_TIGHT_WIDTH : null, true);
   },
 
-  syncInitialSummary(show) {
-    // Leave explicit dock preferences (including an intentionally closed dock) alone.
-    try {
-      if (localStorage.getItem(DOCK_PREFS_KEY) !== null) return;
-    } catch { return; }
-    // The automatic preview is transient. Only explicit interactions persist the dock.
-    const state = get();
-    if (show && !state.dockOpen && !state.dockTabs.length) {
-      set({ dockWidth: 346, dockOpen: true, dockTabs: ["summary"], dockTab: "summary" });
-    } else if (!show && state.dockTab === "summary" && state.dockTabs.length === 1 && !state.dockMaximized) {
-      set({ dockWidth: DOCK_DEFAULT_WIDTH, dockOpen: false, dockTabs: [], dockTab: null });
-    }
-  },
   hideTaskSummary() {
     // The task-only tab can be restored when a task is opened again.
     if (get().dockTab === "summary") set({ dockOpen: false, dockMaximized: false });

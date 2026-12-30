@@ -134,7 +134,10 @@ export class DaemonEvents {
       }
       return;
     }
-    const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event });
+    // Local desktop controls must not appear on remote or plain WebSocket clients.
+    const grant = event.type === "approval.required" && event.canAlwaysAllow === true;
+    const shared = grant ? { ...event, canAlwaysAllow: undefined } : event;
+    const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: shared });
     const seq = typeof event.seq === "number" ? event.seq : undefined;
     const type = String(event.type ?? "");
     const terminalId = String(event.terminalId ?? "");
@@ -143,15 +146,22 @@ export class DaemonEvents {
     for (const client of this.services.connections.clients) {
       if (client.readyState !== WebSocket.OPEN || !this.services.connections.isAuthed(client)) continue;
       const pairingId = this.services.connections.remotePairingIds.get(client);
+      if (grant || type === "approval.conversationChanged") {
+        if (!pairingId && this.services.connections.isStdio(client)) {
+          this.services.connections.sendTo(client, event);
+          continue;
+        }
+        if (!grant) continue;
+      }
       const desktopComputer = type === "computer.action" || type === "approval.required" &&
         event.desktopOnly && String(event.actionType).startsWith("computer.");
       if (desktopComputer && (pairingId || !this.services.connections.isStdio(client))) continue;
       if (pairingId) {
-        if (projection === null) projection = new RemotePolicy().event(event);
+        if (projection === null) projection = new RemotePolicy().event(shared);
         if (!projection) continue;
         // 远控只收到自己 attach 的终端输出，其他终端内容不外泄
         if (terminalEvent && !this.services.terminal.remoteTerminals.get(client)?.has(terminalId)) continue;
-        const frame = projection === event ? payload :
+        const frame = projection === shared ? payload :
           JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: projection });
         remoteStream.deliver(pairingId, client, frame, seq, typeof event.taskId === "string" ? event.taskId : undefined);
         continue;

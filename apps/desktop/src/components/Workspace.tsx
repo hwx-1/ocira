@@ -6,6 +6,7 @@ import type { DesktopCloudAccount, SandboxMode, TaskModelChoice } from "@myagent
 import { executionTask, useExecutionActivity, type ActivityTask, type ExecutionFocus, type InspectWorkflow } from "./visual/execution-activity";
 import { savedFolders, uniqueFolders } from "../lib/project-folders";
 import { approvalLabelKey } from "../lib/permission-presets";
+import type { FileReviewScope } from "../hooks/useFileReviewScope";
 import { useTaskFiles } from "../hooks/useTaskFiles";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
@@ -343,6 +344,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     []
   );
   const resolving = useRef(new Set<string>());
+  const reviewTargets = useRef(new Map<string, (focus: boolean) => boolean>());
   const [approvalBusy, setApprovalBusy] = useState<Record<string, "approve" | "reject">>({});
   const [focusChangeFile, setFocusChangeFile] = useState<{ path: string; nonce: number } | null>(null);
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
@@ -401,7 +403,6 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   };
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const execution = useExecutionActivity(view === "tasks" ? selectedId : null, selectedTask ? [executionTask(selectedTask, detail)] : []);
-  const [workflowHost, setWorkflowHost] = useState<HTMLDivElement | null>(null);
   const executionTasks = useMemo(() => {
     const map = new Map<string, TaskSummary & ActivityTask>(ws.tasks.map((task) => [task.id, task]));
     for (const task of Object.values(ws.externalTasks)) {
@@ -417,15 +418,22 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
   const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
 
-  /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
+  const [reviewScope, setReviewScope] = useState<FileReviewScope | null>(null);
+  const [editorEdit, setEditorEdit] = useState<{ owner: string; taskId: string } | null>(null);
+  const reviewOwner = JSON.stringify([view, view === "tasks" ? promptDraftKey : reviewScope?.id ?? contextProjectPath,
+    view === "bot" ? botChatId : null]);
+  /** 审阅跟随当前对话。编辑器直接派发的改写另有任务 ID，仅在发起它的对话显示。 */
   const fileProposals = useMemo<FileProposal[]>(() => {
+    const taskIds = new Set(view === "tasks" ? (selectedId ? [selectedId] : []) : reviewScope?.taskIds);
+    if (editorEdit?.owner === reviewOwner) taskIds.add(editorEdit.taskId);
     return ws.approvals
-      .filter((a) => a.actionType === "fs.writeFile" && !a.payload.externalOutput && Boolean(a.payload.filePath))
+      .filter((a) => taskIds.has(a.taskId) && a.actionType === "fs.writeFile" &&
+        !a.payload.externalOutput && Boolean(a.payload.filePath))
       .map((a) => {
         const relPath = String(a.payload.filePath);
         const task = ws.tasks.find((t) => t.id === a.taskId) ?? ws.externalTasks[a.taskId];
-        // 多根工作区：引擎在审批里带出该改动所属的根，缺省回落任务主目录
-        const root = a.payload.rootPath ?? task?.workspacePath ?? workspace;
+        // Older hosts may omit the root. Use the task's isolated checkout when present.
+        const root = a.payload.rootPath ?? task?.worktreePath ?? task?.workspacePath ?? workspace;
         return {
           approvalId: a.approvalId,
           taskId: a.taskId,
@@ -437,7 +445,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
           createdAt: a.createdAt
         };
       });
-  }, [ws.approvals, ws.tasks, ws.externalTasks, workspace]);
+  }, [ws.approvals, ws.tasks, ws.externalTasks, workspace, view, selectedId, reviewScope, reviewOwner, editorEdit]);
 
   const recentWorkspaces = useMemo(() => {
     const set = new Set<string>();
@@ -928,9 +936,10 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         preferredModelId: ws.taskModels === null && editorModelId ? editorModelId : undefined,
         attachmentIds: []
       });
+      setEditorEdit({ owner: reviewOwner, taskId });
       return { taskId };
     },
-    [ws]
+    [ws, reviewOwner]
   );
 
   const handleStop = useCallback(async () => {
@@ -943,12 +952,12 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [selectedTask, ws]);
 
   const handleResolve = useCallback(
-    async (approvalId: string, approved: boolean, content?: string, feedback?: string, inline = false) => {
+    async (approvalId: string, approved: boolean, content?: string, feedback?: string, inline = false, scope?: "conversation") => {
       if (resolving.current.has(approvalId)) return false;
       resolving.current.add(approvalId);
       setApprovalBusy((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
       try {
-        await ws.resolveApproval(approvalId, approved, content, feedback);
+        await ws.resolveApproval(approvalId, approved, content, feedback, scope);
         return true;
       } catch (err) {
         if (!inline) setSubmitError(err instanceof Error ? err.message : String(err));
@@ -1126,7 +1135,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
 
   const renderExecution = (
     task: TaskSummary, open: boolean, onClose: () => void, focus?: ExecutionFocus,
-    onInspect?: InspectWorkflow, onMinimize?: () => void, previewHost?: HTMLElement | null
+    onInspect?: InspectWorkflow, onMinimize?: () => void
   ) => (
     <FloatingExecutionPanel
       key={`${task.id}:${task.round ?? 1}`}
@@ -1134,7 +1143,6 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
       onClose={onClose}
       onInspect={onInspect}
       onMinimize={onMinimize}
-      previewHost={previewHost}
       task={task}
       detail={ws.details[task.id]}
       experts={ws.experts}
@@ -1179,17 +1187,14 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   const primaryHidden = focusedTools || view === "workspace";
   const dockTask = view === "tasks" ? selectedTask : null;
   const taskFiles = useTaskFiles(dockTask, dockTask ? detail : undefined);
-  useEffect(() => {
-    useShell.getState().syncInitialSummary(Boolean(dockTask) && toolsAvailableWidth >= 1024);
-  }, [dockTask?.id, toolsAvailableWidth]);
   // A saved task inspector has no content on the new-task screen. Do not
   // close other tools or discard any mounted tab when changing views.
   useLayoutEffect(() => {
     if (!dockTask && ws.tasksReady) useShell.getState().hideTaskSummary();
   }, [dockTask?.id, ws.tasksReady]);
   const dockPendingApprovals = dockTask ? ws.approvals.filter((approval) => approval.taskId === dockTask.id) : [];
-  const previewOpen = execution.mode === "activity" && !dockPendingApprovals.length && dockTask?.status !== "waiting_input";
-  const previewInDock = previewOpen && dockTask && dockVisible && dockTab === "summary";
+  const previewOpen = execution.mode === "activity" &&
+    (execution.minimized || (!dockPendingApprovals.length && dockTask?.status !== "waiting_input"));
   const openConversationView = (next: "chat" | "groups") => {
     if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
@@ -1236,12 +1241,13 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   return (
     <DelegatedOverlayAllowed.Provider value={authenticated}>
     <DecisionContext.Provider value={{
+      reviewTargets: reviewTargets.current,
       details: ws.details, approvals: ws.approvals, connected: ws.connState === "open",
       approvalsReady: ws.approvalsReady, busy: approvalBusy, ensureDetail: ws.ensureDetail,
       refresh: async taskId => {
         await Promise.allSettled([ws.refreshTasks(), ws.ensureDetail(taskId, true), ws.refreshApprovals()]);
       },
-      resolve: (id, approved, feedback) => handleResolve(id, approved, undefined, feedback, true)
+      resolve: (id, approved, feedback, scope) => handleResolve(id, approved, undefined, feedback, true, scope)
     }}>
     <ProjectNavigation.Provider value={setActivityPath}>
     <GroupShareContext.Provider value={setShare}>
@@ -1340,10 +1346,9 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
 
       <div className="oc-panes flex min-h-0 min-w-0 flex-1" inert={drawerOpen}>
       <div className={focusedTools ? "hidden" : "oc-stage flex min-h-0 min-w-0 flex-1 flex-col"}>
-        <DesktopToolbar project={page === "groups" && groupName ? t("nav.groups")
+        {!dockTask && <DesktopToolbar project={page === "groups" && groupName ? t("nav.groups")
           : page === "tasks" || page === "workspace" ? baseName(contextProjectPath) : undefined}
-          title={pageName} branch={page === "tasks" ? selectedTask?.branchName : null}
-          task={Boolean(dockTask)} />
+          title={pageName} />}
       <div
         className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-0 flex-1 flex-col`}
         hidden={primaryHidden || botChatVisible}
@@ -1374,6 +1379,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
               dockOpen={dockSplit}
               onGroupNameChange={setGroupName}
               onProjectPathChange={setGroupProjectPath}
+              onFileReviewScope={setReviewScope}
               permissions={conversationPermissions}
             />
           </GroupModelNames>
@@ -1382,6 +1388,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         <DeferredWorkspaceView>
           <ChatView
             chat={chat}
+            onFileReviewScope={setReviewScope}
             sessionRequest={conversation?.botId === null ? conversation : undefined}
             onSessionHandled={() => setConversation(undefined)}
             onOpenTeam={openTeam}
@@ -1463,9 +1470,10 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
           computerWindowNonce={computerWindowNonce}
           executionOpen={execution.mode === "board"}
           executionPanel={renderExecution(selectedTask, execution.mode === "board" || previewOpen, execution.close, execution.focus,
-            previewOpen ? (id, target) => execution.inspect(selectedTask.id, id, target) : undefined, execution.minimize, previewInDock ? workflowHost : null)}
+            previewOpen ? (id, target) => execution.inspect(selectedTask.id, id, target) : undefined, execution.minimize)}
           onToggleExecution={() => execution.toggle(selectedTask.id)}
           onOpenExecution={(nodeId) => execution.inspect(selectedTask.id, nodeId)}
+          onStop={handleStop}
           composer={closedGroupTask && taskGroupId ? (
             <div className="flex flex-wrap items-center gap-2 rounded-xl bg-subtle px-3 py-2 text-xs">
               <span className="mr-auto text-fg-muted">本次群任务已结束。回群后可引用公开结果继续讨论。</span>
@@ -1496,6 +1504,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
           <DeferredWorkspaceView>
             <BotChatView
               key={chatBot.id}
+              onFileReviewScope={botChatVisible ? setReviewScope : undefined}
               sessionRequest={conversation?.botId === chatBot.id ? conversation : undefined}
               onSessionHandled={() => setConversation(undefined)}
               bot={chatBot}
@@ -1723,7 +1732,6 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         onMenuOpenChange={setDockMenuOpen}
         summaryPane={
           <TaskSummaryPane
-            workflowMount={previewInDock ? setWorkflowHost : undefined}
             files={taskFiles}
             needsApproval={dockPendingApprovals.length > 0}
             approvalPolicy={permissionSettingsReady ? t(approvalLabelKey[daemonSettings.settings.approval.policy]) : undefined}
@@ -1835,7 +1843,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
           )
         }
         terminalPane={<DeferredWorkspaceView><DockTerminalPane cwd={contextProjectPath} connected={ws.connState === "open"} /></DeferredWorkspaceView>}
-        browserPane={<DeferredWorkspaceView><DockBrowserPane navigationRequest={browserRequest} overlayOpen={!authenticated || Boolean(removeTarget) || searchOpen || delegatedOverlayOpen || agentDialogOpen || (view === "tasks" && execution.mode === "board") || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} /></DeferredWorkspaceView>}
+        browserPane={<DeferredWorkspaceView><DockBrowserPane navigationRequest={browserRequest} overlayOpen={!authenticated || Boolean(removeTarget) || searchOpen || delegatedOverlayOpen || agentDialogOpen || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} /></DeferredWorkspaceView>}
         gitPane={
           <DeferredWorkspaceView>
             <GitPanel

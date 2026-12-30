@@ -37,6 +37,16 @@ describe("StageFollowUpCard", () => {
     expect(html).toContain("填入输入框编辑");
   });
 
+  it("reports a settled project turn without a pending checkpoint for skipped work", () => {
+    const html = renderToStaticMarkup(<StageFollowUpCard
+      followUp={{ ...sample, stage: { title: "本轮完成 1/2 个步骤", completed: ["检查样式"], remaining: "失败后已自动跳过「读取配置」" } }}
+      turnStatus="failed" hasSkippedSteps interactive={false} />);
+    expect(html).toContain("本轮已结束");
+    expect(html).toContain("失败后已自动跳过");
+    expect(html).not.toContain("当前阶段受阻");
+    expect(html).not.toContain("后续阶段");
+  });
+
   it("hides action buttons on historical turns while keeping the stage checkpoint recap", () => {
     const html = renderToStaticMarkup(
       <StageFollowUpCard

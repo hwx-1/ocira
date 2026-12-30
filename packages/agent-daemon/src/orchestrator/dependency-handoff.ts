@@ -150,7 +150,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
 }
 
 const NODE_ID = /^[A-Za-z0-9_\-]{1,60}$/u;
-const RESERVED_ID = /^(?:r\d+_|planner$|summary$|orchestrator(?:-|$)|fix_|reverify|delivery_retry$)/iu;
+const RESERVED_ID = /^(?:r\d+_|planner$|summary$|orchestrator(?:-|$)|fix_|reverify|delivery_retry$|check_reverify$)/iu;
 // The desktop also indexes these identifiers in a plain object when replaying a turn.
 const reservedPlannerId = (id: string) => RESERVED_ID.test(id) || Object.hasOwn(Object.prototype, id);
 
@@ -277,9 +277,18 @@ export function assessVerification(
   if (correctedWrite >= 0 && checksAfterCorrection.length === 0) {
     return { passed: false, reason: "已改用工作区内路径写入验证文件，但未观察到写入后的验证命令", recoverableFailure: false };
   }
-  const latestChecks = new Map(checks.map((entry) => [entry.checkKey ?? entry.target, entry]));
-  const hadFailures = [...latestChecks.values()].some((entry) => entry.status === "error" && !entry.executionBlocked);
-  const outstanding = [...latestChecks.values()].some((entry) => entry.status === "rejected" || entry.status === "pending" || entry.executionBlocked);
+  const indexedChecks = checks.map((entry, idx) => ({ entry, idx }));
+  const latestChecks = new Map(indexedChecks.map((item) => [item.entry.checkKey ?? item.entry.target, item]));
+  const lastPassedIdx = indexedChecks.reduce((max, item) => (item.entry.status === "ok" ? Math.max(max, item.idx) : max), -1);
+  const hadFailures = [...latestChecks.values()].some(({ entry }) => entry.status === "error" && !entry.executionBlocked);
+  const outstanding = [...latestChecks.values()].some(({ entry, idx }) => {
+    if (entry.status === "pending") return true;
+    if (entry.status === "rejected" || entry.executionBlocked) {
+      // An earlier exploratory/blocked command (e.g. exit 127 command not found) superseded by a later passing check does not poison verification.
+      return lastPassedIdx < 0 || idx > lastPassedIdx;
+    }
+    return false;
+  });
   if (marker === "VERIFY_FAILED") {
     return {
       passed: false, reason: hadFailures ? "验证命令失败" : "报告验证失败，但未观察到对应的失败命令",

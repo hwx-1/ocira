@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, CircleX, ListChecks, ShieldAlert } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, ChevronUp, CircleDashed, CircleDot, CirclePause, CircleX, LoaderCircle, ShieldAlert, SkipForward } from "lucide-react";
 import type { NodeState } from "../../lib/workspace-types";
 import { formatDuration } from "./activity-model";
 
@@ -8,6 +8,7 @@ export interface PlanChecklistProps {
   expertName: (id: string) => string;
   onOpenNode?: (nodeId: string) => void;
   goal?: string;
+  paused?: boolean;
   /** floating：悬浮在对话框上方，收起为紧凑进度条，展开向上浮出不撑开对话流；inline：常规内联卡片 */
   variant?: "floating" | "inline";
   defaultOpen?: boolean;
@@ -15,9 +16,9 @@ export interface PlanChecklistProps {
 
 function pickHeadlineNode(nodes: NodeState[]): NodeState | undefined {
   return (
-    nodes.find((n) => n.status === "running") ??
     nodes.find((n) => n.status === "waiting_approval") ??
-    nodes.find((n) => n.status === "failed") ??
+    nodes.find((n) => n.status === "running") ??
+    nodes.find((n) => n.status === "failed" && !n.recoveredBy && !n.skipped) ??
     nodes.find((n) => n.status === "pending") ??
     nodes[nodes.length - 1]
   );
@@ -34,12 +35,18 @@ export function PlanChecklist({
   expertName,
   onOpenNode,
   goal,
+  paused,
   variant = "floating",
   defaultOpen = false
 }: PlanChecklistProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [goalExpanded, setGoalExpanded] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const close = () => {
+    setOpen(false);
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  };
 
   useEffect(() => {
     if (variant !== "floating" || !open) return;
@@ -50,7 +57,7 @@ export function PlanChecklist({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing) close();
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -62,11 +69,15 @@ export function PlanChecklist({
 
   if (nodes.length === 0) return null;
 
-  const done = nodes.filter((n) => n.status === "completed").length;
-  const failed = nodes.filter((n) => n.status === "failed").length;
-  const running = nodes.some((n) => n.status === "running");
-  const waitingApproval = nodes.some((n) => n.status === "waiting_approval");
+  const completed = new Set(nodes.filter(n => n.status === "completed").map(n => n.nodeId));
+  const recovered = (n: NodeState) => !!n.recoveredBy && completed.has(n.recoveredBy);
+  const done = completed.size + nodes.filter(n => n.status !== "completed" && recovered(n)).length;
+  const failed = nodes.filter(n => n.status === "failed" && !recovered(n) && !n.skippedByUser && !n.skipped).length;
   const headlineNode = pickHeadlineNode(nodes);
+  const headlineIcon = paused ? <CirclePause size={14} className="shrink-0 text-amber" /> :
+    headlineNode?.status === "waiting_approval" ? <ShieldAlert size={14} className="shrink-0 text-amber" /> :
+    done === nodes.length ? <CheckCircle2 size={14} className="shrink-0 text-green" /> :
+    <CircleDot size={14} className="shrink-0 text-fg" />;
   const donePct = (done / nodes.length) * 100;
   const failedPct = (failed / nodes.length) * 100;
   const trimmedGoal = goal?.trim() ?? "";
@@ -76,13 +87,13 @@ export function PlanChecklist({
     <span className={`flex h-1 ${widthClass} overflow-hidden rounded-full bg-active`}>
       {done > 0 && (
         <span
-          className="block h-full bg-blue transition-[width] duration-500"
+          className="block h-full bg-fg motion-safe:transition-[width] motion-safe:duration-300"
           style={{ width: `${donePct}%` }}
         />
       )}
       {failed > 0 && (
         <span
-          className="block h-full bg-fg-muted transition-[width] duration-500"
+          className="block h-full bg-red motion-safe:transition-[width] motion-safe:duration-300"
           style={{ width: `${failedPct}%` }}
         />
       )}
@@ -90,7 +101,7 @@ export function PlanChecklist({
   );
 
   const renderStepList = () => (
-    <ol className="m-0 flex list-none flex-col gap-[3px] p-0">
+    <ol className="m-0 flex list-none flex-col gap-px p-0">
       {nodes.map((node) => {
         const isRunning = node.status === "running";
         const duration =
@@ -101,29 +112,22 @@ export function PlanChecklist({
           <li key={node.nodeId}>
             <button
               type="button"
-              className="group flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-[4px] text-left text-[12.5px] transition-colors hover:bg-hover/70 disabled:cursor-default disabled:hover:bg-transparent"
-              onClick={() => onOpenNode?.(node.nodeId)}
+              className={`group flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left text-[13px] transition-colors hover:bg-hover disabled:cursor-default ${isRunning ? "bg-subtle" : ""}`}
+              onClick={() => {
+                if (variant === "floating") setOpen(false);
+                onOpenNode?.(node.nodeId);
+              }}
               disabled={!onOpenNode}
-              title={node.instruction || node.title}
+              title={[node.instruction || node.title, duration].filter(Boolean).join("\n")}
             >
-              <StepBox status={node.status} />
-              <span
-                className={`min-w-0 truncate ${
-                  node.status === "completed"
-                    ? "text-fg-faint line-through decoration-fg-faint/50"
-                    : node.status === "failed"
-                      ? "text-red"
-                      : isRunning
-                        ? "thread-shimmer font-medium"
-                        : "text-fg"
-                }`}
-              >
+              <StepBox node={node} recovered={recovered(node)} paused={paused} />
+              <span className="min-w-0 truncate font-medium text-fg">
                 {node.title}
               </span>
-              <span className="ml-auto shrink-0 text-[11px] text-fg-faint opacity-0 transition-opacity group-hover:opacity-100">
+              <span className="ml-auto max-w-[30%] truncate text-xs text-fg-muted">
                 {expertName(node.expertId)}
               </span>
-              {duration && <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{duration}</span>}
+              {onOpenNode && <ChevronRight size={14} aria-hidden className="shrink-0 text-fg-muted" />}
             </button>
           </li>
         );
@@ -153,12 +157,13 @@ export function PlanChecklist({
       <div className={open ? "invisible pointer-events-none" : ""}>
         <button
           type="button"
+          ref={trigger}
           onClick={() => setOpen(true)}
           aria-expanded={open}
           aria-label={`展开计划进度表（已完成 ${done}/${nodes.length}）`}
-          className="flex h-9 w-full min-w-0 items-center gap-2 rounded-2xl bg-surface/95 px-3.5 text-left text-[12px] shadow-[0_6px_20px_-6px_rgba(15,23,42,0.14)] ring-1 ring-line backdrop-blur-md transition-colors hover:bg-hover/60"
+          className="flex h-9 w-full min-w-0 items-center gap-2.5 rounded-2xl bg-surface px-3.5 text-left text-[12px] transition-colors hover:bg-hover/60"
         >
-          <StatusGlyph running={running} waitingApproval={waitingApproval} failed={failed > 0} allDone={done === nodes.length} />
+          {headlineIcon}
           <span className="shrink-0 font-medium text-fg">计划</span>
           <span className="shrink-0 text-[11.5px] tabular-nums text-fg-muted">
             {done}/{nodes.length}
@@ -191,12 +196,13 @@ export function PlanChecklist({
         >
           <button
             type="button"
-            onClick={() => setOpen(false)}
+            onClick={close}
+            autoFocus
             aria-expanded={open}
             aria-label="收起计划进度表"
-            className="flex shrink-0 items-center gap-2 border-b border-line/70 px-3.5 py-2 text-left text-[12px] transition-colors hover:bg-hover/50"
+            className="flex h-9 shrink-0 items-center gap-2.5 border-b border-line/70 px-3.5 text-left text-[12px] transition-colors hover:bg-hover/50"
           >
-            <StatusGlyph running={running} waitingApproval={waitingApproval} failed={failed > 0} allDone={done === nodes.length} />
+            {headlineIcon}
             <span className="shrink-0 font-medium text-fg">计划</span>
             <span className="shrink-0 text-[11.5px] tabular-nums text-fg-muted">
               {done}/{nodes.length}
@@ -208,7 +214,8 @@ export function PlanChecklist({
             </span>
           </button>
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+            {renderStepList()}
             {trimmedGoal && (
               <div className="mb-2 px-1.5 text-[12px] leading-[1.55] text-fg-muted">
                 <p className={longGoal && !goalExpanded ? "m-0 line-clamp-2" : "m-0"}>{trimmedGoal}</p>
@@ -223,7 +230,6 @@ export function PlanChecklist({
                 )}
               </div>
             )}
-            {renderStepList()}
           </div>
         </div>
       )}
@@ -231,59 +237,13 @@ export function PlanChecklist({
   );
 }
 
-function StatusGlyph({
-  running,
-  waitingApproval,
-  failed,
-  allDone
-}: {
-  running: boolean;
-  waitingApproval: boolean;
-  failed: boolean;
-  allDone: boolean;
-}) {
-  if (running) {
-    return (
-      <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full bg-thinking-accent/15">
-        <span className="h-[6px] w-[6px] animate-pulse rounded-full bg-thinking-accent" />
-      </span>
-    );
-  }
-  if (waitingApproval) return <ShieldAlert size={13.5} className="shrink-0 text-blue" />;
-  if (failed) return <CircleX size={13.5} className="shrink-0 text-red" />;
-  if (allDone) {
-    return (
-      <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-blue text-white">
-        <Check size={10} strokeWidth={3} />
-      </span>
-    );
-  }
-  return <ListChecks size={13.5} className="shrink-0 text-fg-muted" />;
-}
-
-function StepBox({ status }: { status: NodeState["status"] }) {
-  switch (status) {
-    case "completed":
-      return (
-        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-blue text-white">
-          <Check size={10} strokeWidth={3} />
-        </span>
-      );
-    case "failed":
-      return <CircleX size={14} className="shrink-0 text-red" />;
-    case "waiting_approval":
-      return <ShieldAlert size={14} className="shrink-0 text-blue" />;
-    case "running":
-      return (
-        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full bg-thinking-accent/15">
-          <span className="h-[6px] w-[6px] animate-pulse rounded-full bg-thinking-accent" />
-        </span>
-      );
-    default:
-      return (
-        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center">
-          <span className="h-[6px] w-[6px] rounded-full bg-fg-faint/40" />
-        </span>
-      );
-  }
+function StepBox({ node, recovered, paused }: { node: NodeState; recovered: boolean; paused?: boolean }) {
+  const status = node.status;
+  if (recovered || status === "completed") return <CheckCircle2 size={14} className="shrink-0 text-green" aria-label={recovered ? "已修复" : "已完成"} />;
+  if (node.skippedByUser || node.skipped) return <SkipForward size={14} className="shrink-0 text-fg-muted" aria-label="已跳过" />;
+  if (status === "failed") return <CircleX size={14} className="shrink-0 text-red" aria-label="失败" />;
+  if (status === "waiting_approval") return <ShieldAlert size={14} className="shrink-0 text-amber" aria-label="待审批" />;
+  if (status === "running") return paused ? <CirclePause size={14} className="shrink-0 text-amber" aria-label="已暂停" /> :
+    <LoaderCircle size={14} className="shrink-0 text-[#2463c1] motion-safe:animate-spin dark:text-[#8ab8ff]" aria-label="执行中" />;
+  return <CircleDashed size={14} className="shrink-0 text-fg-faint" aria-label="待执行" />;
 }

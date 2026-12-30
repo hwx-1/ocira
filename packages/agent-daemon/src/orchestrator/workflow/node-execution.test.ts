@@ -9,6 +9,7 @@ import type { WorkflowServices } from "./services.js";
 
 function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
   clarify?: boolean; verify?: boolean; coordinatedStep?: boolean; resolveTools?: WorkflowServices["resolveTools"];
+  verifyWorkspaceChecks?: DagEngineHooks["verifyWorkspaceChecks"];
 } = {}) {
   const events: Record<string, unknown>[] = [];
   const onTurnCompleted = vi.fn();
@@ -19,6 +20,7 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
   const orchestrator = new MultiExpertDagOrchestrator({
     getAllSystemTools: () => tools as ReturnType<DagEngineHooks["getAllSystemTools"]>,
     getTurnIntent: () => options.clarify ? "clarify" : "default",
+    verifyWorkspaceChecks: options.verifyWorkspaceChecks,
     broadcast: event => events.push(event), runAgentLoop, onTurnCompleted
   }, {
     tasks: {
@@ -127,4 +129,37 @@ it("preserves a user question raised during supplemental verification", async ()
   expect(attempts).toBe(2);
   expect(TaskInputSchema.parse(engine.onTurnCompleted.mock.calls[0][0].input).sections[0].questions[0].question)
     .toBe("是否继续核对第二个项目？");
+});
+
+it("runs one in-loop check_reverify pass for stale or timed-out checks, but never retries user-rejected checks", async () => {
+  let staleCalls = 0;
+  let fixed = false;
+  const staleEngine = harness(async input => {
+    staleCalls++;
+    if (input.node.id === "check_reverify") {
+      expect(input.prompt).toContain("闭环自检");
+      expect(input.prompt).toContain("pnpm");
+      fixed = true;
+      return answer("已在最终文件版本重新运行 pnpm test 并全部通过。");
+    }
+    return answer("已完成代码改动。");
+  }, {
+    verifyWorkspaceChecks: async () => fixed
+      ? [{ key: "k", runner: "pnpm", status: "passed", exitCode: 0 }]
+      : [{ key: "k", runner: "pnpm", status: "stale", reason: "files_changed", exitCode: 0 }]
+  });
+  await staleEngine.run();
+  expect(staleCalls).toBe(2);
+  expect(staleEngine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
+
+  let rejectedCalls = 0;
+  const rejectedEngine = harness(async () => {
+    rejectedCalls++;
+    return answer("已完成代码改动，测试命令被用户拒绝。");
+  }, {
+    verifyWorkspaceChecks: async () => [{ key: "k", runner: "pnpm", status: "blocked", reason: "rejected", exitCode: -1 }]
+  });
+  await rejectedEngine.run();
+  expect(rejectedCalls).toBe(1);
+  expect(rejectedEngine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
 });

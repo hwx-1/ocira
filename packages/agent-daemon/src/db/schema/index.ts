@@ -3,7 +3,7 @@ import { initializeMemory } from "../../memory/storage/schema.js";
 import { memoryMigrationProgress } from "../../system/startup-diagnostic.js";
 import { PluginRegistryStore } from "../../plugin-registry/store.js";
 import { communicationTables, historyTables } from "./communication.js";
-import { executionTables } from "./execution.js";
+import { conversationApprovalTables, executionTables } from "./execution.js";
 import { usageTables, toolCallTables, migrateUsage } from "./usage.js";
 import { modelTables, migrateModels } from "./models.js";
 import { taskTables, migrateTaskExecution, migrateTaskArchive, migrateTaskOptions } from "./tasks.js";
@@ -35,7 +35,7 @@ export function initializeSchema(db: Database.Database, homeDir: string) {
     pluginTables, chatTables, botTables, groupTables,
     boardTables, followUpTables, toolCallTables, workerTables,
     mailboxTables, workerAuditTables, runTables, automationTables,
-    botRunTables, botAlertTables, webhookTables,
+    botRunTables, botAlertTables, webhookTables, conversationApprovalTables,
   ].join("\n"));
 
   migrateReferences(db);

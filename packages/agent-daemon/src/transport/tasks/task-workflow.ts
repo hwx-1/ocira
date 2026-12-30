@@ -64,8 +64,9 @@ export function registerWorkflow(state: TaskState, host: Pick<TaskHost, "broadca
         if (change.state === "applied") writeInput(taskId, node, change.instruction);
       });
     }, interactive ? {
-      // A routine direct reply must still settle automatically on a network error.
-      canRetry: generated || nodes.size > 1,
+      // Only interactive Bot workflows wait for manual recovery. Projects
+      // settle failures immediately so the next runnable step or turn can start.
+      mode: !daemonDb.getTask(taskId)?.workerId ? "project" : generated || nodes.size > 1 ? "manual" : "direct",
       suggest,
       idle: active.workflowIdle,
       record(control: WorkflowControlState, retry?: WorkflowRetry) {

@@ -1071,6 +1071,12 @@ export function useCollab(enabled: boolean) {
         ...prev,
         [groupId]: (prev[groupId] ?? []).filter((t) => t.id !== threadId)
       }));
+      setBoardTasks((prev) => {
+        const list = prev[groupId];
+        if (!list) return prev;
+        const next = list.filter((t) => t.planThreadId !== threadId);
+        return next.length === list.length ? prev : { ...prev, [groupId]: next };
+      });
     }
     return res.deleted;
   }, [streams]);

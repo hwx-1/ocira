@@ -106,4 +106,31 @@ describe("resolveTurnFollowUp", () => {
     expect(followUp?.stage?.title).toContain("1/2");
     expect(followUp?.nextSteps[0].prompt).toContain("前端联调");
   });
+
+  it("distinguishes planned omissions from dependency skips and avoids offering to undo them in a new turn", () => {
+    const nodes = [
+      makeNode({ id: "collect", title: "整理数据", status: "completed" }),
+      makeNode({ id: "send", title: "发送报告", status: "failed", skipped: true, skippedByUser: true })
+    ];
+    const request = { generatedWorkflow: true, finalAnswer: "", nodes };
+    expect(resolveTurnFollowUp({ ...request, status: "completed" })).toBeUndefined();
+    nodes.push(makeNode({ id: "reply", title: "读取回执", status: "failed", skipped: true, dependsOn: ["send"] }));
+    const result = resolveTurnFollowUp({ ...request, status: "failed" });
+    expect(result?.stage?.remaining).toBe("按你的设置跳过了「发送报告」。因缺少前置结果已跳过「读取回执」");
+    expect(result?.nextSteps.map(s => s.kind)).toEqual(["explore"]);
+  });
+
+  it("keeps completed work distinct from skipped dependencies after automatic project recovery", () => {
+    const result = resolveTurnFollowUp({ status: "failed", generatedWorkflow: true, finalAnswer: "",
+      nodes: [
+        makeNode({ id: "inspect", title: "检查样式", status: "completed" }),
+        makeNode({ id: "source", title: "提取图层", status: "failed", autoSkipped: true, error: "private" }),
+        makeNode({ id: "report", title: "生成报告", status: "failed", skipped: true, dependsOn: ["source"] })
+      ] });
+    expect(result?.stage?.completed).toEqual(["检查样式"]);
+    expect(result?.stage?.remaining).toContain("失败后已自动跳过「提取图层」");
+    expect(result?.stage?.remaining).toContain("已跳过「生成报告」");
+    expect(result?.nextSteps[0].label).toBe("继续未完成的步骤");
+    expect(JSON.stringify(result?.nextSteps)).not.toMatch(/private|提取图层/);
+  });
 });

@@ -59,7 +59,7 @@ export function MessageControls({ text, version, children, hint, onEdit, onRecal
       </div>
     ) : <>
       {children}
-      <div className="flex flex-wrap items-center justify-end gap-1 text-xs">
+      <div data-message-actions className="flex flex-wrap items-center justify-end gap-1 text-xs">
         {text.trim() && <CopyButton text={text} className="h-7 px-1.5" label="复制" />}
         {onEdit && <button type="button" disabled={busy} title={editTitle} className={style}
           onClick={() => { setError(""); setDraft({ text: retryText ?? text, version, save: onEdit }); }}>

@@ -51,7 +51,15 @@ export function botProgressLabel(lang: Language, run: BotRun) {
   const en = lang === "en";
   const facts = [en ? `Round ${p.round}` : `第 ${p.round} 轮`];
   if (p.total) facts.push(`${en ? "Steps" : "步骤"} ${p.completed}/${p.total}`);
-  if (p.totalChecks) facts.push(`${en ? "Checks passed" : "检查通过"} ${p.passedChecks}/${p.totalChecks}`);
+  if (p.totalChecks) {
+    facts.push(
+      p.unverifiedChecks
+        ? (en
+            ? `Checks passed ${p.passedChecks}/${p.totalChecks} (${p.unverifiedChecks} unverified)`
+            : `检查通过 ${p.passedChecks}/${p.totalChecks}（${p.unverifiedChecks} 项未核对）`)
+        : `${en ? "Checks passed" : "检查通过"} ${p.passedChecks}/${p.totalChecks}`
+    );
+  }
   else if (p.status === "completed") facts.push(en ? "No command checks recorded" : "未记录命令检查");
   if (p.delivery) {
     const zh = { task_branch: "任务分支", workspace: "项目目录", applied: "已应用到本地", draft: "草稿" };

@@ -61,4 +61,19 @@ describe("PlanChecklist floating card", () => {
   it("renders nothing when there are no plan nodes", () => {
     expect(renderToStaticMarkup(<PlanChecklist nodes={[]} expertName={() => "通用助手"} />)).toBe("");
   });
+
+  it("preserves paused, skipped and successfully repaired steps in the shared progress count", () => {
+    const nodes = [
+      makeNode({ nodeId: "failed", title: "构建", status: "failed", recoveredBy: "fix" }),
+      makeNode({ nodeId: "fix", title: "重新构建", status: "completed" }),
+      makeNode({ nodeId: "omit", title: "可选检查", status: "failed", skipped: true, skippedByUser: true }),
+      makeNode({ nodeId: "active", title: "运行测试", status: "running" })
+    ];
+    const html = renderToStaticMarkup(<PlanChecklist nodes={nodes} paused defaultOpen expertName={() => "验证助手"} />);
+    expect(html).toContain("2/4");
+    expect(html).toContain('aria-label="已修复"');
+    expect(html).toContain('aria-label="已跳过"');
+    expect(html).toContain('aria-label="已暂停"');
+    expect(html).not.toContain('aria-label="执行中"');
+  });
 });

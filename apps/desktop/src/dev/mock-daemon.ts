@@ -193,7 +193,10 @@ const tasks: MockTask[] = [
         ? { summary: "申请在工作区外新建文件（仅本次）", payload: {
           filePath: "/tmp/r4-verify/replay-check.mts", rootPath: "/tmp", externalOutput: true, outputBytes: 140
         } }
-        : { summary: "Bot 自动任务等待人工确认：修改界面样式", payload: { filePath: "src/index.css", unifiedDiff: DIFF_SAMPLE } })
+        : { summary: "Bot 自动任务等待人工确认：修改界面样式", payload: {
+          filePath: "src/index.css",
+          unifiedDiff: "--- a/src/index.css\n+++ b/src/index.css\n@@ -1,3 +1,4 @@\n .login-error {\n-  color: gray;\n+  color: #b9302c;\n+  line-height: 1.5;\n }\n"
+        } })
     })],
     isolation: "worktree", branchName: "myagent/task_demo_approval", worktreePath: "/tmp/task_demo_approval", baseRef: "main", worktreeState: "active", round: 1
   },
@@ -226,6 +229,7 @@ live.events.push(
   ev(live.id, {
     type: "approval.required",
     approvalId: "app_mock001",
+    canAlwaysAllow: true,
     canResumeWithFullAccess: true,
     riskLevel: "high",
     actionType: "fs.writeFile",
@@ -236,6 +240,13 @@ live.events.push(
   ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "expert-test-verifier", status: "running", phase: "扫描现有测试套件结构" }),
   ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "expert-test-verifier", status: "running", phase: "编写 2xx / 4xx / 5xx 测试用例", outputChunk: "创建 src/lib/api.test.ts，覆盖 2xx / 4xx / 5xx 三类响应...\n" })
 );
+
+if (new URLSearchParams(window.location.search).has("parallelApprovals")) {
+  live.events.push(ev(live.id, {
+    type: "approval.required", approvalId: "app_parallel", canAlwaysAllow: true,
+    actionType: "pty.execCommand", summary: "运行接口测试", payload: { command: "pnpm test api --run", rootPath: live.worktreePath ?? live.workspacePath }
+  }));
+}
 
 // 已完成任务
 const done = tasks[1];
@@ -349,6 +360,12 @@ const DEMO_FINAL_ANSWERS = [
 ];
 
 function broadcast(event: Record<string, unknown>) {
+  if (event.type === "approval.required" && event.canAlwaysAllow &&
+      conversationGrants.has(mockApprovalScope("task", String(event.taskId)))) {
+    broadcast({ type: "approval.resolved", taskId: event.taskId, approvalId: event.approvalId,
+      approved: true, auto: true, resolvedBy: "policy:conversation" });
+    return;
+  }
   const withSeq = { ...event, seq: ++seq };
   const taskId = typeof event.taskId === "string" ? event.taskId : null;
   if (taskId) {
@@ -461,7 +478,7 @@ function mockGroupView(g: MockGroup) {
 let groupMsgSeq = 0;
 const groupMessages: MockGroupMessage[] = [];
 const handoffSheets = new Map<string, GroupHandoffView>();
-const groupTaskMap = new Map<string, { groupId: string; botId: string }>();
+const groupTaskMap = new Map<string, { groupId: string; botId: string; threadId?: string }>();
 const boardTasks: MockBoardTask[] = [];
 
 function emitBoard(task: MockBoardTask) {
@@ -655,6 +672,8 @@ function refreshMockConflict(old: ManagedMemory) {
   }
 }
 let summaryDemo = new URLSearchParams(window.location.search).get("memorySummaries") === "1";
+// The review fixture needs an editable session even after summary consent is revoked.
+const reviewSession = summaryDemo ? crypto.randomUUID() : undefined;
 if (summaryDemo) {
   enabledSummaryProjects.add(summaryProject);
   const first: MemorySummarySource = { kind: "task", id: "task_deps", turn: 2, completedAt: now - 86_400_000 };
@@ -738,6 +757,17 @@ function recordMockBotTaskChat(botId: string, prompt: string, taskId: string, se
   broadcast({ type: "chat.session.updated", botId, sessionId: session.id });
 }
 
+const conversationGrants = new Set<string>();
+function mockApprovalScope(kind: string, id: string) {
+  if (kind === "task") {
+    const thread = groupTaskMap.get(id)?.threadId;
+    if (thread) return "groupThread:" + thread;
+    const chat = chatMessages.find(message => message.taskId === id);
+    if (chat) return "chat:" + chat.sessionId;
+  }
+  return kind + ":" + id;
+}
+
 function pendingApprovals() {
   const items: Record<string, unknown>[] = [];
   for (const t of tasks) {
@@ -746,7 +776,7 @@ function pendingApprovals() {
         const resolved = t.events.some((r) => r.type === "approval.resolved" && r.approvalId === e.approvalId);
         if (!resolved) {
           items.push({ approvalId: e.approvalId, taskId: t.id, actionType: e.actionType, summary: e.summary, payload: e.payload,
-            canResumeWithFullAccess: e.canResumeWithFullAccess, createdAt: now });
+            canAlwaysAllow: e.canAlwaysAllow, canResumeWithFullAccess: e.canResumeWithFullAccess, createdAt: now });
         }
       }
     }
@@ -778,6 +808,7 @@ fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.ts", false, [
   "}",
   ""
 ].join("\n"));
+fsSeed("/Users/dev/projects/fitness-tracker/src/index.css", false, ".login-error {\n  color: gray;\n}\n");
 fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.test.ts", false, "import { describe, it, expect } from 'vitest';\n\ndescribe('fetchUser', () => {\n  it('returns user', async () => {\n    expect(true).toBe(true);\n  });\n});\n");
 fsSeed("/Users/dev/projects/fitness-tracker/README.md", false, "# fitness-tracker\n\nDemo project for Ocira preview.\n");
 fsSeed("/Users/dev/projects/fitness-tracker/package.json", false, '{\n  "name": "fitness-tracker",\n  "version": "0.1.0"\n}\n');
@@ -785,6 +816,17 @@ fsSeed("/Users/dev/projects/fitness-tracker/assets", true);
 fsSeed("/Users/dev/projects/fitness-tracker/assets/logo.png", false, "\u0000PNG\u0000\u0001binary-demo");
 fsSeed("/Users/dev/projects/agent-platform", true);
 fsSeed("/Users/dev/projects/agent-platform/notes.md", false, "# notes\n\n- parallel bots\n- group routing\n");
+
+// Keep the file tree and inline review on the same snapshot as the mock task.
+function seedWorktree({ workspacePath, worktreePath }: MockTask) {
+  if (!worktreePath || !mockFs.has(workspacePath)) return;
+  for (const [path, entry] of [...mockFs]) {
+    if (path !== workspacePath && !path.startsWith(workspacePath + "/")) continue;
+    if (path.startsWith(workspacePath + "/.git/")) continue;
+    mockFs.set(worktreePath + path.slice(workspacePath.length), { ...entry });
+  }
+}
+tasks.forEach(seedWorktree);
 
 /** 云账号会话状态（cloud.session 写入，account.overview 读取） */
 let mockCloud: import("@myagent/protocol-sdk").CloudSessionStatus = {
@@ -1563,12 +1605,33 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "approval.list":
       return pendingApprovals();
+    case "approval.getConversation":
+      return { allowed: conversationGrants.has(mockApprovalScope(String(params.kind), String(params.id))) };
+    case "approval.revokeConversation":
+      conversationGrants.delete(mockApprovalScope(String(params.kind), String(params.id)));
+      broadcast({ type: "approval.conversationChanged" });
+      return { allowed: false };
     case "approval.resolve": {
       const approvalId = String(params.approvalId);
       const owner = tasks.find((t) => t.events.some((e) => e.type === "approval.required" && e.approvalId === approvalId));
-      if (!pendingApprovals().some(a => a.approvalId === approvalId)) return { resolved: false };
+      const pending = pendingApprovals().find(a => a.approvalId === approvalId);
+      if (!pending) return { resolved: false };
+      const always = params.scope === "conversation";
+      if (always && (!params.approved || !pending.canAlwaysAllow)) throw new Error("此操作不支持始终允许");
       if (owner) {
-        broadcast({ type: "approval.resolved", approvalId, taskId: owner.id, approved: Boolean(params.approved), feedback: params.feedback });
+        if (always) {
+          const scope = mockApprovalScope("task", owner.id);
+          conversationGrants.add(scope);
+          broadcast({ type: "approval.conversationChanged" });
+          for (const other of pendingApprovals()) {
+            if (other.approvalId !== approvalId && other.canAlwaysAllow && mockApprovalScope("task", String(other.taskId)) === scope) {
+              broadcast({ type: "approval.resolved", taskId: other.taskId, approvalId: other.approvalId,
+                approved: true, auto: true, resolvedBy: "policy:conversation" });
+            }
+          }
+        }
+        broadcast({ type: "approval.resolved", approvalId, taskId: owner.id, approved: Boolean(params.approved), feedback: params.feedback,
+          resolvedBy: always ? "client:conversation" : "client" });
         if (params.approved && groupTaskMap.has(owner.id)) {
           // 群任务审批通过：只推进该机器人自己的节点并收尾
           setTimeout(() => {
@@ -1601,7 +1664,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           }, 3200);
         }
       }
-      return { resolved: true };
+      return { resolved: true, ...(always && { scope: "conversation" }) };
     }
     case "task.start": {
       const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
@@ -1650,6 +1713,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "截图为设置页：左侧导航 + 右侧表单，主色 #1a7f37，按钮圆角 8px。已提取布局与样式规格供后续节点使用。", attachmentIds: imageIds }), 500);
       }
       if (isolation === "worktree") {
+        seedWorktree(task);
         setTimeout(() => broadcast({ type: "worktree.created", taskId, worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef }), 300);
       }
       setTimeout(() => broadcast({ type: "dag.plan_created", taskId, plan }), 800);
@@ -1659,6 +1723,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         broadcast({
           type: "approval.required",
           taskId,
+          canAlwaysAllow: true,
           approvalId: `app_${taskId.slice(-6)}`,
           riskLevel: "high",
           actionType: "pty.execCommand",
@@ -2203,6 +2268,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "memory.v2.review":
     case "memory.candidates.approve":
     case "memory.candidates.reject": {
+      if (method === "memory.v2.review" && (!reviewSession || params.sessionId !== reviewSession)) throw new Error("记忆会话已变化");
       const i = memoryCandidates.findIndex(item => item.id === params.candidateId && item.revision === params.expectedRevision);
       if (i < 0) throw new Error("建议已变化");
       if (method === "memory.candidates.reject" || (method === "memory.v2.review" && params.action === "reject")) {
@@ -2262,7 +2328,11 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           (contributionMode === "candidate" || personalization.memoryAutoGenerate) };
     }
     case "memory.v2.policy":
-      // The mock models a legacy desktop without session-bound writes.
+      if (reviewSession && params.op === "get") {
+        const { memoryEnabled, memoryAutoGenerate } = resolveEngineSettings(mockSettings).personalization;
+        return { sessionId: reviewSession, memoryEnabled, memoryAutoGenerate, revision: 1, projectionState: "in_sync" };
+      }
+      // The default mock models a legacy desktop without session-bound writes.
       throw new Error("Method not found: memory.v2.policy");
     case "memory.list":
       return memories.filter(memory => !params.projectPath && !params.botId || memory.scope === "global" ||
@@ -2287,9 +2357,13 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "memory.updated" });
       return entry;
     }
+    case "memory.v2.update":
     case "memory.update": {
       const m = memories.find((x) => x.id === String(params.id ?? ""));
       if (!m || m.provenance?.supersededAt) throw new Error("记忆已替代或不存在");
+      if (method === "memory.v2.update" && (!reviewSession || params.sessionId !== reviewSession || params.expectedRevision !== m.updatedAt)) {
+        throw new Error("记忆已变化");
+      }
       if (typeof params.content === "string") {
         if (!params.content.trim()) throw new Error("记忆内容不能为空");
         if (m.provenance && m.content !== params.content.trim()) m.provenance.edited = true;
@@ -2299,7 +2373,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       m.updatedAt = Date.now();
       refreshMockConflict(m);
       broadcast({ type: "memory.updated" });
-      return { updated: true };
+      return method === "memory.v2.update" ? { id: m.id, revision: m.updatedAt } : { updated: true };
     }
     case "memory.delete": {
       const idx = memories.findIndex((x) => x.id === String(params.id ?? ""));
@@ -3111,7 +3185,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           round: 1
         };
         tasks.unshift(task);
-        groupTaskMap.set(taskId, { groupId, botId: bot.id });
+        groupTaskMap.set(taskId, { groupId, botId: bot.id, threadId });
         dispatches.push({ botId: bot.id, botName: bot.name, taskId, status: "accepted" });
         setTimeout(() => broadcast({ type: "task.started", taskId }), 200 + i * 150);
         if (g.isolation === "worktree") {
@@ -3124,6 +3198,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           setTimeout(() => broadcast({
             type: "approval.required",
             taskId,
+            canAlwaysAllow: true,
             approvalId: `app_${taskId.slice(-6)}`,
             riskLevel: "high",
             actionType: "pty.execCommand",
@@ -3325,6 +3400,7 @@ function scheduleReviewFixture() {
       type: "approval.required",
       taskId: "task_live001",
       approvalId: "app_review_demo",
+      canAlwaysAllow: true,
       riskLevel: "medium",
       actionType: "fs.writeFile",
       summary: "修改文件 src/lib/api.ts: 补超时、非 2xx 报错与 AbortSignal",

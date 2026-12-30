@@ -19,7 +19,7 @@ export interface WorkflowNotice {
   round: number;
   at: number;
   nodeId?: string;
-  action: "pause" | "resume" | "queued" | "applied" | "missed" | "retry" | "finish";
+  action: "pause" | "resume" | "queued" | "applied" | "missed" | "retry" | "finish" | "skip" | "unskip";
   revision?: number;
   attempt?: number;
 }
@@ -28,6 +28,8 @@ function validState(value: unknown): value is WorkflowControlState {
   const state = value as WorkflowControlState | undefined;
   return !!state && Number.isSafeInteger(state.version) && state.version >= 0 &&
     typeof state.paused === "boolean" && Array.isArray(state.retryable) &&
+    (state.scheduledSkips === undefined || (Array.isArray(state.scheduledSkips) &&
+      state.scheduledSkips.every(id => typeof id === "string"))) &&
     state.retryable.every(id => typeof id === "string") && (state.closed == null || typeof state.closed === "boolean");
 }
 
@@ -97,6 +99,14 @@ export function applyWorkflowEvent(next: TaskDetail, event: Record<string, unkno
     notice({ action: control.paused ? "pause" : "resume" });
   } else if (control.closed && previous.retryable.length) {
     notice({ action: "finish" });
+  }
+  if (!control.closed && control.scheduledSkips && previous.scheduledSkips) {
+    for (const nodeId of control.scheduledSkips) {
+      if (!previous.scheduledSkips.includes(nodeId)) notice({ action: "skip", nodeId });
+    }
+    for (const nodeId of previous.scheduledSkips) {
+      if (!control.scheduledSkips.includes(nodeId)) notice({ action: "unskip", nodeId });
+    }
   }
   next.editableWorkflow = { ...active, control };
 }

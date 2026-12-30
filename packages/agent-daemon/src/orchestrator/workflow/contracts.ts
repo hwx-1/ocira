@@ -1,6 +1,6 @@
 import type { ProtectedRun } from "../run-contract.js";
 import type { CoreMessage, CoreTool } from "ai";
-import type { TaskInput, TurnFollowUp, DagFailure, DagExecutionPlan, DagNodeStatus, PlannedDagNode, SystemToolName } from "@myagent/protocol-sdk";
+import type { TaskCheckReceipt, TaskInput, TurnFollowUp, DagFailure, DagExecutionPlan, DagNodeStatus, PlannedDagNode, SystemToolName } from "@myagent/protocol-sdk";
 import type { ModelConnectionError } from "../../model-pool/model-retry.js";
 import type { ContextSource } from "../../context/sources.js";
 import type { ConversationCollaborators } from "../conversation-collaborators.js";
@@ -29,6 +29,8 @@ export interface RuntimeDagNode extends PlannedDagNode {
   /** Diagnostic data is never part of a public, editable instruction. */
   repairDiagnostic?: string;
   skipped?: boolean;
+  skippedByUser?: boolean;
+  autoSkipped?: boolean;
   clarification?: boolean;
   requestedUserInput?: boolean;
   askedQuestionsText?: string;
@@ -70,6 +72,8 @@ export interface DagEngineHooks {
   registerWorkflow?: (taskId: string, signal: AbortSignal | undefined, round: number,
     nodes: ReadonlyMap<string, RuntimeDagNode>, options: { generated: boolean; suggest: SuggestionSource }) => WorkflowEdits | undefined;
   getRunContract?: (taskId: string) => ProtectedRun | undefined;
+  /** Verify recorded host-side validation checks before exiting the turn so the agent can self-heal in-loop. */
+  verifyWorkspaceChecks?: (taskId: string, signal?: AbortSignal) => Promise<TaskCheckReceipt[] | undefined>;
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;
   /** Same host-only continuation as the executing root. Never used for routing or authorisation. */
   getResumeContext?: (taskId: string, round: number) => string | undefined;

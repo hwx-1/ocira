@@ -42,6 +42,7 @@ export interface TaskSummary {
 
 export interface ApprovalItem {
   approvalId: string;
+  canAlwaysAllow?: true;
   canResumeWithFullAccess?: true;
   taskId: string;
   riskLevel?: "medium" | "high";
@@ -106,6 +107,8 @@ export interface NodeState {
   }>;
   failureSummary?: string;
   skipped?: boolean;
+  skippedByUser?: boolean;
+  autoSkipped?: boolean;
   /** A failed verification triggers repair without being a successful dependency. */
   repairOf?: string;
   recoveredBy?: string;
@@ -616,6 +619,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         phases,
         failureSummary: typeof failure?.summary === "string" ? failure.summary : prev?.failureSummary,
         skipped: ev.skipped === true || prev?.skipped,
+        skippedByUser: ev.skippedByUser === true || prev?.skippedByUser,
+        autoSkipped: ev.autoSkipped === true || prev?.autoSkipped,
         instruction: prev?.instruction ?? recovery?.instruction,
         planSource: prev?.planSource ?? (recovery && next.nodes[recovery.forNode]?.planSource),
         dependsOn: Array.isArray(recovery?.dependsOn) ? recovery.dependsOn : prev?.dependsOn,

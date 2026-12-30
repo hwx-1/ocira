@@ -7,7 +7,7 @@ import { relativeTime, type BotInfo, type GroupBoardTaskView } from "../lib/work
 import { BotAvatar } from "./BotAvatar";
 import { groupBoardColumns } from "../lib/group-presentation";
 
-import { boardClosed, boardDependencies, boardOwner, reportedPercent, workIndex, workTone, type WorkSignals } from "../lib/group-work";
+import { boardClosed, boardDependencies, boardOwner, reportedPercent, reportPhase, workIndex, workTone, type WorkSignals } from "../lib/group-work";
 import { GroupWorkStatus } from "./group/GroupWorkStatus";
 import { SettingsConfirmDialog } from "./settings/SettingsConfirmDialog";
 
@@ -326,7 +326,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
                         <h4>最近进度</h4>
                         <ul>{task.progress.slice(-5).map((entry, idx) => (
                           <li key={entry.timestamp + "_" + idx}>
-                            <span>{entry.phase}</span>
+                            {entry.phase && reportPhase(entry.phase) !== entry.summary && <span>{reportPhase(entry.phase)}</span>}
                             {reportedPercent(entry.percent) != null && <small>{reportedPercent(entry.percent)}%</small>}
                             {entry.summary}
                           </li>

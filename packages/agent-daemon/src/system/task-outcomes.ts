@@ -22,8 +22,9 @@ export function persistRunOutcome(worker: WorkerRow, status: RunOutcome, opts: {
   } else if (opts.unverifiable || status === "interrupted") {
     db.updateRunTask(node.id, { status: "failed", note: "unverifiable：未确认执行结果，未自动重跑。请核对工作树与执行记录。" });
   } else {
+    const summary = opts.detail ? opts.detail.split("\n")[0].slice(0, 180) : undefined;
     db.updateRunTask(node.id, { status: "failed", attempts: node.attempts + 1,
-      note: "执行失败，未自动重跑。请先检查执行记录与已有副作用，再决定是否重试。" });
+      note: summary ? `${summary}（未自动重跑）` : "执行失败，未自动重跑。请先检查执行记录与已有副作用，再决定是否重试。" });
   }
   return db.getRunTask(node.id);
 }
@@ -76,7 +77,10 @@ function persistGroup(task: TaskRow, status: TaskOutcome, error: string | undefi
   const content = waiting ? latest || labels[status] : detail ? labels[status] + "：" + detail.split("\n")[0].slice(0, 160) : labels[status];
   const message = db.appendGroupMessage({ groupId, threadId, sender: "bot", botId, taskId, kind: waiting ? "progress" : "result",
     content, meta: { status, ...(result && { result }), ...(detail && { error: detail }) } });
-  notifications.push({ type: "group.member_status", groupId, botId, taskId, status }, { type: "group.message", groupId, threadId: message.threadId, message });
+  notifications.push(
+    { type: "group.member_status", groupId, threadId: message.threadId, botId, taskId, status },
+    { type: "group.message", groupId, threadId: message.threadId, message }
+  );
   if (!board) return;
   if (waiting) return db.resetGroupBoardSubmission(taskId);
   const settled = db.finishGroupBoardTask(board.id, status === "interrupted" ? "failed" : status, result ?? null,

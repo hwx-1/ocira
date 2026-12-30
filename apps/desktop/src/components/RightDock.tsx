@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowLeftFromLine, ArrowRightFromLine, Check, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest,
+  ArrowLeft, ArrowLeftFromLine, ArrowRightFromLine, Check, FolderGit2, FolderOpen, GitCompareArrows, GitPullRequest,
   Globe, ListTodo, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, Search, Terminal, X
 } from "lucide-react";
 import { DOCK_DEFAULT_WIDTH, DOCK_MIN_WIDTH, dockLayout, TAB_STRIP_MIN_WIDTH, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
@@ -42,9 +42,8 @@ function Badge({ count }: { count?: number }) {
   return <span className="min-w-4 shrink-0 rounded-full bg-active px-1 text-center text-[10px] leading-4 font-medium text-fg-muted">{count > 99 ? "99+" : count}</span>;
 }
 
-export function DesktopToolbar({ project, title, branch, task }: {
-  project?: string; title: string; branch?: string | null; task: boolean;
-}) {
+export function DesktopToolbar(props: { project?: string; title: string } | { children: React.ReactNode }) {
+  const task = "children" in props;
   const dockOpen = useShell(s => s.dockOpen);
   const en = useI18n().lang === "en";
   const details = task ? (en ? "Task details" : "任务详情") : (en ? "Tools" : "工作面板");
@@ -53,13 +52,12 @@ export function DesktopToolbar({ project, title, branch, task }: {
     document.querySelectorAll<HTMLElement>("[data-tools-opener]").forEach((node) => delete node.dataset.toolsOpener);
     target.dataset.toolsOpener = "true";
   };
-  return <header className="oc-toolbar" data-tauri-drag-region data-tools-primary>
-    <div className="oc-crumb" data-tauri-drag-region>
-      {project && <><FolderOpen size={15} /><span title={project}>{project}</span></>}
-      {project && !task && <span aria-hidden className="text-fg-faint">/</span>}
-      {(!task || !project) && <strong title={title}>{title}</strong>}
-      {branch && <span className="oc-branch-pill" title={branch}><GitBranch size={11} aria-hidden /><span className="truncate">{branch}</span></span>}
-    </div>
+  return <header className={task ? "oc-toolbar oc-thread" : "oc-toolbar"} data-thread-header={task || undefined} data-tauri-drag-region data-tools-primary>
+    {task ? props.children : <div className="oc-crumb" data-tauri-drag-region>
+      {props.project && <><FolderOpen size={15} /><span title={props.project}>{props.project}</span>
+        <span aria-hidden className="text-fg-faint">/</span></>}
+      <strong title={props.title}>{props.title}</strong>
+    </div>}
     <button type="button" className="oc-button oc-button--icon" style={dockOpen ? { display: "none" } : undefined} title={details} aria-label={details}
       aria-controls="right-tools-dock" aria-expanded={dockOpen}
       onClick={(e) => {

@@ -42,14 +42,14 @@ const BANNER_CONTINUATION_PREFIXES = ["💡"];
 
 /** 横幅里的内部关键词：命中即说明该行是编排层播报，不是答案正文 */
 const INTERNAL_BANNER_KEYWORDS =
-  /(?:启动节点|节点完成|节点未完成|节点未结算|节点已结算|节点已取消|节点执行异常|任务执行完毕|本轮未完成|任务已取消|编排器异常|触发自动修复闭环|自愈终止|自动纠错|收到实时引导|步数接近上限|验证未通过|模型通道连接中断|继续执行|编排汇总|等待用户回答|任务被用户终止)/u;
+  /(?:启动节点|节点完成|节点未完成|节点未结算|节点已结算|节点已取消|节点执行异常|任务执行完毕|本轮未完成|任务已取消|编排器异常|触发自动修复闭环|自愈终止|自动纠错|收到实时引导|步数接近上限|验证未通过|模型通道连接中断|继续执行|闭环自检|补充验证|编排汇总|等待用户回答|任务被用户终止)/u;
 
 /** 纯事件类型标签行（如 `dag.node_update` / `[ephemeral.task_finished x]`） */
 const EVENT_TOKEN_LINE = /^\[?\s*(?:dag|ephemeral|plugin|task|plan|approval|worktree|pty)\.[a-z_][a-z0-9_]*(?:\s[^\]]*)?\]?$/u;
 
 /** 以括号包裹的内部节点 ID 标签（如 `[step_1]` / `【fix_step_2 abcd】`） */
 const NODE_ID_TAG =
-  /^[\[【][^】\]]*\b(?:\d+_)?(?:step_\d+|fix_|reverify|delivery_retry|planner|summary|orchestrator)\w*[^】\]]*[\]】]/u;
+  /^[\[【][^】\]]*\b(?:\d+_)?(?:step_\d+|fix_|reverify|delivery_retry|check_reverify|planner|summary|orchestrator)\w*[^】\]]*[\]】]/u;
 
 /** 验证节点的结论标记：属于内部证据，不进用户答案 */
 const VERIFY_MARKER = /\s*\[VERIFY_(?:PASSED|FAILED)\]\s*/gu;

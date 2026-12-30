@@ -77,5 +77,6 @@ export function migrateChatMessages(db: Database.Database) {
   if (!chatMessageCols.some((c) => c.name === "task_id")) {
     db.exec("ALTER TABLE chat_messages ADD COLUMN task_id TEXT");
   }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_chat_messages_task_session ON chat_messages(task_id, session_id) WHERE task_id IS NOT NULL");
   db.exec("CREATE INDEX IF NOT EXISTS idx_chat_sessions_bot ON chat_sessions(bot_id, archived_at, updated_at)");
 }

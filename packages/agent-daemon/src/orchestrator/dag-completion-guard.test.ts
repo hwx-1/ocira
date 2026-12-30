@@ -29,6 +29,8 @@ vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { gene
 vi.mock("../plugin-runtime/manager.js", () => ({ pluginRuntime: { skillPrompt: () => "", readSkill: () => "" } }));
 vi.mock("../plugin-runtime/task-tools.js", () => ({ resolveTaskTools: () => ({ tools: {}, toolNames: [] }) }));
 import { MultiExpertDagOrchestrator } from "./dag-engine.js";
+import { classifyToolReceipt } from "./dependency-handoff.js";
+import { WorkflowEdits } from "./workflow/revisions.js";
 
 const node = { id: "step_1", title: "实现需求", expertId: "coder", instruction: "修改代码并验证", dependsOn: [] as string[], isVerificationStep: false };
 function streamOf(parts: Array<Record<string, unknown>>) { return { fullStream: (async function* () { for (const part of parts) yield part; })() }; }
@@ -171,6 +173,44 @@ describe("DAG 续跑与完成判定", () => {
     await orchestrator.executeTask("t", "优化项目页面", dir, "coder", selected);
     expect(state.stream).toHaveBeenCalledTimes(2);
     expect(await fs.readFile(path.join(dir, "component.ts"), "utf8")).toBe("changed");
+  });
+
+  it.each(["failure", "scheduled"])("项目跳过验证后仍执行独立步骤，不派发修复或认定验证通过 %s", async kind => {
+    const dispatched: string[] = [];
+    let otherPrompt = "";
+    const broadcast = vi.fn();
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast, getAllSystemTools: () => ({}) as never,
+      registerWorkflow(taskId, _signal, round, nodes) {
+        const edits = new WorkflowEdits(nodes, vi.fn(), { mode: "project", record: vi.fn() });
+        if (kind === "scheduled") edits.control!.dispatch({
+          taskId, round, attemptId: "c9591e3a-2314-40ef-bbd8-99290f7ee07e",
+          action: "skip", nodeId: "check", expectedVersion: 0, expectedRevision: 0
+        });
+        return edits;
+      },
+      async runAgentLoop({ node, prompt }) {
+        dispatched.push(node.id);
+        if (node.id === "other") otherPrompt = prompt;
+        if (node.id === "check") node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "npm test", { exitCode: 1 }));
+        const finalText = node.id === "check" ? "验证未通过\n[VERIFY_FAILED]" : "已核对样式。";
+        return { fullOutput: finalText, finalText, continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "test", nodes: [
+      { ...node, id: "check", title: "验证", instruction: "运行测试", isVerificationStep: true },
+      { ...node, id: "other", title: "样式", instruction: "核对样式" }
+    ] } as never);
+    await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow("未完成");
+    expect(dispatched).toEqual(kind === "scheduled" ? ["other"] : ["check", "other"]);
+    expect(otherPrompt).toContain(kind === "scheduled" ? "用户已跳过" : "执行失败，已自动跳过");
+    expect(otherPrompt).not.toContain("[VERIFY_FAILED]");
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({
+      type: "dag.node_update", nodeId: "check", status: "failed",
+      ...(kind === "scheduled" ? { skippedByUser: true } : {
+        autoSkipped: true, failure: expect.objectContaining({ summary: "验证命令失败" })
+      })
+    }));
   });
 
   it("修复并复测成功后，原有下游依赖可以继续执行", async () => {

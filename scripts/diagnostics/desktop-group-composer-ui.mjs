@@ -34,6 +34,8 @@ function seedPlan() {
   });
   window.groupFixture = {
     requests: [],
+    requestApproval: () => postGroupMessage(group.id, "bot", bots[0].id, "approval",
+      "写入测试文件", "task_live001", { approvalId: "app_mock001", actionType: "fs.writeFile" }, source.threadId),
     progress: () => post("本轮进度", {
       intent: "progress", planProgress: { summary: "已暂停 · 已交付 0/1", steps: [{
         id: step.id, botId: step.assigneeBotId, botName: "开发，A", title: "核对「工具区」", status: "claimed"
@@ -185,6 +187,26 @@ try {
     await progress.getByText("开发，A", { exact: true }).waitFor();
     await progress.getByRole("button", { name: "收起" }).click();
     assert.equal(await progress.getByRole("listitem").count(), 0);
+    if (layout === "desktop") {
+      // The approval event can precede the member-status update.
+      await page.setViewportSize({ width: 1440, height: 920 });
+      await page.evaluate(() => window.groupFixture.requestApproval());
+      const request = page.locator(".gc-decision .oc-decision");
+      await request.getByText("始终允许", { exact: true }).waitFor();
+      assert.equal(await request.getByRole("radio").count(), 3);
+      assert.equal(await page.getByRole("button", { name: "允许执行", exact: true }).count(), 0);
+      const dock = page.getByRole("complementary", { name: "右侧工作面板" });
+      const toggle = page.locator('header.oc-toolbar [aria-controls="right-tools-dock"]').first();
+      await toggle.click();
+      await dock.locator(".review-path").filter({ hasText: "src/lib/api.test.ts" }).waitFor();
+      await dock.getByRole("button", { name: "收起右侧工作面板" }).click();
+      await page.getByRole("button", { name: "新开群对话" }).click();
+      await page.getByText(/新对话「新对话」已就绪/).waitFor();
+      assert.equal(await request.count(), 0);
+      await toggle.click();
+      await dock.locator("[data-tree-only]").waitFor();
+      assert.equal(await dock.locator(".review-path").count(), 0);
+    }
     await page.close();
     console.log(layout, "passed", widths, "light + dark");
   }

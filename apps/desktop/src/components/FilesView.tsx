@@ -156,7 +156,9 @@ export function FilesView({
   const [activePath, setActivePath] = useState<string | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [operationError, setError] = useState<string | null>(null);
+  const [dirError, setDirError] = useState<{ root: string; dir: string; message: string } | null>(null);
+  const error = operationError ?? (dirError?.root === activeRoot ? dirError.message : null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [creating, setCreating] = useState<"file" | "dir" | null>(null);
@@ -203,6 +205,7 @@ export function FilesView({
   activePathRef.current = activePath;
 
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
+  const reviewProposal = proposals?.find(p => p.approvalId === reviewId) ?? null;
   const dirty = Boolean(activeTab?.dirty);
 
   const searchRoots = workspaceRoots.includes(activeRoot) ? workspaceRoots : activeRoot ? [activeRoot] : [];
@@ -289,20 +292,21 @@ export function FilesView({
     setLoadingDir(dir);
     try {
       const entries = await daemonRpc.request<FsEntry[]>("fs.list", { path: dir, showHidden: hidden });
+      setDirError(previous => previous?.dir === dir ? null : previous);
       setTree((prev) => ({ ...prev, [dir]: entries }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setDirError({ root: activeRoot, dir, message: err instanceof Error ? err.message : String(err) });
     } finally {
-      setLoadingDir(null);
+      setLoadingDir(current => current === dir ? null : current);
     }
-  }, []);
+  }, [activeRoot]);
 
   /** 隐藏文件开关：重载根目录和所有已展开目录，保留展开状态 */
   const toggleHiddenFiles = () => {
     const next = !showHidden;
     setShowHidden(next);
     if (activeRoot) void loadDir(activeRoot, next);
-    for (const dir of expanded) if (dir !== activeRoot) void loadDir(dir, next);
+    for (const dir of expanded) if (dir !== activeRoot && belongsToRoot(dir, activeRoot)) void loadDir(dir, next);
   };
 
   const refreshGitStatus = useCallback(async () => {
@@ -470,7 +474,7 @@ export function FilesView({
     const fresh = list.filter((p) => !seenProposals.current.has(p.approvalId));
     for (const p of list) seenProposals.current.add(p.approvalId);
     if (fresh.length > 0) setReviewId(fresh[fresh.length - 1].approvalId);
-    if (reviewId && !list.some((p) => p.approvalId === reviewId)) setReviewId(null);
+    else if (reviewId && !list.some((p) => p.approvalId === reviewId)) setReviewId(null);
   }, [proposals, reviewId]);
 
   /** 手动引入的目录仅用于本机编辑器，不改变任务授权。 */
@@ -588,7 +592,7 @@ export function FilesView({
     if (!visible) return;
     const frame = requestAnimationFrame(() => editorRef.current?.layout());
     return () => cancelAnimationFrame(frame);
-  }, [visible, docked, sidebarOpen, activePath]);
+  }, [visible, docked, sidebarOpen, activePath, reviewProposal?.approvalId]);
 
   const closeTab = async (path: string) => {
     const tab = tabsRef.current.find((t) => t.path === path);
@@ -713,8 +717,6 @@ export function FilesView({
     }
   };
 
-  const reviewProposal = (proposals ?? []).find((p) => p.approvalId === reviewId) ?? null;
-
   // 快捷键统一走注册表（设置页可重绑定）：⌘P 快速打开 / ⌘K AI 改写 / ⌘B 文件树；编辑器隐藏时不劫持
   useShortcuts(
     {
@@ -765,6 +767,18 @@ export function FilesView({
   };
 
   const reviewCount = (proposals ?? []).length;
+  // With no file selected the dock is the file browser. Keep the tree mounted when a preview opens.
+  const treeOnly = docked && sidebarOpen && !activeTab && !reviewProposal && !tabs.length;
+  const pendingReviews = reviewCount > 0 && (
+    <button
+      type="button"
+      className="oc-button oc-button--compact shrink-0 justify-start gap-1.5 rounded-none bg-amber-bg px-3 text-left text-xs text-amber"
+      onClick={() => setReviewId((proposals ?? [])[0].approvalId)}
+    >
+      <ShieldAlert size={13} />
+      待审阅 {reviewCount} 处 Agent 改动
+    </button>
+  );
 
   /** AI 改写的模型选择器：与任务输入框同一个模型池 */
   const modelPickerNode = (
@@ -775,7 +789,7 @@ export function FilesView({
 
   const sidebarNode = sidebarOpen ? (
     <>
-      {docked && (
+      {docked && !treeOnly && (
         <div
           className="oc-tree-divider h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
           onPointerDown={onDividerDown}
@@ -830,10 +844,14 @@ export function FilesView({
   ) : null;
 
   return (
-    <div data-files-docked={docked} className="flex h-full min-h-0 min-w-0 flex-1" style={hidden ? { display: "none" } : undefined}>
+    <div data-files-docked={docked} data-tree-only={treeOnly || undefined} className="flex h-full min-h-0 min-w-0 flex-1" style={hidden ? { display: "none" } : undefined}>
       {!docked && sidebarNode}
 
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+      {treeOnly ? <>
+        {pendingReviews}
+        {error && <p role="alert" className="break-all px-3 py-2 text-xs text-red">{error}</p>}
+        {notice && <p role="status" className="px-3 py-2 text-xs text-fg-muted">{notice}</p>}
+      </> : <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
         <EditorTabBar
           tabs={tabs.map((t) => ({ path: t.path, dirty: t.dirty, stale: t.stale }))}
           activePath={reviewProposal ? null : activePath}
@@ -841,16 +859,7 @@ export function FilesView({
           onClose={closeTab}
         />
 
-        {reviewCount > 0 && (
-          <button
-            type="button"
-            className="oc-button oc-button--compact shrink-0 justify-start gap-1.5 rounded-none bg-amber-bg px-3 text-left text-xs text-amber"
-            onClick={() => setReviewId((proposals ?? [])[0].approvalId)}
-          >
-            <ShieldAlert size={13} />
-            待审阅 {reviewCount} 处 Agent 改动
-          </button>
-        )}
+        {pendingReviews}
 
         {(!reviewProposal || !docked) && <EditorToolbar
           filePath={activeTab && !reviewProposal ? activeTab.path : null}
@@ -891,7 +900,7 @@ export function FilesView({
         />}
 
         <div className="relative min-h-0 flex-1">
-          {reviewProposal ? (
+          {reviewProposal && (
             <ProposalReview
               key={reviewProposal.approvalId}
               proposal={reviewProposal}
@@ -905,25 +914,29 @@ export function FilesView({
               }
               onClose={() => setReviewId(null)}
             />
-          ) : activeTab ? (
-            activeTab.binary ? (
-              <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
-                <div className="text-sm font-medium text-fg">二进制文件</div>
-                <p className="text-xs text-fg-muted">{activeTab.size} 字节，不支持文本编辑。可重命名或删除。</p>
-              </div>
-            ) : (
-              <CodeEditor
-                ref={editorRef}
-                path={activeTab.path}
-                content={activeTab.content}
-                theme={theme}
-                readOnly={disabled || activeTab.truncated}
-                onChange={markDirty}
-                onSave={(value) => void saveValue(value)}
-                onCursor={setCursor}
-              />
-            )
-          ) : (
+          )}
+          {/* Reviewing a patch should not tear down the open editor, cursor or unsaved model. */}
+          {activeTab ? (
+            <div className="h-full" hidden={Boolean(reviewProposal)}>
+              {activeTab.binary ? (
+                <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
+                  <div className="text-sm font-medium text-fg">二进制文件</div>
+                  <p className="text-xs text-fg-muted">{activeTab.size} 字节，不支持文本编辑。可重命名或删除。</p>
+                </div>
+              ) : (
+                <CodeEditor
+                  ref={editorRef}
+                  path={activeTab.path}
+                  content={activeTab.content}
+                  theme={theme}
+                  readOnly={disabled || activeTab.truncated}
+                  onChange={markDirty}
+                  onSave={(value) => void saveValue(value)}
+                  onCursor={setCursor}
+                />
+              )}
+            </div>
+          ) : !reviewProposal && (
             <EditorEmptyState
               hasRoot={Boolean(activeRoot)}
               disabled={disabled}
@@ -972,7 +985,7 @@ export function FilesView({
           error={error}
           onManageModels={onManageModels}
         />
-      </div>
+      </div>}
 
       {docked && sidebarNode}
 

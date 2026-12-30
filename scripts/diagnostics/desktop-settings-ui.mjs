@@ -23,7 +23,7 @@ try {
   const dialog = page.locator("[data-settings-shell]");
   const search = dialog.locator("[data-settings-search]");
   const route = id => dialog.locator(`[data-settings-route="${id}"]`);
-  const content = id => dialog.locator(`[data-settings-section="${id}"] .settings-description`);
+  const content = id => dialog.locator(`[data-settings-section="${id}"] ${id === "plugins" ? "[data-plugin-add]" : ".settings-description"}`);
   const button = name => dialog.getByRole("button", { name, exact: true });
   const tab = name => dialog.getByRole("tab", { name, exact: true });
   const open = async section => {
@@ -106,14 +106,23 @@ try {
   await open("plugins");
   const install = button("安装插件");
   await install.click();
-  const pluginPath = dialog.getByPlaceholder("本地插件目录或绝对路径");
+  const installer = page.getByRole("dialog", { name: "安装插件", exact: true });
+  const local = installer.getByRole("button", { name: "本地文件", exact: true });
+  const pluginPath = installer.getByPlaceholder("本地插件目录或绝对路径");
+  const importFolder = installer.getByRole("button", { name: "导入文件夹", exact: true });
+  await local.click();
   await pluginPath.fill("/tmp/fixture");
-  assert(await button("导入文件夹").isDisabled());
+  assert(await importFolder.isDisabled());
+  await installer.getByRole("checkbox").click();
+  assert(await importFolder.isEnabled());
+  await page.keyboard.press("Escape");
+  await installer.waitFor({ state: "hidden" });
   await install.click();
-  assert.equal(await pluginPath.isVisible(), false);
-  await install.click();
+  await local.click();
   assert.equal(await pluginPath.inputValue(), "/tmp/fixture");
-  assert(await button("导入文件夹").isDisabled());
+  assert(await importFolder.isDisabled());
+  await page.keyboard.press("Escape");
+  await installer.waitFor({ state: "hidden" });
 
   const checkFit = async id => {
     assert(await dialog.locator(".settings-main").evaluate(el => el.scrollWidth <= el.clientWidth + 1), id);

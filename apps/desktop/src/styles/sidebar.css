@@ -96,6 +96,7 @@
 }
 .oc-project-menu [role=menuitem] { display: flex; align-items: center; gap: 10px; border-radius: 7px; padding: 8px 10px; cursor: pointer; font-size: 13px; }
 .oc-project-menu [data-highlighted] { background: var(--bg-hover); outline: none; }
+.oc-project-menu [data-disabled] { opacity: .45; cursor: default; }
 .oc-project-menu .text-red[data-highlighted] { background: var(--red-bg); }
 @media (hover: none) {
   .oc-project-head .oc-project-actions { opacity: 1; pointer-events: auto; }
@@ -159,6 +160,7 @@
 .oc-project-toggle > .oc-thread-feedback { margin-left: auto; }
 .oc-project-select:has(.oc-thread-feedback) { font-weight: 500; }
 .oc-thread-feedback[data-state=failed] { color: var(--red); }
+.oc-thread-feedback[data-state=running] { color: var(--oc-running); }
 .oc-thread-feedback[data-state=completed] { color: var(--green); }
 .oc-project-thread:has(.oc-thread-archive):is(:hover,:focus-within) .oc-project-select:has(.oc-thread-feedback) { padding-right: 33px; }
 .oc-sidebar-tools > button:has(.oc-rail-attention) { position: relative; }

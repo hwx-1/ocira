@@ -62,6 +62,8 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.match(check("task.start", { workspace: project, extraRoots: [linked] }) ?? "", /不在远程开放范围/);
   assert.match(check("task.start", { workspace: path.join(project, "missing") }) ?? "", /不存在|无法解析/);
   assert.equal(check("approval.resolve", { approvalId: "approval_allowed" }), null);
+  assert.match(check("approval.resolve", { approvalId: "approval_allowed", approved: true, scope: "conversation" }) ?? "", /本机桌面端/);
+  assert.match(check("approval.revokeConversation", { kind: "task", id: "allowed_task" }) ?? "", /未开放/);
   assert.match(check("approval.resolve", { approvalId: "approval_other" }) ?? "", /不在远程开放范围/);
   assert.match(check("approval.resolve", { approvalId: "missing" }) ?? "", /不存在|失效/);
   assert.match(check("task.rename", { taskId: "missing_task" }) ?? "", /不存在|失效|范围/);

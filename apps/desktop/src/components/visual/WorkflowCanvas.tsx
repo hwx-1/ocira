@@ -4,12 +4,15 @@ import {
 } from "lucide-react";
 import { ChoiceField } from "../Controls";
 import { clampGraphZoom } from "./execution-controls";
-import { workflowLayout, NODE_HEIGHT, NODE_WIDTH } from "./workflow-layout";
-import { AgentName, StepGlyph, StepState } from "./WorkflowParts";
+import { workflowLayout } from "./workflow-layout";
+import type { WorkflowCommands } from "./workflow-commands";
+import { AgentName, SkipButton, StepGlyph, StepState } from "./WorkflowParts";
 import { elapsed, ordinal, primaryStep, stepSummary, type WorkflowView } from "./workflow-view";
 import type { VisualNodeItem, VisualOverview, VisualStage } from "./agent-visual-model";
 
 interface Props {
+  floating?: boolean;
+  commands: WorkflowCommands;
   stages: VisualStage[];
   overview: VisualOverview;
   view: WorkflowView;
@@ -21,28 +24,31 @@ interface Props {
   onClear: () => void;
 }
 
-function Step({ item, selected, overview, view, onSelectNode, now }: Pick<Props,
-  "overview" | "onSelectNode" | "view" | "now"> & { item: VisualNodeItem; selected: boolean }) {
+function Step({ item, selected, floating, overview, commands, view, onSelectNode, now }: Pick<Props,
+  "floating" | "commands" | "overview" | "onSelectNode" | "view" | "now"> & { item: VisualNodeItem; selected: boolean }) {
   const action = view.actionFor(item);
   const editLabel = action === "retry" ? "修改并重试" : "修改步骤";
-  const detail = stepSummary(item, overview.nodeMap);
+  const detail = view.skipFor(item) === "unskip" ? "轮到这一步时会直接跳过" : stepSummary(item, overview.nodeMap);
   const { node } = item;
   return <>
     <button type="button" data-execution-node={item.nodeId} className="oc-flow-content" aria-pressed={selected}
       onClick={() => onSelectNode(item.nodeId)} title={item.title + "\n" + detail}>
       <span className="oc-flow-state">
-        <StepGlyph item={item} />
-        <span className="oc-flow-index">{ordinal(view.positions.get(item.nodeId)!)}</span>
+        {floating ? <AgentName item={item} /> : <>
+          <StepGlyph item={item} />
+          <span className="oc-flow-index">{ordinal(view.positions.get(item.nodeId)!)}</span>
+        </>}
         {node.revision?.state === "applied" && <span className="oc-flow-updated">v{node.revision.revision + 1}</span>}
         <StepState item={item} view={view} />
       </span>
       <b className="oc-flow-title">{item.title}</b>
       <span className="oc-flow-activity">{detail}</span>
-      <span className="oc-flow-meta">
+      {!floating && <span className="oc-flow-meta">
         <AgentName item={item} />
         <time>{elapsed(node.startedAt, node.completedAt ?? (view.live ? now : undefined))}</time>
-      </span>
+      </span>}
     </button>
+    <SkipButton item={item} view={view} commands={commands} />
     {action && <button type="button" className="oc-flow-pencil" title={editLabel}
       aria-label={editLabel + " · " + item.title} onClick={() => onSelectNode(item.nodeId, true)}>
       {action === "retry" ? <RotateCcw size={14} /> : <PencilLine size={14} />}
@@ -103,7 +109,7 @@ function Minimap({ layout, viewport, onPan }: {
     <svg viewBox={`0 0 ${layout.width} ${layout.height}`} preserveAspectRatio="none">
       {layout.paths.map(({ d, edge }) => <path key={edge.id} d={d} />)}
       {[...layout.slots.values()].map(({ node, x, y }) =>
-        <rect key={node.nodeId} data-state={node.status} x={x + 16} y={y + 25} width={NODE_WIDTH - 32} height={NODE_HEIGHT - 50} rx="16" />)}
+        <rect key={node.nodeId} data-state={node.status} x={x + 16} y={y + 25} width={layout.nodeWidth - 32} height={layout.nodeHeight - 50} rx="16" />)}
     </svg>
     <i style={{ left: position.x + "%", top: position.y + "%", width: position.w + "%", height: position.h + "%" }} />
   </div>;
@@ -111,8 +117,8 @@ function Minimap({ layout, viewport, onPan }: {
 
 /** The graph owns pan and zoom. Stream updates never scroll the conversation
  * or steal keyboard focus, and manual navigation suspends auto-follow. */
-export function WorkflowCanvas({ stages, overview, view, now, rounds, onRound, selectedNodeId, onSelectNode, onClear }: Props) {
-  const layout = useMemo(() => workflowLayout(stages, overview.edges), [stages, overview.edges]);
+export function WorkflowCanvas({ floating = false, stages, overview, commands, view, now, rounds, onRound, selectedNodeId, onSelectNode, onClear }: Props) {
+  const layout = useMemo(() => workflowLayout(stages, overview.edges, floating), [stages, overview.edges, floating]);
   const viewport = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [scale, setScale] = useState<number | "fit" | "auto">("auto");
@@ -122,12 +128,14 @@ export function WorkflowCanvas({ stages, overview, view, now, rounds, onRound, s
   const selected = selectedNodeId ? layout.slots.get(selectedNodeId) : undefined;
   const focus = selected?.node ?? current;
   const slot = focus && layout.slots.get(focus.nodeId);
-  const compact = size.height < 392 && size.width >= 660;
-  const paddingTop = compact ? 10 : 68, paddingBottom = compact ? 54 : 74;
+  const compact = floating || (size.height < 392 && size.width >= 660);
+  const paddingTop = floating ? 6 : compact ? 10 : 68;
+  const paddingBottom = floating ? 4 : compact ? 54 : 74;
   const available = size.height - paddingTop - paddingBottom;
   const fit = size.width && size.height && layout.width
     ? Math.min(1, size.width / layout.width, Math.max(80, available) / layout.height) : 1;
-  const zoom = typeof scale === "number" ? scale : scale === "fit" ? fit : Math.max(compact ? .6 : .65, fit);
+  const minZoom = floating ? Math.max(.68, Math.min(.86, available / layout.nodeHeight)) : compact ? .6 : .65;
+  const zoom = typeof scale === "number" ? scale : scale === "fit" ? fit : Math.max(minZoom, fit);
   // Reserve extra room for the bottom controls when there is space. Do not
   // push a tall graph under the round picker in shorter windows.
   const lift = compact ? 0 : Math.max(0, Math.min(22, (available - layout.height * zoom) / 2));
@@ -147,8 +155,8 @@ export function WorkflowCanvas({ stages, overview, view, now, rounds, onRound, s
   const locate = () => {
     const el = viewport.current;
     if (!el || !slot) return;
-    el.scrollLeft = (slot.x + NODE_WIDTH / 2) * zoom - el.clientWidth / 2;
-    el.scrollTop = (slot.y + NODE_HEIGHT / 2) * zoom - available / 2;
+    el.scrollLeft = (slot.x + layout.nodeWidth / 2) * zoom - el.clientWidth / 2;
+    el.scrollTop = (slot.y + layout.nodeHeight / 2) * zoom - available / 2;
   };
   useLayoutEffect(() => {
     if (following || selectedNodeId) locate();
@@ -160,12 +168,12 @@ export function WorkflowCanvas({ stages, overview, view, now, rounds, onRound, s
   </div>;
 
   return <div className="oc-flow-canvas" data-compact={compact}>
-    <div className="oc-flow-origin">
+    {!floating && <div className="oc-flow-origin">
       <Sparkles size={15} aria-hidden /><span>{view.sourceLabel}</span>
       {rounds.length > 1 ? <ChoiceField aria-label="筛选执行轮次" value={String(view.round)} className="oc-flow-round-picker"
         options={rounds.map(round => [String(round), "第 " + round + " 轮"] as const)} onChange={id => onRound(Number(id))} />
         : <span>第 {view.round} 轮</span>}
-    </div>
+    </div>}
     <div ref={viewport} className="oc-flow-viewport" tabIndex={0} role="region" aria-label="工作流画布"
       onKeyDown={event => {
         if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -202,10 +210,11 @@ export function WorkflowCanvas({ stages, overview, view, now, rounds, onRound, s
               </div>)}
             <Wires layout={layout} selected={selectedNodeId} />
             {[...layout.slots.values()].map(({ node, x, y }) => (
-              <div key={node.nodeId} className="oc-flow-step" data-state={view.recovered(node) ? "completed" : node.status}
-                data-selected={focus?.nodeId === node.nodeId}
-                style={{ left: x, top: y, width: NODE_WIDTH, height: NODE_HEIGHT }}>
-                <Step item={node} selected={selectedNodeId === node.nodeId} overview={overview}
+              <div key={node.nodeId} className="oc-flow-step" data-state={view.recovered(node) ? "completed" :
+                node.node.skippedByUser ? "skipped" : node.status}
+                data-selected={(floating ? selectedNodeId : focus?.nodeId) === node.nodeId}
+                style={{ left: x, top: y, width: layout.nodeWidth, height: layout.nodeHeight }}>
+                <Step item={node} floating={floating} commands={commands} selected={selectedNodeId === node.nodeId} overview={overview}
                   view={view} now={now} onSelectNode={onSelectNode} />
               </div>
             ))}
@@ -222,12 +231,12 @@ export function WorkflowCanvas({ stages, overview, view, now, rounds, onRound, s
           onClick={() => changeZoom(zoom + .1)}><Plus size={16} /></button>
         <button type="button" aria-label="适应画布" title="适应画布 (0)" onClick={() => setScale("fit")}><Maximize size={15} /></button>
       </div>
-      <button type="button" title="定位并跟随当前步骤" aria-pressed={following} onClick={() => {
+      <button type="button" title="定位并跟随当前步骤" aria-label="定位当前" aria-pressed={following} onClick={() => {
         setFollowing(true);
         if (zoom < .65) setScale(1);
         locate();
       }}><Crosshair size={16} />定位当前</button>
     </div>
-    {layout.slots.size > 1 && <Minimap layout={layout} viewport={viewport} onPan={() => setFollowing(false)} />}
+    {!floating && layout.slots.size > 1 && <Minimap layout={layout} viewport={viewport} onPan={() => setFollowing(false)} />}
   </div>;
 }

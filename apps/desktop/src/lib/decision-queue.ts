@@ -10,6 +10,9 @@ export type Decision = { key: string; task: DecisionTask; round: number } & (
 const pending = new Set(["running", "awaiting_approval", "waiting_approval", "queued"]);
 const supported = new Set(["fs.writeFile", "plan.review", "pty.execCommand", "terminal.complete"]);
 export const isDockApproval = (approval: ApprovalItem) => supported.has(approval.actionType);
+export const canGrantConversation = (approval: ApprovalItem) =>
+  approval.canAlwaysAllow === true && !approval.payload.externalOutput &&
+  (approval.actionType === "fs.writeFile" || approval.actionType === "pty.execCommand");
 
 /** Source of truth: live pending approvals, or an explicit waiting_input event for the visible task.
  * Never infer a question or authority from a message, a tool string or a replayed approval alone.

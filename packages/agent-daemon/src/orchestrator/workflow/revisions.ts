@@ -45,6 +45,7 @@ export class WorkflowEdits {
         (node.status !== "pending" && node.status !== "running")) {
       throw new Error("这一步已结束或正在等待确认，无法修改。");
     }
+    if (this.control?.state.scheduledSkips?.includes(nodeId)) throw new Error("请先取消跳过，再修改这一步。");
     const prior = this.changes.get(nodeId);
     if ((prior?.revision ?? 0) !== expectedRevision || prior?.state === "queued") {
       throw new Error("步骤指令已更新，请核对最新内容后重新提交。");
@@ -60,7 +61,7 @@ export class WorkflowEdits {
     return this.changes.get(node.id);
   }
 
-  get hasChanges() { return this.changes.size > 0; }
+  get hasChanges() { return this.changes.size > 0 || !!this.control?.state.scheduledSkips?.length; }
 
   /** A generated repair and its retest inherit the verifier's effective
    * restrictions. Each may subsequently narrow only its own tools. */

@@ -1,14 +1,15 @@
-import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronUp, CircleHelp, Lightbulb, LoaderCircle, ShieldAlert } from "lucide-react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type RefObject } from "react";
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, CircleSlash, Lightbulb, LoaderCircle, ShieldAlert } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { useI18n } from "../../lib/i18n";
-import { completeAnswer, decisionQueue, reviewable, type Answer, type Decision, type DecisionTask } from "../../lib/decision-queue";
+import { canGrantConversation, completeAnswer, decisionQueue, reviewable, type Answer, type Decision, type DecisionTask } from "../../lib/decision-queue";
 import type { ApprovalItem, TaskDetail } from "../../lib/workspace-types";
 import { DiffView } from "../DiffView";
 import { ApprovalBoundary, ApprovalOnceNote } from "./ApprovalBoundary";
 import "./decision-card.css";
 
 interface DecisionState {
+  reviewTargets?: Map<string, (focus: boolean) => boolean>;
   details: Record<string, TaskDetail>;
   approvals: ApprovalItem[];
   connected: boolean;
@@ -16,22 +17,28 @@ interface DecisionState {
   busy: Record<string, "approve" | "reject">;
   ensureDetail: (id: string, force?: boolean) => Promise<void>;
   refresh: (id: string) => Promise<void>;
-  resolve: (id: string, approved: boolean, feedback?: string) => Promise<boolean>;
+  resolve: (id: string, approved: boolean, feedback?: string, scope?: "conversation") => Promise<boolean>;
 }
 
 export const DecisionContext = createContext<DecisionState | null>(null);
+type ApprovalDraft = { selection?: "once" | "conversation" | "reject"; feedback: string };
+type Receipt = { taskId: string; message: string; rejected: boolean; target?: string };
+type ApprovalPager = { index: number; total: number; move: (to: number, draft: ApprovalDraft) => void };
 
 const secondary = "inline-flex min-h-7 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-45";
 const primary = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-full px-3.5 text-xs font-medium disabled:opacity-40";
 
 /** Mounted next to (never in place of) the composer. No document-level shortcut or focus trap. */
-export function DecisionCard({ tasks }: { tasks: DecisionTask[] }) {
+export function DecisionCard({ tasks, approvalId }: { tasks: DecisionTask[]; approvalId?: string }) {
   const state = useContext(DecisionContext);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [current, setCurrent] = useState<string>();
-  const [receipt, setReceipt] = useState("");
+  const [receipt, setReceipt] = useState<Receipt>();
+  const [drafts, setDrafts] = useState<Record<string, ApprovalDraft>>({});
   const { lang } = useI18n();
   const en = lang === "en";
-  const items = state ? decisionQueue(tasks, state.details, state.approvals) : [];
+  const items = state ? decisionQueue(tasks, state.details, state.approvals)
+    .filter(item => !approvalId || (item.kind === "approval" && item.approval.approvalId === approvalId)) : [];
   const active = items.find(item => item.key === current) ?? items[0];
   const missing = tasks.filter(t => t.status === "waiting_input" && !state?.details[t.id]?.loaded).map(t => t.id);
   const load = state?.ensureDetail;
@@ -43,31 +50,66 @@ export function DecisionCard({ tasks }: { tasks: DecisionTask[] }) {
   }, [state?.connected, requested, load]);
   useEffect(() => {
     setCurrent(active?.key);
+    if (!active) setDrafts({});
   }, [active?.key]);
   useEffect(() => {
     if (!receipt) return;
-    const timeout = window.setTimeout(() => setReceipt(""), 2400);
+    const timeout = window.setTimeout(() => setReceipt(undefined), receipt.rejected ? 3600 : 2400);
     return () => window.clearTimeout(timeout);
   }, [receipt]);
   if (!state) return null;
-  if (!active) return receipt ? <div role="status" className="my-1 flex items-center gap-1.5 px-2 text-xs text-fg-muted">
-    <Check aria-hidden size={14} className="text-green" />{receipt}
+  if (!active) return receipt && tasks.some(t => t.id === receipt.taskId) ? <div role="status" data-decision-receipt
+    className="mb-3 flex min-h-8 items-start gap-2 px-2 py-2 text-xs text-fg-muted">
+    {receipt.rejected ? <CircleSlash aria-hidden size={15} className="shrink-0" /> : <Check aria-hidden size={14} className="shrink-0 text-green" />}
+    <div className="min-w-0">
+      <span className={receipt.rejected ? "text-[13px] font-medium text-fg" : undefined}>{receipt.message}</span>
+      {receipt.target && <code dir="ltr" className="mt-1.5 block truncate" title={receipt.target}>{receipt.target}</code>}
+    </div>
   </div> : null;
-  return (
-    <CardBody key={active.key} decision={active} state={state} en={en} count={items.length} onReceipt={setReceipt} />
-  );
+  const batch = items.filter(item => item.task.id === active.task.id &&
+    item.kind === "approval" && canGrantConversation(item.approval));
+  const index = batch.indexOf(active);
+  const pager: ApprovalPager | undefined = index >= 0 && batch.length > 1 ? {
+    index, total: batch.length,
+    move(to, draft) {
+      setDrafts(prev => ({ ...prev, [active.key]: draft }));
+      setCurrent(batch[to].key);
+      requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }));
+    }
+  } : undefined;
+  return <CardBody key={active.key} decision={active} embedded={!!approvalId} state={state} en={en}
+    draft={drafts[active.key]} pager={pager} heading={heading} count={items.length}
+    onReceipt={(message, denied) => setReceipt({ taskId: active.task.id, message, rejected: !!denied,
+      target: denied?.actionType === "pty.execCommand" ? denied.payload.command :
+        denied?.actionType === "fs.writeFile" ? denied.payload.filePath : undefined })} />;
+}
+
+// Only shorten the host's exact template. Unknown summaries and the literal command stay intact.
+function approvalHeadline({ actionType, summary, payload }: ApprovalItem, en: boolean) {
+  if (actionType !== "pty.execCommand" || !payload.command) return summary;
+  const background = summary.startsWith("后台执行");
+  const action = background ? "后台执行终端命令" : "执行终端命令";
+  const prefix = `${action}: ${payload.command} (`;
+  if (!summary.startsWith(prefix) || !summary.endsWith(")")) return summary;
+  const purpose = summary.slice(prefix.length, -1).trim();
+  const label = en ? (background ? "Run in the background" : "Run terminal command") : action;
+  return purpose && purpose !== "执行终端命令" ? label + (en ? " · " : "，") + purpose : label;
 }
 
 function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }) {
   const { payload, actionType } = approval;
   // Only collapse the exact same target already named in the review boundary.
   // Renames, additions, deletions and any unexpected paths remain visible.
-  const repeated = actionType === "fs.writeFile" && payload.filePath
-    ? `--- a/${payload.filePath}\n+++ b/${payload.filePath}\n` : undefined;
-  const diff = repeated && payload.unifiedDiff?.startsWith(repeated + "@@ ")
+  const file = payload.filePath;
+  const repeated = actionType === "fs.writeFile" && file && !/[\n\r]/.test(file) && [
+    `--- a/${file}\n+++ b/${file}\n`,
+    // The local workspace writer uses diff.createTwoFilesPatch with identical file names.
+    `Index: ${file}\n${"=".repeat(67)}\n--- ${file}\n+++ ${file}\n`
+  ].find(header => payload.unifiedDiff?.startsWith(header + "@@ "));
+  const diff = repeated && payload.unifiedDiff
     ? payload.unifiedDiff.slice(repeated.length) : payload.unifiedDiff;
   return (
-    <div className="mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
+    <div className="oc-decision-details mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
       <ApprovalBoundary approval={approval} />
       {actionType === "terminal.complete" && <div className="break-all rounded-lg bg-subtle p-2 font-code">
         {payload.workerId} · {payload.branch}<br />
@@ -80,25 +122,40 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
           {node.dependsOn.length > 0 && <div>{en ? "Depends on: " : "依赖："}{node.dependsOn.join(", ")}</div>}
         </li>)}
       </ol>}
-      {payload.command && <pre data-approval-command className="m-0 font-code whitespace-pre-wrap break-all">{payload.command}</pre>}
+      {payload.command && <pre data-approval-command className="m-0 min-w-0 select-text rounded-lg bg-subtle px-3 py-2 font-code text-[13px] leading-5 whitespace-pre-wrap break-all" dir="ltr">{payload.command}</pre>}
       {diff && <DiffView diffText={diff} filePath={actionType === "fs.writeFile" ? undefined : payload.filePath} />}
       {!reviewable(approval) && <span className="text-red">{en ? "Missing details. Cannot allow." : "操作详情不完整，无法允许。"}</span>}
     </div>
   );
 }
 
-function CardBody({ decision, state, count, en, onReceipt }: {
-  decision: Decision; state: DecisionState; count: number; en: boolean; onReceipt: (message: string) => void;
+function ApprovalNote({ canAlwaysAllow, selection, singleAction, en, batch }: {
+  canAlwaysAllow: boolean; selection: ApprovalDraft["selection"]; singleAction: boolean; en: boolean; batch?: number;
+}) {
+  if (!canAlwaysAllow || selection === "once") return <ApprovalOnceNote compact={singleAction} />;
+  if (selection === "reject") return null;
+  if (!selection) return <>{en ? "Always allow applies only to this conversation." : "「始终允许」仅对当前对话生效。"}</>;
+  return <span className="text-amber">{batch
+    ? (en ? `Allow all ${batch} requests and future workspace writes and terminal commands in this conversation. Sandbox limits stay in place.`
+      : `同时允许这 ${batch} 项申请。此对话后续的工作区写入和终端命令不再询问，沙箱范围不变。`)
+    : (en ? "Allow workspace writes and terminal commands in this conversation. Sandbox limits stay in place."
+      : "此对话后续的工作区写入和终端命令不再询问，沙箱范围不变。")}</span>;
+}
+
+function CardBody({ decision, embedded, state, count, en, onReceipt, draft, pager, heading }: {
+  decision: Decision; embedded: boolean; state: DecisionState; count: number; en: boolean; onReceipt: (message: string, denied?: ApprovalItem) => void;
+  draft?: ApprovalDraft; pager?: ApprovalPager; heading: RefObject<HTMLHeadingElement | null>;
 }) {
   const title = useId();
   const panel = useId();
   const toggle = useRef<HTMLButtonElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [index, setIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<number, Answer>>({});
-  const [approved, setApproved] = useState<boolean>();
-  const [feedback, setFeedback] = useState("");
+  const [selection, setSelection] = useState<ApprovalDraft["selection"]>(draft?.selection);
+  const approved = selection === undefined ? undefined : selection !== "reject";
+  const always = selection === "conversation";
+  const [feedback, setFeedback] = useState(draft?.feedback ?? "");
   const [cancel, setCancel] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -129,14 +186,33 @@ function CardBody({ decision, state, count, en, onReceipt }: {
   const plan = approval?.actionType === "plan.review";
   const cli = approval?.actionType === "terminal.complete";
   const singleAction = approval?.actionType === "fs.writeFile" || approval?.actionType === "pty.execCommand";
+  const canAlwaysAllow = !!approval && canGrantConversation(approval);
+  const target = !embedded && canAlwaysAllow ? approval.approvalId : undefined;
+  const { reviewTargets } = state;
+  useEffect(() => {
+    if (!reviewTargets || !target) return;
+    const reveal = (focus: boolean) => {
+      if (!toggle.current?.getClientRects().length) return false;
+      if (!focus) return true;
+      setCollapsed(false);
+      requestAnimationFrame(() => {
+        const card = toggle.current?.closest("section");
+        card?.scrollIntoView({ block: "nearest" });
+        card?.focus({ preventScroll: true });
+      });
+      return true;
+    };
+    reviewTargets.set(target, reveal);
+    return () => { if (reviewTargets.get(target) === reveal) reviewTargets.delete(target); };
+  }, [reviewTargets, target]);
   const showFeedback = approval && approved === false;
   const ready = state.connected && (input ? state.details[task.id]?.loaded : state.approvalsReady);
   const blocked = !ready || busy || !!(approval && state.busy[approval.approvalId]);
   const next = !cancel && index < questions.length - 1;
-  const valid = approval ? approved !== undefined && (approved ? reviewable(approval) : !plan || !!feedback.trim())
+  const valid = approval ? approved !== undefined && (!always || canAlwaysAllow) && (approved ? reviewable(approval) : !plan || !!feedback.trim())
     : cancel || (completeAnswer(answer) && (next || questions.every((_, i) => completeAnswer(answers[i]))));
   const action = cancel ? (en ? "Stop task" : "确认停止") :
-    next ? (en ? "Next" : "下一题") : approval
+    next ? (en ? "Next" : "下一题") : always ? (en ? "Confirm always allow" : "确认始终允许") : approval
       ? approved === true && cli ? (en ? "Confirm and commit" : "确认并提交") : approved === true && singleAction ? (en ? "Confirm" : "确认允许") : approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
       : (en ? "Submit answers" : "提交回答");
   const update = (value: Answer) => {
@@ -169,9 +245,16 @@ function CardBody({ decision, state, count, en, onReceipt }: {
           onReceipt(en ? "Answers sent" : "回答已提交");
         }
       } else if (approval && approved !== undefined) {
-        const ok = await state.resolve(approval.approvalId, approved, !approved ? feedback.trim() : undefined);
+        const ok = await state.resolve(approval.approvalId, approved, !approved ? feedback.trim() : undefined, always ? "conversation" : undefined);
         if (!ok) throw new Error();
-        onReceipt(approved ? (en ? "Allowed once" : "本次已允许") : (en ? "Rejected" : "已拒绝"));
+        if (approved) {
+          onReceipt(always ? (en ? "Always allowed in this conversation" : "已为此对话开启始终允许") :
+            (en ? "Allowed once" : "本次已允许"));
+        } else {
+          const denied = approval.actionType === "pty.execCommand" ? (en ? "Command rejected" : "已拒绝执行命令") :
+            approval.actionType === "fs.writeFile" ? (en ? "File write rejected" : "已拒绝写入文件") : (en ? "Rejected" : "已拒绝");
+          onReceipt(denied, approval);
+        }
       }
       setAcknowledged(true);
     } catch {
@@ -193,9 +276,11 @@ function CardBody({ decision, state, count, en, onReceipt }: {
     <div role="radiogroup" aria-label={kind}>
       {approval ? <>
         {choice(0, cli ? (en ? "I checked the result. Commit to the task branch." : "已核对结果，提交到任务分支") : plan ? (en ? "Approve this plan" : "通过本轮计划") : (en ? "Allow once" : "仅允许一次"),
-          approved === true, () => { setApproved(true); setError(""); }, !reviewable(approval))}
-        {choice(1, cli ? (en ? "Keep the draft and pause" : "保留草稿，暂停后续任务") : plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝"),
-          approved === false, () => { setApproved(false); setError(""); })}
+          selection === "once", () => { setSelection("once"); setError(""); }, !reviewable(approval))}
+        {canAlwaysAllow && choice(1, en ? "Always allow" : "始终允许",
+          always, () => { setSelection("conversation"); setError(""); }, !reviewable(approval))}
+        {choice(canAlwaysAllow ? 2 : 1, cli ? (en ? "Keep the draft and pause" : "保留草稿，暂停后续任务") : plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝"),
+          approved === false, () => { setSelection("reject"); setError(""); })}
       </> : <>
         {q?.options?.map((option, i) => choice(i, option, !!answer && "choice" in answer && answer.choice === i,
           () => update({ choice: i })))}
@@ -219,19 +304,33 @@ function CardBody({ decision, state, count, en, onReceipt }: {
           event.stopPropagation();
           event.preventDefault();
           if (cancel) setCancel(false);
-          else setCollapsed(true);
+          else if (singleAction && selection && !busy) {
+            setSelection(undefined);
+            setError("");
+            heading.current?.focus({ preventScroll: true });
+            return;
+          } else setCollapsed(true);
           toggle.current?.focus();
         }
       }}>
       <div className="oc-decision-header flex min-w-0 items-center gap-2 px-1">
         {approval ? <ShieldAlert size={15} aria-hidden className="shrink-0 text-amber" /> : <CircleHelp size={15} aria-hidden className="shrink-0" />}
         <span id={title} aria-live="polite" className="shrink-0 text-xs font-medium">{kind}
-          {count > 1 ? " · " + count : ""}</span>
+          {count > 1 && !pager ? " · " + count : ""}</span>
+        {pager && !collapsed && <div className="flex shrink-0 items-center text-xs tabular-nums text-fg-muted">
+          <button type="button" className="oc-button oc-button--icon" disabled={blocked || !pager.index}
+            aria-label={en ? "Previous approval" : "上一项审批"}
+            onClick={() => pager.move(pager.index - 1, { selection, feedback })}><ChevronLeft size={14} /></button>
+          <span aria-live="polite">{pager.index + 1} / {pager.total}</span>
+          <button type="button" className="oc-button oc-button--icon" disabled={blocked || pager.index + 1 === pager.total}
+            aria-label={en ? "Next approval" : "下一项审批"}
+            onClick={() => pager.move(pager.index + 1, { selection, feedback })}><ChevronRight size={14} /></button>
+        </div>}
         <span data-decision-owner className="min-w-0 flex-1 truncate text-[11px] text-fg-muted" title={task.label}>
           {task.label}
         </span>
         <span data-decision-owner className="shrink-0 text-[11px] text-fg-muted" title={task.id}>
-          {task.id.slice(-8)} · {en ? "Turn " + round : "第 " + round + " 轮"}
+          {en ? "Turn " + round : "第 " + round + " 轮"}
         </span>
         <button type="button" className={secondary} ref={toggle} data-decision-toggle aria-controls={panel} aria-expanded={!collapsed}
           aria-label={collapsed ? (en ? "Expand decision" : "展开决策") : (en ? "Decide later" : "稍后处理")}
@@ -257,7 +356,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
             )}
             <h3 tabIndex={-1} ref={heading} className="m-0 mb-2 text-[14px] leading-5 font-semibold whitespace-pre-wrap outline-none">
               {questions.length > 1 && <span className="mr-2 text-xs font-normal text-fg-muted">{index + 1} / {questions.length}</span>}
-              {q?.question ?? approval?.summary}
+              {q?.question ?? (approval && approvalHeadline(approval, en))}
             </h3>
             {input && input.sections.length > 1 && q.node && <div className="mb-1 text-xs text-fg-muted">{q.node}</div>}
             {q?.recommendation && <p className="mt-0 mb-2 flex gap-1.5 text-xs leading-5 text-fg-muted">
@@ -268,13 +367,15 @@ function CardBody({ decision, state, count, en, onReceipt }: {
           </>}
         </div>
         {error && <div role="alert" className="px-1 text-xs text-red">{error}</div>}
-        <div className="oc-decision-footer mt-1 flex flex-wrap items-center gap-1">
+        <div className="oc-decision-footer mt-1 flex flex-wrap items-center gap-1" data-conversation-choice={canAlwaysAllow || undefined}>
           {input && !cancel && <button type="button" className={secondary} disabled={busy} onClick={() => { setCancel(true); setError(""); }}>
             {en ? "Stop task" : "停止任务"}
           </button>}
           <div className="min-w-0 flex-1 pl-1 text-[11px] leading-4 text-fg-muted" role="status">
             {!ready ? state.connected ? <button type="button" className={secondary} onClick={() => void state.refresh(task.id)}>{en ? "Refresh" : "重新同步"}</button> : (en ? "Offline" : "等待重连")
-              : !cancel && (approval ? <ApprovalOnceNote compact={singleAction} /> : (en ? "This does not grant permissions" : "回答不代表授权"))}
+              : !cancel && (approval ? <ApprovalNote canAlwaysAllow={canAlwaysAllow} selection={selection}
+                singleAction={singleAction} en={en} batch={pager?.total} />
+                : (en ? "This does not grant permissions" : "回答不代表授权"))}
           </div>
           {/* Keep the decision accessible even with a long command or a multi-page diff. */}
           {singleAction && <>{options}{response}</>}

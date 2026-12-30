@@ -122,4 +122,9 @@ it("isolates messages, dialogue context and coordinator plans per thread while s
   expect(db.currentGroupPlan(groupId, mainThread)).toMatchObject({ state: "executing", version: 1 });
   expect(db.currentGroupPlan(groupId, mainThread)?.lastReview).toBeUndefined();
   expect(db.subsequentGroupRequests(main, start.id)).toEqual([]);
+
+  // 删除子对话时一并清理该对话下的计划任务板条目，不留 planThreadId=null 的孤儿条目污染其他对话
+  expect(db.listGroupBoardTasks(groupId)).toHaveLength(2);
+  expect(db.deleteGroupThread(groupId, topicThread)).toBe(true);
+  expect(db.listGroupBoardTasks(groupId)).toMatchObject([{ title: "登录重构", planThreadId: mainThread }]);
 });

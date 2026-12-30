@@ -64,27 +64,15 @@
 .oc-crumb { gap: 8px; min-width: 0; flex: 1; height: 100%; color: var(--text-secondary); font-size: 13px; }
 .oc-crumb svg { flex: none; }
 .oc-crumb span, .oc-crumb strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.oc-crumb > span:not(.oc-branch-pill) { max-width: 55%; }
+.oc-crumb > span { max-width: 55%; }
 .oc-crumb strong { font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em; }
-.oc-branch-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 190px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
 .oc-toolbar .oc-button--icon { width: 32px; height: 32px; }
 .oc-toolbar .oc-button--icon svg { stroke-width: 1.7; }
 @container stage (width < 620px) {
   .oc-toolbar { padding-inline: 10px; gap: 4px; }
   .oc-toolbar .oc-button--icon { width: 29px; }
-  .oc-crumb:has(strong) > :not(strong), .oc-branch-pill { display: none; }
-  .oc-crumb > span:not(.oc-branch-pill) { max-width: 100%; }
+  .oc-crumb:has(strong) > :not(strong) { display: none; }
+  .oc-crumb > span { max-width: 100%; }
 }
 @container stage (width < 355px) {
   .oc-crumb { display: none; }
@@ -158,7 +146,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-model > div > button { height: 32px; }
 .oc-model .oc-popover { right: auto; left: 0; }
 .oc-approval { background: transparent; padding: 12px 4px; }
-.oc-approval > pre, .oc-decision [data-approval-command] {
+.oc-approval > pre {
   padding: 4px 0; background: transparent;
   font-size: 12.5px; line-height: 1.65; user-select: text;
 }
@@ -166,7 +154,26 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-approval-actions button { border-radius: 9px; min-height: 36px; }
 .oc-approval-actions button:last-child { order: -1; color: var(--text-secondary); background: transparent; }
 .oc-task { overflow-y: auto; }
-.oc-task > div:first-of-type { min-height: 90px; }
+.oc-thread-body { min-height: 90px; }
+.oc-thread-scroll {
+  scrollbar-gutter: stable both-edges;
+  /* Fade text at the title bar without clipping the floating controls. */
+  mask-image: linear-gradient(transparent var(--thread-edge, 0px), black calc(var(--thread-edge, 0px) + 16px));
+}
+.oc-thread-messages { padding-block: clamp(16px, 3.8vh, 36px) 24px; }
+.oc-task:has(.oc-task-activity > .oc-decision) .oc-thread-messages { padding-block: 20px 12px; }
+/* When the side margin cannot hold the preview, clear the first message.
+   This space scrolls away with the conversation, leaving the composer in place. */
+.oc-task .oc-thread-scroll:has(~ [data-execution-overlay][data-layout=slim]) .oc-thread-messages,
+.oc-chat-messages:has(~ [data-execution-overlay][data-layout=slim]) { padding-block-start: 68px; }
+@media (hover: hover) {
+  .oc-thread-prompt [data-message-actions] { transition: opacity .12s var(--oc-ease); }
+  .oc-thread-prompt:not(:hover, :focus-within) [data-message-actions] { opacity: 0; }
+}
+.oc-thread-body:has(> [data-execution-overlay][data-display=board]) {
+  overflow: visible;
+  --thread-edge: 12px;
+}
 /* Give the composer its natural height, then fit progress and decisions into the remaining space. */
 .oc-task-activity:not(:empty) {
   display: flex; flex-direction: column; min-height: 44px; max-height: min(48vh, 500px);
@@ -176,24 +183,48 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-task-activity > .oc-decision { margin-inline: 0; }
 .oc-task-activity > .oc-decision[data-collapsed=false] { min-height: min(165px, 26vh); }
 .oc-task-activity > .oc-decision[data-collapsed=true] { flex-shrink: 0; }
-/* An absolutely positioned checklist would open beyond the scrollable area's top edge. */
-.oc-task-activity [data-plan-floating=open] > .invisible { display: none; }
-.oc-task-activity [data-plan-floating=open] > [role=region] { position: relative; max-height: min(248px, 34vh); }
-.oc-task .oc-decision[data-decision=approval] {
-  background: transparent; box-shadow: none; padding-inline: 0;
+/* Keep the plan's one-line anchor stable. A queued-message stack still needs its own scroll area. */
+.oc-task-activity:has(> [data-plan-floating]:first-child, > :is(.oc-decision, [data-decision-receipt]):first-child + [data-plan-floating]) {
+  overflow: visible;
 }
-.oc-task .oc-decision-option[data-selected=true] { background: var(--bg-subtle); }
-.oc-task .oc-decision-panel button { border-radius: 9px; }
-.oc-thread { width: 100%; max-width: 816px; margin: 0 auto; min-height: 74px; padding: 14px 20px 10px; }
-.oc-thread-heading { min-width: 0; flex: 1 1 0; }
+.oc-task-footer:has([data-plan-floating=open]) { z-index: 31; }
+.oc-task-activity [data-plan-floating=open] > [role=region] { max-height: min(248px, 34vh); }
+.oc-task-activity [data-plan-floating=open]:not(:first-child, :is(.oc-decision, [data-decision-receipt]):first-child + *) > .invisible { display: none; }
+.oc-task-activity [data-plan-floating=open]:not(:first-child, :is(.oc-decision, [data-decision-receipt]):first-child + *) > [role=region] { position: relative; }
+.oc-task-activity > .oc-decision {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--oc-thread-shadow);
+}
+.oc-task-activity [data-plan-floating] > [role=region], .oc-task-activity [data-plan-floating] > div > button {
+  background: var(--bg-elevated);
+  box-shadow: 0 0 0 1px var(--border), var(--oc-thread-shadow);
+}
+.oc-toolbar.oc-thread { gap: 5px; padding-inline: 14px; }
+.oc-thread-heading { flex: 1; min-width: 0; margin: 0; }
+.oc-thread-title {
+  display: flex;
+  align-items: center;
+  max-width: min(100%, 640px);
+  gap: 8px;
+  height: 32px;
+  padding-inline: 7px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -.012em;
+  text-align: left;
+}
+.oc-thread-title > svg { color: var(--text-secondary); flex: none; }
+.oc-thread-title:hover, .oc-thread-title[data-state=open], .oc-execution-trigger[aria-expanded=true] { background: var(--bg-hover); }
+.oc-thread .oc-thread-status { margin-right: 4px; }
 :is(.oc-thread,.oc-summary) .oc-thread-status { background: transparent; padding: 0; color: var(--status-fg); }
 .oc-thread-status > :is(i,svg) { color: var(--status-fg); }
-.oc-thread h1 { margin: 0; font-weight: 600; font-size: clamp(16px,2.4cqi,20px); letter-spacing: -.015em; line-height: 1.45; }
-.oc-thread small { margin-top: 4px; font-size: 12px; color: var(--text-secondary); }
 @container thread (width < 520px) {
-  .oc-thread { flex-wrap: wrap; padding: 10px; min-height: 56px; }
-  .oc-thread-heading { min-width: min(95px, 100%); }
-  .oc-thread small { display: none; }
+  .oc-toolbar.oc-thread { padding-inline: 6px; gap: 2px; }
+  .oc-thread-title { font-size: 13px; padding-inline: 4px; gap: 4px; }
   .oc-composer { padding: 10px; }
   .oc-model .oc-popover { left: -42px; }
   .oc-composer-tools { gap: 3px; }
@@ -205,8 +236,6 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   .oc-thread-status > span, .oc-thread-status > button > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 @container thread (width < 340px) {
-  .oc-thread { gap: 3px; }
-  .oc-thread .oc-thread-heading { min-width: 58px; }
   .oc-thread .oc-thread-status { padding: 0; }
   .oc-task-footer .oc-context > span:first-child { flex: 1 1 84px; }
   .oc-composer-tools [data-execution-permissions] > span { display: none; }
@@ -214,26 +243,24 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   .oc-composer-tools .oc-model > div > button { max-width: 72px; }
 }
 @media (max-height: 760px) {
-  .oc-thread { min-height: 48px; padding-block: 6px; }
   .oc-task-activity:not(:empty) { max-height: min(46vh, max(170px, 100vh - 334px)); }
   .oc-task .oc-decision { max-height: 30vh; }
-  /* The decision takes priority while open. Collapse it to see live progress again. */
-  .oc-task-activity:has(> .oc-decision[data-single-action][data-collapsed=false]) > [data-live-activity] { display: none; }
   .oc-task .oc-decision[data-single-action][data-collapsed=false] { max-height: min(39vh, 278px); min-height: 206px; }
   .oc-task-footer { padding: 4px 12px 8px; }
   .oc-task-footer .oc-composer { padding: 8px; }
   .oc-task-footer .oc-composer-tools { margin-top: 2px; gap: 2px; }
   .oc-task-footer .oc-context { margin-bottom: 4px; }
-  .oc-thread h1 { font-size: 17px; }
-  .oc-thread small { display: none; }
 }
 
 @media (max-height: 620px) {
   .oc-task-activity:has(> .oc-decision[data-single-action][data-collapsed=false]) {
     max-height: max(222px, 100vh - 334px);
   }
-  .oc-task-activity:has(> .oc-decision[data-single-action][data-collapsed=false]) > [data-plan-floating=closed] { display: none; }
-  .oc-task:has(.oc-decision[data-single-action][data-collapsed=false]) > div:first-of-type { min-height: 38px; }
+  .oc-task-activity:has(> .oc-decision[data-single-action][data-collapsed=false] + [data-plan-floating]) {
+    max-height: 250px;
+  }
+  .oc-task-activity > .oc-decision[data-single-action][data-collapsed=false] { margin-block: 0 5px; }
+  .oc-task:has(.oc-decision[data-single-action][data-collapsed=false]) > .oc-thread-body { min-height: 38px; }
   .oc-task-footer:has(.oc-decision[data-single-action][data-collapsed=false]) { flex-shrink: 0; }
 }
 
@@ -414,19 +441,61 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   .oc-desktop *, .oc-login *, .oc-dialog-backdrop * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 
-.oc-execution { border-radius: 16px; border: 1px solid var(--border); padding: 14px 16px; }
-.oc-execution header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-.oc-execution > div { max-height: 244px; overflow-y: auto; }
-.oc-interval { display: grid; grid-template-columns: minmax(0, .8fr) 1fr 86px; gap: 16px; border-radius: 8px;
-  align-items: center; text-align: left; width: 100%; padding: 10px 6px; }
+.oc-handoff {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  margin-block: 6px clamp(0px, 6vh - 40px, 16px);
+  color: var(--text-secondary); font-size: 13px; text-align: left; min-width: 0;
+}
+.oc-handoff strong { max-width: 46%; color: var(--text-primary); font-size: 14px; }
+.oc-handoff:hover strong { text-decoration: underline; }
+.oc-handoff time { font-variant-numeric: tabular-nums; }
+.oc-handoff span:last-child {
+  flex-basis: 100%; font-size: 14px; line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere;
+}
+.oc-running-operation {
+  display: flex; gap: 12px; align-items: flex-start;
+  padding-block: clamp(6px, 7vh - 20px, 42px) 8px; font-size: 14px; text-align: left;
+}
+.oc-running-operation > svg { margin-top: 2px; flex: none; color: var(--oc-running); }
+.oc-running-operation > button { align-self: flex-end; min-width: 88px; min-height: 36px; border-radius: 10px; }
+.oc-running-operation code {
+  display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  margin-block: 9px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text;
+}
+.oc-execution { padding: 10px 0; min-width: 0; }
+@container stage (min-width: 920px) {
+  .oc-execution, .oc-running-operation { padding-inline-end: 22px; }
+}
+.oc-execution header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 14px; }
+.oc-execution header > button { font-size: 13px; gap: 7px; }
+.oc-execution > div { max-height: 310px; overflow-y: auto; }
+.oc-interval {
+  --bar: #80abf6;
+  display: grid; grid-template-columns: minmax(0, .57fr) 1fr 98px;
+  gap: 16px; border-radius: 8px;
+  align-items: center; text-align: left; width: 100%; min-height: 62px; padding: 7px 0;
+}
 .oc-interval:hover { background: var(--bg-subtle); }
-.oc-track { background: repeating-linear-gradient(90deg, var(--border) 0 1px, transparent 1px 25%); padding-block: 9px; }
-.oc-track i { display: block; min-width: 1px; height: 14px; border-radius: 4px; color: var(--blue);
-  background: repeating-linear-gradient(90deg, currentColor 0 2px, transparent 2px 5px) center / 100% 8px no-repeat,
-    color-mix(in srgb, currentColor 14%, transparent); }
-.oc-interval:nth-child(even) i { color: color-mix(in srgb, var(--blue) 74%, var(--bg-main)); }
+.oc-interval:nth-child(even) { --bar: #af97ea; }
+.oc-interval svg { flex: none; }
+.oc-track {
+  background: repeating-linear-gradient(90deg, var(--border) 0 1px, transparent 1px 25%);
+  border-inline-end: 1px solid var(--border); padding-block: 10px; overflow: hidden;
+}
+.oc-track i {
+  display: block; min-width: 2px; height: 18px; border-radius: 5px;
+  background: color-mix(in srgb, var(--bar) 17%, transparent); padding: 3px;
+}
+.oc-track i::before {
+  content: ""; display: block; height: 100%;
+  background: var(--bar);
+  mask: repeating-linear-gradient(to right, black 0 2px, transparent 2px 5px) center / 100% 6px no-repeat,
+    repeating-linear-gradient(to right, black 0 2px, transparent 2px 20px),
+    repeating-linear-gradient(to right, transparent 0 5px, black 5px 7px, transparent 7px 20px) center / 100% 10px no-repeat,
+    repeating-linear-gradient(to right, transparent 0 10px, black 10px 12px, transparent 12px 20px) center / 100% 8px no-repeat;
+}
 @container thread (width < 530px) {
-  .oc-interval { grid-template-columns: minmax(0,1fr) 72px; gap: 4px; }
+  .oc-interval { grid-template-columns: minmax(0,1fr) auto; gap: 6px; }
   .oc-track { grid-area: 2 / 1 / auto / -1; padding: 0; }
 }
 
@@ -457,6 +526,14 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 
 /* Measure the resized tool pane independently of the window. Keep Monaco mounted. */
 #dock-pane-files { container: files / inline-size; }
+[data-files-docked=true][data-tree-only] { flex-direction: column; }
+[data-files-docked=true][data-tree-only] > aside {
+  flex: 1; min-height: 0; width: 100% !important; border: 0; padding: 6px 4px;
+}
+[data-files-docked=true][data-tree-only] [role=treeitem] { height: 32px; gap: 6px; font-size: 13px; }
+[data-files-docked=true][data-tree-only] [data-file-filter] {
+  background: var(--bg-subtle); border: 0; border-radius: 9px; margin: 4px 8px 6px; height: 34px;
+}
 @container files (width < 580px) {
   [data-files-docked=true] { flex-direction: column; }
   [data-files-docked=true] > .oc-tree-divider { display: none; }
@@ -510,9 +587,11 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   --oc-radius-panel: 22px;   /* = 悬浮执行看板浮窗的圆角 */
   /* 卡片阴影：与悬浮执行卡同一光源（向下偏移、大扩散、低不透明度）。 */
   --oc-card-shadow: 0 1px 2px rgb(17 17 17 / .04), 0 14px 34px rgb(17 17 17 / .07);
+  --oc-thread-shadow: 0 1px 3px rgb(17 17 17 / .05), 0 3px 6px rgb(17 17 17 / .035);
 }
 :root[data-theme="dark"] .oc-desktop {
   --oc-card-shadow: 0 1px 2px rgb(0 0 0 / .3), 0 14px 34px rgb(0 0 0 / .3);
+  --oc-thread-shadow: 0 1px 3px rgb(0 0 0 / .25), 0 3px 8px rgb(0 0 0 / .15);
 }
 
 /* 页面顶栏：与悬浮看板标题栏（54px 高、1px 分隔线）同节奏分节。 */
@@ -548,7 +627,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-recipe:hover:not(:disabled) { background: var(--bg-subtle); border-color: var(--border-strong); }
 .oc-recipe:hover:not(:disabled) svg { color: var(--text-primary); }
 
-/* 输入卡是主页面唯一的主卡片：与悬浮执行卡同一套圆角 / 描边 / 阴影。 */
+/* 输入卡 */
 .oc-composer, .oc-message-box {
   border: 1px solid var(--border);
   border-radius: var(--oc-radius-panel);
@@ -556,6 +635,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   box-shadow: var(--oc-card-shadow);
   transition: box-shadow .16s var(--oc-ease), border-color .16s, background-color .16s;
 }
+.oc-task-footer .oc-composer { border-radius: 18px; box-shadow: var(--oc-thread-shadow); }
 :is(.oc-composer,.oc-message-box):has(.oc-field-inner:focus) {
   border-color: var(--border-strong);
   box-shadow: var(--oc-card-shadow), inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 32%, transparent);
@@ -564,9 +644,6 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   border-color: var(--oc-running);
   box-shadow: var(--oc-card-shadow), inset 0 0 0 2px var(--oc-running);
 }
-
-/* 任务页标题层级：槽位与栏宽沿用既有实现，只收敛字重与字距。 */
-.oc-thread h1 { font-weight: 620; letter-spacing: -.02em; line-height: 1.35; }
 
 /* 状态标签：主页面与悬浮执行视图共用同一套字号/字重（色值仍走状态变量）。
    更具体的局部规则（dock 身份行、迷你图内 11px 状态）保持原样。 */

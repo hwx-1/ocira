@@ -134,6 +134,9 @@ export function createGroupThreadsRepository(db: Database.Database) {
         .get(threadId, groupId) as { is_default: number } | undefined;
       if (!row) return false;
       if (row.is_default === 1) throw new Error("默认主对话不能删除");
+      db.prepare(`DELETE FROM group_board_tasks WHERE group_id = ? AND plan_source IS NOT NULL
+        AND CAST(plan_source AS INTEGER) IN (SELECT source_id FROM group_plans WHERE group_id = ? AND thread_id = ?)`)
+        .run(groupId, groupId, threadId);
       db.prepare("DELETE FROM group_messages WHERE group_id = ? AND thread_id = ?").run(groupId, threadId);
       db.prepare("DELETE FROM group_plans WHERE group_id = ? AND thread_id = ?").run(groupId, threadId);
       const deleted = db.prepare("DELETE FROM group_threads WHERE id = ? AND group_id = ?").run(threadId, groupId).changes > 0;

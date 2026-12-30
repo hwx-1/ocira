@@ -1,6 +1,43 @@
 import type Database from "better-sqlite3";
+import type { ApprovalConversation } from "@myagent/protocol-sdk";
+import type { TaskRow } from "./tasks/records.js";
 
 export function createApprovalsRepository(db: Database.Database) {
+  /** Derive the grant from the daemon's own conversation links, never a client-supplied project or task. */
+  function approvalConversation(task: TaskRow): ApprovalConversation | undefined {
+    if (task.groupId) {
+      if (!task.groupThreadId || !db.prepare("SELECT 1 FROM group_threads WHERE id = ? AND group_id = ?")
+        .get(task.groupThreadId, task.groupId)) return;
+      return { kind: "groupThread", id: task.groupThreadId };
+    }
+    const links = db.prepare(`
+      SELECT DISTINCT m.session_id id, s.archived_at, s.group_id, s.id present
+      FROM chat_messages m LEFT JOIN chat_sessions s ON m.session_id = s.id
+      WHERE m.task_id = ? LIMIT 2
+    `).all(task.id) as { id: string; archived_at: number | null; group_id: string | null; present: string | null }[];
+    if (!links.length) return { kind: "task", id: task.id };
+    // Ambiguous, deleted and archived conversations must not acquire a task-level fallback.
+    if (links.length === 1 && links[0].present && !links[0].archived_at && !links[0].group_id) {
+      return { kind: "chat", id: links[0].id };
+    }
+  }
+
+  function conversationGrant(owner: string, scope: ApprovalConversation): string | undefined {
+    const row = db.prepare("SELECT approval_id FROM conversation_approval_grants WHERE owner = ? AND kind = ? AND conversation_id = ?")
+      .get(owner, scope.kind, scope.id) as { approval_id: string } | undefined;
+    return row?.approval_id;
+  }
+
+  function grantConversation(owner: string, scope: ApprovalConversation, approvalId: string) {
+    db.prepare(`INSERT INTO conversation_approval_grants (owner, kind, conversation_id, approval_id, granted_at)
+      VALUES (?, ?, ?, ?, ?)`).run(owner, scope.kind, scope.id, approvalId, Date.now());
+  }
+
+  function revokeConversation(owner: string, scope: ApprovalConversation) {
+    return db.prepare("DELETE FROM conversation_approval_grants WHERE owner = ? AND kind = ? AND conversation_id = ?")
+      .run(owner, scope.kind, scope.id).changes === 1;
+  }
+
   function createApproval(record: { id: string; taskId: string; attemptId?: string; actionType: string; summary: string; payload: unknown }) {
     const stmt = db.prepare(`
       INSERT INTO approvals (id, task_id, attempt_id, action_type, summary, payload, status, created_at)
@@ -57,6 +94,7 @@ export function createApprovalsRepository(db: Database.Database) {
   }
 
   return {
+    approvalConversation, conversationGrant, grantConversation, revokeConversation,
     createApproval, resolveApproval, getApproval, listPendingApprovals, expireStaleApprovalRecords,
     expireStaleApprovals
   };

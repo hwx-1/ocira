@@ -380,3 +380,51 @@ it("records one Bot alert for the approval and its companion plan, and invalidat
   expect(await decision).toMatchObject({ approved: false });
   expect(confirmDesktopReminder(claimed.token!, false)).toBe(false);
 });
+
+it("commits non-strict worktree tasks when checks are environment-blocked and avoids pausing workers on deterministic check failures", () => {
+  // 1. Blocked check on a normal worktree task commits to the isolated branch with an explicit review notice and keeps worker active.
+  const blockedId = "check_blocked_normal";
+  const blocked = setup(blockedId, true);
+  const blockedActive = blocked.hub.tasks.state.activeTasks.get(blockedId)!;
+  blockedActive.transcript = { content: "代码已完成，环境缺少 pytest。" };
+  blockedActive.verified = [{ key: "pytest", runner: "pytest", status: "blocked", reason: "command_not_found", exitCode: 127 }];
+  blocked.done();
+  const blockedReceipt = blocked.replay()[0].event;
+  expect(blockedReceipt).toMatchObject({
+    status: "completed",
+    finalAnswer: "代码已完成，环境缺少 pytest。",
+    commitSha: blocked.git("rev-parse", "HEAD"),
+    checkpoint: { totalChecks: 1, passedChecks: 0, unverifiedChecks: 1 }
+  });
+  expect(String(blockedReceipt.receiptSummary)).toContain("请人工核对");
+  expect(db.getWorker("worker_" + blockedId)?.paused).toBe(0);
+
+  // 2. Superseded blocked check + later passed check counts only the active passed check.
+  const supId = "check_superseded_normal";
+  const sup = setup(supId, true);
+  const supActive = sup.hub.tasks.state.activeTasks.get(supId)!;
+  supActive.transcript = { content: "已改用 pnpm test 验证通过。" };
+  supActive.verified = [
+    { key: "old", runner: "vitest", status: "blocked", reason: "command_not_found", exitCode: 127, superseded: true },
+    { key: "new", runner: "pnpm", status: "passed", exitCode: 0 }
+  ];
+  sup.done();
+  expect(sup.replay()[0].event).toMatchObject({
+    status: "completed",
+    checkpoint: { totalChecks: 1, passedChecks: 1 }
+  });
+  expect(sup.replay()[0].event.checkpoint).not.toHaveProperty("unverifiedChecks");
+
+  // 3. Genuine failed check blocks auto-commit with clear diagnostics, without pausing the worker as interrupted.
+  const failId = "check_failed_normal";
+  const fail = setup(failId, true);
+  const failActive = fail.hub.tasks.state.activeTasks.get(failId)!;
+  failActive.transcript = { content: "尝试完成" };
+  failActive.verified = [{ key: "unit", runner: "pnpm", status: "failed", reason: "command_failed", exitCode: 1 }];
+  fail.done();
+  const failReceipt = fail.replay()[0].event;
+  expect(failReceipt).toMatchObject({ status: "failed" });
+  expect(String(failReceipt.error)).toContain("pnpm");
+  expect(String(failReceipt.error)).toContain("退出码 1");
+  expect(db.getWorker("worker_" + failId)?.paused).toBe(0);
+}, 45_000);

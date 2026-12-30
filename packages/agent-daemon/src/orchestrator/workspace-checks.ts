@@ -1,57 +1,251 @@
 import { createHash } from "node:crypto";
-import type { TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { TaskCheckReason, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import { isReadOnlyTool } from "./agent/receipts.js";
 import { classifyToolReceipt, isValidationCommand } from "./dependency-handoff.js";
-import { snapshotWorkspace } from "./workspace-evidence.js";
+import { snapshotWorkspace, type SnapshotFailureCode, type SnapshotOptions } from "./workspace-evidence.js";
+
+export interface JobStatusProbe {
+  status: string;
+  exitCode: number | null;
+}
+
+export interface WorkspaceChecksOptions {
+  inspectJob?: (jobId: string) => JobStatusProbe | undefined;
+  snapshotOptions?: SnapshotOptions;
+}
+
+interface TrackedCheck {
+  receipt: TaskCheckReceipt;
+  seq: number;
+  startedAtMutationSeq: number;
+  baselineFailure?: SnapshotFailureCode;
+}
+
+const NON_MUTATING_OBSERVATION_TOOLS = new Set([
+  "job.status",
+  "job.output",
+  "task.query",
+  "worker.inbox",
+  "worker.wait",
+  "group.readSource"
+]);
+
+const EXPLORATORY_BLOCK_REASONS = new Set<TaskCheckReason>([
+  "command_not_found",
+  "permission_denied",
+  "timeout",
+  "rejected",
+  "cancelled",
+  "killed",
+  "execution_error",
+  "missing_exit_code"
+]);
+
+function isNonMutatingTool(name: string, isValidationCmd: boolean): boolean {
+  if (isValidationCmd) return true;
+  const normalized = name.replaceAll("_", ".");
+  return isReadOnlyTool(name) || NON_MUTATING_OBSERVATION_TOOLS.has(normalized);
+}
+
+function classifyBlockedReason(obj: Record<string, unknown>, exitCode: number | undefined): TaskCheckReason {
+  const statusLabel = String(obj.status ?? "");
+  if (statusLabel === "rejected") return "rejected";
+  if (statusLabel === "cancelled") return "cancelled";
+  if (statusLabel === "killed" || statusLabel === "terminated" || statusLabel === "interrupted") return "killed";
+  if (exitCode === 127) return "command_not_found";
+  if (exitCode === 126) return "permission_denied";
+  if (exitCode === -1) {
+    if (typeof obj.output === "string" && obj.output.includes("[Timeout]")) return "timeout";
+    return "execution_error";
+  }
+  if (exitCode === undefined) {
+    return obj.isError || typeof obj.error === "string" ? "execution_error" : "missing_exit_code";
+  }
+  return "execution_error";
+}
+
+function snapshotFailureReason(code?: SnapshotFailureCode): TaskCheckReason {
+  if (code === "limit_files" || code === "limit_bytes") return "snapshot_limit";
+  if (code === "file_changed") return "snapshot_race";
+  return "snapshot_failed";
+}
 
 /** One ledger per execution. Only real tool calls can add entries. An older job cannot replace a newer run. */
 export class WorkspaceChecks {
-  private latest = new Map<string, TaskCheckReceipt>();
-  private jobs = new Map<string, TaskCheckReceipt>();
+  private latest = new Map<string, TrackedCheck>();
+  private jobs = new Map<string, TrackedCheck>();
+  private checkSeq = 0;
+  private mutationSeq = 0;
 
-  constructor(private roots: string[], private signal?: AbortSignal) {}
+  constructor(private roots: string[], private signal?: AbortSignal, private options?: WorkspaceChecksOptions) {}
 
   get size() { return this.latest.size; }
 
+  private applyJobProbe(tracked: TrackedCheck, probe: JobStatusProbe, jobId: string) {
+    const entry = tracked.receipt;
+    if (probe.status === "running" || probe.status === "terminating") {
+      entry.status = "pending";
+      entry.reason = "still_running";
+      return;
+    }
+    tracked.seq = ++this.checkSeq;
+    const exit = typeof probe.exitCode === "number" && Number.isInteger(probe.exitCode) ? probe.exitCode : undefined;
+    if (exit !== undefined) entry.exitCode = exit;
+    if (probe.status === "completed" && exit === 0) {
+      entry.status = "passed";
+      delete entry.reason;
+    } else if (probe.status === "failed" && exit !== undefined && exit !== -1 && exit !== 126 && exit !== 127) {
+      entry.status = "failed";
+      entry.reason = "command_failed";
+    } else {
+      entry.status = "blocked";
+      entry.reason = probe.status === "killed" || probe.status === "interrupted" ? "killed" :
+        exit === 127 ? "command_not_found" :
+        exit === 126 ? "permission_denied" :
+        exit === undefined ? "missing_exit_code" : "execution_error";
+    }
+    this.jobs.delete(jobId);
+  }
+
   async observe<T>(name: string, args: Record<string, unknown>, execute: () => Promise<T>): Promise<T> {
-    const command = name === "pty.execCommand" && typeof args?.command === "string" ? args.command.trim() : undefined;
-    let entry = (name === "job.status" || name === "job.output") && typeof args?.jobId === "string"
+    const normalized = name.replaceAll("_", ".");
+    const command = normalized === "pty.execCommand" && typeof args?.command === "string" ? args.command.trim() : undefined;
+    const isValidation = Boolean(command && isValidationCommand(command));
+    const mutates = !isNonMutatingTool(normalized, isValidation);
+    if (mutates) this.mutationSeq++;
+
+    let tracked = (normalized === "job.status" || normalized === "job.output") && typeof args?.jobId === "string"
       ? this.jobs.get(args.jobId) : undefined;
-    if (command && isValidationCommand(command)) {
+    if (command && isValidation) {
       const key = createHash("sha256").update(command).digest("hex");
-      entry = { key, runner: command.split(/\s+/u)[0].slice(0, 80), status: "pending" };
-      this.latest.set(key, entry);
-      const baseline = await snapshotWorkspace(this.roots, this.signal);
-      if (baseline.ok) entry.digest = baseline.digest;
+      const previous = this.latest.get(key);
+      if (previous?.receipt.jobId) this.jobs.delete(previous.receipt.jobId);
+      const receipt: TaskCheckReceipt = {
+        key,
+        runner: command.split(/\s+/u)[0].slice(0, 80),
+        status: "pending",
+        reason: "still_running"
+      };
+      tracked = { receipt, seq: ++this.checkSeq, startedAtMutationSeq: this.mutationSeq };
+      this.latest.set(key, tracked);
+      const baseline = await snapshotWorkspace(this.roots, this.signal, this.options?.snapshotOptions);
+      if (baseline.ok) receipt.digest = baseline.digest;
+      else tracked.baselineFailure = baseline.reasonCode;
       this.signal?.throwIfAborted();
     }
-    if (!entry) return execute();
+
+    if (!tracked) {
+      try {
+        const result = await execute();
+        // Also reconcile tracked background checks when job.status() is called without a specific jobId.
+        if (normalized === "job.status" && this.jobs.size > 0 && result && typeof result === "object") {
+          const jobs = (result as { jobs?: unknown }).jobs;
+          if (Array.isArray(jobs)) {
+            for (const item of jobs) {
+              if (!item || typeof item !== "object") continue;
+              const rec = item as { id?: unknown; jobId?: unknown; status?: unknown; exitCode?: unknown };
+              const id = typeof rec.id === "string" ? rec.id : typeof rec.jobId === "string" ? rec.jobId : undefined;
+              const jobTracked = id ? this.jobs.get(id) : undefined;
+              if (jobTracked && typeof rec.status === "string") {
+                this.applyJobProbe(jobTracked, {
+                  status: rec.status,
+                  exitCode: typeof rec.exitCode === "number" ? rec.exitCode : null
+                }, id!);
+              }
+            }
+          }
+        }
+        return result;
+      } finally {
+        if (mutates) this.mutationSeq++;
+      }
+    }
+
+    const entry = tracked.receipt;
     try {
       const result = await execute();
       const obj = result && typeof result === "object" ? result as Record<string, unknown> : {};
-      const receipt = classifyToolReceipt(name, command, obj);
+      const receipt = classifyToolReceipt(normalized, command, obj);
       if (typeof obj.exitCode === "number" && Number.isInteger(obj.exitCode)) entry.exitCode = obj.exitCode;
       if (command && receipt.status === "pending" && typeof obj.jobId === "string") {
         entry.jobId = obj.jobId;
-        this.jobs.set(obj.jobId, entry);
+        this.jobs.set(obj.jobId, tracked);
       }
-      entry.status = receipt.status === "pending" ? "pending" :
-        receipt.status === "rejected" || receipt.executionBlocked || entry.exitCode === undefined ? "blocked" :
-        receipt.status === "ok" && entry.exitCode === 0 ? "passed" : "failed";
-      if (entry.jobId && entry.status !== "pending") this.jobs.delete(entry.jobId);
+      if (receipt.status === "pending") {
+        entry.status = "pending";
+        entry.reason = "still_running";
+      } else if (receipt.status === "rejected" || receipt.executionBlocked || entry.exitCode === undefined) {
+        entry.status = "blocked";
+        entry.reason = classifyBlockedReason(obj, entry.exitCode);
+      } else if (receipt.status === "ok" && entry.exitCode === 0) {
+        entry.status = "passed";
+        delete entry.reason;
+      } else {
+        entry.status = "failed";
+        entry.reason = "command_failed";
+      }
+      if (entry.status !== "pending") {
+        tracked.seq = ++this.checkSeq;
+        if (entry.jobId) this.jobs.delete(entry.jobId);
+      }
       return result;
     } catch (err) {
       entry.status = "blocked";
+      entry.reason = "execution_error";
+      tracked.seq = ++this.checkSeq;
       throw err;
     }
   }
 
   async verify(): Promise<TaskCheckReceipt[]> {
     if (!this.size) return [];
-    const current = await snapshotWorkspace(this.roots, this.signal);
-    return [...this.latest.values()].map(entry => {
-      if (entry.status !== "passed") return { ...entry };
-      if (!current.ok || !entry.digest) return { ...entry, status: "blocked" };
-      return { ...entry, status: current.digest === entry.digest ? "passed" : "stale" };
+    // Reconcile any still-pending background checks against live job state before snapshotting.
+    if (this.options?.inspectJob) {
+      for (const tracked of this.latest.values()) {
+        const jobId = tracked.receipt.jobId;
+        if (tracked.receipt.status === "pending" && jobId) {
+          const probe = this.options.inspectJob(jobId);
+          if (probe) this.applyJobProbe(tracked, probe, jobId);
+        }
+      }
+    }
+    const current = await snapshotWorkspace(this.roots, this.signal, this.options?.snapshotOptions);
+    const resolved = [...this.latest.values()].map(tracked => {
+      const entry = tracked.receipt;
+      if (entry.status !== "passed") return { tracked, receipt: { ...entry } };
+      if (current.ok && entry.digest) {
+        if (current.digest === entry.digest) {
+          const { reason: _r, superseded: _s, unhashedPass: _u, ...clean } = entry;
+          return { tracked, receipt: { ...clean, status: "passed" as const } };
+        }
+        return { tracked, receipt: { ...entry, status: "stale" as const, reason: "files_changed" as const } };
+      }
+      if (this.mutationSeq > tracked.startedAtMutationSeq) {
+        return { tracked, receipt: { ...entry, status: "stale" as const, reason: "files_changed" as const } };
+      }
+      const reason = snapshotFailureReason(!current.ok ? current.reasonCode : tracked.baselineFailure);
+      return { tracked, receipt: { ...entry, status: "blocked" as const, reason, unhashedPass: true } };
+    });
+
+    // An exploratory/environment-blocked command (e.g. exit 127 command_not_found, timeout, rejected)
+    // that was followed by a passing check on the final workspace state is superseded.
+    let latestPassedSeq = -1;
+    for (const { tracked, receipt } of resolved) {
+      if (receipt.status === "passed" || (receipt.status === "blocked" && receipt.unhashedPass)) {
+        latestPassedSeq = Math.max(latestPassedSeq, tracked.seq);
+      }
+    }
+    return resolved.map(({ tracked, receipt }) => {
+      if (
+        receipt.status === "blocked" &&
+        !receipt.unhashedPass &&
+        tracked.seq < latestPassedSeq &&
+        receipt.reason &&
+        EXPLORATORY_BLOCK_REASONS.has(receipt.reason)
+      ) {
+        return { ...receipt, superseded: true };
+      }
+      return receipt;
     });
   }
 }

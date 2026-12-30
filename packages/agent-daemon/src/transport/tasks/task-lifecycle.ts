@@ -134,9 +134,9 @@ export class TaskLifecycle {
               return [];
             });
             // Optional observation must never change whether an otherwise
-            // successful task can finish. Skip proposals if any check is not
+            // successful task can finish. Skip proposals if any active check is not
             // current and successful; normal edit/worktree gating is unchanged.
-            entry.verified = entry.checksForMemoryOnly && checks.some(check => check.status !== "passed") ? [] : checks;
+            entry.verified = entry.checksForMemoryOnly && checks.some(check => !check.superseded && check.status !== "passed") ? [] : checks;
             if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
             if (controller.signal.aborted) status = "cancelled";
           }

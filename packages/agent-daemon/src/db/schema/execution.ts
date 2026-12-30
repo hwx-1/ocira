@@ -28,3 +28,25 @@ export const executionTables = `
         resolved_at INTEGER
       );
 `;
+
+// Bun's bundled SQLite runs without foreign key enforcement. Clean up on both engines
+// so a deleted thread can never pass a grant to another one that reuses its id.
+export const conversationApprovalTables = `
+      CREATE TABLE IF NOT EXISTS conversation_approval_grants (
+        owner TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('task', 'chat', 'groupThread')),
+        conversation_id TEXT NOT NULL,
+        approval_id TEXT NOT NULL,
+        granted_at INTEGER NOT NULL,
+        PRIMARY KEY (kind, conversation_id, owner)
+      );
+      CREATE TRIGGER IF NOT EXISTS drop_task_grant AFTER DELETE ON tasks BEGIN
+        DELETE FROM conversation_approval_grants WHERE kind = 'task' AND conversation_id = OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS drop_chat_grant AFTER DELETE ON chat_sessions BEGIN
+        DELETE FROM conversation_approval_grants WHERE kind = 'chat' AND conversation_id = OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS drop_thread_grant AFTER DELETE ON group_threads BEGIN
+        DELETE FROM conversation_approval_grants WHERE kind = 'groupThread' AND conversation_id = OLD.id;
+      END;
+`;

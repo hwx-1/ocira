@@ -133,6 +133,7 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
       const guardian = settings.sandbox.mode === "workspace-write" && settings.approval.policy === "by-risk" &&
         settings.approval.reviewer === "codex-guardian";
       if ((decision.autoLocal && !fullAccessAutoApproval(settings)) || (decision.reviewedNewFile && !guardian) ||
+          (decision.conversationGrantCurrent && !decision.conversationGrantCurrent()) ||
           (decision.beforeWrite && !decision.beforeWrite(current))) {
         decision.onBlocked?.("permission_changed");
         return stale();

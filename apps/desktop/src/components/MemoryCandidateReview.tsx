@@ -29,7 +29,8 @@ export function MemoryCandidateReview({ connected, sessionId, paging, projects, 
   const [candidates, setCandidates] = useState<MemoryCandidate[] | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [review, setDraft] = useState<Draft | "stale" | null>(null);
+  const draft = review === "stale" ? null : review;
   const [busy, setBusy] = useState<Decision | null>(null);
   const [result, setResult] = useState<"approve" | "reject" | "error" | null>(null);
   const readVersion = useRef(0);
@@ -42,8 +43,9 @@ export function MemoryCandidateReview({ connected, sessionId, paging, projects, 
       const list = await listMemoryCandidates(sessionId);
       if (version !== readVersion.current) return;
       setCandidates(list);
-      setDraft(old => old && list.some(row => row.id === old.id && row.revision === old.revision
-        && row.projectPath === old.projectPath) ? old : null);
+      // Discard revoked content immediately but explain why the editor disappeared.
+      setDraft(old => !old || old === "stale" || list.some(row => row.id === old.id &&
+        row.revision === old.revision && row.projectPath === old.projectPath) ? old : "stale");
       setLoadFailed(false);
       setUnsupported(false);
     } catch (err) {
@@ -73,7 +75,7 @@ export function MemoryCandidateReview({ connected, sessionId, paging, projects, 
   const visible = (candidates ?? []).filter(candidate =>
     projects.some(project => project.path === candidate.projectPath));
   const current = visible.find(item => item.id === draft?.id);
-  const stale = draft && (!current || current.revision !== draft.revision || current.projectPath !== draft.projectPath);
+  const stale = review === "stale" || (draft && (!current || current.revision !== draft.revision || current.projectPath !== draft.projectPath));
 
   const conflicts = current?.evidence.kind === "session-summary" ? current.evidence.conflicts : undefined;
   const choices = useMemoryPages(paging && current ? sessionId : undefined, memories, {
@@ -142,7 +144,7 @@ export function MemoryCandidateReview({ connected, sessionId, paging, projects, 
     }
   };
 
-  if (!connected || unsupported || (!candidates && !loadFailed) || (!visible.length && !draft && !result && !loadFailed)) return null;
+  if (!connected || unsupported || (!candidates && !loadFailed) || (!visible.length && !review && !result && !loadFailed)) return null;
   return (
     <details data-memory-proposals className="group/candidate min-w-0 text-xs">
       <summary className="inline-flex cursor-pointer items-center gap-2 rounded-lg py-1 font-medium text-[var(--oc-running)]">
@@ -242,7 +244,7 @@ export function MemoryCandidateReview({ connected, sessionId, paging, projects, 
               </> : <>
                 {!summary?.insight && <p className="m-0 whitespace-pre-wrap leading-relaxed text-fg [overflow-wrap:anywhere]">{item.content}</p>}
                 <div className="flex justify-end">
-                  <Button disabled={busy !== null || loadFailed || draft !== null} onClick={() => {
+                  <Button disabled={busy !== null || loadFailed || review !== null} onClick={() => {
                     setDraft({ id: item.id, revision: item.revision, projectPath: item.projectPath, content: item.content });
                     setResult(null);
                   }}>{t("memory.proposals.reviewAction")}</Button>

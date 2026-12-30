@@ -19,6 +19,7 @@ export function elapsed(start?: number, end?: number) {
 export function stepSummary(item: VisualNodeItem, nodeMap: VisualOverview["nodeMap"]) {
   const { node } = item;
   if (node.revision?.state === "queued" && item.status === "running") return "修改已排队，等待下一次操作";
+  if (node.skippedByUser) return "已按你的设置跳过，未执行";
   if (node.skipped) return "前置步骤未完成，已跳过";
   if (item.status === "running" && node.attempt && !item.latestPhase) return "正在重试 · 第 " + node.attempt + " 次尝试";
   if (item.status === "completed" && !item.latestPhase && item.isVerificationStep) return "已完成验证";
@@ -32,9 +33,10 @@ export function stepSummary(item: VisualNodeItem, nodeMap: VisualOverview["nodeM
 
 export function primaryStep(nodes: VisualNodeItem[]) {
   return nodes.find(item => item.status === "waiting_approval")
-    ?? nodes.find(item => item.status === "failed" && !item.node.recoveredBy && !item.node.skipped)
+    ?? nodes.find(item => item.status === "failed" && !item.node.recoveredBy && !item.node.skipped && !item.node.autoSkipped)
     ?? nodes.find(item => item.status === "running")
     ?? nodes.find(item => item.status === "pending")
+    ?? nodes.find(item => item.node.autoSkipped && !item.node.recoveredBy)
     ?? nodes.at(-1);
 }
 
@@ -58,9 +60,14 @@ export function workflowView(task: TaskSummary, overview: VisualOverview, detail
   const source = nodes.find(n => n.node.planSource)?.node.planSource;
   const sourceLabel = source === "agent" ? "Agent 自动生成" : source === "direct" ? "Agent 直接执行"
     : source === "fallback" ? "单步执行 · 规划回退" : "执行步骤";
+  function skipFor(item: VisualNodeItem): "skip" | "unskip" | undefined {
+    if (!control?.scheduledSkips || item.round !== current || item.status !== "pending" ||
+        item.node.revision?.state === "queued" || !item.node.instruction?.trim() || item.node.skipped) return;
+    return control.scheduledSkips.includes(item.nodeId) ? "unskip" : "skip";
+  }
   function actionFor(item: VisualNodeItem): StepAction | undefined {
     if (!active || item.round !== current || item.node.revision?.state === "queued" ||
-        item.node.recoveredBy || item.node.skipped) return;
+        item.node.recoveredBy || item.node.skipped || skipFor(item) === "unskip") return;
     if (item.status === "failed" && control?.retryable.includes(item.nodeId)) return "retry";
     if (!item.node.instruction?.trim()) return;
     if (item.status === "pending" || item.status === "running") return item.status;
@@ -73,7 +80,7 @@ export function workflowView(task: TaskSummary, overview: VisualOverview, detail
   const held = control?.retryable.map(id => overview.nodeMap[id]).find(Boolean);
   const focus = held ?? primaryStep(nodes);
   return { round, nodes, positions, focus, active, control, status, failed, running, completed,
-    source, sourceLabel, actionFor, started, end, live, historical, planner, recovered };
+    source, sourceLabel, actionFor, skipFor, started, end, live, historical, planner, recovered };
 }
 export type WorkflowView = ReturnType<typeof workflowView>;
 
@@ -81,11 +88,16 @@ export type WorkflowView = ReturnType<typeof workflowView>;
  * which upstream results the scheduler still needs. */
 export function startCondition(item: VisualNodeItem, view: WorkflowView, nodeMap: VisualOverview["nodeMap"]) {
   if (view.historical || !view.live) return "本轮停止执行时，这一步尚未开始。";
+  if (view.skipFor(item) === "unskip") {
+    return "轮到这一步时会直接跳过。在此之前可以取消跳过。" +
+      (item.dependents.length ? "依赖它的步骤也会因缺少结果而跳过。" : "");
+  }
   const waiting = item.dependsOn.map(id => nodeMap[id]).filter(parent =>
     parent && parent.status !== "completed" && !view.recovered(parent) && parent.nodeId !== item.node.repairOf);
   const failed = waiting.filter(parent => parent.status === "failed");
   const titles = (steps: VisualNodeItem[]) => steps.map(parent => "「" + parent.title + "」").join("、");
   const paused = view.control?.paused;
+  if (failed.length && view.control?.scheduledSkips) return titles(failed) + "未完成。缺少必要结果时会自动跳过这一步。";
   if (failed.length) return titles(failed) + "未完成。请先处理前置步骤。" + (paused ? "工作流目前已暂停。" : "");
   if (waiting.length) return "等待" + titles(waiting) + "完成" + (paused ? "，并在恢复执行后开始。" : "后自动开始。");
   if (paused) return "工作流已暂停。恢复执行后，这一步将等待调度。";

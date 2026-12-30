@@ -775,6 +775,7 @@ export function Composer(props: ComposerProps) {
           taskModels={taskModels} hasImages={hasImages} onChange={onModelChange} onManage={onManageModels}
           autoIssue={taskModels !== null && !autoAvailable ? autoUnavailable : undefined} /></div>
         <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
+          conversation={mode === "followUp" && taskId ? { kind: "task", id: taskId } : undefined}
           canResumeWithFullAccess={canResumeWithFullAccess}
           ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
           roots={workspace.trim() ? [...new Set(rootPaths)] : []}

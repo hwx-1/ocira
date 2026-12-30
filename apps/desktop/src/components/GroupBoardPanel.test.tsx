@@ -93,6 +93,15 @@ describe("群任务板", () => {
     expect(ready).toContain("让 Bot 认领并开工");
   });
 
+  it("显示已认领任务的最新进度，展开后用中文标明执行阶段", () => {
+    const html = render([task("claimed", {
+      claimedByBotId: bot.id, progress: [{ phase: "running", summary: "验证键盘导航", timestamp: 1 }]
+    })]);
+    expect(html.split("</summary>")[0]).toContain("验证键盘导航");
+    expect(html).toContain(">执行中</span>");
+    expect(html).not.toContain(">running<");
+  });
+
   it("保留认领人、执行入口、最近五条汇报、结果与错误", () => {
     const html = render([task("completed", {
       claimedByBotId: bot.id, taskId: "task",

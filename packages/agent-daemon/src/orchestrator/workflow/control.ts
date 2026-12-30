@@ -9,7 +9,7 @@ export interface WorkflowControlHooks {
   record(state: WorkflowControlState, retry?: WorkflowRetry): void;
   /** Yield the task slot while all runners are idle or parked at model boundaries. */
   idle?(wait: () => Promise<void>): Promise<void>;
-  canRetry: boolean;
+  mode: "project" | "manual" | "direct";
   suggest?: SuggestionSource;
 }
 
@@ -27,7 +27,9 @@ export class WorkflowControl {
     private readonly nodes: ReadonlyMap<string, RuntimeDagNode>,
     private readonly edits: WorkflowEdits,
     private readonly hooks: WorkflowControlHooks
-  ) {}
+  ) {
+    if (hooks.mode === "project") this.current.scheduledSkips = [];
+  }
 
   get state() { return this.current; }
 
@@ -83,6 +85,17 @@ export class WorkflowControl {
     if (input.action === "finish" && retryable.length) {
       return this.commit({ paused: false, retryable: [], closed: true });
     }
+    if (input.action === "skip" || input.action === "unskip") {
+      const node = this.nodes.get(input.nodeId);
+      const scheduled = this.current.scheduledSkips;
+      if (!scheduled || !node || node.status !== "pending" || node.clarification || node.requestedUserInput ||
+          (this.edits.current(node)?.revision ?? 0) !== input.expectedRevision ||
+          scheduled.includes(input.nodeId) !== (input.action === "unskip")) {
+        throw new Error("只能更改尚未开始的步骤，请查看最新进度。");
+      }
+      return this.commit({ scheduledSkips: input.action === "skip"
+        ? [...scheduled, node.id] : scheduled.filter(id => id !== node.id) });
+    }
     if (input.action !== "retry" || !retryable.includes(input.nodeId)) {
       throw new Error("当前状态不支持这个操作。");
     }
@@ -114,7 +127,7 @@ export class WorkflowControl {
   /** Only settled runners are eligible. A verifier under automatic repair is
    * represented by its fix and retest, never by a second concurrent retry. */
   settled(node: RuntimeDagNode) {
-    if (!this.hooks.canRetry || this.current.closed || node.status !== "failed" ||
+    if (this.hooks.mode !== "manual" || this.current.closed || node.status !== "failed" ||
         node.skipped || node.recoveredBy || node.requestedUserInput || this.current.retryable.includes(node.id)) return;
     this.commit({ retryable: [...this.current.retryable, node.id] });
   }

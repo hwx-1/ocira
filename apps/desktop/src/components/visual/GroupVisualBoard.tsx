@@ -8,12 +8,14 @@ import type {
 import { buildGroupVisualAgents } from "./agent-visual-model";
 import { isTerminalState } from "../../lib/group-batch";
 import {
-  boardClosed, currentStep, shortUpdate, taskStepCount, workIndex, workPriority, workTone, type WorkSignals
+  boardClosed, currentStep, scopeGroupVisualWork, shortUpdate, taskStepCount, workIndex, workPriority, workTone, type WorkSignals
 } from "../../lib/group-work";
 import { GroupWorkStatus } from "../group/GroupWorkStatus";
 
 interface GroupVisualBoardProps extends WorkSignals {
   group: GroupInfo;
+  threadId?: string | null;
+  currentPlanId?: number;
   bots: BotInfo[];
   statuses: GroupMemberStatus[];
   workers: WorkerInfo[];
@@ -28,16 +30,22 @@ interface GroupVisualBoardProps extends WorkSignals {
 }
 
 export function GroupVisualBoard({
-  group, bots, statuses, workers, messages, boardTasks, discussions, streams, approvalTaskIds,
+  group, threadId, currentPlanId, bots, statuses, workers, messages, boardTasks, discussions, streams, approvalTaskIds,
   openWorkerId, onOpenWorker, onOpenTask, onOpenAssignment, focusBotId
 }: GroupVisualBoardProps) {
   const focusRef = useRef<HTMLElement>(null);
-  const cards = useMemo(
-    () => buildGroupVisualAgents(group, bots, statuses, workers, messages, boardTasks, discussions),
-    [group, bots, statuses, workers, messages, boardTasks, discussions]
+  const scoped = useMemo(
+    () => scopeGroupVisualWork({
+      groupId: group.id, threadId, boardTasks, statuses, workers, messages, currentPlanId, approvalTaskIds
+    }),
+    [group.id, threadId, boardTasks, statuses, workers, messages, currentPlanId, approvalTaskIds]
   );
-  const work = useMemo(() => workIndex(boardTasks.filter(task => task.groupId === group.id),
-    { statuses, streams, approvalTaskIds }), [group.id, boardTasks, statuses, streams, approvalTaskIds]);
+  const cards = useMemo(
+    () => buildGroupVisualAgents(group, bots, scoped.statuses, scoped.workers, scoped.messages, scoped.boardTasks, discussions),
+    [group, bots, scoped.statuses, scoped.workers, scoped.messages, scoped.boardTasks, discussions]
+  );
+  const work = useMemo(() => workIndex(scoped.boardTasks,
+    { statuses: scoped.statuses, streams, approvalTaskIds }), [scoped.boardTasks, scoped.statuses, streams, approvalTaskIds]);
 
   const rows = cards.map(card => {
     const assigned = work.owned.get(card.botId) ?? [];
@@ -99,7 +107,7 @@ export function GroupVisualBoard({
       </div>}
       {people.map(({ card, task, activity, taskId, state, matching, latest, extra, extraDirect, title, detail, stream }, idx) => {
         const replyingOnly = !task && !taskId && card.replying;
-        const worker = taskId && workers.find(item => item.groupId === group.id && item.taskId === taskId &&
+        const worker = taskId && scoped.workers.find(item => item.groupId === group.id && item.taskId === taskId &&
           item.botId === card.botId && item.state !== "released" && !item.releasedAt);
         const workerId = worker ? worker.id : matching ? card.workerId : null;
         const hasInfo = !!(extra.length || extraDirect || (matching &&

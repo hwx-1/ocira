@@ -47,7 +47,7 @@ export function runEvidence(run: BotRunRow): Pick<BotRun, "review" | "checkpoint
   const task = db.getTask(run.task_id);
   const current = task?.status === "completed" && task.botId === run.bot_id ? readCheckpoint(run.task_id) : undefined;
   const eligible = !receipt.superseded && current && current.attemptId === attemptId && current.status === "completed" &&
-    current.totalChecks === current.passedChecks && current.delivery !== "draft" &&
+    current.totalChecks === current.passedChecks + (current.unverifiedChecks ?? 0) && current.delivery !== "draft" &&
     (current.delivery !== "task_branch" || !!current.commitSha);
   return eligible
     ? { checkpoint: current, review: { attemptId, state: "pending" } }

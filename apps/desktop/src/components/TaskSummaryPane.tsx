@@ -12,6 +12,7 @@ import {
   FolderOpen,
   GitBranch,
   ShieldAlert,
+  SkipForward,
   Loader2,
   Sparkles
 } from "lucide-react";
@@ -30,7 +31,6 @@ import {
 import type { WorktreeDiffState } from "./ChangesPanel";
 
 interface TaskSummaryPaneProps {
-  workflowMount?: (element: HTMLDivElement | null) => void;
   files: FileChangeStat[];
   needsApproval: boolean;
   approvalPolicy?: string;
@@ -83,7 +83,6 @@ function TaskElapsed({ task, detail }: { task: TaskSummary; detail?: TaskDetail 
 }
 
 export function TaskSummaryPane({
-  workflowMount,
   files, needsApproval, approvalPolicy, onOpenChanges,
   task,
   detail,
@@ -106,14 +105,14 @@ export function TaskSummaryPane({
         const node = detail.nodes[item.nodeId];
         if (node) {
           seen.add(item.nodeId);
-          ordered.push({ id: node.nodeId, title: node.title, expertId: node.expertId, status: node.status });
+          ordered.push({ id: node.nodeId, title: node.title, expertId: node.expertId, status: node.skippedByUser ? "skipped" : node.status });
         }
       }
     }
     for (const node of Object.values(detail.nodes)) {
       if (!seen.has(node.nodeId)) {
         seen.add(node.nodeId);
-        ordered.push({ id: node.nodeId, title: node.title, expertId: node.expertId, status: node.status });
+        ordered.push({ id: node.nodeId, title: node.title, expertId: node.expertId, status: node.skippedByUser ? "skipped" : node.status });
       }
     }
     return ordered.filter(node => !isSystemNodeId(node.id));
@@ -180,7 +179,6 @@ export function TaskSummaryPane({
 
   return (
     <div className="oc-summary flex h-full min-h-0 flex-col overflow-y-auto text-xs text-fg">
-      {workflowMount ? <div ref={workflowMount} className="oc-flow-dock" /> : <>
       <section className="oc-progress" aria-label="任务进度">
         <div className="flex items-center justify-between gap-2 text-fg-muted">
           {nodes.length ? <>
@@ -214,6 +212,7 @@ export function TaskSummaryPane({
             {node.status === "completed" ? <CheckCircle2 size={14} className="shrink-0 text-green" aria-label="已完成" />
               : node.status === "running" ? <Loader2 size={14} className="shrink-0 animate-spin text-[var(--oc-running)]" aria-label="执行中" />
               : node.status === "waiting_approval" ? <ShieldAlert size={14} className="shrink-0 text-amber" aria-label="待审批" />
+              : node.status === "skipped" ? <SkipForward size={14} className="shrink-0 text-fg-muted" aria-label="已跳过" />
               : node.status === "failed" ? <CircleX size={14} className="shrink-0 text-red" aria-label="失败" />
               : <Circle size={14} className="shrink-0 text-fg-faint" />}
             <span className="min-w-0 flex-1 truncate" title={node.title}>{node.title}</span>
@@ -224,7 +223,6 @@ export function TaskSummaryPane({
         </ol>}
       </section>}
 
-      </>}
       {files.length > 0 && <section className="oc-summary-changes">
         <div className="mb-2 flex items-center gap-4 text-[13px]">
           <span className="mr-auto font-medium">文件变更</span>

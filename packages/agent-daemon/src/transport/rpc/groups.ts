@@ -276,7 +276,8 @@ export class GroupRpc {
         const last = replies.get(botId);
         if (last && (!task || (last.updatedAt > task.updatedAt &&
             !["running", "queued", "waiting_input"].includes(task.status)))) {
-          return { botId, taskId: null, status: last.failed ? "failed" : "completed", updatedAt: last.updatedAt };
+          return { botId, taskId: null, status: last.failed ? "failed" : "completed", updatedAt: last.updatedAt,
+            ...((!remote || policy?.groups.canManage) && last.threadId && { threadId: last.threadId }) };
         }
         return { botId, taskId: task?.id ?? null, status: this.groupMemberStateOf(task), updatedAt: task?.updatedAt ?? 0,
           ...((!remote || policy?.groups.canManage) && task?.groupThreadId && { threadId: task.groupThreadId }) };

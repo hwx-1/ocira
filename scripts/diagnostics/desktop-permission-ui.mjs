@@ -28,6 +28,15 @@ try {
   const always = settings.getByRole("button", { name: "全部询问", exact: true });
   const byRisk = settings.getByRole("button", { name: "按风险", exact: true });
   await trigger.getByText("完全访问", { exact: true }).waitFor();
+  const model = page.locator('button[data-picker="model"]:visible');
+  await model.hover();
+  assert.equal(await model.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
+  assert(await trigger.evaluate(el => {
+    const style = getComputedStyle(el);
+    const token = style.getPropertyValue("--oc-full-access").trim();
+    const rgb = token.match(/[a-f0-9]{2}/gi)?.map(hex => parseInt(hex, 16));
+    return rgb && style.color === "rgb(" + rgb.join(", ") + ")" && getComputedStyle(el.querySelector("svg")).color === style.color;
+  }), "full access and its icon share the warning color");
   await trigger.click();
   assert.equal(await fullMode.getAttribute("aria-pressed"), "true");
   await menu.getByRole("button", { name: /^审批：本地操作免逐项确认/ }).click();
@@ -38,7 +47,9 @@ try {
   await page.keyboard.press("Escape");
   await settings.waitFor({ state: "detached" });
   await page.evaluate(async () => {
-    const { daemonRpc } = await import("/src/lib/daemon-rpc.ts");
+    const rpcUrl = performance.getEntriesByType("resource").find(entry =>
+      new URL(entry.name).pathname === "/src/lib/daemon-rpc.ts")?.name;
+    const { daemonRpc } = await import(rpcUrl ?? "/src/lib/daemon-rpc.ts");
     const request = daemonRpc.request.bind(daemonRpc);
     const fixture = window.permissionsFixture = { changes: [], resumes: [], submissions: [], get: () => daemonRpc.request("settings.get", {}) };
     daemonRpc.request = async (method, params) => {
@@ -165,7 +176,16 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("heading", { name: "Bot 自动任务等待人工确认：修改界面样式", exact: true }).waitFor();
   await page.getByText("src/index.css", { exact: true }).first().waitFor();
-  await page.getByText("只批准此处显示的操作，不更改沙箱设置，也不自动允许后续请求。", { exact: true }).first().waitFor();
+  await page.locator(".oc-decision").getByText("仅本次有效，不更改沙箱设置。", { exact: true }).waitFor();
+  await page.locator("[data-thread-header]").getByRole("button", { name: "执行视图", exact: true }).click();
+  const board = page.locator('[data-execution-overlay][data-display="board"]');
+  const review = board.getByRole("button", { name: "查看 1 项待审批", exact: true });
+  await review.click();
+  await board.getByText("只批准此处显示的操作，不更改沙箱设置，也不自动允许后续请求。", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await review.getAttribute("aria-expanded"), "false");
+  await page.keyboard.press("Escape");
+  await board.waitFor({ state: "hidden" });
   // A global change leaves old requests pending. Only a live desktop request offers to resume.
   await trigger.click();
   await fullMode.click();
@@ -234,6 +254,69 @@ daemonRpc.request = (method, params) => method === "settings.get"
   await exportPage.getByText("工作区外：仅在本机新建这一个文件，不授权其文件夹，也不覆盖已有文件。").first().waitFor();
   await exportPage.getByText("/tmp/r4-verify/replay-check.mts", { exact: true }).first().waitFor();
   await exportPage.getByText("140 B", { exact: true }).first().waitFor();
+  assert.equal(await exportPage.getByRole("radio", { name: "始终允许" }).count(), 0);
+
+  const threadPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 900, height: 600 } });
+  threadPage.on("pageerror", error => errors.push(error.message));
+  await threadPage.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
+  await threadPage.goto(origin + "/mock.html");
+  const live = threadPage.getByTitle(/^为登录接口补充错误处理与单元测试，并修复 CI 中的类型报错/);
+  const card = threadPage.locator(".oc-task-activity > .oc-decision");
+  const scoped = threadPage.locator("[data-execution-permissions]").filter({ hasText: "始终允许" });
+  await live.click();
+  await card.getByRole("button", { name: "确认选择" }).waitFor();
+  assert.equal(await card.getByRole("radio").count(), 3);
+  assert.equal(await card.getByRole("radio", { checked: true }).count(), 0);
+  assert(await card.getByRole("button", { name: "确认选择" }).isDisabled());
+  await card.getByText("拒绝", { exact: true }).click();
+  await card.getByRole("textbox").fill("保留原实现");
+  await threadPage.keyboard.press("Escape");
+  assert.equal(await card.getByRole("radio", { checked: true }).count(), 0);
+  assert(await card.getByRole("button", { name: "确认选择" }).isDisabled());
+  await card.getByText("拒绝", { exact: true }).click();
+  assert.equal(await card.getByRole("textbox").inputValue(), "保留原实现");
+  await card.getByText("仅允许一次", { exact: true }).click();
+  await card.getByText("仅本次有效，不更改沙箱设置。", { exact: true }).waitFor();
+  await card.getByText("始终允许", { exact: true }).click();
+  await card.getByText(/此对话后续的工作区写入和终端命令/).waitFor();
+  await card.getByRole("button", { name: "稍后处理" }).click();
+  await threadPage.locator("[data-thread-header]").getByRole("button", { name: "执行视图", exact: true }).click();
+  await threadPage.getByRole("button", { name: "查看 1 项待审批", exact: true }).click();
+  await card.getByRole("radio", { name: "始终允许", checked: true }).waitFor();
+  assert.equal(await threadPage.getByRole("radio", { name: "始终允许" }).count(), 1);
+  await card.getByRole("button", { name: "确认始终允许" }).click();
+  await card.waitFor({ state: "hidden" });
+  await scoped.waitFor();
+  await threadPage.getByTitle("梳理项目结构并生成 README", { exact: true }).click();
+  await threadPage.locator("[data-thread-header] .oc-thread-title").filter({ hasText: "梳理项目结构" }).waitFor();
+  assert.equal(await scoped.count(), 0);
+  await live.click();
+  await scoped.waitFor();
+  await threadPage.locator("[data-thread-header] .oc-thread-title").click();
+  await threadPage.getByRole("button", { name: /恢复逐次审批/ }).click();
+  await scoped.waitFor({ state: "hidden" });
+  await threadPage.goto(origin + "/mock.html?parallelApprovals=1");
+  await live.click();
+  await card.getByText("拒绝", { exact: true }).click();
+  await card.getByRole("textbox").fill("请保留原测试");
+  await threadPage.locator("[data-thread-header] .oc-execution-trigger").click();
+  await threadPage.getByRole("button", { name: "查看 2 项待审批" }).click();
+  assert.equal(await threadPage.locator(".oc-decision").count(), 1);
+  await card.getByRole("button", { name: "下一项审批" }).click();
+  await card.getByText("pnpm test api --run", { exact: true }).waitFor();
+  await card.getByText("工作目录", { exact: true }).waitFor({ state: "attached" });
+  assert.match(await card.locator("bdi").innerText(), /myagent-worktrees\/task_live001$/);
+  assert.equal(await card.getByRole("radio").count(), 3);
+  assert.equal(await card.getByRole("button", { name: "确认选择" }).isDisabled(), true);
+  assert.equal(await card.getByRole("radio", { checked: true }).count(), 0);
+  await card.getByRole("button", { name: "上一项审批" }).click();
+  assert.equal(await card.getByRole("textbox").inputValue(), "请保留原测试");
+  await card.getByText("始终允许", { exact: true }).click();
+  await card.getByText(/同时允许这 2 项申请/).waitFor();
+  await card.getByRole("button", { name: "确认始终允许" }).click();
+  await scoped.waitFor();
+  await card.waitFor({ state: "hidden" });
+  assert.deepEqual(errors, []);
   process.stdout.write("Desktop execution permissions work; review does not mutate global policy.\n");
 } finally {
   await browser.close();

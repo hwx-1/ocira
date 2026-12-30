@@ -22,6 +22,33 @@ function render(approval = request, id = "alpha") {
 }
 
 describe("inline task approval", () => {
+  it("offers a conversation grant only for eligible workspace actions with no default selection", () => {
+    for (const approval of [request, { ...request, actionType: "pty.execCommand", payload: { command: "pnpm test" } }]) {
+      const html = render({ ...approval, canAlwaysAllow: true });
+      const footer = html.split('class="oc-decision-footer')[1];
+      expect(footer.match(/type="radio"/g)).toHaveLength(3);
+      expect(footer).toMatch(/仅允许一次.*始终允许.*拒绝/);
+      expect(footer).toContain("仅对当前对话生效");
+      expect(footer).not.toMatch(/<input[^>]* checked=/);
+      expect(footer).toMatch(/<button[^>]*disabled=""[^>]*>确认选择/);
+    }
+    expect(render()).not.toContain("始终允许");
+    expect(render({ ...request, canAlwaysAllow: true, payload: {
+      externalOutput: true, filePath: "/tmp/out.md", rootPath: "/tmp"
+    } })).not.toContain("始终允许");
+    expect(render({ ...request, canAlwaysAllow: true, actionType: "plan.review" })).not.toContain("始终允许");
+  });
+
+  it("collapses the local writer's repeated header without hiding an unexpected target or a hunk", () => {
+    const patch = (target: string) => render({ ...request, payload: { filePath: path,
+      unifiedDiff: `Index: ${path}\n${"=".repeat(67)}\n--- ${path}\n+++ ${target}\n@@ -1 +1 @@\n-old\n+new` } });
+    const html = patch(path);
+    expect(html).not.toContain("Index:");
+    expect(html).toContain("@@ -1 +1 @@");
+    expect(html).toContain("+new");
+    expect(patch("new.ts")).toContain("+++ new.ts");
+  });
+
   it("keeps the choice and confirmation together outside the scrolling diff, with nothing preselected", () => {
     const html = render();
     const [review, footer] = html.split('class="oc-decision-footer');
@@ -48,6 +75,17 @@ describe("inline task approval", () => {
     expect(radios).toHaveLength(2);
     expect(radios?.[0]).toContain("disabled");
     expect(radios?.[1]).not.toContain("disabled");
+  });
+
+  it("keeps the working directory and exact command separate from the terminal purpose", () => {
+    const command = "pnpm test --run (smoke)";
+    const approval = { ...request, actionType: "pty.execCommand" as const,
+      summary: `后台执行终端命令: ${command} (检查结果)`, payload: { command, rootPath: "/work/one" } };
+    const html = render(approval);
+    expect(html).toContain("后台执行终端命令，检查结果");
+    expect(html).toContain("/work/one");
+    expect(html.split(command)).toHaveLength(2);
+    expect(render({ ...approval, summary: "终端命令已变更" })).toContain("终端命令已变更");
   });
 
   it("shows the exact command with the same confirmation boundary", () => {

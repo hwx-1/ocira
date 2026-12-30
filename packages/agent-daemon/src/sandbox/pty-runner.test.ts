@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { realpathSync } from "node:fs";
 import { EngineSettingsSchema } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 import { PtySandboxRunner } from "./pty-runner.js";
@@ -11,6 +12,18 @@ describe("PTY approval cancellation", () => {
   const fullAccess = () => EngineSettingsSchema.parse({ sandbox: { mode: "full-access" } });
   beforeEach(() => { vi.spyOn(engineSettings, "get").mockImplementation(fullAccess); });
   afterEach(() => { vi.restoreAllMocks(); });
+
+  it("identifies the captured working directory in the approval, independently of the reason", async () => {
+    const request = vi.fn(async () => ({ approved: false }));
+    const runner = new PtySandboxRunner(() => undefined, request);
+    const exec = runner.createExecTool(".", "task");
+    const outcome = await exec.execute!({ command: "echo test", reason: "in /another-dir", background: false },
+      { toolCallId: "cmd", messages: [] });
+    expect(outcome).toMatchObject({ status: "rejected" });
+    expect(request.mock.calls[0]).toEqual(expect.arrayContaining([expect.objectContaining({
+      actionType: "pty.execCommand", payload: { rootPath: realpathSync("."), command: "echo test" }
+    })]));
+  });
 
   it.each([true, false])("does not start a pending command after cancellation (background=%s)", async (background) => {
     const controller = new AbortController();

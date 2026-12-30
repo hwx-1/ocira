@@ -60,34 +60,35 @@ describe("desktop navigation", () => {
   });
 });
 
-describe("automatic task details", () => {
+describe("manual task details", () => {
   const initial = useShell.getState();
   afterEach(() => {
     vi.unstubAllGlobals();
     useShell.setState(initial, true);
   });
 
-  it("opens only transiently for new profiles and respects closing the panel", () => {
-    let stored: string | null = null;
-    vi.stubGlobal("localStorage", { getItem: () => stored, setItem: (_: string, value: string) => { stored = value; } });
-    initial.syncInitialSummary(true);
-    expect(useShell.getState()).toMatchObject({ dockTab: "summary", dockOpen: true, dockWidth: 346 });
-    initial.syncInitialSummary(false);
-    expect(useShell.getState()).toMatchObject({ dockTab: null, dockOpen: false, dockTabs: [] });
-    expect(stored).toBeNull();
-    initial.syncInitialSummary(true);
-    initial.setDockOpen(false);
-    initial.syncInitialSummary(true);
-    expect(useShell.getState().dockOpen).toBe(false);
+  it("keeps the dock closed until requested and hides task details without changing the saved layout", () => {
+    const save = vi.fn();
+    vi.stubGlobal("localStorage", { setItem: save });
+    expect(initial).toMatchObject({ dockTab: null, dockOpen: false, dockTabs: [] });
+    initial.openDockTab("summary");
+    expect(useShell.getState()).toMatchObject({ dockTab: "summary", dockOpen: true });
+    save.mockClear();
+    initial.hideTaskSummary();
+    expect(useShell.getState()).toMatchObject({ dockOpen: false, dockTabs: ["summary"], dockMaximized: false });
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("does not take over an active tool or change saved width", () => {
-    vi.stubGlobal("localStorage", { getItem: () => "{}", setItem: vi.fn() });
+    vi.stubGlobal("localStorage", { setItem: vi.fn() });
+    initial.openDockTab("summary");
     initial.openDockTab("terminal");
     initial.setDockWidth(534, true);
-    initial.syncInitialSummary(true);
-    initial.syncInitialSummary(false);
+    initial.hideTaskSummary();
     expect(useShell.getState()).toMatchObject({ dockOpen: true, dockTab: "terminal", dockWidth: 534 });
+    initial.setDockOpen(false);
+    initial.hideTaskSummary();
+    expect(useShell.getState()).toMatchObject({ dockOpen: false, dockTab: "terminal", dockWidth: 534 });
   });
 });
 
@@ -105,5 +106,14 @@ describe("measured execution intervals", () => {
     expect(executionIntervals([a, { ...b, startedAt: 20 }], 30, true)?.parallel).toBe(false);
     expect(executionIntervals([a, b], 30, false)).toBeNull();
     expect(executionIntervals([a, { ...b, startedAt: 31 }], 30, true)).toBeNull();
+  });
+
+  it("measures only concurrent branches, including nested intervals, between serial steps", () => {
+    const step = (nodeId: string, startedAt: number, completedAt: number) => ({ ...a, nodeId, startedAt, completedAt });
+    const span = executionIntervals([step("prep", 1, 10), step("build", 10, 90), step("test", 30, 50),
+      step("read", 55, 65), step("verify", 90, 100)], 110, false);
+    expect(span?.rows.map(row => [row.node.nodeId, row.offset, row.width])).toEqual([
+      ["build", 0, 1], ["test", .25, .25], ["read", .5625, .125]
+    ]);
   });
 });

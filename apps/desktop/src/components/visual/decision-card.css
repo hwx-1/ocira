@@ -78,9 +78,9 @@
 .oc-decision[data-single-action] .oc-decision-body { padding-block: 3px; }
 .oc-decision[data-single-action] .oc-decision-footer { flex-shrink: 0; row-gap: 6px; padding-inline: 4px; }
 .oc-decision-footer > [role=radiogroup] { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin-inline-end: 8px; }
-.oc-decision-footer .oc-decision-option { padding: 6px 9px; gap: 7px; font-size: 12.5px; border-radius: 9px; }
+.oc-decision-footer .oc-decision-option { padding: 6px 9px; gap: 7px; font-size: 13px; border-radius: 9px; }
 .oc-decision-footer .oc-decision-check {
-  width: 15px; height: 15px; border-radius: 50%; background: transparent;
+  width: 14px; height: 14px; border-radius: 50%; background: transparent;
   font-size: 0; box-shadow: 0 0 0 1px var(--border-strong) inset;
 }
 .oc-decision-footer [data-selected=true] .oc-decision-check { box-shadow: none; }
@@ -88,13 +88,33 @@
 .oc-decision-footer [data-selected=true] .oc-decision-check::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--bg-main); }
 .oc-decision-footer > textarea { order: -1; flex-basis: 100%; max-height: 50px; }
 .oc-decision-footer > button:last-child { margin-inline-start: auto; }
+.oc-decision-footer[data-conversation-choice] > [role=status] { flex-basis: 100%; padding-inline-start: 0; }
+.oc-decision-footer[data-conversation-choice] > [role=status]:empty { display: none; }
+.oc-decision[data-single-action] .oc-decision-footer > button:last-child {
+  min-width: 120px; min-height: 34px; padding-inline: 12px; border-radius: 999px;
+}
+.oc-decision[data-single-action] .oc-decision-details { margin: 0; }
+.oc-decision-details dl { font-size: 12px; margin: 0; }
+@media (min-height: 681px) {
+  .oc-decision[data-single-action][data-collapsed=false] { padding-block: 4px 10px; }
+  .oc-decision[data-single-action] .oc-decision-header { min-height: 32px; }
+  .oc-decision[data-single-action] .oc-decision-body { padding-block: 4px; }
+  .oc-decision[data-single-action] .oc-decision-body h3 {
+    font-size: 15px; line-height: 24px; margin-bottom: 6px; user-select: text;
+  }
+  .oc-decision[data-single-action] .oc-decision-footer { margin-top: 0; row-gap: 9px; }
+  .oc-decision[data-single-action] .oc-decision-footer > [role=status] { font-size: 12px; line-height: 25px; }
+  .oc-decision-footer > textarea { height: 45px; }
+}
+.oc-task-activity > .oc-decision[data-single-action] { margin-top: 0; }
+.oc-approval-inline > .oc-decision { margin: 0; box-shadow: none; padding-inline: 2px; }
 @container (max-width: 610px) {
   .oc-decision[data-single-action] .oc-decision-footer > [role=status] { flex-basis: 100%; padding-inline-start: 0; }
 }
 @container (max-width: 332px) {
   .oc-decision-footer > [role=radiogroup] { margin-inline-end: 0; }
   .oc-decision-footer .oc-decision-option { padding-inline: 5px; gap: 5px; }
-  .oc-decision[data-single-action] .oc-decision-footer > button:last-child { padding-inline: 9px; }
+  .oc-decision[data-single-action] .oc-decision-footer > button:last-child { min-width: 0; padding-inline: 9px; }
 }
 @container (max-width: 280px) {
   .oc-decision[data-single-action] .oc-decision-footer > button:last-child { padding-inline: 7px; }

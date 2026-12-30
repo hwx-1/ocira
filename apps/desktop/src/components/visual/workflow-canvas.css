@@ -148,6 +148,23 @@
 }
 .oc-flow-meta time { font-variant-numeric: tabular-nums; }
 .oc-flow-who { gap: 6px; }
+.oc-flow-step:has(.oc-flow-skip) .oc-flow-meta { padding-right: 84px; }
+.oc-flow-step:has(.oc-flow-skip) time { display: none; }
+.oc-flow-skip {
+  position: absolute;
+  bottom: 8px;
+  right: 11px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--flow-blue);
+  background: var(--flow-selected);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.oc-flow-skip:hover { text-decoration: underline; text-underline-offset: 3px; }
+.oc-flow-skip:has(+ .oc-flow-pencil) { right: 48px; }
+.oc-flow-skip + .oc-flow-pencil { opacity: 1; box-shadow: none; }
 .oc-flow-pencil {
   display: inline-grid;
   place-items: center;
@@ -241,3 +258,49 @@
 }
 .oc-flow-canvas[data-compact=true] .oc-flow-controls { left: 16px; bottom: 8px; }
 .oc-flow-canvas[data-compact=true] .oc-flow-map { display: none; }
+
+/* The compact layout uses the same coordinates for nodes, branches and edges. */
+.oc-flow-workspace[data-floating=true] .oc-flow-canvas { border-radius: 16px; background-image: none; }
+.oc-flow-workspace[data-floating=true] .oc-flow-wires { stroke-width: 1.2; }
+.oc-flow-workspace[data-floating=true] .oc-flow-wires circle { display: none; }
+.oc-flow-workspace[data-floating=true] .oc-flow-wires g[data-state=pending]:not([data-repair=true]) path { stroke-dasharray: none; }
+.oc-flow-workspace[data-floating=true] .oc-flow-viewport { bottom: 42px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-branch {
+  border: 0; border-radius: 16px; padding: 7px 14px; font-size: 12px;
+}
+.oc-flow-workspace[data-floating=true] .oc-flow-step { border-radius: 11px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-step:not([data-selected=true],[data-state=failed],[data-state=waiting_approval],:hover) {
+  box-shadow: var(--flow-shadow);
+}
+.oc-flow-workspace[data-floating=true] .oc-flow-content { padding: 9px 12px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-state { height: 20px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-who { color: var(--flow-sec); min-width: 0; }
+.oc-flow-workspace[data-floating=true] .oc-flow-title { margin: 3px 0 1px; font-size: 14px; line-height: 22px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-activity { font-size: 12px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-step:has(.oc-flow-skip) .oc-flow-activity { max-width: calc(100% - 94px); }
+.oc-flow-workspace[data-floating=true] .oc-flow-controls { bottom: 10px; left: 14px; gap: 7px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-controls > * {
+  height: 34px;
+  border: 0;
+  font-size: 12px;
+}
+.oc-flow-workspace[data-floating=true] .oc-flow-controls > button { box-shadow: none; background: transparent; }
+.oc-flow-workspace[data-floating=true] .oc-flow-controls button { min-width: 32px; font-size: 13px; }
+.oc-flow-workspace[data-floating=true] .oc-flow-controls > div button:last-child::before { display: none; }
+@container flow-main (width < 600px) {
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls { bottom: 6px; left: 8px; }
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls > button { font-size: 0; gap: 0; padding: 0; }
+}
+@container flow-main (width < 270px) {
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls > div button:last-child { margin: 0; }
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls > div button:nth-child(2) { width: 38px; }
+}
+@container execution-window (height < 192px) {
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls { bottom: 4px; }
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls > * { height: 27px; }
+  .oc-flow-workspace[data-floating=true] .oc-flow-viewport { bottom: 32px; }
+}
+@container execution-window (height < 132px) {
+  .oc-flow-workspace[data-floating=true] .oc-flow-controls { display: none; }
+  .oc-flow-workspace[data-floating=true] .oc-flow-viewport { bottom: 0; }
+}

@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import type { ApprovalPolicy, SandboxMode } from "@myagent/protocol-sdk";
+import type { ApprovalConversation, ApprovalPolicy, SandboxMode } from "@myagent/protocol-sdk";
 import { Check, ChevronDown, Folder, Settings2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useI18n } from "../lib/i18n";
+import { RestoreApprovals, useConversationApproval } from "./ConversationApproval";
 
 import { type PermissionConversation, activePermissionPreset, approvalLabelKey, permissionPresets } from "../lib/permission-presets";
 
 interface Props {
+  conversation?: ApprovalConversation;
   mode: SandboxMode;
   approval: ApprovalPolicy;
   ready: boolean;
@@ -23,8 +25,10 @@ export type ConversationPermissions = (
 ) => Omit<Props, "roots" | "followUp">;
 
 /** Display settings separately from task scope; presets never grant additional project roots. */
-export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, canResumeWithFullAccess, onChange, onOpenApprovalSettings }: Props) {
-  const { t } = useI18n();
+export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, conversation, canResumeWithFullAccess, onChange, onOpenApprovalSettings }: Props) {
+  const { t, lang } = useI18n();
+  const grant = useConversationApproval(ready ? conversation : undefined);
+  const always = lang === "en" ? "Always allow" : "始终允许";
   const trigger = useRef<HTMLButtonElement>(null);
   const keepFocus = useRef(false);
   const [open, setOpen] = useState(false);
@@ -51,13 +55,14 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
     <Popover.Root open={ready && open} onOpenChange={setOpen}>
       <Popover.Trigger ref={trigger} type="button" disabled={!ready || disabled}
         data-execution-permissions data-access={ready ? mode : undefined}
-        aria-label={ready ? t("composer.permission.trigger", { mode: label, policy }) : label}
-        title={ready ? `${t("general.mode")}: ${label} · ${t("configuration.policy")}: ${policy}` : label}
+        aria-label={ready ? t("composer.permission.trigger", { mode: label, policy: grant ? always : policy }) : label}
+        title={grant ? (lang === "en" ? "Always allow in this conversation" : "当前对话已设为始终允许")
+          : ready ? `${t("general.mode")}: ${label} · ${t("configuration.policy")}: ${policy}` : label}
         className={`flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full px-2 text-xs disabled:opacity-50 ${
-          ready && mode === "full-access" ? "text-amber" : "text-fg-muted hover:bg-hover"
+          ready && (mode === "full-access" || grant) ? "text-amber" : "text-fg-muted hover:bg-hover"
         }`}>
         {ready && mode === "full-access" ? <ShieldAlert size={13} aria-hidden /> : <ShieldCheck size={13} aria-hidden />}
-        <span className="truncate">{labelText}</span>
+        <span className="truncate">{grant ? label + " · " + always : labelText}</span>
         <ChevronDown size={12} className="shrink-0" aria-hidden />
       </Popover.Trigger>
       <Popover.Portal>
@@ -70,6 +75,10 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
             }
           }}
           className="oc-dialog-surface z-[80] w-72 max-w-[calc(100vw-16px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1.5">
+          {grant && <div className="mb-1 border-b border-line/60 pb-1">
+            <div className="px-2 py-1 text-[11px] text-fg-muted">{lang === "en" ? "This conversation" : "当前对话"}</div>
+            <RestoreApprovals scope={grant} onDone={() => setOpen(false)} />
+          </div>}
           <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
             <h3 className="m-0 text-[12.5px] font-semibold text-fg">{t("composer.permissionTitle")}</h3>
             <span className="text-[10.5px] text-fg-faint" title={t("composer.permissionHint")}>

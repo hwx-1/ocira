@@ -149,9 +149,13 @@ export function readCheckpoint(taskId: string, round?: number): TaskCheckpoint |
   const proof: { checks?: TaskCheckReceipt[]; files?: TaskCheckpoint["files"]; delivery?: TaskCheckpoint["delivery"]; commitSha?: string; operationId?: string } =
     receipt ? JSON.parse(receipt) : {};
   const checks = proof.checks ?? [];
+  const activeChecks = checks.filter(c => !c.superseded);
+  const passedChecks = activeChecks.filter(c => c.status === "passed").length;
+  const unverifiedChecks = activeChecks.filter(c => c.status === "blocked").length;
   return {
     ...facts, status: facts.status === "running" && task.status === "queued" ? "queued" : facts.status,
-    possibleChanges: !!possibleChanges, totalChecks: checks.length, passedChecks: checks.filter(c => c.status === "passed").length,
+    possibleChanges: !!possibleChanges, totalChecks: activeChecks.length, passedChecks,
+    ...(unverifiedChecks > 0 && { unverifiedChecks }),
     ...(appliedFileWrites > 0 && { appliedFileWrites }),
     ...(proof.files && { files: proof.files }),
     ...(task.botId && { ownerBotId: task.botId }),
@@ -171,7 +175,15 @@ export function receiptSummary(point?: TaskCheckpoint): string | undefined {
   if (point.total > 1 || (point.status === "interrupted" && point.total)) parts.push(`步骤完成 ${point.completed}/${point.total}`);
   if (point.appliedFileWrites) parts.push(`文件工具已写入 ${point.appliedFileWrites} 次`);
   if (point.files?.missing) parts.push("缺少 " + point.files.missing + "/" + point.files.required + " 项文件交付");
-  if (point.totalChecks) parts.push(`检查通过 ${point.passedChecks}/${point.totalChecks}`);
+  if (point.totalChecks) {
+    if (point.unverifiedChecks && point.status === "completed") {
+      parts.push(point.passedChecks > 0
+        ? `检查通过 ${point.passedChecks}/${point.totalChecks}（${point.unverifiedChecks} 项未完成核对，请人工核对）`
+        : `检查未完成核对（${point.unverifiedChecks} 项），请人工核对`);
+    } else {
+      parts.push(`检查通过 ${point.passedChecks}/${point.totalChecks}`);
+    }
+  }
   if (point.delivery === "task_branch" && point.commitSha) {
     parts.push(`任务分支 ${point.commitSha.slice(0, 10)}`);
   } else if (point.files?.outcome === "uncertain") {

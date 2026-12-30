@@ -392,6 +392,7 @@ export function useWorkspace(enabled: boolean) {
       if (type === "approval.required") {
         const item: ApprovalItem = {
           approvalId: String(ev.approvalId),
+          ...(ev.canAlwaysAllow === true && { canAlwaysAllow: true }),
           ...(ev.canResumeWithFullAccess === true && { canResumeWithFullAccess: true }),
           taskId: String(ev.taskId),
           riskLevel: ev.riskLevel as ApprovalItem["riskLevel"],
@@ -629,15 +630,17 @@ export function useWorkspace(enabled: boolean) {
   }, [patchTaskById]);
 
   /** content：逐块接受时把合并后的最终内容交给引擎（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的行级批注 */
-  const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string, feedback?: string) => {
-    const result = await daemonRpc.request<{ resolved: boolean }>("approval.resolve", {
+  const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string, feedback?: string, scope?: "conversation") => {
+    const result = await daemonRpc.request<{ resolved: boolean; scope?: "conversation" }>("approval.resolve", {
       approvalId,
       approved,
+      ...(scope && { scope }),
       ...(content === undefined ? {} : { content }),
       ...(feedback ? { feedback } : {})
     });
     if (typeof result?.resolved === "boolean") setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
     if (result?.resolved !== true) throw new Error("审批已失效或已由其他窗口处理，请刷新任务状态。");
+    if (scope && result.scope !== scope) throw new Error("未能确认对话授权，请检查当前审批状态。");
     // 乐观更新已加载时间线中的审批卡片（广播到达后按 seq 幂等覆盖）
     setDetails((prev) => {
       const next = { ...prev };

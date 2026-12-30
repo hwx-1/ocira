@@ -27,6 +27,7 @@ import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 import type { DagEngineHooks } from "../../orchestrator/dag-engine.js";
+import { liveConversation, localApprovalOwner, sameConversation, selectedConversation, type LiveConversation } from "./conversation-approval.js";
 
 export const TERMINAL_PROFILE_CHANGED = "policy:terminal-profile-changed";
 
@@ -34,6 +35,7 @@ interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
   /** Only a live built-in tool can supply this proof. Never reconstructed from persisted payloads. */
   canResumeLocally?: () => boolean;
+  conversation?: LiveConversation;
   terminalProfile?: EngineSettings["sandbox"];
   taskMode?: EngineSettings["sandbox"]["mode"];
   taskId: string;
@@ -114,11 +116,16 @@ export class ApprovalManager {
         filePath && !request.contract.outputs.includes(filePath.replaceAll("\\", "/"))) return "blocked";
       if (!filePath) return "by-path";
     }
-    const result = decideApproval({ actionType: "fs.writeFile", filePath,
-      requireHuman: botRequiresManualApproval(task),
-      localOrigin: this.isTrustedLocalWorkspaceAttempt(task, signal, true) ? "file" : undefined });
+    const local = this.isTrustedLocalWorkspaceAttempt(task, signal, true);
+    const requireHuman = botRequiresManualApproval(task);
+    const result = decideApproval({ actionType: "fs.writeFile", filePath, requireHuman,
+      localOrigin: local ? "file" : undefined });
     if (result.decision === "allow") return "allowed";
-    if (!filePath && settings.approval.allowedWritePaths.length && !botRequiresManualApproval(task)) return "by-path";
+    if (result.decision === "ask" && local && !requireHuman && historySync.canUseTask(task.id, task.createdAt)) {
+      const scope = daemonDb.approvalConversation(task);
+      if (scope && daemonDb.conversationGrant(namedAgentOwner(), scope)) return "allowed";
+    }
+    if (!filePath && settings.approval.allowedWritePaths.length && !requireHuman) return "by-path";
     return result.decision === "ask" ? "approval" : "blocked";
   }
 
@@ -165,10 +172,20 @@ export class ApprovalManager {
     const outcome = decideApproval(request);
     const reviewSettings = engineSettings.get();
     const reviewAttempt = this.tasks.state.activeTasks.get(params.taskId);
+    // Only a built-in workspace tool may reuse a local grant. Do not widen the sandbox,
+    // bypass a hard denial, or transfer it to human-only, external or remote operations.
+    const localTool = (request.localOrigin === "file" && params.actionType === "fs.writeFile") ||
+      (request.localOrigin === "shell" && params.actionType === "pty.execCommand");
+    const conversation = task && outcome.decision === "ask" && localTool && !localOnly && !params.desktopOnly &&
+      !request.requireHuman ? liveConversation(task, latest =>
+        !cancellation?.aborted && this.tasks.state.activeTasks.get(task.id) === reviewAttempt &&
+        this.isTrustedLocalWorkspaceAttempt(latest, signal, true) && !botRequiresManualApproval(latest) &&
+        decideApproval(request).decision !== "deny") : undefined;
+    const conversationGrantCurrent = conversation?.authorization();
     const terminalReview = localOrigin === "shell" && guardianTerminal === true && Boolean(reviewAttempt?.externalOutput &&
       reviewAttempt.controller.signal === signal && reviewAttempt.delegationOwner === namedAgentOwner());
     const reviewTarget = terminalReview ? params.payload.command : params.payload.policyPath;
-    const eligible = outcome.decision === "ask" && (localOrigin === "file" || terminalReview) && reviewLocalApproval(reviewSettings, {
+    const eligible = outcome.decision === "ask" && !conversationGrantCurrent && (localOrigin === "file" || terminalReview) && reviewLocalApproval(reviewSettings, {
       actionType: params.actionType,
       trustedDesktop,
       requiresHuman: Boolean(params.requireHuman || task?.requirePlanApproval),
@@ -227,12 +244,13 @@ export class ApprovalManager {
       }
     }
     // Hard policy denials are never sent as actionable approval cards.
-    if (outcome.decision !== "ask" || reviewed) {
-      const approved = reviewed || outcome.decision === "allow";
-      const resolvedBy = reviewed ? "reviewer:codex-guardian" : outcome.decision === "allow" ? `policy:${outcome.policy}` : "policy:denied";
+    if (outcome.decision !== "ask" || reviewed || conversationGrantCurrent) {
+      const approved = reviewed || !!conversationGrantCurrent || outcome.decision === "allow";
+      const resolvedBy = conversationGrantCurrent ? "policy:conversation" : reviewed ? "reviewer:codex-guardian" :
+        outcome.decision === "allow" ? `policy:${outcome.policy}` : "policy:denied";
       const { stored, update } = recordApprovalChange(params.taskId, [{
         type: "approval.resolved", approvalId, taskId: params.taskId,
-        approved, auto: true, reason: reviewed ? "Codex Guardian 审阅已批准此操作" : outcome.reason,
+        approved, auto: true, reason: conversationGrantCurrent ? "当前对话已始终允许" : reviewed ? "Codex Guardian 审阅已批准此操作" : outcome.reason,
         ...(reviewed && { reviewer: "codex-guardian", reviewedPath: reviewTarget, round: task?.round, reviewStatus: "approved" }), resolvedBy
       }], () => {
         create();
@@ -242,6 +260,7 @@ export class ApprovalManager {
       if (update) this.host.emit(update);
       return Promise.resolve(approved
         ? { approved: true, ...(localOnly && { autoExternal: true as const }),
+          ...(conversationGrantCurrent && { conversationGrantCurrent }),
           ...(resolvedBy === "policy:local-auto" && { autoLocal: true as const }),
           ...(reviewed && (terminalReview ? { reviewedConfinedTerminal: true as const } : { reviewedNewFile: true as const })) }
         : { approved: false, feedback: outcome.reason, blockedByPolicy: true,
@@ -260,7 +279,7 @@ export class ApprovalManager {
     }
     const { stored, update } = recordApprovalChange(params.taskId, events, create);
     const decision = new Promise<ApprovalDecision>((resolve) => {
-      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, computerPayload, localOnly: localOnly || params.desktopOnly };
+      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, computerPayload, conversation, localOnly: localOnly || params.desktopOnly };
       if (localOrigin === "shell" && params.actionType === "pty.execCommand") {
         pending.terminalProfile = reviewSettings.sandbox;
         pending.taskMode = taskSandbox.current();
@@ -289,7 +308,10 @@ export class ApprovalManager {
       this.pendingApprovals.set(approvalId, pending);
     });
     for (const { event, seq } of stored) {
-      this.host.broadcast(computerPayload ? { ...event, payload: computerPayload } : event, seq);
+      // A grant is offered only on a live request. The journal and synced history
+      // carry the audit trail, never the capability to grant future actions.
+      const live = conversation && event.type === "approval.required" ? { ...event, canAlwaysAllow: true } : event;
+      this.host.broadcast(computerPayload ? { ...live, payload: computerPayload } : live, seq);
     }
     if (update) this.host.emit(update);
     if (!update && engineSettings.get().notifications.onApprovalNeeded && !this.host.hasOnlineClients()) {
@@ -327,9 +349,15 @@ export class ApprovalManager {
   public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string, feedback?: string) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending || (approved && pending.invalidated)) return false;
-    const auto = resolvedBy === "policy:local-auto";
+    const localAuto = resolvedBy === "policy:local-auto";
+    const auto = localAuto || resolvedBy === "policy:conversation";
+    const grant = resolvedBy === "client:conversation";
+    const conversation = pending.conversation;
+    if ((grant || resolvedBy === "policy:conversation") && (!approved || !conversation?.current())) return false;
+    const conversationGrantCurrent = resolvedBy === "policy:conversation" ? conversation?.authorization() : undefined;
+    if (resolvedBy === "policy:conversation" && !conversationGrantCurrent) return false;
     const withdrawn = resolvedBy === TERMINAL_PROFILE_CHANGED && !approved;
-    if (auto && !pending.canResumeLocally?.()) return false;
+    if (localAuto && !pending.canResumeLocally?.()) return false;
     const events: Record<string, unknown>[] = [{
       type: "approval.resolved", approvalId, taskId: pending.taskId, approved, reason: resolvedBy,
       ...(feedback ? { feedback } : {}), ...((auto || withdrawn) && { auto: true }), resolvedBy
@@ -340,6 +368,7 @@ export class ApprovalManager {
     }
     const { stored, update } = recordApprovalChange(pending.taskId, events, () => {
       if (!daemonDb.resolveApproval(approvalId, approved, resolvedBy)) throw new Error("审批已失效");
+      if (grant && conversation) daemonDb.grantConversation(conversation.owner, conversation.scope, approvalId);
     });
     this.pendingApprovals.delete(approvalId);
     if (pending.timer) clearTimeout(pending.timer);
@@ -348,7 +377,8 @@ export class ApprovalManager {
       ...(!approved && pending.invalidated && { blockedByPolicy: true,
         denialCode: pending.invalidated === "timeout" ? "APPROVAL_EXPIRED" as const : "PERMISSIONS_CHANGED" as const }),
       ...(approved && !auto && { humanReviewed: true as const }),
-      ...(auto && { autoLocal: true as const, ...(pending.localOnly && { autoExternal: true as const }) }),
+      ...(localAuto && { autoLocal: true as const, ...(pending.localOnly && { autoExternal: true as const }) }),
+      ...(conversationGrantCurrent && { conversationGrantCurrent }),
       ...(withdrawn && { blockedByPolicy: true, feedback: "终端沙箱或联网权限已变化，旧命令未执行。仍需执行时请在当前权限下重新发起命令。" }),
       ...(approved && !pending.localOnly && typeof content === "string" ? { content } : {}),
       ...(feedback ? { feedback } : {})
@@ -356,6 +386,14 @@ export class ApprovalManager {
 
     for (const { event, seq } of stored) this.host.broadcast(event, seq);
     if (update) this.host.emit(update);
+    if (grant && conversation) {
+      this.host.emit({ type: "approval.conversationChanged" });
+      for (const [id, sibling] of this.pendingApprovals) {
+        if (sibling.conversation?.owner === conversation.owner && sameConversation(conversation.scope, sibling.conversation.scope)) {
+          this.resolveApproval(id, true, "policy:conversation");
+        }
+      }
+    }
     return true;
   }
 
@@ -460,9 +498,27 @@ export class ApprovalManager {
   };
 
   readonly routes: TaskRoutes = {
-    "approval.resolve": async ({ params, remote, stdio, reply }) => {
+    "approval.getConversation": rpc => {
+      const owner = localApprovalOwner(rpc);
+      const scope = selectedConversation(rpc.params);
+      rpc.reply({ allowed: !!scope && !!daemonDb.conversationGrant(owner, scope) });
+    },
+    "approval.revokeConversation": rpc => {
+      const owner = localApprovalOwner(rpc);
+      const scope = selectedConversation(rpc.params);
+      if (!scope) throw new Error("当前对话已不可用");
+      if (daemonDb.revokeConversation(owner, scope)) this.host.emit({ type: "approval.conversationChanged" });
+      rpc.reply({ allowed: false });
+    },
+    "approval.resolve": async rpc => {
+      const { params, remote, stdio, reply } = rpc;
       if (typeof params.approved !== "boolean") throw new Error("审批决定必须为布尔值");
       const pending = this.pendingApprovals.get(String(params.approvalId));
+      const always = params.scope === "conversation";
+      if (params.scope !== undefined && !always && params.scope !== "once") throw new Error("无效的审批范围");
+      if (always && (!params.approved || (pending && pending.conversation?.owner !== localApprovalOwner(rpc)))) {
+        throw new Error("此操作不支持始终允许");
+      }
       if (pending?.localOnly && (!stdio || remote)) {
         throw new Error("此操作只能在本机桌面端确认");
       }
@@ -478,22 +534,24 @@ export class ApprovalManager {
       const ok = this.resolveApproval(
         String(params.approvalId),
         params.approved,
-        "client",
+        always ? "client:conversation" : "client",
         typeof params.content === "string" ? params.content : undefined,
         typeof params.feedback === "string" ? params.feedback : undefined
       );
       if (ok) historySync.poke();
-      reply({ resolved: ok });
+      reply({ resolved: ok, ...(ok && always && { scope: "conversation" }) });
     },
-    "approval.list": ({ remote, clientOwner, reply }) => {
+    "approval.list": ({ remote, stdio, clientOwner, reply }) => {
       // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
       const policy = remote ? new RemotePolicy() : undefined;
       const approvals = daemonDb.listPendingApprovals().filter(item => !policy ||
         policy.taskEvent({ ...item, type: "approval.required" }, item.taskId));
-      reply(clientOwner() ? approvals.map(item => {
+      const owner = stdio && !remote && clientOwner();
+      reply(owner ? approvals.map(item => {
         const pending = this.pendingApprovals.get(item.approvalId);
         if (pending?.computerPayload) return { ...item, payload: pending.computerPayload };
-        return pending?.canResumeLocally ? { ...item, canResumeWithFullAccess: true } : item;
+        return { ...item, ...(pending?.canResumeLocally && { canResumeWithFullAccess: true }),
+          ...(pending?.conversation?.owner === owner && pending.conversation.current() && { canAlwaysAllow: true }) };
       }) : approvals.filter(item => !this.pendingApprovals.get(item.approvalId)?.localOnly));
     }
   };

@@ -10,11 +10,33 @@ import type { GroupPlanSnapshot, GroupPlanState, GroupReviewVerdict } from "./gr
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 import { SandboxModeSchema } from "./settings.js";
 
+/** Safe host-side reason for a non-passed check; never includes raw stdout, arguments or paths. */
+export type TaskCheckReason =
+  | "command_failed"
+  | "timeout"
+  | "command_not_found"
+  | "permission_denied"
+  | "rejected"
+  | "cancelled"
+  | "killed"
+  | "execution_error"
+  | "missing_exit_code"
+  | "snapshot_limit"
+  | "snapshot_race"
+  | "snapshot_failed"
+  | "files_changed"
+  | "still_running";
+
 /** Captured by the host, never derived from assistant prose or raw stdout. */
 export interface TaskCheckReceipt {
   key: string;
   runner: string;
   status: "passed" | "failed" | "pending" | "blocked" | "stale";
+  reason?: TaskCheckReason;
+  /** Earlier exploratory/blocked check superseded by a later passing check on the final state. */
+  superseded?: boolean;
+  /** Check exited 0 with no subsequent workspace mutation, while host snapshot could not hash the directory. */
+  unhashedPass?: boolean;
   exitCode?: number;
   digest?: string;
   jobId?: string;
@@ -51,6 +73,8 @@ export interface TaskCheckpoint {
   files?: FileDelivery;
   totalChecks: number;
   passedChecks: number;
+  /** Non-superseded checks blocked by environment/approval/snapshot limits rather than code failures. */
+  unverifiedChecks?: number;
   delivery?: "task_branch" | "workspace" | "draft" | "applied";
   baseRef?: string;
   commitSha?: string;
@@ -132,6 +156,11 @@ export const WorkflowControlParamsSchema = z.discriminatedUnion("action", [
   WorkflowTargetSchema.extend({ action: z.literal("resume") }).strict(),
   WorkflowTargetSchema.extend({ action: z.literal("finish") }).strict(),
   WorkflowTargetSchema.extend({
+    action: z.enum(["skip", "unskip"]),
+    nodeId: WorkflowRevisionParamsSchema.shape.nodeId,
+    expectedRevision: WorkflowRevisionParamsSchema.shape.expectedRevision
+  }).strict(),
+  WorkflowTargetSchema.extend({
     action: z.literal("retry"),
     nodeId: WorkflowRevisionParamsSchema.shape.nodeId,
     expectedRevision: WorkflowRevisionParamsSchema.shape.expectedRevision,
@@ -151,6 +180,8 @@ export interface WorkflowControlState {
   version: number;
   paused: boolean;
   retryable: string[];
+  /** Present on project workflows. Entries are intentions until the scheduler reaches each step. */
+  scheduledSkips?: string[];
   closed?: boolean;
 }
 export interface WorkflowRetry {
@@ -186,6 +217,9 @@ export interface DelegatedTaskDetail {
   nextBeforeSeq: number | null;
   historyIncomplete: boolean;
 }
+
+/** A desktop approval applies to a single thread, never to its whole project or group. */
+export type ApprovalConversation = { kind: "task" | "chat" | "groupThread"; id: string };
 
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -261,6 +295,8 @@ export const RpcRequestSchema = z.object({
     "git.prCreate",
     "approval.resolve",
     "approval.list",
+    "approval.getConversation",
+    "approval.revokeConversation",
     "experts.list",
     "experts.get",
     "experts.save",
@@ -661,6 +697,9 @@ export type DaemonEvent = (
       status: DagNodeStatus;
       failure?: DagFailure;
       skipped?: boolean;
+      skippedByUser?: boolean;
+      /** Execution failed, and the scheduler will not wait for a retry decision. */
+      autoSkipped?: boolean;
       recovery?: { kind: "repair" | "retest"; forNode: string; dependsOn: string[]; instruction?: string };
       phase?: string;
       toolCallId?: string;
@@ -1017,6 +1056,8 @@ export type DaemonEvent = (
     }
   | {
       type: "approval.required";
+      /** Only a live, locally initiated workspace operation can offer this choice. */
+      canAlwaysAllow?: true;
       /** UI hint only. The daemon rechecks the live attempt before resuming it. */
       canResumeWithFullAccess?: true;
       botReminder?: boolean;
@@ -1038,6 +1079,9 @@ export type DaemonEvent = (
         | "mcp.tool";
       summary: string;
       payload: { command?: string; filePath?: string; rootPath?: string; externalOutput?: true; outputBytes?: number; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number; workerId?: string; instructionId?: number; branch?: string; parent?: string; tree?: string };
+    }
+  | {
+      type: "approval.conversationChanged";
     }
   | {
       type: "approval.review_started";

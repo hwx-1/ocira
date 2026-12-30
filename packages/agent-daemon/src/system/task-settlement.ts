@@ -316,10 +316,13 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
   const board = boardFor(task);
   const reportError = board?.error || (board && !options.continueNext && !groupDelivery(board, options.transcript?.content)
     ? "没有本轮可交接的产出，未启动后续任务。" : undefined);
+  const worker = task.workerId ? db.getWorker(task.workerId) : undefined;
+  const hasContract = Boolean(worker?.run_task_id && db.getRunTask(worker.run_task_id)?.contract_json);
   const verdict = assessOutcome({
     status: options.status, round: task.round, error: options.error, input: options.input,
-    cli: !!task.workerId && db.getWorker(task.workerId)?.agent_kind === "cli",
-    reviewed: !!options.reviewed, unverifiable: options.unverifiable, reportError, checks: options.checks
+    cli: worker?.agent_kind === "cli",
+    reviewed: !!options.reviewed, unverifiable: options.unverifiable, reportError, checks: options.checks,
+    strictChecks: hasContract || board?.planKind === "verify"
   });
   let intent: Intent = {
     ...verdict, transcript: options.transcript,
@@ -336,7 +339,8 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
         (options.status === "completed" || options.fileBaseline?.issue || files.reason !== "missing_output")) {
       intent = rejectFiles(intent, files, options.fileBaseline?.issue ? "preparation" :
         files.reason === "missing_output" ? "verification" : "execution");
-    } else if (files.outcome === "satisfied" && intent.checks?.some(c => c.status !== "passed")) {
+    } else if (files.outcome === "satisfied" && intent.status !== "completed" &&
+        intent.checks?.some(c => !c.superseded && c.status !== "passed")) {
       intent.files = { ...files, outcome: "partial", reason: "check_failed" };
     }
   }

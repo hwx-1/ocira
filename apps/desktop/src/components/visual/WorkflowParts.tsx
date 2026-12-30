@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from "react";
 import {
-  Bot, CheckCircle2, CircleAlert, CircleDashed, CirclePause, CircleX, ClipboardList, Clock3,
+  CheckCircle2, CircleAlert, CircleDashed, CirclePause, CircleX, ClipboardList, Clock3,
   CodeXml, Figma, FlaskConical, FolderOpen, Globe, History, Layers, Layout, LoaderCircle, MonitorCheck,
-  Palette, Plug, ShieldAlert, Terminal, UserRound, Wrench
+  Palette, Plug, ShieldAlert, SkipForward, UserRound, Wrench
 } from "lucide-react";
+import { ExecutionAvatar } from "./ExecutionAvatar";
+import type { WorkflowCommands } from "./workflow-commands";
 import type { VisualNodeItem } from "./agent-visual-model";
 import { elapsed, type WorkflowView } from "./workflow-view";
 
 export const flowStatuses = {
   completed: [CheckCircle2, "已完成"],
   failed: [CircleAlert, "失败"],
+  skipped: [SkipForward, "已跳过"],
   running: [LoaderCircle, "执行中"],
   pending: [CircleDashed, "待执行"],
   unconfirmed: [CircleDashed, "未确认"],
@@ -55,19 +58,30 @@ export function StepGlyph({ item, size = 15 }: { item: VisualNodeItem; size?: nu
 }
 
 export function AgentName({ item }: { item: VisualNodeItem }) {
-  const who = item.agentName + " " + item.expertId;
-  const Icon = /设计|design/i.test(who) ? Palette : /工程|后端|backend|coder/i.test(who) ? Terminal :
-    /测试|verify|test/i.test(who) ? FlaskConical : /前端|frontend/i.test(who) ? CodeXml : Bot;
-  return <span className="oc-flow-who"><Icon size={13} aria-hidden /><span title={item.agentName}>{item.agentName}</span></span>;
+  return <span className="oc-flow-who"><ExecutionAvatar id={item.expertId} size={17} />
+    <span title={item.agentName}>{item.agentName}</span></span>;
 }
 
 export function StepState({ item, view, iconOnly }: { item: VisualNodeItem; view: WorkflowView; iconOnly?: boolean }) {
   const { node, status } = item;
-  const state = view.recovered(item) ? "completed" : view.control?.paused && status === "running" ? "paused" :
+  const state = view.recovered(item) ? "completed" : node.skippedByUser ? "skipped" : view.control?.paused && status === "running" ? "paused" :
     view.actionFor(item) === "retry" ? "attention" : status;
-  const caption = view.recovered(item) ? "已修复" : node.skipped ? "已跳过" : state === "attention" ? "需处理" :
+  const caption = view.recovered(item) ? "已修复" : node.skipped ? "已跳过" : view.skipFor(item) === "unskip" ? "将跳过" :
+    node.autoSkipped && !node.recoveredBy ? "失败，已跳过" : state === "attention" ? "需处理" :
     state === "running" && node.attempt ? "重试中" : undefined;
   return <StatusLabel state={state} caption={caption} iconOnly={iconOnly} />;
+}
+
+export function SkipButton({ item, view, commands, className = "oc-flow-skip" }: {
+  item: VisualNodeItem; view: WorkflowView; commands: WorkflowCommands; className?: string;
+}) {
+  const action = view.skipFor(item);
+  if (!action) return null;
+  const label = action === "skip" ? "跳过" : "取消跳过";
+  const hint = action === "unskip" ? "取消跳过，轮到这一步时正常执行" :
+    "轮到这一步时直接跳过，开始前可以取消" + (item.dependents.length ? "。依赖它的步骤也会跳过" : "");
+  return <button type="button" className={className} disabled={commands.busy} title={hint}
+    aria-label={label + " · " + item.title} onClick={() => void commands.send({ item, action })}>{label}</button>;
 }
 
 export function useFlowClock(live: boolean) {
@@ -85,7 +99,7 @@ export function WorkflowProgress({ view, now }: { view: WorkflowView; now?: numb
     <StatusLabel state={view.status} />
     {view.nodes.length > 0 && <>
       <span className="oc-flow-bars" aria-hidden>{view.nodes.map(item =>
-        <i key={item.nodeId} data-tone={view.recovered(item) ? "completed" : item.status} />)}</span>
+        <i key={item.nodeId} data-tone={view.recovered(item) ? "completed" : item.node.skippedByUser ? "skipped" : item.status} />)}</span>
       <span className="oc-flow-count">{view.completed} / {view.nodes.length} <small>步完成</small></span>
     </>}
     {now !== undefined && view.started !== undefined && <time className="oc-flow-clock" aria-live="off">

@@ -9,7 +9,9 @@ export interface LogEntry {
   who: string;
   verb: string;
   label: string;
-  state: "completed" | "failed" | "running" | "pending" | "paused";
+  state: "completed" | "failed" | "running" | "pending" | "paused" | "skipped";
+  /** Step bookends that repeat a confirmed operation in the compact log. */
+  redundant?: boolean;
 }
 
 const actions: Record<string, string> = {
@@ -37,6 +39,7 @@ function noticeRow(entry: WorkflowNotice, item?: VisualNodeItem): LogEntry {
   const captions = {
     applied: ["修改", label + v + " 已生效"], queued: ["提交", label + v + " 等待采用"],
     missed: ["未采用", label + " 已结束，修改未执行"], retry: ["重试", label + v + " · 第 " + entry.attempt + " 次尝试"],
+    skip: ["预设", "跳过「" + label + "」"], unskip: ["取消", "跳过「" + label + "」"],
     pause: ["暂停", "已暂停调度，已发出的操作会继续返回结果"],
     resume: ["继续", "继续执行剩余步骤"], finish: ["结束", "不再重试失败步骤"]
   };
@@ -58,12 +61,16 @@ export function workflowLog(view: WorkflowView, detail?: TaskDetail): LogEntry[]
       rows.push({ nodeId, who, at: run.completedAt, verb: "失败", state: "failed", label: run.failureSummary || item.title });
     }
     const actions = toolRows(item, node.steps, view.live && status === "running");
-    if (node.startedAt) rows.push({ nodeId, who, at: node.startedAt, state: "pending", verb: "开始", label: item.title });
+    if (node.startedAt) rows.push({ nodeId, who, at: node.startedAt, state: "pending", verb: "开始", label: item.title,
+      redundant: actions.length > 0 });
     if (actions.length) rows.push(...actions);
     else for (const phase of node.phases) rows.push({ who, nodeId, state: "pending", ...toolLabel(phase) });
     if (status === "completed" || status === "failed") rows.push({
-      nodeId, who, at: node.completedAt, state: status, verb: node.skipped ? "跳过" : status === "failed" ? "失败" : "完成",
-      label: node.failureSummary || item.title
+      nodeId, who, at: node.completedAt, state: node.skippedByUser ? "skipped" : status,
+      redundant: status === "completed" && !node.skipped && actions.at(-1)?.state === "completed",
+      verb: node.skipped ? "跳过" : status === "failed" ? "失败" : "完成",
+      label: node.autoSkipped && !node.recoveredBy ? "已自动跳过 · " + (node.failureSummary || item.title) :
+        node.skippedByUser ? item.title : node.failureSummary || item.title
     });
   }
   for (const entry of detail?.workflowLog ?? []) {

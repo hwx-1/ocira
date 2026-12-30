@@ -695,7 +695,7 @@ function TurnSection({
         </div>
       )}
 
-      {finishItem?.receiptSummary && (turnStatus !== "completed" || !showProcess || /PR |任务分支|请先核对|请检查/.test(finishItem.receiptSummary)) && (
+      {finishItem?.receiptSummary && (turnStatus !== "completed" || !showProcess || /PR |任务分支|请先核对|请人工核对|请检查/.test(finishItem.receiptSummary)) && (
         <div className="break-words text-xs tabular-nums text-muted-foreground">{finishItem.receiptSummary}</div>
       )}
 

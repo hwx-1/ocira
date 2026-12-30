@@ -17,6 +17,81 @@ function latch() {
   return { promise: new Promise<void>(r => { resolve = r; }), release: resolve };
 }
 
+it("continues past project failures immediately without retry, waiting or supplying missing results", async () => {
+  const input = map(node("a"), node("child", "a"), node("other"), node("report", "other"));
+  const idle = vi.fn(async () => { throw new Error("unexpected wait"); });
+  const control = new WorkflowEdits(input, vi.fn(), { mode: "project", record: vi.fn(), idle }).control!;
+  const runs: string[] = [];
+  await scheduleNodes({
+    nodeMap: input, control, concurrency: 1, hasWriters: false, onBlocked: vi.fn(),
+    async execute(n) {
+      runs.push(n.id);
+      n.status = n.id === "a" ? "failed" : "completed";
+      if (n.status === "failed") n.error = "original error";
+    }
+  });
+  expect(runs).toEqual(["a", "other", "report"]);
+  expect(idle).not.toHaveBeenCalled();
+  expect(input.get("a")).toMatchObject({ status: "failed", error: "original error" });
+  expect(input.get("child")?.skipped).toBe(true);
+  expect(control.state).toMatchObject({ closed: true, retryable: [], version: 1 });
+});
+
+it("honors each skip only when reached, including across a pause and an undo", async () => {
+  const input = map(node("a"), node("b", "a"), node("c", "b"), node("d", "a"), node("e", "d"));
+  const started = latch(), release = latch();
+  const edits = new WorkflowEdits(input, vi.fn(), { mode: "project", record: vi.fn() });
+  const control = edits.control!;
+  const runs: string[] = [];
+  const run = scheduleNodes({
+    nodeMap: input, control, concurrency: 1, hasWriters: true, onBlocked: vi.fn(),
+    async execute(n) {
+      n.status = "running";
+      runs.push(n.id);
+      started.release();
+      await release.promise;
+      n.status = "completed";
+    }
+  });
+  await started.promise;
+  const toggle = (nodeId: string, action: "skip" | "unskip" = "skip") =>
+    control.dispatch({ ...identity, nodeId, expectedRevision: 0, expectedVersion: control.state.version, action });
+  expect(() => toggle("a")).toThrow();
+  toggle("b");
+  control.dispatch({ ...identity, action: "pause", expectedVersion: 1 });
+  toggle("d");
+  expect(control.state.scheduledSkips).toEqual(["b", "d"]);
+  expect(() => edits.revise({ ...identity, nodeId: "b", expectedRevision: 0, instruction: "new" })).toThrow("取消跳过");
+  release.release();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(input.get("b")?.status).toBe("pending");
+  expect(input.get("c")?.status).toBe("pending");
+  toggle("d", "unskip");
+  control.dispatch({ ...identity, action: "resume", expectedVersion: 4 });
+  await run;
+  expect(runs).toEqual(["a", "d", "e"]);
+  expect(input.get("b")).toMatchObject({ skipped: true, skippedByUser: true });
+  expect(input.get("c")?.skipped).toBe(true);
+  expect(input.get("c")?.skippedByUser).toBeUndefined();
+  expect(() => toggle("b", "unskip")).toThrow();
+});
+
+it("rejects a late or non-project skip and leaves the graph untouched on persistence failure", () => {
+  const step = node("a");
+  const cmd = { ...identity, action: "skip" as const, expectedRevision: 0, expectedVersion: 0, nodeId: "a" };
+  const record = vi.fn(() => { throw new Error("disk full"); });
+  const control = new WorkflowEdits(map(step), vi.fn(), { mode: "project", record }).control!;
+  expect(() => control.dispatch(cmd)).toThrow("disk full");
+  expect(control.state).toMatchObject({ version: 0, scheduledSkips: [] });
+  const bot = new WorkflowEdits(map(step), vi.fn(), { mode: "manual", record }).control!;
+  expect(() => bot.dispatch(cmd)).toThrow("尚未开始");
+  for (const status of ["running", "waiting_approval", "completed", "failed"] as const) {
+    step.status = status;
+    expect(() => control.dispatch(cmd)).toThrow("尚未开始");
+  }
+  expect(record).toHaveBeenCalledTimes(1);
+});
+
 it("parks the entire graph only after the last in-flight runner, then re-enters the FIFO before any operation", async () => {
   const semaphore = new Semaphore(1);
   await semaphore.acquire();
@@ -24,7 +99,7 @@ it("parks the entire graph only after the last in-flight runner, then re-enters 
   const first = latch(), second = latch(), started = latch(), parked = latch();
   const log: string[] = [];
   const edits = new WorkflowEdits(input, vi.fn(), {
-    record: vi.fn(), canRetry: true, async idle(wait) {
+    record: vi.fn(), mode: "manual", async idle(wait) {
       log.push("yield");
       semaphore.release();
       parked.release();
@@ -72,7 +147,7 @@ it("keeps two failed branches independently retryable and executes only their ow
   const input = map(node("a"), node("b"), node("x", "a"), node("y", "b"), node("z", "x", "y"), node("other"));
   const runs: string[] = [];
   const states: WorkflowControlState[] = [];
-  const edits = new WorkflowEdits(input, vi.fn(), { canRetry: true, record: state => states.push(state) });
+  const edits = new WorkflowEdits(input, vi.fn(), { mode: "manual", record: state => states.push(state) });
   const control = edits.control!;
   const run = scheduleNodes({
     nodeMap: input, concurrency: 2, hasWriters: false, control, onBlocked: vi.fn(),
@@ -98,7 +173,7 @@ it("keeps two failed branches independently retryable and executes only their ow
 it("does not offer the original failed verifier while its repair and retest are active", async () => {
   const input = map(node("verify"), node("deliver", "verify"));
   const runs: string[] = [];
-  const control = new WorkflowEdits(input, vi.fn(), { record: vi.fn(), canRetry: true }).control!;
+  const control = new WorkflowEdits(input, vi.fn(), { record: vi.fn(), mode: "manual" }).control!;
   const run = scheduleNodes({
     nodeMap: input, concurrency: 3, hasWriters: false, control, onBlocked: vi.fn(),
     async execute(n) {
@@ -121,7 +196,7 @@ it("does not offer the original failed verifier while its repair and retest are 
 it("does not mutate live instruction, status or control version after a transaction error", () => {
   const item = node("draft");
   const write = () => { throw new Error("disk full"); };
-  const edits = new WorkflowEdits(map(item), write, { canRetry: true, record: write });
+  const edits = new WorkflowEdits(map(item), write, { mode: "manual", record: write });
   expect(() => edits.revise({ ...identity, nodeId: item.id, instruction: "new", expectedRevision: 0 })).toThrow("disk full");
   expect(item.instruction).toBe("draft");
   expect(edits.current(item)).toBeUndefined();
@@ -134,7 +209,7 @@ it("does not mutate live instruction, status or control version after a transact
 
 it("a target can tighten tools before dispatch, during execution and across retries without changing its sibling", () => {
   const item = node("edit"), other = node("other");
-  const edits = new WorkflowEdits(map(item, other), vi.fn(), { canRetry: true, record: vi.fn() });
+  const edits = new WorkflowEdits(map(item, other), vi.fn(), { mode: "manual", record: vi.fn() });
   const policy = ToolPolicy.forRequest("编写代码");
   const change = (expectedRevision: number, instruction: string) =>
     edits.revise({ ...identity, nodeId: item.id, instruction, expectedRevision });
@@ -185,7 +260,7 @@ it("abort wakes a stopped runner and removes a FIFO waiter without manufacturing
   await semaphore.acquire();
   const task = semaphore.acquire(abort.signal);
   const other = semaphore.acquire();
-  const control = new WorkflowEdits(map(node("a")), vi.fn(), { record: vi.fn(), canRetry: true }).control!;
+  const control = new WorkflowEdits(map(node("a")), vi.fn(), { record: vi.fn(), mode: "manual" }).control!;
   control.dispatch({ ...identity, action: "pause", expectedVersion: 0 });
   const paused = control.boundary(abort.signal, "a");
   abort.abort(new Error("stopped"));
@@ -203,7 +278,7 @@ it("discards late suggestions when a retry supersedes them and never implicitly 
   const ready = latch();
   let requestSignal: AbortSignal | undefined;
   const edits = new WorkflowEdits(map(step), vi.fn(), {
-    record: vi.fn(), canRetry: true,
+    record: vi.fn(), mode: "manual",
     async suggest(_node, signal) {
       requestSignal = signal;
       await ready.promise;

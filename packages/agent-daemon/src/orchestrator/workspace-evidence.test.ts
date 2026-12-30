@@ -160,3 +160,38 @@ it("并发核验按固定顺序合并内容，等长同时间变更仍可识别�
   controller.abort();
   await expect(snapshotWorkspace([root], controller.signal)).rejects.toMatchObject({ name: "AbortError" });
 });
+
+it("大型 Git 仓库超出 Node 核验上限时自动走隔离 Git 树快照，且保持暂存/提交中性与子目录边界", async () => {
+  const root = await temp();
+  const sub = path.join(root, "pkg");
+  await fs.mkdir(sub);
+  await fs.writeFile(path.join(sub, "big.bin"), "x".repeat(2048));
+  await fs.writeFile(path.join(root, "outside.txt"), "outside");
+  execFileSync("git", ["-C", root, "add", "."]);
+  const opts = { maxBytes: 128 };
+
+  const snap1 = await snapshotWorkspace([sub], undefined, opts);
+  expect(snap1).toMatchObject({ ok: true, strategy: "git-tree", fileCount: 1 });
+  if (!snap1.ok) throw new Error("expected ok");
+  expect(snap1.digest).toMatch(/^[a-f0-9]{64}$/u);
+
+  // Committing without editing disk contents preserves the exact digest.
+  execFileSync("git", ["-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init"]);
+  const snapCommit = await snapshotWorkspace([sub], undefined, opts);
+  expect(snapCommit).toMatchObject({ ok: true, strategy: "git-tree", digest: snap1.digest });
+
+  // Changes outside the subdirectory do not perturb its digest.
+  await fs.writeFile(path.join(root, "outside.txt"), "outside-changed");
+  expect(await snapshotWorkspace([sub], undefined, opts)).toMatchObject({ ok: true, digest: snap1.digest });
+
+  // Real edits inside the subdirectory do change the digest.
+  await fs.writeFile(path.join(sub, "big.bin"), "y".repeat(2048));
+  const snapEdited = await snapshotWorkspace([sub], undefined, opts);
+  expect(snapEdited.ok).toBe(true);
+  if (snapEdited.ok) expect(snapEdited.digest).not.toBe(snap1.digest);
+
+  // Non-Git directory exceeding the byte limit reports structured limit_bytes failure.
+  const plain = await temp(false);
+  await fs.writeFile(path.join(plain, "big.bin"), "z".repeat(2048));
+  expect(await snapshotWorkspace([plain], undefined, opts)).toMatchObject({ ok: false, reasonCode: "limit_bytes" });
+}, 20_000);

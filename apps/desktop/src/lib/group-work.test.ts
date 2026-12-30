@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { defaultGroupThreadId } from "@myagent/protocol-sdk";
 import type { GroupTaskStreamItem } from "../hooks/useCollab";
-import type { GroupBoardTaskView } from "./workspace-types";
-import { boardOwner, currentStep, reportedPercent, workIndex, workTone } from "./group-work";
+import type { GroupBoardTaskView, GroupMemberStatus, WorkerInfo } from "./workspace-types";
+import {
+  boardOwner, currentStep, filterThreadBoardTasks, filterThreadStatuses, filterThreadWorkers,
+  reportedPercent, scopeGroupVisualWork, workIndex, workTone
+} from "./group-work";
+import { deriveTeamProgress, summarizeTeam } from "./group-team-progress";
 
 function job(id: string, patch: Partial<GroupBoardTaskView> = {}): GroupBoardTaskView {
   return { id, groupId: "g", status: "running", publisher: "coordinator", title: "处理键盘输入",
@@ -53,10 +58,104 @@ describe("shared activity for the member list and task board", () => {
     expect(workTone(work.get(tasks[1]).state)).toBe("danger");
   });
 
+  it("keeps the latest report visible while a claim is waiting for its live stream", () => {
+    const progress = [
+      { summary: "定位快捷键", phase: "read", timestamp: 3 },
+      { summary: "## 核对回车处理\n详细记录", phase: "running", timestamp: 6, percent: 46 }
+    ];
+    const claim = job("a", { status: "claimed", taskId: null, progress });
+    const initial = job("b", { status: "claimed" });
+    const work = workIndex([claim, initial], {});
+    expect(work.get(claim)).toMatchObject({ state: "claimed", detail: "核对回车处理", percent: undefined });
+    expect(work.get(initial).detail).toBe(initial.instruction);
+    const started = { ...claim, taskId: "a" };
+    expect(workIndex([started], { streams: { a: live } }).get(started)).toMatchObject({
+      state: "running", detail: "添加回车事件", percent: 46
+    });
+  });
+
   it("names the blocking task once, excluding finished dependencies", () => {
     const tasks = [job("a", { title: "确认交互", status: "completed" }),
       job("b", { title: "实现搜索", status: "failed" }),
       job("c", { title: "测试", status: "waiting_dependency", prerequisiteId: "b", dependencyIds: ["a", "b"] })];
     expect(workIndex(tasks, {}).get(tasks[2]).detail).toBe("实现搜索 · 失败");
+  });
+
+  it("isolates thread board tasks, statuses and workers and drops superseded plan failures for unassigned bots", () => {
+    const main = defaultGroupThreadId("g");
+    const topic = "gth_topic";
+    const oldFailed = job("old", {
+      planSourceId: 10, planThreadId: main, assigneeBotId: "designer", claimedByBotId: "designer",
+      taskId: "t_old", status: "failed", error: "未取得本步骤要求的文件变更", createdAt: 10, updatedAt: 20
+    });
+    const orphan = job("orphan", {
+      planSourceId: 9, planThreadId: null, assigneeBotId: "designer", claimedByBotId: "designer",
+      status: "failed", createdAt: 5, updatedAt: 5
+    });
+    const manual = job("manual", {
+      planSourceId: undefined, planThreadId: null, assigneeBotId: null, claimedByBotId: null, status: "open"
+    });
+    const current = job("cur", {
+      planSourceId: 50, planThreadId: topic, assigneeBotId: "developer", claimedByBotId: "developer",
+      taskId: "t_cur", status: "running", createdAt: 100, updatedAt: 105
+    });
+
+    expect(filterThreadBoardTasks([oldFailed, orphan, manual, current], "g", topic).map(t => t.id)).toEqual(["manual", "cur"]);
+    expect(filterThreadBoardTasks([oldFailed, orphan, manual, current], "g", main).map(t => t.id)).toEqual(["old", "manual"]);
+
+    const workers: WorkerInfo[] = [
+      { id: "w_old", groupId: "g", botId: "designer", taskId: "t_old", state: "failed", groupThreadId: main, updatedAt: 20 } as WorkerInfo,
+      { id: "w_cur", groupId: "g", botId: "developer", taskId: "t_cur", state: "running", groupThreadId: topic, updatedAt: 105 } as WorkerInfo
+    ];
+    const statuses: GroupMemberStatus[] = [
+      { botId: "designer", taskId: "t_old", status: "failed", threadId: main, updatedAt: 20 },
+      { botId: "pm", taskId: null, status: "failed", updatedAt: 15 },
+      { botId: "developer", taskId: "t_cur", status: "running", threadId: topic, updatedAt: 105 }
+    ];
+    expect(filterThreadWorkers(workers, "g", topic).map(w => w.id)).toEqual(["w_cur"]);
+    expect(filterThreadStatuses(statuses, workers, "g", topic).map(s => s.botId)).toEqual(["developer"]);
+
+    const scoped = scopeGroupVisualWork({
+      groupId: "g", threadId: topic, boardTasks: [oldFailed, orphan, current],
+      statuses, workers, messages: [], currentPlanId: 50
+    });
+    const team = deriveTeamProgress(
+      [{ id: "designer", enabled: true }, { id: "pm", enabled: true }, { id: "developer", enabled: true }],
+      scoped.statuses, scoped.workers, [], {}
+    );
+    expect(summarizeTeam(team)).toEqual({ running: 1, attention: 0, done: 0, failed: 0 });
+    expect(team.find(r => r.bot.id === "designer")?.status).toBe("idle");
+  });
+
+  it("keeps live work from an older plan visible while dropping closed or failed steps from superseded plans", () => {
+    const thread = "gth_same";
+    const stillRunningOld = job("old_live", {
+      planSourceId: 10, planThreadId: thread, assigneeBotId: "backend", claimedByBotId: "backend",
+      taskId: "t_live", status: "running", createdAt: 10, updatedAt: 20
+    });
+    const failedOld = job("old_fail", {
+      planSourceId: 10, planThreadId: thread, assigneeBotId: "designer", claimedByBotId: "designer",
+      taskId: "t_fail", status: "failed", createdAt: 10, updatedAt: 20
+    });
+    const currentStep = job("new_step", {
+      planSourceId: 50, planThreadId: thread, assigneeBotId: "developer", claimedByBotId: "developer",
+      taskId: "t_new", status: "queued", createdAt: 100, updatedAt: 100
+    });
+    const scoped = scopeGroupVisualWork({
+      groupId: "g", threadId: thread, boardTasks: [stillRunningOld, failedOld, currentStep],
+      statuses: [
+        { botId: "backend", taskId: "t_live", status: "running", threadId: thread, updatedAt: 20 },
+        { botId: "designer", taskId: "t_fail", status: "failed", threadId: thread, updatedAt: 20 },
+        { botId: "developer", taskId: "t_new", status: "queued", threadId: thread, updatedAt: 100 }
+      ],
+      workers: [
+        { id: "w_live", groupId: "g", botId: "backend", taskId: "t_live", state: "running", groupThreadId: thread, updatedAt: 20 } as WorkerInfo,
+        { id: "w_fail", groupId: "g", botId: "designer", taskId: "t_fail", state: "failed", groupThreadId: thread, updatedAt: 20 } as WorkerInfo
+      ],
+      messages: [], currentPlanId: 50
+    });
+    expect(scoped.boardTasks.map(t => t.id)).toEqual(["old_live", "new_step"]);
+    expect(scoped.statuses.map(s => s.botId)).toEqual(["backend", "developer"]);
+    expect(scoped.workers.map(w => w.id)).toEqual(["w_live"]);
   });
 });

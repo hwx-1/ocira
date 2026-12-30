@@ -21,6 +21,13 @@ it("only accepts versioned workflow controls and instruction-only revisions", ()
     expect(WorkflowControlParamsSchema.safeParse({ ...request, nodeId: "step_1" }).success).toBe(false);
   }
   const retry = { ...target, action: "retry", expectedVersion: 4 };
+  const skip = { ...retry, action: "skip" };
+  expect(WorkflowControlParamsSchema.parse(skip)).toEqual(skip);
+  expect(WorkflowControlParamsSchema.parse({ ...skip, action: "unskip" }).action).toBe("unskip");
+  for (const patch of [{ instruction: "override" }, { automatic: true }, { expectedRevision: undefined },
+    { nodeId: undefined }, { expectedVersion: undefined }]) {
+    expect(WorkflowControlParamsSchema.safeParse({ ...skip, ...patch }).success).toBe(false);
+  }
   expect(WorkflowControlParamsSchema.parse(retry)).toEqual(retry);
   for (const missing of Object.keys(target).concat("expectedVersion")) {
     expect(WorkflowControlParamsSchema.safeParse({ ...retry, [missing]: undefined }).success).toBe(false);

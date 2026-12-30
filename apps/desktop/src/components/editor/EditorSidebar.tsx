@@ -1,13 +1,14 @@
 import { ChoiceField } from "../Controls";
+import { DropdownMenu } from "radix-ui";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   Eye,
   EyeOff,
   FilePlus2,
-  FileText,
-  Folder,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   Loader2,
@@ -94,7 +95,20 @@ export function EditorSidebar(props: EditorSidebarProps) {
   } = props;
 
   const labels = useMemo(() => pathLabels(roots), [roots]);
-  const [pathOpen, setPathOpen] = useState(!canPickFolder);
+  const [pathOpen, setPathOpen] = useState(false);
+  const afterMenu = useRef<(() => void) | null>(null);
+  const pathField = useRef<HTMLInputElement>(null);
+  const nameField = useRef<HTMLInputElement>(null);
+  const openPath = () => {
+    onCancelCreate();
+    setPathOpen(true);
+    pathField.current?.focus();
+  };
+  const startCreate = (kind: "file" | "dir") => {
+    setPathOpen(false);
+    onStartCreate(kind);
+    nameField.current?.focus();
+  };
   const [rootInput, setRootInput] = useState("");
   const [filter, setFilter] = useState("");
   const [focusIndex, setFocusIndex] = useState(0);
@@ -137,31 +151,32 @@ export function EditorSidebar(props: EditorSidebarProps) {
     if (!value) return;
     await onAddRoot(value);
     setRootInput("");
+    setPathOpen(false);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (rows.length === 0) return;
     const row = rows[focusIndex];
-    if (e.key === "ArrowDown") {
+    const move = (index: number) => {
       e.preventDefault();
-      setFocusIndex((index) => Math.min(index + 1, rows.length - 1));
-    } else if (e.key === "ArrowUp") {
+      (listRef.current?.children[index] as HTMLElement | undefined)?.focus();
+    };
+    if (e.key === "ArrowDown") move(focusIndex + 1);
+    else if (e.key === "ArrowUp") move(focusIndex - 1);
+    else if (e.key === "Home") move(0);
+    else if (e.key === "End") move(rows.length - 1);
+    else if (e.key === "ArrowRight" && row?.entry.isDir) {
       e.preventDefault();
-      setFocusIndex((index) => Math.max(index - 1, 0));
-    } else if (e.key === "ArrowRight") {
-      if (row?.entry.isDir && !expanded.has(row.entry.path)) {
-        e.preventDefault();
-        onToggleDir(row.entry.path);
+      if (!expanded.has(row.entry.path)) onToggleDir(row.entry.path);
+      else if (rows[focusIndex + 1]?.depth > row.depth) move(focusIndex + 1);
+    } else if (e.key === "ArrowLeft" && row) {
+      e.preventDefault();
+      if (row.entry.isDir && expanded.has(row.entry.path)) onToggleDir(row.entry.path);
+      else {
+        let parent = focusIndex - 1;
+        while (parent >= 0 && rows[parent].depth >= row.depth) parent--;
+        if (parent >= 0) move(parent);
       }
-    } else if (e.key === "ArrowLeft") {
-      if (row?.entry.isDir && expanded.has(row.entry.path)) {
-        e.preventDefault();
-        onToggleDir(row.entry.path);
-      }
-    } else if (e.key === "Enter" && row) {
-      e.preventDefault();
-      if (row.entry.isDir) onToggleDir(row.entry.path);
-      else onOpenFile(row.entry.path);
     }
   };
 
@@ -170,37 +185,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
       className={`flex h-full shrink-0 flex-col bg-sidebar ${side === "right" ? "border-l border-line" : "border-r border-line"}`}
       style={{ width }}
     >
-      <div className="flex h-9 shrink-0 items-center gap-1 px-2">
-        <FolderOpen size={14} className="shrink-0 text-fg-muted" />
-        <ChoiceField className="oc-field min-w-0 flex-1 truncate px-1 py-1 text-xs" value={activeRoot}
-          onChange={onSelectRoot} disabled={disabled}
-          options={[
-            ...(roots.length === 0 ? [["", "尚未引入文件夹"] as const] : []),
-            ...roots.map((root, index) => [root, labels[index]] as const)
-          ]}
-          title={activeRoot || "尚未引入文件夹"} />
-        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
-          <Search size={13} />
-        </button>
-        {onToggleHidden && (
-          <button
-            type="button"
-            className={`oc-button oc-button--icon oc-button--compact h-[26px] w-[26px] ${showHidden ? "bg-active text-fg" : "text-fg-muted"}`}
-            title={showHidden ? "隐藏点开头的文件" : "显示隐藏文件"}
-            onClick={onToggleHidden}
-          >
-            {showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
-          </button>
-        )}
-        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="刷新当前目录" onClick={onRefresh} disabled={!activeRoot}>
-          <RefreshCw size={13} />
-        </button>
-        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="收起文件树（⌘B）" onClick={onCollapse}>
-          <PanelLeftClose size={13} />
-        </button>
-      </div>
-
-      <div className="oc-field relative mx-2 mb-2 flex h-8 shrink-0 items-center gap-1 px-2">
+      <div data-file-filter className="oc-field relative mx-2 mb-2 flex h-8 shrink-0 items-center gap-1 px-2">
         <Search size={12} className="shrink-0 text-fg-faint" />
         <input
           className="oc-field-inner min-w-0 flex-1 text-xs placeholder:text-fg-faint"
@@ -216,61 +201,87 @@ export function EditorSidebar(props: EditorSidebarProps) {
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
-        <button
-          type="button"
-          className="oc-button oc-button--compact min-w-0 flex-1 justify-start gap-1 px-2 text-xs"
-          onClick={() => (canPickFolder ? void onPickFolder() : setPathOpen(true))}
-          disabled={disabled}
-          title={canPickFolder ? "用系统选择器引入本机文件夹（可多选）" : "浏览器预览下没有系统选择器：改用路径引入"}
-        >
-          <FolderPlus size={13} />
-          <span className="truncate">引入文件夹…</span>
+      <div className="flex h-9 shrink-0 items-center gap-1 px-2">
+        <FolderOpen size={14} className="shrink-0 text-fg-muted" />
+        <ChoiceField className="oc-field min-w-0 flex-1 truncate px-1 py-1 text-xs" value={activeRoot}
+          onChange={onSelectRoot} disabled={disabled}
+          options={[
+            ...(roots.length === 0 ? [["", "尚未引入文件夹"] as const] : []),
+            ...roots.map((root, index) => [root, labels[index]] as const)
+          ]}
+          title={activeRoot || "尚未引入文件夹"} />
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
+          <Search size={13} />
         </button>
-        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="新建文件" onClick={() => onStartCreate("file")} disabled={disabled || !activeRoot}>
-          <FilePlus2 size={13} />
-        </button>
-        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="新建文件夹" onClick={() => onStartCreate("dir")} disabled={disabled || !activeRoot}>
-          <FolderPlus size={13} />
-        </button>
+        <DropdownMenu.Root modal={false}>
+          <DropdownMenu.Trigger type="button" aria-label="文件树操作" title="文件树操作"
+            className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]">
+            <Ellipsis size={15} />
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content className="oc-project-menu oc-popover" sideOffset={5} collisionPadding={10} align="end"
+              onCloseAutoFocus={event => {
+                const run = afterMenu.current;
+                afterMenu.current = null;
+                if (run) { event.preventDefault(); run(); }
+              }}>
+              <DropdownMenu.Item disabled={disabled || !activeRoot} onSelect={() => { afterMenu.current = () => startCreate("file"); }}>
+                <FilePlus2 size={15} />新建文件
+              </DropdownMenu.Item>
+              <DropdownMenu.Item disabled={disabled || !activeRoot} onSelect={() => { afterMenu.current = () => startCreate("dir"); }}>
+                <FolderPlus size={15} />新建文件夹
+              </DropdownMenu.Item>
+              {canPickFolder && <DropdownMenu.Item disabled={disabled} onSelect={() => void onPickFolder()}>
+                <FolderOpen size={15} />引入文件夹…
+              </DropdownMenu.Item>}
+              <DropdownMenu.Item disabled={disabled} onSelect={() => { afterMenu.current = openPath; }}>
+                <FolderInput size={15} />用路径引入…
+              </DropdownMenu.Item>
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              {onToggleHidden && <DropdownMenu.Item onSelect={onToggleHidden}>
+                {showHidden ? <Eye size={15} /> : <EyeOff size={15} />}
+                {showHidden ? "隐藏点开头的文件" : "显示隐藏文件"}
+              </DropdownMenu.Item>}
+              <DropdownMenu.Item disabled={!activeRoot || disabled} onSelect={onRefresh}>
+                <RefreshCw size={15} />刷新当前目录
+              </DropdownMenu.Item>
+              <DropdownMenu.Item onSelect={onCollapse}>
+                <PanelLeftClose size={15} />收起文件树
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
       </div>
 
       {pathOpen && (
         <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
           <input
+            ref={pathField}
+            autoFocus
+            aria-label="文件夹绝对路径"
             className="oc-field min-w-0 flex-1 px-2 py-1 text-xs"
             placeholder="粘贴本机绝对路径，回车引入"
             value={rootInput}
             onChange={(e) => setRootInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void submitPath();
-              if (e.key === "Escape") setRootInput("");
+              if (e.key === "Escape") setPathOpen(false);
             }}
             disabled={disabled}
           />
           <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="引入该路径" onClick={() => void submitPath()} disabled={disabled || !rootInput.trim()}>
             <FolderPlus size={13} />
           </button>
-          {canPickFolder && (
-            <button type="button" className="rounded p-1 text-fg-faint hover:bg-hover" title="收起路径输入" onClick={() => setPathOpen(false)}>
-              <X size={12} />
-            </button>
-          )}
+          <button type="button" className="rounded p-1 text-fg-faint hover:bg-hover" title="收起路径输入" onClick={() => setPathOpen(false)}>
+            <X size={12} />
+          </button>
         </div>
-      )}
-      {!pathOpen && canPickFolder && (
-        <button
-          type="button"
-          className="oc-button oc-button--compact mx-2 mb-2 shrink-0 justify-start px-2 text-left text-[11px] text-fg-muted"
-          onClick={() => setPathOpen(true)}
-        >
-          用路径引入…
-        </button>
       )}
 
       {creating && (
         <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
           <input
+            ref={nameField}
             className="oc-field min-w-0 flex-1 px-2 py-1 text-xs"
             autoFocus
             placeholder={creating === "dir" ? "文件夹名（可含子路径）" : "文件名，如 notes.md"}
@@ -292,7 +303,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
 
       <div
         ref={listRef}
-        tabIndex={0}
+        tabIndex={rows.length ? -1 : 0}
         role="tree"
         aria-label="文件树"
         className="min-h-0 flex-1 overflow-auto pb-2 focus-visible:outline-offset-[-2px]!"
@@ -313,14 +324,16 @@ export function EditorSidebar(props: EditorSidebarProps) {
                 key={entry.path}
                 type="button"
                 role="treeitem"
+                tabIndex={focused ? 0 : -1}
+                aria-level={depth + 1}
                 aria-selected={active}
                 aria-expanded={entry.isDir ? showAsOpen : undefined}
                 className={`group mx-1 flex h-7 w-[calc(100%_-_0.5rem)] items-center gap-1 rounded-md pr-2 text-left text-xs focus-visible:outline-offset-[-2px]! ${
-                  active ? "bg-active text-fg" : focused ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
+                  active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover focus-visible:bg-hover"
                 }`}
                 style={{ paddingLeft: 8 + depth * 14 }}
                 onClick={() => (entry.isDir ? onToggleDir(entry.path) : onOpenFile(entry.path))}
-                onMouseEnter={() => setFocusIndex(index)}
+                onFocus={() => setFocusIndex(index)}
                 title={entry.path}
               >
                 {entry.isDir ? (
@@ -354,13 +367,13 @@ export function EditorSidebar(props: EditorSidebarProps) {
             <button
               type="button"
               className="rounded bg-accent px-3 py-1 text-xs text-accent-contrast disabled:opacity-50"
-              onClick={() => (canPickFolder ? void onPickFolder() : setPathOpen(true))}
+              onClick={() => (canPickFolder ? void onPickFolder() : openPath())}
               disabled={disabled}
             >
               引入文件夹
             </button>
-            {!pathOpen && (
-              <button type="button" className="text-[11px] text-fg-faint hover:underline" onClick={() => setPathOpen(true)}>
+            {!pathOpen && canPickFolder && (
+              <button type="button" className="text-[11px] text-fg-faint hover:underline" onClick={openPath}>
                 或粘贴本机绝对路径
               </button>
             )}

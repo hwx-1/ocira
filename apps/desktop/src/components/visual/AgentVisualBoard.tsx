@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, CheckCircle2, ChevronRight, Circle, CircleAlert, CircleX, LayoutList, Loader2,
-  Monitor, MonitorCheck, Network, Pause, Play, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, UsersRound, X
+  Activity, ArrowLeft, CheckCircle2, ChevronRight, Circle, CircleAlert, CircleX, GitFork, LayoutList, Loader2,
+  Monitor, MonitorCheck, Network, Pause, Play, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, X
 } from "lucide-react";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import type { ApprovalItem, TaskDetail, TaskSummary } from "../../lib/workspace-types";
+import { canGrantConversation } from "../../lib/decision-queue";
 import { ChoiceField } from "../Controls";
 import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
 import { ApprovalCard } from "../TaskThread";
+import { DecisionContext } from "./DecisionCard";
 import { AgentClaimMap } from "./AgentClaimMap";
 import { buildClaimForest, claimRound } from "./claim-forest";
 import { buildTaskVisualOverview, type VisualNodeItem, type VisualStage, type VisualNodeStatus } from "./agent-visual-model";
@@ -62,6 +64,7 @@ export interface AgentVisualBoardProps {
   /** 在右侧窄 Dock 面板中展示时开启紧凑布局 */
   compact?: boolean;
   floating?: boolean;
+  windowHeader?: { handle: React.HTMLAttributes<HTMLElement>; controls: React.ReactNode };
   drafts?: Map<string, StepDraft>;
 }
 
@@ -76,7 +79,7 @@ const filters = [
 
 function ExecutionBoard({
   task, detail, experts, pendingApprovals, approvalBusy, onResolve, onReplyToTask,
-  onOpenChanges, onOpenComputerWindow, onBackToChat, focusNodeRequest, compact = false, floating = false, drafts
+  onOpenChanges, onOpenComputerWindow, onBackToChat, focusNodeRequest, compact = false, floating = false, windowHeader, drafts
 }: AgentVisualBoardProps & { task: TaskSummary }) {
   const [preferredMode, setMode] = useState<BoardViewMode | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -86,7 +89,12 @@ function ExecutionBoard({
   const [pane, setPane] = useState<Pane>();
   const localDrafts = useRef(new Map<string, StepDraft>());
   const search = useRef<HTMLInputElement>(null);
+  const filterButton = useRef<HTMLButtonElement>(null);
   const approvalDisclosure = useRef<HTMLDetailsElement>(null);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const decisions = React.useContext(DecisionContext);
+  const [reviewId, setReviewId] = useState<string>();
+  const [reviewInComposer, setReviewInComposer] = useState(false);
   const appliedFocus = useRef<number | undefined>(undefined);
   const source = useRef<HTMLElement | null>(null);
   const main = useRef<HTMLDivElement>(null);
@@ -114,16 +122,20 @@ function ExecutionBoard({
   const showFilters = filterOpen || filtered || (!floating && mode !== "agents");
   const reset = () => { setQuery(""); setStatus("all"); };
   const showSearch = () => {
+    setReviewId(undefined);
     setFilterOpen(true);
     requestAnimationFrame(() => search.current?.focus());
   };
   const navigate = (next?: Pane) => {
+    setReviewId(undefined);
     if (next && !pane && document.activeElement instanceof HTMLElement) source.current = document.activeElement;
     if (next?.id && round !== overview.nodeMap[next.id]?.round) setRound(overview.nodeMap[next.id]?.round ?? null);
     commands.clearError();
     setPane(next);
-    if (!next) requestAnimationFrame(() => {
-      if (source.current?.isConnected) source.current.focus({ preventScroll: true });
+    if (!next && pane) requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return;
+      const trigger = source.current?.isConnected ? source.current : main.current?.closest<HTMLElement>("[data-execution-overlay]");
+      trigger?.focus({ preventScroll: true });
     });
   };
   const select = (id: string, edit = false) => navigate({ kind: edit ? "edit" : "step", id });
@@ -137,6 +149,7 @@ function ExecutionBoard({
     if (!request || appliedFocus.current === request.nonce) return;
     if (request.target !== "result" && !overview.nodeMap[request.nodeId]) return;
     appliedFocus.current = request.nonce;
+    setReviewId(undefined);
     reset();
     setMode("graph");
     if (request.target === "result") {
@@ -151,6 +164,19 @@ function ExecutionBoard({
   const needsAttention = !view.historical && (approvals.length > 0 ||
     task.status === "waiting_input" || view.nodes.some(node => node.status === "waiting_approval") ||
     Boolean(!view.control && view.failed) || hasDelegation && !view.nodes.length);
+  const toolbarApprovals = floating && needsAttention && approvals.length > 0;
+  const boardApprovals = reviewInComposer ? approvals.filter(a => !canGrantConversation(a)) : approvals;
+  const reviewing = toolbarApprovals && !!reviewId && reviewId === boardApprovals[0]?.approvalId;
+  const openApprovals = () => {
+    // One composer pager owns the file and command requests for this task.
+    // Keep specialized actions and standalone board reviews accessible here.
+    const separate = approvals.filter(a => !canGrantConversation(a));
+    const inComposer = approvals.some(a => decisions?.reviewTargets?.get(a.approvalId)?.(!separate.length));
+    if (inComposer && !separate.length) return;
+    setReviewInComposer(inComposer);
+    setReviewId((inComposer ? separate : approvals)[0].approvalId);
+    reviewButton.current?.focus({ preventScroll: true });
+  };
   const waiting = !detail?.loaded || task.status === "queued" || view.status === "planning" || view.live && !view.nodes.length;
   const toggleSearch = () => {
     if (showFilters) { reset(); setFilterOpen(false); }
@@ -169,24 +195,49 @@ function ExecutionBoard({
           !(event.target as Element).closest(".oc-flow-drawer")) {
         event.preventDefault(); event.stopPropagation(); showSearch();
       }
+      if (event.key === "Escape" && reviewing) {
+        event.preventDefault(); event.stopPropagation();
+        setReviewId(undefined);
+        reviewButton.current?.focus({ preventScroll: true });
+        return;
+      }
       if (event.key === "Escape" && (drawer || filterOpen || filtered)) {
         event.preventDefault(); event.stopPropagation();
-        if (drawer) navigate(); else { reset(); setFilterOpen(false); search.current?.blur(); }
+        if (drawer) navigate(); else {
+          reset();
+          setFilterOpen(false);
+          filterButton.current?.focus({ preventScroll: true });
+        }
       }
     }}>
     <div className="oc-flow-primary">
-      <header className="oc-flow-toolbar">
+      <header className={windowHeader ? "oc-flow-toolbar oc-flow-titlebar" : "oc-flow-toolbar"} {...windowHeader?.handle}>
         {onBackToChat && !floating && <button type="button" className="oc-flow-icon" aria-label="返回对话" onClick={onBackToChat}><ArrowLeft size={16} /></button>}
-        <h2><Network size={20} />{drawer ? mode === "agents" ? "Agent 认领图" : "协作流程图" : "执行视图"}</h2>
-        {!drawer && <nav className="oc-flow-tabs" aria-label="执行视图模式">
-          <button type="button" aria-pressed={mode === "graph"} onClick={() => switchMode("graph")}><Network size={15} />协作流程图</button>
-          <button type="button" aria-label="Agent 认领图" aria-pressed={mode === "agents"} onClick={() => switchMode("agents")}><UsersRound size={15} />Agent 认领图</button>
+        {!floating && <h2><Network size={20} />{drawer ? mode === "agents" ? "Agent 认领图" : "协作流程图" : "执行视图"}</h2>}
+        {(floating || !drawer) && <nav className="oc-flow-tabs" aria-label="执行视图模式">
+          <button type="button" aria-label="协作流程图" aria-pressed={mode === "graph"} onClick={() => switchMode("graph")}><Network size={15} />协作流程图</button>
+          <button type="button" aria-label="Agent 认领图" aria-pressed={mode === "agents"} onClick={() => switchMode("agents")}><GitFork size={15} />Agent 认领图</button>
           {!floating && <button type="button" aria-pressed={mode === "cards"} onClick={() => switchMode("cards")}><LayoutList size={15} />卡片</button>}
         </nav>}
         <div className="oc-flow-toolbar-actions">
           {onOpenComputerWindow && (Boolean(detail?.computerActions?.length) || approvals.some(a => a.actionType.startsWith("computer."))) &&
             <button type="button" className="oc-flow-btn" onClick={onOpenComputerWindow}><Monitor size={15} />操控小窗</button>}
-          <WorkflowProgress view={view} now={drawer ? undefined : now} />
+          {toolbarApprovals ? (
+            <button type="button" ref={reviewButton} className="oc-flow-btn oc-flow-approval-toggle"
+              title="查看待审批操作" aria-label={`查看 ${approvals.length} 项待审批`} aria-expanded={reviewing}
+              onClick={() => {
+                if (drawer) navigate();
+                if (reviewing) setReviewId(undefined);
+                else openApprovals();
+              }}>
+              <ShieldAlert size={15} />待审批 · {approvals.length}
+            </button>
+          ) : <WorkflowProgress view={view} now={floating || drawer ? undefined : now} />}
+          {floating && <div className="oc-flow-header-round" title={view.sourceLabel}>
+            {rounds.length > 1 ? <ChoiceField aria-label="筛选执行轮次" value={String(round)}
+              options={rounds.map(n => [String(n), "第 " + n + " 轮"] as const)}
+              onChange={value => chooseRound(Number(value))} /> : <span>第 {round} 轮</span>}
+          </div>}
           {!drawer && view.status === "completed" && <button type="button" className="oc-flow-btn is-primary"
             onClick={() => navigate({ kind: "result" })}><MonitorCheck size={15} />查看预览</button>}
           {!drawer && view.status === "attention" && view.focus && <button type="button" className="oc-flow-btn"
@@ -197,11 +248,20 @@ function ExecutionBoard({
             onClick={() => void commands.send(view.control?.paused ? "resume" : "pause")}>
             {view.control.paused ? <><Play size={14} />继续执行</> : <><Pause size={14} />暂停</>}
           </button>}
-          {floating && !drawer && <button type="button" className="oc-flow-icon" aria-label="筛选与搜索" aria-expanded={showFilters}
+          {floating && <button type="button" className="oc-flow-icon oc-flow-log-trigger"
+            title="执行记录" aria-label="执行记录" aria-expanded={drawer?.kind === "log"}
+            onClick={() => navigate(drawer?.kind === "log" ? undefined : { kind: "log" })}>
+            <Activity size={16} /><span>执行记录</span>
+          </button>}
+          {floating && !drawer && <button type="button" ref={filterButton} className="oc-flow-icon" aria-label="筛选与搜索" aria-expanded={showFilters && !reviewing}
             onClick={toggleSearch} title="筛选与搜索 (Ctrl / ⌘ F)"><SlidersHorizontal size={16} /></button>}
         </div>
+        {windowHeader && <div className="oc-flow-window-actions">{windowHeader.controls}</div>}
       </header>
-      {showFilters && <div className="oc-flow-filters">
+      {reviewing && <div className="oc-flow-approval-list" role="region" aria-label="待审批操作">
+        <ApprovalList approvals={boardApprovals} approvalBusy={approvalBusy} onResolve={onResolve} />
+      </div>}
+      {showFilters && !reviewing && <div className="oc-flow-filters">
         <label className="oc-field flex min-w-[136px] flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5">
           <Search size={14} />
           <input aria-label="搜索执行节点" ref={search} className="oc-field-inner min-w-0 flex-1 text-xs text-fg"
@@ -223,7 +283,7 @@ function ExecutionBoard({
       </div>}
       {commands.error && !drawer && <div className="oc-flow-error" role="alert">{commands.error}</div>}
       {detail?.syncError && <div className="oc-flow-error" role="alert">{detail.syncError}</div>}
-      {needsAttention && <div className="oc-flow-attention">
+      {needsAttention && !toolbarApprovals && <div className="oc-flow-attention">
         <ExecutionAttention compactMap={mode === "agents"} task={task} overview={overview} detail={detail} approvals={approvals}
           approvalDisclosure={approvalDisclosure} approvalBusy={approvalBusy} onResolve={onResolve} onReplyToTask={onReplyToTask}
           onFocusNode={select} onViewHandoffs={() => { reset(); switchMode("agents"); }} />
@@ -231,7 +291,7 @@ function ExecutionBoard({
       {!floating && mode !== "agents" && detail?.swarm && hasDelegation && <div className="oc-flow-attention">
         <EphemeralSwarmCard key={task.id} taskId={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
       </div>}
-      <div className="oc-flow-main" ref={main} data-mode={mode}>
+      <div className="oc-flow-main" ref={main} data-mode={mode} inert={reviewing}>
         {detail?.loaded && mode === "agents" && (hasDelegation || view.nodes.length > 0) ? (
           forest ? <AgentClaimMap key={task.id} forest={forest} detail={detail} task={task} swarm={detail.swarm}
             overview={overview} selectedNodeId={drawer?.id ?? null} onSelectNode={select}
@@ -249,21 +309,33 @@ function ExecutionBoard({
         ) : mode === "cards" ? (
           <TaskCardWall stages={stages} nodeMap={overview.nodeMap} selectedNodeId={drawer?.id ?? null}
             onSelectNode={select} compact={compact} showRoundLabel={rounds.length > 1} />
-        ) : <WorkflowCanvas key={round} stages={stages} overview={overview} view={view} now={now} rounds={rounds}
+        ) : <WorkflowCanvas key={round} floating={floating} commands={commands} stages={stages} overview={overview} view={view} now={now} rounds={rounds}
           selectedNodeId={drawer?.id} onSelectNode={select} onClear={reset} onRound={chooseRound} />}
       </div>
-      <WorkflowFooter view={view} entries={entries} overview={overview} commands={commands} onPane={navigate} pane={drawer} />
+      {!floating && <WorkflowFooter view={view} entries={entries} overview={overview} commands={commands} onPane={navigate} pane={drawer} />}
     </div>
-    {drawer && <WorkflowDrawer key={drawer.kind + drawer.id} pane={drawer} task={task} view={view} overview={overview}
+    {drawer && <WorkflowDrawer key={drawer.kind + drawer.id} pane={drawer} task={task} view={view} overview={overview} floating={floating}
       detail={detail} experts={experts} entries={entries} commands={commands} drafts={drafts ?? localDrafts.current} onPane={navigate}
       onOpenChanges={onOpenChanges} onReviewApprovals={approvals.length ? () => {
         navigate();
-        if (approvalDisclosure.current) {
+        if (toolbarApprovals) {
+          openApprovals();
+        } else if (approvalDisclosure.current) {
           approvalDisclosure.current.open = true;
           approvalDisclosure.current.querySelector("summary")?.focus();
         }
       } : undefined} />}
   </div>;
+}
+
+function ApprovalList({ approvals, approvalBusy, onResolve }: {
+  approvals: ApprovalItem[];
+  approvalBusy?: AgentVisualBoardProps["approvalBusy"];
+  onResolve?: AgentVisualBoardProps["onResolve"];
+}) {
+  return approvals.map(approval => onResolve ? <ApprovalCard key={approval.approvalId}
+    item={{ kind: "approval", approval }} pending busy={approvalBusy?.[approval.approvalId]} onResolve={onResolve} />
+    : <p className="m-0 whitespace-pre-wrap text-xs text-fg" key={approval.approvalId}>{approval.summary}</p>);
 }
 
 function ExecutionAttention({
@@ -309,9 +381,7 @@ function ExecutionAttention({
             {onResolve ? "查看并处理" : "查看"} {approvals.length} 项待审批
           </summary>
           <div className="mt-1.5 grid max-h-52 gap-1.5 overflow-auto">
-            {approvals.map(approval => onResolve ? <ApprovalCard key={approval.approvalId}
-              item={{ kind: "approval", approval }} pending busy={approvalBusy?.[approval.approvalId]} onResolve={onResolve} />
-              : <p className="m-0 whitespace-pre-wrap text-xs text-fg" key={approval.approvalId}>{approval.summary}</p>)}
+            <ApprovalList approvals={approvals} approvalBusy={approvalBusy} onResolve={onResolve} />
           </div>
         </details>
       ) : task.status === "waiting_input" ? (

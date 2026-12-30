@@ -21,6 +21,13 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
   const { taskId, nodeMap, workspaceRoot, modelSelection, abortSignal, round,
     groupHandoff } = run;
+  const control = run.edits?.control;
+  function reportFailure(chunk: string) {
+    if (control?.state.scheduledSkips && !control.state.closed && !abortSignal?.aborted && !node.requestedUserInput) {
+      node.autoSkipped = true;
+    }
+    emitNodeStatus(host, taskId, node, chunk);
+  }
   node.status = "running";
   node.toolLedger = [];
   try {
@@ -46,7 +53,6 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       : undefined;
     node.canWriteWorkspace = controls.canWriteWorkspace;
     const execute: NonNullable<DagEngineHooks["runAgentLoop"]> = host.hooks.runAgentLoop ?? (input => executeAgentLoop(input, host.services.models));
-    const control = run.edits?.control;
     // All attempts share the original ceiling, including plugin hooks and verification retries.
     const runAttempt = (prompt: string, history?: typeof structuredHistory) => execute({
       taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt,
@@ -98,11 +104,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       node.status = "failed";
       node.output = fullOutput;
       node.error = describeNodeOutputProblem(assessment.problem ?? "empty");
-      emitNodeStatus(host,
-        taskId,
-        node,
-        `\n❌ [节点未完成 ${node.id}] ${describeNodeOutputProblem(assessment.problem ?? "empty")}；本轮不作成功处理。\n`
-      );
+      reportFailure(`\n❌ [节点未完成 ${node.id}] ${describeNodeOutputProblem(assessment.problem ?? "empty")}；本轮不作成功处理。\n`);
       return;
     }
 
@@ -155,10 +157,10 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         node.status = "failed";
         node.output = fullOutput;
         node.error = verdict.reason;
-        emitNodeStatus(host, taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}。\n`);
+        reportFailure(`\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}。\n`);
         // Only observed check failures, not unsupported/stale prose or absent
         // results, can trigger a fix and re-verification.
-        if (verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) {
+        if (!node.autoSkipped && verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) {
           spawnAutoFixLoop(host, taskId, node, finalText, nodeMap, run.edits);
         }
         return;
@@ -173,7 +175,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         node.status = "failed";
         node.output = fullOutput;
         node.error = abortSignal?.aborted ? "任务已取消" : "仍有未成功完成的下发任务";
-        emitNodeStatus(host, taskId, node, `\n⚠️ [节点未结算 ${node.id}] ${node.error}。\n`);
+        reportFailure(`\n⚠️ [节点未结算 ${node.id}] ${node.error}。\n`);
         return;
       }
     }
@@ -187,22 +189,17 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     if (err instanceof ModelConnectionError) node.connectionError = err;
     if (abortSignal?.aborted) {
       // 用户取消：不触发自动修复闭环
-      emitNodeStatus(host, taskId, node, `\n⏹ [节点已取消 ${node.id}] 任务被用户终止\n`);
+      reportFailure(`\n⏹ [节点已取消 ${node.id}] 任务被用户终止\n`);
       return;
     }
     const detail = String(err);
     if (isTransientModelLinkError(detail)) {
-      const retryHint = run.edits?.control && !run.edits.control.state.closed
-        ? "请检查连接，然后在执行视图中查看重试选项。"
-        : "请检查连接，恢复后再继续。";
-      // 网络/上游波动不是本任务的代码问题：明确告知用户可以直接续跑，避免误以为任务坏了
-      emitNodeStatus(host,
-        taskId,
-        node,
-        `\n⚠️ [模型通道连接中断 ${node.id}] ${detail}\n${retryHint}\n`
-      );
+      const retryHint = !control || control.state.closed ? "请检查连接，恢复后再继续。" :
+        control.state.scheduledSkips ? "已跳过这一步，其他可执行步骤会继续。" :
+        "请检查连接，然后在执行视图中查看重试选项。";
+      reportFailure(`\n⚠️ [模型通道连接中断 ${node.id}] ${detail}\n${retryHint}\n`);
     } else {
-      emitNodeStatus(host, taskId, node, `\n❌ [节点执行异常 ${node.id}] ${detail}\n`);
+      reportFailure(`\n❌ [节点执行异常 ${node.id}] ${detail}\n`);
     }
   } finally {
     run.edits?.close(node);

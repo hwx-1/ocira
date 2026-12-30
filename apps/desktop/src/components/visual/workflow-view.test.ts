@@ -7,8 +7,9 @@ import { buildTaskVisualOverview } from "./agent-visual-model";
 import { workflowCommand } from "./workflow-commands";
 import { workflowLayout, NODE_HEIGHT, NODE_WIDTH } from "./workflow-layout";
 import { workflowLog } from "./workflow-log";
-import { nearbySteps, startCondition, workflowView } from "./workflow-view";
+import { nearbySteps, startCondition, stepSummary, workflowView } from "./workflow-view";
 import { WorkflowMini } from "./WorkflowMini";
+import { WorkflowOperations } from "./WorkflowOperations";
 import { executionChoice, executionTask, resolveExecution } from "./execution-activity";
 
 const task: TaskSummary = {
@@ -25,7 +26,7 @@ const plan = {
   }))
 };
 const initial = { version: 0, paused: false, retryable: [] };
-function setup() {
+function setup(project = false) {
   const events: Record<string, unknown>[] = [];
   let detail = emptyDetail(true);
   const emit = (type: string, extra: Record<string, unknown> = {}) => {
@@ -45,12 +46,66 @@ function setup() {
   }
   emit("task.started");
   emit("dag.plan_created", { source: "agent", plan });
-  emit("dag.workflow_ready", { control: initial });
+  emit("dag.workflow_ready", { control: project ? { ...initial, scheduledSkips: [] } : initial });
   update("root", "completed");
   return { emit, read, update, state, events };
 }
 
 describe("desktop workflow projection", () => {
+  it("offers skip only before dispatch and replays marks, undo and actual omission independently", () => {
+    const { emit, update, read, events } = setup(true);
+    update("ui", "running");
+    const render = () => renderToStaticMarkup(createElement(WorkflowMini, {
+      task, detail: read().detail, experts: [], pendingApprovals: [], titleId: "flow", onInspect() {}, onClose() {}
+    }));
+    const mark = (version: number, scheduledSkips: string[]) =>
+      emit("dag.workflow_state", { control: { ...initial, version, scheduledSkips } });
+    const first = read();
+    expect(first.view.skipFor(first.nodes.root)).toBeUndefined();
+    expect(first.view.skipFor(first.nodes.ui)).toBeUndefined();
+    expect(read(1, 2).view.skipFor(first.nodes.api)).toBeUndefined();
+    expect(render()).toContain("跳过 · 确认接口");
+    expect(render()).not.toContain("跳过 · 确定界面结构");
+    expect(workflowCommand(task.id, first.view, { item: first.nodes.api, action: "skip" })).toEqual({
+      method: "task.workflow.control",
+      params: { taskId: task.id, attemptId, round: 1, action: "skip", expectedVersion: 0, expectedRevision: 0, nodeId: "api" }
+    });
+    mark(1, ["api"]);
+    const scheduled = read();
+    expect(scheduled.nodes.api.status).toBe("pending");
+    expect(scheduled.view.actionFor(scheduled.nodes.api)).toBeUndefined();
+    expect(startCondition(scheduled.nodes.api, scheduled.view, scheduled.nodes)).toContain("轮到这一步");
+    expect(render()).toContain("取消跳过 · 确认接口");
+    expect(render()).toContain("将跳过");
+    expect(workflowCommand(task.id, scheduled.view, { item: scheduled.nodes.api, action: "unskip" }).params)
+      .toMatchObject({ action: "unskip", expectedVersion: 1 });
+    mark(2, []);
+    expect(read().view.actionFor(read().nodes.api)).toBe("pending");
+    mark(3, ["api"]);
+    mark(2, []);
+    update("api", "failed", { skipped: true, skippedByUser: true });
+    const result = read();
+    expect(result.view.skipFor(result.nodes.api)).toBeUndefined();
+    expect(stepSummary(result.nodes.api, result.nodes)).toContain("按你的设置跳过");
+    expect(result.log.filter(e => e.who === "你").map(e => e.verb + e.label))
+      .toEqual(["预设跳过「确认接口」", "取消跳过「确认接口」", "预设跳过「确认接口」"]);
+    expect(events.reduce(applyTaskEvent, emptyDetail(true))).toEqual(result.detail);
+  });
+
+  it("retains project failures without asking for intervention or taking focus from running steps", () => {
+    const { update, read } = setup(true);
+    update("ui", "failed", { autoSkipped: true, failure: { summary: "请求超时" } });
+    update("api", "running");
+    const { view, nodes, log } = read();
+    expect(view.focus?.nodeId).toBe("api");
+    expect(view.status).toBe("running");
+    expect(view.skipFor(nodes.ui)).toBeUndefined();
+    expect(view.actionFor(nodes.ui)).toBeUndefined();
+    expect(log).toContainEqual(expect.objectContaining({ verb: "失败", label: "已自动跳过 · 请求超时" }));
+    expect(startCondition(nodes.test, view, nodes)).not.toContain("请先处理");
+    expect(() => workflowCommand(task.id, view, { item: nodes.ui, action: "skip" })).toThrow();
+  });
+
   it("explains only the unfinished prerequisites and respects pauses and history", () => {
     const { read, update, state } = setup();
     const reason = (current = 1) => {
@@ -155,6 +210,29 @@ describe("desktop workflow projection", () => {
     expect(() => workflowCommand(task.id, read(1, 2).view, "pause")).toThrow();
     emit("task.finished", { status: "cancelled" });
     expect(read().view.active).toBeUndefined();
+  });
+
+  it("condenses successful steps with tool results while keeping errors and searchable bookends", () => {
+    const { update, read } = setup();
+    update("ui", "running", { phase: "读取文件 panel.tsx", toolCallId: "read" });
+    update("ui", "running", { toolCallId: "read", toolStatus: "completed" });
+    update("ui", "completed");
+    update("api", "running", { phase: "运行命令 pnpm test", toolCallId: "cmd" });
+    update("api", "running", { toolCallId: "cmd", toolStatus: "completed" });
+    update("api", "failed", { failure: { summary: "缺少测试报告" } });
+    const entries = read().log;
+    const render = (searching: boolean) => renderToStaticMarkup(createElement(WorkflowOperations, {
+      entries, live: true, compact: true, drawer: true, searching, onSelect() {}
+    }));
+    const compact = render(false);
+    expect(compact).toContain("panel.tsx");
+    expect(compact).toContain("pnpm test");
+    expect(compact).toContain("缺少测试报告");
+    expect(compact).toContain("核对需求");
+    expect(compact).not.toContain("确定界面结构");
+    const searchable = render(true);
+    expect(searchable).toContain("开始 确定界面结构");
+    expect(searchable).toContain("完成 确定界面结构");
   });
 
   it("keeps the audit trail on a retry, hides raw model messages and accepts only explicit tool results", () => {

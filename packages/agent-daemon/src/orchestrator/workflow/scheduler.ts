@@ -66,6 +66,13 @@ export async function scheduleNodes(options: ScheduleOptions) {
         // never redispatch a node already reserved in this round.
         const job = Promise.resolve().then(async () => {
           throwIfAborted(abortSignal);
+          // Check at dispatch, not when the user marks a future step. Until
+          // now its dependencies, pause state and any cancellation still apply.
+          if (control?.state.scheduledSkips?.includes(node.id)) {
+            node.skippedByUser = true;
+            block(node, "已按你的设置跳过这一步，未执行。");
+            return node.id;
+          }
           await execute(node);
           if (node.status === "pending") throw new Error("步骤未返回执行状态。");
           return node.id;

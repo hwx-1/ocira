@@ -9,7 +9,7 @@ import { expect, it } from "vitest";
 import { startIsolatedDaemon } from "../testing/isolated-daemon.js";
 
 type Event = { type: string; status?: string; source?: string; attemptId?: string; round?: number;
-  nodeId?: string; skipped?: boolean; control?: WorkflowControlState; retry?: WorkflowRetry; change?: { state: string }; plan?: typeof plan };
+  nodeId?: string; skipped?: boolean; skippedByUser?: boolean; autoSkipped?: boolean; control?: WorkflowControlState; retry?: WorkflowRetry; change?: { state: string }; plan?: typeof plan };
 
 const step = (id: string, title: string, dependsOn: string[] = []) => ({
   id, title, instruction: "只读核对 " + title, dependsOn, expertId: "general-assistant",
@@ -21,7 +21,7 @@ const plan = { goalSummary: "核对图层和样式", nodes: [
 
 // Exercise the real stdio daemon, scheduler, model adapter, SQLite replay and
 // late text-only response. Only the local HTTP model replies are fixtures.
-it.each(["revise", "retry", "finish", "cancel", "bot", "tool", "fallback", "approval", "followUp", "report", "audit"] as const)(
+it.each(["skip", "unskip", "autoSkip", "revise", "retry", "finish", "cancel", "bot", "tool", "fallback", "approval", "followUp", "report", "audit"] as const)(
   "runs a generated desktop workflow end to end: %s", async scenario => {
   const gitEnv = { GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test", GIT_AUTHOR_EMAIL: "test@invalid",
     GIT_COMMITTER_EMAIL: "test@invalid", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull };
@@ -71,7 +71,7 @@ it.each(["revise", "retry", "finish", "cancel", "bot", "tool", "fallback", "appr
       const emit = (delta: object, finish_reason: string | null) =>
         res.write("data: " + JSON.stringify({ id: "s", model, created: 1, object: "chat.completion.chunk",
           choices: [{ index: 0, delta, finish_reason }] }) + "\n\n");
-      const fail = (scenario === "retry" || scenario === "finish") && title === "检查图层" && !text.includes("LAYER_REVISION");
+      const fail = ["autoSkip", "retry", "finish"].includes(scenario) && title === "检查图层" && !text.includes("LAYER_REVISION");
       const read = scenario === "tool" && title === "检查图层" && !text.includes("new.txt");
       if (read) {
         const filePath = text.includes("LAYER_REVISION") ? "new.txt" : "old.txt";
@@ -110,7 +110,8 @@ it.each(["revise", "retry", "finish", "cancel", "bot", "tool", "fallback", "appr
       });
       return daemon.rpc<{ taskId: string }>("bot.task.create", { ...task, botId, projectPath: daemon.workspace });
     };
-    const { taskId } = scenario === "bot" ? await startBot() : await daemon.rpc<{ taskId: string }>("task.start", {
+    const botTask = ["bot", "retry", "finish"].includes(scenario);
+    const { taskId } = botTask ? await startBot() : await daemon.rpc<{ taskId: string }>("task.start", {
       ...task, workspace: daemon.workspace, isolation: "local", preferredModelId: model, strict: true,
       requirePlanApproval: scenario === "approval"
     });
@@ -141,23 +142,64 @@ it.each(["revise", "retry", "finish", "cancel", "bot", "tool", "fallback", "appr
       expect(graph?.source).toBe("agent");
       expect(graph?.plan?.nodes.at(-1)?.isVerificationStep).toBe(scenario === "audit");
       for (const finish of held.values()) finish();
-      if (scenario === "audit") {
-        await expect.poll(async () => (await replay()).filter(e => e.control).at(-1)?.control?.retryable, { timeout: 10_000 })
-          .toEqual(["merge"]);
-        await daemon.rpc("task.cancel", { taskId });
-      }
-      await expect.poll(terminal, { timeout: 10_000 }).toBe(scenario === "report" ? "completed" : "cancelled");
+      await expect.poll(terminal, { timeout: 10_000 }).toBe(scenario === "report" ? "completed" : "failed");
+      expect((await replay()).flatMap(e => e.control?.retryable ?? [])).toEqual([]);
       expect(advertisedTools).toEqual([]);
       return;
     }
-    const expectedPlan = scenario === "bot" ? { ...plan, nodes: plan.nodes.map(node => ({ ...node, expertId })) } : plan;
+    const expectedPlan = botTask ? { ...plan, nodes: plan.nodes.map(node => ({ ...node, expertId })) } : plan;
     expect(events.find(e => e.type === "dag.plan_created")).toMatchObject({ source: "agent", plan: expectedPlan });
     const attemptId = events.find(e => e.type === "dag.workflow_ready")?.attemptId;
     expect(attemptId).toBeTruthy();
     const identity = { taskId, attemptId, round: 1 };
     const control = (action: string, expectedVersion: number, patch = {}) =>
       daemon.rpc<WorkflowControlState>("task.workflow.control", { ...identity, action, expectedVersion, ...patch });
-    expect(events.find(e => e.type === "dag.workflow_ready")?.control).toEqual({ paused: false, version: 0, retryable: [] });
+    expect(events.find(e => e.type === "dag.workflow_ready")?.control).toEqual({
+      paused: false, version: 0, retryable: [], ...(!botTask && { scheduledSkips: [] })
+    });
+    if (scenario === "skip" || scenario === "unskip") {
+      const target = { nodeId: "merge", expectedRevision: 0 };
+      await expect(control("skip", 0, { ...target, nodeId: "layers" })).rejects.toThrow();
+      await expect(control("skip", 0, { ...target, expectedRevision: 1 })).rejects.toThrow();
+      expect(await control("skip", 0, target)).toMatchObject({ version: 1, scheduledSkips: ["merge"] });
+      await expect(control("skip", 1, target)).rejects.toThrow();
+      await expect(control("unskip", 0, target)).rejects.toThrow();
+      expect((await replay()).some(e => e.nodeId === "merge")).toBe(false);
+      if (scenario === "unskip") {
+        expect(await control("unskip", 1, target)).toMatchObject({ version: 2, scheduledSkips: [] });
+      }
+      for (const finish of held.values()) finish();
+      await expect.poll(terminal, { timeout: 6_000 }).toBe("completed");
+      const trace = await replay();
+      const merge = trace.filter(e => e.nodeId === "merge");
+      if (scenario === "skip") {
+        expect(merge).toEqual([expect.objectContaining({ skipped: true, skippedByUser: true })]);
+        expect(requests).toHaveLength(2);
+        for (const id of ["layers", "styles"]) expect(trace.indexOf(merge[0])).toBeGreaterThan(
+          trace.findIndex(e => e.nodeId === id && e.status === "completed"));
+      } else {
+        expect(merge.at(-1)?.status).toBe("completed");
+        expect(requests).toHaveLength(3);
+      }
+      expect(trace.flatMap(e => e.control?.retryable ?? [])).toEqual([]);
+      return;
+    }
+    if (scenario === "autoSkip") {
+      await daemon.rpc("task.followUp", { taskId, autoWorkflow: true, preferredModelId: model,
+        prompt: "只读核对图层和样式 LAYER_REVISION，然后给出新报告" });
+      for (const finish of held.values()) finish();
+      await expect.poll(terminal, { timeout: 6_000 }).toBe("completed");
+      const trace = await replay();
+      expect(trace.some(e => e.type === "task.round_settled" && e.status === "failed")).toBe(true);
+      expect(trace.filter(e => e.type === "task.follow_up")).toHaveLength(1);
+      expect(trace.some(e => e.nodeId === "layers" && e.status === "failed" && e.autoSkipped && !e.skipped)).toBe(true);
+      expect(trace.some(e => e.nodeId === "merge" && e.skipped && !e.skippedByUser)).toBe(true);
+      expect(trace.some(e => e.nodeId === "styles" && e.status === "completed")).toBe(true);
+      expect(trace.flatMap(e => e.control?.retryable ?? [])).toEqual([]);
+      expect(trace.flatMap(e => e.retry ?? [])).toEqual([]);
+      expect(requests.filter(t => t.includes("【当前子任务目标】检查图层") && !t.includes("LAYER_REVISION"))).toHaveLength(1);
+      return;
+    }
     if (scenario === "followUp") {
       for (const finish of held.values()) finish();
       await expect.poll(terminal, { timeout: 10_000 }).toBe("completed");

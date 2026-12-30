@@ -20,9 +20,14 @@ export function createDraft(item: VisualNodeItem, view: WorkflowView): StepDraft
 }
 
 export function FailureNote({ item }: { item: VisualNodeItem }) {
+  if (item.node.skippedByUser) return <section className="oc-flow-note">
+    <strong><Info size={16} />已按你的设置跳过</strong>
+    <p>这一步没有执行。</p>
+  </section>;
   const reason = item.node.failureSummary || "未收到具体原因，请查看本步骤的操作记录。";
   return <section className="oc-flow-note" data-tone="failed">
-    <strong><CircleAlert size={16} />{item.node.skipped ? "前置步骤没有完成" : item.title + "未完成"}</strong>
+    <strong><CircleAlert size={16} />{item.node.skipped ? "前置步骤没有完成" :
+      item.node.autoSkipped ? "执行失败，已自动跳过" : item.title + "未完成"}</strong>
     <p>{reason}</p>
   </section>;
 }

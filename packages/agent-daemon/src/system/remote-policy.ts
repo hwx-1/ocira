@@ -193,6 +193,7 @@ export class RemotePolicy {
       return "限制项目范围后不开放整机操控";
     }
     if (method === "approval.resolve") {
+      if (p.scope === "conversation") return "仅可在本机桌面端为当前对话设置始终允许";
       const approval = daemonDb.getApproval(String(p.approvalId ?? ""));
       if (approval && daemonDb.getTask(approval.taskId)?.groupId && !this.groups.grants.decide) return "桌面端未开放群聊决策";
       return approval && this.approval(approval.taskId) ? null : "审批不存在、已失效或不在远程开放范围";

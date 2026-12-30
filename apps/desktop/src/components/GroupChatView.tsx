@@ -13,6 +13,7 @@ import { daemonRpc } from "../lib/daemon-rpc";
 import { groupPrediction } from "../lib/prompt-prediction";
 import { groupAnswer, groupPlanDisplay } from "../lib/group-presentation";
 import { DecisionCard } from "./visual/DecisionCard";
+import { isDockApproval } from "../lib/decision-queue";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -74,7 +75,9 @@ import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
 import { GroupSoulDialog } from "./group/GroupSoulDialog";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { runningThreadMembers, deriveTeamProgress } from "../lib/group-team-progress";
+import { filterThreadBoardTasks, filterThreadStatuses, filterThreadWorkers, scopeGroupVisualWork } from "../lib/group-work";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
+import { useFileReviewScope, type SetFileReviewScope } from "../hooks/useFileReviewScope";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupTextMessage, type MessageActions } from "./group/GroupTextMessage";
 import { GroupDispatchTargetBar } from "./group/GroupDispatchTargetBar";
@@ -203,6 +206,7 @@ interface GroupChatViewProps {
   toolbar?: React.ReactNode;
   onGroupNameChange?: (name: string) => void;
   onProjectPathChange?: (path: string | null) => void;
+  onFileReviewScope?: SetFileReviewScope;
   permissions?: ConversationPermissions;
 }
 
@@ -291,7 +295,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, onAddProject, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, permissions: permissionsFor }: GroupChatViewProps) {
+export function GroupChatView({ collab, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, onAddProject, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, onFileReviewScope, permissions: permissionsFor }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -453,11 +457,6 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     () => (activeId ? collab.workers.filter((w) => w.groupId === activeId) : []),
     [collab.workers, activeId]
   );
-  const permissions = permissionsFor?.(active ? { kind: "group", id: active.id } : null, [
-    ...statuses.flatMap(row => row.taskId ? [row.taskId] : []),
-    ...groupWorkers.flatMap(worker => worker.taskId ? [worker.taskId] : []),
-    ...messages.flatMap(message => message.kind === "approval" && message.taskId ? [message.taskId] : [])
-  ]);
   const groupWorkersById = useMemo(() => new Map(groupWorkers.map((worker) => [worker.id, worker])), [groupWorkers]);
   const botOf = useMemo(() => new Map(collab.bots.map((b) => [b.id, b])), [collab.bots]);
   const groupChanges = useGroupChanges({
@@ -466,7 +465,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     bots: botOf,
     enabled: !disabled && mode === "chat"
   });
-  const pendingApprovalIds = useMemo(() => new Set(approvals.map((a) => a.approvalId)), [approvals]);
+  const approvalsById = useMemo(() => new Map(approvals.map(a => [a.approvalId, a])), [approvals]);
   const pendingApprovalTaskIds = useMemo(() => new Set(approvals.map((a) => a.taskId)), [approvals]);
 
   const activeBots = useMemo(
@@ -475,15 +474,51 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   );
   const coordinator = activeBots.find(bot => bot.id === active?.coordinatorBotId);
   const threadBoardTasks = useMemo(
-    () => boardTasks.filter(t => !t.planThreadId || t.planThreadId === resolvedThreadId),
-    [boardTasks, resolvedThreadId]
+    () => (activeId ? filterThreadBoardTasks(boardTasks, activeId, resolvedThreadId) : []),
+    [boardTasks, activeId, resolvedThreadId]
   );
+  const threadWorkers = useMemo(
+    () => (activeId ? filterThreadWorkers(groupWorkers, activeId, resolvedThreadId) : []),
+    [groupWorkers, activeId, resolvedThreadId]
+  );
+  const threadStatuses = useMemo(
+    () => (activeId ? filterThreadStatuses(statuses, groupWorkers, activeId, resolvedThreadId) : []),
+    [statuses, groupWorkers, activeId, resolvedThreadId]
+  );
+  // A Bot may already have picked up a different task. Match both IDs against the live
+  // request before using a message as an extra source for the decision above the composer.
+  const threadRequests = useMemo(() => messages.flatMap(message => {
+    if (message.kind !== "approval" || !message.taskId) return [];
+    const request = approvalsById.get(String(message.meta?.approvalId ?? ""));
+    if (request?.taskId !== message.taskId) return [];
+    return [{ request, label: message.botId ? botOf.get(message.botId)?.name : undefined }];
+  }), [messages, approvalsById, botOf]);
+  const threadTaskIds = useMemo(() => [
+    ...threadStatuses.flatMap(row => row.taskId ? [row.taskId] : []),
+    ...threadWorkers.flatMap(worker => worker.taskId ? [worker.taskId] : []),
+    ...threadRequests.map(({ request }) => request.taskId)
+  ], [threadStatuses, threadWorkers, threadRequests]);
+  useFileReviewScope(onFileReviewScope, active ? groupDraftKey : null, threadTaskIds);
+  const permissions = permissionsFor?.(active ? { kind: "group", id: active.id } : null, threadTaskIds);
   const savedPlan = useStore(collab.streams, state => resolvedThreadId ? state.plans[resolvedThreadId] : undefined);
   const currentPlan = savedPlan?.groupId === activeId ? savedPlan : undefined;
   const planId = threadBoardTasks.reduce((id, t) => Math.max(id, t.planSourceId ?? 0), currentPlan?.sourceId ?? 0);
   const continuation = currentPlan?.sourceId === planId ? currentPlan.continuation : undefined;
   const decisionNeeded = continuation === "decide";
   const plan = planId ? threadBoardTasks.filter(t => t.planSourceId === planId) : [];
+  const visualWork = useMemo(
+    () => (activeId ? scopeGroupVisualWork({
+      groupId: activeId,
+      threadId: resolvedThreadId,
+      boardTasks: threadBoardTasks,
+      statuses: threadStatuses,
+      workers: threadWorkers,
+      messages,
+      currentPlanId: planId || undefined,
+      approvalTaskIds: pendingApprovalTaskIds
+    }) : { boardTasks: [], statuses: [], workers: [], messages: [] }),
+    [activeId, resolvedThreadId, threadBoardTasks, threadStatuses, threadWorkers, messages, planId, pendingApprovalTaskIds]
+  );
   const { state: planState, blocked: reviewBlocked, hiddenNotices } = useMemo(
     () => groupPlanDisplay(messages, planId, coordinator?.id, currentPlan), [messages, planId, coordinator?.id, currentPlan]
   );
@@ -507,8 +542,8 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   }, [dispatchMembers]);
 
   const teamRows = useMemo(
-    () => deriveTeamProgress(activeBots, statuses, groupWorkers, streamingList, groupTaskStreams),
-    [activeBots, statuses, groupWorkers, streamingList, groupTaskStreams]
+    () => deriveTeamProgress(activeBots, visualWork.statuses, visualWork.workers, streamingList, groupTaskStreams),
+    [activeBots, visualWork.statuses, visualWork.workers, streamingList, groupTaskStreams]
   );
   const focusedBot = activeBots.find((bot) => bot.id === inspectedBot?.botId);
   const workspaceVisible = Boolean(focusedBot && active && mode === "chat");
@@ -1170,7 +1205,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
           <GroupPlanCard
             key={m.id}
             message={m}
-            boardTasks={boardTasks}
+            boardTasks={threadBoardTasks}
             bots={botOf}
             planState={msgPlanState || undefined}
             onOpenBoard={() => setGroupView("board")}
@@ -1309,9 +1344,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
 
     // approval 块
     const approvalId = String(m.meta?.approvalId ?? "");
-    const pending = pendingApprovalIds.has(approvalId);
     const busy = approvalBusy[approvalId];
-    const approval = approvals.find(a => a.approvalId === approvalId && a.taskId === m.taskId);
+    const request = approvalsById.get(approvalId);
+    const approval = request?.taskId === m.taskId ? request : undefined;
+    if (approval && isDockApproval(approval)) return null;
     const actionType = approval?.actionType ?? String(m.meta?.actionType ?? "");
     if (actionType.startsWith("computer.")) return (
       <div key={m.id} className="my-1.5 w-full rounded-xl bg-subtle/50 p-3 text-xs text-fg-muted">
@@ -1319,7 +1355,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
         {approval ? <ComputerApproval key={approvalId} item={approval} /> : formatActionLabel(actionType) + " · 无待处理请求"}
       </div>
     );
-    if (!pending) {
+    if (!approval) {
       const compactSummary = m.content.replace(/\s+/g, " ").trim();
       const commandPreview = typeof m.meta?.command === "string" ? m.meta.command.replace(/\s+/g, " ").trim() : "";
       return (
@@ -1392,8 +1428,8 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   };
 
   const activityRail = active && mode === "chat" && groupView === "messages" ? (
-    <GroupActivityRail key={active.id} rows={teamRows}
-      coordinatorId={coordinator?.id} projectPath={active.projectPath} tasks={boardTasks} plan={plan} reviewBlocked={reviewBlocked} decisionNeeded={decisionNeeded}
+    <GroupActivityRail key={`${active.id}:${resolvedThreadId ?? ""}`} rows={teamRows}
+      coordinatorId={coordinator?.id} projectPath={active.projectPath} tasks={threadBoardTasks} plan={plan} reviewBlocked={reviewBlocked} decisionNeeded={decisionNeeded}
       messages={messages} changes={groupChanges.activeSummary} onInspect={openMember}
       onMembers={() => setMembersOpen(true)} onBoard={() => changeView("board")}
       onChanges={() => changeView("changes")} onDecision={openDecision} decisionLabel={pendingGate ? pendingGate.question : undefined}
@@ -1662,7 +1698,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       {openDecision && <button type="button" className="gc-decision-link" onClick={openDecision}>
                         <FileText size={14} />{pendingGate ? pendingGate.question : "查看待选方案"}
                       </button>}
-                      <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id} onOpen={openMember} />
+                      <GroupTeamOverview key={`${active.id}:${resolvedThreadId ?? ""}`} rows={teamRows} selectedBotId={focusedBot?.id} onOpen={openMember} />
                     </div>
                   )}
               {/* 消息流 / 协作可视化视图 / 任务板 / 集中变更文件 */}
@@ -1679,7 +1715,9 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                 />
               ) : groupView === "visual" ? (
                 <GroupVisualBoard
-                  key={active.id}
+                  key={`${active.id}:${resolvedThreadId ?? ""}`}
+                  threadId={resolvedThreadId}
+                  currentPlanId={planId || undefined}
                   streams={groupTaskStreams}
                   approvalTaskIds={pendingApprovalTaskIds}
                   focusBotId={workFocus?.groupId === active.id ? workFocus.botId : undefined}
@@ -1689,10 +1727,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                   }}
                   group={active}
                   bots={collab.bots}
-                  statuses={statuses}
-                  workers={collab.workers}
+                  statuses={threadStatuses}
+                  workers={threadWorkers}
                   messages={messages}
-                  boardTasks={boardTasks}
+                  boardTasks={threadBoardTasks}
                   discussions={streamingList}
                   openWorkerId={collab.openWorkerId}
                   onOpenWorker={(workerId) => {
@@ -1706,14 +1744,14 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                 <GroupBoardPanel
                   streams={groupTaskStreams}
                   approvalTaskIds={pendingApprovalTaskIds}
-                  statuses={statuses}
+                  statuses={threadStatuses}
                   focusBoardId={workFocus?.groupId === active.id ? workFocus.boardId : undefined}
                   onOpenMember={botId => {
                     setWorkFocus({ groupId: active.id, botId });
                     setGroupView("visual");
                   }}
                   key={active.id}
-                  tasks={boardTasks}
+                  tasks={threadBoardTasks}
                   bots={activeBots}
                   disabled={disabled}
                   onCreate={async (tasks) => {
@@ -1806,10 +1844,10 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                     </div>
                   )}
                   </GroupTimeline>
-                  <ComputerUseMiniWindow key={active.id} tasks={[
-                    ...statuses.flatMap(row => row.taskId ?
+                  <ComputerUseMiniWindow key={`${active.id}:${resolvedThreadId ?? ""}`} tasks={[
+                    ...threadStatuses.flatMap(row => row.taskId ?
                       [{ id: row.taskId, status: row.status, label: botOf.get(row.botId)?.name }] : []),
-                    ...groupWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released" ?
+                    ...threadWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released" ?
                       [{ id: worker.taskId, status: worker.state, label: botOf.get(worker.botId)?.name }] : [])
                   ]} />
                 </div>
@@ -1856,10 +1894,12 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       onDismiss={() => setDismissedPlanMsgId(pendingPlanOptions.messageId)}
                     />
                   )}
-                  <DecisionCard key={active.id} tasks={[
-                    ...statuses.flatMap(row => row.taskId
+                  <DecisionCard key={`${active.id}:${resolvedThreadId ?? ""}`} tasks={[
+                    ...threadRequests.flatMap(({ request, label }) => isDockApproval(request)
+                      ? [{ id: request.taskId, status: "waiting_approval", label, round: request.payload.round }] : []),
+                    ...threadStatuses.flatMap(row => row.taskId
                       ? [{ id: row.taskId, status: row.status, label: botOf.get(row.botId)?.name }] : []),
-                    ...groupWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released"
+                    ...threadWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released"
                       ? [{ id: worker.taskId, status: worker.state, label: botOf.get(worker.botId)?.name, round: worker.round }] : [])
                   ]} />
                 </div>
@@ -1975,7 +2015,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                     fieldRef={textareaRef}
                     prediction={!reviewBlocked && !sending && !stoppingPlan && prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
                       !skillTrigger && !turnSkillIds.length && !streamingList.length && !runningBots.length &&
-                      !statuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
+                      !threadStatuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
                         ? groupPrediction(active.id, messages.at(-1)) : null}
                     onAccept={(prompt) => { setText(prompt); setCursorPos(prompt.length); }}
                     rows={2}
@@ -2079,6 +2119,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
                       } else setTargetsOpen(true);
                     }}
                     permissions={permissions && <ExecutionPermissions {...permissions}
+                      conversation={resolvedThreadId ? { kind: "groupThread", id: resolvedThreadId } : undefined}
                       disabled={permissions.disabled || sending || stoppingPlan} roots={activeProjectPaths} followUp={false} />}
                   />
                 </div>

@@ -35,6 +35,7 @@ describe("verification requires observed evidence", () => {
     expect(assessVerification("[VERIFY_FAILED]", "测试", [cmd("pnpm test", 127)])).toMatchObject({ passed: false, recoverableFailure: false });
     expect(assessVerification("[VERIFY_FAILED]", "测试", [cmd("pnpm test", 1)])).toMatchObject({ passed: false, recoverableFailure: true });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test", 1), cmd("pnpm test", 0)])).toEqual({ passed: true, evidence: "command" });
+    expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pytest", 127), cmd("python3 -m pytest", 0)])).toEqual({ passed: true, evidence: "command" });
   });
   it("requires actual reads for explicitly static review; handles a tracked completed background job", () => {
     const read = classifyToolReceipt("fs_readFile", "src/x.ts", { content: "source" });

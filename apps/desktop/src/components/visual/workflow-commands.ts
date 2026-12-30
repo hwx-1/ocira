@@ -10,7 +10,8 @@ export type WorkflowCommand =
   | { method: "task.workflow.control"; params: WorkflowControlParams };
 
 type Control = "pause" | "resume" | "finish";
-type Operation = Control | { item: VisualNodeItem; instruction?: string };
+type Operation = Control | { item: VisualNodeItem; instruction?: string }
+  | { item: VisualNodeItem; action: "skip" | "unskip" };
 
 export function workflowCommand(taskId: string, view: WorkflowView, operation: Operation): WorkflowCommand {
   const { active, control } = view;
@@ -20,9 +21,14 @@ export function workflowCommand(taskId: string, view: WorkflowView, operation: O
     if (!control) throw new Error("本轮不支持此操作。");
     return { method: "task.workflow.control", params: { ...identity, expectedVersion: control.version, action: operation } };
   }
-  const { item, instruction } = operation;
+  const { item } = operation;
   const action = view.actionFor(item);
   const target = { ...identity, nodeId: item.nodeId, expectedRevision: item.node.revision?.revision ?? 0 };
+  if ("action" in operation) {
+    if (!control || view.skipFor(item) !== operation.action) throw new Error("这一步的状态已变化，请查看最新进度。");
+    return { method: "task.workflow.control", params: { ...target, expectedVersion: control.version, action: operation.action } };
+  }
+  const { instruction } = operation;
   if (action === "retry" && control) return {
     method: "task.workflow.control",
     params: { ...target, expectedVersion: control.version, action: "retry", ...(instruction && { instruction }) }

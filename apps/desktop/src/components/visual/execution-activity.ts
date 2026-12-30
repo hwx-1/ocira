@@ -34,6 +34,7 @@ type Choice = {
   active: boolean;
   liveId?: string;
   mode: "board" | "activity" | "closed";
+  minimized?: boolean;
   focus?: ExecutionFocus;
 };
 
@@ -105,10 +106,10 @@ export function useExecutionActivity(scope: string | null, tasks: readonly Activ
         nodeId ? { nodeId, target, nonce: ++nonce.current } : undefined));
   };
   const minimize = () => {
-    if (scope && current) setChoice(executionChoice(scope, current, live, "activity"));
+    if (scope && current) setChoice({ ...executionChoice(scope, current, live, "activity"), minimized: true });
   };
   const toggle = (id: string) => mode === "board" && id === current?.id ? close() : inspect(id);
-  return { current, mode, focus, close, inspect, minimize, toggle };
+  return { current, mode, focus, close, inspect, minimize, toggle, minimized: manual?.minimized };
 }
 
 export type ActivityRow = {

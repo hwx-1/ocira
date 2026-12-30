@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
-import type { TaskInput } from "@myagent/protocol-sdk";
-import { assessOutcome } from "../assess-outcome.js";
+import { DEFAULT_GENERAL_EXPERT_ID, type TaskCheckReceipt, type TaskInput } from "@myagent/protocol-sdk";
+import { assessOutcome, describeCheckReason, isRecoverableCheckInLoop } from "../assess-outcome.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
 import { nodeFailure, unresolvedNodes } from "../dag-failure.js";
 import { composeFinalAnswer } from "../final-answer.js";
@@ -45,15 +45,61 @@ type Outcome =
   | { status: "waiting_input"; input: TaskInput }
   | { status: "failed"; error: Error; origin?: RuntimeDagNode };
 
+function buildCheckRecoveryNode(
+  run: PreparedWorkflow,
+  nodes: readonly RuntimeDagNode[],
+  problems: readonly TaskCheckReceipt[]
+): RuntimeDagNode {
+  const issues = problems.map(describeCheckReason).join("；");
+  const hints: string[] = [];
+  if (problems.some(c => c.status === "pending")) {
+    const jobIds = problems.map(c => c.jobId).filter(Boolean).join("、");
+    hints.push(`对仍在运行的后台检查${jobIds ? `（${jobIds}）` : ""}，先调用 job.status / job.output 确认执行结束与退出码。`);
+  }
+  if (problems.some(c => c.status === "stale")) {
+    hints.push("此前检查通过后工作区文件又有变更，请在当前最终文件版本上重新运行验证命令确认通过。");
+  }
+  if (problems.some(c => c.status === "failed")) {
+    hints.push("存在失败的验证命令，请定位根因、修复代码并重新运行对应检查直到通过。");
+  }
+  if (problems.some(c => c.status === "blocked")) {
+    hints.push("部分检查命令执行受阻（如超时或命令不可用），请调整为当前环境可执行的验证命令、适当增大 timeoutSec 或缩小测试范围重新核验；若确属环境限制无法执行，请在结论中明确说明未验证范围。");
+  }
+  const prior = nodes.map(node => node.deliverable?.trim() || node.output?.trim() || "").filter(Boolean).join("\n\n").slice(-6000);
+  return {
+    id: run.nid("check_reverify"),
+    title: "闭环复核检查结果",
+    expertId: run.forcedExpertId ?? nodes.at(-1)?.expertId ?? DEFAULT_GENERAL_EXPERT_ID,
+    ...(run.hasDeclarations ? { writePaths: [] } : {}),
+    instruction: [
+      `原始任务：${run.userPrompt}`,
+      prior ? `本轮已完成内容摘录：\n${prior}` : "",
+      `【闭环自检】宿主在提交前核对检查台账发现以下待处理项：${issues}。`,
+      hints.join("\n"),
+      "完成后请给出一份简洁完整的最终回复，说明本轮改动与最终验证结果；不要虚报未通过的检查。"
+    ].filter(Boolean).join("\n\n"),
+    dependsOn: [],
+    isVerificationStep: false,
+    status: "pending",
+    retryCount: 0
+  };
+}
+
 /** Resolve the latest graph, including any repair, re-verification and delivery retry.
  * No final answer is visible until a single outcome has been selected. */
 async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
   retryDelivery: (node: RuntimeDagNode) => Promise<void>): Promise<Outcome> {
   const { nodeMap, round, taskId, abortSignal } = run;
   let retried = false;
+  let checkRetried = false;
   for (;;) {
     throwIfAborted(abortSignal);
-    const failed = unresolvedNodes(nodeMap);
+    const nodes = [...nodeMap.values()];
+    // An intentionally omitted step supplies no evidence. Other completed work
+    // can stand on its own, but missing verification and blocked dependents cannot.
+    const hasResult = nodes.some(n => n.status === "completed" && !n.requestedUserInput);
+    const failed = unresolvedNodes(nodeMap).filter(n =>
+      !hasResult || !n.skippedByUser || n.isVerificationStep || n.recoveryStage);
     if (failed.length) {
       const origin = failed.find(n => !n.skipped) ?? failed[0];
       const cause = origin.error ? "。原因：" + origin.error.slice(0, 500) : "";
@@ -62,7 +108,6 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
       return { status: "failed", origin,
         error: connection ?? new Error(`本轮存在未完成节点（${failed.length} 个）：${names}${cause}`) };
     }
-    const nodes = [...nodeMap.values()];
     const sections = nodes.flatMap(node => node.inputSections ?? []);
     if (sections.length) {
       const question = assessOutcome({ status: "waiting_input", round, input: { requestId: randomUUID(), round, sections } });
@@ -71,8 +116,34 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
     }
     const decision = await checkDelivery(run, nodes, retried);
     throwIfAborted(abortSignal);
-    if (decision.action === "accept") return { status: "completed" };
     if (decision.action === "reject") return { status: "failed", error: new Error(decision.reason) };
+    if (decision.action === "accept") {
+      if (
+        !checkRetried &&
+        host.hooks.verifyWorkspaceChecks &&
+        !run.edits?.hasChanges &&
+        !run.turn.policy.limits.noTerminal &&
+        Boolean(run.allSystemTools["pty.execCommand"])
+      ) {
+        const checks = await host.hooks.verifyWorkspaceChecks(taskId, abortSignal);
+        throwIfAborted(abortSignal);
+        const contract = host.hooks.getRunContract?.(taskId);
+        const canEditInRecovery = !run.hasDeclarations && !run.turn.policy.limits.noWrite && contract?.kind !== "integration";
+        const actionable = (checks ?? []).filter(check =>
+          isRecoverableCheckInLoop(check) && (check.status !== "failed" || canEditInRecovery)
+        );
+        if (actionable.length > 0) {
+          checkRetried = true;
+          const retry = buildCheckRecoveryNode(run, nodes, actionable);
+          nodeMap.set(retry.id, retry);
+          emitNodeStatus(host, taskId, retry, `\n↪ [闭环自检] ${actionable.map(describeCheckReason).join("；")}，正在本轮内自动复核…\n`);
+          await retryDelivery(retry);
+          throwIfAborted(abortSignal);
+          continue;
+        }
+      }
+      return { status: "completed" };
+    }
     const retry = decision.node;
     retried = true;
     nodeMap.set(retry.id, retry);

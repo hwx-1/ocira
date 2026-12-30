@@ -36,7 +36,7 @@ type CommandApprovalRequester = (params: {
   riskLevel: "medium" | "high";
   actionType: "pty.execCommand";
   summary: string;
-  payload: { command: string };
+  payload: { command: string; rootPath: string };
 }, signal?: AbortSignal, shellConfined?: boolean, guardianTerminal?: boolean) => Promise<ApprovalDecision>;
 
 export { buildChildEnv } from "./terminal-launch.js";
@@ -137,7 +137,7 @@ export class PtySandboxRunner {
           riskLevel: "high",
           actionType: "pty.execCommand",
           summary: `${background ? "后台执行" : "执行"}终端命令: ${command} (${reason})`,
-          payload: { command }
+          payload: { command, rootPath: roots.primary.real }
         }, taskSignal, confined, guardianTerminal);
         if (!decision.approved) {
           return {
@@ -159,7 +159,7 @@ export class PtySandboxRunner {
             settings.approval.policy !== live.approval.policy ||
             settings.approval.reviewer !== live.approval.reviewer ||
             !isDeepStrictEqual(settings.approval.allowedCommandPrefixes, live.approval.allowedCommandPrefixes);
-          if (changed) {
+          if (changed || (decision.conversationGrantCurrent && !decision.conversationGrantCurrent())) {
             throw new Error(TERMINAL_POLICY_CHANGED);
           }
           if (decision.reviewedConfinedTerminal && (!guardianTerminal || !guardianEligible(live, command, workspaceRoot, extraRoots))) {

@@ -1,4 +1,6 @@
 .oc-execution-activity {
+  position: absolute;
+  z-index: 30;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -6,128 +8,137 @@
   overflow: hidden;
   color: var(--flow-ink);
   background: var(--flow-paper);
-  animation: oc-activity-in .18s ease-out;
+  animation: oc-activity-pop .16s ease-out;
 }
-/* 完整执行视图（看板）是脱离文档流的悬浮浮窗：四周留出边距，
- * 主内容在浮窗下面保持可见；层级高于主内容（<=60）、低于通知（85）与模态（100+）。 */
+/* Center on the conversation column, not the app viewport. Leave the rest of the thread interactive. */
 .oc-execution-activity[data-display=board] {
-  position: fixed;
-  inset: clamp(10px, 2.6vh, 24px) clamp(10px, 2.6vw, 28px);
+  inset: 12px 0 auto;
   margin-inline: auto;
-  max-width: 1560px;
-  z-index: 80;
+  width: min(90%, 1440px);
+  height: clamp(244px, calc(36.52vh / var(--ui-zoom, 1)), 420px);
+  /* Spend the 12px margins before shrinking a short graph. Never cross the approval header. */
+  max-height: min(100%, max(158px, 100% - 24px));
+  container: execution-window / size;
   isolation: isolate;
   outline: none;
-  border: 1px solid var(--flow-border);
-  border-radius: 22px;
-  background: color-mix(in srgb, var(--flow-paper) 96%, transparent);
-  backdrop-filter: blur(18px) saturate(1.2);
-  -webkit-backdrop-filter: blur(18px) saturate(1.2);
-  box-shadow: 0 28px 70px rgb(15 23 42 / 18%), 0 4px 16px rgb(15 23 42 / 8%);
-  animation: oc-activity-pop .2s ease-out;
-  transition: box-shadow .18s ease;
+  border-radius: 18px;
+  box-shadow: 0 14px 48px rgb(15 23 42 / 13%), 0 2px 10px rgb(15 23 42 / 7%);
 }
-.oc-execution-activity[data-display=board][data-dragging=true] {
-  box-shadow: 0 34px 86px rgb(15 23 42 / 24%), 0 6px 20px rgb(15 23 42 / 12%);
-}
-/* 窄/矮视口退化为几乎贴边但仍悬浮的浮窗。 */
-.oc-flow-titlebar {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(160px, 1fr) minmax(0, auto) minmax(160px, 1fr);
-  flex: none;
-  height: 54px;
-  padding-inline: 24px;
-  border-bottom: 1px solid var(--flow-border);
-  color: var(--flow-sec);
+.oc-flow-titlebar, .oc-flow-mini-head {
   user-select: none;
+  -webkit-user-select: none;
   cursor: grab;
   touch-action: none;
 }
-.oc-flow-titlebar > button { cursor: pointer; }
-.oc-flow-titlebar[data-dragging=true], .oc-flow-titlebar[data-dragging=true] > button { cursor: grabbing; }
-.oc-flow-titlebar > div, .oc-flow-titlebar > button {
+.oc-execution-activity[data-dragging] :is(.oc-flow-titlebar, .oc-flow-mini-head) { cursor: grabbing; }
+.oc-execution-activity :is(.oc-flow-titlebar, .oc-flow-mini-head):focus-visible {
+  outline: 2px solid var(--flow-on);
+  outline-offset: -3px;
+}
+.oc-flow-workspace[data-floating=true] .oc-flow-titlebar {
+  min-height: 52px;
+  border: none;
+  padding: 7px 12px;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+.oc-flow-titlebar .oc-flow-tabs { background: none; padding: 0; }
+.oc-flow-titlebar .oc-flow-tabs button[aria-pressed=true] { background: var(--bg-subtle); box-shadow: none; }
+.oc-flow-titlebar .oc-flow-toolbar-actions, .oc-flow-titlebar .oc-flow-window-actions {
   display: flex;
+  gap: 3px;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
+  flex: none;
+  width: auto;
+  margin-left: auto;
+  flex-wrap: nowrap;
 }
-.oc-flow-titlebar > div { gap: 12px; font-size: 14px; overflow: hidden; max-width: 54vw; }
-.oc-flow-titlebar > div > * { pointer-events: none; }
-.oc-flow-titlebar strong, .oc-flow-titlebar span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-weight: 500; }
-.oc-flow-titlebar span { flex: none; max-width: 32%; }
-.oc-flow-titlebar strong { color: var(--flow-ink); }
-.oc-flow-titlebar > button { height: 32px; border-radius: 8px; padding: 0 11px; white-space: nowrap; }
-.oc-flow-titlebar > button:first-child { justify-self: start; margin-left: -8px; position: relative; }
-.oc-flow-titlebar > button:last-child { justify-self: end; background: var(--bg-subtle); padding-inline: 16px; }
-.oc-flow-titlebar > button:hover { background: var(--bg-hover); color: var(--flow-ink); }
-/* 浮窗本身已避让系统标题栏，标题栏内不再为红绿灯额外让位。 */
-:root[data-titlebar-overlay=true] .oc-execution-activity[data-display=board] {
-  top: calc(var(--titlebar-inset) + 8px);
+.oc-flow-titlebar .oc-flow-progress { font-size: 12px; gap: 8px; margin-right: 10px; }
+.oc-flow-titlebar .oc-flow-bars { max-width: 98px; }
+.oc-flow-header-round { flex: none; color: var(--flow-muted); margin: 0 10px; white-space: nowrap; font-size: 12px; }
+.oc-flow-header-round button { font-size: inherit; padding-inline: 6px; }
+.oc-execution-activity .oc-flow-bars i { height: 6px; width: 10px; }
+.oc-execution-activity .oc-flow-progress[data-tone=running] .oc-flow-bars i[data-tone=completed] {
+  background: color-mix(in srgb, var(--flow-on) 68%, var(--flow-paper));
 }
-@media (max-width: 760px), (max-height: 560px) {
-  .oc-execution-activity[data-display=board] {
-    inset: 6px;
-    max-width: none;
-    border-radius: 14px;
+.oc-flow-titlebar .oc-flow-log-trigger { width: auto; padding-inline: 8px; }
+.oc-flow-titlebar .oc-flow-btn { border: none; height: 32px; padding: 0 9px; }
+.oc-flow-titlebar .oc-flow-window-actions { margin-left: 0; }
+.oc-flow-titlebar button { cursor: pointer; }
+.oc-flow-titlebar .oc-flow-approval-toggle {
+  color: var(--amber); background: transparent;
+}
+.oc-flow-titlebar .oc-flow-approval-toggle:hover,
+.oc-flow-titlebar .oc-flow-approval-toggle[aria-expanded=true] { background: var(--bg-hover); }
+.oc-flow-approval-list {
+  position: absolute; inset: 52px 0 0; z-index: 10; overflow: auto;
+  padding: 0 16px 12px; background: var(--flow-paper); cursor: auto;
+}
+.oc-flow-workspace[data-floating=true] .oc-flow-attention [data-execution-summary] { display: none; }
+@container flow-main (width < 1020px) {
+  .oc-flow-titlebar .oc-flow-log-trigger span, .oc-flow-header-round { display: none; }
+  .oc-flow-titlebar .oc-flow-tabs button { padding-inline: 9px; }
+}
+@container flow-main (width < 890px) {
+  .oc-flow-titlebar .oc-flow-bars, .oc-flow-titlebar .oc-flow-count { display: none; }
+  .oc-flow-titlebar .oc-flow-tabs { width: auto; }
+  .oc-flow-titlebar .oc-flow-tabs button, .oc-flow-titlebar .oc-flow-btn {
+    width: 32px; padding: 0; gap: 0; font-size: 0;
   }
-  :root[data-titlebar-overlay=true] .oc-execution-activity[data-display=board] {
-    top: calc(var(--titlebar-inset) + 4px);
-  }
 }
-@media (max-width: 670px) {
-  .oc-flow-titlebar { padding: 0 12px; grid-template-columns: 1fr auto; }
-  .oc-flow-titlebar > div { display: none; }
+@container flow-main (height < 205px) {
+  .oc-flow-workspace[data-floating=true] .oc-flow-titlebar { min-height: 42px; padding-block: 5px; }
+  .oc-flow-approval-list { top: 42px; }
 }
-/* 紧凑执行卡片悬浮在对话之上：脱离文档流，不再为它腾出固定占位。
- * 定位相对对话容器（position: relative），因此不会盖住右侧 dock 与侧栏。 */
+@container flow-main (width < 580px) {
+  .oc-flow-approval-list { top: 42px; }
+  .oc-flow-titlebar .oc-flow-progress { display: none; }
+  .oc-flow-workspace[data-floating=true] .oc-flow-titlebar { min-height: 42px; gap: 2px; padding: 5px 7px; }
+  .oc-flow-titlebar .oc-flow-toolbar-actions { gap: 0; }
+  .oc-flow-titlebar .oc-flow-icon, .oc-flow-titlebar .oc-flow-btn { width: 28px; padding: 0; }
+}
+@container stage (width < 760px) {
+  .oc-execution-activity[data-display=board] { width: calc(100% - 24px); border-radius: 15px; }
+}
+/* Anchor the live preview to the message area, clear of the input and approval controls. */
 .oc-execution-activity[data-display=activity] {
   position: absolute;
-  right: clamp(12px, 3%, 24px);
-  bottom: clamp(12px, 3%, 24px);
+  inset: 12px 16px auto auto;
   z-index: 30;
-  width: min(490px, calc(100% - 24px));
+  width: clamp(184px, 50% - 440px, 310px);
   max-height: calc(100% - 24px);
-  flex: none;
-  border-radius: 20px;
-  border: 1px solid var(--flow-border);
-  background: color-mix(in srgb, var(--flow-paper) 94%, transparent);
-  backdrop-filter: blur(22px) saturate(1.3);
-  -webkit-backdrop-filter: blur(22px) saturate(1.3);
-  box-shadow: 0 18px 46px rgb(15 23 42 / 16%), 0 2px 8px rgb(15 23 42 / 6%);
-  animation: oc-activity-pop .2s ease-out;
+  container: flow-preview / inline-size;
+  border-radius: 17px;
+  background: color-mix(in srgb, var(--flow-paper) 96%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 10px 34px rgb(15 23 42 / 11%), 0 2px 8px rgb(15 23 42 / 6%);
 }
-.oc-execution-activity[data-layout=side] {
-  right: clamp(18px, 5%, 120px);
-  bottom: clamp(16px, 5%, 54px);
-}
-.oc-execution-activity:is([data-layout=stack],[data-layout=slim]) {
-  width: min(460px, calc(100% - 24px));
-  border-radius: 16px;
-}
+.oc-execution-activity[data-display=activity][data-layout=graph] { width: min(392px, 50% - 436px); }
+.oc-execution-activity[data-display=activity][data-layout=slim] { width: min(196px, calc(100% - 32px)); }
+.oc-flow-mini-head .oc-flow-mini-count { display: none; }
+[data-layout=slim] .oc-flow-mini-head .oc-flow-mini-count { display: block; font-variant-numeric: tabular-nums; }
 .oc-flow-mini-head, .oc-flow-mini-progress, .oc-flow-mini-progress > span, .oc-flow-mini-caption,
 .oc-flow-mini-bottom, .oc-flow-mini-graph, .oc-flow-mini-graph button > span:first-child, .oc-flow-mini-stage li {
   display: flex;
   align-items: center;
 }
 .oc-flow-mini-head {
-  height: 52px;
+  height: 44px;
   flex: none;
-  padding: 0 12px 0 19px;
+  padding: 0 8px 0 16px;
   gap: 8px;
-  border-bottom: 1px solid var(--flow-border);
 }
-.oc-flow-mini-head h2 { flex: none; font-weight: 600; font-size: 15px; }
+.oc-flow-mini-head h2 { flex: none; font-weight: 600; font-size: 14px; }
 .oc-flow-mini-head > span, .oc-flow-mini-caption > span, .oc-flow-mini-graph b, .oc-flow-mini-phase, .oc-flow-mini-stage li span {
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
-.oc-flow-mini-head > span { margin-left: 20px; margin-right: auto; color: var(--flow-muted); font-size: 12px; }
+.oc-flow-mini-head > span { margin-left: 6px; margin-right: auto; color: var(--flow-muted); font-size: 12px; }
 .oc-flow-mini-head button + button { margin-left: -6px; }
-.oc-flow-mini-progress { height: 52px; padding: 0 19px; justify-content: space-between; flex: none; }
-.oc-flow-mini-progress .oc-flow-progress { gap: 10px; font-size: 12px; }
-.oc-flow-mini-progress .oc-flow-bars i { width: 9px; }
-.oc-flow-mini-progress > span { color: var(--flow-muted); font-size: 12px; gap: 6px; }
-.oc-flow-mini-stage { padding: 16px; min-height: 0; overflow: hidden; }
+.oc-flow-mini-progress { height: 40px; padding: 0 16px 6px; gap: 10px; justify-content: space-between; flex: none; }
+.oc-flow-mini-progress .oc-flow-progress { min-width: 0; gap: 8px; font-size: 12px; }
+.oc-flow-mini-progress > span { flex: none; color: var(--flow-muted); font-size: 12px; gap: 6px; }
+.oc-execution-activity .oc-flow-mini-stage { padding: 0 12px; min-height: 0; overflow: auto; background: none; }
 .oc-flow-mini-plan {
   padding: 16px;
   border-radius: 12px;
@@ -143,41 +154,56 @@
 .oc-flow-mini-caption[data-tone="completed"] { color: var(--green); }
 .oc-flow-mini-graph {
   width: 100%;
-  height: 159px;
-  padding: 12px;
+  height: 164px;
+  padding: 13px 12px;
   justify-content: center;
   border-radius: 14px;
   font-size: 13px;
 }
-.oc-flow-mini-graph[data-parallel=true] { background: var(--flow-pool); box-shadow: inset 0 0 0 1px var(--flow-pool-line); }
+.oc-flow-mini-graph[data-parallel=true] { background: color-mix(in srgb, var(--flow-pool) 70%, var(--flow-paper)); }
 .oc-flow-mini-graph[data-parallel=false] { height: 86px; }
-.oc-flow-mini-graph > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-.oc-flow-mini-graph > div:first-child:not(:last-child) { flex: .68; }
-.oc-flow-mini-graph > svg { fill: none; stroke: var(--flow-on); stroke-width: 1.2; }
-.oc-flow-mini-graph g[data-state=pending] { stroke: var(--flow-wire); stroke-dasharray: 4 4; }
+.oc-flow-mini-graph > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.oc-flow-mini-graph > div + svg + div { flex-grow: 1.1; }
+.oc-flow-mini-graph > svg { width: 10%; flex: none; fill: none; stroke: var(--flow-connected); stroke-width: 1.2; }
+.oc-flow-mini-graph g[data-state=pending] { stroke: var(--flow-wire); }
 .oc-flow-mini-graph g[data-state=failed] { stroke: var(--red); }
-.oc-flow-mini-graph button {
-  height: 61px;
+.oc-flow-mini-step { position: relative; container-type: inline-size; }
+.oc-flow-mini-step .oc-flow-skip { bottom: 3px; right: 4px; height: 24px; padding-inline: 6px; font-size: 11px; }
+@container (max-width: 134px) {
+  .oc-flow-mini-step:has(.oc-flow-skip) .oc-flow-status svg { display: none; }
+}
+@container (max-width: 108px) {
+  .oc-flow-mini-step:has(.oc-flow-skip) .oc-flow-status { visibility: hidden; }
+}
+.oc-flow-mini-graph button[data-state] {
+  width: 100%;
+  height: 62px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 6px;
   padding: 8px 11px;
-  border: 1px solid var(--flow-border);
+  border: 1px solid transparent;
+  box-shadow: var(--flow-shadow);
   border-radius: 10px;
   background: var(--flow-paper);
   line-height: 20px;
   text-align: left;
 }
-.oc-flow-mini-graph button[data-state=running], .oc-flow-mini-graph button:hover { border-color: var(--flow-on); }
+.oc-flow-mini-graph button:hover { border-color: var(--flow-on); }
 .oc-flow-mini-graph button[data-state=failed] { border-color: var(--red); }
 .oc-flow-mini-graph button > span:first-child { width: 100%; gap: 7px; }
 .oc-flow-mini-graph .oc-flow-glyph { width: 14px; height: 15px; background: transparent; color: inherit; }
-.oc-flow-mini-graph b { font-weight: 500; }
+.oc-flow-mini-graph b { font-size: 12px; font-weight: 600; }
+.oc-flow-mini-graph button[data-state=completed] .oc-flow-glyph { color: var(--green); }
+.oc-flow-mini-graph button[data-state=running] .oc-flow-glyph { color: var(--flow-blue); }
 .oc-flow-mini-graph .oc-flow-status { font-size: 11px; gap: 5px; }
 .oc-flow-mini-graph .oc-flow-status svg { width: 13px; height: 13px; }
 .oc-flow-mini-graph .oc-flow-status[aria-label] { margin-left: auto; }
-.oc-flow-mini-phase { font-size: 12px; color: var(--flow-blue); max-width: 100%; }
+.oc-flow-mini-phase .oc-flow-status { font-size: inherit; color: inherit; }
+.oc-flow-mini-phase .oc-flow-status svg { display: none; }
+.oc-flow-mini-phase { font-size: 12px; color: var(--flow-sec); max-width: 100%; }
+.oc-flow-mini-graph button[data-state=running] .oc-flow-mini-phase { color: var(--flow-blue); }
 .oc-flow-mini-stage ol { list-style: none; margin: 0; padding: 6px 14px; background: var(--flow-paper); border-radius: 12px; }
 .oc-flow-mini-stage li { justify-content: space-between; height: 42px; gap: 12px; font-size: 13px; }
 .oc-flow-mini-stage li + li { border-top: 1px solid var(--flow-border); }
@@ -185,70 +211,36 @@
 .oc-flow-mini-stage li[data-state=running] small { color: var(--flow-blue); }
 .oc-flow-mini-stage li[data-state=failed] small { color: var(--red); }
 .oc-flow-mini-caption {
-  min-height: 53px;
+  flex: none;
+  min-height: 44px;
   gap: 8px;
-  margin: 0 19px;
+  margin: 0 16px;
   color: var(--flow-sec);
-  border-bottom: 1px solid var(--flow-border);
+  font-size: 12px;
 }
-.oc-flow-mini-bottom { flex: none; height: 66px; justify-content: space-between; padding: 0 19px; }
-.oc-flow-mini-bottom .oc-flow-link { color: var(--flow-sec); }
-.oc-flow-mini-bottom .oc-flow-btn { height: 36px; }
-/* 紧凑卡片已脱离文档流，与电脑小窗不再争抢纵向空间，因此只按自身布局档位收起阶段列表。 */
-.oc-execution-activity[data-layout=stack] .oc-flow-mini-stage,
-.oc-execution-activity[data-layout=slim] :is(.oc-flow-mini-stage, .oc-flow-mini-caption, .oc-flow-mini-bottom) {
-  display: none;
+.oc-flow-mini-caption[data-error=true] { color: var(--red); }
+.oc-flow-mini-caption svg { flex: none; }
+.oc-flow-mini-bottom { flex: none; justify-content: flex-end; padding: 0 14px 12px; }
+.oc-flow-mini-bottom .oc-flow-btn { height: 30px; padding-inline: 12px; }
+.oc-execution-activity:not([data-layout=graph]) .oc-flow-mini-stage,
+.oc-execution-activity:not([data-layout=graph]) .oc-flow-mini-caption[data-error=false],
+.oc-execution-activity[data-layout=slim] :is(.oc-flow-mini-progress, .oc-flow-mini-bottom) { display: none; }
+@container flow-preview (max-width: 330px) {
+  .oc-flow-mini-head > .oc-flow-mini-title { display: none; }
+  .oc-flow-mini-head button:first-of-type { margin-left: auto; }
+  .oc-flow-mini-progress .oc-flow-bars { max-width: 64px; }
 }
-.oc-execution-activity[data-layout=stack] .oc-flow-mini-caption { min-height: 36px; }
-.oc-execution-activity[data-layout=stack] .oc-flow-mini-bottom { height: 54px; }
-.oc-execution-activity:not([data-layout=side]) :is(.oc-flow-mini-head,.oc-flow-mini-progress) { height: 42px; }
-.oc-execution-activity[data-layout=slim] .oc-flow-mini-head { border-bottom: none; }
-.oc-flow-dock { container: flow-dock / inline-size; margin-inline: -10px; }
-/* 右侧 dock 内的摘要本来就是面板的一部分，保持随文档流排布。 */
-.oc-execution-activity[data-layout=dock] {
-  position: static;
-  inset: auto;
-  width: 100%;
-  max-width: 100%;
-  max-height: none;
-  margin-inline: auto;
-  border-radius: 14px;
-  background: var(--flow-paper);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  box-shadow: 0 2px 5px rgb(27 30 34 / 4%);
-  animation: none;
+@container flow-preview (max-width: 285px) {
+  .oc-flow-mini-progress > span { display: none; }
 }
-@container flow-dock (max-width: 450px) {
-  .oc-flow-mini-head { padding-inline: 12px 6px; gap: 6px; }
-  .oc-flow-mini-head h2 { font-size: 13px; }
-  .oc-flow-mini-head > span { margin-left: 4px; }
-  .oc-flow-mini-progress { padding-inline: 12px; }
-  .oc-flow-mini-progress .oc-flow-progress { gap: 6px; }
-  .oc-flow-mini-progress .oc-flow-bars i { width: 6px; }
-  .oc-flow-mini-stage { padding: 10px; }
-  .oc-flow-mini-graph { padding: 8px; }
-  .oc-flow-mini-graph > div:first-child:not(:last-child) { flex: 1; }
-  .oc-flow-mini-graph > svg { width: 24px; }
-  .oc-flow-mini-graph button { padding: 7px 8px; font-size: 12px; }
-  .oc-flow-mini-graph button > span:first-child { gap: 4px; }
-  .oc-flow-mini-caption { min-height: 42px; margin-inline: 12px; }
-  .oc-flow-mini-bottom { padding-inline: 12px; height: 56px; }
-  .oc-flow-mini-bottom .oc-flow-btn { height: 32px; padding-inline: 10px; }
-  .oc-flow-mini-bottom .oc-flow-link { font-size: 12px; }
-}
-@container flow-dock (max-width: 300px) {
-  .oc-flow-mini-progress > span, .oc-flow-mini-graph .oc-flow-glyph,
-  .oc-flow-mini-bottom > .oc-flow-link { display: none; }
-  .oc-flow-mini-bottom .oc-flow-btn { flex: 1; }
-}
-@keyframes oc-activity-in {
-  from { opacity: 0; transform: translateY(-3px); }
-  to { opacity: 1; transform: translateY(0); }
+@container flow-preview (max-width: 215px) {
+  .oc-flow-mini-head { padding-inline: 10px 4px; gap: 4px; }
+  .oc-flow-mini-head h2 { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .oc-flow-mini-progress .oc-flow-bars { display: none; }
 }
 @keyframes oc-activity-pop {
-  from { opacity: 0; transform: translateY(6px) scale(.985); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   .oc-execution-activity[data-display=board],

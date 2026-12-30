@@ -1,5 +1,9 @@
+import { defaultGroupThreadId } from "@myagent/protocol-sdk";
 import type { GroupTaskStreamItem } from "../hooks/useCollab";
-import type { GroupBoardTaskView, GroupMemberState, GroupMemberStatus } from "./workspace-types";
+import type {
+  GroupBoardTaskView, GroupMemberState, GroupMemberStatus, GroupMessageView, WorkerInfo, WorkerState
+} from "./workspace-types";
+import { isActiveGroupTask } from "./group-recovery";
 import { GROUP_TEAM_STATUS } from "./group-team-progress";
 
 export type WorkState = GroupBoardTaskView["status"] | GroupMemberState;
@@ -51,6 +55,10 @@ export function shortUpdate(text?: string | null) {
   return line.replace(/^#{1,6}\s+/, "").replace(/[*\x60]/g, "").slice(0, 180);
 }
 
+export function reportPhase(phase: string) {
+  return Object.hasOwn(workLabels, phase) ? workLabels[phase as WorkState] : phase;
+}
+
 // Only display a public step, never thinking chunks, partial tool arguments or a raw stream.
 export function currentStep(stream?: GroupTaskStreamItem) {
   if (stream?.status !== "running") return "";
@@ -84,7 +92,7 @@ export function workIndex(tasks: readonly GroupBoardTaskView[], signals: WorkSig
       else if (task.status !== "revising" && (live === "running" || currentStep(stream))) state = "running";
     }
     const label = state === "claimed" && task.planSourceId ? "已派发" : workLabels[state];
-    const progress = shortUpdate(last?.summary || last?.phase);
+    const progress = shortUpdate(last?.summary) || (last?.phase ? shortUpdate(reportPhase(last.phase)) : "");
     let detail = "";
     switch (state) {
       case "running": case "revising":
@@ -103,7 +111,10 @@ export function workIndex(tasks: readonly GroupBoardTaskView[], signals: WorkSig
       case "waiting_input": case "awaiting_approval": case "pending_approval":
         detail = currentStep(stream) || progress || shortUpdate(task.instruction);
         break;
-      case "queued": case "claimed": case "open": case "approved": detail = shortUpdate(task.instruction); break;
+      // A Bot can report progress before its live task stream is attached.
+      // Use that public report without guessing whether the worker is still running.
+      case "claimed": detail = shortUpdate(last?.summary) || shortUpdate(task.instruction); break;
+      case "queued": case "open": case "approved": detail = shortUpdate(task.instruction); break;
     }
     const running = state === "running" || state === "revising";
     return { state, label, detail: detail === task.title ? "" : detail,
@@ -121,4 +132,153 @@ export function workIndex(tasks: readonly GroupBoardTaskView[], signals: WorkSig
     workPriority(get(a).state) - workPriority(get(b).state) || b.updatedAt - a.updatedAt;
   for (const assignments of owned.values()) assignments.sort(compare);
   return { byId, owned, get, compare };
+}
+
+export function filterThreadBoardTasks(
+  tasks: readonly GroupBoardTaskView[],
+  groupId: string,
+  threadId?: string | null
+): GroupBoardTaskView[] {
+  const inGroup = tasks.filter(task => task.groupId === groupId);
+  if (!threadId) return inGroup;
+  const isDefault = threadId === defaultGroupThreadId(groupId);
+  return inGroup.filter(task => {
+    if (typeof task.planThreadId === "string" && task.planThreadId) {
+      return task.planThreadId === threadId;
+    }
+    if (task.planSourceId != null) {
+      // Explicit null means the plan row no longer exists (e.g. deleted thread); never leak it.
+      // Undefined only happens with older daemons without thread metadata, which belong to the default thread.
+      return task.planThreadId === undefined && isDefault;
+    }
+    return true;
+  });
+}
+
+export function filterThreadWorkers(
+  workers: readonly WorkerInfo[],
+  groupId: string,
+  threadId?: string | null
+): WorkerInfo[] {
+  const inGroup = workers.filter(worker => worker.groupId === groupId);
+  if (!threadId) return inGroup;
+  const isDefault = threadId === defaultGroupThreadId(groupId);
+  return inGroup.filter(worker => worker.groupThreadId ? worker.groupThreadId === threadId : isDefault);
+}
+
+export function filterThreadStatuses(
+  statuses: readonly GroupMemberStatus[],
+  workers: readonly WorkerInfo[],
+  groupId: string,
+  threadId?: string | null
+): GroupMemberStatus[] {
+  if (!threadId) return [...statuses];
+  const isDefault = threadId === defaultGroupThreadId(groupId);
+  const workerThreadByTaskId = new Map<string, string>();
+  for (const worker of workers) {
+    if (worker.groupId === groupId && worker.taskId && worker.groupThreadId) {
+      workerThreadByTaskId.set(worker.taskId, worker.groupThreadId);
+    }
+  }
+  return statuses.filter(status => {
+    const ownerThread = (status.taskId ? workerThreadByTaskId.get(status.taskId) : undefined) ?? status.threadId;
+    return ownerThread ? ownerThread === threadId : isDefault;
+  });
+}
+
+export interface GroupVisualScopeInput {
+  groupId: string;
+  threadId?: string | null;
+  boardTasks: readonly GroupBoardTaskView[];
+  statuses: readonly GroupMemberStatus[];
+  workers: readonly WorkerInfo[];
+  messages: readonly GroupMessageView[];
+  currentPlanId?: number;
+  approvalTaskIds?: ReadonlySet<string>;
+}
+
+/**
+ * Scope collaboration views to the active conversation thread and its latest coordinator plan.
+ * Unassigned members must not inherit stale failures or blocked steps from other conversations
+ * or superseded historical plans, while still surfacing any genuinely live/active work.
+ */
+export function scopeGroupVisualWork({
+  groupId, threadId, boardTasks, statuses, workers, messages, currentPlanId, approvalTaskIds
+}: GroupVisualScopeInput) {
+  const threadBoard = filterThreadBoardTasks(boardTasks, groupId, threadId);
+  const threadWorkers = filterThreadWorkers(workers, groupId, threadId);
+  const threadStatuses = filterThreadStatuses(statuses, workers, groupId, threadId);
+  const threadMessages = messages.filter(msg =>
+    msg.groupId === groupId && (!threadId || !msg.threadId || msg.threadId === threadId)
+  );
+  const latestPlanId = currentPlanId || threadBoard.reduce((max, task) => Math.max(max, task.planSourceId ?? 0), 0);
+  if (!latestPlanId) {
+    return { boardTasks: threadBoard, statuses: threadStatuses, workers: threadWorkers, messages: threadMessages };
+  }
+
+  const currentPlanSteps = threadBoard.filter(task => task.planSourceId === latestPlanId);
+  const planStartAt = currentPlanSteps.length > 0
+    ? Math.min(...currentPlanSteps.map(task => task.createdAt))
+    : (threadMessages.find(msg => msg.id === latestPlanId)?.createdAt ?? 0);
+
+  const isLiveBoardStep = (task: GroupBoardTaskView) =>
+    ["claimed", "running", "queued", "revising", "submitted", "pending_approval"].includes(task.status) ||
+    Boolean(task.taskId && approvalTaskIds?.has(task.taskId));
+
+  const visibleBoardTasks: GroupBoardTaskView[] = [];
+  const supersededTaskIds = new Set<string>();
+  for (const task of threadBoard) {
+    if (task.planSourceId != null) {
+      if (task.planSourceId === latestPlanId || isLiveBoardStep(task)) visibleBoardTasks.push(task);
+      else if (task.taskId) supersededTaskIds.add(task.taskId);
+      continue;
+    }
+    if (!boardClosed(task) || !planStartAt || task.updatedAt >= planStartAt) {
+      visibleBoardTasks.push(task);
+    } else if (task.taskId) {
+      supersededTaskIds.add(task.taskId);
+    }
+  }
+
+  const visibleBoardTaskIds = new Set(visibleBoardTasks.flatMap(task => task.taskId ? [task.taskId] : []));
+  const isSupersededTerminalTask = (taskId: string | null | undefined, state: GroupMemberState | WorkerState, updatedAt: number) => {
+    if (!taskId) return false;
+    if (visibleBoardTaskIds.has(taskId)) return false;
+    if (state !== "released" && isActiveGroupTask(state)) return false;
+    if (approvalTaskIds?.has(taskId)) return false;
+    if (supersededTaskIds.has(taskId)) return true;
+    return Boolean(planStartAt && updatedAt > 0 && updatedAt < planStartAt);
+  };
+
+  const visibleWorkers = threadWorkers.filter(worker =>
+    !isSupersededTerminalTask(worker.taskId, worker.state, worker.updatedAt)
+  );
+  const visibleStatuses = threadStatuses.filter(status => {
+    if (status.taskId) return !isSupersededTerminalTask(status.taskId, status.status, status.updatedAt);
+    if (isActiveGroupTask(status.status)) return true;
+    return !(planStartAt && status.updatedAt > 0 && status.updatedAt < planStartAt);
+  });
+
+  const keepTaskIds = new Set<string>([
+    ...visibleBoardTaskIds,
+    ...visibleWorkers.flatMap(worker => worker.taskId ? [worker.taskId] : []),
+    ...visibleStatuses.flatMap(status => status.taskId ? [status.taskId] : [])
+  ]);
+  const visibleMessages = threadMessages.flatMap(msg => {
+    if (msg.sender !== "system" || !msg.meta?.taskSessionBatch || !Array.isArray(msg.meta.dispatches)) return [msg];
+    const beforePlan = msg.id < latestPlanId || (planStartAt > 0 && msg.createdAt > 0 && msg.createdAt < planStartAt);
+    const dispatches = msg.meta.dispatches.filter(dispatch => {
+      if (!dispatch.taskId) return false;
+      if (supersededTaskIds.has(dispatch.taskId)) return false;
+      return !beforePlan || keepTaskIds.has(dispatch.taskId);
+    });
+    if (dispatches.length === msg.meta.dispatches.length) return [msg];
+    if (dispatches.length === 0) return [];
+    const goals = Array.isArray(msg.meta.goals)
+      ? msg.meta.dispatches.flatMap((dispatch, idx) => (dispatches.includes(dispatch) ? [msg.meta!.goals![idx]] : []))
+      : undefined;
+    return [{ ...msg, meta: { ...msg.meta, dispatches, ...(goals ? { goals } : {}) } }];
+  });
+
+  return { boardTasks: visibleBoardTasks, statuses: visibleStatuses, workers: visibleWorkers, messages: visibleMessages };
 }

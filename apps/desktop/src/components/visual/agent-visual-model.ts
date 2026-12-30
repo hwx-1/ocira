@@ -61,14 +61,18 @@ const AGENT_ACCENTS: AgentAccent[] = [
   }
 ];
 
-/** 根据 agent / expert ID 稳定分配视觉区分色，避免同屏多个 Agent 混为一团 */
-export function getAgentAccent(agentId: string): AgentAccent {
-  if (!agentId) return AGENT_ACCENTS[AGENT_ACCENTS.length - 1];
+export function agentHash(agentId: string) {
   let hash = 0;
   for (let i = 0; i < agentId.length; i++) {
     hash = (hash * 31 + agentId.charCodeAt(i)) >>> 0;
   }
-  return AGENT_ACCENTS[hash % AGENT_ACCENTS.length];
+  return hash;
+}
+
+/** 根据 agent / expert ID 稳定分配视觉区分色，避免同屏多个 Agent 混为一团 */
+export function getAgentAccent(agentId: string): AgentAccent {
+  if (!agentId) return AGENT_ACCENTS[AGENT_ACCENTS.length - 1];
+  return AGENT_ACCENTS[agentHash(agentId) % AGENT_ACCENTS.length];
 }
 
 /**

@@ -3,6 +3,7 @@ import { SettingsConfirmDialog } from "./settings/SettingsConfirmDialog";
 import { PromptTextarea } from "./PromptTextarea";
 import { chatPrediction } from "../lib/prompt-prediction";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
+import { useFileReviewScope, type SetFileReviewScope } from "../hooks/useFileReviewScope";
 import { DecisionCard } from "./visual/DecisionCard";
 import { AgentActivity, AgentPicker, NamedAgentCard, type AgentProfiles } from "./NamedAgents";
 import { activeAgent, agentAvailable, appendAgentQuote, parseAgentAddress } from "../lib/named-agent";
@@ -96,6 +97,7 @@ interface ChatViewProps {
   renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void,
     onInspect?: InspectWorkflow, onMinimize?: () => void, focus?: ExecutionFocus) => React.ReactNode;
   executionTasks?: ReadonlyMap<string, ActivityTask>;
+  onFileReviewScope?: SetFileReviewScope;
   permissions?: ConversationPermissions;
 }
 
@@ -162,6 +164,7 @@ export function BotChatView(props: BotChatProps) {
       onInspectExecution={props.onInspectExecution}
       renderExecution={props.renderExecution}
       executionTasks={props.executionTasks}
+      onFileReviewScope={props.onFileReviewScope}
       permissions={props.permissions}
       onOpenTeam={props.onOpenTeam}
       botChat={props}
@@ -309,7 +312,8 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, wor
           {hold ? t(hold.kind === "paused" ? "botChat.paused" : "botChat.workflowBlocked") : t(`botChat.status.${task.status}`)}
         </span>
         {onInspect && task.status !== "unknown" && (
-          <button type="button" aria-expanded={executionOpen} className="ml-auto inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-fg hover:bg-hover"
+          <button type="button" aria-expanded={executionOpen} data-execution-trigger={task.id}
+            className="ml-auto inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-fg hover:bg-hover"
             onClick={() => onInspect(hold?.kind === "failure" && !executionOpen ? hold.nodeId : undefined)}>
             <Network size={13} aria-hidden /> {t(hold?.kind === "failure" && !executionOpen ? "botChat.reviewStep" : "botChat.executionView")}
           </button>
@@ -336,7 +340,7 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, wor
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, onTeamRequestHandled, onOpenTeam, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks, permissions: permissionsFor }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, onTeamRequestHandled, onOpenTeam, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks, onFileReviewScope, permissions: permissionsFor }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -508,13 +512,15 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
     selectAgent(member.id);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, [teamRequest]);
-  const executionScope = !showingCloud && visible && renderExecution ? chat.activeId : null;
+  const reviewSession = !showingCloud && (visible || onFileReviewScope) ? chat.activeId : null;
+  const executionScope = visible && renderExecution ? reviewSession : null;
   const localTasks = React.useMemo(
-    () => chatExecutionTasks(executionScope, chat.messages, executionTasks),
-    [executionScope, chat.messages, executionTasks]
+    () => chatExecutionTasks(reviewSession, chat.messages, executionTasks),
+    [reviewSession, chat.messages, executionTasks]
   );
-  const permissions = permissionsFor?.(executionScope ? { kind: "chat", id: executionScope } : null,
-    localTasks.map(task => task.id));
+  const taskIds = React.useMemo(() => localTasks.map(task => task.id), [localTasks]);
+  useFileReviewScope(onFileReviewScope, !chat.loadingHistory && !botScopeConflict ? reviewSession : null, taskIds);
+  const permissions = permissionsFor?.(executionScope ? { kind: "chat", id: executionScope } : null, taskIds);
   const execution = useExecutionActivity(executionScope, localTasks);
   const executionId = execution.mode !== "closed" ? execution.current?.id : undefined;
   const executionMessage = executionId ? chat.messages.find(item =>
@@ -1130,7 +1136,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
           <header className="flex h-[48px] shrink-0 items-center justify-end gap-2 px-3.5">{memoryControl}{toolbar}</header>
         )}
         <div className="relative flex min-h-0 flex-1 flex-col">
-        <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>
+        <div className={`${chatScrollColumn(dockOpen)} oc-chat-messages flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>
           {showingCloud && (
             <div className="flex w-full shrink-0 flex-wrap items-center gap-2 rounded-xl bg-subtle px-3.5 py-2 text-[11.5px] text-fg-muted">
               <Cloud size={13} className="shrink-0 text-fg-faint" />
@@ -1669,6 +1675,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
             {permissions && (
               <ExecutionPermissions
                 {...permissions}
+                conversation={executionScope ? { kind: "chat", id: executionScope } : undefined}
                 disabled={permissions.disabled || disabled || chat.loadingHistory}
                 roots={projectPath ? [projectPath] : workspacePath ? [workspacePath] : []}
                 followUp={false}

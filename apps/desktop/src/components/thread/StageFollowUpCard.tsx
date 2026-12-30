@@ -17,6 +17,7 @@ import type { TurnEndStatus } from "../../lib/workspace-types";
 interface StageFollowUpCardProps {
   followUp: TurnFollowUp;
   turnStatus: TurnEndStatus;
+  hasSkippedSteps?: boolean;
   /** True only on the latest finished turn when the thread is ready for user follow-up. */
   interactive: boolean;
   disabled?: boolean;
@@ -47,6 +48,7 @@ function StepIcon({ kind, sending }: { kind?: NextStepPrompt["kind"]; sending: b
 export function StageFollowUpCard({
   followUp,
   turnStatus,
+  hasSkippedSteps,
   interactive,
   disabled = false,
   onSend,
@@ -92,7 +94,7 @@ export function StageFollowUpCard({
               </span>
             ) : turnStatus === "failed" ? (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-bg px-2 py-0.5 text-[11px] font-medium text-red">
-                {en ? "Stage blocked" : "当前阶段受阻"}
+                {hasSkippedSteps ? (en ? "Turn ended" : "本轮已结束") : (en ? "Stage blocked" : "当前阶段受阻")}
               </span>
             ) : (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-green-bg px-2 py-0.5 text-[11px] font-medium text-green">
@@ -116,7 +118,7 @@ export function StageFollowUpCard({
 
           {stage.remaining && (
             <div className="pl-0.5 text-[12px] leading-[1.5] text-fg-faint">
-              <span className="font-medium text-fg-muted">{en ? "Remaining: " : "后续阶段："}</span>
+              {!hasSkippedSteps && <span className="font-medium text-fg-muted">{en ? "Remaining: " : "后续阶段："}</span>}
               <span>{stage.remaining}</span>
             </div>
           )}

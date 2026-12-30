@@ -214,13 +214,14 @@ it("replays a newer discussion independently of a failed worktree and preserves 
   };
   db.appendGroupMessage({ groupId, botId, sender: "bot", kind: "text", content: "Discussion", taskId: null,
     meta: { mode: "chat", replyToId: 1, thinking: "private-fixture" } });
-  expect(read("group.members")).toMatchObject([{ botId, taskId, status: "running" }]);
+  expect(read("group.members")).toMatchObject([{ botId, taskId, status: "running", threadId: `gth_${groupId}` }]);
   db.db.prepare("UPDATE tasks SET status='failed' WHERE id=?").run(taskId);
-  expect(read("group.members")).toMatchObject([{ botId, taskId: null, status: "completed" }]);
+  expect(read("group.members")).toMatchObject([{ botId, taskId: null, status: "completed", threadId: `gth_${groupId}` }]);
   const error = "Type validation failed: Value: private-fixture";
-  db.appendGroupMessage({ groupId, botId, sender: "system", kind: "text", content: error, taskId: null,
+  const topicThread = db.createGroupThread({ id: "gth_chat_err", groupId, title: "子对话" }).id;
+  db.appendGroupMessage({ groupId, threadId: topicThread, botId, sender: "system", kind: "text", content: error, taskId: null,
     meta: { mode: "chat", replyToId: 2, error } });
-  expect(read("group.members")).toMatchObject([{ botId, taskId: null, status: "failed" }]);
+  expect(read("group.members")).toMatchObject([{ botId, taskId: null, status: "failed", threadId: topicThread }]);
   expect(JSON.stringify(read("group.messages"))).not.toContain("private-fixture");
-  expect(db.getGroupMessages(groupId).at(-1)?.content).toBe(error);
+  expect(db.getGroupMessages(groupId, 50, undefined, topicThread).at(-1)?.content).toBe(error);
 });

@@ -268,6 +268,7 @@ export function Sidebar(props: SidebarProps) {
       {isEn ? "Review" : "待审批"}{count > 1 ? " " + count : ""}
     </span>;
     if (task.status === "waiting_input") return <span className="oc-thread-feedback" data-state="input">{isEn ? "Reply" : "待回复"}</span>;
+    if (task.status === "running") return <span className="oc-thread-feedback" data-state="running">{isEn ? "Running" : "执行中"}</span>;
     if (task.status === "failed") return <span className="oc-thread-feedback" data-state="failed">{isEn ? "Failed" : "失败"}</span>;
     if (task.status === "completed" && unreadTaskIds?.has(task.id)) return <span className="oc-thread-feedback" data-state="completed">{isEn ? "Done" : "已完成"}</span>;
     return null;
