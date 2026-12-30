@@ -2017,7 +2017,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "user.mcp.list":
       return {
         servers: [...userMcpServers],
-        auth: Object.fromEntries(userMcpServers.map(s => [s.id, mockAuthStatus(s.transport === "http" && s.url ? mockAuthKey({ url: s.url }) : mockAuthKey({ serverId: s.id }))]))
+        auth: Object.fromEntries(userMcpServers.map(s => [s.id, mockAuthStatus(s.transport === "http" && s.url ? mockAuthKey({ url: s.url }) : mockAuthKey({ serverId: s.id }))])),
+        runtime: Object.fromEntries(userMcpServers.filter(s => s.enabled).map(s => [s.id, { state: "connected", toolCount: 3, updatedAt: s.updatedAt }]))
       };
     case "user.mcp.save": {
       const id = typeof params.id === "string" && params.id ? params.id : `bmcp_${Math.random().toString(36).slice(2, 10)}`;
@@ -2058,6 +2059,39 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         ? ["get_design_context", "get_screenshot", "use_figma"]
         : ["search", "read_resource", "list_items"];
       return { count: tools.length, tools };
+    }
+    case "user.mcp.connect": {
+      const rawId = typeof params.id === "string" ? params.id : "";
+      const presetId = typeof params.presetId === "string" ? params.presetId : "";
+      let srv = userMcpServers.find(item => item.id === rawId || (presetId && item.name.toLowerCase() === presetId.toLowerCase()));
+      if (!srv && presetId) {
+        srv = {
+          id: `bmcp_${Math.random().toString(36).slice(2, 10)}`,
+          name: presetId,
+          transport: "http",
+          command: null,
+          args: [],
+          url: `https://mcp.${presetId}.example/mcp`,
+          enabled: true,
+          description: "",
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        };
+        userMcpServers.push(srv);
+      }
+      if (!srv) throw new Error("未找到全局 MCP 服务");
+      srv.enabled = true;
+      const tools = /figma/i.test(srv.name)
+        ? ["get_design_context", "get_screenshot", "use_figma"]
+        : ["search", "read_resource", "list_items"];
+      broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      return {
+        server: srv,
+        connected: true,
+        count: tools.length,
+        tools,
+        status: { state: "connected", toolCount: tools.length, tools, updatedAt: Date.now() }
+      };
     }
     case "bot.mcp.list": {
       const botId = String(params.botId ?? "");

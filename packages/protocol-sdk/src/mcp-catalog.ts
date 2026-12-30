@@ -66,6 +66,25 @@ export interface McpAuthStatusView {
   readonly updatedAt?: number;
 }
 
+export interface UserMcpRuntimeStatus {
+  readonly state: "connected" | "connecting" | "error" | "idle";
+  readonly toolCount?: number;
+  readonly tools?: readonly string[];
+  readonly lastError?: string;
+  readonly updatedAt: number;
+}
+
+export interface UserMcpConnectResult {
+  readonly server: BotMcpServerConfig;
+  readonly connected: boolean;
+  readonly needsCredentials?: boolean;
+  readonly presetId?: string;
+  readonly count?: number;
+  readonly tools?: readonly string[];
+  readonly status?: UserMcpRuntimeStatus;
+  readonly auth?: McpAuthStatusView;
+}
+
 function nativeOAuthHttp(
   entry: Omit<
     MainstreamMcpEntry,

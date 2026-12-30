@@ -401,6 +401,7 @@ export const RpcRequestSchema = z.object({
     "user.mcp.save",
     "user.mcp.delete",
     "user.mcp.inspect",
+    "user.mcp.connect",
     "mcp.auth.status",
     "mcp.auth.save",
     "mcp.auth.clear",

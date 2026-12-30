@@ -3,7 +3,9 @@ import {
   type BotMcpServerConfig,
   type LocalSkillView,
   type MainstreamMcpEntry,
-  type PluginInfo
+  type McpAuthStatusView,
+  type PluginInfo,
+  type UserMcpRuntimeStatus
 } from "@myagent/protocol-sdk";
 import type { PluginConflict, PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { legacyPluginId, pluginOriginLabel } from "./plugin-actions";
@@ -21,12 +23,23 @@ export interface PluginCatalog {
   builtins: BuiltinExtension[];
   legacy: PluginInfo[];
   userMcp?: BotMcpServerConfig[];
+  userMcpAuth?: Record<string, McpAuthStatusView>;
+  userMcpRuntime?: Record<string, UserMcpRuntimeStatus>;
 }
-export const emptyCatalog: PluginCatalog = { plugins: [], conflicts: [], skills: [], builtins: [], legacy: [], userMcp: [] };
+export const emptyCatalog: PluginCatalog = {
+  plugins: [],
+  conflicts: [],
+  skills: [],
+  builtins: [],
+  legacy: [],
+  userMcp: [],
+  userMcpAuth: {},
+  userMcpRuntime: {}
+};
 
 export const categories = ["all", "skill", "mcp", "provider", "runtime", "builtin", "attention"] as const;
 export type Category = typeof categories[number];
-export type ExtensionStatus = PluginRecordView["status"] | "local" | "review" | "untrusted" | "inactive";
+export type ExtensionStatus = PluginRecordView["status"] | "local" | "review" | "untrusted" | "inactive" | "connecting" | "disconnected";
 type Entry = {
   id: string;
   name: string;
@@ -42,8 +55,36 @@ export type Extension = Entry & (
   | { type: "legacy"; record: PluginInfo }
   | { type: "skill"; record: LocalSkillView }
   | { type: "builtin"; record: BuiltinExtension }
-  | { type: "user-mcp"; record: BotMcpServerConfig; preset?: MainstreamMcpEntry }
+  | {
+      type: "user-mcp";
+      record: BotMcpServerConfig;
+      preset?: MainstreamMcpEntry;
+      auth?: McpAuthStatusView;
+      runtime?: UserMcpRuntimeStatus;
+    }
 );
+
+export function userMcpExtensionStatus(
+  server: Pick<BotMcpServerConfig, "enabled" | "transport">,
+  preset?: MainstreamMcpEntry,
+  runtime?: UserMcpRuntimeStatus,
+  auth?: McpAuthStatusView
+): ExtensionStatus {
+  if (runtime?.state === "connecting") return "connecting";
+  if (!server.enabled) return "disabled";
+  if (runtime?.state === "error") return "error";
+  if (runtime?.state === "connected") return "running";
+  if (auth && preset?.authMode === "oauth" && !auth.hasOAuthToken && !auth.hasBearerToken) {
+    return "awaiting-approval";
+  }
+  if (auth && preset?.authMode === "credentials") {
+    const hasCred = server.transport === "http"
+      ? auth.hasBearerToken || auth.hasOAuthToken
+      : auth.envKeys.length > 0;
+    if (!hasCred) return "awaiting-approval";
+  }
+  return "enabled";
+}
 
 export function pluginStatus(plugin: PluginRecordView, conflict = false): ExtensionStatus {
   if (plugin.compatibility.status === "incompatible" || plugin.status === "incompatible") return "incompatible";
@@ -101,16 +142,22 @@ export function buildCatalog(data: PluginCatalog, builtinTitles: Record<string, 
   }
   for (const srv of data.userMcp ?? []) {
     const preset = matchMainstreamMcpServer({ name: srv.name, url: srv.url, args: srv.args });
+    const auth = data.userMcpAuth?.[srv.id];
+    const runtime = data.userMcpRuntime?.[srv.id];
+    const status = userMcpExtensionStatus(srv, preset, runtime, auth);
+    const tags: Category[] = status === "error" ? ["mcp", "attention"] : ["mcp"];
     rows.push({
       id: "user-mcp:" + srv.id,
       type: "user-mcp",
       record: srv,
       preset,
-      categories: ["mcp"],
+      auth,
+      runtime,
+      categories: tags,
       name: srv.name,
       description: srv.description || preset?.descriptionZh || srv.url || [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" "),
       kind: "mcp-server",
-      status: srv.enabled ? "enabled" : "disabled",
+      status,
       enabled: srv.enabled,
       search: [
         srv.name,

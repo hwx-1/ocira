@@ -51,7 +51,7 @@ function Request({ item, clear }: { item: Review; clear: () => void }) {
       : "该限制只能由你在设置中调整，Bot 无法自行授予。")
     : en ? "Allow once only. The service can run code or send data outside Ocira. Its results may appear in this conversation."
     : "只授权本次请求。服务可能运行程序或向外部发送数据，返回内容可能出现在本次对话中。";
-  return <div className="oc-dialog-backdrop fixed inset-0 z-[110] flex items-center justify-center p-4">
+  return <div className="oc-dialog-backdrop fixed inset-0 z-[240] flex items-center justify-center p-4">
     <div className="oc-dialog-surface flex max-h-[85vh] w-[480px] max-w-full select-text flex-col gap-4 overflow-auto p-5"
       ref={ref} role="dialog" aria-modal="true" aria-labelledby={title}>
       <h2 id={title} className="m-0 flex items-center gap-2 text-[15px] font-semibold">
@@ -138,7 +138,7 @@ export function McpReview() {
     {oauthWait && (
       <div
         role="status"
-        className="oc-dialog-surface fixed bottom-6 left-1/2 z-[115] flex w-[min(480px,92vw)] -translate-x-1/2 items-center gap-3 px-4 py-3 text-xs"
+        className="oc-dialog-surface fixed bottom-6 left-1/2 z-[245] flex w-[min(480px,92vw)] -translate-x-1/2 items-center gap-3 px-4 py-3 text-xs"
       >
         <McpBrandIcon name={oauthWait.serverName} url={oauthWait.endpoint} size={32} />
         <div className="min-w-0 flex-1">

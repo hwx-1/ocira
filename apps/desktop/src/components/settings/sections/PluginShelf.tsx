@@ -75,7 +75,9 @@ export const BUILTIN_META: Record<string, { title: string; desc: string; icon: R
 
 const statuses: Record<ExtensionStatus, [string, string, string]> = {
   error: ["异常", "Failed", "error"],
-  "awaiting-approval": ["待授权", "Approval required", "pending"],
+  connecting: ["连接中…", "Connecting…", "pending"],
+  disconnected: ["未连接", "Not connected", "dim"],
+  "awaiting-approval": ["待授权", "Auth required", "pending"],
   untrusted: ["待信任", "Trust required", "pending"],
   review: ["需检查", "Review", "pending"],
   incompatible: ["不兼容", "Incompatible", "error"],
@@ -179,20 +181,28 @@ export function PluginShelf({ rows, busy, onToggle, onOpen }: {
         : item.type === "user-mcp"
           ? item.record.url || [item.record.command, ...(item.record.args ?? [])].filter(Boolean).join(" ")
           : "";
+      const runtimeError = item.type === "user-mcp" ? item.runtime?.lastError
+        : item.type === "plugin" ? item.record.runtimeState?.lastError : undefined;
+      const toolBadge = item.type === "user-mcp" && item.runtime?.state === "connected" && item.runtime.toolCount != null
+        ? (en ? `${item.runtime.toolCount} tools` : `${item.runtime.toolCount} 个工具`)
+        : null;
       return <li key={item.id} data-extension={item.id}>
         <button type="button" className="oc-extension-open" onClick={() => onOpen(item)}
-          title={[item.name, item.description, source].filter(Boolean).join("\n")}>
+          title={[item.name, item.description, runtimeError, source].filter(Boolean).join("\n")}>
           <ExtensionIcon item={item} />
           <span className="oc-extension-copy">
             <strong>{item.name}</strong>
             <span>{item.description || source || item.record.name}</span>
             <span className="oc-extension-meta"><span>{types}</span>
-              <PluginState status={item.status} />{item.type === "skill" && <span>{source}</span>}
+              <PluginState status={item.status} title={runtimeError} />
+              {toolBadge && <span>{toolBadge}</span>}
+              {item.type === "skill" && <span>{source}</span>}
             </span>
           </span>
           {item.enabled == null && <ChevronRight className="oc-extension-forward" size={15} />}
         </button>
-        {item.enabled != null && <Switch label={item.name} checked={item.enabled} disabled={busy || !canToggleExtension(item)}
+        {item.enabled != null && <Switch label={item.name} checked={item.status === "connecting" || item.enabled}
+          disabled={busy || item.status === "connecting" || !canToggleExtension(item)}
           onChange={enabled => onToggle(item, enabled)} />}
       </li>;
     })}

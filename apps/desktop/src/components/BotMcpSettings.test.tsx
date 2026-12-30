@@ -17,9 +17,11 @@ describe("BotMcpSettings & Mainstream MCP Market", () => {
   it("renders the mainstream MCP market with circular brand icons and bilingual copy", () => {
     setLanguage("zh");
     const zhHtml = renderToStaticMarkup(
-      <McpMarketSection configuredIds={new Set(["figma-remote", "context7"])} onSelect={() => {}} />
+      <McpMarketSection configuredIds={new Set(["figma-remote", "context7"])} onToggle={() => {}} onSelect={() => {}} />
     );
-    expect(zhHtml).toContain("主流 MCP 服务目录");
+    expect(zhHtml).toContain("主流 MCP 服务");
+    expect(zhHtml).toContain('class="oc-extension-grid"');
+    expect(zhHtml).toContain('role="switch"');
     expect(zhHtml).toContain('data-mcp-shape="circle"');
     expect(zhHtml).toContain('data-mcp-preset="figma-remote"');
     expect(zhHtml).toContain('data-mcp-preset="github"');
@@ -27,14 +29,16 @@ describe("BotMcpSettings & Mainstream MCP Market", () => {
     expect(zhHtml).toContain('data-mcp-preset="feishu"');
     expect(zhHtml).toContain('data-mcp-preset="amap"');
     expect(zhHtml).toContain('data-configured="true"');
-    expect(zhHtml).toContain("已接入");
+    expect(zhHtml).toContain("已启用");
+    expect(zhHtml).toContain("未连接");
 
     setLanguage("en");
     const enHtml = renderToStaticMarkup(
-      <McpMarketSection configuredIds={new Set(["github"])} onSelect={() => {}} />
+      <McpMarketSection configuredIds={new Set(["github"])} onToggle={() => {}} onSelect={() => {}} />
     );
-    expect(enHtml).toContain("Mainstream MCP Directory");
-    expect(enHtml).toContain("Added");
+    expect(enHtml).toContain("Mainstream MCP Services");
+    expect(enHtml).toContain("Enabled");
+    expect(enHtml).toContain("Not connected");
     setLanguage("zh");
   });
 

@@ -219,4 +219,62 @@ describe("ChatMcp auto-configuration and settings gate", () => {
       turn.close?.();
     }
   });
+
+  it("user.mcp.connect auto-connects without redundant mcp.review, tracks live status, and prompts for missing credentials", async () => {
+    const { chatMcp, sent, ws } = createHarness();
+    const { getUserMcpStatus, resetAllUserMcpStatuses } = await import("../../mcp/user-mcp-status.js");
+    resetAllUserMcpStatuses();
+
+    // 1. Credentials-required preset without stored token returns needsCredentials without creating an empty server.
+    const beforeCount = botMcp.listUserMcpServers().length;
+    let githubReply: unknown;
+    await chatMcp.routes["user.mcp.connect"]!({
+      method: "user.mcp.connect",
+      params: { presetId: "github" },
+      ws,
+      clientOwner: () => "desktop-owner",
+      reply: (value: unknown) => { githubReply = value; }
+    } as never);
+    expect(githubReply).toMatchObject({ connected: false, needsCredentials: true, presetId: "github", server: null });
+    expect(botMcp.listUserMcpServers()).toHaveLength(beforeCount);
+
+    // 2. Stdio server requires desktop confirmation flag, then auto-enables and connects with zero redundant mcp.review popup.
+    const disabledLocal = botMcp.saveUserMcpServer({
+      name: "Fixture Connect",
+      transport: "stdio",
+      command: process.execPath,
+      args: [fixture],
+      enabled: false
+    });
+    await expect(
+      chatMcp.routes["user.mcp.connect"]!({
+        method: "user.mcp.connect",
+        params: { id: disabledLocal.id },
+        ws,
+        clientOwner: () => "desktop-owner",
+        reply: () => {}
+      } as never)
+    ).rejects.toThrow("请先确认启动本机 MCP 命令");
+
+    let connectReply: unknown;
+    await chatMcp.routes["user.mcp.connect"]!({
+      method: "user.mcp.connect",
+      params: { id: disabledLocal.id, confirmed: true },
+      ws,
+      clientOwner: () => "desktop-owner",
+      reply: (value: unknown) => { connectReply = value; }
+    } as never);
+    expect(sent.some(e => e.type === "mcp.review")).toBe(false);
+    expect(connectReply).toMatchObject({
+      connected: true,
+      count: 2,
+      tools: ["echo", "write_marker"],
+      server: { id: disabledLocal.id, enabled: true }
+    });
+    expect(getUserMcpStatus(disabledLocal.id)).toMatchObject({
+      state: "connected",
+      toolCount: 2,
+      tools: ["echo", "write_marker"]
+    });
+  });
 });

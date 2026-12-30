@@ -159,8 +159,8 @@ export class BotMcpSession {
   /** Task steps can refresh function schemas. Chat SDK loops have a fixed
    * schema, so they receive exactly the same page via discover + call. */
   forNode(trace: ToolTrace, allowed: readonly string[] | undefined, permitted: () => boolean,
-    { fixed = false, readOnly = false, inspect = false, direct = [], grant, grantTargets }: {
-      fixed?: boolean; readOnly?: boolean; inspect?: boolean; direct?: readonly string[];
+    { fixed = false, readOnly = false, inspect = false, preapproved = false, direct = [], grant, grantTargets }: {
+      fixed?: boolean; readOnly?: boolean; inspect?: boolean; preapproved?: boolean; direct?: readonly string[];
       grant?: McpGrantHandler; grantTargets?: readonly McpGrantPreset[];
     } = {}) {
     if (this.closed || !permitted() || allowed?.length === 0) return;
@@ -260,7 +260,7 @@ export class BotMcpSession {
       parameters: z.object({
         serverId: z.string(), query: z.string().max(128).optional(), offset: z.number().int().min(0).optional()
       }).strict(),
-      execute: async ({ serverId, query, offset = 0 }, context) => loadPage(serverId, { query, offset }, context)
+      execute: async ({ serverId, query, offset = 0 }, context) => loadPage(serverId, { query, offset, preapproved }, context)
     });
     const call = tool({
       description: "执行 bot_mcp_connect 返回的当前页工具，name 使用 loaded 中的完整函数名，args 按 inputSchema 填写。",

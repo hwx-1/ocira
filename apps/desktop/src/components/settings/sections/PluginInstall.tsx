@@ -1,6 +1,11 @@
 import React, { useState } from "react";
 import { FolderOpen, PackageOpen } from "lucide-react";
-import type { BotMcpServerConfig, MainstreamMcpEntry } from "@myagent/protocol-sdk";
+import type {
+  BotMcpServerConfig,
+  MainstreamMcpEntry,
+  McpAuthStatusView,
+  UserMcpRuntimeStatus
+} from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { pickFolder, pickPluginZip } from "../../../lib/folder-picker";
 import { ChoiceCheck } from "../../Controls";
@@ -13,17 +18,25 @@ import { PluginResolve } from "./PluginResolve";
 
 export function PluginInstall(
   props: React.ComponentProps<typeof PluginResolve> & {
+    path: string;
+    setPath: (next: string) => void;
     configuredMcpIds?: ReadonlySet<string>;
     userMcpByPreset?: ReadonlyMap<string, BotMcpServerConfig>;
+    userMcpAuth?: Readonly<Record<string, McpAuthStatusView>>;
+    userMcpRuntime?: Readonly<Record<string, UserMcpRuntimeStatus>>;
+    connectingPresetIds?: ReadonlySet<string>;
     mcpBlocker?: string;
+    onTogglePreset?: (entry: MainstreamMcpEntry, enabled: boolean) => void;
     onUserMcpSaved?: (server: BotMcpServerConfig) => void;
   }
 ) {
-  const { busy, run, request, installed, configuredMcpIds, userMcpByPreset, mcpBlocker, onUserMcpSaved } = props;
+  const {
+    busy, run, request, installed, path, setPath, configuredMcpIds, userMcpByPreset,
+    userMcpAuth, userMcpRuntime, connectingPresetIds, mcpBlocker, onTogglePreset, onUserMcpSaved
+  } = props;
   const en = useI18n().lang === "en";
   const [method, setMethod] = useState("mcp");
   const [selectedPreset, setSelectedPreset] = useState<MainstreamMcpEntry | null>(null);
-  const [path, setPath] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState("");
   const localKind = /\.zip$/iu.test(path.trim()) ? "zip" : "folder";
@@ -53,12 +66,16 @@ export function PluginInstall(
         <McpPresetSetup
           entry={selectedPreset}
           existing={userMcpByPreset?.get(selectedPreset.id)}
+          initialAuthStatus={userMcpByPreset?.get(selectedPreset.id) ? userMcpAuth?.[userMcpByPreset.get(selectedPreset.id)!.id] : undefined}
+          initialRuntime={userMcpByPreset?.get(selectedPreset.id) ? userMcpRuntime?.[userMcpByPreset.get(selectedPreset.id)!.id] : undefined}
           busy={busy}
           blocker={mcpBlocker}
           run={run}
           request={request}
           onBack={() => setSelectedPreset(null)}
           onSaved={(server) => { onUserMcpSaved?.(server); }}
+          onConnected={(res) => { if (res.server) onUserMcpSaved?.(res.server); }}
+          onToggle={onTogglePreset ? (enabled) => onTogglePreset(selectedPreset, enabled) : undefined}
           onInstalledNpm={(id, label) => installed(id, label)}
         />
       ) : (
@@ -66,6 +83,12 @@ export function PluginInstall(
           compact
           showSearch
           configuredIds={configuredMcpIds ?? new Set()}
+          userMcpByPreset={userMcpByPreset}
+          userMcpAuth={userMcpAuth}
+          userMcpRuntime={userMcpRuntime}
+          connectingPresetIds={connectingPresetIds}
+          busy={busy}
+          onToggle={onTogglePreset}
           onSelect={(entry) => setSelectedPreset(entry)}
         />
       )

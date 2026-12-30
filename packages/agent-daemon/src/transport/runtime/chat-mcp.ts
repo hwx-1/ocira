@@ -3,9 +3,16 @@ import { randomUUID } from "node:crypto";
 import type { WebSocket } from "ws";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
+import {
+  findMainstreamMcpById,
+  matchMainstreamMcpServer,
+  mcpCatalogSaveInput
+} from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
-import { saveBotMcpServer, saveUserMcpServer } from "../../system/bot-mcp.js";
+import { listUserMcpServers, saveBotMcpServer, saveUserMcpServer } from "../../system/bot-mcp.js";
 import { BotMcpSession, type McpGrantHandler } from "../../mcp/bot-session.js";
+import { getMcpAuthStatus, mcpAuthKey } from "../../mcp/oauth-store.js";
+import { setUserMcpStatus } from "../../mcp/user-mcp-status.js";
 import { mcpGuidance } from "../../mcp/guidance.js";
 import {
   detectRequestedMcpPresets,
@@ -109,9 +116,13 @@ export class ChatMcp {
     "user.mcp.inspect": async ({ params, ws, clientOwner, reply }) => {
       const owner = clientOwner();
       if (!owner) throw new Error("仅支持本机桌面端");
-      if (mcpBlocker()) throw new Error("请先允许 MCP 审批和连接");
+      const block = mcpBlocker();
+      if (block) throw new Error(mcpBlockerReason(block));
       const signal = AbortSignal.timeout(240_000);
       const live = () => !signal.aborted && !mcpBlocker() && this.connections.clients.has(ws) && clientOwner() === owner;
+      const serverId = String(params.id);
+      setUserMcpStatus(serverId, { state: "connecting", updatedAt: Date.now() });
+      this.onUserMcpUpdated?.();
       const session = new BotMcpSession({
         botId: "", taskId: randomUUID(), signal, cwd: process.cwd(),
         servers: mcpSources(undefined, undefined, live).servers,
@@ -129,12 +140,149 @@ export class ChatMcp {
         emit: () => {}, record: () => {}
       });
       try {
-        const serverId = String(params.id);
         const connect = session.forNode({}, undefined, live, { inspect: true })?.().bot_mcp_connect;
         if (!connect?.execute) throw new Error("未找到可用的全局 MCP 服务");
         const result = await connect.execute({ serverId }, { toolCallId: "inspect", messages: [], abortSignal: signal });
         if (result.error) throw new Error(result.error);
+        setUserMcpStatus(serverId, { state: "connected", toolCount: result.total, tools: result.loaded, updatedAt: Date.now() });
+        this.onUserMcpUpdated?.();
         reply({ count: result.total, tools: result.loaded });
+      } catch (err) {
+        setUserMcpStatus(serverId, {
+          state: "error",
+          lastError: err instanceof Error ? err.message : String(err),
+          updatedAt: Date.now()
+        });
+        this.onUserMcpUpdated?.();
+        throw err;
+      } finally {
+        session.close();
+      }
+    },
+    "user.mcp.connect": async ({ params, ws, clientOwner, reply }) => {
+      const owner = clientOwner();
+      if (!owner) throw new Error("仅支持本机桌面端");
+      const block = mcpBlocker();
+      if (block) throw new Error(mcpBlockerReason(block));
+
+      const rawId = typeof params.id === "string" && params.id.trim() ? params.id.trim() : undefined;
+      const rawPresetId = typeof params.presetId === "string" && params.presetId.trim() ? params.presetId.trim() : undefined;
+      const preset = rawPresetId ? findMainstreamMcpById(rawPresetId) : undefined;
+      if (rawPresetId && !preset) throw new Error("未找到对应的主流 MCP 预设");
+
+      const existingServers = listUserMcpServers();
+      let existing = rawId ? existingServers.find((item) => item.id === rawId) : undefined;
+      if (!existing && preset) {
+        existing = existingServers.find(
+          (item) => matchMainstreamMcpServer({ name: item.name, url: item.url, args: item.args })?.id === preset.id
+        );
+      }
+      if (!existing && !preset) throw new Error("未找到对应的全局 MCP 服务");
+
+      const resolvedPreset =
+        preset ?? (existing ? matchMainstreamMcpServer({ name: existing.name, url: existing.url, args: existing.args }) : undefined);
+      const targetTransport = existing?.transport ?? resolvedPreset!.transport;
+      const targetUrl = existing?.url ?? resolvedPreset?.url ?? null;
+
+      // Pre-flight credentials check for token/env-required MCP presets before persisting or spawning.
+      const preflightAuthKey =
+        targetTransport === "http" && targetUrl
+          ? mcpAuthKey({ url: targetUrl })
+          : existing
+            ? mcpAuthKey({ serverId: existing.id })
+            : undefined;
+      const preflightAuth = preflightAuthKey ? getMcpAuthStatus(preflightAuthKey) : undefined;
+      if (resolvedPreset?.authMode === "credentials" && params.forceConnect !== true) {
+        const hasCred = targetTransport === "http"
+          ? Boolean(preflightAuth?.hasBearerToken || preflightAuth?.hasOAuthToken)
+          : Boolean(preflightAuth?.envKeys.length);
+        if (!hasCred) {
+          reply({
+            server: existing ?? null,
+            connected: false,
+            needsCredentials: true,
+            presetId: resolvedPreset.id,
+            auth: preflightAuth
+          });
+          return;
+        }
+      }
+
+      if (targetTransport === "stdio" && params.confirmed !== true) {
+        throw new Error("请先确认启动本机 MCP 命令");
+      }
+
+      // Persist or re-enable server automatically on desktop toggle-on.
+      const server = existing
+        ? existing.enabled
+          ? existing
+          : saveUserMcpServer({
+              id: existing.id,
+              name: existing.name,
+              transport: existing.transport,
+              command: existing.command,
+              args: existing.args,
+              url: existing.url,
+              enabled: true,
+              description: existing.description
+            })
+        : saveUserMcpServer(mcpCatalogSaveInput(resolvedPreset!));
+
+      const signal = AbortSignal.timeout(240_000);
+      const live = () => !signal.aborted && !mcpBlocker() && this.connections.clients.has(ws) && clientOwner() === owner;
+      setUserMcpStatus(server.id, { state: "connecting", updatedAt: Date.now() });
+      this.onUserMcpUpdated?.();
+
+      const session = new BotMcpSession({
+        botId: "", taskId: randomUUID(), signal, cwd: process.cwd(),
+        servers: mcpSources(undefined, undefined, live).servers,
+        approve: async request => {
+          const { summary, command } = mcpReview(request);
+          return !!command && live() && this.review(ws, owner, "全局 MCP", summary, command, signal);
+        },
+        openBrowser: info => {
+          this.connections.sendTo(ws, { type: "mcp.oauth.open", serverName: info.serverName, url: info.url, endpoint: info.endpoint });
+        },
+        onOAuthFinished: info => {
+          this.connections.sendTo(ws, { type: "mcp.oauth.closed", serverName: info.serverName, endpoint: info.endpoint });
+          this.onUserMcpUpdated?.();
+        },
+        emit: () => {}, record: () => {}
+      });
+      try {
+        // The local desktop user explicitly toggled this MCP service on in Plugin Center;
+        // pre-approve the initial initialize + tools/list handshake so OAuth 2.1 opens
+        // immediately in the browser without a redundant confirmation modal.
+        const connect = session.forNode({}, undefined, live, { inspect: true, preapproved: true })?.().bot_mcp_connect;
+        if (!connect?.execute) throw new Error("未找到可用的全局 MCP 服务");
+        const result = await connect.execute({ serverId: server.id }, { toolCallId: "connect", messages: [], abortSignal: signal });
+        if (result.error) throw new Error(result.error);
+        const status = setUserMcpStatus(server.id, {
+          state: "connected",
+          toolCount: result.total,
+          tools: result.loaded,
+          updatedAt: Date.now()
+        });
+        const authKey = server.transport === "http" && server.url
+          ? mcpAuthKey({ url: server.url })
+          : mcpAuthKey({ serverId: server.id });
+        this.onUserMcpUpdated?.();
+        reply({
+          server,
+          connected: true,
+          count: result.total,
+          tools: result.loaded,
+          status,
+          auth: getMcpAuthStatus(authKey)
+        });
+      } catch (err) {
+        setUserMcpStatus(server.id, {
+          state: "error",
+          lastError: err instanceof Error ? err.message : String(err),
+          updatedAt: Date.now()
+        });
+        this.onUserMcpUpdated?.();
+        throw err;
       } finally {
         session.close();
       }

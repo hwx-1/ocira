@@ -17,6 +17,7 @@ import {
   mcpAuthKey,
   saveMcpStaticCredentials
 } from "../../mcp/oauth-store.js";
+import { clearUserMcpStatus, listUserMcpStatuses } from "../../mcp/user-mcp-status.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { mcpBlocker, mcpAccess, mcpSources } from "../mcp-access.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -103,7 +104,8 @@ export class BotResourcesRpc {
           return [srv.id, getMcpAuthStatus(key)];
         })
       );
-      reply({ servers, auth, blocker: mcpBlocker() });
+      const runtime = listUserMcpStatuses(servers.map(srv => srv.id));
+      reply({ servers, auth, runtime, blocker: mcpBlocker() });
     },
     "user.mcp.save": ({ params, reply }) => {
       const server = saveUserMcpServer({
@@ -116,6 +118,9 @@ export class BotResourcesRpc {
         enabled: params.enabled !== false,
         description: typeof params.description === "string" ? params.description : undefined
       });
+      if (!server.enabled) {
+        clearUserMcpStatus(server.id);
+      }
       this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       reply(server);
     },
@@ -123,6 +128,7 @@ export class BotResourcesRpc {
       const id = String(params.id || "");
       const deleted = deleteUserMcpServer(id);
       if (deleted) {
+        clearUserMcpStatus(id);
         try { clearMcpAuth(mcpAuthKey({ serverId: id }), "credentials"); } catch { /* ignore */ }
         this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       }
@@ -176,6 +182,10 @@ export class BotResourcesRpc {
         params.scope === "oauth" || params.scope === "credentials" ? params.scope : "all";
       const cleared = clearMcpAuth(key, scope);
       if (cleared) {
+        for (const srv of listUserMcpServers()) {
+          const srvKey = srv.transport === "http" && srv.url ? mcpAuthKey({ url: srv.url }) : mcpAuthKey({ serverId: srv.id });
+          if (srvKey === key) clearUserMcpStatus(srv.id);
+        }
         this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       }
       reply({ cleared, status: getMcpAuthStatus(key) });

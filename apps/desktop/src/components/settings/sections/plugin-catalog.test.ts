@@ -59,4 +59,42 @@ describe("extensions shared by Settings and Plugins", () => {
     expect(rows[0].type === "user-mcp" ? rows[0].preset?.id : undefined).toBe("notion");
     expect(searchCatalog(rows, "知识库")).toHaveLength(1);
   });
+
+  it("reflects live runtime connection state and errors on user MCP rows", () => {
+    const rows = buildCatalog({
+      ...emptyCatalog,
+      userMcp: [
+        {
+          id: "bmcp_figma",
+          name: "Figma",
+          transport: "http",
+          command: null,
+          args: [],
+          url: "https://mcp.figma.com/mcp",
+          enabled: true,
+          createdAt: 1,
+          updatedAt: 1
+        },
+        {
+          id: "bmcp_broken",
+          name: "Broken MCP",
+          transport: "http",
+          command: null,
+          args: [],
+          url: "https://broken.example/mcp",
+          enabled: true,
+          createdAt: 1,
+          updatedAt: 1
+        }
+      ],
+      userMcpRuntime: {
+        bmcp_figma: { state: "connected", toolCount: 14, tools: ["use_figma"], updatedAt: 2 },
+        bmcp_broken: { state: "error", lastError: "HTTP 502", updatedAt: 2 }
+      }
+    }, {});
+    expect(rows[0].status).toBe("running");
+    expect(rows[0].categories).toEqual(["mcp"]);
+    expect(rows[1].status).toBe("error");
+    expect(rows[1].categories).toEqual(["mcp", "attention"]);
+  });
 });

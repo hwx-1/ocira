@@ -556,7 +556,7 @@ async fn daemon_rpc(
     }
     // A connection test can include a desktop approval and the first browser OAuth login.
     let timeout = match method.as_str() {
-        "bot.mcp.inspect" | "user.mcp.inspect" => 245,
+        "bot.mcp.inspect" | "user.mcp.inspect" | "user.mcp.connect" => 245,
         "pluginV2.install" => 210,
         _ => 120,
     };
