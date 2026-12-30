@@ -9,7 +9,23 @@ import { readBoundedFile } from "../../system/file-reader.js";
 const git = promisify(execFile);
 const ignored = new Set([".git", "node_modules", ".pnpm-store", ".next", ".turbo", "dist", "build", "target", ".venv", "__pycache__"]);
 const MAX_MATCHES = 80;
-const MAX_FILES = 3000;
+const MAX_FILES = 8000;
+const REGEX_META_RE = /[.*+?^$(){}|[\]\\]/;
+/** Regex constructs supported by JS RegExp but unsupported/divergent in POSIX ERE (e.g. macOS BSD git grep -E). */
+const JS_ONLY_REGEX_RE = /\\(?:[sSdDwWbBpPux0-9]|k<)|\(\?[=!<:]|\(\?[a-z-]*[:)]/;
+
+export type WorkspaceSearchMode = "literal" | "ere" | "js-regex";
+
+/** Classify a search query once so Git and filesystem backends share identical matching semantics. */
+export function classifySearchQuery(query: string): WorkspaceSearchMode {
+  if (!REGEX_META_RE.test(query)) return "literal";
+  try {
+    new RegExp(query);
+  } catch {
+    return "literal";
+  }
+  return JS_ONLY_REGEX_RE.test(query) ? "js-regex" : "ere";
+}
 
 export function relativeToolPath(root: string, file: string): string {
   return path.relative(root, file).split(path.sep).join("/");
@@ -135,20 +151,25 @@ export async function searchWorkspace(root: string, dir: string, query: string, 
   if (pattern.includes(":") || path.isAbsolute(pattern) || pattern.split(/[\\/]/).includes("..")) {
     return { error: "filePattern 仅接受所选目录内的相对文件名或通配符" };
   }
+  const mode = classifySearchQuery(query);
   const rel = relativeToolPath(root, dir);
   const target = rel && pattern ? rel + "/" + pattern : rel || pattern;
-  try {
-    // grep already distinguishes no matches (1) from a non-Git directory.
-    // A separate rev-parse process would double the cost of small searches.
-    const args = ["grep", "--threads=1", "-n", "-I", "-e", query, "--", target ? "./" + target : "."];
-    const out = await gitRead(root, args, signal);
-    const lines = out.split("\n").filter(Boolean);
-    return { truncated: lines.length > MAX_MATCHES, matches: lines.slice(0, MAX_MATCHES).join("\n") || "未找到匹配项" };
-  } catch (error) {
-    signal?.throwIfAborted();
-    const cause = error as { code?: number | string; killed?: boolean };
-    if (cause.code === 1) return { matches: "未找到匹配项" };
-    if (cause.killed) return { error: "Git 搜索超时，请缩小搜索范围" };
+  if (mode !== "js-regex") {
+    try {
+      // grep distinguishes no matches (1) from a non-Git directory or unsupported regex (128).
+      // Use -F for plain/invalid-regex literals and -E for POSIX extended regexes (supporting |, +, ?, ()),
+      // plus --untracked so newly created non-ignored files in a worktree are immediately searchable.
+      const flag = mode === "literal" ? "-F" : "-E";
+      const args = ["grep", "--threads=1", "-n", "-I", "--untracked", flag, "-e", query, "--", target ? "./" + target : "."];
+      const out = await gitRead(root, args, signal);
+      const lines = out.split("\n").filter(Boolean);
+      return { truncated: lines.length > MAX_MATCHES, matches: lines.slice(0, MAX_MATCHES).join("\n") || "未找到匹配项" };
+    } catch (error) {
+      signal?.throwIfAborted();
+      const cause = error as { code?: number | string; killed?: boolean };
+      if (cause.code === 1) return { matches: "未找到匹配项" };
+      if (cause.killed) return { error: "Git 搜索超时，请缩小搜索范围" };
+    }
   }
   try {
     const matches = await searchFiles(root, dir, query, pattern, signal);

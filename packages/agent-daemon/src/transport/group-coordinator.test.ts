@@ -1033,3 +1033,119 @@ it("stores an image-only failure without retrying vision or dispatching text", a
     expect(answer).not.toHaveBeenCalled();
   } finally { vision.mockRestore(); }
 });
+
+it("records structured failure diagnostics, carries context into retries, and flags repeated identical failures", async () => {
+  const { send, tasks, answer, hub } = fixture("diag-retry");
+  const { settleAttempt, pendingAttemptId } = await import("../system/task-settlement.js");
+
+  // 1) Initial dispatch: one edit step + one downstream verify step.
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 20,
+    content: block([{ ...rows[0], kind: "edit" }, { ...rows[1], kind: "verify" }]) }]);
+  await send("@all 开始实现协同入口", "start");
+  const firstTaskId = tasks()[0]!.taskId!;
+  const firstAttemptId = pendingAttemptId(firstTaskId)!;
+
+  // Simulate rejected approvals recorded during the first attempt before governor stop.
+  db.createApproval({
+    id: "app_rej_1", taskId: firstTaskId, attemptId: firstAttemptId,
+    actionType: "pty.execCommand", summary: "wc -l", payload: { command: "wc -l a.ts" }
+  });
+  db.resolveApproval("app_rej_1", false, "policy:denied");
+
+  const firstReceipt = settleAttempt(db.getTask(firstTaskId)!, {
+    status: "completed",
+    attemptId: firstAttemptId,
+    commit: false,
+    transcript: {
+      content: "本轮未完成文件写入。已核实目标接入点为 system/task-workspace.ts 与 transport/rpc/chat.ts。FOUNDATION_STATUS: BLOCKED"
+    },
+    executionStop: {
+      reason: "stalled-no-action",
+      nonMutatingSteps: 20,
+      productiveDiscoverySteps: 12,
+      stalledSteps: 8,
+      shellStepsWithoutAction: 3,
+      failedToolSteps: 1,
+      rejectedToolSteps: 1,
+      emptySearchSteps: 4,
+      successfulWrites: 0,
+      successfulDocuments: 0
+    }
+  });
+  // Anti-hallucination boundary: failed edit produces no finalAnswer or board output.
+  expect(firstReceipt?.status).toBe("failed");
+  expect(firstReceipt?.finalAnswer).toBeUndefined();
+  expect(firstReceipt?.error).toContain("未取得相对于任务基线的新提交");
+  expect(firstReceipt?.error).toContain("执行熔断");
+  expect(tasks()[0]!.output).toBeNull();
+  expect(tasks()[1]!.taskId).toBeNull();
+
+  // Structured diagnostic is persisted on receipt_json and readable via groupStepReceipt.
+  const storedReceipt = db.groupStepReceipt(firstTaskId);
+  expect(storedReceipt?.diagnostic).toMatchObject({
+    cause: "governor_stopped",
+    execution: {
+      fileWritesApplied: 0,
+      rejectedApprovals: 1,
+      governorStopReason: "stalled-no-action",
+      nonMutatingSteps: 20,
+      emptySearchSteps: 4
+    }
+  });
+  expect(storedReceipt?.diagnostic?.workerNote).toContain("system/task-workspace.ts");
+
+  // Coordinator review receives structured diagnostic + workerNote (never blind to the real cause).
+  answer.mockResolvedValueOnce([]);
+  await hub.autoDispatch.coordinator.pump("diag-retry");
+  const firstReviewPrompt = String(answer.mock.calls.at(-1)![0].userContent);
+  expect(firstReviewPrompt).toContain('"cause":"governor_stopped"');
+  expect(firstReviewPrompt).toContain("system/task-workspace.ts");
+  expect(db.currentGroupPlan("diag-retry")?.state).toBe("paused");
+
+  // 2) User sends 「继续」: failure_history is preserved and injected as handoff data to the retried worker.
+  await send("继续", "retry-1");
+  await hub.autoDispatch.coordinator.pump("diag-retry");
+  const retriedStep = tasks()[0]!;
+  expect(retriedStep.failureHistory).toHaveLength(1);
+  expect(retriedStep.failureHistory?.[0]).toMatchObject({
+    attempt: 1,
+    taskId: firstTaskId,
+    cause: "governor_stopped",
+    rejectedApprovals: 1,
+    governorStopReason: "stalled-no-action"
+  });
+  const secondTaskId = retriedStep.taskId!;
+  expect(secondTaskId).toBeTruthy();
+  expect(secondTaskId).not.toBe(firstTaskId);
+  const retryRound = db.getTaskRound(secondTaskId, 1);
+  expect(retryRound?.prompt).toContain("上次失败诊断与已核实线索");
+  expect(retryRound?.prompt).toContain("system/task-workspace.ts");
+
+  // 3) Second consecutive failure with the same cause triggers repeatedFailure + explicit escalation notice.
+  const secondAttemptId = pendingAttemptId(secondTaskId)!;
+  settleAttempt(db.getTask(secondTaskId)!, {
+    status: "completed",
+    attemptId: secondAttemptId,
+    commit: false,
+    transcript: { content: "再次受阻。FOUNDATION_STATUS: BLOCKED" },
+    executionStop: {
+      reason: "stalled-no-action",
+      nonMutatingSteps: 22,
+      productiveDiscoverySteps: 14,
+      stalledSteps: 8,
+      shellStepsWithoutAction: 2,
+      failedToolSteps: 0,
+      rejectedToolSteps: 0,
+      emptySearchSteps: 0,
+      successfulWrites: 0,
+      successfulDocuments: 0
+    }
+  });
+  answer.mockResolvedValueOnce([]);
+  await hub.autoDispatch.coordinator.pump("diag-retry");
+  const secondReviewPrompt = String(answer.mock.calls.at(-1)![0].userContent);
+  expect(secondReviewPrompt).toContain('"attemptCount":2');
+  expect(secondReviewPrompt).toContain('"repeatedFailure":true');
+  const notices = db.getGroupMessages("diag-retry", 30).filter(m => m.sender === "system").map(m => m.content);
+  expect(notices.at(-1)).toContain("已连续 2 次因相同原因受阻");
+});

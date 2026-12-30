@@ -1,5 +1,6 @@
 import type { BotMcpSession } from "../../mcp/bot-session.js";
 import type { DagFailure, TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { ExecutionStopSummary, ExecutionTelemetry } from "../../orchestrator/agent/governor.js";
 import type { EphemeralAgentSwarm } from "../../orchestrator/ephemeral-swarm.js";
 import type { WorktreeRevision } from "../../sandbox/git-worktree.js";
 import type { WorkspaceChecks } from "../../orchestrator/workspace-checks.js";
@@ -36,6 +37,8 @@ export interface ActiveTask {
   workflowParked?: boolean;
   transcript?: import("../../system/task-settlement.js").TurnTranscript;
   failure?: DagFailure;
+  executionStop?: ExecutionStopSummary;
+  executionTelemetry?: ExecutionTelemetry;
   reported?: "completed" | "waiting_input" | "failed";
   checks?: WorkspaceChecks;
   verified?: TaskCheckReceipt[];

@@ -12,6 +12,8 @@ import {
   WorktreeCommitError, commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
 } from "../sandbox/git-worktree.js";
 import { extractGitErrorDetail, observeWorktreeDirty } from "../sandbox/worktree-transaction.js";
+import type { ExecutionStopSummary, ExecutionTelemetry } from "../orchestrator/agent/governor.js";
+import { buildFailureDiagnostic, buildNoCommitDiagnostic, type DeliveryDiagnostic } from "./delivery-diagnostic.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
 import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
 import { recordBotReminder } from "./bot-reminders.js";
@@ -50,6 +52,9 @@ interface Intent {
   evidence?: "executor" | "user_review";
   checks?: TaskCheckReceipt[];
   transcript?: TurnTranscript;
+  executionStop?: ExecutionStopSummary;
+  executionTelemetry?: ExecutionTelemetry;
+  diagnostic?: DeliveryDiagnostic;
 }
 
 interface Settlement extends Intent {
@@ -138,18 +143,66 @@ function rejectReadOnlyChanges(intent: Intent): Intent {
 
 function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: VerifiedCommit) {
   const { id: taskId, round } = task;
+  const rawTranscript = intent.transcript?.content;
   // A text-only exit cannot satisfy a requested code delivery. Recheck here so
   // that normal completion and recovery apply the same gate before releasing dependants.
   const stepKind = task.groupId && intent.status === "completed" ? boardFor(task)?.planKind : undefined;
   if (readOnlyGroupFiles(stepKind) && committed && (committed.hasChanges || committed.commitSha !== task.baseRef)) {
     intent = rejectReadOnlyChanges(intent);
+    intent.diagnostic = buildFailureDiagnostic({
+      sqlite: db.db,
+      task,
+      attemptId: attempt.id,
+      cause: "read_only_modified",
+      summary: intent.error ?? "只读步骤产生了文件改动",
+      files: intent.files,
+      committed,
+      executionStop: intent.executionStop,
+      executionTelemetry: intent.executionTelemetry,
+      workerTranscript: rawTranscript
+    });
   }
   if (stepKind === "edit" &&
       (!committed?.hasChanges || committed.commitSha === task.baseRef)) {
-    const error = intent.files?.applied
-      ? "本步骤要求修改文件，虽有本地文件写入记录但未取得相对于任务基线的新提交（请检查目标路径是否被 .gitignore 忽略或已被还原）。已停止后续派发。"
-      : "本步骤要求修改文件，但未取得相对于任务基线的新提交。已停止后续派发。";
-    intent = { ...intent, status: "failed", evidence: undefined, continueNext: false, error };
+    const dirty = intent.files?.dirty ?? (task.worktreeState === "active" && task.worktreePath && task.branchName && task.baseRef
+      ? observeWorktreeDirty(worktree(task)) : undefined);
+    const { diagnostic, error } = buildNoCommitDiagnostic({
+      sqlite: db.db,
+      task,
+      attemptId: attempt.id,
+      files: intent.files,
+      committed,
+      dirty,
+      executionStop: intent.executionStop,
+      executionTelemetry: intent.executionTelemetry,
+      workerTranscript: rawTranscript
+    });
+    intent = {
+      ...intent,
+      status: "failed",
+      evidence: undefined,
+      continueNext: false,
+      error,
+      diagnostic,
+      failure: { nodeId: intent.failure?.nodeId ?? "delivery", stage: "verification", summary: diagnostic.summary }
+    };
+  }
+  if (intent.status === "failed" && !intent.diagnostic && task.groupId) {
+    intent = {
+      ...intent,
+      diagnostic: buildFailureDiagnostic({
+        sqlite: db.db,
+        task,
+        attemptId: attempt.id,
+        cause: intent.unverifiable && intent.error?.includes("自动提交失败") ? "commit_failed" : "execution_error",
+        summary: intent.error || intent.failure?.summary || "任务执行失败",
+        files: intent.files,
+        committed,
+        executionStop: intent.executionStop,
+        executionTelemetry: intent.executionTelemetry,
+        workerTranscript: rawTranscript
+      })
+    };
   }
   const { status, error, input, evidence } = intent;
   // Never publish a model's completion claim after the actual delivery failed.
@@ -203,6 +256,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     const receipt = {
       type: "task.finished", status, ...(evidence && { evidence }), ...(input && { input }),
       ...(status === "failed" && intent.failure && { failure: intent.failure }),
+      ...(status === "failed" && intent.diagnostic && { diagnostic: intent.diagnostic }),
       ...(error && { error }), ...(committed && { commitSha: committed.commitSha }),
       ...(intent.files && { files: intent.files }),
       ...(intent.checks?.length && { checks: intent.checks }),
@@ -215,6 +269,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     };
     // Retain compact evidence independently of editable conversation history. No prompts, tool output or questions.
     const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks, files: intent.files,
+      ...(status === "failed" && intent.diagnostic && { diagnostic: intent.diagnostic }),
       commitSha: committed?.commitSha, checkedCommit: !!(committed && intent.checkedCommit), delivery: receipt.delivery };
     db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")
       .run(JSON.stringify(proof), attempt.id);
@@ -295,6 +350,8 @@ function settleWorktreeCommit(
         revision: intent.revision,
         checks: intent.checks,
         transcript: intent.transcript,
+        executionStop: intent.executionStop,
+        executionTelemetry: intent.executionTelemetry,
         status: "failed",
         unverifiable: true,
         error
@@ -326,6 +383,8 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
   });
   let intent: Intent = {
     ...verdict, transcript: options.transcript,
+    executionStop: options.executionStop,
+    executionTelemetry: options.executionTelemetry,
     ...(verdict.status === "failed" && options.failure && { failure: options.failure }),
     continueNext: verdict.status === options.status && options.continueNext,
     discardQueued: options.discardQueued

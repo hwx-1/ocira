@@ -1,5 +1,6 @@
 import { matchesGroupDelivery } from "../../group-plan/delivery.js";
 import type Database from "better-sqlite3";
+import type { DeliveryDiagnostic } from "../../system/delivery-diagnostic.js";
 import { GROUP_BOARD_TASK_SELECT, parseGroupBoardTask, type GroupBoardTaskRaw, type GroupBoardTaskRow } from "./board-records.js";
 
 /** Read-only evidence tied to the executor attempt and the exact Git commit. */
@@ -16,6 +17,7 @@ export function createPlanDeliveries(db: Database.Database) {
       json_extract(a.receipt_json, '$.files.outcome') AS fileOutcome,
       json_extract(a.receipt_json, '$.files.required') AS required,
       json_extract(a.receipt_json, '$.files.missing') AS missing,
+      json_extract(a.receipt_json, '$.diagnostic') AS diagnosticJson,
       json_extract(e.event_json, '$.failure.stage') AS stage,
       json_extract(e.event_json, '$.failure.summary') AS summary,
       a.status='failed' AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE task_id=a.task_id)
@@ -33,15 +35,28 @@ export function createPlanDeliveries(db: Database.Database) {
         AND (b.delivery_attempt_id IS NULL OR a.id=b.delivery_attempt_id)
       ORDER BY a.round, a.receipt_seq DESC LIMIT 1`).get(taskId) as
         { status: string; groupDeliveryVersion: number; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
-          fileOutcome?: string; required?: number; missing?: number;
+          fileOutcome?: string; required?: number; missing?: number; diagnosticJson?: string | null;
           changedFiles: number | null; diffStat: string | null; stage?: string; summary?: string; noRecordedActions: number } | undefined;
     if (!row) return;
     // CLI tools run outside tool_calls. Only a failed planning call may use that
     // log to rule out a retry. Completed work is described by its verified Git event.
-    const { noRecordedActions, ...proof } = row;
+    const { noRecordedActions, diagnosticJson, ...proof } = row;
+    let diagnostic: DeliveryDiagnostic | undefined;
+    if (diagnosticJson) {
+      try {
+        const parsed = JSON.parse(diagnosticJson) as DeliveryDiagnostic;
+        if (parsed && typeof parsed === "object" && typeof parsed.cause === "string") diagnostic = parsed;
+      } catch {
+        diagnostic = undefined;
+      }
+    }
     const retryablePlanningFailure = row.status === "failed" && row.stage === "planning" && !!noRecordedActions &&
       !row.commitSha && ["请求超时", "无法连接到服务端点"].includes(row.summary ?? "");
-    return { ...proof, ...(retryablePlanningFailure && { retryablePlanningFailure }) };
+    return {
+      ...proof,
+      ...(diagnostic && { diagnostic }),
+      ...(retryablePlanningFailure && { retryablePlanningFailure })
+    };
   }
 
   function verifiedGroupCommit(step: GroupBoardTaskRow) {

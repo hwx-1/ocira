@@ -161,5 +161,76 @@ describe("AgentExecutionGovernor", () => {
     // Circuit-breaker stop closes tools cleanly for the final summary turn.
     expect(requests[4].tools).toEqual({});
     expect(requests[4].allowWrite).toBe(false);
+    // Structured stop telemetry is surfaced to downstream DAG settlement.
+    expect(res.executionStop).toMatchObject({ reason: "duplicate-loop" });
+    expect(res.executionTelemetry).toBeDefined();
+  });
+
+  it("gives productive novel multi-file discovery a wider budget than stalled/empty exploration", () => {
+    const governor = new AgentExecutionGovernor({ workspaceWrite: true });
+    const tools = ["fs_readFile", "fs_editFile", "fs_searchCode", "fs_listDir"];
+
+    // 15 distinct novel file reads should NOT prematurely nudge at step 10.
+    for (let i = 1; i <= 15; i++) {
+      const decision = governor.evaluate(
+        stepMessages("fs_readFile", { filePath: `src/module-${i}.ts` }, { content: `export const x${i} = ${i};` }, `r${i}`),
+        tools
+      );
+      expect(decision, `step ${i}`).toEqual({ action: "continue" });
+    }
+    expect(governor.telemetry()).toMatchObject({
+      nonMutatingSteps: 15,
+      productiveDiscoverySteps: 15,
+      stalledSteps: 0
+    });
+
+    // Reaching discoveryNudgeAfter (default 22) eventually nudges cleanly.
+    let nudgedAt = 0;
+    for (let i = 16; i <= 25; i++) {
+      const decision = governor.evaluate(
+        stepMessages("fs_readFile", { filePath: `src/module-${i}.ts` }, { content: `export const x${i} = ${i};` }, `r${i}`),
+        tools
+      );
+      if (decision.action === "nudge") {
+        nudgedAt = i;
+        expect(decision.reason).toBe("stalled-exploration");
+        break;
+      }
+    }
+    expect(nudgedAt).toBe(22);
+  });
+
+  it("emits a targeted blocked-tools nudge when consecutive steps hit denials or zero-hit searches", () => {
+    const governor = new AgentExecutionGovernor({ workspaceWrite: true });
+    const tools = ["fs_readFile", "fs_editFile", "fs_searchCode", "pty_execCommand"];
+
+    expect(governor.evaluate(
+      stepMessages("pty_execCommand", { command: "wc -l a.ts" }, { exitCode: -1, status: "rejected", output: "policy denied" }, "b1"),
+      tools
+    )).toEqual({ action: "continue" });
+    expect(governor.evaluate(
+      stepMessages("fs_searchCode", { query: "foo|bar" }, { matches: "未找到匹配项" }, "b2"),
+      tools
+    )).toEqual({ action: "continue" });
+    expect(governor.evaluate(
+      stepMessages("fs_searchCode", { query: "baz|qux" }, { matches: "未找到匹配项" }, "b3"),
+      tools
+    )).toEqual({ action: "continue" });
+
+    const nudge = governor.evaluate(
+      stepMessages("fs_searchCode", { query: "abc|def" }, { matches: "未找到匹配项" }, "b4"),
+      tools
+    );
+    expect(nudge).toMatchObject({ action: "nudge", reason: "blocked-tools" });
+    if (nudge.action === "nudge") {
+      expect(nudge.message).toContain("策略/权限拒绝 1 次");
+      expect(nudge.message).toContain("空命中检索 3 次");
+    }
+    expect(governor.telemetry()).toMatchObject({
+      rejectedToolSteps: 1,
+      emptySearchSteps: 3,
+      productiveDiscoverySteps: 0,
+      stalledSteps: 4
+    });
   });
 });

@@ -110,7 +110,7 @@ export class PtySandboxRunner {
         background: z.boolean().optional().describe("长命令请设为 true：后台运行，立即返回 jobId，不受前台超时限制"),
         timeoutSec: z.number().optional().describe("前台命令超时秒数，默认 60，最大 600；background=true 时忽略")
       }),
-      execute: ({ command, reason: rawReason, background, timeoutSec, readOnly }) => taskSandbox.run(readOnly ? "read-only" : undefined, async () => {
+      execute: ({ command, reason: rawReason, background, timeoutSec, readOnly }) => taskSandbox.runConfined(readOnly ? "read-only" : undefined, async () => {
         const abortSignal = sandboxSignal(taskId, taskSignal);
         const reason = rawReason?.trim() || "执行终端命令";
         if (abortSignal?.aborted) {
@@ -154,11 +154,13 @@ export class PtySandboxRunner {
         if (abortSignal?.aborted) {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }
+        const authSettings = taskSandbox.commandMode() ? engineSettings.getTaskAuthorization() : settings;
         const validateApproval = (live: EngineSettings) => {
-          const changed = decision.autoLocal ? !fullAccessAutoApproval(live) :
-            settings.approval.policy !== live.approval.policy ||
-            settings.approval.reviewer !== live.approval.reviewer ||
-            !isDeepStrictEqual(settings.approval.allowedCommandPrefixes, live.approval.allowedCommandPrefixes);
+          const liveAuth = taskSandbox.commandMode() ? engineSettings.getTaskAuthorization() : live;
+          const changed = decision.autoLocal ? !fullAccessAutoApproval(liveAuth) :
+            authSettings.approval.policy !== liveAuth.approval.policy ||
+            authSettings.approval.reviewer !== liveAuth.approval.reviewer ||
+            !isDeepStrictEqual(authSettings.approval.allowedCommandPrefixes, liveAuth.approval.allowedCommandPrefixes);
           if (changed || (decision.conversationGrantCurrent && !decision.conversationGrantCurrent())) {
             throw new Error(TERMINAL_POLICY_CHANGED);
           }

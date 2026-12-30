@@ -1,5 +1,6 @@
 import path from "node:path";
 import { COMPUTER_TOOL_NAMES, effectiveApprovalPolicy, type EngineSettings } from "@myagent/protocol-sdk";
+import { taskSandbox } from "../context/task-sandbox.js";
 import { engineSettings } from "../system/settings.js";
 
 type Segment = readonly string[];
@@ -126,9 +127,15 @@ export function decideApproval(params: {
   externalOutput?: boolean;
 }): ApprovalOutcome {
   const settings = engineSettings.get();
+  // When a single shell command voluntarily narrows OS execution via commandMode (e.g. readOnly: true),
+  // keep OS confinement strict (settings.sandbox.mode === "read-only"), while evaluating shell approval
+  // authority against the task's actual authorization scope (effective + taskMode, without commandMode).
+  const authSettings = params.actionType === "pty.execCommand" && taskSandbox.commandMode()
+    ? engineSettings.getTaskAuthorization()
+    : settings;
   const { approval, sandbox } = settings;
-  const policy = effectiveApprovalPolicy(sandbox.mode, approval.policy);
-  const neverAsk = approval.policy === "never";
+  const policy = effectiveApprovalPolicy(authSettings.sandbox.mode, authSettings.approval.policy);
+  const neverAsk = authSettings.approval.policy === "never";
   const ask = (reason: string): ApprovalOutcome => neverAsk
     ? { decision: "deny", reason: `审批策略「从不询问」：此操作需要审批，已拒绝（${reason}）` }
     : { decision: "ask", reason };
@@ -153,14 +160,15 @@ export function decideApproval(params: {
 
   const localShell = params.localOrigin === "shell" && params.actionType === "pty.execCommand";
   const localFile = params.localOrigin === "file" && params.actionType === "fs.writeFile";
-  if (fullAccessAutoApproval(settings) && (localShell || localFile)) {
+  if ((localShell && fullAccessAutoApproval(authSettings)) || (localFile && fullAccessAutoApproval(settings))) {
     return { decision: "allow", reason: "完全访问：本机终端和文件操作免逐项确认", policy: "local-auto" };
   }
-  if (policy === "workspace-auto" && sandbox.mode === "workspace-write" &&
-      (localFile || localShell && params.shellConfined)) {
+  if (policy === "workspace-auto" &&
+      ((localFile && sandbox.mode === "workspace-write") ||
+       (localShell && authSettings.sandbox.mode === "workspace-write" && params.shellConfined))) {
     return { decision: "allow", reason: "工作区预设：在授权边界内执行", policy: "workspace-auto" };
   }
-  if (policy === "workspace-auto" && sandbox.mode === "workspace-write" && localShell) {
+  if (policy === "workspace-auto" && authSettings.sandbox.mode === "workspace-write" && localShell) {
     return ask("缺少可核验的系统终端隔离，需要本次人工审批");
   }
 

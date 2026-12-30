@@ -144,7 +144,8 @@ export class SandboxToolRuntime {
           }
           // Read-only terminal concurrency is enforced at the OS boundary,
           // including ordinary inspection commands without a model hint.
-          return taskSandbox.run(name === "pty.execCommand" && reservation.access === "read" ? "read-only" : undefined,
+          // Use runConfined so per-command OS isolation does not downgrade task-level shell approval authority.
+          return taskSandbox.runConfined(name === "pty.execCommand" && reservation.access === "read" ? "read-only" : undefined,
             () => execute(args, context));
         });
         round?.jobs.add(job);

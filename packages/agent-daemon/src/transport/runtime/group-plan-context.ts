@@ -22,12 +22,35 @@ export function items(plan: GroupPlan) {
   return db.groupPlanSteps(plan);
 }
 export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
-  return rows.map(row => ({
-    id: row.id, kind: row.planKind, title: row.title, bot: members.find(b => b.id === row.assigneeBotId)?.name,
-    instruction: row.instruction.slice(0, 1200), status: row.status, taskId: row.taskId, dependencies: row.dependencyIds,
-    receipt: row.taskId ? db.groupStepReceipt(row.taskId) : undefined,
-    result: (row.output || row.error || "").slice(-1200)
-  }));
+  return rows.map(row => {
+    const receipt = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
+    const history = row.failureHistory ?? [];
+    const currentCause = receipt?.diagnostic?.cause;
+    const repeatedFailure = row.status === "failed" && (
+      Boolean(currentCause && history.some(item => item.cause === currentCause)) ||
+      (!currentCause && history.length > 0 && history.at(-1)?.error === row.error)
+    );
+    const attemptCount = history.length + (row.taskId ? 1 : 0);
+    return {
+      id: row.id, kind: row.planKind, title: row.title, bot: members.find(b => b.id === row.assigneeBotId)?.name,
+      instruction: row.instruction.slice(0, 1200), status: row.status, taskId: row.taskId, dependencies: row.dependencyIds,
+      receipt,
+      ...(history.length > 0 && {
+        attemptCount,
+        repeatedFailure,
+        previousFailures: history.slice(-3).map(item => ({
+          attempt: item.attempt,
+          cause: item.cause,
+          summary: item.summary,
+          toolCalls: item.toolCalls,
+          fileWritesApplied: item.fileWritesApplied,
+          rejectedApprovals: item.rejectedApprovals,
+          governorStopReason: item.governorStopReason
+        }))
+      }),
+      result: (row.output || row.error || "").slice(-1200)
+    };
+  });
 }
 export function post(services: Services, groupId: string, threadId: string, content: string, meta: Record<string, unknown> = {}) {
   const message = db.appendGroupMessage({ groupId, threadId, content, sender: "system", botId: null, kind: "text", taskId: null, meta });

@@ -72,8 +72,12 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
         decision.action === "fallback"
           ? decision.plan.progressNotice
           : decision.action === "stop"
-            ? "\n🛑 [执行熔断] 检测到持续空转或重复调用，正在收敛并汇总当前结果...\n"
-            : "\n🧭 [执行收敛] 已提醒模型停止重复探索，立即落实代码修改或文件输出。\n"
+            ? decision.reason === "stalled-no-action"
+              ? "\n🛑 [执行熔断] 探索步数已达上限且尚未开始写入修改，正在收敛并汇总阻塞原因...\n"
+              : "\n🛑 [执行熔断] 检测到持续空转或重复调用，正在收敛并汇总当前结果...\n"
+            : decision.reason === "blocked-tools"
+              ? "\n🧭 [执行纠偏] 检测到连续工具受阻或空命中，已提醒调整定位方式或直接汇报阻塞点。\n"
+              : "\n🧭 [执行收敛] 已提醒模型停止继续探索，立即落实代码修改或文件输出。\n"
       ),
       summarizing: () => progress("\n⏱ [步数接近上限] 正在汇总当前进展与验证结果...\n")
     }

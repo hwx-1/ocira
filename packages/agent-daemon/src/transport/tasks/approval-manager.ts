@@ -269,7 +269,9 @@ export class ApprovalManager {
 
     const interactive = trustedLocalWorkspace && !request.requireHuman;
     const localShell = interactive && localOrigin === "shell" && params.actionType === "pty.execCommand";
-    const resumable = localShell && reviewSettings.sandbox.mode === "full-access" ||
+    const sandboxScope = taskSandbox.snapshot();
+    const shellAuthSettings = localShell && taskSandbox.commandMode() ? engineSettings.getTaskAuthorization() : reviewSettings;
+    const resumable = localShell && shellAuthSettings.sandbox.mode === "full-access" ||
       interactive && localOrigin === "file" && params.actionType === "fs.writeFile";
     const events: Record<string, unknown>[] = [{ ...params, payload: storedPayload, type: "approval.required", approvalId,
       ...(resumable && { canResumeWithFullAccess: true }) }];
@@ -292,9 +294,11 @@ export class ApprovalManager {
             : this.isTrustedLocalWorkspaceAttempt(current, signal, true);
           if (this.tasks.state.activeTasks.get(params.taskId) !== reviewAttempt || !stillTrusted
               || botRequiresManualApproval(current)) return false;
-          if (localOrigin === "shell" && !sameTerminalProfile(reviewSettings.sandbox, engineSettings.get().sandbox)) return false;
-          const next = decideApproval(request);
-          return next.decision === "allow" && next.policy === "local-auto";
+          return taskSandbox.runScope(sandboxScope, () => {
+            if (localOrigin === "shell" && !sameTerminalProfile(reviewSettings.sandbox, engineSettings.get().sandbox)) return false;
+            const next = decideApproval(request);
+            return next.decision === "allow" && next.policy === "local-auto";
+          });
         };
       }
       // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策

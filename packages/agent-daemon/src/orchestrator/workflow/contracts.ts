@@ -8,6 +8,7 @@ import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
 import type { TaskTurnIntent } from "../prompt-intent.js";
 import type { AgentLoopInput, AgentLoopResult, TaskModelSelection } from "../agent/contracts.js";
+import type { ExecutionStopSummary, ExecutionTelemetry } from "../agent/governor.js";
 import type { WorkflowServices } from "./services.js";
 import type { WorkflowEdits } from "./revisions.js";
 import type { SuggestionSource } from "./suggestion.js";
@@ -39,6 +40,8 @@ export interface RuntimeDagNode extends PlannedDagNode {
   canWriteWorkspace?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: ToolLedgerEntry[];
+  executionStop?: ExecutionStopSummary;
+  executionTelemetry?: ExecutionTelemetry;
 }
 
 /** A node receives a bounded tool catalog, never the MCP process or credentials. */
@@ -98,6 +101,8 @@ export interface DagEngineHooks {
     sourceNodeId?: string;
     input?: TaskInput;
     toolSummary?: string;
+    executionStop?: ExecutionStopSummary;
+    executionTelemetry?: ExecutionTelemetry;
   }) => void;
   /** 可选：在工具步之间拉取用户实时纠偏（steer）消息，不中断当前推理上下文 */
   consumeSteeringMessages?: (taskId: string, signal?: AbortSignal) => string[];

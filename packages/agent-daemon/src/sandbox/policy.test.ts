@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { COMPUTER_TOOL_NAMES, EngineSettingsSchema, resolveEngineSettings } from "@myagent/protocol-sdk";
+import { taskSandbox } from "../context/task-sandbox.js";
 import { engineSettings, EngineSettingsStore } from "../system/settings.js";
 import { decideApproval, fullAccessAutoApproval, isAllowedWritePath, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
 
@@ -269,5 +270,49 @@ describe("decideApproval", () => {
         command: "pnpm test"
       }).decision
     ).toBe("ask");
+  });
+
+  it("keeps full-access and workspace-auto shell approval when per-command read-only confinement is active", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-confined-auth-"));
+    const file = path.join(dir, "settings.json");
+    const piped = { actionType: "pty.execCommand", command: "pwd && ls docs/ | head -50", localOrigin: "shell" as const, shellConfined: true };
+    const write = { actionType: "fs.writeFile", filePath: "src/a.ts", localOrigin: "file" as const };
+    try {
+      // 1) full-access + never + per-command readOnly confinement: shell stays allowed (local-auto), file write stays hard-denied.
+      fs.writeFileSync(file, JSON.stringify({ sandbox: { mode: "full-access" }, approval: { policy: "never" } }));
+      const fullStore = new EngineSettingsStore(file);
+      vi.spyOn(engineSettings, "get").mockImplementation(() => fullStore.get());
+      vi.spyOn(engineSettings, "getTaskAuthorization").mockImplementation(() => fullStore.getTaskAuthorization());
+      taskSandbox.runConfined("read-only", () => {
+        expect(engineSettings.get().sandbox.mode).toBe("read-only");
+        expect(engineSettings.getTaskAuthorization().sandbox.mode).toBe("full-access");
+        expect(decideApproval(piped)).toMatchObject({ decision: "allow", policy: "local-auto" });
+        expect(decideApproval({ ...piped, localOrigin: undefined }).decision).toBe("deny");
+        expect(decideApproval(write).decision).toBe("deny");
+      });
+
+      // 2) task-level read-only + per-command readOnly confinement: NEVER escalates back to full-access.
+      taskSandbox.run("read-only", () => {
+        taskSandbox.runConfined("read-only", () => {
+          expect(engineSettings.getTaskAuthorization().sandbox.mode).toBe("read-only");
+          expect(decideApproval(piped).decision).toBe("deny");
+        });
+      });
+
+      // 3) workspace-write + workspace-auto + per-command readOnly confinement: confined shell stays allowed (workspace-auto).
+      vi.restoreAllMocks();
+      fs.writeFileSync(file, JSON.stringify({ sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" } }));
+      const wsStore = new EngineSettingsStore(file);
+      vi.spyOn(engineSettings, "get").mockImplementation(() => wsStore.get());
+      vi.spyOn(engineSettings, "getTaskAuthorization").mockImplementation(() => wsStore.getTaskAuthorization());
+      taskSandbox.runConfined("read-only", () => {
+        expect(engineSettings.get().sandbox.mode).toBe("read-only");
+        expect(decideApproval(piped)).toMatchObject({ decision: "allow", policy: "workspace-auto" });
+        expect(decideApproval(write).decision).toBe("deny");
+      });
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

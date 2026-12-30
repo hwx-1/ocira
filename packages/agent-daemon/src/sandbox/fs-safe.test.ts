@@ -393,6 +393,42 @@ describe("createWorkspaceTools 多根", () => {
     await search({ dir: "agent/src", filePattern: "*.ts" });
   });
 
+  it("fs.searchCode 在 Git 仓库中统一支持 ERE 分支(|)、JS 正则(\\s)、未跟踪文件与非法正则降级", async () => {
+    const repo = path.join(base, "regex-repo");
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".gitignore"), "ignored.ts\n");
+    fs.writeFileSync(path.join(repo, "src", "a.ts"), "export function attachTaskWorktree() {}\nconst cfg = { tools:   { ok: true } };\n");
+    fs.writeFileSync(path.join(repo, "src", "b.ts"), "export function attachWorkerWorktree() {}\nconst raw = 'broken[pattern';\n");
+    fs.writeFileSync(path.join(repo, "ignored.ts"), "attachTaskWorktree\n");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["add", ".gitignore", "src/a.ts", "src/b.ts"], { cwd: repo });
+    // 新建未跟踪但未被忽略的文件也应被搜到
+    fs.writeFileSync(path.join(repo, "src", "fresh.ts"), "export const freshSymbol = 42;\n");
+
+    const tools = createWorkspaceTools({ primary: repo, extra: [] }, "regex-repo", async () => ({ approved: true }));
+    const alt = await tools["fs.searchCode"].execute!(
+      { query: "attachTaskWorktree|attachWorkerWorktree", dir: "src", filePattern: "*.ts" } as never, {} as never
+    ) as { matches: string };
+    expect(alt.matches).toContain("src/a.ts:1:");
+    expect(alt.matches).toContain("src/b.ts:1:");
+    expect(alt.matches).not.toContain("ignored.ts");
+
+    const jsRegex = await tools["fs.searchCode"].execute!(
+      { query: "tools:\\s*\\{", dir: "src", filePattern: "*.ts" } as never, {} as never
+    ) as { matches: string };
+    expect(jsRegex.matches).toContain("src/a.ts:2:");
+
+    const untracked = await tools["fs.searchCode"].execute!(
+      { query: "freshSymbol", dir: "src" } as never, {} as never
+    ) as { matches: string };
+    expect(untracked.matches).toContain("src/fresh.ts:1:");
+
+    const invalid = await tools["fs.searchCode"].execute!(
+      { query: "broken[pattern", dir: "src" } as never, {} as never
+    ) as { matches: string };
+    expect(invalid.matches).toContain("src/b.ts:2:");
+  });
+
   it("fs.listDir 跳过 node_modules 并返回清晰目录树，fs.searchCode 在非 Git 目录可检索", async () => {
     fs.mkdirSync(path.join(primary, "node_modules", "pkg"), { recursive: true });
     fs.writeFileSync(path.join(primary, "node_modules", "pkg", "ignored.ts"), "SEARCH_TARGET_TOKEN");

@@ -6,6 +6,7 @@ import type { ToolLedgerEntry } from "../dependency-handoff.js";
 import { nodeFailure, unresolvedNodes } from "../dag-failure.js";
 import { composeFinalAnswer } from "../final-answer.js";
 import { resolveTurnFollowUp } from "../turn-follow-up.js";
+import type { ExecutionStopSummary, ExecutionTelemetry } from "../agent/governor.js";
 import { checkDelivery } from "./delivery.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import { throwIfAborted } from "./failure-policy.js";
@@ -156,6 +157,43 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
   }
 }
 
+function aggregateTelemetry(nodes: readonly RuntimeDagNode[]): {
+  executionStop?: ExecutionStopSummary;
+  executionTelemetry?: ExecutionTelemetry;
+} {
+  let executionStop: ExecutionStopSummary | undefined;
+  let hasTelemetry = false;
+  const totals: ExecutionTelemetry = {
+    nonMutatingSteps: 0,
+    productiveDiscoverySteps: 0,
+    stalledSteps: 0,
+    shellStepsWithoutAction: 0,
+    failedToolSteps: 0,
+    rejectedToolSteps: 0,
+    emptySearchSteps: 0,
+    successfulWrites: 0,
+    successfulDocuments: 0
+  };
+  for (const node of nodes) {
+    if (node.executionStop) executionStop = node.executionStop;
+    if (!node.executionTelemetry) continue;
+    hasTelemetry = true;
+    totals.nonMutatingSteps += node.executionTelemetry.nonMutatingSteps;
+    totals.productiveDiscoverySteps += node.executionTelemetry.productiveDiscoverySteps;
+    totals.stalledSteps += node.executionTelemetry.stalledSteps;
+    totals.shellStepsWithoutAction += node.executionTelemetry.shellStepsWithoutAction;
+    totals.failedToolSteps += node.executionTelemetry.failedToolSteps;
+    totals.rejectedToolSteps += node.executionTelemetry.rejectedToolSteps;
+    totals.emptySearchSteps += node.executionTelemetry.emptySearchSteps;
+    totals.successfulWrites += node.executionTelemetry.successfulWrites;
+    totals.successfulDocuments += node.executionTelemetry.successfulDocuments;
+  }
+  return {
+    ...(executionStop ? { executionStop } : {}),
+    ...(hasTelemetry ? { executionTelemetry: totals } : {})
+  };
+}
+
 export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   retryDelivery: (node: RuntimeDagNode) => Promise<void>) {
   const outcome = await resolveOutcome(host, run, retryDelivery);
@@ -183,10 +221,13 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
       })
     : undefined;
   throwIfAborted(abortSignal);
+  const { executionStop, executionTelemetry } = aggregateTelemetry(nodes);
   host.hooks.onTurnCompleted?.({
     taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, followUp, sourceNodeId: answer.sourceNodeId,
     input: outcome.status === "waiting_input" ? outcome.input : undefined,
-    toolSummary: summarizeToolLedger(nodes.flatMap(n => [...n.previousLedger ?? [], ...n.toolLedger ?? []]))
+    toolSummary: summarizeToolLedger(nodes.flatMap(n => [...n.previousLedger ?? [], ...n.toolLedger ?? []])),
+    ...(executionStop ? { executionStop } : {}),
+    ...(executionTelemetry ? { executionTelemetry } : {})
   });
   if (outcome.status !== "failed") {
     host.hooks.broadcast({

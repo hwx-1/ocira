@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CoreTool } from "ai";
 import { z } from "zod";
 import { engineSettings } from "../../system/settings.js";
+import { decideApproval } from "../policy.js";
 import { PtySandboxRunner } from "../pty-runner.js";
 import { SandboxToolRuntime } from "./workspace-tools.js";
 import { currentSandboxInstance } from "./instance-pool.js";
@@ -190,6 +191,30 @@ it.skipIf(process.platform !== "darwin")("enforces the read-only flag in the OS 
   expect(runtime.snapshot().peak).toBe(2);
   expect(fs.existsSync(path.join(root, "leak"))).toBe(false);
   expect(engineSettings.get().sandbox.mode).toBe("full-access");
+});
+
+it.skipIf(process.platform !== "darwin")("preserves full-access + never auto-approval for piped readOnly commands while enforcing OS read-only confinement", async () => {
+  vi.stubEnv("SHELL", "/bin/sh");
+  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "never" } });
+  const runner = new PtySandboxRunner(() => {}, async (req, _signal, shellConfined) => {
+    const decision = decideApproval({
+      actionType: req.actionType,
+      command: req.payload.command,
+      localOrigin: "shell",
+      shellConfined
+    });
+    return decision.decision === "allow"
+      ? { approved: true, ...(decision.policy === "local-auto" && { autoLocal: true as const }) }
+      : { approved: false, blockedByPolicy: true, feedback: decision.reason };
+  });
+  const shell = runtime.bind(owner, "pty.execCommand", runner.createExecTool(root, owner.taskId));
+  const [piped, writeAttempt] = await Promise.all([
+    shell.execute!({ command: "printf 'a\\nb\\nc\\n' | head -n 2", reason: "test piped read", readOnly: true }, context()),
+    shell.execute!({ command: "echo leak > blocked.txt", reason: "test write blocked", readOnly: true }, context())
+  ]);
+  expect(piped).toMatchObject({ exitCode: 0, output: "a\nb\n" });
+  expect(writeAttempt).toMatchObject({ sandboxDenied: true });
+  expect(fs.existsSync(path.join(root, "blocked.txt"))).toBe(false);
 });
 
 it("rejects late catalog construction after a closed round", async () => {

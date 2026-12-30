@@ -9,6 +9,7 @@ import { AgentContinuation } from "./continuation.js";
 import {
   AgentExecutionGovernor,
   type ExecutionExpectation,
+  type ExecutionStopSummary,
   type FallbackRuntimeContext,
   type GovernorDecision,
   type GovernorThresholds
@@ -95,6 +96,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
   let introRetried = false;
   let toolRounds = 0;
   let closing: "summary" | "missing-call" | undefined;
+  let executionStop: ExecutionStopSummary | undefined;
   let observable = false;
 
   for (let segment = 0; segment < limits.maxSegments; segment++) {
@@ -106,6 +108,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       // Preserve the working transcript and receipts, but deliver only the new answer.
       output.fullOutput = continuedBody = "";
       extensions = 0;
+      executionStop = undefined;
       governor.reset();
     }
     const capture = new StreamContinuationCapture();
@@ -151,7 +154,12 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
     const reason = continuation.finish(capture, result.sawFinish, result.finishReason);
     const text = capture.lastText;
     const finish = (finishReason = reason, finalText = text) => ({
-      fullOutput: output.fullOutput, continuedBody, finalText, finishReason
+      fullOutput: output.fullOutput,
+      continuedBody,
+      finalText,
+      finishReason,
+      ...(executionStop ? { executionStop } : {}),
+      executionTelemetry: governor.telemetry()
     });
     if (reason === "interrupted") return finish();
     const question = run.question?.();
@@ -186,6 +194,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       const steering = request.takeSteering?.();
       if (limits.summarizeAfter !== undefined && ++toolRounds >= limits.summarizeAfter) {
         closing = "summary";
+        executionStop = governor.stopSummary("step-limit", "达到单节点工具步数上限");
         const content = [steering, prompts.summary].filter(Boolean).join("\n\n");
         messages.push({ role: "user", content });
         observer.summarizing?.();
@@ -194,6 +203,7 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       const decision = governor.evaluate(capture.messages, Object.keys(run.tools()));
       if (decision.action === "stop") {
         closing = "summary";
+        executionStop = governor.stopSummary(decision.reason, decision.message);
         const content = [steering, decision.message].filter(Boolean).join("\n\n");
         messages.push({ role: "user", content });
         observer.governed?.(decision);
@@ -222,5 +232,12 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
     }
     return finish();
   }
-  return { fullOutput: output.fullOutput, continuedBody, finalText: "", finishReason: "tool-calls" };
+  return {
+    fullOutput: output.fullOutput,
+    continuedBody,
+    finalText: "",
+    finishReason: "tool-calls",
+    executionStop: executionStop ?? governor.stopSummary("step-limit", "达到单节点执行分段上限"),
+    executionTelemetry: governor.telemetry()
+  };
 }

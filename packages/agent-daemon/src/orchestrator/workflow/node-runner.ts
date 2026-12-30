@@ -95,7 +95,10 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       consumePeerReplies: host.hooks.consumePeerReplies,
       progress: (chunk, retry) => emitNodeStatus(host, taskId, node, chunk, retry)
     });
-    let { fullOutput, finalText, continuedBody, finishReason } = await runAttempt(promptWithContext, structuredHistory);
+    const attemptResult = await runAttempt(promptWithContext, structuredHistory);
+    let { fullOutput, finalText, continuedBody, finishReason } = attemptResult;
+    node.executionStop = attemptResult.executionStop;
+    node.executionTelemetry = attemptResult.executionTelemetry;
     throwIfAborted(abortSignal);
 
     // A generated summary is not proof that an implementation or verification happened.
@@ -150,6 +153,8 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           finalText = retryResult.finalText;
           continuedBody = retryResult.continuedBody;
           finishReason = retryResult.finishReason;
+          node.executionStop = retryResult.executionStop ?? node.executionStop;
+          node.executionTelemetry = retryResult.executionTelemetry ?? node.executionTelemetry;
           verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? [], { upstreamChecks });
         }
       }

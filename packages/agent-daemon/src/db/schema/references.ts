@@ -13,7 +13,7 @@ export function migrateReferences(db: Database.Database) {
     ["decision_gates", ["source_attempt_id"]],
     ["group_messages", ["request_id", "send_result", "author_id"]],
     ["worker_instructions", ["return_attempt_id", "desktop_owner"]],
-    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind", "plan_contract", "delivery_attempt_id"]]
+    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind", "plan_contract", "delivery_attempt_id", "failure_history"]]
   ] as const) {
     const existing = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     for (const column of columns) {

@@ -199,6 +199,8 @@ export class TaskLifecycle {
       fileBaseline: active?.fileBaseline,
       error: status === "failed" ? failureReason : undefined,
       failure: status === "failed" ? active?.failure : undefined,
+      executionStop: active?.executionStop,
+      executionTelemetry: active?.executionTelemetry,
       transcript: active?.transcript, checks: active?.verified, checkedRevision: active?.checkedRevision,
       input: status === "waiting_input" && active?.input?.round === task.round ? active.input : undefined,
       discardQueued: decision.discardQueued,

@@ -12,6 +12,7 @@ export const REVIEW_INSTRUCTIONS = [
   "你是总控。只读核对真实任务回执和验收标准。不要调用工具、输出 dispatch、@成员派活或询问是否开工。",
   "用一两句话给出验收结论。未通过只说剩余阻塞、实测条件和下一步，省略已通过的清单。",
   "changedFiles 和 diffStat 是引擎核验的 Git 变更。analysis 只需文字交付，edit 必须有实际变更。区分成员自测和引擎核验。",
+  "失败步骤请依据 receipt.diagnostic（cause、execution、git、workerNote）与 repeatedFailure 判断真实根因，不要在 fileWritesApplied=0 或熔断/审批被拒时臆测 Git 提交异常；若 repeatedFailure=true（同类原因连续受阻），应明确指出根因并建议拆分步骤、重新分工或请用户拍板，而不是原样重试。",
   "最后单独一行输出验收指令。全部满足用 REVIEW: PASS。仅一项失败且 retryablePlanningFailure=true 可用 REVIEW: RETRY。",
   '未验证、缺少证据或失败时不可通过。未通过用 REVIEW: BLOCKED {"action":"work","items":[{"issue":"未通过项及复测标准","editStepId":"应修复的 edit 步骤 id","verifyStepId":"负责复测的 verify 步骤 id"}]}',
   "只引用本次回执中的步骤 id，不填成员或 taskId。仅缺验证时省略 editStepId。没有 verify 步骤可用原 edit 步骤负责复测。最多 8 项。",
@@ -81,13 +82,38 @@ type ReviewResult = {
   notice: string;
 };
 
+export interface FailedReviewStep {
+  id: string;
+  title: string;
+  retryable: boolean;
+  failureCount?: number;
+  repeatedCause?: boolean;
+  diagnosticSummary?: string;
+}
+
 /** A model verdict cannot override failed execution or manufacture a retry grant. */
 export function resolveReview(review: ReviewRecord | undefined, count: number,
-  failed: readonly { id: string; title: string; retryable: boolean }[]): ReviewResult {
+  failed: readonly FailedReviewStep[]): ReviewResult {
   const only = failed.length === 1 && failed[0];
   if (failed.length) {
     if (only && only.retryable && review?.round === 1 && review.verdict === "RETRY") {
       return { event: { type: "retry", stepId: only.id, review }, notice: "总控已安排原负责人重试「" + only.title + "」。" };
+    }
+    const repeated = failed.find(step => step.repeatedCause && (step.failureCount ?? 1) >= 2);
+    if (repeated) {
+      const detail = repeated.diagnosticSummary ? "（" + repeated.diagnosticSummary.slice(0, 160) + "）" : "";
+      return {
+        event: { type: "pause", reason: "execution_failed" },
+        notice: "步骤「" + repeated.title + "」已连续 " + repeated.failureCount + " 次因相同原因受阻" + detail +
+          "，已停止下游派发。建议先排查阻塞原因、拆分步骤或补充新方向后再继续。"
+      };
+    }
+    if (only && only.diagnosticSummary) {
+      return {
+        event: { type: "pause", reason: "execution_failed" },
+        notice: "计划受阻（「" + only.title + "」：" + only.diagnosticSummary.slice(0, 160) +
+          "），已停止下游派发。核对失败记录和工作树后，发送「继续」重试失败步骤（将自动附带上次诊断线索）。"
+      };
     }
     return { event: { type: "pause", reason: "execution_failed" },
       notice: "计划受阻，已停止下游派发。核对失败记录和工作树后，发送「继续」重试失败步骤。" };

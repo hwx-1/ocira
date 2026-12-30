@@ -100,10 +100,12 @@ export class DagScheduler {
       },
       fileAccess: (id, signal) => this.tasks.approvals.fileAccess(daemonDb.getTask(id), signal),
       deferFinalAnswer: true,
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, followUp, sourceNodeId, toolSummary, input, signal }) => {
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, followUp, sourceNodeId, toolSummary, input, signal, executionStop, executionTelemetry }) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
         active.reported = status;
+        active.executionStop = executionStop;
+        active.executionTelemetry = executionTelemetry;
         if (status === "waiting_input" && input?.round === round) active.input = input;
         if (assistantOutput.trim() || toolSummary?.trim() || followUp) {
           active.transcript = {

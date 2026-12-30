@@ -5,6 +5,7 @@ import { readReviewRecord, resolveReview } from "../../group-plan/review.js";
 import { isLiveStep, isPendingStep, schedule, validateWorkGraph } from "../../group-plan/schedule.js";
 import { planSnapshot, ReviewRecordSchema, StaleGroupPlan, transition,
   type GroupPlan, type GroupPlanGuidance, type GroupStepClaim, type PlannedWork, type PlanEvent } from "../../group-plan/state.js";
+import type { StepFailureRecord } from "../../system/delivery-diagnostic.js";
 import { GROUP_BOARD_TASK_SELECT, parseGroupBoardTask, type GroupBoardTaskRaw, type GroupBoardTaskRow } from "./board-records.js";
 import type { createBoardRepository } from "./board.js";
 import type { createGroupMessagesRepository, GroupMessageRow } from "./messages.js";
@@ -225,9 +226,22 @@ export function createGroupPlansRepository(db: Database.Database,
     return db.transaction(() => {
       if (plan.state !== "reviewing" || (draft && draft.botId !== plan.coordinatorId)) throw new StaleGroupPlan();
       const rows = groupPlanSteps(plan);
-      const failed = rows.filter(row => row.status === "failed").map(row => ({
-        id: row.id, title: row.title, retryable: !!row.taskId && !!evidence.groupStepReceipt(row.taskId)?.retryablePlanningFailure
-      }));
+      const failed = rows.filter(row => row.status === "failed").map(row => {
+        const receipt = row.taskId ? evidence.groupStepReceipt(row.taskId) : undefined;
+        const cause = receipt?.diagnostic?.cause;
+        const history = row.failureHistory ?? [];
+        const failureCount = history.length + 1;
+        const repeatedCause = Boolean(cause && history.some(item => item.cause === cause)) ||
+          (!cause && history.length > 0 && history.at(-1)?.error === row.error);
+        return {
+          id: row.id,
+          title: row.title,
+          retryable: !!receipt?.retryablePlanningFailure,
+          failureCount,
+          repeatedCause,
+          diagnosticSummary: receipt?.diagnostic?.summary ?? row.error ?? undefined
+        };
+      });
       const review = draft && readReviewRecord(draft.content, plan.reviewCount, undefined, rows);
       const { event, notice } = resolveReview(review, rows.length, failed);
       let reply: GroupMessageRow | undefined;
@@ -249,9 +263,31 @@ export function createGroupPlansRepository(db: Database.Database,
   }
 
   function retryGroupStep(step: GroupBoardTaskRow) {
+    const receipt = step.taskId ? evidence.groupStepReceipt(step.taskId) : undefined;
+    const diag = receipt?.diagnostic;
+    const priorHistory = step.failureHistory ?? [];
+    const entry: StepFailureRecord = {
+      attempt: priorHistory.length + 1,
+      taskId: step.taskId,
+      ...(diag?.cause ? { cause: diag.cause } : {}),
+      summary: diag?.summary ?? step.error ?? "上次执行失败",
+      error: step.error ?? diag?.summary ?? "上次执行失败",
+      ...(diag?.git?.baseRef ? { baseRef: diag.git.baseRef } : receipt?.baseRef ? { baseRef: receipt.baseRef } : {}),
+      ...(diag?.git?.headSha ? { headSha: diag.git.headSha } : receipt?.commitSha ? { headSha: receipt.commitSha } : {}),
+      ...(diag?.execution ? {
+        toolCalls: diag.execution.toolCalls,
+        fileWritesApplied: diag.execution.fileWritesApplied,
+        rejectedApprovals: diag.execution.rejectedApprovals,
+        ...(diag.execution.governorStopReason ? { governorStopReason: diag.execution.governorStopReason } : {})
+      } : {}),
+      ...(diag?.workerNote ? { workerNote: diag.workerNote } : {}),
+      failedAt: step.completedAt ?? step.updatedAt ?? Date.now()
+    };
+    const nextHistory = [...priorHistory, entry].slice(-5);
     return db.prepare(`UPDATE group_board_tasks SET status='queued', task_id=NULL, claimed_by_bot_id=NULL,
-      delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, updated_at=? WHERE id=? AND status='failed' AND plan_source=?`)
-      .run(Date.now(), step.id, String(step.planSourceId)).changes === 1;
+      delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, failure_history=?, updated_at=?
+      WHERE id=? AND status='failed' AND plan_source=?`)
+      .run(JSON.stringify(nextHistory), Date.now(), step.id, String(step.planSourceId)).changes === 1;
   }
 
   function queueGroupStep(plan: GroupPlan, id: string) {

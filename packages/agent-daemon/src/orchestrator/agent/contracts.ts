@@ -3,7 +3,12 @@ import type { ExpertConfig, ExplicitReasoningEffort, ModelRetryEvent, ReasoningE
 import type { ContextSource } from "../../context/sources.js";
 import type { GroupHandoff } from "../../context/handoff-budget.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
-import type { ExecutionExpectation, FallbackRuntimeContext } from "./governor.js";
+import type {
+  ExecutionExpectation,
+  ExecutionStopSummary,
+  ExecutionTelemetry,
+  FallbackRuntimeContext
+} from "./governor.js";
 
 /** 用户在客户端显式选择的模型（覆盖专家默认偏好）；strict=true 时故障不降级 */
 export interface TaskModelSelection {
@@ -61,4 +66,8 @@ export interface AgentLoopResult {
   finalText: string;
   continuedBody: string;
   finishReason?: string;
+  /** Structured metadata when the runtime governor or step ceiling closed tool execution. */
+  executionStop?: ExecutionStopSummary;
+  /** Observed step-level execution telemetry (reads, writes, failures, rejections, empty searches). */
+  executionTelemetry?: ExecutionTelemetry;
 }
