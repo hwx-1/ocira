@@ -109,8 +109,8 @@ export function ModelDetailPane({
     <article data-model-detail={item.key} className="grid min-w-0 gap-5 [overflow-wrap:anywhere]">
       {/* 头部身份区 */}
       <header className="flex min-w-0 flex-wrap items-start gap-3">
-        <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-subtle">
-          <CatalogItemIcon item={item} size={22} />
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center">
+          <CatalogItemIcon item={item} size={26} />
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">

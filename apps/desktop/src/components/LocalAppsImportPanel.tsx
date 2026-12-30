@@ -22,6 +22,7 @@ import type {
 } from "@myagent/protocol-sdk";
 import { buildPendingLocal, localModelChoices } from "../lib/local-model-selection";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { hasOfficialProviderIcon, ModelIcon, ProviderBrandIcon } from "./ModelIcon";
 
 export interface LocalAppsImportPanelProps {
   autoScan?: boolean;
@@ -275,8 +276,12 @@ export function LocalAppsImportPanel({
                   <span className="mt-0.5 text-fg-faint">
                     {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                   </span>
-                  <span className="mt-0.5">
-                    <CategoryIcon category={agent.category} />
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+                    {hasOfficialProviderIcon(agent.kind) ? (
+                      <ProviderBrandIcon id={agent.kind} size={15} />
+                    ) : (
+                      <CategoryIcon category={agent.category} />
+                    )}
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -344,6 +349,7 @@ export function LocalAppsImportPanel({
                           <div key={model.id} className="flex items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0">
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
+                                <ModelIcon name={model.id} fallback={agent.kind} size={14} />
                                 <span className="truncate font-code text-[12px] text-fg">
                                   {model.label && model.label !== model.id ? model.label : model.id}
                                 </span>
@@ -448,7 +454,11 @@ export function LocalAppsImportPanel({
                   key={agent.kind}
                   className="flex items-center gap-1.5 rounded bg-subtle px-2 py-1.5 text-[11.5px] text-fg-muted"
                 >
-                  <CategoryIcon category={agent.category} />
+                  {hasOfficialProviderIcon(agent.kind) ? (
+                    <ProviderBrandIcon id={agent.kind} size={14} />
+                  ) : (
+                    <CategoryIcon category={agent.category} />
+                  )}
                   <span className="truncate">{agent.label}</span>
                 </div>
               ))}

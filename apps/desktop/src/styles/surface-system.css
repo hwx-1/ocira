@@ -105,13 +105,12 @@
 
   .oc-provider-icon {
     display: block;
+    background: transparent;
     object-fit: contain;
     user-select: none;
     pointer-events: none;
   }
-  :root[data-theme="dark"] .oc-provider-icon--invert { filter: invert(1); }
   :root[data-theme="dark"] .oc-provider-icon--brighten { filter: brightness(1.75) saturate(1.15); }
-  :root[data-theme="dark"] .oc-provider-icon--dark-badge { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .14); }
 
   /* Circular authentic brand icon badge for MCP services (Orica surface tokens) */
   .oc-mcp-icon {

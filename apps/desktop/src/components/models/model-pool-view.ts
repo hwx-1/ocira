@@ -146,7 +146,7 @@ export const QUICK_PROVIDER_PRESETS: PresetOption[] = [
   {
     id: "fluxlane",
     label: "FluxLane",
-    iconId: "cloud",
+    iconId: "fluxlane",
     providerType: "openai-compatible",
     baseUrl: "https://run.fluxlane.ai/v1",
     suggestedModels: [],

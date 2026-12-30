@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
-import { Check, ChevronDown, ChevronUp, Cloud, Cpu, KeyRound, Monitor } from "lucide-react-native";
+import { Check, ChevronDown, ChevronUp, Monitor } from "lucide-react-native";
+import { ModelIcon } from "@/components/ModelIcon";
 import { Appear, PressableScale } from "@/components/ui";
 import type { TaskModelOption } from "@/lib/types";
 import { useTheme } from "@/theme/ThemeProvider";
@@ -33,7 +34,17 @@ export function TaskModelPicker({
         onPress={() => setOpen(!open)}
         style={styles.row}
       >
-        <Cpu size={18} color={theme.textSecondary} strokeWidth={1.8} />
+        {selected ? (
+          <ModelIcon
+            id={selected.logicalModelId || selected.id}
+            actualModelName={selected.actualModelName}
+            displayName={selected.displayName}
+            source={selected.source}
+            size={18}
+          />
+        ) : (
+          <Monitor size={18} color={theme.textSecondary} strokeWidth={1.8} />
+        )}
         <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>{buttonText}</Text>
         {open ? <ChevronUp size={16} color={theme.textSecondary} /> : <ChevronDown size={16} color={theme.textSecondary} />}
       </PressableScale>
@@ -45,7 +56,6 @@ export function TaskModelPicker({
               const label = model?.displayName || model?.id || "跟随桌面端默认";
               const active = value === id;
               const unavailable = Boolean(model && !model.available);
-              const Icon = !model ? Monitor : model.source === "byok" ? KeyRound : Cloud;
               const reason = model?.unavailableReason || "暂不可用";
               return (
                 <PressableScale
@@ -58,7 +68,17 @@ export function TaskModelPicker({
                   scaleTo={pressScale.subtle}
                   style={(pressed) => [styles.row, styles.option, active && { backgroundColor: theme.accentSoft }, pressed && { backgroundColor: theme.bgHover }, unavailable && styles.disabled]}
                 >
-                  <Icon size={17} color={theme.textSecondary} strokeWidth={1.8} />
+                  {model ? (
+                    <ModelIcon
+                      id={model.logicalModelId || model.id}
+                      actualModelName={model.actualModelName}
+                      displayName={model.displayName}
+                      source={model.source}
+                      size={17}
+                    />
+                  ) : (
+                    <Monitor size={17} color={theme.textSecondary} strokeWidth={1.8} />
+                  )}
                   <View style={styles.flex}>
                     <Text style={[styles.modelName, { color: theme.text, fontWeight: active ? "600" : "400" }]}>{label}</Text>
                     {unavailable ? <Text style={[styles.caption, { color: theme.textSecondary }]}>{reason}</Text> : null}

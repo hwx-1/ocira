@@ -2,9 +2,9 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronUp } from "lucide-react";
+import { Check, ChevronUp, Sparkles, Terminal } from "lucide-react";
 import type { CloudModel } from "@/lib/cloud-ai";
-import { VENDOR_GROUPS, vendorKeyOf, vendorMetaOf } from "@/lib/model-vendor";
+import { VENDOR_GROUPS, modelIconOf, vendorKeyOf } from "@/lib/model-vendor";
 
 /** SSR 安全的布局副作用（服务端退化为 useEffect，避免 Next SSR 告警） */
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -89,13 +89,18 @@ export function ModelPicker({ models, selectedModel, onSelect }: ModelPickerProp
   const current = models.find((m) => m.id === selectedModel) ?? null;
 
   const badgeOf = (m: CloudModel) => {
-    const Icon = vendorMetaOf(m.id).Icon;
-    if (Icon) return <Icon size={16} />;
-    return (
-      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-zinc-200 text-[9px] font-bold text-zinc-700">
-        {(m.displayName[0] || "M").toUpperCase()}
-      </span>
-    );
+    const Icon = modelIconOf(m.id, m.displayName);
+    if (Icon) {
+      return (
+        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-foreground" aria-hidden="true">
+          <Icon size={16} />
+        </span>
+      );
+    }
+    if (vendorKeyOf(m.id) === "local-cli") {
+      return <Terminal className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />;
+    }
+    return <Sparkles className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />;
   };
 
   // 厂商分组顺序与桌面「官方推荐」分区一致

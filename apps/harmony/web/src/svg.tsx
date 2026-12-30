@@ -9,6 +9,8 @@ export function Path({ style, collapsable, ...props }: SVGProps<SVGPathElement> 
   // RN Animated supplies a style array. Path styling here uses SVG attributes.
   return <path {...props} style={Array.isArray(style) ? Object.assign({}, ...style) : style} />;
 }
+export const Circle = "circle";
 export const Defs = "defs";
+export const Ellipse = "ellipse";
 export const LinearGradient = "linearGradient";
 export const Stop = "stop";

@@ -124,6 +124,7 @@ export function TopBar({
 export function ListRow({
   icon: Icon,
   iconColor,
+  lead,
   dotColor,
   dotPulse = false,
   title,
@@ -141,6 +142,8 @@ export function ListRow({
 }: {
   icon?: IconComponent;
   iconColor?: string;
+  /** Transparent custom leading element (e.g. official model icon with no background tile). */
+  lead?: ReactNode;
   dotColor?: string;
   dotPulse?: boolean;
   title: string;
@@ -167,7 +170,11 @@ export function ListRow({
         selected && { paddingHorizontal: 10 }
       ]}
     >
-      {Icon ? (
+      {lead ? (
+        <View style={[styles.rowLead, { backgroundColor: "transparent", width: 24 }]}>
+          {lead}
+        </View>
+      ) : Icon ? (
         <View style={[styles.rowLead, { backgroundColor: ios ? "transparent" : destructive ? theme.redBg : selected ? theme.bgElevated : theme.accentSoft, ...(ios && {width: 24}) }]}>
           <Icon size={20} color={destructive ? theme.red : iconColor ?? theme.accent} strokeWidth={1.8} />
         </View>

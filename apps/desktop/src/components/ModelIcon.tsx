@@ -1,24 +1,6 @@
-import { Cloud, KeyRound, Sparkles, Terminal } from "lucide-react";
-import claudeIcon from "../assets/provider-icons/claude.png";
-import cursorIcon from "../assets/provider-icons/cursor.svg";
-import deepseekIcon from "../assets/provider-icons/deepseek.svg";
-import doubaoIcon from "../assets/provider-icons/doubao.png";
+import { Cloud, KeyRound, Sparkles } from "lucide-react";
 import fluxlaneIcon from "../assets/provider-icons/fluxlane.png";
-import geminiIcon from "../assets/provider-icons/gemini.svg";
-import glmIcon from "../assets/provider-icons/glm.png";
-import grokIcon from "../assets/provider-icons/grok.png";
-import groqIcon from "../assets/provider-icons/groq.svg";
-import kimiIcon from "../assets/provider-icons/kimi.png";
-import lmStudioIcon from "../assets/provider-icons/lm-studio.png";
-import metaIcon from "../assets/provider-icons/meta.svg";
-import minimaxIcon from "../assets/provider-icons/minimax.png";
-import mistralIcon from "../assets/provider-icons/mistral.png";
-import ollamaIcon from "../assets/provider-icons/ollama.png";
-import openaiIcon from "../assets/provider-icons/openai.svg";
-import openrouterIcon from "../assets/provider-icons/openrouter.png";
-import qwenIcon from "../assets/provider-icons/qwen.png";
-import siliconflowIcon from "../assets/provider-icons/siliconflow.png";
-import traeIcon from "../assets/provider-icons/trae.png";
+import { OFFICIAL_MODEL_ICONS } from "./official-model-icons";
 
 /** 第一层：按模型 ID / 展示名匹配模型家族 */
 const MODEL_FAMILIES: ReadonlyArray<[RegExp, string]> = [
@@ -34,6 +16,21 @@ const MODEL_FAMILIES: ReadonlyArray<[RegExp, string]> = [
   [/mistral|mixtral|codestral|pixtral/i, "mistral"],
   [/minimax|abab/i, "minimax"],
   [/llama|meta-llama/i, "llama"],
+  [/hunyuan|混元/i, "hunyuan"],
+  [/ernie|wenxin|文心/i, "wenxin"],
+  [/step[-._]?\d|stepfun|阶跃/i, "stepfun"],
+  [/(?:^|[\s/_-])yi[-._\d]|01\.ai/i, "yi"],
+  [/spark|星火/i, "spark"],
+  [/baichuan|百川/i, "baichuan"],
+  [/command[-._]?[ar]|cohere/i, "cohere"],
+  [/sonar|perplexity/i, "perplexity"],
+  [/nova[-._]|bedrock/i, "bedrock"],
+  [/antigravity/i, "antigravity"],
+  [/openclaw/i, "openclaw"],
+  [/opencode/i, "opencode"],
+  [/windsurf/i, "windsurf"],
+  [/cursor/i, "cursor"],
+  [/trae/i, "trae"],
   [/ollama/i, "ollama"]
 ];
 
@@ -43,7 +40,7 @@ const HOST_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
   [/(^|\.)anthropic\.com$/i, "claude-code"],
   [/(^|\.)googleapis\.com$/i, "gemini-cli"],
   [/(^|\.)deepseek\.com$/i, "deepseek"],
-  [/(^|\.)bigmodel\.cn$|(^|\.)chatglm\.cn$/i, "glm"],
+  [/(^|\.)bigmodel\.cn$|(^|\.)chatglm\.cn$|(^|\.)z\.ai$/i, "glm"],
   [/(^|\.)moonshot\.(cn|ai)$|(^|\.)kimi\.com$/i, "kimi-cli"],
   [/(^|\.)dashscope\.aliyuncs\.com$|(^|\.)qwen\.ai$/i, "qwen"],
   [/(^|\.)volces\.com$|(^|\.)doubao\.com$/i, "doubao"],
@@ -53,50 +50,80 @@ const HOST_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
   [/(^|\.)x\.ai$|(^|\.)grok\.com$/i, "grok"],
   [/(^|\.)mistral\.ai$/i, "mistral"],
   [/(^|\.)minimaxi\.com$|(^|\.)minimax\.(io|cn)$/i, "minimax"],
+  [/(^|\.)openai\.azure\.com$|(^|\.)azure\.com$/i, "azure"],
+  [/(^|\.)amazonaws\.com$/i, "bedrock"],
+  [/(^|\.)cohere\.(com|ai)$/i, "cohere"],
+  [/(^|\.)perplexity\.ai$/i, "perplexity"],
+  [/(^|\.)stepfun\.com$/i, "stepfun"],
+  [/(^|\.)lingyiwanwu\.com$|(^|\.)01\.ai$/i, "yi"],
+  [/(^|\.)baichuan-ai\.com$/i, "baichuan"],
+  [/(^|\.)huggingface\.co$/i, "huggingface"],
   [/(^|\.)fluxlane\.ai$/i, "fluxlane"]
 ];
 
 const PROTOCOL_PROVIDERS: Record<string, string> = {
   anthropic: "claude-code",
-  google: "gemini-cli"
+  google: "gemini-cli",
+  azure: "azure",
+  bedrock: "bedrock"
 };
 
-interface BundledIconSpec {
-  src: string;
-  rounded?: boolean;
-  darkMode?: "invert" | "brighten" | "dark-badge";
+/** 映射家族 / 渠道 / 本机工具 ID 到官方透明原型图标键 */
+const ICON_ALIASES: Record<string, string> = {
+  codex: "openai",
+  openai: "openai",
+  "claude-code": "claude",
+  claude: "claude",
+  anthropic: "claude",
+  "gemini-cli": "gemini",
+  gemini: "gemini",
+  google: "gemini",
+  deepseek: "deepseek",
+  glm: "glm",
+  zhipu: "glm",
+  "kimi-cli": "kimi",
+  kimi: "kimi",
+  moonshot: "kimi",
+  qwen: "qwen",
+  "qwen-code": "qwen",
+  dashscope: "qwen",
+  doubao: "doubao",
+  siliconflow: "siliconflow",
+  openrouter: "openrouter",
+  groq: "groq",
+  ollama: "ollama",
+  "lm-studio": "lm-studio",
+  cursor: "cursor",
+  trae: "trae",
+  grok: "grok",
+  xai: "grok",
+  mistral: "mistral",
+  minimax: "minimax",
+  llama: "meta",
+  meta: "meta",
+  antigravity: "antigravity",
+  openclaw: "openclaw",
+  opencode: "opencode",
+  windsurf: "windsurf",
+  azure: "azure",
+  bedrock: "bedrock",
+  cohere: "cohere",
+  perplexity: "perplexity",
+  hunyuan: "hunyuan",
+  wenxin: "wenxin",
+  baidu: "wenxin",
+  stepfun: "stepfun",
+  yi: "yi",
+  spark: "spark",
+  baichuan: "baichuan",
+  huggingface: "huggingface"
+};
+
+export function hasOfficialProviderIcon(id: string): boolean {
+  if (id === "fluxlane") return true;
+  const key = ICON_ALIASES[id];
+  return Boolean(key && OFFICIAL_MODEL_ICONS[key]);
 }
-
-const BUNDLED_ICONS: Record<string, BundledIconSpec> = {
-  codex: { src: openaiIcon, rounded: true },
-  openai: { src: openaiIcon, rounded: true },
-  "claude-code": { src: claudeIcon, rounded: true },
-  anthropic: { src: claudeIcon, rounded: true },
-  "gemini-cli": { src: geminiIcon },
-  google: { src: geminiIcon },
-  deepseek: { src: deepseekIcon },
-  glm: { src: glmIcon, rounded: true, darkMode: "dark-badge" },
-  zhipu: { src: glmIcon, rounded: true, darkMode: "dark-badge" },
-  "kimi-cli": { src: kimiIcon, rounded: true, darkMode: "dark-badge" },
-  moonshot: { src: kimiIcon, rounded: true, darkMode: "dark-badge" },
-  qwen: { src: qwenIcon },
-  dashscope: { src: qwenIcon },
-  doubao: { src: doubaoIcon, rounded: true },
-  siliconflow: { src: siliconflowIcon },
-  openrouter: { src: openrouterIcon, rounded: true, darkMode: "dark-badge" },
-  groq: { src: groqIcon, rounded: true },
-  ollama: { src: ollamaIcon, darkMode: "invert" },
-  "lm-studio": { src: lmStudioIcon, rounded: true },
-  cursor: { src: cursorIcon, rounded: true },
-  trae: { src: traeIcon, rounded: true, darkMode: "dark-badge" },
-  grok: { src: grokIcon, rounded: true, darkMode: "dark-badge" },
-  xai: { src: grokIcon, rounded: true, darkMode: "dark-badge" },
-  mistral: { src: mistralIcon },
-  minimax: { src: minimaxIcon, rounded: true },
-  llama: { src: metaIcon },
-  meta: { src: metaIcon },
-  fluxlane: { src: fluxlaneIcon, darkMode: "brighten" }
-};
 
 function matchBaseUrlHost(baseUrl?: string): string | undefined {
   if (!baseUrl) return undefined;
@@ -133,7 +160,7 @@ export function resolveModelIconFamily(options: {
   return options.fallback ?? "lm-studio";
 }
 
-/** 只根据型号、接口域名与来源选取随应用打包的官方图标，不向外部服务发送任何请求。 */
+/** 只根据型号、接口域名与来源选取官方透明原型图标，不向外部服务发送任何请求，也不加底色。 */
 export function ModelIcon({
   name,
   baseUrl,
@@ -155,55 +182,26 @@ export function ModelIcon({
   );
 }
 
-/** 官方标签页图标（随应用本地打包）与系统内置图标兜底 */
+/** 官方透明原型图标（零背景色）与通用功能图标兜底 */
 export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number }) {
-  const bundled = BUNDLED_ICONS[id];
-  if (bundled) {
-    const cls = [
-      "oc-provider-icon shrink-0",
-      bundled.rounded ? "rounded-[4px]" : "",
-      bundled.darkMode === "invert"
-        ? "oc-provider-icon--invert"
-        : bundled.darkMode === "brighten"
-          ? "oc-provider-icon--brighten"
-          : bundled.darkMode === "dark-badge"
-            ? "oc-provider-icon--dark-badge"
-            : ""
-    ]
-      .filter(Boolean)
-      .join(" ");
+  const officialKey = ICON_ALIASES[id];
+  const OfficialIcon = officialKey ? OFFICIAL_MODEL_ICONS[officialKey] : undefined;
+  if (OfficialIcon) {
+    return <OfficialIcon size={size} />;
+  }
+  if (id === "fluxlane") {
     return (
       <img
-        src={bundled.src}
+        src={fluxlaneIcon}
         alt=""
         width={size}
         height={size}
         decoding="async"
         draggable={false}
-        className={cls}
+        className="oc-provider-icon oc-provider-icon--brighten shrink-0"
         style={{ width: size, height: size }}
       />
     );
-  }
-  if (id === "antigravity") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="agy-grad" x1="4" y1="20" x2="20" y2="4" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="55%" stopColor="#3B82F6" />
-            <stop offset="100%" stopColor="#34A853" />
-          </linearGradient>
-        </defs>
-        <path
-          d="M12 3L4.2 20.2h3.15l1.75-4h5.8l1.75 4h3.15L12 3Zm-1.65 10.4L12 9.2l1.65 4.2h-3.3Z"
-          fill="url(#agy-grad)"
-        />
-      </svg>
-    );
-  }
-  if (id === "openclaw" || id === "opencode") {
-    return <Terminal size={size} strokeWidth={1.8} className="text-fg" />;
   }
   if (id === "byok") {
     return <KeyRound size={size - 1} strokeWidth={1.8} className="text-fg-muted" />;

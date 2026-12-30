@@ -56,6 +56,7 @@ import {
 } from "@/components/ChatChrome";
 import { FloatingApprovalDock } from "@/tasks/FloatingApprovalDock";
 import { Markdown } from "@/components/Markdown";
+import { ModelIcon } from "@/components/ModelIcon";
 import { NewTaskSheet } from "@/tasks/NewTaskSheet";
 import { ThinkingBlock, TypewriterCursor } from "@/components/ThinkingBlock";
 import { HistoryImage } from "@/chat/HistoryImage";
@@ -1540,6 +1541,9 @@ export default function HomeChatScreen() {
                   onPress={() => showPanel("model")}
                   containerStyle={styles.modelWrap}
                   style={styles.modelButton}>
+                  {currentModel ? (
+                    <ModelIcon id={currentModel.id} displayName={currentModel.displayName} source="official" size={14} />
+                  ) : null}
                   <Text style={[styles.modelLabel, { color: theme.textSecondary }]} numberOfLines={1}>
                     {currentModel?.displayName || "选模型"}
                   </Text>
@@ -1577,7 +1581,11 @@ export default function HomeChatScreen() {
                 autoCapitalize="none" onChangeText={setFilter} placeholder="搜索模型名称" /> : null}
               {filter && !modelMatches.length ? <Text style={{ color: theme.textSecondary }}>没有匹配的模型</Text> : null}
               {modelMatches.map((model) => (
-                <ListRow key={model.id} icon={Cpu} title={model.displayName} selected={model.id === modelId}
+                <ListRow
+                  key={model.id}
+                  lead={<ModelIcon id={model.id} displayName={model.displayName} source="official" size={18} />}
+                  title={model.displayName}
+                  selected={model.id === modelId}
                   disabled={!model.available || routeLocked} subtitle={model.available ? undefined : "暂不可用"}
                   right={model.id === modelId ? <Check size={18} color={theme.text} /> : undefined}
                   onPress={() => {
@@ -1611,8 +1619,15 @@ export default function HomeChatScreen() {
               <ListRow icon={Cloud} title="云端对话" selected={target === "cloud"} disabled={routeLocked}
                 right={target === "cloud" ? <Check size={18} color={theme.text} /> : undefined}
                 onPress={() => chooseDestination("cloud")} />
-              <ListRow icon={Cpu} title="云端模型" subtitle={currentModel?.displayName ?? "选择可用模型"} chevron
-                disabled={routeLocked} onPress={() => showPanel("model")} />
+              <ListRow
+                icon={currentModel ? undefined : Cpu}
+                lead={currentModel ? <ModelIcon id={currentModel.id} displayName={currentModel.displayName} source="official" size={18} /> : undefined}
+                title="云端模型"
+                subtitle={currentModel?.displayName ?? "选择可用模型"}
+                chevron
+                disabled={routeLocked}
+                onPress={() => showPanel("model")}
+              />
               {active ? (
                 <>
                   <ListRow icon={Computer} title="电脑对话" subtitle={peerOnline ? active.hostName : "电脑已离线"}
@@ -1644,7 +1659,7 @@ const styles = StyleSheet.create({
   homeMenu: { width: 88 },
   assistantName: { flexDirection: "row", alignItems: "center", gap: 7 },
   modelWrap: { flex: 1, minWidth: 0 },
-  modelButton: { minHeight: 42, gap: 2, flexDirection: "row", alignItems: "center" },
+  modelButton: { minHeight: 42, gap: 5, flexDirection: "row", alignItems: "center" },
   modelLabel: { ...typeScale.caption, flexShrink: 1 },
   jumpWrap: { position: "absolute", bottom: spacing.s, alignSelf: "center" },
   jump: { width: 44, height: 44, borderRadius: radius.pill, alignItems: "center", justifyContent: "center" },
