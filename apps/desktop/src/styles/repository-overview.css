@@ -64,6 +64,7 @@
 .go-tabs button[aria-selected=true] { font-weight: 600; color: var(--text-primary); }
 .go-tabs button[aria-selected=true]::after { content: ""; position: absolute; bottom: -1px; inset-inline: 0; height: 2px; background: currentColor; border-radius: 3px; }
 .go-row { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--go-divider); min-width: 0; }
+.go-list:has(.go-row > input) .go-row:not(:has(> input)) { padding-left: 31px; }
 .go-row:last-child { border-bottom-color: transparent; }
 .go-row > input { accent-color: var(--accent); flex: none; width: 15px; height: 15px; margin-left: 4px; }
 .go-row:is(:hover,[data-selected=true]) { background: var(--bg-subtle); }

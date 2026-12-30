@@ -163,6 +163,9 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
     expect(filterWorktrees(status.worktrees, "dirty")).toHaveLength(3);
     expect(filterOrphanBranches(status.branches, "all")).toHaveLength(2);
     expect(filterOrphanBranches(status.branches, "dirty")).toHaveLength(0);
+    expect(filterOrphanBranches(status.branches, "unpushed", "main")).toHaveLength(0);
+    expect(html).not.toContain("MockChangesWorkspace");
+    expect(html).not.toContain("deepseek/orphan-fix");
   });
 
   it("隔离仓库（isolated=true）展示只读横幅并物理移除全部写操作按钮", () => {

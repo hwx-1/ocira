@@ -408,12 +408,10 @@ export function worktreeHasUnpushed(wt: GitWorktreeView): boolean {
 
 export function localBranchHasUnpushed(branch: GitBranchView, defaultMergeTarget?: string | null): boolean {
   if (isRemoteBranch(branch)) return false;
-  if ((branch.ahead ?? 0) > 0) return true;
-  if (branch.upstream === null) {
-    if (defaultMergeTarget && branch.mergedInto?.[defaultMergeTarget]) return false;
-    return true;
-  }
-  return false;
+  // Without tracking data we cannot infer whether a branch was already published.
+  // Keep the explicit publish action available on its detail page.
+  if (!branch.upstream && defaultMergeTarget && branch.mergedInto?.[defaultMergeTarget]) return false;
+  return (branch.ahead ?? 0) > 0;
 }
 
 export function filterWorktrees(worktrees: GitWorktreeView[], filter: WorktreeFilter): GitWorktreeView[] {

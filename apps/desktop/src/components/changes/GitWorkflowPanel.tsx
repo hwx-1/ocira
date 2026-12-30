@@ -24,13 +24,15 @@ interface GitWorkflowPanelProps {
   onFollowUp: (taskId: string, prompt: string) => Promise<void>;
   /** 默认折叠；Git 页可让用户从工具栏打开 */
   defaultOpen?: boolean;
+  /** After a push, return straight to the PR form without duplicating the worktree actions. */
+  prOnly?: boolean;
 }
 
 /** 提交 / 推送 / PR 工作流；从原 GitPanel 抽出，供宽屏变更页作为底部抽屉使用。 */
 export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
   const { cwd, connected, status, tasks, selectedTaskId, onRefresh, onFollowUp, defaultOpen } = props;
   const [open, setOpen] = useState(Boolean(defaultOpen));
-  const [tab, setTab] = useState<"commit" | "pr">("commit");
+  const [tab, setTab] = useState<"commit" | "pr">(props.prOnly ? "pr" : "commit");
   const [message, setMessage] = useState("");
   const [includeUntracked, setIncludeUntracked] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<GitOperationPlan | null>(null);
@@ -185,9 +187,9 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
       <div className="flex h-9 items-center gap-1 px-2">
         <button type="button" className="oc-button oc-button--compact h-7 gap-1 px-1.5 text-xs" onClick={() => setOpen((v) => !v)}>
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          Git 操作
+          {props.prOnly ? "拉取请求" : "Git 操作"}
         </button>
-        <div className="ml-1 flex items-center gap-0.5">
+        {!props.prOnly && <div className="ml-1 flex items-center gap-0.5">
           <button
             type="button"
             className="oc-button oc-button--compact px-2 text-[11px]"
@@ -200,7 +202,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
             aria-pressed={tab === "pr"}
             onClick={() => { setTab("pr"); setOpen(true); }}
           >Pull Request</button>
-        </div>
+        </div>}
         <div className="min-w-0 flex-1" />
         {notice && <span className="max-w-[38%] truncate text-[11px] text-green" title={notice}>{notice}</span>}
         {error && <span className="max-w-[38%] truncate text-[11px] text-red" title={error}>{error}</span>}

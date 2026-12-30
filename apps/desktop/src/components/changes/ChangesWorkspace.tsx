@@ -143,7 +143,7 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
   const [discard, setDiscard] = useState<GitFileChange>();
   const [problem, setProblem] = useState("");
   const [notice, setNotice] = useState("");
-  const [showWorkflow, setShowWorkflow] = useState(false);
+  const [showWorkflow, setShowWorkflow] = useState(!!props.defaultShowWorkflow);
   const [status, setStatus] = useState<GitStatusResult | null>(null);
   const [drafts, setDrafts] = useState<Record<string, ReviewNote[]>>({});
   const [draft, setDraft] = useState<ReviewNote | null>(null);
@@ -158,6 +158,7 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
   const discarded = worktree?.state === "discarded";
   const unavailable = !source || !connected || discarded;
   const canEdit = !unavailable && !running && !props.reviewOnly && !c.isWorktree && isLiveReview(scope);
+  const postPush = !!props.defaultShowWorkflow && !unavailable && !props.reviewOnly && !running;
   const canComment = !unavailable && !sending && !!taskId && scope !== "branch" && scope !== "commit";
   const noteKey = JSON.stringify([key, changes?.turnId]);
   const notes = drafts[noteKey] ?? [];
@@ -205,9 +206,9 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
   }, []);
   useEffect(() => {
     setFolded(new Set()); setViewed(new Set()); setLimit(PAGE_SIZE); setProblem(""); setNotice("");
-    setDraft(null); setReview(false); setDiscard(undefined); closeSearch(); setShowWorkflow(false);
+    setDraft(null); setReview(false); setDiscard(undefined); closeSearch(); setShowWorkflow(!!props.defaultShowWorkflow);
     if (scroller.current) scroller.current.scrollTop = 0;
-  }, [key, changes?.turnId]);
+  }, [key, changes?.turnId, props.defaultShowWorkflow]);
   useEffect(() => {
     if (!c.active) { setDiscard(undefined); setReview(false); setDraft(null); }
   }, [c.active]);
@@ -216,14 +217,15 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
     const timer = window.setTimeout(() => setNotice(""), 2800);
     return () => window.clearTimeout(timer);
   }, [notice]);
+  useEffect(() => { setStatus(null); }, [c.cwd, showWorkflow, connected]);
   useEffect(() => {
-    if (!showWorkflow || !c.active) return;
+    if (!showWorkflow || !c.active || (!canEdit && !postPush)) return;
     let stale = false;
     daemonRpc.request<GitStatusResult>("git.status", { cwd: c.cwd }).then(next => {
       if (!stale) setStatus(next);
-    }).catch(error => { if (!stale) setProblem(String(error)); });
+    }).catch(error => { if (!stale) { setStatus(null); setProblem(String(error)); } });
     return () => { stale = true; };
-  }, [c.active, c.cwd, c.revision, showWorkflow]);
+  }, [c.active, c.cwd, c.revision, showWorkflow, canEdit, postPush]);
   useEffect(() => {
     const req = props.focusFileRequest;
     if (!c.active || !req || req.nonce === lastFocus.current) return;
@@ -393,7 +395,7 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
         }
         void operate("git.discard", [discard]);
       }} />}
-    {showWorkflow && canEdit && source && status && <GitWorkflowPanel cwd={c.cwd} connected={connected} status={status}
+    {showWorkflow && (canEdit || postPush) && source && status && <GitWorkflowPanel key={c.cwd} prOnly={postPush} cwd={c.cwd} connected={connected} status={status}
       tasks={props.tasks ?? []} selectedTaskId={taskId ?? null} onRefresh={() => c.refresh()} onFollowUp={props.onFollowUp} defaultOpen />}
   </div>;
 }
