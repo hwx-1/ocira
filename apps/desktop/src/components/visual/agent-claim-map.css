@@ -11,7 +11,7 @@
 .oc-claim-map :is(svg, button) { flex-shrink: 0; }
 .oc-claim-round {
   padding: 7px 3px 2px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -20,7 +20,7 @@
   grid-template-columns: clamp(80px, 24%, 164px) minmax(0, 1fr);
   align-items: start;
   padding: 5px 0;
-  font-size: 12px;
+  font-size: var(--fs-sm);
   line-height: 1.45;
 }
 .oc-claim-hub ol { list-style: none; padding: 0; margin: 0; min-width: 0; }
@@ -67,7 +67,7 @@
 }
 .oc-claim-publisher span:last-child,
 .oc-claim-publisher .oc-claim-parent {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   color: var(--text-secondary);
 }
 .oc-claim-publisher .oc-claim-parent { display: block; }
@@ -138,8 +138,8 @@
 .oc-claim-hub b { font-weight: 600; }
 .oc-claim-who > b { margin-right: auto; }
 .oc-claim-state, .oc-claim-percent {
-  font-size: 11px;
-  line-height: 17px;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
   color: var(--claim-state);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
@@ -148,7 +148,7 @@
 .oc-claim-output > span { display: block; }
 .oc-claim-chevron, .oc-claim-output, .oc-claim-transcript {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--fs-xs);
 }
 .oc-claim-transcript {
   padding: 7px;

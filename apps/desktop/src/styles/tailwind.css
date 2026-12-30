@@ -35,6 +35,46 @@
   --color-accent: var(--accent);
   --color-accent-contrast: var(--accent-contrast);
   --font-code: var(--font-mono);
+  /* 桌面端 Tailwind 字号刻度统一桥接至设计变量（整体较原基准 +2px，同步优化行高） */
+  --text-xs: var(--fs-sm);
+  --text-xs--line-height: 1.45;
+  --text-sm: var(--fs-lg);
+  --text-sm--line-height: 1.5;
+  --text-base: var(--fs-xl-plus);
+  --text-base--line-height: 1.55;
+  --text-lg: var(--fs-2xl-plus);
+  --text-lg--line-height: 1.5;
+  --text-xl: var(--fs-3xl-plus);
+  --text-xl--line-height: 1.45;
+  --text-2xl: var(--fs-display);
+  --text-2xl--line-height: 1.35;
+  --text-3xl: calc(30px + var(--font-size-delta));
+  --text-3xl--line-height: 1.25;
+}
+
+/* 兼容桌面端组件中既有的像素任意值字号工具类：统一归口到 --fs-* 变量阶梯（整体 +2px），
+   避免遗漏侧边栏/消息/输入框/设置/卡片内的微字号，且不影响 Tailwind 其他原子类。 */
+@layer utilities {
+  .text-\[9\.5px\] { font-size: var(--fs-3xs); }
+  .text-\[10px\] { font-size: var(--fs-2xs); }
+  .text-\[10\.5px\] { font-size: var(--fs-2xs-plus); }
+  .text-\[11px\] { font-size: var(--fs-xs); }
+  .text-\[11\.5px\] { font-size: var(--fs-xs-plus); }
+  .text-\[12px\] { font-size: var(--fs-sm); }
+  .text-\[12\.5px\] { font-size: var(--fs-sm-plus); }
+  .text-\[13px\] { font-size: var(--fs-base); }
+  .text-\[13\.5px\] { font-size: var(--fs-md); }
+  .text-\[14px\] { font-size: var(--fs-lg); }
+  .text-\[14\.5px\] { font-size: var(--fs-lg-plus); }
+  .text-\[15px\] { font-size: var(--fs-xl); }
+  .text-\[16px\] { font-size: var(--fs-xl-plus); }
+  .text-\[17px\] { font-size: var(--fs-2xl); }
+  .text-\[18px\] { font-size: var(--fs-2xl-plus); }
+  .text-\[19px\] { font-size: var(--fs-3xl); }
+  .text-\[20px\] { font-size: var(--fs-3xl-plus); }
+  .text-\[21px\] { font-size: calc(21px + var(--font-size-delta)); }
+  /* 放大字号后放宽极紧的固定行高，防止多行中文/英文辅助文案行间挤压 */
+  .leading-4 { --tw-leading: 1.45; line-height: 1.45; }
 }
 
 /* 不引 preflight（不能重置现有 codex.css 体系），只补两条新组件依赖的最小基线：

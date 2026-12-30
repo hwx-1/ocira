@@ -30,8 +30,8 @@
   padding: 7px 10px;
   border-radius: 11px;
   cursor: pointer;
-  font-size: 13px;
-  line-height: 20px;
+  font-size: var(--fs-base);
+  line-height: 1.5;
 }
 .oc-decision-option:hover { background: var(--bg-hover); }
 .oc-decision-option[data-selected="true"] { background: var(--bg-subtle); font-weight: 500; }
@@ -43,7 +43,7 @@
   height: 20px;
   flex-shrink: 0;
   border-radius: 7px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   background: var(--bg-subtle);
   color: var(--text-secondary);
 }
@@ -78,7 +78,7 @@
 .oc-decision[data-single-action] .oc-decision-body { padding-block: 3px; }
 .oc-decision[data-single-action] .oc-decision-footer { flex-shrink: 0; row-gap: 6px; padding-inline: 4px; }
 .oc-decision-footer > [role=radiogroup] { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; margin-inline-end: 8px; }
-.oc-decision-footer .oc-decision-option { padding: 6px 9px; gap: 7px; font-size: 13px; border-radius: 9px; }
+.oc-decision-footer .oc-decision-option { padding: 6px 9px; gap: 7px; font-size: var(--fs-base); border-radius: 9px; }
 .oc-decision-footer .oc-decision-check {
   width: 14px; height: 14px; border-radius: 50%; background: transparent;
   font-size: 0; box-shadow: 0 0 0 1px var(--border-strong) inset;
@@ -94,16 +94,16 @@
   min-width: 120px; min-height: 34px; padding-inline: 12px; border-radius: 999px;
 }
 .oc-decision[data-single-action] .oc-decision-details { margin: 0; }
-.oc-decision-details dl { font-size: 12px; margin: 0; }
+.oc-decision-details dl { font-size: var(--fs-sm); margin: 0; }
 @media (min-height: 681px) {
   .oc-decision[data-single-action][data-collapsed=false] { padding-block: 4px 10px; }
   .oc-decision[data-single-action] .oc-decision-header { min-height: 32px; }
   .oc-decision[data-single-action] .oc-decision-body { padding-block: 4px; }
   .oc-decision[data-single-action] .oc-decision-body h3 {
-    font-size: 15px; line-height: 24px; margin-bottom: 6px; user-select: text;
+    font-size: var(--fs-xl); line-height: 1.55; margin-bottom: 6px; user-select: text;
   }
   .oc-decision[data-single-action] .oc-decision-footer { margin-top: 0; row-gap: 9px; }
-  .oc-decision[data-single-action] .oc-decision-footer > [role=status] { font-size: 12px; line-height: 25px; }
+  .oc-decision[data-single-action] .oc-decision-footer > [role=status] { font-size: var(--fs-sm); line-height: 1.65; }
   .oc-decision-footer > textarea { height: 45px; }
 }
 .oc-task-activity > .oc-decision[data-single-action] { margin-top: 0; }
