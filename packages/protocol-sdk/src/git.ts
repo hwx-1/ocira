@@ -23,6 +23,8 @@ export interface GitFileChange {
   additions?: number;
   deletions?: number;
   binary?: boolean;
+  /** Read-only change hint for refreshing diffs and review marks. Never authorizes a mutation. */
+  reviewVersion?: string;
   /** 单文件统计超过上限，数字可能不完整 */
   truncated?: boolean;
 }
@@ -89,6 +91,8 @@ export interface GitChangesResult {
 
 export interface GitFileDiffResult {
   repoRoot: string;
+  /** Working view only. Identifies the exact HEAD, index entry and file bytes reviewed. */
+  discardVersion?: string;
   path: string;
   oldPath?: string;
   status: string;
@@ -111,6 +115,8 @@ export interface GitFileDiffResult {
 
 export interface GitPathOperationParams {
   cwd: string;
+  /** Reject a single-file discard if anything changed since it was displayed. */
+  expectedVersion?: string;
   /** 仓库相对路径；all=true 时可省略 */
   paths?: string[];
   all?: boolean;
@@ -165,6 +171,8 @@ export interface PrComment {
 }
 
 export interface PrStatusResult {
+  /** Local desktop only. Binds the dialog to the branch and merge preference it displayed. */
+  preview?: { branch: string; head: string | null; autoMerge: boolean; version: string };
   /** gh CLI 是否可用 */
   available: boolean;
   /** 不可用或当前分支没有 PR 时的说明 */
@@ -181,4 +189,6 @@ export interface PrStatusResult {
 export interface PrCreateResult {
   url: string;
   number: number;
+  autoMerge?: boolean;
+  autoMergeError?: string;
 }

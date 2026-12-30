@@ -47,6 +47,7 @@ export function sanitizeGitDetail(input: string, maxLength = 240): string {
 export interface GitCollabErrorInit {
   /** 详细输出（可能含敏感信息）；只在内部使用，不随序列化返回 */
   detail?: string;
+  approvalId?: string;
   paths?: string[];
   remoteOutput?: string;
   /** 是否可安全重试（默认按错误码推导） */
@@ -59,6 +60,7 @@ const RETRYABLE_CODES = new Set<GitCollabErrorCode>(["GIT_LOCKED", "TARGET_BUSY"
 export class GitCollabError extends Error {
   readonly code: GitCollabErrorCode;
   readonly detail?: string;
+  readonly approvalId?: string;
   readonly paths?: string[];
   readonly remoteOutput?: string;
   readonly retryable: boolean;
@@ -68,6 +70,7 @@ export class GitCollabError extends Error {
     this.name = "GitCollabError";
     this.code = isGitCollabErrorCode(code) ? code : "INTERNAL";
     this.detail = init.detail;
+    this.approvalId = init.approvalId;
     this.paths = init.paths;
     this.remoteOutput = init.remoteOutput;
     this.retryable = init.retryable ?? RETRYABLE_CODES.has(this.code);
@@ -75,7 +78,8 @@ export class GitCollabError extends Error {
 
   /** 对外安全载荷：message 已脱敏，detail 仅保留路径/脱敏远端输出。 */
   toOperationError(): GitOperationError {
-    const detail: { paths?: string[]; remoteOutput?: string } = {};
+    const detail: NonNullable<GitOperationError["detail"]> = {};
+    if (this.code === "APPROVAL_REQUIRED" && this.approvalId) detail.approvalId = this.approvalId;
     if (this.paths?.length) detail.paths = [...this.paths];
     if (this.remoteOutput) detail.remoteOutput = sanitizeGitDetail(this.remoteOutput, 400);
     return {

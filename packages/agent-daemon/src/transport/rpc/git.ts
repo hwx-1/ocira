@@ -72,6 +72,7 @@ export class GitRpc {
     ...routeGroup(["git.stage", "git.unstage", "git.discard"], ({ method, params, reply }) => {
       const input = {
         paths: Array.isArray(params.paths) ? params.paths.map(String) : undefined,
+        ...(params.expectedVersion !== undefined ? { expectedVersion: typeof params.expectedVersion === "string" ? params.expectedVersion : "" } : {}),
         all: params.all === true
       };
       const cwd = String(params.cwd || "");
@@ -83,8 +84,12 @@ export class GitRpc {
       this.services.events.broadcast({ type: "git.changed", cwd, kind: method.slice("git.".length) });
       reply(result);
     }),
-    "git.commitMessage": async ({ params, reply }) => {
-      const res = await draftCommitMessage(String(params.cwd || ""), typeof params.modelId === "string" ? params.modelId : undefined);
+    "git.commitMessage": async ({ params, reply, remote, localClient }) => {
+      const paths = params.paths;
+      if (paths !== undefined && (remote || !localClient || !Array.isArray(paths) || !paths.length || paths.some(p => typeof p !== "string"))) {
+        throw Error("请在本机选择要生成说明的文件");
+      }
+      const res = await draftCommitMessage(String(params.cwd || ""), typeof params.modelId === "string" ? params.modelId : undefined, paths);
       reply(res);
     },
     "git.commit": ({ params, reply }) => {
@@ -116,7 +121,8 @@ export class GitRpc {
         title: String(params.title || ""),
         body: String(params.body || ""),
         base: typeof params.base === "string" ? params.base : undefined,
-        draft: Boolean(params.draft)
+        draft: Boolean(params.draft),
+        expectedVersion: params.expectedVersion === undefined ? undefined : String(params.expectedVersion)
       });
       reply(res);
     }

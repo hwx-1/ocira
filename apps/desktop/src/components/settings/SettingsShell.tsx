@@ -343,7 +343,8 @@ export function SettingsShell(props: SettingsShellProps) {
                 <Menu size={21} />
               </button>
               <h2>{labelFor(active)}</h2>
-              {active === "computerUse" && <span className="settings-heading-actions" ref={setHeadingActions} />}
+              {(active === "computerUse" || active === "plugins") &&
+                <span className={active === "plugins" ? "settings-plugin-actions" : "settings-heading-actions"} ref={setHeadingActions} />}
               <button type="button" className={BUTTON + " settings-size"} aria-pressed={fullPage}
                 aria-label={lang === "en" ? "Full page settings" : "全屏设置"}
                 title={lang === "en" ? "Full page settings" : "全屏设置"} onClick={() => {

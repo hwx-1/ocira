@@ -104,7 +104,9 @@ export function makePlan(cwd:string,i:GitPlanIntent,scope:Scope,createdAt=Date.n
       check(matches.length===1,'CROSS_REPO_REF');return matches[0];
     }):s.worktrees;
     check(new Set(trees).size===trees.length,'INVALID_PARAMS');
-    for(const w of trees){
+    const individual = i.targets?.some(t => t.message !== undefined);
+    if (individual) check(i.message === undefined && i.targets!.every(t => t.message?.trim() && !t.message.includes('\0')), 'INVALID_PARAMS');
+    for(const [index,w] of trees.entries()){
       const {worktreePath,branch,headSha}=w;
       try {
         writable(w);check(branch && headSha,'WORKTREE_INACCESSIBLE');assertNotInternalBranch(branch);
@@ -112,7 +114,9 @@ export function makePlan(cwd:string,i:GitPlanIntent,scope:Scope,createdAt=Date.n
         for(const name of snap.excluded) excludes.push({kind:'worktree',label:name,reason:'敏感或不支持的路径'});
         const t:GitCommitTargetPlan={targetKey:computeTargetKey(worktreePath,branch),worktreePath,branch,source:w.source,headSha,indexDigest:snap.indexDigest,files:snap.files,fingerprint:'',requiresSecondConfirm:false};
         if(!snap.files.some(f=>f.selected)) t.blockReason={code:'NOTHING_TO_COMMIT',message:'没有选中的修改'};
-        t.fingerprint=digest([repo.repoId,t,snap.statusDigest,w.upstream,w.counts,i.message]);
+        t.snapshotFingerprint=digest([repo.repoId,t,snap.statusDigest,w.upstream,w.counts]);
+        if (individual) t.message = i.targets![index].message;
+        t.fingerprint=digest([t.snapshotFingerprint,t.message ?? i.message]);
         targets.push(t);
       }catch(e){if(select||!(e instanceof GitCollabError))throw e; excludes.push({kind:'worktree',label:worktreePath,reason:e.code});}
     }
@@ -124,5 +128,5 @@ export function makePlan(cwd:string,i:GitPlanIntent,scope:Scope,createdAt=Date.n
   }
   for(const t of targets) if(t.requiresSecondConfirm)t.secondConfirmToken=computeSecondConfirmToken(t.fingerprint);
   const planId=computePlanId(action,fingerprint(targets),{cwd,i,createdAt});
-  return {action,repo,planId,targets,excludes,message:i.message,createdAt,expiresAt:createdAt+GIT_PLAN_TTL_MS,requiresSecondConfirm:targets.some(t=>t.requiresSecondConfirm),effects:{touchesWorktree:action!=='push',createsCommit:action!=='push',leavesMachine:action==='push',reversible:action!=='push'}};
+  return {action,repo,planId,planFingerprint:fingerprint(targets),targets,excludes,message:i.message,createdAt,expiresAt:createdAt+GIT_PLAN_TTL_MS,requiresSecondConfirm:targets.some(t=>t.requiresSecondConfirm),effects:{touchesWorktree:action!=='push',createsCommit:action!=='push',leavesMachine:action==='push',reversible:action!=='push'}};
 }

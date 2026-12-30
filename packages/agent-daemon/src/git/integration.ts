@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createTwoFilesPatch } from "diff";
@@ -11,8 +11,10 @@ import type {
   GitFileChange,
   GitFileDiffResult,
   GitPathOperationResult,
-  GitStatusResult
+  GitStatusResult,
+  PrStatusResult, PrCheck, PrComment, PrCreateResult
 } from "@myagent/protocol-sdk";
+import { sensitive, status as collabStatus } from "./collab-scan.js";
 import { modelPool } from "../model-pool/gateway.js";
 import { engineSettings } from "../system/settings.js";
 
@@ -132,10 +134,19 @@ interface NumstatEntry {
 }
 
 /** 解析 `--numstat -z -M`：重命名记录为 added \t deleted \t \0 old \0 new \0 */
-function parseNumstat(output: string): NumstatEntry[] {
+function parseNumstat(output: string, raw?: Map<string, string>): NumstatEntry[] {
   const tokens = output.split("\0");
   const result: NumstatEntry[] = [];
-  for (let i = 0; i < tokens.length; i++) {
+  let i = 0;
+  // With --raw --numstat -z Git sends all raw records first. Consume the
+  // status-specific number of names so tabs or colons in a name stay literal.
+  while (raw && tokens[i]?.startsWith(":")) {
+    const header = tokens[i++];
+    const oldName = tokens[i++];
+    const name = / [RC]\d+$/.test(header) ? tokens[i++] : oldName;
+    if (name) raw.set(name, header);
+  }
+  for (; i < tokens.length; i++) {
     const line = tokens[i];
     if (!line) continue;
     const firstTab = line.indexOf("\t");
@@ -147,9 +158,8 @@ function parseNumstat(output: string): NumstatEntry[] {
     let oldPath: string | undefined;
     let filePath = firstPath;
     // 普通记录：add\t del\t path；重命名：add\t del\t \0 old \0 new。
-    if (firstPath === "" || firstPath.endsWith("\t")) {
-      if (firstPath.endsWith("\t")) oldPath = firstPath.slice(0, -1);
-      else oldPath = tokens[++i];
+    if (firstPath === "") {
+      oldPath = tokens[++i];
       filePath = tokens[++i] ?? "";
     }
     if (!filePath) continue;
@@ -181,19 +191,35 @@ function hasBlockedParent(repoRoot: string, relPath: string): boolean {
   return false;
 }
 
-function readWorktreeText(repoRoot: string, relPath: string): { text: string; binary: boolean; truncated: boolean } {
+interface WorkingText { text: string; binary: boolean; truncated: boolean; fingerprint?: string }
+function readWorktreeText(repoRoot: string, relPath: string, versioned = false): WorkingText {
   const absolute = path.resolve(repoRoot, ...relPath.split("/"));
   const relative = path.relative(repoRoot, absolute);
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`路径越出仓库: ${relPath}`);
   if (hasBlockedParent(repoRoot, relPath)) return { text: "", binary: false, truncated: true };
   const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
-  if (stat?.isSymbolicLink()) return { text: fs.readlinkSync(absolute), binary: false, truncated: false };
-  if (!stat?.isFile()) return { text: "", binary: false, truncated: false };
+  if (!stat) return { text: "", binary: false, truncated: false, fingerprint: "absent" };
+  if (stat.isSymbolicLink()) {
+    const target = fs.readlinkSync(absolute, { encoding: "buffer" });
+    return { text: target.toString("utf8"), binary: false, truncated: false,
+      fingerprint: versioned ? "link:" + createHash("sha256").update(target).digest("hex") : undefined };
+  }
+  if (!stat.isFile()) return { text: "", binary: false, truncated: true };
   if (stat.size > MAX_FILE_BYTES) return { text: "", binary: false, truncated: true };
   const buffer = fs.readFileSync(absolute);
   const binary = buffer.includes(0);
   const truncated = buffer.length > MAX_FILE_BYTES;
-  return { text: binary || truncated ? "" : buffer.toString("utf8"), binary, truncated };
+  return { text: binary || truncated ? "" : buffer.toString("utf8"), binary, truncated,
+    fingerprint: versioned && !truncated ? stat.mode + ":" + createHash("sha256").update(buffer).digest("hex") : undefined };
+}
+
+function discardVersion(repo: string, file: GitFileChange, head: string | null, disk: WorkingText): string | undefined {
+  if (!disk.fingerprint || file.conflict || disk.truncated) return;
+  const paths = file.oldPath ? [file.oldPath, file.path] : [file.path];
+  // For a clean index the corresponding blob is already identified by HEAD.
+  const index = file.staged ? gitText(repo, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...paths]) : "";
+  const state = [repo, paths, file.status, head, index, disk.fingerprint];
+  return createHash("sha256").update(JSON.stringify(state)).digest("hex");
 }
 
 function readRevisionText(repoRoot: string, revision: string, relPath: string): { text: string; binary: boolean; truncated: boolean } {
@@ -359,13 +385,28 @@ function scopeFiles(repoRoot: string, scope: GitDiffScope, revision: DiffRevisio
   return files;
 }
 
-function attachStats(repoRoot: string, files: GitFileChange[], revision: DiffRevision, paths: string[] = []): void {
+/** A lightweight refresh hint. Destructive actions still verify the exact contents separately. */
+function reviewVersion(repo: string, file: GitFileChange, scope: GitDiffScope, raw?: string) {
+  let disk = "";
+  if (scope !== "staged" && scope !== "branch" && scope !== "commit") {
+    try {
+      const stat = fs.lstatSync(path.join(repo, file.path), { bigint: true, throwIfNoEntry: false });
+      disk = stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":") : "absent";
+    } catch { disk = "unavailable"; }
+  }
+  const status = scope === "staged" ? file.indexStatus : scope === "unstaged" ? file.worktreeStatus : file.status;
+  return createHash("sha256").update(JSON.stringify([status, file.oldPath, raw, disk])).digest("hex").slice(0, 24);
+}
+
+function attachStats(repoRoot: string, files: GitFileChange[], revision: DiffRevision, paths: string[] = [], review?: GitDiffScope): void {
+  const raw = review ? new Map<string, string>() : undefined;
   const byPath = new Map(files.map(file => [file.path, file]));
   const byOldPath = new Map(files.filter(file => file.oldPath).map(file => [file.oldPath, file]));
   if (files.some(file => !file.untracked)) {
     try {
-      const output = gitText(repoRoot, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "-z", ...revision.args, "--", ...paths]);
-      for (const entry of parseNumstat(output)) {
+      const output = gitText(repoRoot, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+        ...(raw ? ["--raw", "--no-abbrev"] : []), "--numstat", "-M", "-z", ...revision.args, "--", ...paths]);
+      for (const entry of parseNumstat(output, raw)) {
         const file = byPath.get(entry.path) ?? byOldPath.get(entry.path);
         if (!file) continue;
         file.additions = (file.additions ?? 0) + entry.additions;
@@ -385,15 +426,16 @@ function attachStats(repoRoot: string, files: GitFileChange[], revision: DiffRev
       file.binary = disk.binary;
       file.truncated = disk.truncated;
     }
+    if (review) file.reviewVersion = reviewVersion(repoRoot, file, review, raw?.get(file.path));
     file.additions ??= 0;
     file.deletions ??= 0;
   }
 }
 
-function listChanges(repoRoot: string, scope: GitDiffScope, revision: DiffRevision) {
+function listChanges(repoRoot: string, scope: GitDiffScope, revision: DiffRevision, review = false) {
   const changes = scopeFiles(repoRoot, scope, revision);
   const files = changes.slice(0, MAX_STATUS_FILES);
-  attachStats(repoRoot, files, revision);
+  attachStats(repoRoot, files, revision, [], review ? scope : undefined);
   return { files, truncated: changes.length > MAX_STATUS_FILES };
 }
 
@@ -440,7 +482,7 @@ export function gitChanges(cwd: string, options?: DiffOptions): GitChangesResult
   const repoRoot = requireRepo(cwd);
   const scope = options?.scope ?? "working";
   const revision = resolveDiffRevision(repoRoot, scope, options?.baseRef, options?.headRef);
-  const { files, truncated } = listChanges(repoRoot, scope, revision);
+  const { files, truncated } = listChanges(repoRoot, scope, revision, true);
   return {
     repoRoot,
     branch: currentBranch(repoRoot),
@@ -477,7 +519,7 @@ export function gitFileDiff(cwd: string, input: DiffOptions & { path: string }):
     : { text: "", binary: false, truncated: false };
   const newRead = revision.newRev ? readRevisionText(repoRoot, revision.newRev, relPath) : scope === "staged"
     ? readRevisionText(repoRoot, ":0", relPath)
-    : readWorktreeText(repoRoot, relPath);
+    : readWorktreeText(repoRoot, relPath, scope === "working");
   if (file && !file.untracked) attachStats(repoRoot, [file], revision, paths);
   const binary = oldRead.binary || newRead.binary || Boolean(file?.binary);
   const truncated = oldRead.truncated || newRead.truncated;
@@ -508,6 +550,7 @@ export function gitFileDiff(cwd: string, input: DiffOptions & { path: string }):
   return {
     repoRoot,
     path: relPath,
+    discardVersion: scope === "working" && file && !truncated ? discardVersion(repoRoot, file, revision.oldRev, newRead) : undefined,
     oldPath,
     status: file?.status ?? " M",
     indexStatus: file?.indexStatus,
@@ -543,24 +586,41 @@ function runPathGit(repoRoot: string, args: string[], paths: string[]): void {
   git(repoRoot, ["--literal-pathspecs", ...args, "--", ...paths], 60_000);
 }
 
+/** A literal Git pathspec still expands directories. Resolve the exact rows
+ * again, including the source of an indexed rename, before mutating the index. */
+function indexTargets(repo: string, input: { paths?: string[]; all?: boolean }, unstage: boolean) {
+  const paths = normalizeOperationPaths(input.paths, input.all);
+  const selection = new Set(paths);
+  if (!input.all) checkOperationPaths(repo, paths);
+  const scope = unstage ? "staged" : "unstaged";
+  const files = scopeFiles(repo, scope, resolveDiffRevision(repo, scope));
+  const rows = files.filter(row => !row.conflict && (input.all || selection.has(row.path)));
+  if (!input.all && (rows.length !== paths.length || new Set(rows.map(f => f.path)).size !== paths.length)) {
+    throw new Error("文件状态已变化或存在冲突，请刷新后重新选择");
+  }
+  const targets = [...new Set(rows.flatMap(row => unstage && row.indexStatus === "R" && row.oldPath
+    ? [row.oldPath, row.path] : [row.path]))];
+  checkOperationPaths(repo, targets);
+  for (const file of targets) {
+    if (fs.lstatSync(path.join(repo, file), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error("不能按目录操作，请逐个选择文件");
+    }
+  }
+  return targets;
+}
+
 export function gitStage(cwd: string, input: { paths?: string[]; all?: boolean }): GitPathOperationResult {
   const repoRoot = requireRepo(cwd);
-  const paths = normalizeOperationPaths(input.paths, input.all);
-  const all = Boolean(input.all);
-  const affected = all ? gitStatus(repoRoot).files.filter((file) => !file.conflict).map((file) => file.path) : paths;
+  const affected = indexTargets(repoRoot, input, false);
   if (affected.length === 0) return { ok: true, affected, status: gitStatus(repoRoot) };
-  checkOperationPaths(repoRoot, affected);
   runPathGit(repoRoot, ["add"], affected);
   return { ok: true, affected, status: gitStatus(repoRoot) };
 }
 
 export function gitUnstage(cwd: string, input: { paths?: string[]; all?: boolean }): GitPathOperationResult {
   const repoRoot = requireRepo(cwd);
-  const paths = normalizeOperationPaths(input.paths, input.all);
-  const all = Boolean(input.all);
-  const affected = all ? gitStatus(repoRoot).files.filter((file) => file.staged).map((file) => file.path) : paths;
+  const affected = indexTargets(repoRoot, input, true);
   if (affected.length === 0) return { ok: true, affected, status: gitStatus(repoRoot) };
-  checkOperationPaths(repoRoot, affected);
   const args = resolveHead(repoRoot) ? ["restore", "--staged"] : ["rm", "--cached", "-f"];
   runPathGit(repoRoot, args, affected);
   return { ok: true, affected, status: gitStatus(repoRoot) };
@@ -569,7 +629,7 @@ export function gitUnstage(cwd: string, input: { paths?: string[]; all?: boolean
 /**
  * 恢复选中的已跟踪文件和暂存区，移除指定的新增文件。拒绝自动处理冲突文件。
  */
-export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean }): GitPathOperationResult {
+export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean; expectedVersion?: string }): GitPathOperationResult {
   const repoRoot = requireRepo(cwd);
   const requested = normalizeOperationPaths(input.paths, input.all);
   const all = Boolean(input.all);
@@ -607,6 +667,13 @@ export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean
       throw new Error(`拒绝按目录丢弃变更: ${file.path}`);
     }
   }
+  if (input.expectedVersion !== undefined) {
+    const file = candidates[0];
+    if (all || candidates.length !== 1 || !input.expectedVersion ||
+        input.expectedVersion !== discardVersion(repoRoot, file, before.headSha ?? null, readWorktreeText(repoRoot, file.path, true))) {
+      throw new Error("文件、暂存区或提交基线已改变，请刷新并重新检查后再丢弃。");
+    }
+  }
   if (tracked.length > 0) {
     const indexed = gitText(repoRoot, ["--literal-pathspecs", "ls-files", "-z", "--", ...destinations]);
     if (indexed.split("\0").some(name => name && !destinations.has(name))) {
@@ -624,7 +691,7 @@ export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean
       const absolute = path.resolve(repoRoot, ...relPath.split("/"));
       const relative = path.relative(repoRoot, absolute);
       if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`拒绝删除仓库外路径: ${relPath}`);
-      const stat = fs.existsSync(absolute) ? fs.lstatSync(absolute) : null;
+      const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
       if (!stat) continue;
       if (stat.isDirectory() && !stat.isSymbolicLink()) {
         // untracked 目录由 status --untracked-files=all 展开为其中的文件；这里仅兜底逐文件删除。
@@ -757,9 +824,29 @@ function stripCodeFence(text: string): string {
   return text.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/, "").trim();
 }
 
-export async function draftCommitMessage(cwd: string, modelId?: string): Promise<{ message: string; model: string }> {
+/** Draft only from selected, tracked changes. For new files we expose names, never their contents. */
+export function commitDraftDiff(cwd: string, paths: string[]): string {
+  const repo = requireRepo(cwd);
+  const chosen = normalizeOperationPaths(paths);
+  checkOperationPaths(repo, chosen);
+  const changes = new Map(collabStatus(repo).map(row => [row.slice(3), row.slice(0, 2)]));
+  const tracked: string[] = [], added: string[] = [];
+  for (const name of chosen) {
+    const status = changes.get(name);
+    const stat = fs.lstatSync(path.join(repo, name), { throwIfNoEntry: false });
+    if (!status || sensitive(name) || /^(?:DD|AU|UD|UA|DU|AA|UU)$/.test(status) || (stat && !stat.isFile())) {
+      throw new Error("所选文件已变化或不支持生成说明，请重新预览");
+    }
+    (status === "??" ? added : tracked).push(name);
+  }
+  const patch = tracked.length ? gitText(repo, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+    "--no-renames", "HEAD", "--", ...tracked]) : "";
+  return [patch, added.length ? "# 未跟踪文件\n" + added.join("\n") : ""].filter(Boolean).join("\n").slice(0, MAX_DIFF_CHARS);
+}
+
+export async function draftCommitMessage(cwd: string, modelId?: string, paths?: string[]): Promise<{ message: string; model: string }> {
   const repoRoot = requireRepo(cwd);
-  const diff = gitDiffText(repoRoot);
+  const diff = paths === undefined ? gitDiffText(repoRoot) : commitDraftDiff(repoRoot, paths);
   if (!diff.trim()) throw new Error("工作区没有变更，无法生成提交信息");
   const { text, endpointId } = await generate(
     "你是严谨的提交信息撰写者。只输出提交信息本身，不要解释、不要代码块。",
@@ -824,33 +911,7 @@ export function ghAvailable(): boolean {
   }
 }
 
-export interface PrCheck {
-  name: string;
-  state: string;
-  conclusion: string | null;
-  url?: string;
-  failed: boolean;
-}
-
-export interface PrComment {
-  author: string;
-  body: string;
-  path?: string;
-  line?: number;
-  url?: string;
-}
-
-export interface PrStatusResult {
-  /** gh CLI 是否可用 */
-  available: boolean;
-  /** 不可用或没有 PR 时的说明 */
-  reason?: string;
-  pr: { number: number; title: string; url: string; state: string; isDraft: boolean; head: string; base: string } | null;
-  checks: PrCheck[];
-  reviewComments: PrComment[];
-  comments: PrComment[];
-  failing: number;
-}
+export type { PrCheck, PrComment, PrStatusResult, PrCreateResult } from "@myagent/protocol-sdk";
 
 function parseChecks(rollup: unknown): PrCheck[] {
   if (!Array.isArray(rollup)) return [];
@@ -873,15 +934,20 @@ function parseChecks(rollup: unknown): PrCheck[] {
 
 export function prStatus(cwd: string, prNumber?: number): PrStatusResult {
   const repoRoot = requireRepo(cwd);
-  const empty: PrStatusResult = { available: false, pr: null, checks: [], reviewComments: [], comments: [], failing: 0 };
+  const preview = pullRequestPreview(repoRoot);
+  const empty: PrStatusResult = { preview, available: false, pr: null, checks: [], reviewComments: [], comments: [], failing: 0 };
   if (!ghAvailable()) return { ...empty, reason: "未安装 gh CLI，无法读取 PR 状态（brew install gh 并 gh auth login）" };
 
   let raw: string;
   try {
     const args = ["pr", "view", ...(prNumber ? [String(prNumber)] : []), "--json", "number,title,url,state,isDraft,headRefName,baseRefName,statusCheckRollup,comments"];
     raw = run("gh", args, repoRoot);
-  } catch {
-    return { ...empty, available: true, reason: "当前分支没有关联的 PR（可先在上面起草并创建）" };
+  } catch (error) {
+    const stderr = String((error as { stderr?: unknown }).stderr ?? "");
+    if (/no pull requests? found|no open pull request|no pull requests? (?:exist|associated)/i.test(stderr)) {
+      return { ...empty, available: true, reason: "当前分支没有关联的 PR" };
+    }
+    return { ...empty, reason: "无法检查拉取请求，请检查网络、仓库和 gh 登录状态。" };
   }
   const data = JSON.parse(raw) as {
     number: number;
@@ -924,7 +990,7 @@ export function prStatus(cwd: string, prNumber?: number): PrStatusResult {
   }));
 
   return {
-    available: true,
+    available: true, preview,
     pr: {
       number: data.number,
       title: data.title,
@@ -941,21 +1007,28 @@ export function prStatus(cwd: string, prNumber?: number): PrStatusResult {
   };
 }
 
-export interface PrCreateResult {
-  url: string;
-  number: number;
-  /** 是否已成功开启自动合并（设置页「Git → PR 自动合并」） */
-  autoMerge?: boolean;
-  /** 自动合并开启失败时的原因（PR 本身已创建成功） */
-  autoMergeError?: string;
+function pullRequestPreview(root: string): NonNullable<PrStatusResult["preview"]> {
+  const branch = currentBranch(root);
+  const head = resolveHead(root);
+  const { prAutoMerge: autoMerge, mergeStrategy } = engineSettings.get().git;
+  // Only the digest leaves the daemon. Remote URLs can include credentials.
+  const remotes = gitRaw(root, ["remote", "-v"]);
+  const version = createHash("sha256").update(JSON.stringify([root, branch, head, remotes, autoMerge, mergeStrategy])).digest("hex");
+  return { branch, head, autoMerge, version };
 }
 
-export function prCreate(cwd: string, input: { title: string; body: string; base?: string; draft?: boolean }): PrCreateResult {
+export function prCreate(cwd: string, input: { title: string; body: string; base?: string; draft?: boolean; expectedVersion?: string }): PrCreateResult {
   const repoRoot = requireRepo(cwd);
+  const preview = pullRequestPreview(repoRoot);
+  if (input.expectedVersion !== undefined && (preview.version !== input.expectedVersion || !preview.head || preview.branch === "HEAD")) {
+    throw new Error("分支、提交或自动合并设置已改变，请重新核对后创建 PR。");
+  }
   if (!ghAvailable()) throw new Error("未安装 gh CLI，无法创建 PR");
   const title = input.title.trim();
   if (!title) throw new Error("PR 标题不能为空");
   const args = ["pr", "create", "--title", title, "--body", input.body || ""];
+  // Use the selected remote head explicitly. Pushing is a separate, confirmed action.
+  if (input.expectedVersion !== undefined) args.push("--head", preview.branch);
   if (input.base?.trim()) args.push("--base", input.base.trim());
   if (input.draft) args.push("--draft");
   const output = run("gh", args, repoRoot);
@@ -964,7 +1037,7 @@ export function prCreate(cwd: string, input: { title: string; body: string; base
   const result: PrCreateResult = { url, number };
 
   // 自动合并：仓库需开启 allow_auto_merge，否则 gh 会报错；失败不影响 PR 本身
-  if (engineSettings.get().git.prAutoMerge && number > 0) {
+  if (preview.autoMerge && number > 0) {
     const strategy = engineSettings.get().git.mergeStrategy;
     const flag = strategy === "merge" ? "--merge" : strategy === "rebase" ? "--rebase" : "--squash";
     try {

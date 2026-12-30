@@ -15,7 +15,7 @@ interface Dependencies {
  scope:(actor:Principal,write:boolean)=>Scope;
  approval:(id:string)=>Approval|undefined;
  gate?:Gate;
- requestApproval?:(taskId:string|undefined,plan:Plan,targets:unknown,planFingerprint:string)=>void;
+ requestApproval?:(taskId:string|undefined,plan:Plan,targets:unknown,planFingerprint:string)=>string | void;
 }
 interface Cached {cwd:string;intent:GitPlanIntent;plan:Plan;owner:string}
 const owner=(p:Principal)=>digest([p.remote,p.local,p.pairing]);
@@ -31,7 +31,6 @@ export function approvalCheck(row:Approval|undefined,p:Execute,plan:Plan,targets
 export function selection(plan:Plan,p:Execute){
  check(('targets' in p)===(plan.action==='commit'),'INVALID_PARAMS');
  if('targets' in p){
-   check(plan.message?.trim() && !plan.message.includes('\0'),'COMMIT_MESSAGE_EMPTY');
    check(p.message===undefined || p.message===plan.message,'PLAN_STALE');
  }
  const rows='targets' in p?p.targets:[{targetKey:p.targetKey,paths:undefined}];
@@ -42,6 +41,8 @@ export function selection(plan:Plan,p:Execute){
    if(t.blockReason)throw new GitCollabError(t.blockReason.code,t.blockReason.message);
    if(t.requiresSecondConfirm)check(t.secondConfirmToken && t.secondConfirmToken===p.confirmToken,'SECOND_CONFIRM_REQUIRED');
    if(!('files' in t))return {t,paths:undefined};
+   const message=t.message ?? plan.message;
+   check(message?.trim() && !message.includes('\0'),'COMMIT_MESSAGE_EMPTY');
    const allowed=new Set(t.files.filter(f=>f.selected).map(f=>f.path));
    const paths=r.paths??t.files.filter(f=>f.selected && f.group!=='untracked').map(f=>f.path);
    check(paths.length,'NOTHING_TO_COMMIT');
@@ -111,8 +112,11 @@ export class CollabService {
      const approval=user.remote||!user.local||p.origin!=='desktop'||p.botId||p.taskId||action==='push'||plan.requiresSecondConfirm;
      if(approval||p.approvalId){
        if(!p.approvalId && !afterSnapshot)return scope;
-       if(!p.approvalId)this.deps.requestApproval?.(p.taskId,plan,targets,p.planFingerprint);
-       check(p.approvalId,'APPROVAL_REQUIRED','请在本机审批后携带 approvalId 再次执行');
+       if(!p.approvalId) {
+         const ticket = this.deps.requestApproval?.(p.taskId,plan,targets,p.planFingerprint);
+         const approvalId = ticket && user.local && !user.remote && p.origin==='desktop' && !p.taskId && !p.botId ? ticket : undefined;
+         throw new GitCollabError('APPROVAL_REQUIRED','请在本机确认后继续',{approvalId});
+       }
        approvalCheck(this.deps.approval(p.approvalId),p,plan,targets);
      }
      return scope;
@@ -128,7 +132,7 @@ export class CollabService {
      recheck();
      const first=selected[0].t;
      const remote='remote' in first?{remote:first.remote,address:remoteIdentity(cwd,first.remote),branch:first.remoteBranch,sha:first.localSha,count:first.commits.length}:undefined;
-     const requestJson=JSON.stringify({cwd,approvalId:p.approvalId,origin:user.remote?'remote':p.origin,sourceSha:'sourceSha' in first?first.sourceSha:undefined,owner:owner(user),selection:digest(p),targets,message:plan.message,sourceBranch:intent.sourceBranch,targetBranch:intent.targetBranch,...remote});
+     const requestJson=JSON.stringify({cwd,approvalId:p.approvalId,origin:user.remote?'remote':p.origin,sourceSha:'sourceSha' in first?first.sourceSha:undefined,owner:owner(user),selection:digest(p),targets,message:plan.message,messages:selected.flatMap(({t})=>'files' in t && t.message?[{targetKey:t.targetKey,message:t.message}]:[]),sourceBranch:intent.sourceBranch,targetBranch:intent.targetBranch,...remote});
      const begin=beginExecution(j,{planId:p.planId,repoId:plan.repo.repoId,action:plan.action,planFingerprint:p.planFingerprint,requestJson,approvalId:p.approvalId,taskId:p.taskId,origin:user.remote?'remote':p.origin,expiresAt:plan.expiresAt});
      if(begin.replayed)return begin.receipt;
      const id=begin.operationId;
@@ -138,7 +142,7 @@ export class CollabService {
        const out:GitOperationTargetReceipt={targetKey:t.targetKey,status:'done',retryable:false,worktreePath:location(t)??undefined,branch:'branch' in t?t.branch:'remote' in t?t.localBranch:t.targetBranch,beforeSha:'headSha' in t?t.headSha:'remote' in t?t.beforeRemoteSha??undefined:t.targetSha,via:'strategy' in t&&t.strategy==='temp-integration-branch'?'temp_integration':'manual'};
        try {
          if(idx)recheck([item]);
-         if('files' in t)commit(t,paths!,plan.message!,out);
+         if('files' in t)commit(t,paths!,t.message ?? plan.message!,out);
          else if('remote' in t)push(cwd,t,remote!.address,out);
          else await merge(cwd,plan.repo.commonDir,id,t,out,this.deps.gate??configuredGate,recheck);
        } catch(e){

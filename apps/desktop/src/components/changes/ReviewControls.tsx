@@ -55,7 +55,19 @@ export function ReviewScope({ controller: c, taskId, onManage, onError }: {
   const [query, setQuery] = useState("");
   const [comparing, setComparing] = useState(false);
   const request = useRef(0);
-  useEffect(() => () => { request.current++; }, [c.cwd, c.active]);
+  useEffect(() => {
+    setBusy(false);
+    setProblem("");
+    setComparing(false);
+    setTargets(EMPTY);
+    setQuery("");
+    return () => { request.current++; };
+  }, [c.sourceKey, c.active]);
+  const cancelPending = () => {
+    request.current++;
+    setBusy(false);
+    setComparing(false);
+  };
   const load = async (choose = false) => {
     const id = ++request.current;
     setBusy(true);
@@ -83,7 +95,7 @@ export function ReviewScope({ controller: c, taskId, onManage, onError }: {
   const branches = targets.branches.filter(item => item.ref !== "refs/heads/" + current &&
     item.name.toLowerCase().includes(query.trim().toLowerCase()));
   const item = (scope: "turn" | "working" | "staged" | "unstaged" | "base") =>
-    <MenuItem checked={c.scope === scope} onSelect={() => c.setScope(scope)}>{REVIEW_LABEL[scope]}</MenuItem>;
+    <MenuItem checked={c.scope === scope} onSelect={() => { cancelPending(); c.setScope(scope); }}>{REVIEW_LABEL[scope]}</MenuItem>;
 
   return <>
     <Menu.Root modal={false}>
@@ -97,14 +109,14 @@ export function ReviewScope({ controller: c, taskId, onManage, onError }: {
           {busy ? <div className="rv-explain">正在读取提交…</div> : problem ? <div className="rv-explain">{problem}</div> :
             !targets.commits.length ? <div className="rv-explain">还没有提交记录</div> :
             targets.commits.map(commit => <Menu.Item key={commit.sha} className="rv-action rv-commit"
-              title={commit.subject} onSelect={() => c.setRange({ scope: "commit", headRef: commit.sha })}>
+              title={commit.subject} onSelect={() => { cancelPending(); c.setRange({ scope: "commit", headRef: commit.sha }); }}>
               <GitCommitHorizontal size={15} /><span>{commit.subject || "无提交说明"}</span>
               <code>{commit.sha.slice(0, 7)}</code>{selected === commit && <Check size={14} />}
             </Menu.Item>)}
           {onManage && <><Menu.Separator /><MenuItem icon={History} onSelect={() => onManage("history")}>查看提交记录</MenuItem></>}
         </SubMenu>
         <MenuItem checked={c.scope === "branch"} onSelect={() => {
-          if (c.scope === "branch") setComparing(true);
+          if (c.scope === "branch") { setQuery(""); setComparing(true); void load(); }
           else void load(true);
         }}>分支</MenuItem>
         {c.initialRange.scope === "base" && <><Menu.Separator />{item("base")}</>}

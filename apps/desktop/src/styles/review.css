@@ -248,3 +248,18 @@ button.rv-gap:hover { background: var(--bg-hover); color: var(--text-primary); c
   :root:not([data-reduce-motion=true]) .rv-menu { animation: rv-open .13s ease-out; }
   @keyframes rv-open { from { opacity: 0; transform: translateY(-3px); } }
 }
+
+.rv-pr { flex: none; padding: 12px 16px; border-top: 1px solid var(--rv-line);
+  max-height: 47%; overflow: auto; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.rv-pr header, .rv-pr footer { display: flex; align-items: center; gap: 8px; }
+.rv-pr header strong { flex: none; color: var(--text-primary); font-weight: 550; font-size: 14px; }
+.rv-pr p { margin: 7px 0; white-space: pre-wrap; }
+.rv-pr p[role=alert] { color: var(--red); }
+.rv-pr a { color: var(--blue); text-decoration: underline; }
+.rv-pr summary { cursor: pointer; }
+.rv-pr-review > span { margin-right: 10px; }
+.rv-pr-inputs { display: grid; grid-template-columns: minmax(0,1fr) minmax(100px,.6fr); gap: 10px; margin-top: 10px; }
+.rv-pr-inputs :is(input,textarea) { min-width: 0; padding: 8px 10px; }
+.rv-pr-inputs textarea { grid-column: 1/-1; min-height: 72px; resize: vertical; }
+.rv-pr footer { margin-top: 12px; justify-content: flex-end; }
+.rv-pr .oc-button { padding: 7px 12px; gap: 6px; }

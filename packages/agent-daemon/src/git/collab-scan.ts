@@ -87,7 +87,17 @@ export const indexDigest = (cwd:string) => sha256Hex(raw(cwd,'ls-files','--stage
 export function snapshot(cwd:string,include:boolean) {
   const files:GitPlanFile[]=[];
   const excluded:string[]=[];
+  // Cap the argv of each hash-object process. One process per file used to
+  // block the daemon for several seconds even on a small generated directory.
   const content:string[]=[];
+  let names:string[]=[], bytes=0;
+  function flush() {
+    if (!names.length) return;
+    const hashes=runGit(cwd,['hash-object','--no-filters','--',...names]).split('\n');
+    check(hashes.length===names.length,'PLAN_STALE');
+    content.push(...hashes);
+    names=[];bytes=0;
+  }
   const rows=status(cwd);
   for(const row of rows) {
     const name=row.slice(3);
@@ -100,9 +110,27 @@ export function snapshot(cwd:string,include:boolean) {
       const file=path.join(cwd,name);
       const stat=fs.lstatSync(file,{throwIfNoEntry:false});
       if(stat && !stat.isFile()){excluded.push(name);continue;}
-      content.push(stat ? `${stat.mode}:${runGit(cwd,['hash-object','--no-filters','--',name])}`:'deleted');
+      if (stat) {
+        const length=Buffer.byteLength(name)+1;
+        if (names.length>=256 || bytes+length>48000) flush();
+        names.push(name);
+        bytes+=length;
+        content.push(name, String(stat.mode));
+      } else content.push(name,'deleted');
     }
     files.push({path:name,group,selected});
+  }
+  flush();
+  if (files.some(f => f.group !== 'untracked')) {
+    const tracked = new Map(files.filter(f => f.group !== 'untracked').map(f=>[f.path,f]));
+    const stats = raw(cwd,'diff','--no-ext-diff','--no-textconv','--no-renames','--numstat','-z','HEAD','--');
+    for (const row of stats.split('\0')) {
+      const match=/^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(row);
+      const file=match && tracked.get(match[3]);
+      if (!match || !file) continue;
+      if (match[1]==='-' || match[2]==='-') file.binary=true;
+      else {file.additions=Number(match[1]);file.deletions=Number(match[2]);}
+    }
   }
   return {files,excluded,statusDigest:digest([rows,content]),indexDigest:indexDigest(cwd)};
 }

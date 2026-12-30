@@ -1,3 +1,4 @@
+import { mcpIssue, mcpTargetLabel } from "./mcp-present";
 import React from "react";
 import { createPortal } from "react-dom";
 import { BookOpen, Bot, Braces, Box, ChevronRight, Code2, Cpu, Database, Globe,
@@ -102,7 +103,7 @@ export function PluginState({ status, title }: { status: ExtensionStatus; title?
   return <span className="oc-extension-status" data-tone={tone} title={title}>{lang === "en" ? en : zh}</span>;
 }
 
-function ExtensionIcon({ item }: { item: Extension }) {
+export function ExtensionIcon({ item }: { item: Extension }) {
   const id = item.name.toLowerCase();
   if (item.type === "builtin") return <span aria-hidden className="oc-extension-icon" data-tone="neutral">
     {BUILTIN_META[item.record.name]?.icon ?? <Box size={21} />}
@@ -179,9 +180,9 @@ export function PluginShelf({ rows, busy, onToggle, onOpen }: {
       const source = item.type === "skill" ? item.record.sourceLabel : item.type === "plugin"
         ? item.record.source.root ?? item.record.source.packageName
         : item.type === "user-mcp"
-          ? item.record.url || [item.record.command, ...(item.record.args ?? [])].filter(Boolean).join(" ")
+          ? mcpTargetLabel(item.record)
           : "";
-      const runtimeError = item.type === "user-mcp" ? item.runtime?.lastError
+      const runtimeError = item.type === "user-mcp" ? (item.runtime?.lastError ? mcpIssue(item.runtime.lastError, en, item.record).title : undefined)
         : item.type === "plugin" ? item.record.runtimeState?.lastError : undefined;
       const toolBadge = item.type === "user-mcp" && item.runtime?.state === "connected" && item.runtime.toolCount != null
         ? (en ? `${item.runtime.toolCount} tools` : `${item.runtime.toolCount} 个工具`)
@@ -209,8 +210,8 @@ export function PluginShelf({ rows, busy, onToggle, onOpen }: {
   </ul>;
 }
 
-export function ExtensionDialog({ name, item, icon, children, onClose, locked, id }: {
-  name: string; item?: Extension; icon?: React.ReactNode; children: React.ReactNode; onClose: () => void; locked: boolean; id?: string;
+export function ExtensionDialog({ name, item, icon, subtitle, children, onClose, locked, id }: {
+  name: string; item?: Extension; icon?: React.ReactNode; subtitle?: string; children: React.ReactNode; onClose: () => void; locked: boolean; id?: string;
 }) {
   const { t } = useI18n();
   const close = () => { if (!locked) onClose(); };
@@ -221,7 +222,8 @@ export function ExtensionDialog({ name, item, icon, children, onClose, locked, i
     <div ref={ref} id={id} role="dialog" aria-modal="true" aria-label={name} className="oc-dialog-surface oc-extension-detail">
       <header>
         {icon ?? (item && <ExtensionIcon item={item} />)}
-        <h3 data-extension-heading tabIndex={-1}>{name}</h3>
+        {subtitle ? <div className="oc-extension-title"><h3 data-extension-heading tabIndex={-1}>{name}</h3><p>{subtitle}</p></div>
+          : <h3 data-extension-heading tabIndex={-1}>{name}</h3>}
         <button type="button" className="oc-button oc-button--icon" disabled={locked} aria-label={t("common.close")} onClick={close}>
           <X size={17} />
         </button>

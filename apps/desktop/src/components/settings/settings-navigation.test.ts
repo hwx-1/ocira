@@ -26,6 +26,11 @@ describe("settings routing and search", () => {
   });
   it.each([
     ["终端", "general", "files"],
+    ["完全访问", "general", "permissions"],
+    ["屏幕录制", "computerUse", "system"],
+    ["Bundle ID", "computerUse", "apps"],
+    ["ＭＣＰ", "plugins", "mcp"],
+    ["审批", "configuration", "approval"],
     ["网站访问权限", "browser", "permissions"],
     [" ＤＩＡＧＮＯＳＴＩＣＳ ", "configuration", "diagnostics"],
     ["自定义配色", "appearance", "colors"],

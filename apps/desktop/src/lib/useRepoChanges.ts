@@ -17,20 +17,21 @@ interface Listing {
   loading: boolean;
   error: string | null;
   signature: string;
-  revision: number;
 }
 
 function blank(key: string): Listing {
-  return { key, changes: null, loading: false, error: null, signature: "", revision: 0 };
+  return { key, changes: null, loading: false, error: null, signature: "" };
 }
 const inFlight = new Map<string, Promise<GitChangesResult>>();
-function requestList(cwd: string, range: GitReviewRange) {
+function requestList(cwd: string, range: GitReviewRange, afterMutation = false) {
   const params = { cwd, ...range };
   // The thread's change count and the open dock often request exactly the same list.
   const key = JSON.stringify(params);
   const existing = inFlight.get(key);
-  if (existing) return existing;
-  const promise = daemonRpc.request<GitChangesResult>("git.changes", params).finally(() => inFlight.delete(key));
+  if (existing && !afterMutation) return existing;
+  const promise = daemonRpc.request<GitChangesResult>("git.changes", params).finally(() => {
+    if (inFlight.get(key) === promise) inFlight.delete(key);
+  });
   inFlight.set(key, promise);
   return promise;
 }
@@ -66,22 +67,26 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
     if (live.current.key === key) setSelection({ key, path });
   }, [key]);
 
-  const refresh = useCallback(async (force = true) => {
+  const refresh = useCallback(async (reason: "manual" | "mutation" | "event" | "poll" = "manual") => {
     if (!cwd || !active || live.current.key !== key || !live.current.active) return;
-    if (!force && Date.now() - lastRead.current < 1500) return;
+    if (reason === "poll" && Date.now() - lastRead.current < 1500) return;
     lastRead.current = Date.now();
     const id = ++requestId.current;
     const current = () => id === requestId.current && live.current.key === key && live.current.active;
     setResult(prev => ({ ...(prev.key === key ? prev : blank(key)), loading: true }));
     try {
-      const changes = await requestList(cwd, range);
+      const changes = await requestList(cwd, range, reason === "mutation");
       if (!current()) return;
       pinnedReview(range, changes);
-      const signature = JSON.stringify([changes.turnId, changes.headRef, changes.baseRef, changes.branch, changes.files]);
+      const signature = JSON.stringify([changes.repoRoot, changes.turnId, changes.headRef, changes.baseRef,
+        changes.branch, changes.truncated, changes.totalAdditions, changes.totalDeletions, changes.files]);
+      // Preserve the file reader, editor and scroll position on unchanged focus events.
+      // An older engine has no version hints, so reload it on each explicit event.
+      const reload = reason === "manual" || reason === "mutation" ||
+        (reason === "event" && !changes.turnId && changes.files.some(file => !file.reviewVersion));
       setResult(prev => {
-        const changed = force || prev.key !== key || signature !== prev.signature;
-        return { key, changes: changed ? changes : prev.changes, signature, loading: false, error: null,
-          revision: prev.revision + Number(changed) };
+        const changed = reload || prev.key !== key || signature !== prev.signature;
+        return { key, changes: changed ? changes : prev.changes, signature, loading: false, error: null };
       });
       if (!listOnly) setSelection(prev => {
         if (prev.key === key && changes.files.some(file => file.path === prev.path)) return prev;
@@ -93,7 +98,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
   }, [active, cwd, key, listOnly, range]);
 
   useEffect(() => {
-    void refresh();
+    void refresh("event");
     return () => { requestId.current++; };
   }, [refresh]);
 
@@ -103,7 +108,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
     const batch = createRefreshBatch(async () => {
       const forced = force;
       force = false;
-      await refresh(forced);
+      await refresh(forced ? "event" : "poll");
     });
     const onFocus = () => { force = true; batch.request(); };
     const onVisibility = () => { if (document.visibilityState === "visible") onFocus(); };
@@ -144,7 +149,10 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
   }), [changes, key, cwd, taskId, kind, range]);
   useEffect(() => () => reader.reset(), [reader]);
 
-  const operate = useCallback(async (method: "git.stage" | "git.unstage" | "git.discard", input: { paths: string[] }) => {
+  const operate = useCallback(async (method: "git.stage" | "git.unstage" | "git.discard", input: { paths: string[]; expectedVersion?: string }) => {
+    if (method === "git.discard" && (scope !== "working" || input.paths.length !== 1 || !input.expectedVersion)) {
+      throw Error("无法核对文件版本，请刷新后重试");
+    }
     if (operating.current || !live.current.active || live.current.key !== key || !cwd || !changes ||
         kind !== "local" || !isLiveReview(scope) || !input.paths.length || input.paths.some(path =>
           !changes.files.some(file => file.path === path && !file.conflict))) {
@@ -154,9 +162,11 @@ export function useRepoChanges(source: ChangesSource | null, active = true, { li
     setActionBusy(method);
     try {
       const result = await daemonRpc.request<GitPathOperationResult>(method, { cwd, ...input });
-      await refresh();
+      if (!result.ok) throw Error("操作未完成，请重新检查文件状态");
       return result;
     } finally {
+      // A previously requested list may have been read before the mutation.
+      await refresh("mutation");
       operating.current = false;
       setActionBusy(null);
     }

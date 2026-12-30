@@ -14,7 +14,7 @@ export function dockTabId(tab: DockTab): DockTab {
   return tab === "git" || tab === "worktrees" ? "changes" : tab;
 }
 export type ChangesPage = "review" | "git" | "worktrees";
-export type GitDestination = { cwd?: string; action?: "commit" | "history"; taskId?: string; nonce: number };
+export type GitDestination = { paths?: string[]; cwd?: string; action?: "commit" | "history"; taskId?: string; nonce: number };
 
 const VALID_DOCK_TABS = new Set<DockTab>(["summary", "files", "browser", "changes", "terminal", "git", "worktrees"]);
 function isDockTab(value: unknown): value is DockTab {

@@ -1,3 +1,4 @@
+import { figmaConnectionKind, MAINSTREAM_MCP_BY_ID } from "@myagent/protocol-sdk";
 import {
   appendBotMemory, deleteBotMemoryTopic, deleteBotSkill, listBotMemoryTopics, listBotSkills,
   readBotFile, readBotMemoryTopic, saveBotFile, saveBotMemoryTopic, saveBotSkill
@@ -147,6 +148,16 @@ export class BotResourcesRpc {
         url: typeof params.url === "string" ? params.url : undefined,
         serverId: typeof params.serverId === "string" ? params.serverId : undefined
       });
+      if (params.replaceHttpAuth === true) {
+        const prior = listUserMcpServers().find(row => row.id === params.figmaServerId);
+        if (!prior?.enabled || !figmaConnectionKind(prior) || prior.url !== params.previousUrl ||
+            prior.updatedAt !== params.previousUpdatedAt || mcpBlocker() ||
+            key !== mcpAuthKey({ url: MAINSTREAM_MCP_BY_ID["figma-remote"].url }) ||
+            getMcpAuthStatus(key).updatedAt !== params.previousAuthAt ||
+            listUserMcpServers().some(row => row.id !== prior.id && figmaConnectionKind(row) === "figma-remote")) {
+          throw new Error("连接配置已变化，请重新打开 Figma 设置");
+        }
+      }
       const rawEnv =
         params.env && typeof params.env === "object" && !Array.isArray(params.env)
           ? Object.fromEntries(
@@ -169,6 +180,11 @@ export class BotResourcesRpc {
           : {}),
         ...(rawEnv ? { env: rawEnv } : {})
       });
+      if (params.replaceHttpAuth === true) {
+        for (const row of listUserMcpServers()) {
+          if (figmaConnectionKind(row) === "figma-remote") clearUserMcpStatus(row.id);
+        }
+      }
       this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       reply({ key, status });
     },

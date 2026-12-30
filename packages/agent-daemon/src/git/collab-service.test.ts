@@ -110,3 +110,66 @@ it('rejects dirty targets and rechecks approvals after the gate',async()=>{
  const plan=service.plan(cwd,intent,user);gate.mockImplementationOnce(async()=>{approval!.resolved_at-=310000;});
  const result=await service.execute('merge',params(plan),user);expect(result.targets[0].error?.code).toBe('APPROVAL_EXPIRED');expect(git('rev-parse','HEAD')).toBe(before);
 },30000);
+
+it('binds independent messages without changing the preview digest and executes only chosen paths', async () => {
+  write(cwd,'file','main edit');write(wt,'file','topic edit');write(wt,'new.md','optional');
+  const opts={action:'commit' as const,includeUntracked:true,targets:[{worktreePath:cwd},{worktreePath:wt}]};
+  const preview=service.plan(cwd,opts,user);
+  const bound=service.plan(cwd,{...opts,targets:opts.targets.map((t,i)=>({...t,message:i?'topic text':'main text'}))},user);
+  expect(bound.planFingerprint).toBe(fingerprint(bound.targets));
+  expect(bound.targets[0]).toMatchObject({files:[{path:'file',additions:1,deletions:1}]});
+  expect(bound.planFingerprint).not.toBe(preview.planFingerprint);
+  for (let i=0;i<2;i++) {
+    const a=preview.targets[i],b=bound.targets[i];
+    expect('files' in a && a.snapshotFingerprint).toBe('files' in b && b.snapshotFingerprint);
+    expect('files' in a && a.snapshotFingerprint).toBeTruthy();
+  }
+  const request={planId:bound.planId,planFingerprint:bound.planFingerprint!,origin:'desktop' as const,
+    targets:bound.targets.map(t=>({targetKey:t.targetKey,paths:['file']}))};
+  await expect(service.execute('commit',{...request,message:'override'},user)).rejects.toMatchObject({code:'PLAN_STALE'});
+  const receipt=await service.execute('commit',request,user);
+  expect(receipt.targets.map(t=>t.status)).toEqual(['done','done']);
+  expect(git('log','-1','--format=%s')).toBe('main text');
+  expect(runGit(wt,['log','-1','--format=%s'])).toBe('topic text');
+  expect(runGit(wt,['status','--porcelain'])).toBe('?? new.md');
+},30000);
+
+it('new-file-only preview can select a single literal path and invalidates on same-size edits',async()=>{
+  write(wt,'draft','abc');write(wt,'skip','def');
+  const opts={action:'commit' as const,targets:[{worktreePath:wt,message:'draft only'}],includeUntracked:true};
+  const original=service.plan(cwd,opts,user);
+  const request=(p:Plan)=>({planId:p.planId,planFingerprint:p.planFingerprint!,origin:'desktop' as const,
+    targets:[{targetKey:p.targets[0].targetKey,paths:['draft']}]});
+  write(wt,'draft','xyz');
+  await expect(service.execute('commit',request(original),user)).rejects.toMatchObject({code:'PLAN_STALE'});
+  const fresh=service.plan(cwd,opts,user);
+  expect((await service.execute('commit',request(fresh),user)).state).toBe('done');
+  expect(runGit(wt,['status','--porcelain'])).toBe('?? skip');
+},30000);
+
+it('returns a pending approval reference only to the local desktop, and never merges just for requesting it',async()=>{
+  topic();
+  const requestApproval=vi.fn(()=>'git_test_ticket');
+  const local=new CollabService({journal,scope:()=>({registeredProjects:[dir],allowTmpdir:true}),approval:()=>approval,requestApproval,gate});
+  const plan=local.plan(cwd,{action:'merge',sourceBranch:'topic',targetBranch:'main'},user);
+  const q=params(plan);approval=undefined;
+  const before=git('rev-parse','HEAD');
+  const error=await local.execute('merge',{...q,approvalId:undefined},user).catch(err=>err);
+  expect(error.toOperationError()).toMatchObject({code:'APPROVAL_REQUIRED',detail:{approvalId:'git_test_ticket'}});
+  expect(git('rev-parse','HEAD')).toBe(before);
+  expect(requestApproval).toHaveBeenCalledTimes(1);
+  params(plan);
+  expect((await local.execute('merge',{...q,approvalId:'git_test_ticket'},user)).state).toBe('done');
+},30000);
+
+it('retains all literal path versions across batches without including credentials',()=>{
+  for(let i=0;i<270;i++) write(cwd,'draft '+i+'.txt','first');
+  write(cwd,'.env.local','secret');
+  const opts={action:'commit' as const,targets:[{worktreePath:cwd}],includeUntracked:true};
+  const a=service.plan(cwd,opts,user);
+  expect(a.targets[0]).toMatchObject({files:expect.arrayContaining([expect.objectContaining({path:'draft 269.txt'})])});
+  expect('files' in a.targets[0] && a.targets[0].files).toHaveLength(270);
+  expect(a.excludes.map(e=>e.label)).toContain('.env.local');
+  write(cwd,'draft 99.txt','other');
+  expect(service.plan(cwd,opts,user).planFingerprint).not.toBe(a.planFingerprint);
+},15000);

@@ -1,6 +1,6 @@
 import React from "react";
 import { DropdownMenu as Menu } from "radix-ui";
-import { Copy, Ellipsis, GitCommitHorizontal, GitMerge, MessageSquare, ShieldCheck, Upload } from "lucide-react";
+import { Copy, Ellipsis, GitCommitHorizontal, GitMerge, GitPullRequest, MessageSquare, ShieldCheck, Upload } from "lucide-react";
 import type { GitBranchView, GitWorktreeView } from "@myagent/protocol-sdk";
 import { canCommitWorktree, canMergeBranch, canPushBranchLike, formatBranchDisplayName,
   isRemoteBranch, sourceLabel } from "./git-collab-model";
@@ -15,9 +15,10 @@ interface Props {
   merge: (source: string) => void;
   push: (branch: string) => void;
   notify: (text: string) => void;
+  pullRequest: () => void;
 }
 
-export function GitDetailActions({ worktree: wt, branch, readOnly, target, openTask, commit, merge, push, notify }: Props) {
+export function GitDetailActions({ worktree: wt, branch, readOnly, target, openTask, commit, merge, push, notify, pullRequest }: Props) {
   const name = wt?.branch ?? branch?.name;
   const remote = branch && isRemoteBranch(branch);
   const readonly = readOnly || !!remote || !!wt?.isolated || !!wt?.stale || !!wt?.busy || (!!wt && wt.access !== "ok");
@@ -43,6 +44,9 @@ export function GitDetailActions({ worktree: wt, branch, readOnly, target, openT
       <Menu.Portal><Menu.Content className="oc-popover go-menu" align="end" collisionPadding={10} sideOffset={6}>
         {name && canMerge && <Menu.Item onSelect={() => merge(name)}><GitMerge size={15} />合并到 {target}…</Menu.Item>}
         {name && canPush && <Menu.Item onSelect={() => push(name)}><Upload size={15} />远程推送…</Menu.Item>}
+        {wt?.branch && !readonly && !conflict && wt.headSha && <Menu.Item onSelect={pullRequest}>
+          <GitPullRequest size={15} />拉取请求…
+        </Menu.Item>}
         {wt?.taskId && openTask && <Menu.Item onSelect={() => openTask(wt.taskId!)}><MessageSquare size={15} />打开关联任务</Menu.Item>}
         {wt && <Menu.Item onSelect={() => copy(wt.worktreePath)}><Copy size={15} />复制工作树路径</Menu.Item>}
         {name && <Menu.Item onSelect={() => copy(formatBranchDisplayName(name))}><Copy size={15} />复制分支名</Menu.Item>}

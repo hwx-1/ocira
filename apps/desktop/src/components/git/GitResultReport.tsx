@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Check,
+  GitCommitHorizontal,
+  GitMerge,
   GitPullRequest,
   RefreshCw,
   RotateCcw,
@@ -21,6 +24,8 @@ interface GitResultReportProps {
   reconciling?: boolean;
   onRetryFailed?: (failedTargets: GitOperationTargetReceipt[]) => void;
   onReconcile?: () => void;
+  messages?: Record<string, string>;
+  onGoToMerge?: (branch: string) => void;
   onGoToPush?: (branches: string[]) => void;
   onGoToCreatePr?: (branch?: string) => void;
   onDone: () => void;
@@ -90,7 +95,9 @@ function summaryHeadline(receipt: GitOperationReceipt): { text: string; tone: "o
 export function GitResultReport({
   receipt,
   reconciling = false,
+  messages,
   onRetryFailed,
+  onGoToMerge,
   onReconcile,
   onGoToPush,
   onGoToCreatePr,
@@ -102,6 +109,38 @@ export function GitResultReport({
     .filter((t) => t.status === "done" && t.branch)
     .map((t) => t.branch!);
 
+  const success = receipt.state === "done" && receipt.targets.length > 0 &&
+    receipt.targets.every(t => t.status === "done" && !t.cleanupPending) && ["commit", "merge", "push"].includes(receipt.action);
+  if (success) {
+    const push = receipt.action === "push";
+    const merge = receipt.action === "merge";
+    const single = receipt.targets.length === 1 ? succeededBranches[0] : undefined;
+    const title = push ? "推送完成" : merge ? "已合并到本地分支" :
+      summary.done > 1 ? "已完成 " + summary.done + " 次本地提交" : "已提交到本地";
+    return <section aria-live="polite" className="go-receipt">
+      <div className="go-receipt-mark"><Check size={25} /></div>
+      <h3>{title}</h3>
+      <p>{push ? "已核实远程分支的提交。" : "远程分支没有变动，可以稍后再推送。"}
+        {receipt.replayed && "这是已有记录，没有重复执行。"}</p>
+      <ul>{receipt.targets.map(t => <li key={t.targetKey}>
+        <GitCommitHorizontal size={18} />
+        <div><code>{t.branch ?? t.targetKey}</code>
+          <span>{messages?.[t.targetKey]?.split("\n")[0] || (push ?
+            (t.pushedCommits ? "已推送 " + t.pushedCommits + " 个提交" : "已与远程同步") :
+            merge ? "已完成本地合并" : t.files ? "已提交 " + t.files + " 个文件" : "已提交所选文件")}</span></div>
+        <code title={t.afterSha}>{t.afterSha?.slice(0,7)}</code>
+      </li>)}</ul>
+      <footer>
+        <button type="button" className="oc-button" data-plan-cancel onClick={onDone}>完成</button>
+        {single && !merge && onGoToMerge && <button type="button" className="oc-button" onClick={() => onGoToMerge(single)}>
+          <GitMerge size={15} />本地合并…</button>}
+        {single && !push && onGoToPush && <button type="button" className="oc-button oc-button--primary" onClick={() => onGoToPush([single])}>
+          <Upload size={15} />推送分支…</button>}
+        {single && push && onGoToCreatePr && <button type="button" className="oc-button oc-button--primary" onClick={() => onGoToCreatePr(single)}>
+          <GitPullRequest size={15} />创建拉取请求…</button>}
+      </footer>
+    </section>;
+  }
   const bannerToneClass =
     headline.tone === "ok"
       ? "border-green/30 bg-green-bg text-green"
@@ -235,7 +274,7 @@ export function GitResultReport({
           )}
 
           {(receipt.action === "commit" || receipt.action === "merge") &&
-            succeededBranches.length > 0 &&
+            succeededBranches.length === 1 &&
             onGoToPush && (
               <button
                 type="button"
@@ -264,7 +303,7 @@ export function GitResultReport({
           className="oc-button oc-button--compact min-h-[28px] px-3 text-xs"
           onClick={onDone}
         >
-          完成并返回列表
+          完成
         </button>
       </div>
     </section>

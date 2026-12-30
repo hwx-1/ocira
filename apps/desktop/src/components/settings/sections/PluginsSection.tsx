@@ -23,7 +23,7 @@ export function PluginsSection() {
   };
   return (
     <div>
-      <PluginCenter />
+      <PluginCenter>
       <Card className="oc-extension-route">
         <Row label={pluginText("plugins.legacyRouting")} desc={pluginText("plugins.legacyRoutingDesc")}>
           <Switch checked={daemon.settings.plugins.allowAll} label={pluginText("plugins.legacyRouting")}
@@ -31,6 +31,7 @@ export function PluginsSection() {
         </Row>
         {error && <div role="alert"><Note tone="err">{error}</Note></div>}
       </Card>
+      </PluginCenter>
     </div>
   );
 }

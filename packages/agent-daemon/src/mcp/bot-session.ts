@@ -237,8 +237,8 @@ export class BotMcpSession {
       const terms = query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       const desktop = figmaConnectionKind(config) === "figma-desktop";
       const visible = list.filter(item => canSee(item) &&
-        (!desktop || (item.annotations?.destructiveHint !== true && (item.annotations?.readOnlyHint === true ||
-          /^(get_design_context|get_metadata|get_screenshot|get_variable_defs|get_code_connect_map|get_figjam|whoami)$/.test(item.name)))) &&
+        (!desktop || (item.annotations?.destructiveHint !== true && item.annotations?.readOnlyHint !== false &&
+          /^(get_design_context|get_metadata|get_screenshot|get_variable_defs|get_code_connect_map|get_figjam|whoami)$/.test(item.name))) &&
         terms.every(term =>
         (item.name + " " + (item.description ?? "")).toLowerCase().includes(term)));
       // The desktop connection test receives names only. Never attach a full

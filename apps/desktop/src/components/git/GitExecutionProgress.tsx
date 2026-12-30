@@ -133,7 +133,8 @@ export function GitExecutionProgress({
         <div role="alert" className="rounded-lg border border-amber-border bg-amber-bg p-2.5 text-[11.5px] leading-5 text-amber">
           <div className="font-medium">上次操作结果未确认，系统未自动重复执行。</div>
           <div className="mt-1">
-            影响范围：当前计划中的待核实目标；副作用状态：远端或本地可能已完成写入；下一步：请重连后点击「核对状态」查询真实引用，确认后再决定是否发起新计划。
+            {onReconcile ? "推送可能已完成。请先核对远端分支，再决定是否重新推送。" :
+              "操作可能已经生效。请刷新并检查工作树、分支和最近提交，避免重复执行。"}
           </div>
           {onReconcile && (
             <div className="mt-2">

@@ -1,10 +1,15 @@
+import { createPortal } from "react-dom";
+import { FigmaConnection } from "./FigmaConnection";
+import { McpServices, McpPolicyNotice } from "./McpServices";
+import { mcpIssue, mcpTargetLabel } from "./mcp-present";
 import { usePluginConfirmation } from "./PluginConfirmation";
-import { filterMainstreamMcp, McpAuthVaultPanel, mcpBlockerText, McpMarketSection, McpPresetSetup } from "./McpMarket";
+import { filterMainstreamMcp, McpAuthVaultPanel, McpMarketSection, McpPresetSetup } from "./McpMarket";
 import { PluginInstall } from "./PluginInstall";
 import { buildCatalog, emptyCatalog, matchesCategory, searchCatalog, type Extension, type PluginCatalog, type Category } from "./plugin-catalog";
 import { BUILTIN_META, canToggleExtension, ExtensionDialog, PluginCategories, PluginShelf, PluginState } from "./PluginShelf";
 import type { PluginsHarnessModalProps } from "../../PluginsHarnessModal";
 import "../../../styles/plugin-library.css";
+import "../../../styles/mcp-services.css";
 import {
   type PluginRpcRequest, pluginOriginLabel, pluginRelease, decidePluginPermission, permissionText, highRiskPermissions,
   legacyPluginId, removePluginWithConfirmation, setPluginEnabledWithConfirmation
@@ -14,7 +19,7 @@ export * from "./plugin-actions";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Loader2, ScanSearch, Plus, RefreshCw, Search, ShieldCheck, Puzzle, Trash2, X } from "lucide-react";
 import {
-  matchMainstreamMcpServer,
+  figmaConnectionKind, matchMainstreamMcpServer,
   mcpCatalogTargetText,
   type BotMcpServerConfig,
   type MainstreamMcpEntry,
@@ -29,7 +34,6 @@ import { pluginCenterText as t } from "./plugin-center-i18n";
 import { McpBrandIcon } from "../../McpIcon";
 import { PluginPanelFrame } from "../../PluginPanelFrame";
 import { useSettings } from "../context";
-import { openSettings } from "../settings-open-event";
 import { Button, Note, Row, Switch, TextInput } from "../primitives";
 
 const requestRpc: PluginRpcRequest = (method, params) => daemonRpc.request(method, params);
@@ -95,15 +99,21 @@ export async function exportPluginDiagnostics(pluginId: string | undefined, requ
 interface LibraryProps {
   connected: boolean;
   onClose?: () => void;
+  children?: React.ReactNode;
+  headingActions?: HTMLElement | null;
+  onNavigate?: (section: string, tab?: string) => void;
+  fullAccess?: boolean;
+  tabRequest?: { value: string };
   legacy?: Omit<PluginsHarnessModalProps, "onClose" | "connected">;
 }
 
-export function PluginCenter() {
-  const { connected } = useSettings();
-  return <PluginLibrary connected={connected} />;
+export function PluginCenter({ children }: React.PropsWithChildren = {}) {
+  const { connected, headingActions, onNavigate, tabRequest, daemon } = useSettings();
+  return <PluginLibrary connected={connected} headingActions={headingActions} onNavigate={onNavigate}
+    tabRequest={tabRequest} fullAccess={daemon?.settings.sandbox.mode === "full-access"}>{children}</PluginLibrary>;
 }
 
-export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
+export function PluginLibrary({ connected, onClose, legacy, headingActions, onNavigate, tabRequest, fullAccess, children }: LibraryProps) {
   const { ask, confirmation } = usePluginConfirmation();
   const { lang, t: translate } = useI18n();
   const en = lang === "en";
@@ -116,7 +126,22 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
   // Keep the draft path across dialog mounts, never the source confirmation.
   const [installPath, setInstallPath] = useState("");
   const installPanelId = React.useId();
-  const [filter, setFilter] = useState<Category>("all");
+  const [filter, setFilter] = useState<Category>(tabRequest?.value === "mcp" ? "mcp" : "all");
+  const [canRepair, setCanRepair] = useState(false);
+  const [repair, setRepair] = useState<Extract<Extension, { type: "user-mcp" }>>();
+  const [mcpAvailable, setMcpAvailable] = useState<boolean>();
+  const connecting = useRef(new Set<string>());
+  const catalogRef = useRef<HTMLElement>(null);
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    if (tabRequest?.value === "mcp") setFilter("mcp");
+  }, [tabRequest]);
+  useEffect(() => {
+    if (!headingActions || !catalogRef.current) return;
+    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 680));
+    observer.observe(catalogRef.current);
+    return () => observer.disconnect();
+  }, [headingActions]);
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedPreset, setSelectedPreset] = useState<MainstreamMcpEntry | null>(null);
@@ -147,6 +172,7 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
           auth?: Record<string, McpAuthStatusView>;
           runtime?: Record<string, UserMcpRuntimeStatus>;
           blocker?: string;
+          supportsFigmaSwitch?: boolean;
         }>("user.mcp.list", {})
       ]);
       if (generation.current !== request) return;
@@ -155,6 +181,8 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
       const builtin = diagnostic.status === "fulfilled" ? diagnostic.value?.kernel?.harness?.plugins : [];
       const userMcpData = userMcp.status === "fulfilled" ? userMcp.value : undefined;
       setLegacyFallback(old.status !== "fulfilled" || !Array.isArray(old.value));
+      setMcpAvailable(Array.isArray(userMcpData?.servers));
+      setCanRepair(userMcpData?.supportsFigmaSwitch === true);
       setMcpBlocker(userMcpData?.blocker);
       setUserMcpAuth(userMcpData?.auth ?? {});
       setUserMcpRuntime(userMcpData?.runtime ?? {});
@@ -180,7 +208,7 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
       setLoading(false); setData(emptyCatalog); setSelectedId(null); setSelectedPreset(null); setInstallOpen(false);
       setInstallPath("");
       setLoadError(""); setMessage(null); setMcpBlocker(undefined); setUserMcpAuth({}); setUserMcpRuntime({});
-      setConnectingPresetIds(new Set());
+      setConnectingPresetIds(new Set()); setMcpAvailable(undefined); setCanRepair(false); setRepair(undefined);
     }
     return () => { generation.current++; };
   }, [connected, load]);
@@ -251,17 +279,20 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
   };
 
   const connectUserMcp = async (target: { preset?: MainstreamMcpEntry; server?: BotMcpServerConfig }) => {
-    if (!connected) return;
+    if (!connected || !mcpAvailable || mcpBlocker) return;
+    const key = target.preset?.id ?? target.server?.id;
+    if (!key || connecting.current.has(key)) return;
+    connecting.current.add(key);
+    try { await performConnect(target); }
+    finally { connecting.current.delete(key); }
+  };
+
+  const performConnect = async (target: { preset?: MainstreamMcpEntry; server?: BotMcpServerConfig }) => {
     const preset = target.preset ?? (target.server
       ? matchMainstreamMcpServer({ name: target.server.name, url: target.server.url, args: target.server.args })
       : undefined);
     const server = target.server ?? (preset ? userMcpByPreset.get(preset.id) : undefined);
     if (!server && !preset) return;
-
-    if (mcpBlocker) {
-      setMessage({ tone: "err", text: mcpBlockerText(mcpBlocker, en) ?? mcpBlocker });
-      return;
-    }
 
     const transport = server?.transport ?? preset!.transport;
     const existingAuth = server ? userMcpAuth[server.id] : undefined;
@@ -308,6 +339,7 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
         setSelectedPreset(preset);
         return;
       }
+      if (!res.connected || res.needsCredentials) throw new Error("连接失败");
       const tools = [...(res.tools ?? [])];
       const count = res.count ?? tools.length;
       const srvName = res.server?.name ?? server?.name ?? (en ? preset!.name : preset!.nameZh);
@@ -323,7 +355,8 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
       await Promise.all([load(), legacy?.onRefresh()]);
     } catch (error) {
       await load();
-      setMessage({ tone: "err", text: error instanceof Error ? error.message : String(error) });
+      const issue = mcpIssue(error, en, server ?? preset);
+      setMessage(filter === "mcp" && server?.enabled && !selectedId ? null : { tone: "err", text: issue.title + " · " + issue.hint });
     } finally {
       markPresetConnecting(connectKey, false);
     }
@@ -369,6 +402,7 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
   });
   const onToggle = (item: Extension, enabled: boolean) => {
     if (busy || !canToggleExtension(item)) return;
+    if (item.categories.includes("mcp") && (mcpAvailable === false || (enabled && mcpBlocker))) return;
     if (item.type === "plugin") void toggle(item.record, enabled);
     else if (item.type === "legacy") void run(() => requestRpc("plugin.toggle", { pluginId: item.record.id, enabled }));
     else if (item.type === "user-mcp") {
@@ -473,10 +507,21 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
     onUserMcpSaved={() => { void load(); }}
     installLegacy={legacy?.onInstallLegacy ?? (source => requestRpc("plugin.install", { source }))}
   />;
-  return <section className="oc-extension-catalog" data-plugin-catalog>
-    {confirmation}
-    <div className="oc-extension-heading">
+  const toolbar = <div className="oc-extension-heading mcp-toolbar">
       {onClose && <h2>{en ? "Plugins" : "插件"}</h2>}
+      <div className="oc-extension-search">
+        <Search size={16} />
+        <input type="text" role="searchbox" data-plugin-search value={query} autoComplete="off"
+          aria-label={t("plugins.searchPlaceholder")} placeholder={t("plugins.searchPlaceholder")} onChange={e => setQuery(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === "Escape" && query && !e.nativeEvent.isComposing) {
+              e.preventDefault(); e.stopPropagation(); setQuery("");
+            }
+          }} />
+        {query && <button type="button" className="oc-button oc-button--icon" aria-label={en ? "Clear search" : "清除搜索"} onClick={() => setQuery("")}>
+          <X size={15} />
+        </button>}
+      </div>
       {scanId ? <Button disabled={!connected} onClick={() => void daemonRpc.request("pluginV2.cancelScan", { scanId })
         .catch(error => setMessage({ tone: "err", text: String(error) }))}>{t("plugins.scan.cancel")}</Button>
         : <Button onClick={() => void scan()} disabled={busy}>
@@ -493,31 +538,29 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
       {onClose && <button type="button" className="oc-button oc-button--icon" aria-label={translate("common.close")} onClick={onClose}>
         <X size={17} />
       </button>}
-    </div>
-    <div className="oc-extension-search">
-      <Search size={16} />
-      <input type="text" role="searchbox" data-plugin-search value={query} autoComplete="off"
-        aria-label={t("plugins.searchPlaceholder")} placeholder={t("plugins.searchPlaceholder")} onChange={e => setQuery(e.target.value)}
-        onKeyDown={e => {
-          if (e.key === "Escape" && query && !e.nativeEvent.isComposing) {
-            e.preventDefault(); e.stopPropagation(); setQuery("");
-          }
-        }} />
-      {query && <button type="button" className="oc-button oc-button--icon" aria-label={en ? "Clear search" : "清除搜索"} onClick={() => setQuery("")}>
-        <X size={15} />
-      </button>}
-    </div>
+  </div>;
+  return <section ref={catalogRef} className="oc-extension-catalog" data-plugin-catalog>
+    {confirmation}
+    {wide && headingActions ? createPortal(toolbar, headingActions) : toolbar}
     <PluginCategories rows={results} selected={filter} onSelect={setFilter} />
     <PluginConflictNote conflicts={data.conflicts} />
-    {(showMcpMarket || visible.some(item => item.categories.includes("mcp"))) && mcpBlocker && (
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-bg px-3 py-2 text-xs text-fg">
-        <span>{mcpBlockerText(mcpBlocker, en)}</span>
-        <Button onClick={() => openSettings("configuration")}>{en ? "Open settings" : "打开设置"}</Button>
-      </div>
-    )}
+    {(showMcpMarket || visible.some(item => item.categories.includes("mcp"))) && mcpBlocker &&
+      <McpPolicyNotice blocker={mcpBlocker} fullAccess={fullAccess} navigate={onNavigate}/>}
+    {repair && <FigmaConnection item={repair} configured={configuredMcpIds} request={requestRpc}
+      onClose={() => setRepair(undefined)} refresh={load} blocked={!!mcpBlocker || !mcpAvailable}/>}
+    {filter === "mcp" && (!connected || mcpAvailable === false) && <div role="alert"><Note tone="err">
+      {connected ? en ? "Unable to read services. Refresh to retry." : "服务列表读取失败，请刷新后重试。"
+        : t("plugins.center.offline")}
+    </Note></div>}
     {loadError && <div role="alert"><Note tone="err">{loadError}</Note></div>}
     {!entry && !selectedPreset && !installOpen && notice}
-    {visible.length ? (
+    {filter === "mcp" ? <McpServices query={query} rows={visible} busy={busy || !mcpAvailable} blocked={!!mcpBlocker}
+      configured={configuredMcpIds} connecting={connectingPresetIds} supportRepair={canRepair}
+      onOpen={item => { setMessage(null); setInspectResult(null); setSelectedId(item.id); }}
+      onConnect={preset => togglePreset(preset, true)}
+      onInspect={preset => { setMessage(null); setInspectResult(null); setSelectedPreset(preset); }}
+      onToggle={onToggle} onRepair={row => { setMessage(null); setRepair(row); }}/>
+    : visible.length ? (
       <PluginShelf busy={busy} rows={visible} onToggle={onToggle}
         onOpen={item => { setMessage(null); setInspectResult(null); setSelectedPreset(null); setSelectedId(item.id); }} />
     ) : !showMcpMarket ? (
@@ -531,7 +574,7 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
         </Button>}
       </div>
     ) : null}
-    {showMcpMarket && (
+    {showMcpMarket && filter !== "mcp" && (
       <McpMarketSection
         query={query}
         configuredIds={configuredMcpIds}
@@ -550,6 +593,7 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
         }}
       />
     )}
+    {filter === "all" && !query.trim() && children}
     {installOpen ? <ExtensionDialog id={installPanelId} name={t("plugins.install.open")} locked={acting}
       onClose={() => { setMessage(null); setInstallOpen(false); }}>
       {installer}
@@ -591,14 +635,16 @@ export function PluginLibrary({ connected, onClose, legacy }: LibraryProps) {
       {entry.description && <p className="oc-extension-desc">{entry.description}</p>}
       {notice}
       {entry.type === "user-mcp" && <>
-        {entry.runtime?.lastError && (
-          <div className="mb-3" role="alert">
-            <Note tone="err">{entry.runtime.lastError}</Note>
+        {entry.enabled && entry.runtime?.lastError && (
+          <div className="mcp-detail-error" role="alert">
+            <span>{mcpIssue(entry.runtime.lastError, en, entry.record).hint}</span>
+            {canRepair && figmaConnectionKind(entry.record) && <Button disabled={busy || !!mcpBlocker}
+              onClick={() => { setSelectedId(null); setRepair(entry); setMessage(null); }}>{en ? "Repair connection" : "修复连接"}</Button>}
           </div>
         )}
         <Row
           label={entry.record.transport === "http" ? "Endpoint URL" : (en ? "Command" : "启动命令")}
-          desc={entry.record.url || [entry.record.command, ...(entry.record.args ?? [])].filter(Boolean).join(" ")}
+          desc={mcpTargetLabel(entry.record)}
         />
         <Row
           label={en ? "Scope" : "生效范围"}

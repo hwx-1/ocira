@@ -214,7 +214,7 @@ export interface CollabWorktreesResult {
 export interface GitPlanError {
   code: GitCollabErrorCode;
   message: string;
-  detail?: { paths?: string[]; remoteOutput?: string };
+  detail?: { paths?: string[]; remoteOutput?: string; approvalId?: string };
 }
 
 export const GitPlanFileGroupSchema = z.enum(["modified", "staged", "untracked", "conflict"]);
@@ -241,6 +241,10 @@ export interface GitCommitTargetPlan {
   /** sha256(git ls-files --stage 输出) */
   indexDigest: string;
   files: GitPlanFile[];
+  /** Includes HEAD, index, eligible disk contents and upstream, independent of the message. */
+  snapshotFingerprint?: string;
+  /** Per-worktree text is sealed into this target's fingerprint. */
+  message?: string;
   fingerprint: string;
   /** source=external 时为 true（PRD Q6） */
   requiresSecondConfirm: boolean;
@@ -331,6 +335,8 @@ export interface GitPlanClarification {
 export interface GitOperationPlan {
   /** sha256(action + fingerprint + targets + message/options) */
   planId: string;
+  /** Issued by the daemon for the complete ordered set, even when executing a subset. */
+  planFingerprint?: string;
   action: GitAction;
   repo: GitRepoIdentity;
   createdAt: number;
@@ -358,7 +364,7 @@ export interface GitOperationError {
   code: GitCollabErrorCode;
   /** 脱敏后的首行；不返回远端凭据/URL 中的用户信息 */
   message: string;
-  detail?: { paths?: string[]; remoteOutput?: string };
+  detail?: { paths?: string[]; remoteOutput?: string; approvalId?: string };
 }
 
 export interface GitOperationTargetReceipt {
@@ -539,7 +545,7 @@ export type CollabBranchesParams = z.infer<typeof CollabBranchesParamsSchema>;
 
 export const GitPlanIntentSchema = z.object({
   action: z.enum(["status", "commit", "merge", "push", "discard"]),
-  targets: z.array(z.object({ worktreePath: z.string().min(1).optional(), branch: z.string().min(1).optional() })).optional(),
+  targets: z.array(z.object({ worktreePath: z.string().min(1).optional(), branch: z.string().min(1).optional(), message: z.string().max(8000).optional() })).optional(),
   targetBranches: z.array(z.string().min(1)).optional(),
   includeUntracked: z.boolean().optional(),
   message: z.string().max(8000).optional(),

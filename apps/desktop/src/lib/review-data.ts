@@ -1,4 +1,4 @@
-import type { GitChangesResult, GitFileDiffResult, GitReviewRange, GitReviewTargets } from "@myagent/protocol-sdk";
+import type { GitChangesResult, GitFileChange, GitFileDiffResult, GitReviewRange, GitReviewTargets } from "@myagent/protocol-sdk";
 
 export const REVIEW_LABEL = {
   working: "未提交", staged: "已暂存", unstaged: "未暂存", branch: "分支",
@@ -72,6 +72,15 @@ export function createDiffReader(load: (path: string) => Promise<GitFileDiffResu
     },
     reset() { epoch++; cached.clear(); pending.clear(); bytes = 0; }
   };
+}
+
+/** A checkmark applies to one revision of a path, including an equal-size replacement. */
+export function keepReviewedFiles(viewed: Set<string>, previous: GitFileChange[], files: GitFileChange[]) {
+  if (!viewed.size) return viewed;
+  const versions = new Map(previous.map(f => [f.path, f.reviewVersion ?? JSON.stringify(f)]));
+  const kept = files.filter(f => viewed.has(f.path) &&
+    versions.get(f.path) === (f.reviewVersion ?? JSON.stringify(f))).map(f => f.path);
+  return kept.length === viewed.size ? viewed : new Set(kept);
 }
 
 export function matchReviewFile(files: { path: string }[], raw: string) {

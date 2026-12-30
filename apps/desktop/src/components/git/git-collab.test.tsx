@@ -127,7 +127,7 @@ describe("Git 协同管理中心 — 全状态矩阵与动作隔离", () => {
     expect(selected).toContain("统一提交…");
     const detail = renderToStaticMarkup(
       <GitDetailActions worktree={status.worktrees[1]} branch={status.branches[1]} target="main"
-        readOnly={false} commit={vi.fn()} merge={vi.fn()} push={vi.fn()} notify={vi.fn()} />
+        readOnly={false} commit={vi.fn()} merge={vi.fn()} push={vi.fn()} pullRequest={vi.fn()} notify={vi.fn()} />
     );
     expect(detail).toContain("提交改动…");
     expect(detail).toContain('aria-label="分支操作"');
@@ -416,7 +416,9 @@ describe("统一 8 要素整合计划确认卡与强确认弹窗", () => {
     expect(html).toContain("codex/ui-polish");
     expect(html).toContain("受保护分支 · 需二次确认");
     expect(html).toContain("合并预检发现 2 个冲突文件");
-    expect(html).toContain("仍尝试合并（遇冲突即停止，不自动解决）");
+    expect(html).toContain("请先解决分支冲突");
+    expect(html).not.toContain("仍尝试合并");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>确认合并…/);
 
     const dirtyBlocked = createMockMergePlan({
       targetDirty: true,
@@ -487,7 +489,7 @@ describe("统一 8 要素整合计划确认卡与强确认弹窗", () => {
     );
     expect(html).toContain("目标状态已变化，旧确认卡已自动失效");
     expect(html).toContain("重新加载最新状态并生成新确认卡");
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>确认提交/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>分别提交到本地/);
   });
 
   it("二次强确认弹窗提供 data-secondary-cancel 默认取消焦点与不可撤销提示", () => {

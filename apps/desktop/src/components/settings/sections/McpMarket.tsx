@@ -1,3 +1,4 @@
+import { mcpIssue } from "./mcp-present";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronRight, ExternalLink, KeyRound, Loader2, LogOut, Package, Search, ShieldCheck } from "lucide-react";
 import {
@@ -193,7 +194,7 @@ export function McpMarketSection({
                   type="button"
                   className="oc-extension-open"
                   onClick={() => onSelect(entry)}
-                  title={[title, desc, runtime?.lastError].filter(Boolean).join("\n")}
+                  title={[title, desc, runtime?.lastError && mcpIssue(runtime.lastError, en, entry).title].filter(Boolean).join("\n")}
                 >
                   <McpBrandIcon brand={entry.brand} size={compact ? 36 : 42} />
                   <span className="oc-extension-copy">
@@ -201,7 +202,7 @@ export function McpMarketSection({
                     <span>{desc}</span>
                     <span className="oc-extension-meta">
                       <span>MCP</span>
-                      <PluginState status={cardStatus} title={runtime?.lastError} />
+                      <PluginState status={cardStatus} title={runtime?.lastError && mcpIssue(runtime.lastError, en, entry).title} />
                       <span>{metaDetail}</span>
                     </span>
                   </span>
@@ -313,7 +314,7 @@ export function McpAuthVaultPanel({
       setEnvDraft({});
       setFeedback({ tone: "ok", text: en ? "Saved securely to local 0600 vault." : "已安全保存到本机 0600 凭证库。" });
     } catch (err) {
-      setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      setFeedback({ tone: "err", text: en ? "Could not save the credentials. Check the values and retry." : "凭证保存失败，请检查输入后重试。" });
     } finally {
       setSaving(false);
     }
@@ -331,7 +332,7 @@ export function McpAuthVaultPanel({
       }
       setFeedback({ tone: "ok", text: en ? "Cleared stored authorization." : "已清除本地授权与凭证。" });
     } catch (err) {
-      setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      setFeedback({ tone: "err", text: en ? "Could not clear the saved credentials." : "清除凭证失败，请重试。" });
     } finally {
       setSaving(false);
     }
@@ -532,7 +533,7 @@ export function McpPresetSetup({
         }
       : undefined
   );
-  const [localError, setLocalError] = useState(initialRuntime?.state === "error" ? (initialRuntime.lastError ?? "") : "");
+  const [localError, setLocalError] = useState(initialRuntime?.state === "error" ? mcpIssue(initialRuntime.lastError, en, entry).hint : "");
   const [savedRecord, setSavedRecord] = useState<BotMcpServerConfig | undefined>(existing);
   const auth = mcpAuthBadge(entry.authMode, en);
 
@@ -618,6 +619,7 @@ export function McpPresetSetup({
         confirmed: true,
         forceConnect: true
       })) as UserMcpConnectResult;
+      if (!connected.connected || connected.needsCredentials) throw new Error("连接失败");
       const tools = [...(connected.tools ?? [])];
       const count = connected.count ?? tools.length;
       const isFigma = entry.id === "figma-remote" || entry.id === "figma-desktop";
@@ -638,7 +640,7 @@ export function McpPresetSetup({
       onSaved(connected.server ?? server);
       onConnected?.(connected);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalError(mcpIssue(err, en, entry).hint);
     } finally {
       setTesting(false);
     }
@@ -659,7 +661,7 @@ export function McpPresetSetup({
       if (res?.status) setAuthStatus(res.status);
       setTestResult(undefined);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalError(en ? "Could not clear the saved credentials." : "清除凭证失败，请重试。");
     } finally {
       setClearingAuth(false);
     }

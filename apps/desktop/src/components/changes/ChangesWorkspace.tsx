@@ -1,11 +1,10 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DropdownMenu as Menu, Popover } from "radix-ui";
-import { ArrowUpRight, Ellipsis, FolderGit2, GitCommitHorizontal, GitMerge, GitPullRequest,
+import { ArrowUpRight, Ellipsis, FolderGit2, GitCommitHorizontal, GitMerge,
   History, ListTree, Loader2, MessageSquarePlus, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
-import type { GitFileChange, GitStatusResult } from "@myagent/protocol-sdk";
-import { daemonRpc } from "../../lib/daemon-rpc";
+import type { GitFileChange } from "@myagent/protocol-sdk";
 import { ChangeCounts } from "../../lib/file-icons";
-import { isLiveReview, matchReviewFile } from "../../lib/review-data";
+import { isLiveReview, keepReviewedFiles, matchReviewFile } from "../../lib/review-data";
 import { buildReviewFeedback, type ReviewNote } from "../../lib/unified-diff";
 import { useRepoChanges, type ChangesSource, type RepoChangesController } from "../../lib/useRepoChanges";
 import type { ProjectInfo, TaskSummary } from "../../lib/workspace-types";
@@ -16,7 +15,7 @@ import { DiscardReview, ReviewNotes } from "./ReviewDialogs";
 import { ReviewFile, type FileAction } from "./ReviewFile";
 import { ReviewSearch } from "./ReviewSearch";
 import { ReviewTree } from "./ReviewTree";
-import { GitWorkflowPanel } from "./GitWorkflowPanel";
+import { PullRequestPanel } from "./GitWorkflowPanel";
 import type { Match } from "./review-lines";
 import "../../styles/review.css";
 
@@ -46,9 +45,9 @@ interface ChangesWorkspaceProps {
   };
   /** 顶部额外的仓库/任务选择器 */
   repositoryPicker?: React.ReactNode;
-  defaultShowWorkflow?: boolean;
-  /** 隐藏底部旧版 GitWorkflowPanel（当宿主如 GitCollabWorkspace 已有统一提交/合并/推送流时） */
-  hideWorkflow?: boolean;
+  /** Worktree details own all repository-level actions. */
+  embedded?: boolean;
+  pullRequest?: { branch: string; close: () => void };
   /** 隐藏顶部重复的分支标签（当宿主顶部已渲染当前工作树上下文栏时） */
   hideBranchBadge?: boolean;
   reviewOnly?: boolean;
@@ -135,16 +134,20 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
   const [prefs, setPrefs] = useState(() => loadDiffViewPrefs(false));
   const [folded, setFolded] = useState(new Set<string>());
   const [viewed, setViewed] = useState(new Set<string>());
+  const previousFiles = useRef(files);
+  useEffect(() => {
+    const previous = previousFiles.current;
+    previousFiles.current = files;
+    setViewed(old => keepReviewedFiles(old, previous, files));
+  }, [files]);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [match, setMatch] = useState<Match>();
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [jump, setJump] = useState<{ path: string }>();
-  const [discard, setDiscard] = useState<GitFileChange>();
+  const [discard, setDiscard] = useState<{ file: GitFileChange; version: string }>();
   const [problem, setProblem] = useState("");
   const [notice, setNotice] = useState("");
-  const [showWorkflow, setShowWorkflow] = useState(!!props.defaultShowWorkflow);
-  const [status, setStatus] = useState<GitStatusResult | null>(null);
   const [drafts, setDrafts] = useState<Record<string, ReviewNote[]>>({});
   const [draft, setDraft] = useState<ReviewNote | null>(null);
   const [review, setReview] = useState(false);
@@ -158,15 +161,17 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
   const discarded = worktree?.state === "discarded";
   const unavailable = !source || !connected || discarded;
   const canEdit = !unavailable && !running && !props.reviewOnly && !c.isWorktree && isLiveReview(scope);
-  const postPush = !!props.defaultShowWorkflow && !unavailable && !props.reviewOnly && !running;
   const canComment = !unavailable && !sending && !!taskId && scope !== "branch" && scope !== "commit";
   const noteKey = JSON.stringify([key, changes?.turnId]);
   const notes = drafts[noteKey] ?? [];
   const wide = width >= 820;
   const tree = (openTree ?? wide) && files.length > 0;
   const split = prefs.sideBySide && !searching;
-  const manage = props.hideWorkflow ? undefined : (action?: "history" | "commit") =>
-    useShell.getState().openGitPage({ action, cwd: c.cwd || undefined, taskId: taskId ?? undefined });
+  const manage = props.embedded ? undefined : (action?: "history" | "commit") =>
+    useShell.getState().openGitPage({
+      action, cwd: changes?.repoRoot ?? c.cwd ?? undefined, taskId: taskId ?? undefined,
+      paths: action === "commit" ? files.flatMap(file => file.oldPath && file.indexStatus === "R" ? [file.oldPath, file.path] : [file.path]) : undefined
+    });
   const duplicates = useMemo(() => {
     const known = new Set<string>(), repeated = new Set<string>();
     for (const file of files) {
@@ -206,9 +211,9 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
   }, []);
   useEffect(() => {
     setFolded(new Set()); setViewed(new Set()); setLimit(PAGE_SIZE); setProblem(""); setNotice("");
-    setDraft(null); setReview(false); setDiscard(undefined); closeSearch(); setShowWorkflow(!!props.defaultShowWorkflow);
+    setDraft(null); setReview(false); setDiscard(undefined); closeSearch();
     if (scroller.current) scroller.current.scrollTop = 0;
-  }, [key, changes?.turnId, props.defaultShowWorkflow]);
+  }, [key, changes?.turnId]);
   useEffect(() => {
     if (!c.active) { setDiscard(undefined); setReview(false); setDraft(null); }
   }, [c.active]);
@@ -217,15 +222,6 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
     const timer = window.setTimeout(() => setNotice(""), 2800);
     return () => window.clearTimeout(timer);
   }, [notice]);
-  useEffect(() => { setStatus(null); }, [c.cwd, showWorkflow, connected]);
-  useEffect(() => {
-    if (!showWorkflow || !c.active || (!canEdit && !postPush)) return;
-    let stale = false;
-    daemonRpc.request<GitStatusResult>("git.status", { cwd: c.cwd }).then(next => {
-      if (!stale) setStatus(next);
-    }).catch(error => { if (!stale) { setStatus(null); setProblem(String(error)); } });
-    return () => { stale = true; };
-  }, [c.active, c.cwd, c.revision, showWorkflow, canEdit, postPush]);
   useEffect(() => {
     const req = props.focusFileRequest;
     if (!c.active || !req || req.nonce === lastFocus.current) return;
@@ -265,11 +261,11 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
     } catch (err) { setSubmitError(err instanceof Error ? err.message : String(err)); }
     finally { setSending(false); }
   };
-  const operate = async (method: FileAction, targets: GitFileChange[]) => {
+  const operate = async (method: FileAction, targets: GitFileChange[], expectedVersion?: string) => {
     if (!canEdit || c.actionBusy || !targets.length) return;
     setProblem("");
     try {
-      await c.operate(method, { paths: targets.map(f => f.path) });
+      await c.operate(method, { paths: targets.map(f => f.path), expectedVersion });
       if (context.current === key) setNotice(method === "git.stage" ? "已暂存 " + targets.length + " 个文件" :
         method === "git.unstage" ? "已取消暂存" : "已丢弃文件改动");
     } catch (err) { if (context.current === key) setProblem(err instanceof Error ? err.message : String(err)); }
@@ -289,15 +285,13 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
     <Menu.Trigger type="button" className="rv-icon" aria-label="更多变更操作"><Ellipsis size={18} /></Menu.Trigger>
     <MenuPanel label="变更操作">
       {files.length > 0 && canEdit && manage && <MenuItem icon={GitCommitHorizontal}
-        onSelect={() => manage("commit")}>提交改动…</MenuItem>}
+        onSelect={() => manage("commit")}>{scope === "working" ? "提交改动…" : "按文件提交…"}</MenuItem>}
       {!!unstaged.length && !changes?.truncated && <MenuItem icon={Plus} disabled={!!c.actionBusy}
         onSelect={() => void operate("git.stage", unstaged)}>暂存全部</MenuItem>}
       {scope === "staged" && !!staged.length && !changes?.truncated && <MenuItem icon={Minus} disabled={!!c.actionBusy}
         onSelect={() => void operate("git.unstage", staged)}>全部取消暂存</MenuItem>}
       {!files.length && manage && <MenuItem icon={History} onSelect={() => manage("history")}>查看提交记录</MenuItem>}
       {manage && <MenuItem icon={FolderGit2} onSelect={() => manage()}>工作树与分支</MenuItem>}
-      {canEdit && !props.hideWorkflow && <MenuItem icon={GitPullRequest} checked={showWorkflow}
-        onSelect={() => setShowWorkflow(v => !v)}>提交、推送与 PR</MenuItem>}
       {worktree?.state === "active" && scope === "base" && <>
         {worktree.onApply && <MenuItem icon={GitMerge} disabled={!!worktree.busy || !!running}
           onSelect={() => void worktree.onApply?.()}>应用到本地…</MenuItem>}
@@ -356,14 +350,14 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
         </>}
       </>}
     </div> : <div className="rv-body">
-      {split ? <div className="min-w-0 flex-1 overflow-hidden">
+      {split ? <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <Suspense fallback={<div className="rv-empty">正在打开比较视图…</div>}>
           <SplitReview c={c} notes={notes} prefs={prefs} reviewed={!!selectedPath && viewed.has(selectedPath)}
             disableComments={!canComment} add={addNote} remove={removeNote} toggle={() => selectedPath && toggleViewed(selectedPath)}
             onOpen={openFile} inline={() => changePrefs({ sideBySide: false })} select={select} />
         </Suspense>
       </div> : <div ref={scroller} className="rv-scroll" tabIndex={0} aria-label="文件差异">
-        {files.slice(0, limit).map((file, index) => <ReviewFile key={file.path + ":" + index} file={file} read={c.readFile} active={c.active}
+        {files.slice(0, limit).map((file, index) => <ReviewFile key={JSON.stringify([key, changes?.turnId, file.path, file.reviewVersion, index])} file={file} read={c.readFile} active={c.active}
           prefs={prefs} query={query} match={match?.path === file.path ? match : undefined}
           selected={selectedPath === file.path} viewed={viewed.has(file.path)} folded={folded.has(file.path)}
           duplicate={duplicates.has(fileBaseName(file.path))} notes={notes.filter(note => note.file === file.path)}
@@ -373,7 +367,10 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
           onFocus={() => { if (selectedPath !== file.path) c.setSelectedPath(file.path); }}
           onOpen={openFile && file.worktreeStatus !== "D" ? () => openFile(file.path) : undefined}
           onComment={note => setDraft(notes.find(n => n.key === note.key) ?? note)}
-          onOperate={action => { if (action === "git.discard") setDiscard(file); else void operate(action, [file]); }}
+          onOperate={(action, version) => {
+            if (action !== "git.discard") void operate(action, [file]);
+            else if (version) setDiscard({ file, version });
+          }}
           onCopy={() => void navigator.clipboard.writeText(file.path).then(() => setNotice("已复制文件路径")).catch(() => setProblem("无法访问剪贴板"))} />)}
         {limit < files.length && <button className="rv-gap" onClick={() => setLimit(limit + PAGE_SIZE)}>显示更多文件 · 还剩 {files.length - limit} 个</button>}
       </div>}
@@ -388,14 +385,15 @@ function ReviewWorkspace(props: ChangesWorkspaceProps) {
     {c.active && (draft || review) && <ReviewNotes key={draft?.key ?? "summary"} draft={draft} notes={notes}
       edit={setDraft} save={addNote} remove={removeNote} close={() => { if (draft) setDraft(null); else setReview(false); }}
       submit={() => void submit()} busy={sending} disabled={!!running || !canComment} error={draft ? undefined : submitError} />}
-    {c.active && discard && canEdit && <DiscardReview file={discard} busy={!!c.actionBusy} cancel={() => setDiscard(undefined)}
+    {c.active && discard && canEdit && <DiscardReview file={discard.file} busy={!!c.actionBusy} cancel={() => setDiscard(undefined)}
       confirm={() => {
-        if (!files.includes(discard) && JSON.stringify(files.find(f => f.path === discard.path)) !== JSON.stringify(discard)) {
+        if (JSON.stringify(files.find(f => f.path === discard.file.path)) !== JSON.stringify(discard.file)) {
           setDiscard(undefined); setProblem("文件已改变，请重新检查后再丢弃。"); return;
         }
-        void operate("git.discard", [discard]);
+        void operate("git.discard", [discard.file], discard.version);
       }} />}
-    {showWorkflow && (canEdit || postPush) && source && status && <GitWorkflowPanel key={c.cwd} prOnly={postPush} cwd={c.cwd} connected={connected} status={status}
-      tasks={props.tasks ?? []} selectedTaskId={taskId ?? null} onRefresh={() => c.refresh()} onFollowUp={props.onFollowUp} defaultOpen />}
+    {props.pullRequest && source && !unavailable && !props.reviewOnly && !running &&
+      <PullRequestPanel key={JSON.stringify([c.cwd, props.pullRequest.branch])} cwd={c.cwd} branch={props.pullRequest.branch}
+        active={c.active} taskId={taskId} onFollowUp={props.onFollowUp} onClose={props.pullRequest.close}/>}
   </div>;
 }

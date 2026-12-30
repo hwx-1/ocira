@@ -269,7 +269,7 @@ export function RightDock(props: RightDockProps) {
             <button type="button" className="oc-button oc-button--compact gap-2 px-2 text-[13px]"
               onClick={() => useShell.getState().returnFromGit()} aria-label="返回变更"><ArrowLeft size={15} />变更</button>
             <span className="px-1 text-fg-faint">›</span>
-            <strong className="min-w-0 truncate pl-1.5 text-[13px] font-semibold">{changesPage === "git" ? "工作树与分支" : "并行任务"}</strong>
+            <strong id="dock-management-title" className="min-w-0 truncate pl-1.5 text-[13px] font-semibold">{changesPage === "git" ? "工作树与分支" : "并行任务"}</strong>
           </>}
           {!management && <>
           {layout.focused && <button type="button" className={ICON_BTN} title="返回对话" aria-label="返回对话" onClick={collapse}><ArrowLeft size={15} /></button>}
@@ -399,7 +399,7 @@ export function RightDock(props: RightDockProps) {
             ))}
           </section>}
           {FEATURES.map(({ id }) => (
-            <div key={id} role="tabpanel" id={`dock-pane-${id}`} aria-labelledby={tabs.includes(id) ? `dock-tab-${id}` : undefined}
+            <div key={id} role="tabpanel" id={`dock-pane-${id}`} aria-labelledby={management ? id === active ? "dock-management-title" : undefined : tabs.includes(id) ? `dock-tab-${id}` : undefined}
               className={open && active === id ? "h-full min-h-0" : "hidden"}
               hidden={!open || active !== id}>
               {tabs.includes(id) && (visited.has(id) || (open && active === id)) ? panes[id] : null}

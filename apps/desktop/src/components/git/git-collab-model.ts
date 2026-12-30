@@ -134,7 +134,7 @@ export function extractGitCollabError(err: unknown): GitOperationError {
   if (err && typeof err === "object") {
     const obj = err as { code?: string; message?: string; data?: { code?: string; detail?: GitOperationError["detail"] } };
     const code = (obj.data?.code ?? obj.code) as GitCollabErrorCode | undefined;
-    if (code) {
+    if (typeof code === "string" && code) {
       return {
         code,
         message: obj.message ?? String(err),
@@ -146,6 +146,12 @@ export function extractGitCollabError(err: unknown): GitOperationError {
     code: "INTERNAL",
     message: err instanceof Error ? err.message : String(err)
   };
+}
+
+/** A transport error after sending a write is not proof that the write failed. */
+export function outcomeUnknown(error: unknown) {
+  return typeof error === "object" && error !== null && "acceptance" in error &&
+    (error.acceptance === "unknown" || error.acceptance === "accepted");
 }
 
 /** 通过本机 daemon RPC 调用冻结的 collab.* / git.*Plan / git.*Execute 契约，不直连旧写接口。 */
@@ -194,25 +200,25 @@ export function createDaemonGitCollabClient(): GitCollabClient {
       return unwrapResponse(res);
     },
     async executeCommit(params) {
-      return daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.commitExecute, params);
+      return unwrapResponse(await daemonRpc.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.commitExecute, params));
     },
     async executeMerge(params) {
-      return daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.mergeExecute, params);
+      return unwrapResponse(await daemonRpc.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.mergeExecute, params));
     },
     async executePush(params) {
-      return daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.pushExecute, params);
+      return unwrapResponse(await daemonRpc.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.pushExecute, params));
     },
     async executeDiscard(params) {
-      return daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.discardExecute, params);
+      return unwrapResponse(await daemonRpc.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.discardExecute, params));
     },
     async reconcile(operationId, expectedPlanFingerprint) {
-      return daemonRpc.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.reconcile, {
+      return unwrapResponse(await daemonRpc.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.reconcile, {
         operationId,
         expectedPlanFingerprint
-      });
+      }));
     },
     async cancelApproval(params) {
-      return daemonRpc.request<{ cancelled: boolean }>(GIT_COLLAB_RPC_METHODS.approvalCancel, params);
+      return unwrapResponse(await daemonRpc.request<GitCollabResponse<{ cancelled: boolean }> | { cancelled: boolean }>(GIT_COLLAB_RPC_METHODS.approvalCancel, params));
     }
   };
 }
@@ -333,6 +339,7 @@ export function canSelectForBatchCommit(wt: GitWorktreeView, repoIsolated: boole
   if (repoIsolated || wt.isolated) return { allowed: false, reason: "隔离环境仅支持只读查看" };
   if (wt.access !== "ok") return { allowed: false, reason: `工作树不可访问：${accessReasonLabel(wt)}` };
   if (wt.stale) return { allowed: false, reason: "工作树状态待核实，请先刷新" };
+  if (wt.detached || !wt.branch || !wt.headSha) return { allowed: false, reason: "请先选择已有提交的本地分支" };
   if (wt.busy) return { allowed: false, reason: "工作树正在执行任务或 Git 写操作" };
   if (wt.counts.conflict > 0 || wt.mergeInProgress) return { allowed: false, reason: "存在未解决的冲突，需先解决冲突" };
   if (worktreeTrackedDirtyCount(wt) === 0 && wt.counts.untracked === 0) {
@@ -687,11 +694,42 @@ export function actionConfirmButtonLabel(action: GitAction, selectedCount: numbe
   }
 }
 
-export function planFingerprintOf(plan: GitOperationPlan, selectedKeys?: Set<string>): string {
-  const targets = selectedKeys
-    ? plan.targets.filter((t) => selectedKeys.has(t.targetKey))
-    : plan.targets;
-  return targets[0]?.fingerprint ?? plan.planId;
+export function planFingerprintOf(plan: GitOperationPlan): string {
+  if (plan.planFingerprint) return plan.planFingerprint;
+  if (plan.targets.length === 1 && plan.targets[0].fingerprint) return plan.targets[0].fingerprint;
+  throw new GitCollabRpcError({ code: "PLAN_STALE", message: "缺少完整的计划校验信息，请刷新并更新本机引擎" });
+}
+
+/** A plan without a message is a read-only preview. Bind the user's final text
+ * to the same reviewed content, then send only the explicitly chosen paths. */
+export async function executePreviewedCommit(
+  client: GitCollabClient, cwd: string,
+  request: { plan: GitOperationPlan; targets: Array<{ targetKey: string; paths: string[]; message: string }>; confirmToken?: string }
+) {
+  const { plan, targets, confirmToken } = request;
+  const stale = () => new GitCollabRpcError({ code: "PLAN_STALE", message: "预览后文件或工作树已变化，请重新核对" });
+  if (targets.some(({ message }) => !message.trim() || message.length > 8000 || message.includes("\0"))) {
+    throw new GitCollabRpcError({ code: "COMMIT_MESSAGE_EMPTY", message: "请填写有效的提交说明" });
+  }
+  if (plan.action !== "commit" || plan.expiresAt <= Date.now() || !targets.length ||
+      new Set(targets.map(t => t.targetKey)).size !== targets.length) throw stale();
+  const selected = targets.map(({ targetKey, paths }) => {
+    const old = plan.targets.find(t => t.targetKey === targetKey);
+    if (!old || !isCommitTarget(old) || old.blockReason || !old.snapshotFingerprint || !paths?.length ||
+        new Set(paths).size !== paths.length || paths.some(path => !old.files.some(f => f.selected && f.path === path))) throw stale();
+    return old;
+  });
+  const bound = await client.createPlan({ cwd, intent: {
+    action: "commit", includeUntracked: true,
+    targets: selected.map(({ worktreePath, branch }, i) => ({ worktreePath, branch, message: targets[i].message }))
+  } });
+  if (plan.expiresAt <= Date.now() || bound.expiresAt <= Date.now() || bound.repo.repoId !== plan.repo.repoId || bound.action !== "commit" ||
+      bound.targets.length !== selected.length ||
+      selected.some((old, i) => !bound.targets.some(t => isCommitTarget(t) && !t.blockReason && t.targetKey === old.targetKey &&
+        t.message === targets[i].message &&
+        t.snapshotFingerprint === old.snapshotFingerprint && t.worktreePath === old.worktreePath && t.branch === old.branch))) throw stale();
+  return client.executeCommit({ planId: bound.planId, planFingerprint: planFingerprintOf(bound),
+    targets: targets.map(({ targetKey, paths }) => ({ targetKey, paths })), confirmToken, origin: "desktop" });
 }
 
 export function receiptSummary(receipt: GitOperationReceipt): {

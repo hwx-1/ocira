@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  commitDraftDiff,
+  prCreate,
   gitChanges,
   gitReviewTargets,
   gitDiscard,
@@ -49,6 +51,44 @@ afterEach(() => {
 });
 
 describe("review ranges", () => {
+  it("refreshes reviews for equal-size edits without invalidating unchanged files or the index", () => {
+    write("tracked.txt", "one\nred\n");
+    write("delete.txt", "unrelated\n");
+    git("add", "-A");
+    const version = (scope: "working" | "staged" | "unstaged", name = "tracked.txt") =>
+      gitChanges(repo, { scope }).files.find(f => f.path === name)?.reviewVersion;
+    const first = version("working");
+    const staged = version("staged");
+    const other = version("working", "delete.txt");
+    expect(first).toBeTruthy();
+    expect(staged).toBeTruthy();
+    write("tracked.txt", "one\nsky\n");
+    const changed = version("working");
+    expect(changed).not.toEqual(first);
+    expect(version("staged")).toEqual(staged);
+    const loose = version("unstaged");
+    write("tracked.txt", "one\nsea\n");
+    fs.utimesSync(path.join(repo, "tracked.txt"), new Date(2000), new Date(2000));
+    expect(version("unstaged")).not.toEqual(loose);
+    const latest = version("working");
+    expect(latest).not.toEqual(changed);
+    expect(version("working")).toEqual(latest);
+    git("add", "tracked.txt");
+    expect(version("staged")).not.toEqual(staged);
+    expect(version("working", "delete.txt")).toEqual(other);
+  });
+
+  it("keeps raw names with a colon, tab or line break separate from rename statistics", () => {
+    const name = ":header\tfirst\nlast\t";
+    git("mv", "old name.txt", name);
+    write("tracked.txt", "one\nnew\n");
+    git("add", "tracked.txt");
+    const { files } = gitChanges(repo, { scope: "staged" });
+    expect(files.find(f => f.path === name)).toMatchObject({ oldPath: "old name.txt", additions: 0, deletions: 0 });
+    expect(files.find(f => f.path === "tracked.txt")).toMatchObject({ additions: 1, deletions: 1 });
+    expect(files.every(f => !!f.reviewVersion)).toBe(true);
+  });
+
   it("keeps the index separate from later edits and new files", () => {
     write("tracked.txt", "one\nindex\n");
     write("delete.txt", "index only\n");
@@ -448,4 +488,69 @@ describe("git changes", () => {
     expect(large.truncated).toBe(true);
     expect(large.newText).toBe("");
   });
+});
+
+describe("review mutation guards", () => {
+  const version = (path: string) => gitFileDiff(repo, { scope: "working", path }).discardVersion!;
+  it.each(["tracked.txt", "new.txt"] as const)("protects later edits of %s even when counts and size are unchanged", file => {
+    write(file, "alpha\n");
+    const input = { paths: [file], expectedVersion: version(file) };
+    expect(input.expectedVersion).toBeTruthy();
+    write(file, "bravo\n");
+    expect(() => gitDiscard(repo, input)).toThrow("已改变");
+    expect(read(file)).toBe("bravo\n");
+    gitDiscard(repo, { paths: [file], expectedVersion: version(file) });
+    if (file === "new.txt") expect(fs.existsSync(path.join(repo, file))).toBe(false);
+    else expect(read(file)).toBe("one\ntwo\n");
+  });
+  it("handles staged versions independently from working text and binds approval to a single path", () => {
+    const file = "tracked.txt";
+    write(file, "stage one\n"); git("add", file);
+    write(file, "local\n");
+    const input = { paths: [file], expectedVersion: version(file) };
+    write(file, "stage two\n"); git("add", file); write(file, "local\n");
+    expect(() => gitDiscard(repo, input)).toThrow("已改变");
+    expect(git("show", ":" + file)).toBe("stage two");
+    expect(read(file)).toBe("local\n");
+    const fresh = version(file);
+    write("other.txt", "unrelated\n");
+    expect(() => gitDiscard(repo, { all: true, expectedVersion: fresh })).toThrow("已改变");
+    expect(() => gitDiscard(repo, { paths: ["other.txt"], expectedVersion: fresh })).toThrow("已改变");
+    git("commit", "--allow-empty", "--only", "-qm", "other baseline");
+    expect(() => gitDiscard(repo, { paths: [file], expectedVersion: fresh })).toThrow("已改变");
+    expect(read("other.txt")).toBe("unrelated\n");
+  });
+  it("unstages both names of a rename while retaining the working file", () => {
+    git("mv", "old name.txt", "renamed.txt");
+    write("other.txt", "staged\n"); git("add", "other.txt");
+    gitUnstage(repo, { paths: ["renamed.txt"] });
+    expect(git("diff", "--cached", "--name-only")).toBe("other.txt");
+    expect(read("renamed.txt")).toEqual("rename me\n");
+  });
+  it("does not stage or unstage a directory when a requested file is replaced with nested contents", () => {
+    write("dir/nested.txt", "private\n");
+    expect(() => gitStage(repo, { paths: ["dir"] })).toThrow();
+    git("add", "dir/nested.txt");
+    expect(() => gitUnstage(repo, { paths: ["dir"] })).toThrow();
+    expect(git("diff", "--cached", "--name-only")).toBe("dir/nested.txt");
+  });
+});
+
+it("起草说明只读取勾选的差异，新文件仅显示名称，拒绝目录和敏感文件", () => {
+  write("tracked.txt", "chosen diff\n");
+  write("old name.txt", "other work\n");
+  git("add", "old name.txt");
+  write("test/new*.ts", "private draft");
+  write("test/new2.ts", "unselected");
+  write(".env", "sensitive");
+  const diff = commitDraftDiff(repo, ["tracked.txt", "test/new*.ts"]);
+  expect(diff).toContain("chosen diff");
+  expect(diff).toContain("test/new*.ts");
+  expect(diff).not.toMatch(/other work|private draft|unselected|new2.ts|sensitive/);
+  for (const name of ["test", ".env", "gone"]) expect(() => commitDraftDiff(repo, [name])).toThrow();
+  expect(() => commitDraftDiff(repo, [])).toThrow();
+});
+
+it("PR 预览发生变化，在调用外部 CLI 前停止", () => {
+  expect(() => prCreate(repo, { title: "test", body: "", expectedVersion: "stale" })).toThrow("重新核对");
 });

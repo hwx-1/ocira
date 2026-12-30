@@ -72,7 +72,7 @@ interface Props {
   onFocus: () => void;
   onOpen?: () => void;
   onComment: (note: ReviewNote) => void;
-  onOperate: (method: FileAction) => void;
+  onOperate: (method: FileAction, version?: string) => void;
   onCopy: () => void;
 }
 
@@ -147,7 +147,9 @@ export function ReviewFile(props: Props) {
           {editable && <Menu.Separator />}
           {props.canStage && <MenuItem icon={Plus} disabled={props.busy} onSelect={() => props.onOperate("git.stage")}>暂存文件</MenuItem>}
           {props.canUnstage && <MenuItem icon={Minus} disabled={props.busy} onSelect={() => props.onOperate("git.unstage")}>取消暂存</MenuItem>}
-          {props.canDiscard && <MenuItem danger icon={Trash2} disabled={props.busy} onSelect={() => props.onOperate("git.discard")}>丢弃改动…</MenuItem>}
+          {props.canDiscard && <MenuItem danger icon={Trash2} disabled={props.busy || !data?.discardVersion}
+            onSelect={() => props.onOperate("git.discard", data?.discardVersion)}>
+            {data?.discardVersion ? "丢弃改动…" : !data && !error ? "载入差异后可丢弃" : "无法核对版本，不能丢弃"}</MenuItem>}
         </MenuPanel>
       </Menu.Root>
     </header>

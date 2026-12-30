@@ -29,10 +29,12 @@ export class GitCollabRpc {
        const approvalId=`git_${randomUUID()}`;
        const payload={planId:plan.planId,planFingerprint,action:plan.action,repoId:plan.repo.repoId,targets,expiresAt:plan.expiresAt,details:plan.targets,message:plan.message};
        const key=digest(payload);
-       if(daemonDb.db.prepare(`SELECT 1 FROM approvals WHERE action_type=? AND status='pending' AND json_extract(payload,'$.key')=?`).get(`git.${plan.action}`,key))return;
+       const pending=daemonDb.db.prepare(`SELECT id FROM approvals WHERE action_type=? AND status='pending' AND json_extract(payload,'$.key')=?`).get(`git.${plan.action}`,key) as {id:string}|undefined;
+       if(pending)return pending.id;
        const request={taskId:taskId??`git:${plan.repo.repoId}`,actionType:`git.${plan.action}`,summary:`${plan.repo.name} · ${plan.action} · 请核对目标与快照`,payload:{...payload,key}};
        daemonDb.createApproval({id:approvalId,...request});
        this.events.emit({...request,desktopOnly:true,type:'approval.required',approvalId,riskLevel:'high'});
+       return approvalId;
      }
    });
    for(const name of sdk.GIT_COLLAB_METHOD_NAMES)this.routes[name]=async ctx=>{
@@ -65,7 +67,7 @@ export class GitCollabRpc {
        check(cwd && (!q.projectPath||q.projectPath===cwd),'INVALID_PARAMS','请明确选择一个登记项目');
        const intent=sdk.GitPlanIntentSchema.strict().parse(p.intent);
        if(intent.targets)for(const target of (p.intent as {targets:unknown[]}).targets){
-         check(target && typeof target==='object' && Object.keys(target).every(k=>k==='branch'||k==='worktreePath'),'INVALID_PARAMS');
+         check(target && typeof target==='object' && Object.keys(target).every(k=>k==='branch'||k==='worktreePath'||k==='message'),'INVALID_PARAMS');
        }
        return intent.action==='status'?service.status(cwd,user):service.plan(cwd,intent,user);
      }
@@ -95,7 +97,9 @@ export class GitCollabRpc {
      case 'git.approvalCancel':{
        const {approvalId}=sdk.GitApprovalCancelParamsSchema.parse(p);
        check(user.local&&!user.remote,'UNSUPPORTED_BY_SOURCE');
-       return {cancelled:!!approvalId && approvalId.startsWith('git_') && !!daemonDb.getApproval(approvalId)?.actionType.startsWith('git.') && daemonDb.resolveApproval(approvalId,false,'client')};
+       const cancelled=!!approvalId && approvalId.startsWith('git_') && !!daemonDb.getApproval(approvalId)?.actionType.startsWith('git.') && daemonDb.resolveApproval(approvalId,false,'client');
+       if(cancelled)this.events.broadcast({type:'approval.resolved',approvalId,approved:false});
+       return {cancelled};
      }
      default:throw new GitCollabError('UNSUPPORTED_BY_SOURCE','不提供破坏性丢弃');
    }

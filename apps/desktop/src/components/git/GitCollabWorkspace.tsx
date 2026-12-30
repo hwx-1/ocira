@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, FolderGit2, RefreshCw } from "lucide-react";
 import { useShell, type GitDestination } from "../../store/shell";
+import { GitPlanOverlay, useGitApproval } from "./GitPlanOverlay";
 import { GitDetailActions } from "./GitDetailActions";
 import { RepoHistory } from "./RepoHistory";
 import "../../styles/repository-overview.css";
@@ -24,11 +25,13 @@ import {
   accessReasonLabel,
   canCommitWorktree,
   createDaemonGitCollabClient,
+  executePreviewedCommit,
   extractGitCollabError,
   filterOrphanBranches,
   filterWorktrees,
   formatFourPartError,
   localBranches,
+  outcomeUnknown,
   planFingerprintOf,
   remoteBranches,
   type CollabLoadPhase,
@@ -45,7 +48,7 @@ import { GitResultReport } from "./GitResultReport";
 import { RepoOverviewHeader } from "./RepoOverviewHeader";
 import { WorktreeBranchList, type RepositoryTab } from "./WorktreeBranchList";
 
-type SubView = "list" | "diff" | "plan";
+type SubView = "list" | "diff";
 
 type ActivePanelMode =
   | { kind: "diff" }
@@ -105,6 +108,10 @@ export function GitCollabWorkspace({
 }: GitCollabWorkspaceProps) {
   const client = useMemo(() => injectedClient ?? createDaemonGitCollabClient(), [injectedClient]);
 
+  const { request: requestApproval, prompt: approvalPrompt } = useGitApproval(active && connected && !reviewOnly, client);
+  const fromReview = useRef(false);
+  const lastCommit = useRef<CommitExecutionRequest | null>(null);
+
   // 仓库选项（共享仓库根）
   const repoOptions = useMemo(() => {
     const list = projects.map((p) => ({ path: p.path, label: p.name }));
@@ -156,9 +163,7 @@ export function GitCollabWorkspace({
   // Measure the pane independently of the window and of the conversation.
   const rootRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<number>(compact ? 440 : 920);
-  const [page, setPage] = useState<SubView>(
-    initialPlan || initialReceipt ? "plan" : "list"
-  );
+  const [page, setPage] = useState<SubView>("list");
   const [reconciling, setReconciling] = useState(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
 
@@ -351,7 +356,6 @@ export function GitCollabWorkspace({
       const seq = ++planGen.current;
       const retryContext = () => void run();
       setPanelMode({ kind: "plan", plan: null, loading: true, error: null, staleError: null, retryContext });
-      setPage("plan");
       try {
         const plan = await create();
         if (seq === planGen.current) setPanelMode({ kind: "plan", plan, loading: false, error: null, staleError: null, retryContext });
@@ -370,7 +374,8 @@ export function GitCollabWorkspace({
     }
     preview(() => client.createPlan({ cwd: effectiveRepoPath, intent: {
       action: "commit", targets: targets.map(wt => ({ worktreePath: wt.worktreePath, branch: wt.branch ?? undefined })),
-      includeUntracked: false
+      // Bind candidate paths to the snapshot. The preview never preselects new files.
+      includeUntracked: true
     } }));
   }, [worktrees, checkedWorktrees, client, readOnly, effectiveRepoPath, preview]);
   const openMergePlan = useCallback((sourceBranch?: string, targetBranch?: string, allowTempIntegration = false) => {
@@ -408,6 +413,8 @@ export function GitCollabWorkspace({
   useEffect(() => {
     if (!active || !destination || destination.nonce === pendingDestination.current || panelMode.kind === "executing") return;
     pendingDestination.current = destination.nonce;
+    lastCommit.current = null;
+    fromReview.current = false;
     if (defaultPath && effectiveRepoPath !== defaultPath) switchRepo(defaultPath);
     else {
       returnToList(); setHistory(false); setTab("worktrees"); setCheckedWorktrees(new Set());
@@ -420,9 +427,13 @@ export function GitCollabWorkspace({
     handledDestination.current = destination.nonce;
     if (destination.action === "history") setHistory(true);
     if (destination.action === "commit") {
-      const target = status.worktrees.find(wt => wt.worktreePath === destination.cwd ||
-        (!!destination.taskId && wt.taskId === destination.taskId));
-      if (target && canCommitWorktree(target, readOnly).allowed) openCommitPlan([target]);
+      const target = status.worktrees.find(wt => destination.cwd
+        ? wt.worktreePath === destination.cwd
+        : !!destination.taskId && wt.taskId === destination.taskId);
+      if (target && canCommitWorktree(target, readOnly).allowed) {
+        fromReview.current = true;
+        openCommitPlan([target]);
+      }
       else setNoticeText("当前工作树没有可提交的改动，或暂时无法写入。");
     }
   }, [destination, active, connected, status, defaultPath, effectiveRepoPath, refreshing, panelMode.kind, openCommitPlan, readOnly]);
@@ -432,10 +443,10 @@ export function GitCollabWorkspace({
     async (
       plan: GitOperationPlan,
       targetLabels: Record<string, string>,
-      executor: () => Promise<GitOperationReceipt>
+      executor: (approvalId?: string) => Promise<GitOperationReceipt>
     ) => {
       if (executing.current || readOnly || panelMode.kind !== "plan" || panelMode.loading ||
-          panelMode.staleError || panelMode.plan !== plan) return;
+          panelMode.staleError || panelMode.plan !== plan || Date.now() >= plan.expiresAt) return;
       executing.current = true;
       planGen.current++;
       const retryContext = panelMode.retryContext;
@@ -444,7 +455,7 @@ export function GitCollabWorkspace({
         planId: plan.planId,
         action: plan.action,
         state: "executing",
-        targets: plan.targets.map((t) => ({
+        targets: plan.targets.filter(t => Object.hasOwn(targetLabels, t.targetKey)).map((t) => ({
           targetKey: t.targetKey,
           status: "not_run",
           retryable: false
@@ -458,10 +469,22 @@ export function GitCollabWorkspace({
         receipt: initialReceipt,
         targetLabels
       });
-      setPage("plan");
 
       try {
-        const receipt = await executor();
+        let receipt: GitOperationReceipt;
+        try {
+          receipt = await executor();
+        } catch (error) {
+          const result = extractGitCollabError(error);
+          const id = result.detail?.approvalId;
+          if (result.code !== "APPROVAL_REQUIRED" || !id || !id.startsWith("git_") ||
+              (plan.action !== "push" && plan.action !== "merge")) throw error;
+          if (!await requestApproval(plan, id)) {
+            setPanelMode(panelMode);
+            return;
+          }
+          receipt = await executor(id);
+        }
         if (receipt.state === "uncertain") {
           setPanelMode({
             kind: "executing",
@@ -477,6 +500,14 @@ export function GitCollabWorkspace({
         void loadCollabStatus(false);
       } catch (err) {
         const collabErr = extractGitCollabError(err);
+        if (outcomeUnknown(err)) {
+          setPanelMode({
+            kind: "executing", action: plan.action, phase: "uncertain", targetLabels,
+            receipt: { ...initialReceipt, state: "uncertain",
+              targets: initialReceipt.targets.map(t => ({...t, status: "uncertain", retryable: false})) }
+          });
+          return;
+        }
         if (
           collabErr.code === "PLAN_STALE" ||
           collabErr.code === "PLAN_EXPIRED" ||
@@ -498,8 +529,10 @@ export function GitCollabWorkspace({
           planId: plan.planId,
           action: plan.action,
           state: collabErr.code === "PUSH_UNCERTAIN" ? "uncertain" : "failed",
-          targets: plan.targets.map((t) => ({
+          targets: plan.targets.filter(t => Object.hasOwn(targetLabels, t.targetKey)).map((t) => ({
             targetKey: t.targetKey,
+            branch: "branch" in t ? t.branch : "localBranch" in t ? t.localBranch : t.targetBranch,
+            worktreePath: "worktreePath" in t ? t.worktreePath : undefined,
             status: collabErr.code === "PUSH_UNCERTAIN" ? "uncertain" : "failed",
             error: collabErr,
             retryable: collabErr.code !== "ISOLATED_REPO" && collabErr.code !== "REMOTE_WRITE_DISABLED"
@@ -512,25 +545,17 @@ export function GitCollabWorkspace({
         executing.current = false;
       }
     },
-    [loadCollabStatus, readOnly, panelMode]
+    [loadCollabStatus, readOnly, panelMode, requestApproval]
   );
 
   const handleExecuteCommit = (req: CommitExecutionRequest) => {
     const labels: Record<string, string> = {};
-    for (const t of req.plan.targets) {
-      if ("branch" in t && typeof t.branch === "string") labels[t.targetKey] = t.branch;
-    }
+    lastCommit.current = req;
     const keys = new Set(req.targets.map((t) => t.targetKey));
-    void runExecution(req.plan, labels, () =>
-      client.executeCommit({
-        planId: req.plan.planId,
-        planFingerprint: planFingerprintOf(req.plan, keys),
-        targets: req.targets,
-        message: req.message,
-        confirmToken: req.confirmToken,
-        origin: "desktop"
-      })
-    );
+    for (const t of req.plan.targets) {
+      if (keys.has(t.targetKey) && "branch" in t) labels[t.targetKey] = t.branch;
+    }
+    void runExecution(req.plan, labels, () => executePreviewedCommit(client, effectiveRepoPath, req));
   };
 
   const handleExecuteMerge = (req: SingleTargetExecutionRequest) => {
@@ -538,10 +563,11 @@ export function GitCollabWorkspace({
     for (const t of req.plan.targets) {
       if ("sourceBranch" in t) labels[t.targetKey] = `${t.sourceBranch} → ${t.targetBranch}`;
     }
-    void runExecution(req.plan, labels, () =>
+    void runExecution(req.plan, labels, approvalId =>
       client.executeMerge({
+        approvalId,
         planId: req.plan.planId,
-        planFingerprint: planFingerprintOf(req.plan, new Set([req.targetKey])),
+        planFingerprint: planFingerprintOf(req.plan),
         targetKey: req.targetKey,
         confirmToken: req.confirmToken,
         origin: "desktop"
@@ -554,10 +580,11 @@ export function GitCollabWorkspace({
     for (const t of req.plan.targets) {
       if ("localBranch" in t) labels[t.targetKey] = `${t.localBranch} → ${t.remote}/${t.remoteBranch}`;
     }
-    void runExecution(req.plan, labels, () =>
+    void runExecution(req.plan, labels, approvalId =>
       client.executePush({
+        approvalId,
         planId: req.plan.planId,
-        planFingerprint: planFingerprintOf(req.plan, new Set([req.targetKey])),
+        planFingerprint: planFingerprintOf(req.plan),
         targetKey: req.targetKey,
         confirmToken: req.confirmToken,
         origin: "desktop"
@@ -573,7 +600,7 @@ export function GitCollabWorkspace({
     void runExecution(req.plan, labels, () =>
       client.executeDiscard({
         planId: req.plan.planId,
-        planFingerprint: planFingerprintOf(req.plan, new Set([req.targetKey])),
+        planFingerprint: planFingerprintOf(req.plan),
         targetKey: req.targetKey,
         confirmToken: req.confirmToken,
         origin: "desktop"
@@ -583,13 +610,15 @@ export function GitCollabWorkspace({
 
   const handleReconcile = async (operationId: string | null) => {
     if (!operationId || reconciling) return;
+    const seq = ++planGen.current;
     setReconciling(true);
     try {
       const reconciled = await client.reconcile(operationId);
+      if (seq !== planGen.current) return;
       setPanelMode({ kind: "report", receipt: reconciled, lastPlan: null });
       void loadCollabStatus(false);
     } catch (err) {
-      setNoticeText(extractGitCollabError(err).message);
+      if (seq === planGen.current) setNoticeText(extractGitCollabError(err).message);
     } finally {
       setReconciling(false);
     }
@@ -604,10 +633,13 @@ export function GitCollabWorkspace({
         return;
       }
       openCommitPlan(matched);
-    } else if (action === "merge") {
-      void openMergePlan(failedTargets[0]?.branch);
-    } else if (action === "push") {
-      void openPushPlan(failedTargets[0]?.branch);
+    } else {
+      const original = panelMode.kind === "report" ? panelMode.lastPlan?.targets.find(t => t.targetKey === failedTargets[0]?.targetKey) : undefined;
+      if (action === "merge" && original && "sourceBranch" in original) {
+        openMergePlan(original.sourceBranch, original.targetBranch, original.strategy === "temp-integration-branch");
+      } else if (action === "push" && original && "localBranch" in original) {
+        openPushPlan(original.localBranch, original.remote, original.setUpstream);
+      } else setNoticeText("无法恢复原操作的目标，请回到工作树重新选择。");
     }
   };
 
@@ -635,15 +667,27 @@ export function GitCollabWorkspace({
     );
   }
 
-  // 右侧（或下钻）差异与计划区域
-  const detailPane = (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+  const closePlan = () => {
+    if (executing.current || (panelMode.kind === "executing" && panelMode.phase !== "uncertain")) return;
+    planGen.current++;
+    lastCommit.current = null;
+    setPanelMode({ kind: "diff" });
+    if (fromReview.current) {
+      fromReview.current = false;
+      useShell.getState().returnFromGit();
+    }
+  };
+  const planOverlay = active && panelMode.kind !== "diff" && !approvalPrompt && (
+    <GitPlanOverlay key={panelMode.kind === "plan" ? panelMode.plan?.planId ?? (panelMode.loading ? "pending" : "error") : panelMode.kind} close={closePlan}>
+      {noticeText && panelMode.kind !== "plan" && <p role="status" className="go-report-note">{noticeText}</p>}
       {panelMode.kind === "plan" && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
-          <GitPlanDrawer
+        <GitPlanDrawer
             plan={panelMode.plan}
             loading={panelMode.loading}
-            connected={connected}
+            connected={!readOnly}
+            approvalOnExecute
+            initialPaths={fromReview.current ? destination?.paths : undefined}
+            previousSelection={lastCommit.current?.targets}
             planError={panelMode.error}
             staleError={panelMode.staleError}
             branches={localOnlyBranches}
@@ -652,8 +696,8 @@ export function GitCollabWorkspace({
             onDraftCommitMessage={
               injectedClient
                 ? undefined
-                : async (cwd) => {
-                    const res = await daemonRpc.request<{ message: string }>("git.commitMessage", { cwd });
+                : async (cwd, paths) => {
+                    const res = await daemonRpc.request<{ message: string }>("git.commitMessage", { cwd, paths });
                     return res.message;
                   }
             }
@@ -661,13 +705,12 @@ export function GitCollabWorkspace({
               if (panelMode.retryContext) panelMode.retryContext();
               else void loadCollabStatus(true);
             }}
-            onCancel={returnToList}
+            onCancel={closePlan}
             onExecuteCommit={handleExecuteCommit}
             onExecuteMerge={handleExecuteMerge}
             onExecutePush={handleExecutePush}
             onExecuteDiscard={handleExecuteDiscard}
-          />
-        </div>
+        />
       )}
 
       {panelMode.kind === "executing" && (
@@ -679,8 +722,11 @@ export function GitCollabWorkspace({
             targetLabels={panelMode.targetLabels}
             disconnected={!connected}
             reconciling={reconciling}
-            onReconcile={() => void handleReconcile(panelMode.receipt?.operationId ?? null)}
+            onReconcile={panelMode.receipt?.operationId && panelMode.action === "push"
+              ? () => void handleReconcile(panelMode.receipt?.operationId ?? null) : undefined}
           />
+          {panelMode.phase === "uncertain" && <button type="button" className="oc-button mt-2" data-plan-cancel
+            onClick={() => { closePlan(); void loadCollabStatus(true); }}>返回并刷新状态</button>}
         </div>
       )}
 
@@ -688,11 +734,16 @@ export function GitCollabWorkspace({
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
           <GitResultReport
             receipt={panelMode.receipt}
+            messages={panelMode.receipt.action === "commit" && lastCommit.current?.plan === panelMode.lastPlan
+              ? Object.fromEntries(lastCommit.current.targets.map(t => [t.targetKey, t.message])) : undefined}
+            onGoToMerge={defaultMergeTarget && panelMode.receipt.targets[0]?.branch !== defaultMergeTarget && !readOnly
+              ? branch => openMergePlan(branch) : undefined}
             reconciling={reconciling}
             onRetryFailed={(failed) => handleRetryFailed(failed, panelMode.receipt.action)}
             onReconcile={() => void handleReconcile(panelMode.receipt.operationId)}
-            onGoToPush={(branchesToPush) => void openPushPlan(branchesToPush[0])}
-            onGoToCreatePr={branch => {
+            onGoToPush={readOnly ? undefined : (branchesToPush) => void openPushPlan(branchesToPush[0])}
+            onGoToCreatePr={readOnly ? undefined : branch => {
+              fromReview.current = false;
               const wt = worktrees.find(item => item.branch === branch && item.access === "ok" && !item.isolated);
               setPanelMode({ kind: "diff" });
               if (!wt) { returnToList(); setNoticeText("请在关联的工作树中打开拉取请求。"); return; }
@@ -700,14 +751,18 @@ export function GitCollabWorkspace({
               openTree(wt);
             }}
             onDone={() => {
-              returnToList();
+              closePlan();
               void loadCollabStatus(true);
             }}
           />
         </div>
       )}
+    </GitPlanOverlay>
+  );
 
-      {panelMode.kind === "diff" && (
+  const detailPane = (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+      {page === "diff" && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* 若当前工作树存在冲突，顶部置顶四段式冲突提示 */}
           {selectedWorktree && (selectedWorktree.counts.conflict > 0 || selectedWorktree.mergeInProgress) && (
@@ -737,6 +792,7 @@ export function GitCollabWorkspace({
             commit={wt => openCommitPlan([wt])}
             merge={name => openMergePlan(name)}
             push={name => openPushPlan(name)}
+            pullRequest={() => setShowPr(true)}
             notify={setNoticeText} />}
           {selectedWorktree && selectedWorktree.access !== "ok" ? <div className="go-empty">
             <AlertTriangle size={22} className="text-red" />
@@ -749,7 +805,7 @@ export function GitCollabWorkspace({
               selectedTaskId={selectedTaskId} reviewTaskId={selectedWorktree?.taskId ?? null}
               reviewOnly={readOnly || !!pinnedRange || !!selectedWorktree?.isolated || !!selectedWorktree?.stale ||
                 !!selectedWorktree?.busy || !!selectedWorktree?.mergeInProgress}
-              hideWorkflow={!showPr} defaultShowWorkflow={showPr}
+              embedded pullRequest={showPr && selectedWorktree?.branch ? { branch: selectedWorktree.branch, close: () => setShowPr(false) } : undefined}
               onFollowUp={onFollowUp} onOpenFile={onOpenFile} compact={layoutMode !== "wide"}
               worktree={selectedWorktree ? { branch: selectedWorktree.branch, baseRef: selectedWorktree.baseRef, running: selectedWorktree.busy } : undefined}
             />
@@ -829,7 +885,9 @@ export function GitCollabWorkspace({
   const overview = page === "list";
   return (
     <div ref={rootRef} data-layout={layoutMode} className="go-root">
-      {noticeText && <div className="go-notice" role="status">{noticeText}
+      {planOverlay}
+      {approvalPrompt}
+      {noticeText && panelMode.kind === "diff" && <div className="go-notice" role="status">{noticeText}
         <button className="oc-button" onClick={() => setNoticeText(null)}>关闭</button></div>}
       {loadError && status && <div role="alert" className="go-message" data-tone="warn">
         刷新失败，已暂停写操作。{loadError.message}<button className="oc-button" onClick={() => void loadCollabStatus(true)}>重试</button>

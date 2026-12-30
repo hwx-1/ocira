@@ -17,7 +17,7 @@ import {
   ExpertSaveParamsSchema,
   DEFAULT_ENGINE_SETTINGS,
   deepMerge,
-  resolveEngineSettings,
+  resolveEngineSettings, figmaConnectionKind, findMainstreamMcpById,
   routeGroupTargets,
   formatMemorySummaryInsight, type MemoryCandidate, type MemorySummaryInsight, type MemorySummarySource,
   type EngineSettingsOverrides
@@ -27,7 +27,7 @@ import {
   PROJECT_CONVERSATION_ARCHIVE_FORMAT, PROJECT_CONVERSATION_ARCHIVE_VERSION,
   type ProjectConversationArchive, type ProjectConversationSnapshot
 } from "@myagent/protocol-sdk";
-import { mockReview } from "./mock-review";
+import { mockReview, mockReviewFiles } from "./mock-review";
 import { createMockEditorMigration } from "./mock-editor-migration";
 import { replacementOptions, type ManagedMemory } from "../lib/memory-manager";
 
@@ -623,6 +623,15 @@ const userMcpServers: { id: string; name: string; transport: "stdio" | "http"; c
     updatedAt: now - 3_600_000
   }
 ];
+const mcpPreview = new URLSearchParams(window.location.search);
+let figmaNeedsAuth = mcpPreview.has("previewRepair");
+if (figmaNeedsAuth || mcpPreview.has("previewBlocked")) {
+  userMcpServers[1] = { id: "bmcp_demo_node", name: "node_repl", transport: "stdio", command: "node",
+    args: [], enabled: false, description: "MCP server from config.toml", createdAt: now, updatedAt: now };
+}
+const previewTools = (server: typeof userMcpServers[number]) => figmaConnectionKind(server) === "figma-desktop"
+  ? ["get_design_context", "get_screenshot"] : figmaConnectionKind(server) === "figma-remote"
+    ? ["get_design_context", "get_screenshot", "use_figma"] : ["search", "read_resource", "list_items"];
 const botMcpServersByBot = new Map<string, typeof userMcpServers>();
 const mockMcpAuth = new Map<string, { hasOAuthToken: boolean; oauthExpired: boolean; hasBearerToken: boolean; bearerHint: string | null; hasClientId: boolean; envKeys: string[]; updatedAt: number }>();
 function mockAuthKey(p: Record<string, unknown>) {
@@ -819,6 +828,11 @@ fsSeed("/Users/dev/projects/agent-platform", true);
 fsSeed("/Users/dev/projects/agent-platform/notes.md", false, "# notes\n\n- parallel bots\n- group routing\n");
 
 // Keep the file tree and inline review on the same snapshot as the mock task.
+for (const { path, content } of mockReviewFiles) {
+  const file = "/Users/dev/projects/fitness-tracker/" + path;
+  fsSeed(file.slice(0, file.lastIndexOf("/")), true);
+  fsSeed(file, false, content);
+}
 function seedWorktree({ workspacePath, worktreePath }: MockTask) {
   if (!worktreePath || !mockFs.has(workspacePath)) return;
   for (const [path, entry] of [...mockFs]) {
@@ -845,6 +859,11 @@ let mockSettings: EngineSettingsOverrides = legacyPermissions !== null
 if (new URLSearchParams(window.location.search).has("previewControl")) {
   mockSettings = { sandbox: { mode: "full-access" }, approval: { policy: "local-auto" },
     computerUse: { enabled: true, allowedApps: ["com.figma.Desktop", "com.google.Chrome"] } };
+}
+
+if (figmaNeedsAuth || mcpPreview.has("previewBlocked")) {
+  mockSettings = { ...mockSettings, sandbox: { mode: "workspace-write", networkMode: "full" },
+    approval: { policy: mcpPreview.has("previewBlocked") ? "never" : "by-risk" } };
 }
 
 function mockCloudStatus() {
@@ -1623,6 +1642,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "approval.conversationChanged" });
       return { allowed: false };
     case "approval.resolve": {
+      if (params.approvalId === "git_preview_ticket") return { resolved: true };
       const approvalId = String(params.approvalId);
       const owner = tasks.find((t) => t.events.some((e) => e.type === "approval.required" && e.approvalId === approvalId));
       const pending = pendingApprovals().find(a => a.approvalId === approvalId);
@@ -1844,6 +1864,13 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "collab.status":
     case "collab.branches":
     case "collab.plan":
+    case "git.commitMessage":
+    case "git.commitExecute":
+    case "git.mergeExecute":
+    case "git.pushExecute":
+    case "git.approvalCancel":
+    case "git.prDraft":
+    case "git.prCreate":
     case "git.pushPlan":
     case "git.mergePlan":
     case "git.reviewTargets":
@@ -2068,12 +2095,20 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "plugin.uninstalled", pluginId: id, expertIds: removed.expertIds });
       return { uninstalled: true, expertIds: removed.expertIds };
     }
-    case "user.mcp.list":
+    case "user.mcp.list": {
+      const { sandbox, approval } = resolveEngineSettings(mockSettings);
+      const blocker = sandbox.mode === "read-only" ? "read-only" : approval.policy === "never" ? "never" :
+        sandbox.mode !== "full-access" && sandbox.networkMode !== "full" ? "offline" : undefined;
       return {
-        servers: [...userMcpServers],
+        supportsFigmaSwitch: true, blocker,
+        servers: userMcpServers.map(s => ({ ...s })),
         auth: Object.fromEntries(userMcpServers.map(s => [s.id, mockAuthStatus(s.transport === "http" && s.url ? mockAuthKey({ url: s.url }) : mockAuthKey({ serverId: s.id }))])),
-        runtime: Object.fromEntries(userMcpServers.filter(s => s.enabled).map(s => [s.id, { state: "connected", toolCount: 3, updatedAt: s.updatedAt }]))
+        runtime: Object.fromEntries(userMcpServers.filter(s => s.enabled).map(s => [s.id,
+          figmaNeedsAuth && s.id === "bmcp_demo_figma"
+            ? { state: "error", lastError: "Figma 拒绝了动态 OAuth 注册 (HTTP 403) [mock-private-detail]", updatedAt: now }
+            : { state: "connected", toolCount: previewTools(s).length, tools: previewTools(s), updatedAt: s.updatedAt }]))
       };
+    }
     case "user.mcp.save": {
       const id = typeof params.id === "string" && params.id ? params.id : `bmcp_${Math.random().toString(36).slice(2, 10)}`;
       const name = String(params.name ?? "").trim();
@@ -2109,23 +2144,30 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "user.mcp.inspect": {
       const srv = userMcpServers.find(item => item.id === String(params.id ?? ""));
       if (!srv) throw new Error("未找到全局 MCP 服务");
-      const tools = /figma/i.test(srv.name)
-        ? ["get_design_context", "get_screenshot", "use_figma"]
-        : ["search", "read_resource", "list_items"];
+      const tools = previewTools(srv);
       return { count: tools.length, tools };
     }
     case "user.mcp.connect": {
       const rawId = typeof params.id === "string" ? params.id : "";
       const presetId = typeof params.presetId === "string" ? params.presetId : "";
-      let srv = userMcpServers.find(item => item.id === rawId || (presetId && item.name.toLowerCase() === presetId.toLowerCase()));
-      if (!srv && presetId) {
+      const preset = findMainstreamMcpById(presetId);
+      let srv = userMcpServers.find(item => rawId ? item.id === rawId : (presetId && item.name.toLowerCase() === presetId.toLowerCase()));
+      if (params.switchFigma) {
+        if (!srv?.enabled || !figmaConnectionKind(srv) || !preset || !figmaConnectionKind(preset) ||
+            params.previousUrl !== srv.url || params.previousUpdatedAt !== srv.updatedAt) throw new Error("连接配置已变化");
+        if (mcpPreview.has("failSwitch")) throw new Error("HTTP 503 [mock-private-detail]");
+        srv.url = preset.url;
+        srv.description = preset.descriptionZh;
+        srv.updatedAt = Date.now();
+      }
+      if (!srv && presetId && !rawId) {
         srv = {
           id: `bmcp_${Math.random().toString(36).slice(2, 10)}`,
-          name: presetId,
-          transport: "http",
+          name: preset?.name ?? presetId,
+          transport: preset?.transport ?? "http",
           command: null,
           args: [],
-          url: `https://mcp.${presetId}.example/mcp`,
+          url: preset?.url ?? null,
           enabled: true,
           description: "",
           createdAt: Date.now(),
@@ -2135,9 +2177,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       }
       if (!srv) throw new Error("未找到全局 MCP 服务");
       srv.enabled = true;
-      const tools = /figma/i.test(srv.name)
-        ? ["get_design_context", "get_screenshot", "use_figma"]
-        : ["search", "read_resource", "list_items"];
+      if (srv.id === "bmcp_demo_figma") figmaNeedsAuth = false;
+      const tools = previewTools(srv);
       broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       return {
         server: srv,
@@ -2208,7 +2249,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "mcp.auth.save": {
       const key = mockAuthKey(params);
-      const prev = mockAuthStatus(key);
+      const prev = mockAuthStatus(params.replaceHttpAuth ? "" : key);
       const rawBearer = typeof params.bearerToken === "string" ? params.bearerToken.trim() : undefined;
       const envObj = params.env && typeof params.env === "object" ? Object.keys(params.env as Record<string, unknown>) : [];
       const next = {
@@ -3327,9 +3368,10 @@ class FakeDaemonSocket {
 
   send(raw: string) {
     const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
-        const result = handleRpc(msg.method, msg.params ?? {}, this);
+        const result = await handleRpc(msg.method, msg.params ?? {}, this);
+        if (this.readyState !== this.OPEN) return;
         this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) });
       } catch (err) {
         this.onmessage?.({

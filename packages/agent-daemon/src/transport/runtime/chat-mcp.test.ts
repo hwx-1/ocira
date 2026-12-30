@@ -278,3 +278,101 @@ describe("ChatMcp auto-configuration and settings gate", () => {
     });
   });
 });
+
+describe("Figma connection repair", () => {
+  const remote = "https://mcp.figma.com/mcp";
+  const desktop = "http://127.0.0.1:3845/mcp";
+  function service(name: string, url = remote) {
+    return botMcp.saveUserMcpServer({ name, url, transport: "http", enabled: true });
+  }
+  function harness() {
+    const { chatMcp, ws } = createHarness();
+    return async (params: Record<string, unknown>) => {
+      let result: unknown;
+      await chatMcp.routes["user.mcp.connect"]!({
+        method: "user.mcp.connect", params, ws, clientOwner: () => "desktop-owner",
+        reply: (value: unknown) => { result = value; }
+      } as never);
+      return result;
+    };
+  }
+  const change = (record: ReturnType<typeof service>, presetId = "figma-desktop") => ({
+    id: record.id, switchFigma: true, presetId, previousUrl: record.url, previousUpdatedAt: record.updatedAt
+  });
+  const tool = (name: string, destructive = false) => ({
+    pluginId: "fixture", serverName: "test", qualifiedId: "mcp:fixture:" + name,
+    modelFunctionName: "mcp_fixture_" + name, name, annotations: { readOnlyHint: true, destructiveHint: destructive }
+  });
+
+  it("probes desktop without credentials, rejects untrusted write hints and keeps one service when switching back", async () => {
+    const { McpManager } = await import("../../mcp/registry.js");
+    const start = vi.spyOn(McpManager.prototype, "startServer").mockResolvedValue([
+      tool("get_screenshot"), tool("use_figma"), tool("get_metadata", true)
+    ]);
+    const row = service("Figma QA");
+    const connect = harness();
+    try {
+      const before = botMcp.listUserMcpServers().length;
+      await expect(connect(change(row))).resolves.toMatchObject({
+        connected: true, tools: ["get_screenshot"], count: 1, server: { id: row.id, name: row.name, url: desktop }
+      });
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({
+        url: desktop, useAuthStore: false, openBrowser: undefined, timeoutMs: 8000
+      }));
+      expect(botMcp.listUserMcpServers()).toHaveLength(before);
+      await expect(connect(change(row))).rejects.toThrow("配置已变化");
+      const newRow = botMcp.listUserMcpServers().find(s => s.id === row.id)!;
+      await expect(connect(change(newRow, "figma-remote"))).resolves.toMatchObject({
+        connected: true, server: { id: row.id, name: row.name, url: remote }
+      });
+      expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ url: remote, useAuthStore: true }));
+    } finally { start.mockRestore(); botMcp.deleteUserMcpServer(row.id); }
+  });
+
+  it("keeps the original config and previous error if the probe fails, is empty, blocked or superseded", async () => {
+    const { McpManager } = await import("../../mcp/registry.js");
+    const { getUserMcpStatus, setUserMcpStatus } = await import("../../mcp/user-mcp-status.js");
+    const start = vi.spyOn(McpManager.prototype, "startServer").mockResolvedValue([]);
+    const row = service("Figma failed probe");
+    const connect = harness();
+    const previous = setUserMcpStatus(row.id, { state: "error", lastError: "HTTP 403", updatedAt: 1 });
+    try {
+      engineSettings.update({ approval: { policy: "never" } });
+      await expect(connect(change(row))).rejects.toThrow();
+      expect(start).not.toHaveBeenCalled();
+      engineSettings.reset("approval");
+      start.mockRejectedValueOnce(new Error("unavailable"));
+      await expect(connect(change(row))).rejects.toThrow();
+      await expect(connect(change(row))).rejects.toThrow("未发现可用");
+      expect(getUserMcpStatus(row.id)).toEqual(previous);
+      start.mockImplementationOnce(async () => {
+        setUserMcpStatus(row.id, { state: "connected", toolCount: 9, updatedAt: 10 });
+        return [tool("get_screenshot")];
+      });
+      await expect(connect(change(row))).rejects.toThrow();
+      expect(getUserMcpStatus(row.id)?.toolCount).toBe(9);
+      expect(botMcp.listUserMcpServers().find(s => s.id === row.id)).toEqual(row);
+    } finally { engineSettings.reset("approval"); start.mockRestore(); botMcp.deleteUserMcpServer(row.id); }
+  });
+
+  it("does not auto-switch lookalike URLs, disabled, deleted or duplicated endpoints", async () => {
+    const { McpManager } = await import("../../mcp/registry.js");
+    const start = vi.spyOn(McpManager.prototype, "startServer").mockResolvedValue([]);
+    const fake = service("Figma untrusted", remote + "?other=1");
+    const local = service("Figma local", desktop);
+    const row = service("Figma existing");
+    const connect = harness();
+    try {
+      await expect(connect(change(fake))).rejects.toThrow("配置已变化");
+      await expect(connect(change(row))).rejects.toThrow("已配置此连接方式");
+      const disabled = botMcp.saveUserMcpServer({ ...row, enabled: false });
+      await expect(connect(change(disabled))).rejects.toThrow("配置已变化");
+      botMcp.deleteUserMcpServer(row.id);
+      await expect(connect(change(row))).rejects.toThrow("已移除");
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      start.mockRestore();
+      for (const s of [fake, local, row]) botMcp.deleteUserMcpServer(s.id);
+    }
+  });
+});

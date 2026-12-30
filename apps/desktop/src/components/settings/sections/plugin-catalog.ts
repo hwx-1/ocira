@@ -1,3 +1,4 @@
+import { mcpTargetLabel } from "./mcp-present";
 import {
   matchMainstreamMcpServer,
   type BotMcpServerConfig,
@@ -155,7 +156,7 @@ export function buildCatalog(data: PluginCatalog, builtinTitles: Record<string, 
       runtime,
       categories: tags,
       name: srv.name,
-      description: srv.description || preset?.descriptionZh || srv.url || [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" "),
+      description: srv.description || preset?.descriptionZh || mcpTargetLabel(srv),
       kind: "mcp-server",
       status,
       enabled: srv.enabled,

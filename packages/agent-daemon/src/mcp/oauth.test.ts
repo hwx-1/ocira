@@ -218,6 +218,19 @@ describe("Native MCP OAuth 2.1 + PKCE + Credential Vault", () => {
     }
   });
 
+  it("replaces the credential mode only on explicit save and preserves a working record on invalid input", () => {
+    const key = oauthStore.mcpAuthKey({ url: "https://example.invalid/mcp" });
+    oauthStore.saveMcpStaticCredentials(key, { clientId: "one", clientSecret: "old", bearerToken: "prior" });
+    oauthStore.saveMcpOAuthTokens(key, { accessToken: "old-token", refreshToken: "old-refresh" });
+    const before = oauthStore.readMcpAuthRecord(key);
+    expect(() => oauthStore.saveMcpStaticCredentials(key, { replaceHttpAuth: true, bearerToken: "bad\nvalue" })).toThrow();
+    expect(oauthStore.readMcpAuthRecord(key)).toEqual(before);
+    const result = oauthStore.saveMcpStaticCredentials(key, { replaceHttpAuth: true, clientId: "another" });
+    expect(result).toMatchObject({ hasBearerToken: false, hasClientId: true, hasOAuthToken: false });
+    expect(oauthStore.readMcpAuthRecord(key)).toEqual({ clientId: "another", updatedAt: expect.any(Number) });
+    expect(() => oauthStore.saveMcpStaticCredentials("server:local", { replaceHttpAuth: true, clientId: "x" })).toThrow();
+  });
+
   it("stores static Bearer tokens & env vars in 0600 vault and exposes only masked status", () => {
     const urlKey = oauthStore.mcpAuthKey({ url: "https://api.githubcopilot.com/mcp/" });
     const status = oauthStore.saveMcpStaticCredentials(urlKey, {
