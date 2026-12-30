@@ -76,6 +76,7 @@ const DockTerminalPane = lazy(() => import("./DockToolPanes").then(m => ({ defau
 const DockBrowserPane = lazy(() => import("./DockToolPanes").then(m => ({ default: m.DockBrowserPane })));
 const WorktreesView = lazy(() => import("./worktrees/WorktreesView").then(m => ({ default: m.WorktreesView })));
 const GitPanel = lazy(() => import("./git/GitPanel").then(m => ({ default: m.GitPanel })));
+const ProjectChangesView = lazy(() => import("./changes/ChangesWorkspace").then(m => ({ default: m.ProjectChangesView })));
 const TaskChangesView = lazy(() => import("./changes/TaskChangesView").then(m => ({ default: m.TaskChangesView })));
 const ProjectArchiveDialog = lazy(() => import("./ProjectArchiveDialog").then(m => ({ default: m.ProjectArchiveDialog })));
 const MemoryPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.MemoryPanel })));
@@ -1828,17 +1829,12 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
             </div>
           ) : (
             <DeferredWorkspaceView>
-              <GitPanel
-                reviewOnly
+              <ProjectChangesView
                 defaultPath={contextProjectPath}
                 active={dockVisible && dockTab === "changes" && changesPage === "review"}
                 connected={ws.connState === "open"}
                 projects={ws.projects}
                 tasks={ws.tasks}
-                selectedTaskId={null}
-                compact={!toolsLayout.focused}
-                expanded={dockMaximized}
-                onExpand={toolsLayout.narrow ? undefined : () => setDockMaximized(!dockMaximized)}
                 onFollowUp={async (taskId, prompt) => { await ws.followUp(taskId, prompt, { attachmentIds: [] }); }}
                 onOpenFile={openFileInDock}
               />

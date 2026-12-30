@@ -235,7 +235,7 @@ export function buildReviewFeedback(notes: ReviewNote[]): string {
     if (note.code.trim()) lines.push(`   ${note.code}`);
     lines.push(`   意见：${note.text}`);
   });
-  lines.push("", "改完后重新提交，等待审批。");
+  lines.push("", "请运行相关检查并汇报结果，保留改动供我审阅。");
   return lines.join("\n");
 }
 

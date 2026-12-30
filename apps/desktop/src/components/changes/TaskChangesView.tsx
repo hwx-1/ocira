@@ -31,7 +31,7 @@ export function TaskChangesView(props: TaskChangesViewProps) {
   const source: ChangesSource | null = isWorktree
     ? (effectiveWorktreePath && effectiveBaseRef ? { kind: "worktree", cwd: effectiveWorktreePath, taskId: task.id, baseRef: effectiveBaseRef } : null)
     : task.workspacePath
-      ? { kind: "local", cwd: task.workspacePath }
+      ? { kind: "local", cwd: task.workspacePath, taskId: task.id }
       : null;
   const controller = useRepoChanges(source, props.active !== false && props.connected !== false);
   const running = task.status === "running" || task.status === "queued";
@@ -41,7 +41,7 @@ export function TaskChangesView(props: TaskChangesViewProps) {
       controller={controller}
       source={source}
       connected={props.connected !== false}
-      reviewOnly
+      reviewOnly={isWorktree || running || !!task.parentTaskId || !!task.groupId}
       noSourceMessage={isWorktree ? "等待任务工作树与对比基线就绪。" : undefined}
       tasks={[task]}
       selectedTaskId={task.id}
