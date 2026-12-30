@@ -1131,7 +1131,7 @@ export function useCollab(enabled: boolean) {
     if (loadedRef.current.has(groupId)) await refreshStatuses(groupId);
   }, [refreshGroups, refreshStatuses]);
 
-  /** 群内发言：支持轻量讨论（mode="chat"）、并行派活（mode="task"，可带 targetBotIds 一次性多选成员）、任务板认领（mode="board"）、引用回复与 / Skill 召唤 */
+  /** 群内发言：支持轻量讨论（mode="chat"）、并行派活（mode="task"，可带 targetBotIds 一次性多选成员）、任务板认领（mode="board"）、图片附件、引用回复与 / Skill 召唤 */
   const sendGroupMessage = useCallback(
     async (
       groupId: string,
@@ -1141,6 +1141,8 @@ export function useCollab(enabled: boolean) {
         mode?: "chat" | "task" | "board";
         replyToId?: number;
         skillIds?: string[];
+        /** 有序图片附件 ID 列表（通过 attachment.upload 上传得到，最多 4 张） */
+        attachmentIds?: string[];
         /** 一次性多选的派活对象，优先于正文里的 @ 解析 */
         targetBotIds?: string[];
         requestId?: string;
@@ -1154,6 +1156,7 @@ export function useCollab(enabled: boolean) {
         requestId: options?.requestId ?? globalThis.crypto.randomUUID(),
         ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
         ...(options?.skillIds && options.skillIds.length > 0 ? { skillIds: options.skillIds } : {}),
+        ...(options?.attachmentIds && options.attachmentIds.length > 0 ? { attachmentIds: options.attachmentIds } : {}),
         ...(options?.targetBotIds && options.targetBotIds.length > 0 ? { targetBotIds: options.targetBotIds } : {})
       });
       // A confirmed send is not a failure just because a UI refresh is still pending.

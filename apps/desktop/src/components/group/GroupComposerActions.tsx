@@ -1,24 +1,50 @@
-import { ArrowUp, AtSign, Loader2, MessagesSquare, Slash, Square, Users, Zap } from "lucide-react";
+import { ArrowUp, AtSign, ImagePlus, Loader2, MessagesSquare, Slash, Square, Users, Zap } from "lucide-react";
+import { GROUP_ATTACHMENT_ERROR_MESSAGES, GROUP_IMAGE_LIMITS } from "@myagent/protocol-sdk";
 import type { ReactNode } from "react";
 
 export function GroupComposerActions({ task, effectiveTask, autoSwitched, coordinator, automatic, saving, canMention, canPick,
-  picking, selected, busy, stoppingPlan = false, canStopPlan = false, disabled, empty, permissions,
-  onMode, onAuto, onPick, onInsert, onStopPlan, onSend }: {
+  picking, selected, busy, stoppingPlan = false, canStopPlan = false, disabled, empty, sendDisabledReason,
+  imageCount = 0, imageMax = GROUP_IMAGE_LIMITS.maxImagesPerMessage, uploadingImages = false, permissions,
+  onAttachImages, onMode, onAuto, onPick, onInsert, onStopPlan, onSend }: {
   task: boolean; effectiveTask?: boolean; autoSwitched?: boolean;
   coordinator: boolean; automatic: boolean; saving: boolean;
   canMention: boolean; canPick: boolean; picking: boolean; selected: number;
-  busy: boolean; stoppingPlan?: boolean; canStopPlan?: boolean; disabled: boolean; empty: boolean; permissions: ReactNode;
+  busy: boolean; stoppingPlan?: boolean; canStopPlan?: boolean; disabled: boolean; empty: boolean;
+  sendDisabledReason?: string;
+  imageCount?: number; imageMax?: number; uploadingImages?: boolean;
+  permissions: ReactNode;
+  onAttachImages?: () => void;
   onMode: () => void; onAuto: () => void; onPick: () => void;
   onInsert: (trigger: "@" | "/") => void; onStopPlan?: () => void; onSend: () => void;
 }) {
   const activeTask = effectiveTask ?? task;
   const locked = busy || stoppingPlan;
+  const imageFull = imageCount >= imageMax;
   const modeLabel = activeTask ? "立即开工" : "群内讨论";
   const modeTitle = autoSwitched ? modeLabel + " · 自动识别"
     : task ? "切换为群内讨论" : coordinator ? "立即开工，由总控分工" : "立即开工，直接派给成员";
-  const sendTitle = activeTask ? "发送执行指令" : "发送讨论消息";
+  const attachTitle = imageFull
+    ? GROUP_ATTACHMENT_ERROR_MESSAGES.too_many_images
+    : `添加图片（最多 ${imageMax} 张，支持多选、Ctrl/⌘+V 粘贴或拖入）`;
+  const sendTitle = sendDisabledReason || (activeTask ? "发送执行指令" : "发送讨论消息");
+  const sendDisabled = empty || locked || disabled || Boolean(sendDisabledReason);
   return <div className="gc-actions">
     <div className="gc-actions-tools">
+      {onAttachImages && (
+        <button
+          type="button"
+          className="gc-icon gc-attach-btn relative"
+          title={attachTitle}
+          aria-label={imageCount > 0 ? `添加图片（已选 ${imageCount}/${imageMax} 张）` : "添加图片"}
+          disabled={disabled || locked || imageFull}
+          onClick={onAttachImages}
+        >
+          {uploadingImages ? <Loader2 size={16} className="animate-spin" aria-hidden /> : <ImagePlus size={17} aria-hidden />}
+          {imageCount > 0 && (
+            <span className="gc-attach-badge" aria-hidden>{imageCount}</span>
+          )}
+        </button>
+      )}
       <button type="button" className="gc-icon" title="提及成员" aria-label="提及成员"
         disabled={disabled || locked || !canMention} onClick={() => onInsert("@")}><AtSign size={17} /></button>
       <button type="button" className="gc-icon" title="调用技能" aria-label="调用技能"
@@ -52,7 +78,7 @@ export function GroupComposerActions({ task, effectiveTask, autoSwitched, coordi
           {stoppingPlan ? <Loader2 size={16} className="animate-spin" aria-hidden /> : <Square size={13} fill="currentColor" aria-hidden />}
         </button>
       )}
-      <button className="gc-send" type="button" disabled={empty || locked || disabled}
+      <button className="gc-send" type="button" disabled={sendDisabled}
         title={sendTitle} aria-label="发送消息"
         aria-busy={busy || undefined}
         onMouseDown={event => event.preventDefault()} onClick={onSend}>
