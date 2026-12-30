@@ -427,7 +427,7 @@ function listRunningApps(strict = false): InstalledAppInfo[] {
       "const out = [];",
       "for (let i = 0; i < apps.count; i++) {",
       "  const a = apps.objectAtIndex(i);",
-      "  if (a.activationPolicy !== 0) continue;",
+      "  if (Number(a.activationPolicy) !== 0) continue;",
       "  const bid = a.bundleIdentifier ? a.bundleIdentifier.js : '';",
       "  const name = a.localizedName ? a.localizedName.js : bid;",
       "  const p = a.bundleURL ? a.bundleURL.path.js : '';",
@@ -446,54 +446,6 @@ function listRunningApps(strict = false): InstalledAppInfo[] {
   }
 
   return [...byBundleId.values()];
-}
-
-export function listInstalledApps(): InstalledAppInfo[] {
-  if (os.platform() !== "darwin") return [];
-  const byBundleId = new Map(listRunningApps().map(app => [app.bundleId, app]));
-  // 2. 常见应用目录扫描（一层深度，避免全盘递归卡顿）
-  const dirs = ["/Applications", "/System/Applications", path.join(os.homedir(), "Applications")];
-  for (const dir of dirs) {
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.name.endsWith(".app")) continue;
-      const appPath = path.join(dir, entry.name);
-      const plistPath = path.join(appPath, "Contents", "Info.plist");
-      if (!fs.existsSync(plistPath)) continue;
-      try {
-        const jsonStr = execFileSync("plutil", ["-convert", "json", "-o", "-", plistPath], {
-          encoding: "utf8",
-          timeout: 3_000
-        });
-        const plist = JSON.parse(jsonStr) as {
-          CFBundleIdentifier?: string;
-          CFBundleDisplayName?: string;
-          CFBundleName?: string;
-        };
-        const bundleId = plist.CFBundleIdentifier?.trim();
-        if (!bundleId) continue;
-        const name = (plist.CFBundleDisplayName || plist.CFBundleName || entry.name.replace(/\.app$/, "")).trim();
-        const existing = byBundleId.get(bundleId);
-        if (existing) {
-          if (!existing.path) existing.path = appPath;
-        } else {
-          byBundleId.set(bundleId, { name, bundleId, running: false, path: appPath });
-        }
-      } catch {
-        // 跳过无法解析的 plist
-      }
-    }
-  }
-
-  return [...byBundleId.values()].sort((a, b) => {
-    if (a.running !== b.running) return a.running ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
 }
 
 /** 设置页「测试截屏」：直接截取一张缩略预览图用于验证屏幕录制权限与清晰度 */

@@ -1,9 +1,10 @@
 import { WebSocket } from "ws";
 import {
   captureRemoteScreenFrameAsync, detectComputerPermissions, executeRemoteComputerAction, frontAppBundleId,
-  listInstalledApps, prepareRemoteComputerAction, testComputerScreenshot, type ComputerActionType,
+  prepareRemoteComputerAction, testComputerScreenshot, type ComputerActionType,
   type RemoteComputerRequest
 } from "../../sandbox/computer-use.js";
+import { desktopAppIcons, listInstalledApps } from "../../sandbox/desktop-apps.js";
 import { RemoteScreenSessionManager } from "../../sandbox/remote-screen-session.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import { routeGroup, type RpcRoutes } from "./context.js";
@@ -22,9 +23,10 @@ export class ComputerRpc {
       // 设置页「电脑操控 → 添加当前应用」用：只读查询前台应用 bundle id
       reply({ bundleId: frontAppBundleId() });
     },
-    "computer.listApps": ({ reply }) => {
-      // 设置页「电脑操控 → 授权应用列表」：列出运行中与已安装的桌面应用
-      reply({ apps: listInstalledApps() });
+    "computer.listApps": async ({ reply, params, localClient, remote }) => {
+      if (!localClient || remote) throw new Error("请在本机桌面端查看应用");
+      if (Array.isArray(params.iconIds)) reply({ icons: await desktopAppIcons(params.iconIds) });
+      else reply({ apps: await listInstalledApps(), supportsIcons: true });
     },
     "computer.testScreenshot": ({ reply }) => {
       // 设置页「电脑操控 → 测试截屏」：返回缩略预览用于验证屏幕录制权限

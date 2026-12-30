@@ -25,6 +25,7 @@ export interface SettingsContextValue {
   onOpenWeb: () => void;
   /** 个人主页的快捷入口：在设置分区之间跳转 */
   onNavigate: (section: string, tab?: string) => void;
+  headingActions?: HTMLElement | null;
   tabRequest?: { value: string; from?: string };
 }
 

@@ -116,6 +116,7 @@ export const en: Record<string, string> = {
   "connection.power": "Power",
   "settings.empty": "No matching settings",
   "settings.tryAnother": "Try another keyword",
+  "plugins.mcp": "MCP",
   "computerUse.scopeTitle": "Control scope",
   "environment.setup": "Setup script",
   "git.example": "New task branch",

@@ -842,6 +842,11 @@ let mockSettings: EngineSettingsOverrides = legacyPermissions !== null
   ? { sandbox: { mode: "full-access" }, ...(legacyPermissions === "by-risk" && { approval: { policy: "by-risk" } }) }
   : {};
 
+if (new URLSearchParams(window.location.search).has("previewControl")) {
+  mockSettings = { sandbox: { mode: "full-access" }, approval: { policy: "local-auto" },
+    computerUse: { enabled: true, allowedApps: ["com.figma.Desktop", "com.google.Chrome"] } };
+}
+
 function mockCloudStatus() {
   return { ...mockCloud };
 }
@@ -936,11 +941,16 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       // 预览环境不真的识别：回一段固定文本，方便验证「录音 → 文本进输入框」链路
       return { text: "这是语音输入的预览文本", via: "endpoint", endpointId: "ep-demo-official" };
     case "computer.frontApp":
-      return { bundleId: "com.google.Chrome" };
+      return { bundleId: "com.apple.Safari" };
     case "computer.listApps":
       return {
         apps: [
+          { name: "Antigravity", bundleId: "com.google.antigravity", running: true },
+          { name: "Apifox", bundleId: "cn.apifox.app", running: false },
+          { name: "App Store", bundleId: "com.apple.AppStore", running: false },
+          { name: "Figma", bundleId: "com.figma.Desktop", running: true },
           { name: "Google Chrome", bundleId: "com.google.Chrome", running: true, path: "/Applications/Google Chrome.app" },
+          { name: "Notes", bundleId: "com.apple.Notes", running: false },
           { name: "Visual Studio Code", bundleId: "com.microsoft.VSCode", running: true, path: "/Applications/Visual Studio Code.app" },
           { name: "Safari", bundleId: "com.apple.Safari", running: false, path: "/Applications/Safari.app" },
           { name: "Terminal", bundleId: "com.apple.Terminal", running: false, path: "/System/Applications/Utilities/Terminal.app" }

@@ -66,6 +66,7 @@ export function SettingsShell(props: SettingsShellProps) {
   const [expanded, setExpanded] = useState(() => initialGroups(active));
   const [tabRequest, setTabRequest] = useState<{ value: string; from?: string }>();
   const lastNonce = useRef(props.routeNonce);
+  const [headingActions, setHeadingActions] = useState<HTMLSpanElement | null>(null);
   const [query, setQuery] = useState("");
   const [navOpen, setNavOpen] = useState(false);
   const [narrow, setNarrow] = useState(false);
@@ -209,9 +210,9 @@ export function SettingsShell(props: SettingsShellProps) {
     onMigrationChanged: props.onMigrationChanged, onOpenMigratedProject: props.onOpenMigratedProject,
     overview: props.overview, session: props.session,
     onRefreshLocal: props.onRefreshLocal, onManageModels: props.onManageModels, onLogout: props.onLogout,
-    onOpenWeb: props.onOpenWeb, onNavigate: select, tabRequest
+    onOpenWeb: props.onOpenWeb, onNavigate: select, tabRequest, headingActions
   }), [daemon, prefs, update, props.connected, props.memoryManager, props.onOpenProjectArchive,
-    props.onMigrationChanged, props.onOpenMigratedProject, props.overview, props.session, props.onRefreshLocal, props.onManageModels, props.onLogout, props.onOpenWeb, select, tabRequest]);
+    props.onMigrationChanged, props.onOpenMigratedProject, props.overview, props.session, props.onRefreshLocal, props.onManageModels, props.onLogout, props.onOpenWeb, select, tabRequest, headingActions]);
 
   const displayName = prefs.nickname.trim() || props.session?.user.displayName || props.session?.user.email || props.session?.user.phone || props.overview?.device.name || "Ocira";
   const avatarText = Array.from(displayName)[0]?.toUpperCase() ?? "O";
@@ -342,6 +343,7 @@ export function SettingsShell(props: SettingsShellProps) {
                 <Menu size={21} />
               </button>
               <h2>{labelFor(active)}</h2>
+              {active === "computerUse" && <span className="settings-heading-actions" ref={setHeadingActions} />}
               <button type="button" className={BUTTON + " settings-size"} aria-pressed={fullPage}
                 aria-label={lang === "en" ? "Full page settings" : "全屏设置"}
                 title={lang === "en" ? "Full page settings" : "全屏设置"} onClick={() => {

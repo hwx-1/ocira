@@ -116,6 +116,7 @@ export const zh: Record<string, string> = {
   "connection.power": "电源管理",
   "settings.empty": "没有匹配的设置",
   "settings.tryAnother": "换个关键词试试",
+  "plugins.mcp": "MCP",
   "computerUse.scopeTitle": "操控范围",
   "environment.setup": "初始化脚本",
   "git.example": "新任务分支",
