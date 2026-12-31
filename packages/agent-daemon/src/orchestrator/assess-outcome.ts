@@ -33,7 +33,7 @@ const RECOVERABLE_BLOCK_REASONS = new Set<TaskCheckReason>([
 ]);
 
 export function describeCheckReason(check: TaskCheckReceipt): string {
-  const runner = check.runner || "检查命令";
+  const runner = check.checkLabel || check.runner || "检查命令";
   if (check.status === "stale") return `检查时的文件与交付版本不一致（${runner}），请重新检查`;
   if (check.status === "failed") {
     const code = typeof check.exitCode === "number" ? `，退出码 ${check.exitCode}` : "";

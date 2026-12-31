@@ -10,7 +10,7 @@ export function diagnosticProbe(prompt: string, nodes: PlannedDagNode[], request
   if (requested.size !== 1 ||
       !/(?:或|或者|若|如遇|如果|确认|查明).{0,12}(?:阻塞|受阻|阻断|故障|失败原因)|\bor (?:a )?blocker\b/iu.test(prompt) ||
       !/(?:诊断|排查|汇总|分析|说明|报告|给出建议|\b(?:report|diagnos\w*)\b)/iu.test(prompt) ||
-      /修复|修改|写入|提交|部署|发布|重装|(?:请|执行|运行|完成|继续|帮我)安装|\b(?:install|deploy|publish|commit|update|fix|write)\b/iu.test(prompt) ||
+      /修复|修改|写入|提交|部署|发布|重装|重启服务|(?:请|执行|运行|完成|继续|帮我)安装|\b(?:install|deploy|publish|commit|update|fix|write|restart)\b/iu.test(prompt) ||
       (prompt.match(/(?:运行|执行|调用)\s*(?:命令|脚本)?\s*[:：]?\s*\x60?[a-zA-Z_./]|\b(?:run|execute)\s+\S/giu)?.length ?? 0) > 1) return;
   const probe = nodes.find(n => requested.has(n.id));
   if (!probe || probe.verificationKind !== "operation" || probe.dependsOn.length || probe.writePaths?.length) return;
@@ -20,8 +20,11 @@ export function diagnosticProbe(prompt: string, nodes: PlannedDagNode[], request
   for (const report of reports) {
     if (!report.dependsOn.length || report.writePaths?.length || report.verificationKind === "code" ||
         !/^(?:汇总|整理|分析|归纳|报告|交付|说明|输出|总结|解读|生成.{0,20}(?:诊断|汇总|结论|建议)|\b(?:summarize|report|analyze)\b)/iu.test(report.title.trim())) return;
+    // A suggested action for the user ("是否需要用户在本机进行干预（如重启服务）")
+    // is not a command assigned to the reporter. Preserve verbs outside the
+    // example and never remove a distinct request from the original prompt.
     const instruction = (report.title + "\n" + report.instruction)
-      .replace(/(?:建议|处理步骤|操作清单)（(?:如|例如|比如)[^（）\n]{1,100}）/gu, "");
+      .replace(/(?:建议|处理步骤|操作清单|用户(?:在本机|手动|自行)?(?:进行)?(?:干预|操作|处理))\s*[（(](?:如|例如|比如)[^()（）\n]{1,100}[）)]/gu, "");
     if (/(?:运行|执行|调用)\s*(?:(?:现有|新的?|其他|项目|服务|验证|检查|终端|提交)){0,3}(?:命令|工具|脚本|测试|[a-z]|[./]+[\w-])|(?:修改|写入|保存|创建|新增|生成|交付).{0,20}(?:文件|\.md\b|\.json\b)|重启服务|部署|提交代码|\b(?:run|execute|build|test|write|commit|deploy)\b/iu.test(instruction)) return;
   }
   return { probe, reports };

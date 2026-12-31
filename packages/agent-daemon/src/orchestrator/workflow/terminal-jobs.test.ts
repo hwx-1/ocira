@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { assessVerification, classifyToolReceipt, isValidationCommand } from "../dependency-handoff.js";
 import { latestTerminals, operationProblems } from "../operation-evidence.js";
-import { reconcileTerminalJobs } from "./terminal-jobs.js";
+import { reconcileTerminalJobs, type NativeLaunchCheck } from "./terminal-jobs.js";
 
 const command = 'export PATH="$HOME/.nvm/versions/node/v24.14.0/bin:$PATH"; pnpm bundle:ios --platform ios';
 const launch = (id: string, input = command) => classifyToolReceipt("pty_execCommand", input,
@@ -64,4 +64,76 @@ it("does not wait on a cancelled run", async () => {
   await expect(reconcileTerminalJobs("mine", [launch(job.id)], inspect, controller.signal, 10_000))
     .rejects.toMatchObject({ name: "AbortError" });
   expect(inspect).not.toHaveBeenCalled();
+});
+
+const desktop = "pnpm desktop:dev";
+const withToolchain = 'export CARGO_HOME=/tmp/rust RUSTUP_HOME=/tmp/toolchain; export PATH="$CARGO_HOME/bin:$PATH"; ' + desktop;
+const nativeCheck = (entries: ReturnType<typeof launch>[], proof?: NativeLaunchCheck, marker = "[VERIFY_PASSED]") =>
+  assessVerification(marker, "核验运行环境", entries, { kind: "operation", requestedCommand: desktop, nativeReady: proof?.ready });
+
+it("distinguishes earlier setup lookups from failing tests and pending jobs after a confirmed native launch", async () => {
+  const proof: NativeLaunchCheck = { command: desktop };
+  const cmd = 'export PATH="$HOME/bin:$PATH"\nsource "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; nvm use 22 >/dev/null 2>&1\npnpm desktop:dev';
+  const run = (command: string, output = "zsh:1: no matches found: *.bak") =>
+    classifyToolReceipt("pty_execCommand", command, { exitCode: 1, output });
+  const entries = [
+    run("ls -la ~/.cargo 2>&1; ls /opt/homebrew/bin | grep -Ei 'rust|cargo|bun' 2>&1"),
+    run('ls -la packages | head; echo "---"; grep -rn "file" packages --include=*.ts | head; find . -name "blink.bin"'),
+    run("grep -n foo ~/.zshrc; tail -5 ~/.zshrc; ls ~/.zshrc.bak* 2>&1"),
+    run('sleep 60; tail -12 ~/logs/build.log; ps aux | grep -c "[b]uild-sidecar"'),
+    run(desktop, "missing dependency"), launch(job.id, cmd)
+  ];
+  await reconcileTerminalJobs("mine", entries, () => ({ ...job, command: cmd, status: "running",
+    exitCode: null, nativeLaunchReady: true }), undefined, 0, proof);
+  expect(nativeCheck(entries, proof).passed).toBe(true);
+  expect(nativeCheck(entries).passed).toBe(false);
+  expect(nativeCheck([...entries, run("ls missing")], proof).passed).toBe(false);
+  for (const blocker of [run("pnpm test"), run("pnpm build"), run("ls; pnpm test | head"),
+    run("ls $(pnpm build)"), run("find . -delete"), run("ls", "HTTP 401"), launch("other", "cargo build")]) {
+    expect(nativeCheck([blocker, ...entries], proof).passed).toBe(false);
+  }
+  expect(nativeCheck([entries[0], classifyToolReceipt("pty_execCommand", desktop, { exitCode: 0 })]).passed).toBe(false);
+});
+
+it("requires the actual unmasked desktop command even with toolchain setup", () => {
+  const run = (cmd: string, exitCode = 0) => classifyToolReceipt("pty_execCommand", cmd, { exitCode });
+  for (const cmd of [desktop, withToolchain, "source /tmp/env.sh && " + desktop,
+    'PATH="$HOME/.cargo/bin:$PATH" ' + desktop, "zsh -lic '" + withToolchain + "'"]) {
+    expect(nativeCheck([run(cmd)]).passed, cmd).toBe(true);
+    expect(nativeCheck([run(cmd, 1), run("node -v")]).passed, cmd).toBe(false);
+  }
+  for (const cmd of ["pnpm --version", "echo " + desktop, "pnpm dev", desktop + " --help",
+    "bash -nc '" + desktop + "'", "PATH=$(pwd) " + desktop, "true && " + desktop, withToolchain + "; true",
+    desktop + " || true", desktop + " | tee log", desktop + " &"]) {
+    expect(nativeCheck([run(cmd)]).passed, cmd).toBe(false);
+  }
+});
+
+it("accepts a live desktop process only for the current verified launch, never as a settled check", async () => {
+  const proof: NativeLaunchCheck = { command: desktop };
+  const entries = [launch(job.id, withToolchain)];
+  const running = { ...job, command: withToolchain, status: "running", exitCode: null, nativeLaunchReady: true };
+  expect(nativeCheck(entries, proof).reason).toBe(operationProblems.pending);
+  expect(await reconcileTerminalJobs("mine", entries, () => running, undefined, 0, proof)).toBe(0);
+  expect(nativeCheck(entries, proof)).toEqual({ passed: true, evidence: "operation" });
+  expect(entries[0].status).toBe("pending");
+  expect(check(entries).passed).toBe(false);
+  expect(nativeCheck(entries, proof, "[VERIFY_FAILED]").passed).toBe(false);
+  expect(nativeCheck(entries, proof, "").passed).toBe(false);
+  expect(nativeCheck([launch(job.id, withToolchain)], proof).passed).toBe(false);
+  expect(nativeCheck([...entries, launch("other", withToolchain)], proof).passed).toBe(false);
+  expect(JSON.stringify(entries)).not.toMatch(/job-private|PRIVATE_LOG|CARGO_HOME|toolchain/u);
+  await reconcileTerminalJobs("mine", entries, () => ({ ...running, status: "killed", exitCode: -1 }), undefined, 0, proof);
+  expect(proof.ready).toBeUndefined();
+  expect(nativeCheck(entries, proof).passed).toBe(false);
+});
+
+it.each([{ taskId: "foreign" }, { id: "other" }, { command: desktop }, { nativeLaunchReady: false },
+  { status: "terminating" }, { exitCode: 1 }])("rejects unconfirmed native startup %j", async change => {
+  const proof: NativeLaunchCheck = { command: desktop };
+  const entries = [launch(job.id, withToolchain)];
+  await reconcileTerminalJobs("mine", entries, () => ({ ...job, command: withToolchain,
+    status: "running", exitCode: null, nativeLaunchReady: true, ...change }), undefined, 0, proof);
+  expect(proof.ready).toBeUndefined();
+  expect(nativeCheck(entries, proof).passed).toBe(false);
 });

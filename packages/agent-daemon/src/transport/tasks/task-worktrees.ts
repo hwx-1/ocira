@@ -28,8 +28,10 @@ export class TaskWorktrees {
     const request = executionRequest(task, namedAgentOwner());
     const commits = request && request.commitSha ? [request.commitSha] :
       task.groupId ? daemonDb.groupDependencyCommits(task.id) : undefined;
+    const review = !!task.groupId && !task.untrustedEvent &&
+      daemonDb.getTaskRound(task.id, task.round)?.groupStepKind === "verify";
     const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id, checkForTask(task.id),
-      commits);
+      commits, review);
     daemonDb.attachTaskWorktree(task.id, worktree);
     if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
     if (task.workerId) initializeRunCandidate(task, worktree);
@@ -92,10 +94,10 @@ export class TaskWorktrees {
       related.push(task);
       byPath.set(key, related);
     }
-    const realRoot = real(root);
+    const roots = new Set([real(root), real(worktreeRootOf(repoRoot, undefined, true))]);
     const items = listWorktrees(repoRoot)
       .map((item) => ({ ...item, worktreePath: real(item.worktreePath) }))
-      .filter((item) => item.worktreePath.startsWith(realRoot + path.sep));
+      .filter((item) => roots.has(path.dirname(item.worktreePath)));
 
     const candidates = items.filter((item) => {
       const tasks = byPath.get(item.worktreePath);

@@ -428,3 +428,41 @@ it("commits non-strict worktree tasks when checks are environment-blocked and av
   expect(String(failReceipt.error)).toContain("退出码 1");
   expect(db.getWorker("worker_" + failId)?.paused).toBe(0);
 }, 45_000);
+
+it.each([true, false])("applies final-version Prettier checks to ordinary project delivery (rechecked=%s)", async recheck => {
+  const { reportChecks } = await import("../testing/report-checks.js");
+  const { beginAttempt, settleAttempt } = await import("../system/task-settlement.js");
+  const { reviewWorktree } = await import("../sandbox/worktree-transaction.js");
+  const id = "project-report-" + recheck;
+  const cwd = fs.mkdtempSync(path.join(root, id));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-q", "-b", "project");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@invalid");
+  fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ devDependencies: { prettier: "3" } }));
+  git("add", "--", "package.json");
+  git("commit", "-qm", "initial");
+  const baseRef = git("rev-parse", "HEAD");
+  db.createTask({ id, prompt: "写入排查报告并验证", workspacePath: cwd, isolation: "worktree",
+    worktreePath: cwd, branchName: "project", baseRef, worktreeState: "active" });
+  const attemptId = beginAttempt(id, 1);
+  const name = "investigation.md";
+  const fileBaseline = captureFiles(cwd, { inputs: ["package.json"], outputs: [name] }, true, () => "allowed");
+  fs.writeFileSync(path.join(cwd, name), "draft");
+  const checks = await reportChecks(cwd, name, recheck);
+  const checkedRevision = reviewWorktree({ repoRoot: cwd, worktreePath: cwd, branch: "project", baseRef });
+  const receipt = settleAttempt(db.getTask(id)!, { status: "completed", attemptId, commit: true, checkedRevision,
+    fileBaseline, checks, transcript: { content: "报告已核实" } });
+  const proof = JSON.parse((db.db.prepare("SELECT receipt_json FROM task_attempts WHERE id=?")
+    .get(attemptId) as { receipt_json: string }).receipt_json);
+  expect(receipt?.status).toBe(recheck ? "completed" : "failed");
+  expect(proof.checks.filter((c: { superseded?: boolean }) => c.superseded)).toHaveLength(recheck ? 2 : 0);
+  if (recheck) {
+    expect(proof.files.outcome).toBe("satisfied");
+    expect(git("diff", "--name-only", baseRef, "HEAD")).toBe(name);
+    expect(git("show", "HEAD:" + name)).toBe("verified report");
+  } else {
+    expect(git("rev-parse", "HEAD")).toBe(baseRef);
+    expect(fs.readFileSync(path.join(cwd, name), "utf8")).toBe("verified report\n");
+  }
+}, 15_000);

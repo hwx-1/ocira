@@ -1,5 +1,6 @@
 import { parseGroupReview, type GroupReviewDirective } from "@myagent/protocol-sdk";
 import { legacyDirective } from "./legacy-review.js";
+import type { DeliveryDiagnostic, StepFailureRecord } from "../system/delivery-diagnostic.js";
 import type { GroupPlan, GroupStepKind, PlannedWork, PlanEvent, ReviewRecord } from "./state.js";
 
 export interface ReviewedStep {
@@ -44,6 +45,31 @@ export function readReviewRecord(response: string, round: number, messageId: num
   return { round, messageId, verdict, body, directive };
 }
 
+/** A second, read-only look at the very same evidence. Never turn prose into
+ * permission to pass or dispatch, and never let a format repair lift a block. */
+export function reviewCorrection(response: string, rows: readonly ReviewedStep[]) {
+  const parsed = parseGroupReview(response);
+  if (parsed?.verdict === "PASS" || (parsed?.verdict === "BLOCKED" &&
+      (!parsed.directive || validReferences(parsed.directive, rows)))) return;
+  const issue = !response.trim() ? "empty" : parsed?.verdict === "BLOCKED" ? "references"
+    : parsed?.verdict === "RETRY" ? "retry" : "format";
+  const blockedOnly = issue === "references" || issue === "retry" ||
+    /\b(?:BLOCKED|RETRY)\b|未通过|不通过|不可通过|不能通过|未完成|尚未|未验证|受阻|不能给出|无法确认|not (?:pass|verified)|failed/iu.test(response);
+  const ids = (kind: GroupStepKind) => rows.filter(row => row.planKind === kind && row.assigneeBotId).map(row => row.id);
+  const editors = ids("edit"), verifiers = ids("verify");
+  const prompt = [
+    "只读补验。上次未取得可核验的最终指令。重新核对本轮原始要求、回执与验收标准。不要调用工具，不要派工。",
+    "用一句话说明结论，最后单独一行写唯一的验收指令。不要用标题、引用、代码块、加粗或中文冒号。不可使用 RETRY。",
+    blockedOnly ? "保留上次未解决的阻塞，只允许 BLOCKED 指令。" : "仅当证据完整且全部满足时，最后一行写 REVIEW: PASS。",
+    "缺少证据或有未通过项时用 REVIEW: BLOCKED 并按原格式补齐单行 JSON。只使用下列有效步骤 id。",
+    JSON.stringify({ editStepId: editors, verifyStepId: verifiers.length ? verifiers : editors }),
+    '无法确定原责任步骤且需要重新分工时，最后一行写 REVIEW: BLOCKED {"action":"plan"}。'
+  ].join("\n");
+  return { issue, blockedOnly, prompt };
+}
+
+export type ReviewCorrection = NonNullable<ReturnType<typeof reviewCorrection>>;
+
 /** Group findings by actual owner. Every verifier runs against the same set of repaired branches. */
 export function revisionWork(plan: GroupPlan, rows: readonly ReviewedStep[], verifyOnly = false): PlannedWork[] {
   const review = plan.lastReview;
@@ -81,6 +107,27 @@ type ReviewResult = {
   event: Extract<PlanEvent, { type: "accept" | "retry" | "block" | "pause" }>;
   notice: string;
 };
+
+/** The diagnostic category alone is too coarse. In particular, an exit code
+ * and a later timeout are both execution_error. Count the contiguous suffix
+ * supported by the recorded diagnostics, never every attempt on this step. */
+export function consecutiveFailures(
+  history: readonly Pick<StepFailureRecord, "cause" | "summary" | "governorStopReason">[],
+  diagnostic?: DeliveryDiagnostic, error?: string | null
+) {
+  const summary = (diagnostic?.summary ?? error)?.trim();
+  const stop = diagnostic?.execution?.governorStopReason;
+  let count = 1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const previous = history[i]!;
+    if (previous.cause !== diagnostic?.cause) break;
+    if (stop || previous.governorStopReason) {
+      if (stop !== previous.governorStopReason) break;
+    } else if (!summary || summary !== previous.summary?.trim()) break;
+    count++;
+  }
+  return count;
+}
 
 export interface FailedReviewStep {
   id: string;

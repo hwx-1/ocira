@@ -86,15 +86,22 @@ export class DagScheduler {
         active.delegation = swarm;
         return () => { if (active.delegation === swarm) delete active.delegation; };
       },
+      getRestoredDraft: (taskId, signal) => {
+        const entry = this.tasks.state.activeTasks.get(taskId);
+        if (entry && entry.controller.signal === signal && !signal.aborted) return entry.restoredDraft;
+      },
       getRunContract: (taskId) => {
         const task = daemonDb.getTask(taskId);
         if (task?.workerId) return executionContract(task);
       },
-      inspectTerminalJob: (taskId, id, signal) => {
+      inspectTerminalJob: (taskId, id, signal, inspectLaunch) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
         const row = daemonDb.getJob(id);
         if (row?.taskId !== taskId) return;
+        if (inspectLaunch && row.status === "running" && this.host.jobManager.nativeLaunchReady(row)) {
+          return { ...row, nativeLaunchReady: true };
+        }
         if (row.status === "running" || row.status === "terminating") return row;
         try {
           const result = this.host.jobManager.status(taskId, id);

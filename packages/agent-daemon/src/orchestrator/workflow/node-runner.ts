@@ -4,8 +4,10 @@ import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import { ModelConnectionError } from "../../model-pool/model-retry.js";
 import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import { assessNodeOutput, describeNodeOutputProblem } from "../output-guards.js";
-import { assessVerification, extractVerificationMarker, type ToolLedgerEntry } from "../dependency-handoff.js";
-import { describeTerminalIssue, latestTerminals, operationProblems, requestedCommandSettled, sessionVersionResult } from "../operation-evidence.js";
+import { assessVerification, classifyToolReceipt, extractVerificationMarker, type ToolLedgerEntry } from "../dependency-handoff.js";
+import { nodeReporter } from "../agent/node-reporter.js";
+import { randomUUID } from "node:crypto";
+import { describeTerminalIssue, latestTerminals, nativeLaunchCommand, operationProblems, requestedCommandSettled, sessionVersionResult } from "../operation-evidence.js";
 import { sessionProbeStep, singleTerminalCommand } from "../../intent/terminal-request.js";
 import { buildNodeContext } from "./node-context.js";
 import { executeAgentLoop } from "../agent/execution.js";
@@ -19,8 +21,8 @@ import { resolveDependency } from "./dependencies.js";
 import { captureInterviewQuestion } from "./questions.js";
 import { prepareNodeTools } from "./node-tools.js";
 import { confirmedAuthReport, requestLocalSetup, requestWriteSetup } from "./outcome-report.js";
-import { supplementTools, verificationSupplement, type Supplement } from "./verification-recovery.js";
-import { reconcileTerminalJobs } from "./terminal-jobs.js";
+import { measuredNodeVersion, observedSessionSetup, pendingNvmSetup, supplementTools, verificationSupplement, type Supplement } from "./verification-recovery.js";
+import { reconcileTerminalJobs, type NativeLaunchCheck } from "./terminal-jobs.js";
 
 export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkflow,
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
@@ -72,8 +74,9 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     const target = [node.title, node.instruction].join("\n");
     // The surrounding group request can describe edits and build steps
     // assigned to other members. Evaluate only this setup's terminal proof.
-    const environment = run.coordinatedStep && nodeMap.size === 1 && node.verificationKind === "operation" ?
-      run.roundRecord?.groupEnvironment : undefined;
+    const environment = node.environmentSetup;
+    const nativeCommand = environment?.command && nativeLaunchCommand(environment.command);
+    const launch: NativeLaunchCheck | undefined = nativeCommand ? { command: nativeCommand } : undefined;
     const criteria = environment ? "核验运行环境" : node.nodeProbe ?? (node.verificationKind === "operation" && !run.generated && nodeMap.size === 1
       ? run.roundRecord?.rawPrompt ?? node.instruction : sessionProbeStep(target) ? target : node.instruction);
     const requestedCommand = node.requestedCommand ?? (node.verificationKind === "operation" && singleTerminalCommand(criteria));
@@ -149,10 +152,11 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     };
     const reconcile = async () => {
       if (!node.isVerificationStep || node.requestedUserInput || !host.hooks.inspectTerminalJob) return;
-      const count = await reconcileTerminalJobs(taskId, node.toolLedger ?? [], host.hooks.inspectTerminalJob, abortSignal, 15_000);
-      if (count) {
+      const count = await reconcileTerminalJobs(taskId, node.toolLedger ?? [], host.hooks.inspectTerminalJob, abortSignal, 15_000, launch);
+      if (count || launch?.ready) {
         (node.recoveryActions ??= []).push("background");
-        emitNodeStatus(host, taskId, node, "已核对 " + count + " 个后台任务的最终退出状态。\n");
+        if (count) emitNodeStatus(host, taskId, node, "已核对 " + count + " 个后台任务的最终退出状态。\n");
+        if (launch?.ready) emitNodeStatus(host, taskId, node, "已核对本轮启动日志及原生应用子进程，开发服务仍在运行。\n");
       }
     };
     const availability = (run.resumed?.recheckWrite || node.deliveryOnly) && node.canEditFiles
@@ -187,6 +191,24 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     }
 
     captureInterviewQuestion(node, continuedBody + finalText);
+    // Some models quote the tool's retry instruction and then stop. Only a
+    // confirmed shell lookup miss can leave this reservation open. Re-enter
+    // the same tool, policy, sandbox and approval path with its own receipt.
+    if (finishReason === "stop" && catalog.pendingShellRetry() && node.sessionCheckId) {
+      await control?.boundary(abortSignal);
+      throwIfAborted(abortSignal);
+      const retry = catalog.pendingShellRetry();
+      const terminal = controls.getHostTools().pty_execCommand;
+      if (retry && terminal?.execute && pendingNvmSetup(node, nodeMap, !!run.edits?.hasChanges)) {
+        const toolCallId = randomUUID();
+        const args = { ...retry, reason: "非交互终端未找到 nvm，加载同一 shell 后重试原设置一次" };
+        const reporter = nodeReporter({ taskId, node, expert, broadcast: host.hooks.broadcast });
+        reporter.call?.("pty_execCommand", args, toolCallId);
+        const result = await terminal.execute(args, { toolCallId, messages: [], abortSignal });
+        reporter.result?.(toolCallId, classifyToolReceipt("pty_execCommand", retry.command, result));
+        throwIfAborted(abortSignal);
+      }
+    }
     const marker = extractVerificationMarker(finalText);
     const lastTerminal = latestTerminals(node.toolLedger).at(-1);
     if (node.inspectOnly && !node.requestedUserInput && (marker !== "VERIFY_PASSED" ||
@@ -225,7 +247,33 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       }
       const verification = { upstreamChecks, kind: node.verificationKind ?? "code" as const,
         requestedCommand: node.requestedCommand ?? environment?.command };
-      let verdict = assessVerification(finalText, criteria, node.toolLedger ?? [], verification);
+      const assess = (): ReturnType<typeof assessVerification> => {
+        const result = assessVerification(finalText, criteria, node.toolLedger ?? [], { ...verification, nativeReady: launch?.ready });
+        if (launch && result.reason === operationProblems.pending) {
+          result.reason = "后台命令尚未结束，未确认本轮原生应用已启动。请查看本轮作业的启动日志和应用子进程，避免重复启动。验收后只关闭自己启动的实例";
+        }
+        const edited = !!run.edits?.hasChanges;
+        const version = !result.passed && measuredNodeVersion(node,
+          run.resumed?.originalRequest ?? run.roundRecord?.rawPrompt ?? run.userPrompt, edited);
+        if (version) {
+          (node.recoveryActions ??= []).push("verification");
+          continuedBody = "";
+          fullOutput = finalText = "新会话中实测 Node.js 版本为 " + version + "。";
+          emitNodeStatus(host, taskId, node, finalText + "\n");
+          return { passed: true, evidence: "operation" };
+        }
+        if (!observedSessionSetup(node, nodeMap, edited)) return result;
+        if (!result.passed) {
+          (node.recoveryActions ??= []).push("verification");
+          emitNodeStatus(host, taskId, node, "设置命令已返回退出码 0。继续在新会话中核对实际版本，不重复设置。\n");
+        }
+        // Do not pass a premature success or failure about the exact version
+        // to the independent probe. Its own receipt still gates this workflow.
+        continuedBody = "";
+        fullOutput = finalText = "指定设置命令执行完毕，退出码 0。新会话的实际版本尚待独立核验。";
+        return { passed: true, evidence: "operation" };
+      };
+      let verdict = assess();
       const supplement = verificationSupplement(node, criteria, verdict, marker, controls.available, !!run.edits?.hasChanges);
       if (supplement) {
         (node.recoveryActions ??= []).push("verification");
@@ -247,7 +295,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           node.executionStop = retryResult.executionStop ?? node.executionStop;
           node.executionTelemetry = retryResult.executionTelemetry ?? node.executionTelemetry;
           if (canPauseForSetup && node.verificationKind === "operation") requestLocalSetup(node);
-          verdict = assessVerification(finalText, criteria, node.toolLedger ?? [], verification);
+          verdict = assess();
         }
       }
       if (!verdict.passed && !node.requestedUserInput) {

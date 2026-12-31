@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { TaskCheckReason, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { isReadOnlyTool } from "./agent/receipts.js";
 import { classifyToolReceipt, validationRunner } from "./dependency-handoff.js";
+import { localCheck } from "./local-check.js";
 import { snapshotWorkspace, type SnapshotFailureCode, type SnapshotOptions } from "./workspace-evidence.js";
 
 export interface JobStatusProbe {
@@ -16,6 +17,8 @@ export interface WorkspaceChecksOptions {
 
 interface TrackedCheck {
   receipt: TaskCheckReceipt;
+  local?: ReturnType<typeof localCheck>;
+  started: number;
   seq: number;
   startedAtMutationSeq: number;
   baselineFailure?: SnapshotFailureCode;
@@ -111,13 +114,15 @@ export class WorkspaceChecks {
     const normalized = name.replaceAll("_", ".");
     const command = normalized === "pty.execCommand" && typeof args?.command === "string" ? args.command.trim() : undefined;
     const runner = validationRunner(command);
-    const mutates = !isNonMutatingTool(normalized, !!runner);
+    const local = command && runner ? localCheck(this.roots[0], command, args) : undefined;
+    const mutates = !!local?.rewrites || !isNonMutatingTool(normalized, !!runner);
     if (mutates) this.mutationSeq++;
 
     let tracked = (normalized === "job.status" || normalized === "job.output") && typeof args?.jobId === "string"
       ? this.jobs.get(args.jobId) : undefined;
     if (command && runner) {
-      const key = createHash("sha256").update(command).digest("hex");
+      const scope = [args.cwd, args.workdir, args.env, args.shell];
+      const key = createHash("sha256").update(scope.some(Boolean) ? JSON.stringify([command, ...scope]) : command).digest("hex");
       const previous = this.latest.get(key);
       if (previous?.receipt.jobId) this.jobs.delete(previous.receipt.jobId);
       const receipt: TaskCheckReceipt = {
@@ -126,7 +131,10 @@ export class WorkspaceChecks {
         status: "pending",
         reason: "still_running"
       };
-      tracked = { receipt, seq: ++this.checkSeq, startedAtMutationSeq: this.mutationSeq };
+      const started = ++this.checkSeq;
+      tracked = { receipt, seq: started, started, local,
+        startedAtMutationSeq: this.mutationSeq };
+      if (tracked.local) receipt.checkLabel = tracked.local.label;
       this.latest.set(key, tracked);
       const baseline = await snapshotWorkspace(this.roots, this.signal, this.options?.snapshotOptions);
       if (baseline.ok) receipt.digest = baseline.digest;
@@ -194,6 +202,8 @@ export class WorkspaceChecks {
       entry.reason = "execution_error";
       tracked.seq = ++this.checkSeq;
       throw err;
+    } finally {
+      if (mutates) this.mutationSeq++;
     }
   }
 
@@ -210,6 +220,8 @@ export class WorkspaceChecks {
       }
     }
     const current = await snapshotWorkspace(this.roots, this.signal, this.options?.snapshotOptions);
+    // A no-op write remains in the tool log but cannot serve as the required
+    // verification for a restored draft. Keep changed, failed and pending runs.
     const resolved = [...this.latest.values()].map(tracked => {
       const entry = tracked.receipt;
       if (entry.status !== "passed") return { tracked, receipt: { ...entry } };
@@ -225,19 +237,32 @@ export class WorkspaceChecks {
       }
       const reason = snapshotFailureReason(!current.ok ? current.reasonCode : tracked.baselineFailure);
       return { tracked, receipt: { ...entry, status: "blocked" as const, reason, unhashedPass: true } };
-    });
+    }).filter(({ tracked, receipt }) => !tracked.local?.formatOnly || receipt.status !== "passed");
 
     // An exploratory/environment-blocked command (e.g. exit 127 command_not_found, timeout, rejected)
     // that was followed by a passing check on the final workspace state is superseded.
     let latestPassedSeq = -1;
+    const confirmed = new Map<string, number>();
     for (const { tracked, receipt } of resolved) {
+      if (tracked.local && !tracked.local.rewrites && receipt.status === "passed" && receipt.digest && receipt.exitCode === 0) {
+        for (const key of tracked.local.keys) {
+          confirmed.set(key, Math.max(confirmed.get(key) ?? -1, tracked.started));
+        }
+      }
       if (receipt.status === "passed" || (receipt.status === "blocked" && receipt.unhashedPass)) {
         latestPassedSeq = Math.max(latestPassedSeq, tracked.seq);
       }
     }
     return resolved.map(({ tracked, receipt }) => {
+      if (tracked.local && tracked.local.keys.every(key => (confirmed.get(key) ?? -1) > tracked.seq) &&
+          (receipt.status === "stale" || !tracked.local.rewrites &&
+            (receipt.status === "failed" || receipt.status === "blocked" && receipt.reason === "timeout"))) {
+        return { ...receipt, superseded: true };
+      }
       if (
         receipt.status === "blocked" &&
+        !tracked.local?.rewrites &&
+        !(tracked.local && receipt.reason === "timeout") &&
         !receipt.unhashedPass &&
         tracked.seq < latestPassedSeq &&
         receipt.reason &&

@@ -22,7 +22,7 @@ export const BOT_CHAT_SYSTEM_PROMPT = [
   '- 追加长期记忆：{"type":"append_memory","title":"写入 MEMORY.md","entry":"一条简洁可复用的经验，禁止包含密钥"}',
   '- 保存主题记忆：{"type":"save_topic_memory","title":"保存主题记忆","topic":"english-or-cn-slug","content":"# 标题\\n..."}',
   '- 启用/暂停已有自动化：{"type":"enable_automation","title":"启用定时巡检","automationId":"auto_xxx","enabled":true}',
-  '- 新建自动化：{"type":"create_automation","title":"新建定时任务","name":"任务名","prompt":"执行指令","triggerType":"schedule","schedule":"0 9 * * 1-5","isolation":"worktree","enabled":true}',
+  '- 新建自动化：{"type":"create_automation","title":"新建定时任务","name":"任务名","prompt":"执行指令","triggerType":"schedule","schedule":"0 9 * * 1-5","isolation":"local","enabled":true}',
   "注意：普通闲聊或尚未确认需求前不要主动输出提案卡片；提案必须严格是合法 JSON。"
 ].join("\n");
 
@@ -34,7 +34,7 @@ export const GROUP_CHAT_SYSTEM_PROMPT = [
   "- 本群聊已支持「对话完成后自动派活（含多成员并行派活）」：禁止要求用户手动切到「派活」模式或重新 @ 你派发任务。",
   "- 当提出 2～4 个具体备选方案需要用户拍板时，请在自然语言说明末尾附上一个 ```options JSON 块（用 A/B/C/D 编号），前端会自动渲染为可点击的 A/B/C/D 选项卡片，用户点选后直接派活开工：",
   '  ```options\n  {"question":"请选择要执行的方案","options":[{"key":"A","title":"方案标题","summary":"一句话说明收益与范围","recommended":true,"bots":["成员名称"],"instruction":"选定该方案后的具体执行步骤"}]}\n  ```',
-  "- 当讨论达成唯一可执行结论，或用户明确要求开工/按方案落地时，请在自然语言总结末尾附上一个 ```dispatch JSON 块（数组，支持给 1 位或多位空闲成员各自派发独立并行任务），系统会在你回复结束后自动启动对应成员的独立 worktree 开工；若仍在头脑风暴、有待用户拍板的疑问或明确暂不执行，则不要输出 dispatch 块：",
+  "- 当讨论达成唯一可执行结论，或用户明确要求开工/按方案落地时，请在自然语言总结末尾附上一个 ```dispatch JSON 块（数组，支持给 1 位或多位空闲成员各自派发独立并行任务），系统会在你回复结束后自动启动对应成员按当前群聊的工作区模式开工；若仍在头脑风暴、有待用户拍板的疑问或明确暂不执行，则不要输出 dispatch 块：",
   '  ```dispatch\n  [{"bot":"成员名称","goal":"简明任务目标","work":"具体改造内容与关键文件","deliverables":"代码与测试产物","acceptanceCriteria":"需要通过的检查或单测"}]\n  ```',
   "- 也可使用「结论：/ 任务目标：/ 具体工作：/ 交付物：/ 验收要求：/ 建议执行机器人：」写出可执行结论；不要伪造其他成员的发言，只以你自己的身份回复。"
 ].join("\n");

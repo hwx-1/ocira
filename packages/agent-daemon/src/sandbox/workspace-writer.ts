@@ -30,10 +30,12 @@ export interface WorkspaceAuthority {
   access: () => FileAccess;
   preflightFailure: (root: string, target: string, reason: "write_failed" | "read_only") => void;
   isGitIgnored?: (root: string, policyPath: string) => boolean;
+  /** 文件真实落盘且校验完成后触发，供宿主持久化/实时向客户端广播 fs.changed */
+  onWritten?: (info: { fullPath: string; rootPath: string; relativePath: string; created: boolean }) => void;
 }
 
 type Change =
-  | { kind: "file"; content: string }
+  | { kind: "file"; content: string; expectedBefore?: string | null }
   | { kind: "edit"; apply: (text: string) => { ok: true; nextContent: string; replacements: number } | { ok: false; error: string } }
   | { kind: "asset"; content: Buffer; mime: string };
 
@@ -77,6 +79,7 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
   const approve = typeof authority === "function" ? authority : authority.approve;
   const preflightFailure = typeof authority === "function" ? undefined : authority.preflightFailure;
   const isGitIgnored = typeof authority === "function" ? undefined : authority.isGitIgnored;
+  const onWritten = typeof authority === "function" ? undefined : authority.onWritten;
   const cancelled = () => ({ status: "cancelled" as const, message: "任务已取消，写入未执行" });
   function readOnly(root: string, target: string, message: string) {
     preflightFailure?.(root, target, "read_only");
@@ -97,6 +100,9 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
     catch { return invalid(target, "无法读取目标文件或目标路径已变化，请核对后再试。"); }
     if (plan.error !== undefined) return invalid(target, plan.error);
     const { before, oldText, newText, content, title, details } = plan;
+    if (change.kind === "file" && change.expectedBefore !== undefined && before !== change.expectedBefore) {
+      return { status: "conflict" as const, message: "目标文件已变化，未覆盖已有内容。" };
+    }
     const policyPath = path.relative(root.path, fullPath);
     const decision = await approve({
       taskId, riskLevel: "medium", actionType: "fs.writeFile",
@@ -159,6 +165,11 @@ export function workspaceWriter(taskId: string, authority: ApprovalRequester | W
         } finally { fs.closeSync(fd); }
         const after = fingerprint(root.path, policyPath);
         if (!after || after !== contentVersion(final) || (decision.onApplied && !decision.onApplied(after))) return uncertain();
+        try {
+          onWritten?.({ fullPath, rootPath: root.path, relativePath: policyPath.replaceAll("\\", "/"), created: current === null });
+        } catch {
+          /* 广播通知异常不影响已落盘结果 */
+        }
         const gitIgnored = isGitIgnored?.(root.path, policyPath.replaceAll("\\", "/")) === true;
         return {
           status: "applied" as const,

@@ -16,6 +16,7 @@ import type { WorkflowServices } from "./services.js";
 import { describeRoots, GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
 import { freshSessionCondition, operationVerification, singleTerminalCommand, standaloneNodeProbe } from "../../intent/terminal-request.js";
 import { isValidationCommand } from "../dependency-handoff.js";
+import { sessionVersionTarget } from "../operation-evidence.js";
 
 export async function planDag(
   host: { services: WorkflowServices; hooks: DagEngineHooks },
@@ -102,12 +103,18 @@ export async function planDag(
       !!terminalAllowed && standaloneNodeProbe(rawPrompt);
     const condition = command && operation && freshSessionCondition(rawPrompt);
     if (condition) {
+      const session = /非交互|non[- ]?interactive/iu.test(condition) ? "非交互登录" : "交互";
+      const target = sessionVersionTarget(condition);
       return { goalSummary: title, nodes: [
         { id: "step_1", title: "执行请求的设置", expertId, instruction: "执行 " + command,
           dependsOn: [], isVerificationStep: true, verificationKind: "operation" },
         { id: "step_2", title: "核对新会话中的实际结果", expertId, dependsOn: ["step_1"],
-          instruction: "在新会话中只读核验以下预期，用当前默认 shell 新开交互会话直接查询实际值。只需核验一次，不重复设置或追加无关检查。" +
-            (/^nvm alias default\s/u.test(command) ? "验证 Node 默认版本，直接查询 node -v。" : "") + condition,
+          instruction: "在新会话中只读核验以下预期，用当前默认 shell 新开" + session + "会话直接查询实际值。只需核验一次，不重复设置或追加无关检查。" +
+            (/^nvm alias default\s/u.test(command) || target && /\bnode(?:\.js)?\b/iu.test(condition)
+              ? "验证 Node 默认版本，直接查询 node -v。"
+              : target && /^\.\/[\w./-]+$/u.test(command)
+                ? "先用 fs_readFile 读取已执行的脚本 " + command + "，仅用它识别被设置的目标程序。核对该程序的版本，不查询 shell 自身的版本或环境变量。若目标仍不明确，请向用户询问，不猜测。"
+                : "") + condition,
           isVerificationStep: true, verificationKind: "operation" }
       ] };
     }

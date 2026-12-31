@@ -91,7 +91,7 @@ export const DEFAULT_PREFS: DesktopPrefs = {
   sidebarTranslucent: false,
   pointerCursors: true,
   nickname: "",
-  defaultIsolation: "worktree",
+  defaultIsolation: "local",
   autoCheckUpdate: true,
   cloudRelayUrl: "https://relay.hwxzi.top",
   language: "system",

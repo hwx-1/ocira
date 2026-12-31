@@ -17,6 +17,7 @@ interface Props {
   followUp: boolean;
   canResumeWithFullAccess?: boolean;
   onChange: (mode: SandboxMode) => void;
+  onPolicyChange?: (policy: ApprovalPolicy) => void;
   onOpenApprovalSettings: () => void;
 }
 
@@ -25,7 +26,7 @@ export type ConversationPermissions = (
 ) => Omit<Props, "roots" | "followUp">;
 
 /** Display settings separately from task scope; presets never grant additional project roots. */
-export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, conversation, canResumeWithFullAccess, onChange, onOpenApprovalSettings }: Props) {
+export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, conversation, canResumeWithFullAccess, onChange, onPolicyChange, onOpenApprovalSettings }: Props) {
   const { t, lang } = useI18n();
   const grant = useConversationApproval(ready ? conversation : undefined);
   const always = lang === "en" ? "Always allow" : "始终允许";
@@ -108,6 +109,37 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
               </button>
             ))}
           </div>
+          {mode === "workspace-write" && onPolicyChange && (
+            <div className="mt-1.5 border-t border-line/60 px-2 pt-1.5 pb-0.5">
+              <div className="mb-1 text-[10.5px] text-fg-faint">
+                {lang === "en" ? "Workspace writes" : "工作区写入方式"}
+              </div>
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-subtle p-0.5" role="group" aria-label={lang === "en" ? "Workspace write approval" : "工作区写入方式"}>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={approval === "workspace-auto"}
+                  onClick={() => go(() => onPolicyChange("workspace-auto"))}
+                  className={`rounded-md px-2 py-1 text-[11px] transition-colors ${
+                    approval === "workspace-auto" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  {lang === "en" ? "Auto-apply" : "自动落盘"}
+                </button>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={approval === "by-risk"}
+                  onClick={() => go(() => onPolicyChange("by-risk"))}
+                  className={`rounded-md px-2 py-1 text-[11px] transition-colors ${
+                    approval === "by-risk" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  {lang === "en" ? "Ask per edit" : "写前审批"}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="mt-1.5 border-t border-line/60 pt-1.5">
             <div
               className="flex min-w-0 items-center gap-1.5 px-2 py-1 text-[11px] text-fg-muted"

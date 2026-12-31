@@ -132,7 +132,7 @@ export class ModelPoolGateway {
     return generateStructuredWithFallback(this.state, params);
   }
 
-  generateWithFallback(params: Parameters<typeof generateWithFallback>[1]) {
+  generateWithFallback(params: Parameters<typeof generateWithFallback>[1]): ReturnType<typeof generateWithFallback> {
     return generateWithFallback(this.state, params);
   }
 

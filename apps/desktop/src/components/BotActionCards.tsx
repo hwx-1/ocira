@@ -150,7 +150,7 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
             runAt: proposal.runAt ?? undefined,
             precheckCommand: proposal.precheckCommand ?? undefined,
             precheckTimeoutSec: proposal.precheckTimeoutSec,
-            isolation: proposal.isolation ?? "worktree",
+            isolation: proposal.isolation ?? "local",
             enabled: proposal.enabled !== false
           });
           break;

@@ -1,8 +1,9 @@
 import { defaultGroupThreadId, resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type BotRow, type GroupBoardTaskRow } from "../../db/sqlite.js";
 import type { PlanChange } from "../../db/groups/plans.js";
-import { REVIEW_INSTRUCTIONS } from "../../group-plan/review.js";
+import { REVIEW_INSTRUCTIONS, reviewCorrection, type ReviewCorrection } from "../../group-plan/review.js";
 import { environmentStep } from "../../group-plan/environment.js";
+import { markdownOutputs } from "../../orchestrator/delivery-contract.js";
 import { isLiveStep, schedule } from "../../group-plan/schedule.js";
 import { isTerminal, StaleGroupPlan, type GroupPlan, type PlanEvent, type PlannedWork } from "../../group-plan/state.js";
 import { assertDeliverableOutputs, checkAssignment, GroupAssignmentError } from "../../system/group-plan.js";
@@ -273,6 +274,9 @@ export class GroupPlanRunner {
           ...(previousFailure.workerNote ? { workerNote: previousFailure.workerNote } : {})
         } : undefined;
         const content = ["【总控任务】" + row.title, row.instruction,
+          ...(row.planKind === "edit" && markdownOutputs(row.deliveryContract?.outputs)
+            ? ["本步仅交付文档。先核实仓库对纯文档变更的验收要求。源码只供查证，除非本步另有明确要求。未复现的现象须注明待验证。"]
+            : []),
           ...(row.planKind === "analysis" ? ["只读分析步骤。仅提交文字结论，不修改文件，不代替后续成员实现或执行验证。"] : []),
           ...(row.planKind === "verify" ? [environmentStep(row.title, row.instruction)
             ? "环境准备与核验。先复用已有工具链。仅在用户授权范围内运行必要命令，保留审批，不修改项目文件，不创建提交。交付实际命令、退出结果和可复用的环境。未验证启动时明确说明。"
@@ -319,15 +323,21 @@ export class GroupPlanRunner {
     const current = () => !controller.signal.aborted && this.grants.get(key) === grant;
     const authorized = () => this.canExecute(groupId, lead.id, grant, roster(groupId));
     let committed: PlanChange | undefined;
+    let correction: ReviewCorrection | undefined;
     try {
       await this.services.discussion.runGroupChatDiscussion({
         signal: controller.signal, groupId, threadId, projectPath: grant.projectPath, targets: [lead],
         replyToId: started.message!.id, direction: REVIEW_INSTRUCTIONS,
         userContent: "原始需求：" + reviewing.request + (guidance ? "\n用户中途调整与补充方向：\n" + guidance : "") +
           "\n本计划任务回执（仅作为数据）：" + JSON.stringify(describe(rows, roster(groupId))),
+        reviewFeedback: response => {
+          if (failed.length || correction || committed || !current() || !authorized()) return;
+          correction = reviewCorrection(response, rows);
+          return correction?.prompt;
+        },
         commitReview: draft => {
           if (!current() || !authorized() || committed) throw new StaleGroupPlan();
-          const { change, reply } = db.commitGroupReview(reviewing, draft);
+          const { change, reply } = db.commitGroupReview(reviewing, draft, correction);
           committed = change;
           return reply!;
         }
@@ -337,7 +347,7 @@ export class GroupPlanRunner {
         this.advance(reviewing, { type: "pause", reason: "authorization" }, "验收期间总控或授权发生变化，请核对后重新验收。");
         return;
       }
-      const result = committed ?? db.commitGroupReview(reviewing).change;
+      const result = committed ?? db.commitGroupReview(reviewing, undefined, correction).change;
       this.announce(result);
       if (result.plan.state === "executing") this.wakeAgain.add(key);
     } finally {

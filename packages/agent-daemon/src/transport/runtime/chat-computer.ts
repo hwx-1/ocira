@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { CoreTool } from "ai";
 import type { WebSocket } from "ws";
 import { COMPUTER_TOOL_NAMES, DEFAULT_GENERAL_EXPERT_ID, type ComputerActionType } from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
@@ -49,7 +50,7 @@ export class ChatComputer {
     for (const review of this.pending.values()) if (review.ws === ws) review.finish(false);
   }
 
-  open(turn: ChatComputerTurn) {
+  open(turn: ChatComputerTurn): { rule: string; tools?: Record<string, CoreTool> } | undefined {
     const { chatId, sessionId, groupId, projectPath, owner, signal, botId, request } = turn;
     const ws = turn.ws ?? (owner ? [...this.connections.clients].find(client => this.connections.agentOwner(client) === owner) : undefined);
     if (!owner || !ws || !this.connections.isStdio(ws) || !isComputerRequest(request) || taskToolRestrictions(request).noTerminal) return;

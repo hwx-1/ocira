@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { commitWorktreeChanges, createWorktree, inspectWorktreeCommit, reviewWorktree } from "./git-worktree.js";
+import { commitWorktreeChanges, createWorktree, inspectWorktreeCommit, reviewWorktree, worktreeDiff } from "./git-worktree.js";
 import { checkDeliveryTree, findGitIgnoredPaths } from "./worktree-transaction.js";
 import { GroupAssignmentError, readGroupPlan } from "../system/group-plan.js";
 import type { BotRow } from "../db/sqlite.js";
@@ -69,6 +69,28 @@ it("resolves a nested project and the shared Git directory in one probe", () => 
   const linked = createWorktree(path.join(info.worktreePath, "sub"), "linked");
   expect(path.dirname(linked.worktreePath)).toBe(path.dirname(info.worktreePath));
   expect(linked.baseRef).toBe(head(info.worktreePath));
+}, 30_000);
+
+it("keeps Tauri verification out of Vite's denied Git metadata without moving other tasks", () => {
+  const native = path.join(root, "desktop project");
+  const app = path.join(native, "apps", "desktop");
+  fs.mkdirSync(path.join(app, "src-tauri"), { recursive: true });
+  fs.writeFileSync(path.join(app, "src-tauri", "tauri.conf.json"), "{}");
+  fs.writeFileSync(path.join(app, "vite.config.ts"), "export default {};");
+  git(native, "init", "-q");
+  git(native, "add", ".");
+  git(native, "commit", "-qm", "base");
+  const review = (id: string) => createWorktree(native, id, undefined, undefined, true);
+  const first = review("native-review");
+  const second = review("native-review-next");
+  expect(first.worktreePath.split(path.sep)).not.toContain(".git");
+  expect(path.dirname(first.worktreePath)).toBe(path.dirname(second.worktreePath));
+  expect(head(first.worktreePath)).toBe(head(native));
+  expect(createWorktree(native, "ordinary").worktreePath).toBe(path.join(native, ".git", "myagent-worktrees", "ordinary"));
+  settings.worktrees.root = path.join(root, "explicit-review");
+  try {
+    expect(review("explicit").worktreePath).toBe(path.join(settings.worktrees.root, "explicit"));
+  } finally { settings.worktrees.root = ""; }
 }, 30_000);
 
 it("preserves non-repo and unborn HEAD errors and honors the configured root", () => {
@@ -247,6 +269,34 @@ it("commits cleanly when ignored node_modules symlinks exist in the worktree (no
   expect(committed.commitSha).toMatch(/^[a-f0-9]{40}$/);
   const committedFiles = git(info.worktreePath, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split("\n");
   expect(committedFiles.sort()).toEqual(["src/extra.ts", "src/index.ts"]);
+}, 30_000);
+
+it("settles read-only work with directory-only ignore rules without concealing other files or links", () => {
+  const project = path.join(root, "directory rule");
+  for (const dir of ["node_modules", "apps/测试 app/node_modules"]) {
+    fs.mkdirSync(path.join(project, dir), { recursive: true });
+  }
+  fs.writeFileSync(path.join(project, ".gitignore"), "node_modules/\n");
+  fs.writeFileSync(path.join(project, "apps/测试 app/app.ts"), "initial\n");
+  git(project, "init", "-q");
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "base");
+  const info = createWorktree(project, "read-only-deps");
+  const wt = info.worktreePath;
+  expect(git(wt, "ls-files", "--others", "--exclude-standard")).toContain("node_modules");
+  expect(worktreeDiff(info)).toMatchObject({ hasChanges: false, changedFiles: 0, diff: "" });
+  expect(commitWorktreeChanges(info, "analysis", {
+    id: "read-only", prepare: (_, willCommit) => { expect(willCommit).toBe(false); return "analysis"; }
+  })).toMatchObject({ commitSha: info.baseRef, hasChanges: false, changedFiles: 0 });
+  fs.unlinkSync(path.join(wt, "node_modules"));
+  fs.symlinkSync(root, path.join(wt, "node_modules"), "dir");
+  expect(worktreeDiff(info)).toMatchObject({ hasChanges: true, changedFiles: 1 });
+  fs.unlinkSync(path.join(wt, "node_modules"));
+  fs.writeFileSync(path.join(wt, "node_modules"), "user data");
+  fs.writeFileSync(path.join(wt, "draft.md"), "draft");
+  fs.writeFileSync(path.join(wt, "apps/测试 app/app.ts"), "modified");
+  expect(worktreeDiff(info).changedFiles).toBe(3);
+  expect(head(wt)).toBe(info.baseRef);
 }, 30_000);
 
 it("excludes unignored node_modules directories without failing staging", () => {

@@ -54,7 +54,7 @@ export class BotRunsRpc {
       hasUntrustedEvent: request.hasUntrustedEvent === true,
       botRunId: request.runId,
       gitHubRunId: request.gitHubCheck ? request.runId : undefined,
-      isolation: groupId ? "worktree" : request.automation.isolation
+      isolation: groupId ? (daemonDb.getGroup(groupId)?.isolation ?? "local") : request.automation.isolation
     });
     try {
       if (groupId) {
@@ -95,6 +95,7 @@ export class BotRunsRpc {
       botId: z.string().min(1),
       sessionId: z.string().min(1).optional(),
       projectPath: z.string().trim().min(1).optional(),
+      isolation: z.enum(["local", "worktree"]).optional(),
       prompt: z.string().trim().max(20_000),
       attachmentIds: z.array(z.string().min(1).max(128)).max(4).optional(),
       skillIds: z.array(z.string().min(1)).max(12).optional()
@@ -111,7 +112,8 @@ export class BotRunsRpc {
     if (session?.projectPath && path.resolve(projectPath) !== session.projectPath) {
       throw new Error("该会话已绑定其他项目，请在目标项目中新建会话");
     }
-    if (!isGitRepo(projectPath)) throw new Error("Bot 任务使用独立工作树，请选择 Git 项目");
+    const isolation = input.isolation ?? "local";
+    if (isolation === "worktree" && !isGitRepo(projectPath)) throw new Error("工作树隔离需要选择 Git 项目，请切回直连本地目录或初始化 Git 仓库");
 
     const { effectivePrompt, skillPrompt, hasUntrustedEvent } = buildBotTaskPrompt(
       bot, projectPath, session?.id, input, this.services.skills.localSkillScanOptions({ workspacePath: projectPath, bot })
@@ -121,6 +123,7 @@ export class BotRunsRpc {
       autoWorkflow,
       botId: bot.id,
       projectPath,
+      isolation,
       prompt: input.prompt,
       effectivePrompt,
       skillPrompt,

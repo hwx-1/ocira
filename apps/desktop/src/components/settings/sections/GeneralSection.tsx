@@ -310,14 +310,48 @@ export function GeneralSection() {
                 onChange={(keepAwakeWhileRunning) => void write.run(() => daemon.update({ connection: { keepAwakeWhileRunning } }))}
               />
             </Row>
-            <Row label={t("general.defaultIsolation")}>
+            <Row label={t("general.defaultIsolation")} desc={t("general.defaultIsolationDesc")}>
               <Segmented
                 value={prefs.defaultIsolation}
                 options={[
-                  ["worktree", t("general.defaultIsolation.worktree")],
-                  ["local", t("general.defaultIsolation.local")]
+                  ["local", t("general.defaultIsolation.local")],
+                  ["worktree", t("general.defaultIsolation.worktree")]
                 ]}
                 onChange={(defaultIsolation) => updatePrefs({ defaultIsolation })}
+              />
+            </Row>
+            <Row label={t("general.artifactDelivery")} desc={t("general.artifactDeliveryDesc")}>
+              <Segmented
+                value={daemon.settings.artifacts.deliveryMode}
+                disabled={write.blocked}
+                options={[
+                  ["workspace", t("general.artifactDelivery.workspace")],
+                  ["session", t("general.artifactDelivery.session")]
+                ]}
+                onChange={(deliveryMode) => {
+                  if (deliveryMode !== daemon.settings.artifacts.deliveryMode) {
+                    void write.run(() => daemon.update({ artifacts: { deliveryMode } }));
+                  }
+                }}
+              />
+            </Row>
+            {daemon.settings.artifacts.deliveryMode === "workspace" && (
+              <Row label={t("general.artifactWorkspaceDir")} desc={t("general.artifactWorkspaceDirDesc")}>
+                <CommitInput
+                  label={t("general.artifactWorkspaceDir")}
+                  value={daemon.settings.artifacts.workspaceDir}
+                  disabled={write.blocked}
+                  placeholder="artifacts"
+                  onCommit={(workspaceDir) => write.run(() => daemon.update({ artifacts: { workspaceDir: workspaceDir.trim() } }))}
+                />
+              </Row>
+            )}
+            <Row label={t("general.artifactAutoReveal")} desc={t("general.artifactAutoRevealDesc")}>
+              <Switch
+                label={t("general.artifactAutoReveal")}
+                checked={daemon.settings.artifacts.autoReveal}
+                disabled={write.blocked}
+                onChange={(autoReveal) => void write.run(() => daemon.update({ artifacts: { autoReveal } }))}
               />
             </Row>
           </Card>

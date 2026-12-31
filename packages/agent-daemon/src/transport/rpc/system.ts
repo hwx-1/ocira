@@ -14,7 +14,7 @@ import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
 export class SystemRpc {
-  constructor(private readonly services: Pick<DaemonRuntime, "connections" | "tasks">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "connections" | "tasks" | "chat" | "discussion">) {}
 
   readonly routes: RpcRoutes = {
     "system.ping": ({ ws, reply }) => {
@@ -32,10 +32,23 @@ export class SystemRpc {
       // 设置页「构成 → 诊断」：版本、路径、当前档位与模型通道健康度（不含任何密钥）
       const settings = engineSettings.get();
       let reliability;
+      let updateBusy: boolean | undefined;
       if (stdio && !remote) {
         try { reliability = taskReliability(daemonDb.db); } catch { /* Older databases may lack receipt history. */ }
+        // A plan is still active between workers and during coordinator review.
+        // Terminal jobs can also outlive their original task.
+        try {
+          updateBusy = this.services.tasks.state.busy || this.services.chat.activeChats.size > 0 ||
+            this.services.discussion.busy || Boolean((daemonDb.db.prepare(
+              "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('running','queued')) " +
+              "OR EXISTS(SELECT 1 FROM group_plans WHERE state IN ('executing','reviewing')) " +
+              "OR EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','running','starting')) " +
+              "OR EXISTS(SELECT 1 FROM approvals WHERE status='pending') AS busy"
+            ).get() as { busy: number }).busy);
+        } catch { /* An unknown state must never be advertised as idle. */ }
       }
       reply({
+        ...(updateBusy !== undefined && { updateBusy }),
         ...(reliability && { reliability }),
         daemonVersion: DAEMON_VERSION,
         appVersion: APP_VERSION,

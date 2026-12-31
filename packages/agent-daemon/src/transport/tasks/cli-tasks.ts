@@ -43,7 +43,7 @@ export class CliTasks {
     return { command: [hit.binPath, ...args], agent: hit.kind };
   }
 
-  /** worker.start：拉起 cli 运行时 worker（独立 worktree + 真 PTY，首条指令走 argv 槽位） */
+  /** worker.start：拉起 cli 运行时 worker（默认直连原项目，显式选择 worktree 时隔离执行） */
   async startCliWorker(params: {
     spec: string;
     agent?: string;
@@ -57,6 +57,7 @@ export class CliTasks {
     runId?: string;
     runTaskId?: string;
     keepOpen?: boolean;
+    isolation?: "local" | "worktree";
   }): Promise<{ workerId: string; taskId: string; terminalId: string; agent: string; state: WorkerState }> {
     const spec = params.spec.trim();
     if (!spec) throw new Error("指令不能为空");
@@ -72,7 +73,8 @@ export class CliTasks {
 
     const workerId = `worker_${randomUUID().slice(0, 8)}`;
     const taskId = `task_${randomUUID().slice(0, 8)}`;
-    const worktree = createWorktree(projectPath, workerId);
+    const isolation = params.isolation ?? (params.groupId ? daemonDb.getGroup(params.groupId)?.isolation : undefined) ?? "local";
+    const worktree = isolation === "worktree" ? createWorktree(projectPath, workerId) : null;
     daemonDb.createWorker({
       id: workerId,
       agentKind: "cli",
@@ -83,19 +85,19 @@ export class CliTasks {
       taskId,
       runId: params.runId ?? null,
       runTaskId: params.runTaskId ?? null,
-      worktreePath: worktree.worktreePath,
-      branchName: worktree.branch,
-      baseRef: worktree.baseRef
+      worktreePath: worktree?.worktreePath ?? null,
+      branchName: worktree?.branch ?? null,
+      baseRef: worktree?.baseRef ?? null
     });
     daemonDb.createTask({
       id: taskId,
       prompt: spec,
       workspacePath: projectPath,
-      isolation: "worktree",
-      worktreePath: worktree.worktreePath,
-      branchName: worktree.branch,
-      baseRef: worktree.baseRef,
-      worktreeState: "active",
+      isolation,
+      worktreePath: worktree?.worktreePath,
+      branchName: worktree?.branch,
+      baseRef: worktree?.baseRef,
+      worktreeState: worktree ? "active" : undefined,
       groupId: params.groupId ?? undefined,
       groupThreadId: params.groupThreadId ?? undefined,
       botId: params.botId ?? undefined,
@@ -114,21 +116,23 @@ export class CliTasks {
 
     // 首条指令走 argv 槽位（`<cmd> [args] -- "<spec>"`），后续指令才走 bracketed paste 注入
     try {
-      this.host.cliRuntime.start({ workerId, cwd: worktree.worktreePath, command, spec });
+      this.host.cliRuntime.start({ workerId, cwd: worktree?.worktreePath ?? projectPath, command, spec });
     } catch (err) {
-      this.settleCliRound(workerId, instruction.id, 1, "failed", { detail: "外部 CLI 启动失败" });
+      this.settleCliRound(workerId, instruction.id, 1, "failed", { unverifiable: true, detail: "外部 CLI 启动失败" });
       this.tasks.workers.releaseWorker(workerId, "launch-failed");
       throw err;
     }
     daemonDb.setWorkerTerminal(workerId, `cli:${workerId}`);
     daemonDb.updateTaskStatus(taskId, "running");
-    this.host.broadcast({
-      type: "worktree.created",
-      taskId,
-      worktreePath: worktree.worktreePath,
-      branch: worktree.branch,
-      baseRef: worktree.baseRef
-    });
+    if (worktree) {
+      this.host.broadcast({
+        type: "worktree.created",
+        taskId,
+        worktreePath: worktree.worktreePath,
+        branch: worktree.branch,
+        baseRef: worktree.baseRef
+      });
+    }
     this.host.broadcast({ type: "task.started", taskId });
     this.host.emit({ type: "worker.created", worker: this.host.workerView(daemonDb.getWorker(workerId)!) });
     this.host.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
@@ -232,11 +236,13 @@ export class CliTasks {
     const bytes = session.outputBytes;
     const lastOutputAt = session.lastOutputAt;
     const approvalId = `cli_${randomUUID()}`;
-    let reviewed: WorktreeRevision;
-    try {
-      reviewed = reviewWorktree(this.tasks.worktrees.worktreeInfoOf(task));
-    } catch {
-      return fail("无法核对外部 CLI 的工作树，请检查任务分支");
+    let reviewed: WorktreeRevision | undefined;
+    if (task.isolation === "worktree") {
+      try {
+        reviewed = reviewWorktree(this.tasks.worktrees.worktreeInfoOf(task));
+      } catch {
+        return fail("无法核对外部 CLI 的工作树，请检查任务分支");
+      }
     }
     const changed = () => this.host.cliRuntime.info(workerId) !== session ||
       bytes !== session.outputBytes || lastOutputAt !== session.lastOutputAt;
@@ -248,8 +254,10 @@ export class CliTasks {
       try {
         const answer = await this.tasks.approvals.requestApproval({
           approvalId, taskId: task.id, actionType: "terminal.complete", riskLevel: "high",
-          summary: `外部 CLI 暂无输出，完成情况未知。请核对第 ${round} 轮终端、改动和检查结果。确认后将提交到任务分支 ${reviewed.branch}（文件树 ${reviewed.tree.slice(0, 12)}） 并继续下游任务，拒绝则保留草稿。`,
-          payload: { workerId, instructionId, round, ...reviewed }
+          summary: reviewed
+            ? `外部 CLI 暂无输出，完成情况未知。请核对第 ${round} 轮终端、改动和检查结果。确认后将提交到任务分支 ${reviewed.branch}（文件树 ${reviewed.tree.slice(0, 12)}） 并继续下游任务，拒绝则保留草稿。`
+            : `外部 CLI 暂无输出，完成情况未知。请核对第 ${round} 轮终端、本地项目改动和检查结果。确认后将结束本轮并继续下游任务，拒绝则保留当前状态。`,
+          payload: reviewed ? { workerId, instructionId, round, ...reviewed } : { workerId, instructionId, round }
         });
         if (!current()) return;
         if (Date.now() >= deadline) return fail("回合超时未确认完成，草稿已保留");

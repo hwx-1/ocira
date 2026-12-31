@@ -16,6 +16,7 @@ export interface ActiveTask {
   /** History/log-only turns have no project setup, tools or automatic commit. */
   contextOnly?: boolean;
   fileBaseline?: import("../../delivery/evidence.js").FileBaseline;
+  restoredDraft?: { before: import("../../orchestrator/workspace-evidence.js").Snapshot; needsRecheck: boolean; count: number };
   input?: TaskInput;
   remember?: { round: number; text: string; revision?: number };
   guidanceOwner?: string;
@@ -54,7 +55,7 @@ export class TaskState {
   readonly delegatedSignals = new WeakMap<AbortSignal, AbortSignal>();
   /** 全局任务并发上限；超出的任务排队等待槽位（随设置页「速度」动态调整） */
   readonly taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
-  readonly taskDocuments = new Map<string, ReturnType<typeof createDocumentOutput>>();
+  readonly taskDocuments: Map<string, ReturnType<typeof createDocumentOutput>> = new Map();
   readonly activeTasks = new Map<string, ActiveTask>();
   readonly resumingFollowUps = new Map<string, { cancelled: boolean }>();
 

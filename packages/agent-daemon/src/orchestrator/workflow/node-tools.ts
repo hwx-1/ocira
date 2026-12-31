@@ -16,14 +16,15 @@ import { userQuestionTool } from "./questions.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
 import type { WorkflowServices } from "./services.js";
 import type { PreparedWorkflow } from "./prepare.js";
-import { commandKey, independentVersionQuery, interactiveRetry, matchesRequestedCommand,
+import { commandKey, independentVersionQuery, interactiveRetry, matchesRequestedCommand, nativeLaunchCommand,
   nodeSessionMode, repeatsOperation, sessionVersionTarget } from "../operation-evidence.js";
 import { freshSessionCondition, singleTerminalCommand } from "../../intent/terminal-request.js";
 
 /** Reserve a single explicitly requested invocation before awaiting approval.
  * Parallel tool calls can otherwise dispatch the same operation twice before
  * the ledger sees its first result. Never manufacture or rewrite a command. */
-export function singleInvocation(terminal: CoreTool, command: string, onShellRetry?: () => void): CoreTool {
+export function singleInvocation(terminal: CoreTool, command: string, onShellRetry?: () => void,
+  onRetryAvailable?: (retry: { command: string; timeoutSec?: number }) => void): CoreTool {
   const execute = terminal.execute;
   if (!execute) return terminal;
   let dispatched = false;
@@ -48,9 +49,42 @@ export function singleInvocation(terminal: CoreTool, command: string, onShellRet
     if (fallback) {
       retry = fallback;
       dispatched = false;
+      if (!args.readOnly) onRetryAvailable?.({ command: retry, timeoutSec: args.timeoutSec });
       return { ...result, shellRetry: true, retryCommand: retry,
         hint: "目标程序尚未启动。下一次直接用 pty_execCommand 执行 retryCommand，一次性加载本机交互 shell 后运行同一命令。无需探测文件、另查 PATH 或询问用户。仍需正常审批。" };
     }
+    return result;
+  } };
+}
+
+/** Setup also needs probes and builds. Reserve only the launch itself, including
+ * the interval before approval and the first background receipt. */
+export function guardNativeLaunch(terminal: CoreTool, launch: string, failedJob: (jobId: string) => boolean): CoreTool {
+  const execute = terminal.execute;
+  if (!execute) return terminal;
+  let reserved = false;
+  let jobId: string | undefined;
+  return { ...terminal, async execute(args, options) {
+    if (typeof args.command !== "string") return execute(args, options);
+    if (nativeLaunchCommand(args.command) !== launch) {
+      // Redirection removes Cargo's Running line from the owned job. A final
+      // echo also masks the real exit code. Decline before either can happen.
+      if (/(?:^|[;&|\n'"])\s*(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:desktop:dev|tauri\s+dev)\b/u.test(args.command)) {
+        return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
+          output: "尚未启动。请用 background=true 单独运行 " + launch +
+            "，由宿主记录原始日志。可先 export 环境变量或 source 工具链脚本。请分开执行准备命令，不要附加重定向、管道、echo 或其他命令。" };
+      }
+      return execute(args, options);
+    }
+    if (reserved && !(jobId && failedJob(jobId))) {
+      return { status: "rejected", code: "ALREADY_DISPATCHED",
+        output: "已发起本轮启动命令。请用原作业的 job_status 和 job_output 核对启动状态，不要重复启动。" };
+    }
+    reserved = true;
+    jobId = undefined;
+    const result = await execute(args, options);
+    if (result?.status === "running" && typeof result.jobId === "string") jobId = result.jobId;
+    else if (result?.status !== "rejected" && result?.exitCode > 0) reserved = false;
     return result;
   } };
 }
@@ -125,7 +159,7 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
   const contract = host.hooks.getRunContract?.(taskId);
   const analysis = roundRecord?.groupStepKind === "analysis";
   const requestScope = roundRecord?.groupRequestId ? roundRecord.deliveryContract?.outputs ?? [] : undefined;
-  const terminalOnly = !!node.requestedCommand || !!node.nodeProbe;
+  const terminalOnly = !!node.requestedCommand || !!node.nodeProbe || !!node.sessionSetter || !!node.environmentSetup;
   const noDelegation = !!requestScope || terminalOnly || node.deliveryOnly || !policy.permits("agent_create");
   // A failed publisher is permanently retired. Never reclaim or replay its old board tasks.
   const canSwarmDelegate = Boolean(!noDelegation && !contract && !node.manualRetries && !node.writePaths && !node.clarification && swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
@@ -205,9 +239,9 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
         done.add(commandKey(prior.requestedCommand));
       }
     }
-    if (done.size || node.nodeProbe) {
+    if (done.size || node.nodeProbe || node.sessionSetter) {
       const original = run.resumed?.originalRequest ?? roundRecord?.rawPrompt ?? "";
-      const versionOnly = node.nodeProbe || node.verificationKind === "operation" && node.isVerificationStep &&
+      const versionOnly = node.nodeProbe || node.sessionSetter || node.verificationKind === "operation" && node.isVerificationStep &&
         singleTerminalCommand(original) && freshSessionCondition(original) && sessionVersionTarget(node.instruction);
       const criteria = node.nodeProbe ?? node.instruction;
       let dispatched = false;
@@ -217,29 +251,44 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
           return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
             output: "该操作已由先前步骤完成，本次未重复执行。请直接查询当前实际状态，仅做独立核验或汇总。" };
         }
-        if (versionOnly && (typeof args.command !== "string" || !independentVersionQuery(args.command, criteria))) {
+        if (versionOnly && (typeof args.command !== "string" || !independentVersionQuery(args.command, criteria, node.sessionSetter))) {
+          const mode = nodeSessionMode(criteria);
+          const suggestedNode = node.sessionSetter && typeof args.command === "string" && /\b(?:nvm|node)\b/iu.test(args.command);
           return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
-            output: nodeSessionMode(criteria)
-              ? "本次未执行。请在独立会话中执行带引号的完整命令，如 " +
-                (nodeSessionMode(criteria) === "login" ? "zsh -lc 'node -v'" : "zsh -lic 'node -v'") + "。不修改 PATH，不重复设置。"
-              : "本次未执行。只需用当前交互 shell 直接查询目标程序的版本（-v、--version、version 或 current）。禁止拼接 echo、重定向、额外初始化和修改 PATH。请单独调用，工具自动提供退出码。" };
+            output: mode || suggestedNode
+              ? "本次未执行。" + (mode ? "" : "若已核实脚本设置了 Node 默认版本，") +
+                "请在独立会话中执行带引号的完整命令，如 " +
+                (mode === "login" || /非交互|non[- ]?interactive/iu.test(criteria) ? "zsh -lc 'node -v'" : "zsh -lic 'node -v'") +
+                "。不执行 nvm use，不读取别名代替实测，不修改 PATH，不重复设置。"
+              : "本次未执行。只需在指定的新会话中直接查询目标程序的版本（-v、--version、version 或 current）。禁止拼接 echo、重定向、额外初始化和修改 PATH。请单独调用，工具自动提供退出码。" };
         }
-        if (node.nodeProbe && dispatched) return { status: "rejected", code: "ALREADY_DISPATCHED",
+        if ((node.nodeProbe || node.sessionSetter) && dispatched) return { status: "rejected", code: "ALREADY_DISPATCHED",
           output: "本轮已发起版本核验，请查看对应回执。" };
         dispatched = true;
         return execute(args, options);
       } };
     }
   }
+  let pendingShellRetry: { command: string; timeoutSec?: number } | undefined;
   if (terminalOnly) {
     // A dedicated shell invocation cannot double as a file edit, external
     // dispatch or document creation. Keep normal policy and approval checks.
     for (const name of Object.keys(allNodeTools)) {
+      if (node.environmentSetup && name === "group_readSource") continue;
       if (!isReadOnlyTool(name) && !/^(?:pty_execCommand|job_(?:status|output|kill))$/u.test(name)) delete allNodeTools[name];
     }
     const terminal = allNodeTools.pty_execCommand;
     if (terminal && node.requestedCommand) allNodeTools.pty_execCommand = singleInvocation(terminal, node.requestedCommand,
-      () => { (node.recoveryActions ??= []).push("environment"); });
+      () => { pendingShellRetry = undefined; (node.recoveryActions ??= []).push("environment"); },
+      retry => { pendingShellRetry = retry; });
+    const launch = node.environmentSetup?.command && nativeLaunchCommand(node.environmentSetup.command);
+    if (terminal && !node.requestedCommand && launch) {
+      allNodeTools.pty_execCommand = guardNativeLaunch(allNodeTools.pty_execCommand, launch, id => {
+        const row = host.hooks.inspectTerminalJob?.(taskId, id, abortSignal);
+        return !!row && row.id === id && row.taskId === taskId && row.status === "failed" &&
+          row.exitCode !== null && row.exitCode > 0 && nativeLaunchCommand(row.command) === launch;
+      });
+    }
   }
   const turnWeb = turn.analysis?.constraints.browser;
   const effectiveWeb = turnWeb && turnWeb.intent !== "none"
@@ -266,7 +315,7 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     policy, catalog: allNodeTools, signal: abortSignal,
     sandboxWritable: writable,
     nativeTools: Object.keys(allSystemTools).length === 0 && expertCanWrite,
-    writeScope: contract || node.clarification ? "disabled" : requestScope ? requestScope.length ? "scoped" : "disabled" : node.writePaths?.length ? "scoped"
+    writeScope: contract || node.clarification || node.environmentSetup ? "disabled" : requestScope ? requestScope.length ? "scoped" : "disabled" : node.writePaths?.length ? "scoped"
       : node.writePaths || !expertCanWrite ? "disabled" : "workspace",
     selection: ordinary && !node.deliveryOnly ? {
       userRequest: retrieval.query,
@@ -284,5 +333,6 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     ? Object.keys(controls.getStepTools())
     : [...resolvedTools.toolNames, ...Object.keys(handoffTools), ...Object.keys(swarmTools), ...Object.keys(extraTools), ...Object.keys(interactiveTools)]
       .filter(name => policy.permits(name));
-  return { canSwarmDelegate, rootHistory, controls, compact: controls.compact, toolNames };
+  return { canSwarmDelegate, rootHistory, controls, compact: controls.compact, toolNames,
+    pendingShellRetry: () => pendingShellRetry };
 }

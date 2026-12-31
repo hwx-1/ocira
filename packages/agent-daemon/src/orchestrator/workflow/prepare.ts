@@ -14,6 +14,7 @@ import { suggestionSource } from "./suggestion.js";
 import { reportRequested } from "./resume.js";
 import { diagnosticProbe } from "./outcome-report.js";
 import { commandForStep, freshSessionCondition, operationVerification, singleTerminalCommand, standaloneNodeProbe } from "../../intent/terminal-request.js";
+import { sessionVersionTarget } from "../operation-evidence.js";
 
 export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, nid: (id: string) => string, onPreparing?: () => void) {
   const { taskId, userPrompt, forcedExpertId, modelSelection, abortSignal, round, beforeTools } = input;
@@ -75,12 +76,16 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   }
   // A previously approved scope may be narrowed but never re-inferred or widened.
   const routeNotes = resumed ? [] : normalizePlanRoutes(host, normalizedPlan, userPrompt, forcedExpertId);
-  if (roundRecord?.groupEnvironment && roundRecord.groupStepKind === "verify" && taskRecord?.groupId &&
-      normalizedPlan.nodes.length === 1 && !resumed && !contract) {
+  const environmentSetup = roundRecord?.groupStepKind === "verify" && !roundRecord.groupRequestId &&
+    taskRecord?.groupId && normalizedPlan.nodes.length === 1 && !resumed && !contract
+    ? roundRecord.groupEnvironment : undefined;
+  if (environmentSetup) {
     const setup = normalizedPlan.nodes[0]!;
     setup.isVerificationStep = true;
     setup.verificationKind = "operation";
-    setup.writePaths = [];
+    // [] denies terminal access and advertises a read-only scheduler slot.
+    // Keep an exclusive slot and enforce the setup's tool boundary in node-tools.
+    delete setup.writePaths;
   }
   if (resumed) {
     for (const node of normalizedPlan.nodes) {
@@ -154,17 +159,31 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const nodeMap = new Map<string, RuntimeDagNode>();
   const original = resumed?.originalRequest ?? roundRecord?.rawPrompt ?? userPrompt;
   const standalone = ordinary && plan.nodes.length === 1 && standaloneNodeProbe(original);
-  const nvmDefault = ordinary && /^nvm alias default\s/u.test(singleTerminalCommand(original) ?? "") && freshSessionCondition(original);
+  const setter = ordinary && singleTerminalCommand(original);
+  const condition = setter && freshSessionCondition(original);
+  const nodeDefault = setter && condition && (/^nvm alias default\s/u.test(setter) ||
+    /\bnode(?:\.js)?\b/iu.test(condition) && sessionVersionTarget(condition));
+  const sessionSetter = setter && condition && /^\.\/[\w./-]+$/u.test(setter) && sessionVersionTarget(condition) && setter;
+  const [setup, probe] = plan.nodes;
+  const separateCheck = !structured && !resumed && setter && condition && sessionVersionTarget(condition) &&
+    (sessionSetter || nodeDefault) && plan.nodes.length === 2 && setup && probe &&
+    requested.get(setup.id) === setter && setup.instruction === "执行 " + setter &&
+    probe.isVerificationStep && probe.verificationKind === "operation" && !requested.has(probe.id) &&
+    probe.dependsOn.length === 1 && probe.dependsOn[0] === setup.id && probe.instruction.endsWith(condition);
   for (const n of plan.nodes) {
     // FIX: 显式兜底 dependsOn / isVerificationStep，避免 zod default() 推断出的 optional 与 RuntimeDagNode 必填冲突
     const runtimeNode: RuntimeDagNode = {
       ...n,
+      ...(environmentSetup && { environmentSetup }),
       requestedCommand: requested.get(n.id),
+      ...(separateCheck && n === setup && { sessionCheckId: probe.id }),
       ...(diagnostic && diagnostic.probe === n && { diagnoseAuth: true }),
       ...(diagnostic && diagnostic.reports.includes(n) && { diagnosisReportFor: diagnostic.probe.id }),
       ...(n.isVerificationStep && n.verificationKind === "operation" && !requested.has(n.id) &&
-        (standalone || nvmDefault && /\bnode\b/iu.test(n.instruction)) &&
+        (standalone || nodeDefault && /\bnode\b/iu.test(n.instruction)) &&
         { nodeProbe: standalone ? original : n.instruction }),
+      ...(sessionSetter && n.isVerificationStep && n.verificationKind === "operation" && !requested.has(n.id) &&
+        sessionVersionTarget(n.instruction) && { sessionSetter }),
       ...(resumed?.uncertain.some(id => nid(id) === n.id) && { inspectOnly: true }),
       clarification: intent === "clarify",
       dependsOn: n.dependsOn ?? [],
@@ -208,7 +227,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const explicitEdit = !!(analysis.deliverables.explicitWorkspaceTarget ||
     resumed && !contextOnly && !verificationOnly && hasExplicitWorkspaceFileTarget(resumed.originalRequest));
   const evidenceBefore = !contract && !contextOnly && !verificationOnly && (intent === "edit" || intent === "resume_edit" || explicitEdit)
-    ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
+    ? host.hooks.getRestoredDraft?.(taskId, abortSignal)?.before ?? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
   const allSystemTools = host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
   const maxConcurrent = Math.max(4, host.services.settings.get().execution.maxNodesPerTask * 2);
   const policy = ToolPolicy.fromConstraints(analysis.constraints, roundRecord?.groupStepKind === "analysis");

@@ -9,12 +9,14 @@ export function createPlanDeliveries(db: Database.Database) {
    * conversations must not silently replace the commit that the lead reviewed. */
   function groupStepReceipt(taskId: string) {
     const row = db.prepare(`SELECT a.status, a.group_delivery_version AS groupDeliveryVersion,
+      t.isolation AS isolation,
       t.base_ref AS baseRef, json_extract(a.receipt_json, '$.commitSha') AS commitSha,
       json_extract(w.event_json, '$.changedFiles') AS changedFiles,
       substr(json_extract(w.event_json, '$.diffStat'),1,1000) AS diffStat,
       json_extract(a.receipt_json, '$.delivery') AS delivery,
       json_extract(a.receipt_json, '$.evidence') AS evidence,
       json_extract(a.receipt_json, '$.files.outcome') AS fileOutcome,
+      json_extract(a.receipt_json, '$.files.applied') AS appliedFiles,
       json_extract(a.receipt_json, '$.files.required') AS required,
       json_extract(a.receipt_json, '$.files.missing') AS missing,
       json_extract(a.receipt_json, '$.diagnostic') AS diagnosticJson,
@@ -34,8 +36,8 @@ export function createPlanDeliveries(db: Database.Database) {
       WHERE a.task_id=? AND b.plan_source IS NOT NULL AND a.status IN ('completed','failed','interrupted','cancelled') AND a.receipt_json IS NOT NULL
         AND (b.delivery_attempt_id IS NULL OR a.id=b.delivery_attempt_id)
       ORDER BY a.round, a.receipt_seq DESC LIMIT 1`).get(taskId) as
-        { status: string; groupDeliveryVersion: number; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
-          fileOutcome?: string; required?: number; missing?: number; diagnosticJson?: string | null;
+        { status: string; groupDeliveryVersion: number; isolation?: "local" | "worktree"; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
+          fileOutcome?: string; appliedFiles?: number; required?: number; missing?: number; diagnosticJson?: string | null;
           changedFiles: number | null; diffStat: string | null; stage?: string; summary?: string; noRecordedActions: number } | undefined;
     if (!row) return;
     // CLI tools run outside tool_calls. Only a failed planning call may use that
@@ -72,7 +74,17 @@ export function createPlanDeliveries(db: Database.Database) {
   }
 
   function validGroupDelivery(step: GroupBoardTaskRow) {
-    return !!verifiedGroupCommit(step);
+    if (verifiedGroupCommit(step)) return true;
+    const proof = step.taskId ? groupStepReceipt(step.taskId) : undefined;
+    if (!proof || proof.isolation !== "local") return false;
+    const required = step.deliveryContract?.outputs.length ?? 0;
+    const editSatisfied = step.planKind !== "edit" || (proof.appliedFiles ?? 0) > 0;
+    return step.status === "completed" && !!step.output?.trim() &&
+      proof.status === "completed" && proof.delivery === "workspace" &&
+      (!proof.fileOutcome || proof.fileOutcome === "satisfied") &&
+      (!required || (proof.required === required && proof.missing === 0 && proof.fileOutcome === "satisfied")) &&
+      editSatisfied &&
+      (proof.evidence === "executor" || proof.evidence === "user_review");
   }
 
   function groupDependencyCommits(taskId: string): string[] {

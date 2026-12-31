@@ -13,6 +13,8 @@ export interface TaskReliabilityReport {
   cancelled: number;
   retried: number;
   recovered: number;
+  /** Plan-level, counted separately from workers. A valid BLOCKED is not a pass. */
+  reviews?: { affected: number; rechecked: number; passed: number; blocked: number; invalid: number };
   issues: {
     code: TaskIssueCode;
     affected: number;

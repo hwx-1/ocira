@@ -1,5 +1,6 @@
 import React from "react";
-import { Columns2, ExternalLink, FolderTree, Loader2, Maximize2, Pencil, RefreshCw, Save, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
+import { Code2, Columns2, ExternalLink, Eye, FolderTree, Loader2, Maximize2, PanelRightOpen, Pencil, RefreshCw, Save, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
+import type { PreviewKind, PreviewViewMode } from "../../lib/preview-types";
 
 interface EditorToolbarProps {
   /** 当前文件（审阅中为 null） */
@@ -25,6 +26,10 @@ interface EditorToolbarProps {
   aiShortcut: string;
   canDispatchEdit: boolean;
   canOpenInSplit: boolean;
+  previewKind?: PreviewKind | null;
+  viewMode?: PreviewViewMode;
+  onViewModeChange?: (mode: PreviewViewMode) => void;
+  onOpenInPreviewPane?: () => void;
   onRenameNameChange: (value: string) => void;
   onStartRename: () => void;
   onSubmitRename: () => void;
@@ -62,6 +67,10 @@ export function EditorToolbar(props: EditorToolbarProps) {
     aiShortcut,
     canDispatchEdit,
     canOpenInSplit,
+    previewKind,
+    viewMode = "code",
+    onViewModeChange,
+    onOpenInPreviewPane,
     onRenameNameChange,
     onStartRename,
     onSubmitRename,
@@ -134,6 +143,42 @@ export function EditorToolbar(props: EditorToolbarProps) {
         </>
       ) : (
         <>
+          {previewKind && onViewModeChange && (
+            <div role="tablist" aria-label="文件视图模式" className="inline-flex shrink-0 items-center rounded-lg bg-subtle p-0.5">
+              {(
+                [
+                  { id: "code", label: "源码", Icon: Code2 },
+                  { id: "split", label: "分屏", Icon: Columns2 },
+                  { id: "preview", label: "预览", Icon: Eye }
+                ] as const
+              ).map(({ id, label, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === id}
+                  title={`${label}视图`}
+                  onClick={() => onViewModeChange(id)}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition-colors ${
+                    viewMode === id ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  <Icon size={12} />
+                  {(!compact || viewMode === id) && <span>{label}</span>}
+                </button>
+              ))}
+            </div>
+          )}
+          {previewKind && onOpenInPreviewPane && (
+            <button
+              type="button"
+              className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]"
+              title="发送到右侧「预览」画布"
+              onClick={onOpenInPreviewPane}
+            >
+              <PanelRightOpen size={13} />
+            </button>
+          )}
           <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="从磁盘重载（丢弃本地修改）" onClick={onReload} disabled={disabled}>
             <RefreshCw size={13} />
           </button>

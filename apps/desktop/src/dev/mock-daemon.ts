@@ -3324,6 +3324,15 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "fs.openExternal":
       // 预览环境不真的拉起外部应用，只回显会用什么打开
       return { opened: true, path: String(params.path ?? ""), app: String(params.app || "system") };
+    case "fs.listOpeners":
+      return {
+        openers: [
+          { id: "cursor", name: "Cursor", app: "Cursor", kind: "editor" },
+          { id: "vscode", name: "VS Code", app: "Visual Studio Code", kind: "editor" },
+          { id: "finder", name: "访达 (Finder)", app: "Finder", kind: "file-manager" },
+          { id: "terminal", name: "终端", app: "Terminal", kind: "terminal" }
+        ]
+      };
     case "account.overview":
       return {
         device: { name: "mock-mac.local", version: "0.2.1", platform: "darwin" },

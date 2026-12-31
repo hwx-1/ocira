@@ -1,5 +1,5 @@
 import React, { useId, useMemo, useState } from "react";
-import { Check, FolderGit2, FolderOpen, FolderPlus, GitBranch, Plus, Search, Sparkles, UserMinus, UserPlus, Users, X } from "lucide-react";
+import { Check, FolderGit2, FolderOpen, FolderPlus, GitBranch, Monitor, Plus, Search, Sparkles, UserMinus, UserPlus, Users, X } from "lucide-react";
 import type { BotInfo, GroupInfo, GroupMemberStatus, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
@@ -54,7 +54,13 @@ export function GroupCreateDialog({
   projects: ProjectInfo[];
   onAddProject?: (path: string, name?: string) => Promise<ProjectInfo>;
   onClose: () => void;
-  onCreate: (input: { name: string; projectPath: string; projectPaths: string[]; memberIds: string[] }) => Promise<void>;
+  onCreate: (input: {
+    name: string;
+    projectPath: string;
+    projectPaths: string[];
+    isolation: "local" | "worktree";
+    memberIds: string[];
+  }) => Promise<void>;
 }) {
   const titleId = useId();
   const nameId = useId();
@@ -67,6 +73,7 @@ export function GroupCreateDialog({
     initialFocus: "[name=groupName]"
   });
   const [name, setName] = useState("");
+  const [isolation, setIsolation] = useState<"local" | "worktree">("local");
   const [projectPaths, setProjectPaths] = useState<string[]>(() => {
     const initial = initialProjectPath ?? projects[0]?.path ?? "";
     return initial ? [initial] : [];
@@ -112,7 +119,7 @@ export function GroupCreateDialog({
     setBusy(true);
     setError(null);
     try {
-      await onCreate({ name: name.trim(), projectPath: cleaned[0]!, projectPaths: cleaned, memberIds });
+      await onCreate({ name: name.trim(), projectPath: cleaned[0]!, projectPaths: cleaned, isolation, memberIds });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
@@ -260,11 +267,55 @@ export function GroupCreateDialog({
                     </div>
                     {projectPaths.length > 1 && (
                       <p className="mt-1.5 mb-0 px-0.5 text-[10.5px] text-fg-faint">
-                        首项为主项目（独立 worktree 隔离），其余 {projectPaths.length - 1} 个为附加关联项目
+                        {isolation === "worktree"
+                          ? `首项为主项目（独立 worktree 隔离），其余 ${projectPaths.length - 1} 个为附加关联项目`
+                          : `首项为主项目（直连本地目录），其余 ${projectPaths.length - 1} 个为附加关联项目`}
                       </p>
                     )}
                   </div>
                 )}
+              </div>
+
+              <div>
+                <span className="mb-1.5 block text-[11px] font-medium text-fg-muted">执行位置</span>
+                <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="群聊执行位置">
+                  <button
+                    type="button"
+                    aria-pressed={isolation === "local"}
+                    onClick={() => setIsolation("local")}
+                    className={`flex items-start gap-2 rounded-xl border p-2.5 text-left transition-colors ${
+                      isolation === "local"
+                        ? "border-accent bg-accent/10 text-fg"
+                        : "border-line/80 bg-subtle/40 text-fg-muted hover:bg-hover hover:text-fg"
+                    }`}
+                  >
+                    <Monitor size={14} className="mt-0.5 shrink-0" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-medium text-fg">直连本地（默认）</span>
+                      <span className="mt-0.5 block text-[10.5px] leading-4 text-fg-faint">
+                        直接修改项目目录，Cursor / VS Code 实时可见
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={isolation === "worktree"}
+                    onClick={() => setIsolation("worktree")}
+                    className={`flex items-start gap-2 rounded-xl border p-2.5 text-left transition-colors ${
+                      isolation === "worktree"
+                        ? "border-accent bg-accent/10 text-fg"
+                        : "border-line/80 bg-subtle/40 text-fg-muted hover:bg-hover hover:text-fg"
+                    }`}
+                  >
+                    <GitBranch size={14} className="mt-0.5 shrink-0" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-medium text-fg">工作树隔离</span>
+                      <span className="mt-0.5 block text-[10.5px] leading-4 text-fg-faint">
+                        成员在独立 Git 分支执行，审阅后再应用
+                      </span>
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -275,7 +326,11 @@ export function GroupCreateDialog({
                   选择进群 Bot（已选 {memberIds.length} 位）
                 </span>
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-fg-faint">
-                  <GitBranch size={11} /> 派活模式自动独立 worktree 隔离
+                  {isolation === "worktree" ? (
+                    <><GitBranch size={11} /> 成员在独立 worktree 执行</>
+                  ) : (
+                    <><Monitor size={11} /> 成员直连项目目录执行</>
+                  )}
                 </span>
               </div>
 

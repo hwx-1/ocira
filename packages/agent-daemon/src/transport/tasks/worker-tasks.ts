@@ -45,7 +45,7 @@ interface WorkerLaunch {
   hasUntrustedEvent?: boolean;
   botRunId?: string;
   gitHubRunId?: string;
-  /** Bot 可显式选择 local；群聊/Run 缺省仍强制独立 worktree。 */
+  /** 默认 local（直连原项目，外部编辑器实时可见）；显式选择 worktree 或受契约约束时启用独立工作树。 */
   isolation?: "worktree" | "local";
 }
 
@@ -65,8 +65,8 @@ export class WorkerTasks {
     const desktopOwner = params.botRunId || params.runId || params.hasUntrustedEvent ? undefined : params.desktopOwner;
     const autoWorkflow = Boolean(params.autoWorkflow && desktopOwner && params.botId && !params.groupId &&
       !params.request && !params.groupStep && !params.requirePlanApproval && !params.runTaskId && !params.agentKind);
-    const isolation = params.isolation ?? "worktree";
-    // 默认每个 worker 独立 worktree；仅 Bot 明确选择 local 时直接在原项目执行。
+    const isolation = params.isolation ?? "local";
+    // 默认直接在原项目目录执行（外部编辑器实时可见）；显式指定 worktree 时创建独立工作树。
     const worktree = isolation === "worktree" && !params.groupId && !params.runId && !params.botRunId && params.requirePlanApproval !== true
       ? createWorktree(params.projectPath, workerId)
       : { worktreePath: null, branch: null, baseRef: null };

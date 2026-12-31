@@ -84,8 +84,8 @@ export default function RemotePage() {
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [projects, setProjects] = useState<RemoteProject[]>([]);
   const [workspace, setWorkspace] = useState("");
-  const [localFolder, setLocalFolder] = useState("");
-  const useLocalFolder = !!workspace && workspace === localFolder;
+  const [worktreeFolder, setWorktreeFolder] = useState("");
+  const useWorktree = !!workspace && workspace === worktreeFolder;
   const [prompt, setPrompt] = useState("");
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [protocol, setProtocol] = useState<1 | 2>(1);
@@ -231,7 +231,7 @@ export default function RemotePage() {
       setApprovals(approvalList ?? []);
       setProjects(projectList ?? []);
       setWorkspace(prev => projectList?.some(project => project.path === prev) ? prev : projectList?.[0]?.path ?? "");
-      setLocalFolder(prev => projectList?.some(project => project.path === prev) ? prev : "");
+      setWorktreeFolder(prev => projectList?.some(project => project.path === prev) ? prev : "");
       setRemoteAllowGitWrite(client.capabilities.includes("remote.git.write.v1"));
       void client
         .request<{ remote?: { allowGitWrite?: boolean } }>("settings.get", {})
@@ -316,7 +316,7 @@ export default function RemotePage() {
     });
     const offPeer = client.onPeer((online) => {
       setPeerOnline(online);
-      if (!online) { recovery.disconnect(); setLocalFolder(""); }
+      if (!online) { recovery.disconnect(); setWorktreeFolder(""); }
       if (online && client.protocol === 1) void refresh();
     });
     const applyEvent = (event: RemoteDaemonEvent, replay: boolean) => {
@@ -353,7 +353,7 @@ export default function RemotePage() {
       else applyEvent(event, false);
     });
     setPeerOnline(false);
-    setLocalFolder("");
+    setWorktreeFolder("");
     setWorkspace("");
     setProjects([]);
     setLogs([]);
@@ -375,10 +375,10 @@ export default function RemotePage() {
     const client = clientRef.current;
     if (!client || !peerOnline || !prompt.trim()) return;
     setError(null);
-    setLocalFolder("");
+    setWorktreeFolder("");
     try {
       const res = await client.request<{ taskId?: string }>("task.start", {
-        prompt: prompt.trim(), workspace, isolation: useLocalFolder ? "local" : undefined
+        prompt: prompt.trim(), workspace, isolation: useWorktree ? "worktree" : "local"
       });
       if (client !== clientRef.current) return;
       setPrompt("");
@@ -604,7 +604,7 @@ export default function RemotePage() {
                 id="remote-workspace"
                 className="h-9 rounded-lg border border-input bg-background px-3 text-sm"
                 value={workspace}
-                onChange={(e) => { setWorkspace(e.target.value); setLocalFolder(""); }}
+                onChange={(e) => { setWorkspace(e.target.value); setWorktreeFolder(""); }}
               >
                 {projects.map((project) => (
                   <option key={project.path} value={project.path}>
@@ -614,8 +614,8 @@ export default function RemotePage() {
               </select>
               {workspace && (
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <input type="checkbox" checked={useLocalFolder} disabled={!peerOnline} onChange={e => setLocalFolder(e.target.checked ? workspace : "")} />
-                  本次直接修改原目录（Git 项目默认使用工作树，普通文件夹直接执行）
+                  <input type="checkbox" checked={useWorktree} disabled={!peerOnline} onChange={e => setWorktreeFolder(e.target.checked ? workspace : "")} />
+                  本次使用 Git 工作树隔离（默认直连原项目目录，外部编辑器实时可见）
                 </label>
               )}
               <div className="flex gap-2">

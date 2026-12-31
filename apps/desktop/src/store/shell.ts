@@ -7,7 +7,7 @@ import { DOCK_DEFAULT_WIDTH, normalizeDockWidth, normalizeTabStripLimit, TAB_STR
  */
 
 export type PaneKind = "terminal" | "editor" | "diff" | "browser";
-export type DockTab = "summary" | "files" | "browser" | "changes" | "terminal" | "git" | "worktrees";
+export type DockTab = "summary" | "files" | "preview" | "browser" | "changes" | "terminal" | "git" | "worktrees";
 
 /** Legacy routes stay callable, but all three occupy one persistent Changes tab. */
 export function dockTabId(tab: DockTab): DockTab {
@@ -16,7 +16,7 @@ export function dockTabId(tab: DockTab): DockTab {
 export type ChangesPage = "review" | "git" | "worktrees";
 export type GitDestination = { paths?: string[]; cwd?: string; action?: "commit" | "history"; taskId?: string; nonce: number };
 
-const VALID_DOCK_TABS = new Set<DockTab>(["summary", "files", "browser", "changes", "terminal", "git", "worktrees"]);
+const VALID_DOCK_TABS = new Set<DockTab>(["summary", "files", "preview", "browser", "changes", "terminal", "git", "worktrees"]);
 function isDockTab(value: unknown): value is DockTab {
   return typeof value === "string" && VALID_DOCK_TABS.has(value as DockTab);
 }

@@ -189,7 +189,7 @@ export const BOT_TEMPLATES: BotTemplate[] = [
         what: "扫描过去 7 天改动中的安全风险",
         schedule: "0 9 * * 1",
         prompt: "使用 security-checklist 技能检查项目过去 7 天的提交改动，列出需要二次复核的风险及文件行号；如无风险则简短说明。",
-        isolation: "worktree"
+        isolation: "local"
       }
     ],
     events: [],
@@ -251,7 +251,7 @@ export const BOT_TEMPLATES: BotTemplate[] = [
         what: "汇总本周新增且尚未发布的变更草案",
         schedule: "0 16 * * 5",
         prompt: "使用 release-notes-style 技能整理自上一个 git tag 以来的提交，输出一份简洁的发布说明草案。",
-        isolation: "worktree"
+        isolation: "local"
       }
     ],
     events: [],
@@ -281,7 +281,7 @@ export const BOT_TEMPLATES: BotTemplate[] = [
         what: "检查安全公告与可升级依赖",
         schedule: "0 9 * * 1",
         prompt: "使用 dependency-upgrade 技能检查项目的过期依赖与安全漏洞，按紧急程度分组列出升级建议，未经同意不要修改 lockfile。",
-        isolation: "worktree"
+        isolation: "local"
       }
     ],
     events: [],
@@ -311,7 +311,7 @@ export const BOT_TEMPLATES: BotTemplate[] = [
         what: "核对近期代码改动与文档差异",
         schedule: "0 10 * * 3",
         prompt: "使用 docs-sync-check 技能对照最近 7 天的代码变更检查 README 与 docs 目录，列出需要更新的文档位置和建议改动。",
-        isolation: "worktree"
+        isolation: "local"
       }
     ],
     events: [],

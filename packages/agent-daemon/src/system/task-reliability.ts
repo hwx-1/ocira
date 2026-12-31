@@ -13,11 +13,19 @@ export interface TaskInterventions {
 }
 
 export function issueCode(error: string): TaskIssueCode {
+  // A legacy summary includes every skipped title. A task about authentication
+  // or networking can have an unrelated failure. Prefer the recorded cause.
+  error = error.replace(/^本轮存在未完成节点[（(]\d+ 个[）)][：:][\s\S]*?。原因[：:]\s*/u, "");
+  // “查询/只读工具” counts observations. It does not prove a permission denial.
+  if (/^本步骤要求修改文件，.*未取得相对于任务基线的新提交/u.test(error)) {
+    return /审批.{0,8}拒绝|拒绝.{0,8}审批|未获执行授权|无写入权限|只读沙箱/u.test(error) ? "permission" : "delivery";
+  }
   if (/ContextBudgetError|上下文预算|上下文窗口|context length/iu.test(error)) return "context";
   if (/后台命令|后台检查|检查尚未结束|缺少退出码/u.test(error)) return "background";
   if (/报告验证失败|没有观察到通过|验证结果标记|未取得通过验证|尚无与目标匹配|验证步骤未确认|无法核对检查结果|没有可确认的检查结果|尚未确认是否满足|针对最新内容重新检查/u.test(error)) return "verification";
   if (/模型连接失败|ECONN|ENOTFOUND|无法连接|连接中断|网络|ETIMEDOUT/iu.test(error)) return "connection";
   if (/认证|登录状态|401|403|unauthorized|forbidden/iu.test(error)) return "authorization";
+  if (/^只读分析或复测产生了文件改动/u.test(error)) return "delivery";
   if (/权限|审批|拒绝|未获执行授权|只读|沙箱/u.test(error)) return "permission";
   if (/未找到检查命令|找不到命令|要求的版本|退出码 127|运行环境|环境限制|检查命令超时/u.test(error)) return "environment";
   if (/未取得相对于任务基线|文件变更|工作树|文件改动|文件修改|文件交付|自动提交失败|文件写入|工作区改动|必交文件/u.test(error)) return "delivery";
@@ -78,5 +86,27 @@ export function taskReliability(db: Database.Database): TaskReliabilityReport {
     }
   }
   report.issues = [...buckets.values()].sort((a, b) => b.affected - a.affected || a.code.localeCompare(b.code));
+  // A plan may have twelve completed workers and one malformed lead verdict.
+  // Only the transition, not its bot reply or the workers, records that incident.
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_messages'").get()) {
+    const reviews = { affected: 0, rechecked: 0, passed: 0, blocked: 0, invalid: 0 };
+    const transitions = db.prepare(`
+      SELECT json_extract(meta, '$.planSnapshot.state') AS state,
+        json_extract(meta, '$.planSnapshot.continuation') AS continuation,
+        json_extract(meta, '$.reviewCorrection.result') AS correction
+      FROM group_messages
+      WHERE sender='system' AND CASE WHEN json_valid(meta) THEN json_type(meta,'$.planSnapshot')='object' END
+      ORDER BY id DESC LIMIT ?
+    `).all(limit) as { state: string; continuation?: string; correction?: string }[];
+    for (const row of transitions) {
+      if (row.state === "paused" && row.continuation === "review") reviews.invalid++;
+      else if (row.state === "completed" && row.correction === "PASS") reviews.passed++;
+      else if (row.state === "paused" && row.correction === "BLOCKED") reviews.blocked++;
+      else continue;
+      reviews.affected++;
+      if (row.correction === "PASS" || row.correction === "BLOCKED" || row.correction === "invalid") reviews.rechecked++;
+    }
+    if (reviews.affected) report.reviews = reviews;
+  }
   return report;
 }

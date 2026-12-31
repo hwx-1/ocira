@@ -10,6 +10,7 @@ import { daemonDb, type JobRow } from "../db/sqlite.js";
 import type { TerminalLaunch } from "./terminal-launch.js";
 import { signalChild, terminalStdio } from "./terminal-process.js";
 import { withTerminalSession, type TerminalRequest } from "./terminal-session.js";
+import { nativeLaunchObserved } from "./native-launch.js";
 
 type JobReceipt = { jobId: string; pid: number; logPath: string };
 
@@ -172,6 +173,14 @@ export class BackgroundJobManager {
   private finishJob(jobId: string, taskId: string, status: "completed" | "failed" | "killed" | "exited" | "interrupted", exitCode: number | null) {
     try { daemonDb.updateJob(jobId, status, exitCode); }
     finally { this.notifyActivity(-1, { type: "job.finished", taskId, jobId, status, exitCode }); }
+  }
+
+  public nativeLaunchReady(job: JobRow) {
+    const child = this.children.get(job.id);
+    if (job.status !== "running" || !child?.pid || child.pid !== job.pid || this.killRequested.has(job.id) ||
+        child.exitCode !== null || child.signalCode !== null) return false;
+    try { return nativeLaunchObserved(child.pid, this.readLogTail(job.logPath, 64_000), job.workspacePath); }
+    catch { return false; }
   }
 
   public status(taskId?: string, jobId?: string) {

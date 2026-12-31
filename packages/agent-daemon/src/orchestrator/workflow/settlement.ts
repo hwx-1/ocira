@@ -7,7 +7,8 @@ import { nodeFailure, ReportedNodeFailure, unresolvedNodes } from "../dag-failur
 import { composeFinalAnswer } from "../final-answer.js";
 import { resolveTurnFollowUp } from "../turn-follow-up.js";
 import type { ExecutionStopSummary, ExecutionTelemetry } from "../agent/governor.js";
-import { checkDelivery } from "./delivery.js";
+import { checkAfterFileRetry, checkDelivery } from "./delivery.js";
+import { markdownOutputs } from "../delivery-contract.js";
 import { failureReport } from "./outcome-report.js";
 import { workflowSnapshot } from "./resume.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
@@ -53,8 +54,13 @@ function buildCheckRecoveryNode(
   nodes: readonly RuntimeDagNode[],
   problems: readonly TaskCheckReceipt[]
 ): RuntimeDagNode {
-  const issues = problems.map(describeCheckReason).join("；");
+  const issues = problems.map(describeCheckReason).join("；") || "已带入上次未通过检查的草稿，本次还没有复查记录";
   const hints: string[] = [];
+  const outputs = run.roundRecord?.deliveryContract?.outputs;
+  const docs = markdownOutputs(outputs);
+  if (docs) hints.push("本步只交付文档，必交文件为 " + JSON.stringify(outputs) +
+    "。保留已核实的内容和原有分工，不得为了通过检查修改业务源码、测试或环境配置。");
+  if (!problems.length) hints.push("保留已恢复的改动，在当前版本上运行本步要求的检查，确认实际退出结果。");
   if (problems.some(c => c.status === "pending")) {
     const jobIds = problems.map(c => c.jobId).filter(Boolean).join("、");
     hints.push(`对仍在运行的后台检查${jobIds ? `（${jobIds}）` : ""}，先调用 job.status / job.output 确认执行结束与退出码。`);
@@ -63,10 +69,10 @@ function buildCheckRecoveryNode(
     hints.push("此前检查通过后工作区文件又有变更，请在当前最终文件版本上重新运行验证命令确认通过。");
   }
   if (problems.some(c => c.status === "failed")) {
-    hints.push("存在失败的验证命令，请定位根因、修复代码并重新运行对应检查直到通过。");
+    hints.push("定位失败原因，只修复本步授权范围内的问题并重跑对应检查。无法修复时说明证据与影响，不重复尝试同一失败。");
   }
   if (problems.some(c => c.status === "blocked")) {
-    hints.push("部分检查命令执行受阻（如超时或命令不可用），请调整为当前环境可执行的验证命令、适当增大 timeoutSec 或缩小测试范围重新核验；若确属环境限制无法执行，请在结论中明确说明未验证范围。");
+    hints.push("部分检查执行受阻。对本步所需检查，排除已确认的阻碍后再复核。若确属环境限制，明确说明未验证范围。不得用缩小范围、跳过测试或过滤退出码代替原检查。");
   }
   const prior = nodes.map(node => node.deliverable?.trim() || node.output?.trim() || "").filter(Boolean).join("\n\n").slice(-6000);
   return {
@@ -122,6 +128,14 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
     throwIfAborted(abortSignal);
     if (decision.action === "reject") return { status: "failed", error: new Error(decision.reason) };
     if (decision.action === "accept") {
+      const review = retried && checkAfterFileRetry(run, nodes);
+      if (review) {
+        nodeMap.set(review.id, review);
+        emitNodeStatus(host, taskId, review, "\n已补齐文件，正在核对原请求中的检查项。\n");
+        await retryDelivery(review);
+        throwIfAborted(abortSignal);
+        continue;
+      }
       if (
         !checkRetried &&
         host.hooks.verifyWorkspaceChecks &&
@@ -136,11 +150,13 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
         const actionable = (checks ?? []).filter(check =>
           isRecoverableCheckInLoop(check) && (check.status !== "failed" || canEditInRecovery)
         );
-        if (actionable.length > 0) {
+        const recheckDraft = !checks?.length && host.hooks.getRestoredDraft?.(taskId, abortSignal)?.needsRecheck;
+        if (actionable.length > 0 || recheckDraft) {
           checkRetried = true;
           const retry = buildCheckRecoveryNode(run, nodes, actionable);
           nodeMap.set(retry.id, retry);
-          emitNodeStatus(host, taskId, retry, `\n↪ [闭环自检] ${actionable.map(describeCheckReason).join("；")}，正在本轮内自动复核…\n`);
+          const reason = recheckDraft ? "已恢复上次草稿" : actionable.map(describeCheckReason).join("；");
+          emitNodeStatus(host, taskId, retry, `\n↪ [闭环自检] ${reason}，正在本轮内自动复核…\n`);
           await retryDelivery(retry);
           throwIfAborted(abortSignal);
           continue;

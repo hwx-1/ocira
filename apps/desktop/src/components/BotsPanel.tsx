@@ -1363,10 +1363,12 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
   const [timezone, setTimezone] = React.useState(automation?.timezone ?? "Asia/Shanghai");
   const [projectPath, setProjectPath] = React.useState(automation?.projectPath ?? "");
   const [groupId, setGroupId] = React.useState(automation?.groupId ?? "");
-  const [isolation, setIsolation] = React.useState<"worktree" | "local">(automation?.isolation ?? "worktree");
+  const target = automation?.webhookFilter.gitHubCheck;
+  const [isolation, setIsolation] = React.useState<"worktree" | "local">(
+    automation?.isolation ?? (target ? "worktree" : "local")
+  );
   const [enabled, setEnabled] = React.useState(automation?.enabled ?? true);
   const [requireSignature, setRequireSignature] = React.useState(automation?.requireSignature ?? true);
-  const target = automation?.webhookFilter.gitHubCheck;
   const [native, setNative] = React.useState(!!target);
   const [repository, setRepository] = React.useState(target?.repository ?? "");
   const [pullNumber, setPullNumber] = React.useState(target ? String(target.pullNumber) : "");
@@ -1401,7 +1403,7 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
       name: name.trim(), prompt: prompt.trim(), triggerType, enabled,
       projectPath: groupId ? null : projectPath || null,
       groupId: groupId || null,
-      isolation: groupId ? "worktree" : isolation,
+      isolation: useChecks ? "worktree" : groupId ? (group?.isolation ?? "local") : isolation,
       schedule: triggerType === "schedule" ? schedule.trim() : null,
       timezone,
       requireSignature: useChecks || requireSignature,

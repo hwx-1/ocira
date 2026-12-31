@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BotReviewAttemptIdSchema, SandboxModeSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { ArtifactDeliveryModeSchema, BotReviewAttemptIdSchema, SandboxModeSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -48,6 +48,7 @@ export class TaskCommands {
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
       const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
       const sandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
+      const artifactDeliveryMode = params.artifactDeliveryMode === undefined ? undefined : ArtifactDeliveryModeSchema.parse(params.artifactDeliveryMode);
       const modelSelection: TaskModelSelection | undefined =
         summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
           ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
@@ -92,7 +93,7 @@ export class TaskCommands {
           expertId,
           botId: summonedBot?.id,
           requirePlanApproval,
-          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, sandboxMode, expertId, attachmentIds, modelChoice, modelSelection,
+          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, sandboxMode, artifactDeliveryMode, expertId, attachmentIds, modelChoice, modelSelection,
             desktopOwner: owner, disableDocumentOutput: remote, autoWorkflow: stdio && !remote && params.autoWorkflow === true }
         });
         daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
@@ -237,6 +238,9 @@ export class TaskCommands {
       // A different client may have answered, cancelled or rewritten this same round during routing.
       if (input) this.tasks.followUps.requirePendingInput(taskId, params.inputReply);
       const followUpTurnMode = !input && params.turnMode !== undefined ? TurnCollaborationModeSchema.parse(params.turnMode) : undefined;
+      const followUpArtifactDeliveryMode = !input && params.artifactDeliveryMode !== undefined
+        ? ArtifactDeliveryModeSchema.parse(params.artifactDeliveryMode)
+        : previous?.artifactDeliveryMode;
       const { prompt: effectivePrompt, turnIntent, step } = buildFollowUpContext(task, prompt, task.round + 1, {
         botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, mode: followUpTurnMode, explicitInputReply: Boolean(input)
       });
@@ -245,6 +249,7 @@ export class TaskCommands {
           prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode, ...step,
           autoWorkflow: input ? stdio && !remote && previous?.autoWorkflow : autoWorkflow,
           sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
+          artifactDeliveryMode: followUpArtifactDeliveryMode,
           expertId, attachmentIds, modelChoice, modelSelection,
           desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
           disableDocumentOutput: remote || Boolean(input && previous?.disableDocumentOutput)

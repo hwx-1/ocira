@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { defaultGroupThreadId, isBlockedReview } from "@myagent/protocol-sdk";
-import { readReviewRecord, resolveReview } from "../../group-plan/review.js";
+import { consecutiveFailures, readReviewRecord, resolveReview, type ReviewCorrection } from "../../group-plan/review.js";
 import { readOnlyAssignment } from "../../group-plan/step-scope.js";
 import { isLiveStep, isPendingStep, schedule, validateWorkGraph } from "../../group-plan/schedule.js";
 import { planSnapshot, ReviewRecordSchema, StaleGroupPlan, transition,
@@ -241,27 +241,26 @@ export function createGroupPlansRepository(db: Database.Database,
 
   /** Bind the public answer and the private verdict to the same version. A crash or
    * a late callback cannot leave behind an orphan "PASS" or a lost repair directive. */
-  function commitGroupReview(plan: GroupPlan, draft?: { botId: string; content: string; meta: Record<string, unknown> }) {
+  function commitGroupReview(plan: GroupPlan, draft?: { botId: string; content: string; meta: Record<string, unknown> },
+    correction?: ReviewCorrection) {
     return db.transaction(() => {
       if (plan.state !== "reviewing" || (draft && draft.botId !== plan.coordinatorId)) throw new StaleGroupPlan();
       const rows = groupPlanSteps(plan);
       const failed = rows.filter(row => row.status === "failed").map(row => {
         const receipt = row.taskId ? evidence.groupStepReceipt(row.taskId) : undefined;
-        const cause = receipt?.diagnostic?.cause;
-        const history = row.failureHistory ?? [];
-        const failureCount = history.length + 1;
-        const repeatedCause = Boolean(cause && history.some(item => item.cause === cause)) ||
-          (!cause && history.length > 0 && history.at(-1)?.error === row.error);
+        const failureCount = consecutiveFailures(row.failureHistory ?? [], receipt?.diagnostic, row.error);
         return {
           id: row.id,
           title: row.title,
           retryable: !!receipt?.retryablePlanningFailure,
           failureCount,
-          repeatedCause,
+          repeatedCause: failureCount > 1,
           diagnosticSummary: receipt?.diagnostic?.summary ?? row.error ?? undefined
         };
       });
-      const review = draft && readReviewRecord(draft.content, plan.reviewCount, undefined, rows);
+      const parsed = draft && readReviewRecord(draft.content, plan.reviewCount, undefined, rows);
+      const review = correction && (failed.length || correction.blockedOnly && parsed?.verdict !== "BLOCKED")
+        ? undefined : parsed;
       const { event, notice } = resolveReview(review, rows.length, failed);
       let reply: GroupMessageRow | undefined;
       if (draft) {
@@ -276,7 +275,12 @@ export function createGroupPlansRepository(db: Database.Database,
         });
         if (accepted) accepted.messageId = reply.id;
       }
-      const change = transitionGroupPlan(plan, event, { content: notice });
+      const repaired = event.type === "block" || event.type === "accept";
+      const change = transitionGroupPlan(plan, event, correction && !failed.length ? {
+        content: repaired ? "已自动补验。" + notice : "已保留 " + rows.length +
+          " 项交付。总控补验后仍未给出一致、有效的结论。发送「继续」只重新验收，已交付步骤不会重做。",
+        meta: { reviewCorrection: { issue: correction.issue, result: repaired ? event.review.verdict : "invalid" } }
+      } : { content: notice });
       return { reply, change };
     })();
   }
@@ -286,7 +290,7 @@ export function createGroupPlansRepository(db: Database.Database,
     const diag = receipt?.diagnostic;
     const priorHistory = step.failureHistory ?? [];
     const entry: StepFailureRecord = {
-      attempt: priorHistory.length + 1,
+      attempt: (priorHistory.at(-1)?.attempt ?? priorHistory.length) + 1,
       taskId: step.taskId,
       ...(diag?.cause ? { cause: diag.cause } : {}),
       summary: diag?.summary ?? step.error ?? "上次执行失败",

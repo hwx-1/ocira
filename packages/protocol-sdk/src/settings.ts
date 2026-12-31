@@ -13,6 +13,8 @@ export const SandboxNetworkModeSchema = z.enum(["full", "restricted", "off"]);
 export const WindowsSandboxBackendSchema = z.enum(["auto", "restricted-token", "wsl2"]);
 /** Automatic presets apply only to trusted built-in local tools at their matching boundary. */
 export const ApprovalPolicySchema = z.enum(["always", "by-risk", "workspace-auto", "local-auto", "never"]);
+/** 生成产物交付方式：workspace = 直接写入项目目录（Cursor 同步可见）；session = 仅保存在本机会话 */
+export const ArtifactDeliveryModeSchema = z.enum(["workspace", "session"]);
 /** 执行节奏预设：只决定并发与节点上限，与模型选择/推理强度无关 */
 export const SpeedSchema = z.enum(["slow", "standard", "fast"]);
 export const OutputVerbositySchema = z.enum(["concise", "default", "detailed"]);
@@ -63,7 +65,7 @@ export const EngineSettingsSchema = z.object({
   }).default({}),
 
   approval: z.object({
-    policy: ApprovalPolicySchema.default("by-risk"),
+    policy: ApprovalPolicySchema.default("workspace-auto"),
     reviewer: z.enum(["human", "local-rules", "codex-guardian"]).default("human"),
     /** 中风险审批挂起超时（0 = 不超时）；高风险始终等待人工 */
     timeoutMs: z.number().int().min(0).max(2_147_483_647).default(30 * 60_000),
@@ -71,6 +73,15 @@ export const EngineSettingsSchema = z.object({
     allowedCommandPrefixes: z.array(z.string()).default([]),
     /** 免审可写路径（相对工作目录） */
     allowedWritePaths: z.array(z.string()).default([])
+  }).default({}),
+
+  artifacts: z.object({
+    /** 生成产物（文档、原型、图表等）的交付方式：workspace = 直接写入项目目录（外部编辑器同步可见）；session = 仅保存在本机会话附件 */
+    deliveryMode: ArtifactDeliveryModeSchema.default("workspace"),
+    /** 未显式指定路径时，写入项目内的相对子目录（默认 artifacts；留空写入项目根目录） */
+    workspaceDir: z.string().max(120).default("artifacts"),
+    /** Agent 修改文件或生成可预览产物后，桌面端自动在右侧面板展露变更与预览 */
+    autoReveal: z.boolean().default(true)
   }).default({}),
 
   execution: z.object({
@@ -248,6 +259,7 @@ export function stricterSandboxMode(base: SandboxMode, requested?: SandboxMode):
 export type SandboxNetworkMode = z.infer<typeof SandboxNetworkModeSchema>;
 export type WindowsSandboxBackend = z.infer<typeof WindowsSandboxBackendSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+export type ArtifactDeliveryMode = z.infer<typeof ArtifactDeliveryModeSchema>;
 
 /** Full access is the trusted-local preset, not a blanket approval of guarded
  * capabilities. Keep persisted legacy values intact; resolve once per use. */
@@ -299,9 +311,13 @@ export function effectiveApprovalPolicy(
 ): ApprovalPolicy {
   const mode = typeof first === "string" ? first : first.sandbox.mode;
   const configured = typeof first === "string" ? second! : first.approval.policy;
-  return mode === "full-access" && (configured === "by-risk" || configured === "workspace-auto")
-    ? "local-auto"
-    : configured;
+  if (mode === "full-access" && (configured === "by-risk" || configured === "workspace-auto")) {
+    return "local-auto";
+  }
+  if (mode === "read-only" && (configured === "workspace-auto" || configured === "local-auto")) {
+    return "by-risk";
+  }
+  return configured;
 }
 
 /** 有效设置 = 默认值 + overrides，校验后统一解析权限预设。 */

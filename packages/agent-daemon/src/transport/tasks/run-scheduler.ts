@@ -192,7 +192,8 @@ export class RunScheduler {
         expertId,
         modelSelection,
         runId: run.id,
-        runTaskId: runTask.id
+        runTaskId: runTask.id,
+        isolation: contract ? "worktree" : "local"
       });
       if (!contract) daemonDb.updateRunTask(runTask.id, {
         status: "dispatched",

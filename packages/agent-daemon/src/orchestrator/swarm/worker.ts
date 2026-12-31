@@ -23,11 +23,13 @@ export async function executeClaimedTask(state: SwarmState, agent: EphemeralAgen
       timestamp: Date.now()
     });
     if (controller.signal.aborted) return;
+    // Keep the inline excerpt bounded even for a single large dependency.
+    // The full revision remains available via the index and agent.readHandoff.
     const upstreamContext = formatDependencyHandoffs(task.dependsOn.flatMap((depId) => {
       const dep = state.tasks.get(depId);
       if (dep?.status !== "completed") return [];
       return [{ id: dep.id, title: dep.title, deliverable: dep.deliverable ?? dep.output, receipts: dep.receipts }];
-    }));
+    }), { waterFill: true });
 
     const offeredTools = state.options.resolveScopedTools(agent, controller.signal);
     const baseTools = agent.systemToolCeiling

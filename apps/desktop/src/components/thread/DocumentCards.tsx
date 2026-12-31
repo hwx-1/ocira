@@ -1,17 +1,27 @@
 import { useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useDialogFocus } from "../../lib/dialog-focus";
-import { ArtifactLinks, Markdown } from "./Markdown";
 import {
-  Box, Calendar, Download, File, FileArchive, FileCode2, FileSpreadsheet,
-  FileText, Loader2, PenTool, Presentation, Workflow, X
+  Box, Calendar, Code2, Columns2, Download, ExternalLink, Eye, File, FileArchive, FileCode2, FileSpreadsheet,
+  FileText, FolderCheck, Loader2, Monitor, PenTool, Presentation, RefreshCw, Smartphone, Tablet, Workflow, X
 } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { daemonRpc } from "../../lib/daemon-rpc";
+import { loadPrefs } from "../../lib/prefs";
 import {
   artifactCategory, artifactPreviewMode, attachmentFormat, attachmentSize,
   type ArtifactDisplayCategory, type ArtifactPreviewMode, type AttachmentDisplay
 } from "../../lib/document-attachments";
+import {
+  isVisualPreviewKind,
+  type PreviewKind,
+  type PreviewViewport,
+  type PreviewViewMode
+} from "../../lib/preview-types";
+import type { FsReadResult } from "../../lib/workspace-types";
+import { usePreviewStore } from "../../store/preview";
+import { HighlightedSourceView } from "../preview/HighlightedSourceView";
+import { UnifiedPreviewBody } from "../preview/UnifiedPreviewBody";
 
 const CATEGORY_STYLE: Record<ArtifactDisplayCategory, { Icon: typeof File; color: string }> = {
   document: { Icon: FileText, color: "bg-blue/10 text-blue" },
@@ -27,6 +37,15 @@ const CATEGORY_STYLE: Record<ArtifactDisplayCategory, { Icon: typeof File; color
   other: { Icon: File, color: "bg-blue/10 text-blue" }
 };
 
+function toPreviewKind(mode: Exclude<ArtifactPreviewMode, "none">): PreviewKind {
+  return mode === "svg-image" ? "svg" : mode;
+}
+
+function readTheme(): "light" | "dark" {
+  if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") return "dark";
+  return "light";
+}
+
 function FileLabel({ file }: { file: AttachmentDisplay }) {
   const format = attachmentFormat(file);
   const size = attachmentSize(file.size);
@@ -37,8 +56,21 @@ function FileLabel({ file }: { file: AttachmentDisplay }) {
   return <>
     <span className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg ${color}`}><Icon size={14} aria-hidden /></span>
     <span className="min-w-0 flex-1">
-      <span className="block truncate text-xs font-medium text-fg" title={file.name}>{file.name}</span>
-      <span className="block text-[10.5px] text-fg-muted">{format}{size && ` · ${size}`}</span>
+      <span className="flex items-center gap-1.5">
+        <span className="truncate text-xs font-medium text-fg" title={file.relativePath ?? file.name}>{file.name}</span>
+        {file.savedToWorkspace && (
+          <span
+            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-green-bg px-1 py-px text-[9.5px] font-medium text-green"
+            title={file.relativePath ? `已写入项目：${file.relativePath}` : "已写入项目目录"}
+          >
+            <FolderCheck size={9.5} aria-hidden />
+            已入项目
+          </span>
+        )}
+      </span>
+      <span className="block truncate text-[10.5px] text-fg-muted" title={file.relativePath}>
+        {file.relativePath ? `${file.relativePath}${size ? ` · ${size}` : ""}` : `${format}${size && ` · ${size}`}`}
+      </span>
     </span>
   </>;
 }
@@ -54,45 +86,121 @@ export function DocumentDraftChip({ file, onRemove }: { file: AttachmentDisplay;
   );
 }
 
-type PreviewPayload = { mode: Exclude<ArtifactPreviewMode, "none">; text: string; svgDataUrl?: string };
+type PreviewPayload = { kind: PreviewKind; text: string; language?: string };
 
 function ArtifactPreviewDialog({ file, payload, onClose, onSave }: {
   file: AttachmentDisplay; payload: PreviewPayload; onClose: () => void; onSave: () => void;
 }) {
   const ref = useDialogFocus({ onClose, initialFocus: "[aria-label=关闭]" });
-  const [showSvgSource, setShowSvgSource] = useState(false);
+  const canVisual = isVisualPreviewKind(payload.kind);
+  const [viewMode, setViewMode] = useState<PreviewViewMode>(() => (canVisual ? "preview" : "code"));
+  const [viewport, setViewport] = useState<PreviewViewport>("responsive");
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const theme = readTheme();
+
   return createPortal(
-    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 p-5" onClick={onClose}>
+    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/45 p-4 sm:p-6" onClick={onClose}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={file.name}
         onClick={event => event.stopPropagation()}
-        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-line bg-surface text-fg shadow-2xl">
-        <div className="flex items-center gap-3 border-b border-line px-5 py-3">
-          <FileLabel file={file} />
-          {payload.mode === "svg-image" && (
-            <button type="button" className="rounded-lg px-2 py-1.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
-              onClick={() => setShowSvgSource(v => !v)}>
-              {showSvgSource ? "查看预览" : "查看源码"}
-            </button>
+        className="flex h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-line bg-surface text-fg shadow-2xl">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <FileLabel file={file} />
+          </div>
+          {canVisual && (
+            <div role="tablist" aria-label="文档预览视图" className="inline-flex shrink-0 items-center rounded-lg bg-subtle p-0.5">
+              {(
+                [
+                  { id: "preview", label: "预览", Icon: Eye },
+                  { id: "split", label: "分屏", Icon: Columns2 },
+                  { id: "code", label: "源码", Icon: Code2 }
+                ] as const
+              ).map(({ id, label, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === id}
+                  onClick={() => setViewMode(id)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors ${
+                    viewMode === id ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  <Icon size={12} />
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {payload.kind === "html" && viewMode !== "code" && (
+            <div className="inline-flex shrink-0 items-center rounded-lg bg-subtle p-0.5" role="group" aria-label="视口尺寸">
+              {(
+                [
+                  { id: "responsive", label: "自适应", Icon: Columns2 },
+                  { id: "desktop", label: "桌面", Icon: Monitor },
+                  { id: "tablet", label: "平板", Icon: Tablet },
+                  { id: "mobile", label: "手机", Icon: Smartphone }
+                ] as const
+              ).map(({ id, label, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  title={label}
+                  aria-pressed={viewport === id}
+                  onClick={() => setViewport(id)}
+                  className={`rounded-md p-1 transition-colors ${
+                    viewport === id ? "bg-surface text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  <Icon size={12} />
+                </button>
+              ))}
+              <button
+                type="button"
+                title="刷新预览"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="rounded-md p-1 text-fg-muted hover:text-fg"
+              >
+                <RefreshCw size={12} />
+              </button>
+            </div>
           )}
           <button type="button" className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-blue hover:bg-hover" onClick={onSave}>
             <Download size={14} />保存
           </button>
           <button type="button" aria-label="关闭" className="rounded-lg p-1.5 hover:bg-hover" onClick={onClose}><X size={16} /></button>
         </div>
-        <div className="min-h-0 overflow-auto break-words px-6 py-5 text-[14px] leading-[1.78] sm:px-10">
-          {payload.mode === "markdown" && (
-            <ArtifactLinks.Provider value={null}><Markdown text={payload.text} /></ArtifactLinks.Provider>
-          )}
-          {payload.mode === "svg-image" && !showSvgSource && payload.svgDataUrl && (
-            <div className="flex items-center justify-center rounded-xl border border-line bg-subtle p-6">
-              {/* Render SVG strictly via <img> so embedded scripts/handlers can never execute in the app DOM. */}
-              <img src={payload.svgDataUrl} alt={file.name} className="max-h-[60vh] max-w-full object-contain" />
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {viewMode === "code" ? (
+            <HighlightedSourceView source={payload.text} language={payload.language ?? payload.kind} />
+          ) : viewMode === "split" ? (
+            <div className="flex h-full min-h-0 flex-col sm:flex-row">
+              <div className="min-h-0 min-w-0 flex-1 border-b border-line sm:border-r sm:border-b-0">
+                <HighlightedSourceView source={payload.text} language={payload.language ?? payload.kind} />
+              </div>
+              <div className="min-h-0 min-w-0 flex-1">
+                <UnifiedPreviewBody
+                  kind={payload.kind}
+                  content={payload.text}
+                  title={file.name}
+                  language={payload.language}
+                  theme={theme}
+                  viewport={viewport}
+                  reloadNonce={reloadNonce}
+                  compact
+                />
+              </div>
             </div>
-          )}
-          {(payload.mode === "code" || (payload.mode === "svg-image" && showSvgSource)) && (
-            <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-xl bg-subtle p-4 font-mono text-xs leading-relaxed text-fg">
-              <code>{payload.text}</code>
-            </pre>
+          ) : (
+            <UnifiedPreviewBody
+              kind={payload.kind}
+              content={payload.text}
+              title={file.name}
+              language={payload.language}
+              theme={theme}
+              viewport={viewport}
+              reloadNonce={reloadNonce}
+            />
           )}
         </div>
       </div>
@@ -105,26 +213,64 @@ export function DocumentLink({ file, children }: { file: AttachmentDisplay; chil
   const [preview, setPreview] = useState<PreviewPayload>();
   const [state, setState] = useState<"idle" | "loading" | "saved">("idle");
   const [error, setError] = useState("");
+
   async function open(read = false) {
     if (state === "loading") return;
     setError("");
     setState("loading");
     try {
+      if (read && previewMode !== "none") {
+        let text: string | null = null;
+        let boundFilePath: string | undefined;
+        let fileSize = file.size;
+        // 若产物已直接写入项目目录，优先读取真实工作区文件，预览画布支持实时编辑与热更新
+        if (file.workspacePath) {
+          try {
+            const disk = await daemonRpc.request<FsReadResult>("fs.read", { path: file.workspacePath });
+            if (!disk.binary) {
+              text = disk.content;
+              boundFilePath = file.workspacePath;
+              fileSize = disk.size;
+            }
+          } catch {
+            // 文件可能已被用户移动/删除，降级读会话附件副本
+          }
+        }
+        if (text === null) {
+          const records = await daemonRpc.request<Array<{ id: string; name: string; dataUrl: string }>>("attachment.get", { ids: [file.id] });
+          const record = records?.find((item) => item.id === file.id);
+          const data = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/.exec(record?.dataUrl ?? "")?.[1];
+          if (!data) throw new Error("文件不在本机，或已被清理。");
+          const bytes = Uint8Array.from(atob(data), character => character.charCodeAt(0));
+          text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        }
+        const kind = toPreviewKind(previewMode);
+        const language = attachmentFormat(file).toLowerCase();
+        const previewStore = usePreviewStore.getState();
+        if (previewStore.dockMounted) {
+          previewStore.openPreview({
+            title: file.name,
+            kind,
+            content: text,
+            language,
+            source: boundFilePath ? "file" : "artifact",
+            filePath: boundFilePath,
+            artifactId: boundFilePath ? undefined : file.id,
+            mimeType: file.mimeType,
+            size: fileSize,
+            readOnly: !boundFilePath,
+            initialMode: isVisualPreviewKind(kind) ? "preview" : "code"
+          });
+        } else {
+          setPreview({ kind, text, language });
+        }
+        setState("idle");
+        return;
+      }
       const records = await daemonRpc.request<Array<{ id: string; name: string; dataUrl: string }>>("attachment.get", { ids: [file.id] });
       const record = records?.find((item) => item.id === file.id);
       const data = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/.exec(record?.dataUrl ?? "")?.[1];
       if (!data) throw new Error("文件不在本机，或已被清理。");
-      if (read && previewMode !== "none") {
-        const bytes = Uint8Array.from(atob(data), character => character.charCodeAt(0));
-        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        setPreview({
-          mode: previewMode,
-          text,
-          svgDataUrl: previewMode === "svg-image" ? `data:image/svg+xml;base64,${data}` : undefined
-        });
-        setState("idle");
-        return;
-      }
       let saved: boolean;
       if (isTauri()) {
         saved = await invoke<boolean>("save_attachment_download", { fileName: record!.name, data });
@@ -150,7 +296,7 @@ export function DocumentLink({ file, children }: { file: AttachmentDisplay; chil
 
   const loading = state === "loading";
   const saveLabel = `下载 ${file.name}`;
-  const action = previewable ? `查看 ${file.name}` : saveLabel;
+  const action = previewable ? `预览 ${file.name}` : saveLabel;
   const downloadIcon = loading ? <Loader2 size={15} className="shrink-0 animate-spin text-fg-muted" /> :
     <Download size={15} className="shrink-0 text-fg-muted" aria-hidden />;
   const status = <>
@@ -165,14 +311,44 @@ export function DocumentLink({ file, children }: { file: AttachmentDisplay; chil
       <FileText size={14} className="mr-1 inline align-text-bottom" aria-hidden />{children}
     </button>{status}
   </>;
+  const openInExternalEditor = async () => {
+    if (!file.workspacePath || state === "loading") return;
+    setError("");
+    try {
+      await daemonRpc.request("fs.openExternal", {
+        path: file.workspacePath,
+        app: loadPrefs().defaultFileOpener || undefined
+      });
+    } catch (err) {
+      setError(`无法外部打开：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   return <div className="min-w-0 max-w-full">
-    <div className="flex w-[min(270px,100%)] items-stretch overflow-hidden rounded-xl bg-subtle">
+    <div className="flex w-[min(320px,100%)] items-stretch overflow-hidden rounded-xl bg-subtle">
       <button type="button" className="flex min-h-12 min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left hover:bg-hover aria-disabled:cursor-wait"
         title={action} aria-label={action} onClick={() => void open(previewable)} aria-disabled={loading}>
         <FileLabel file={file} />
+        {previewable && !loading && (
+          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-surface/80 px-1.5 py-0.5 text-[10.5px] text-fg-muted">
+            <Eye size={11} aria-hidden />
+            预览
+          </span>
+        )}
         {!previewable && downloadIcon}
       </button>
-      {previewable && <button type="button" className="px-3 hover:bg-hover aria-disabled:cursor-wait" title={saveLabel}
+      {file.workspacePath && (
+        <button
+          type="button"
+          className="px-2 text-fg-muted hover:bg-hover hover:text-fg"
+          title={`在外部应用中打开 ${file.relativePath ?? file.name}`}
+          aria-label={`外部打开 ${file.name}`}
+          onClick={() => void openInExternalEditor()}
+        >
+          <ExternalLink size={14} aria-hidden />
+        </button>
+      )}
+      {previewable && <button type="button" className="px-2.5 hover:bg-hover aria-disabled:cursor-wait" title={saveLabel}
         aria-label={saveLabel} onClick={() => void open()} aria-disabled={loading}>{downloadIcon}</button>}
     </div>
     {status}

@@ -244,11 +244,28 @@ function hasGitConfig(cwd: string, key: string): boolean {
   }
 }
 
-export function summarizeWorktreeDiff(worktreePath: string, baseRef: string): WorktreeCommitResult {
+/** A directory-only ignore rule covers the dependency directory in the
+ * project but not the symlink Ocira creates in its checkout. Exempt only
+ * those exact links. Keep tracked files, ordinary files and retargeted links. */
+export function untrackedWorktreeFiles(worktreePath: string, repoRoot?: string): string[] {
+  const files = runGitRaw(worktreePath, ["ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean);
+  if (!repoRoot || worktreePath === repoRoot) return files;
+  const links = files.filter(file => {
+    if (!/^(?:(?:apps|packages)\/[^/]+\/)?node_modules$/u.test(file)) return false;
+    try {
+      const target = path.join(repoRoot, file);
+      return fs.readlinkSync(path.join(worktreePath, file)) === target && fs.statSync(target).isDirectory();
+    } catch { return false; }
+  });
+  if (!links.length) return files;
+  const ignored = new Set(findGitIgnoredPaths(repoRoot, links));
+  return files.filter(file => !ignored.has(file));
+}
+
+export function summarizeWorktreeDiff(worktreePath: string, baseRef: string, repoRoot?: string): WorktreeCommitResult {
   try {
-    const names = runGit(worktreePath, ["diff", "--name-only", baseRef]);
-    const untracked = runGit(worktreePath, ["ls-files", "--others", "--exclude-standard"]);
-    const files = new Set([...names.split("\n"), ...untracked.split("\n")].filter(Boolean));
+    const names = runGitRaw(worktreePath, ["diff", "--name-only", "-z", baseRef]);
+    const files = new Set([...names.split("\0").filter(Boolean), ...untrackedWorktreeFiles(worktreePath, repoRoot)]);
     const diffStat = runGit(worktreePath, ["diff", "--stat", baseRef]);
     return { hasChanges: files.size > 0, changedFiles: files.size, diffStat: diffStat.slice(0, 4000) };
   } catch {
@@ -295,10 +312,28 @@ function withIsolatedSnapshot<T>(
   }
 }
 
+/** Cheap identity check before consulting an earlier task. Do not stage its dirty files. */
+export function currentWorktreeHead(info: WorktreeInfo): string {
+  assertWorktreeBranch(info);
+  return runGit(info.worktreePath, ["rev-parse", "HEAD"]);
+}
+
+/** A manual follow-up can supply a reference, never a delivery receipt.
+ * Limit it to one direct child that changes exactly the declared files. */
+export function retainedOutputCommit(info: WorktreeInfo, outputs: string[]) {
+  if (!outputs.length) return;
+  const head = currentWorktreeHead(info);
+  if (head === info.baseRef || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(head)) return;
+  if (runGit(info.worktreePath, ["rev-list", "--parents", "-n1", head]) !== head + " " + info.baseRef) return;
+  const files = runGitRaw(info.worktreePath, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+    info.baseRef, head, "--"]).split("\0").filter(Boolean);
+  if (files.length !== outputs.length || files.some(f => !outputs.includes(f))) return;
+  if (!checkDeliveryTree(info, head, outputs).missing) return head;
+}
+
 /** Phase 1（只读）：抓取待人工审阅的精确工作树快照。 */
 export function reviewWorktree(info: WorktreeInfo): WorktreeRevision {
-  assertWorktreeBranch(info);
-  return withIsolatedSnapshot(info, runGit(info.worktreePath, ["rev-parse", "HEAD"]), (revision) => revision);
+  return withIsolatedSnapshot(info, currentWorktreeHead(info), (revision) => revision);
 }
 
 /** Phase 3（只读）：核验工作树 HEAD、父提交、树哈希与 Ocira-Operation 凭据。 */
@@ -331,7 +366,7 @@ export function inspectWorktreeCommit(
   if (runGit(worktreePath, [...status, ...WORKTREE_COMMIT_PATHS])) {
     throw new WorktreeCommitError("VERIFICATION_FAILED", mismatch);
   }
-  return { ...summarizeWorktreeDiff(worktreePath, baseRef), commitSha };
+  return { ...summarizeWorktreeDiff(worktreePath, baseRef, info.repoRoot), commitSha };
 }
 
 function buildSafeCommitArgs(cwd: string, message: string, trailer: readonly string[]): string[] {
@@ -427,6 +462,6 @@ export function commitWorktreeChanges(
   if (prepared) {
     return inspectWorktreeCommit(info, revision, prepared.operationId);
   }
-  const summary = summarizeWorktreeDiff(worktreePath, baseRef);
+  const summary = summarizeWorktreeDiff(worktreePath, baseRef, info.repoRoot);
   return { ...summary, commitSha: runGit(worktreePath, ["rev-parse", "HEAD"]) };
 }

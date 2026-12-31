@@ -34,7 +34,7 @@ test("invalid stored preferences fall back per field rather than losing the whol
   });
   expect(prefs).toMatchObject({
     theme: "light", lightPalette: {}, darkPalette: { accent: "blue" },
-    language: "en", sendShortcut: "enter", defaultWorkspace: "", defaultIsolation: "worktree", showContextUsage: false,
+    language: "en", sendShortcut: "enter", defaultWorkspace: "", defaultIsolation: "local", showContextUsage: false,
     voiceDictionary: ["word"], voiceRecent: [{ text: "normal", at: 123 }]
   });
   expect(prefs.darkPalette).not.toHaveProperty("foreground");

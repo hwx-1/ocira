@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import type { AttachmentInfo } from "@myagent/protocol-sdk";
-import { attachmentInfo, isImageAttachment, requireAttachments, saveDocumentArtifact } from "../system/attachments.js";
+import { attachmentInfo, isImageAttachment, requireAttachments, saveDocumentArtifact, type WorkspaceArtifactTarget } from "../system/attachments.js";
 import type { DocumentPlan } from "./document-intent.js";
 import { ARTIFACT_FORMAT_IDS, getArtifactFormat, type ArtifactFormatId } from "./formats.js";
 import type { DocumentInput } from "./generate.js";
@@ -297,7 +297,7 @@ const bundleFileSchema = z.object({
   content: z.string().max(24_000)
 });
 
-function buildScopedSchema(formats: readonly ArtifactFormatId[]) {
+function buildScopedSchema(formats: readonly ArtifactFormatId[], allowOutputPath = false) {
   const allowed = formats.length > 0
     ? z.enum(formats as [ArtifactFormatId, ...ArtifactFormatId[]])
     : z.enum(ARTIFACT_FORMAT_IDS);
@@ -311,6 +311,14 @@ function buildScopedSchema(formats: readonly ArtifactFormatId[]) {
       bullets: z.array(z.string().max(600)).max(14).optional()
     })).max(24).default([])
   };
+  if (allowOutputPath) {
+    shape.outputPath = z
+      .string()
+      .trim()
+      .max(240)
+      .optional()
+      .describe("可选：写入项目目录时的相对路径（如 docs/architecture.md）；留空则写入默认产物目录");
+  }
   if (has(["xlsx", "csv", "tsv", "json", "yaml", "xml", "sql", "html", "md"])) {
     shape.tables = z.array(tableSchema).max(12).optional();
   }
@@ -372,8 +380,22 @@ function checkBody(input: DocumentInput) {
   }
 }
 
+export interface DocumentWorkspaceDelivery {
+  /** 动态读取当前执行根目录（直连模式为主项目目录，工作树模式为任务工作树） */
+  getWorkspaceRoot: () => string | undefined;
+  /** 未显式指定 outputPath 时的相对子目录（默认 "artifacts"，空字符串表示项目根目录） */
+  workspaceDir?: string;
+  onWritten?: WorkspaceArtifactTarget["onWritten"];
+}
+
 /** One bounded, cancellable collection per user turn, shared across task nodes. */
-export function createDocumentOutput(plan: DocumentPlan, onArtifact: (artifact: AttachmentInfo) => void, signal: AbortSignal) {
+export function createDocumentOutput(
+  plan: DocumentPlan,
+  onArtifact: (artifact: AttachmentInfo) => void,
+  signal: AbortSignal,
+  options?: { workspaceDelivery?: DocumentWorkspaceDelivery }
+) {
+  const workspaceDelivery = options?.workspaceDelivery;
   const formats = plan.formats.join("、");
   const categories = new Set(plan.formats.map(f => getArtifactFormat(f).category));
   const hints: string[] = [];
@@ -389,13 +411,18 @@ export function createDocumentOutput(plan: DocumentPlan, onArtifact: (artifact: 
   if (categories.has("schedule") || categories.has("archive")) {
     hints.push("日历/名片/字幕可传 events / contacts / subtitles 或 rawContent；zip 打包传 files 数组。");
   }
+  const dirLabel = workspaceDelivery
+    ? (workspaceDelivery.workspaceDir?.trim() ? `${workspaceDelivery.workspaceDir.trim()}/` : "项目根目录")
+    : "";
   const rule = [
-    `【本轮文件交付】用 create_document 生成 ${formats} 文件，保存在本机会话，与项目目录隔离。`,
+    workspaceDelivery
+      ? `【本轮文件交付】用 create_document 生成 ${formats} 文件，会自动直接写入当前项目目录（默认落在 ${dirLabel}，外部编辑器如 Cursor 同步可见），并在会话中展示预览卡片。如需指定项目内路径可传 outputPath（如 docs/report.md）。`
+      : `【本轮文件交付】用 create_document 生成 ${formats} 文件，保存在本机会话，与项目目录隔离。`,
     plan.note ?? "",
     ...hints,
     plan.formats.length > 1 ? "同一内容只调用一次，系统自动补齐其余兼容格式；不同内容（如矢量图与设计令牌）可分别调用。" : "",
     plan.splitChapters ? "把合并版各章作为带 heading 的 sections 一次提交，系统另存分篇文件。用返回的 chapters 列出分篇链接。" : "",
-    "成功后在总结或表格中引用工具返回的 link。不要编造下载链接、路径或输出二进制。"
+    "成功后在总结或表格中引用工具返回的 link（如已写入项目也一并说明相对路径）。不要编造下载链接、路径或输出二进制。"
   ].filter(Boolean).join("\n");
   const saved: DocumentInput[] = [];
   const failures = new Map<string, string>();
@@ -407,7 +434,7 @@ export function createDocumentOutput(plan: DocumentPlan, onArtifact: (artifact: 
     if (disabled) throw new Error("本轮已停止生成文件");
   };
 
-  async function save(input: DocumentInput) {
+  async function save(input: DocumentInput & { outputPath?: string }) {
     checkActive();
     if (count >= MAX_FILES) throw new Error(`本轮最多生成 ${MAX_FILES} 个文件`);
     checkBody(input);
@@ -416,9 +443,27 @@ export function createDocumentOutput(plan: DocumentPlan, onArtifact: (artifact: 
       const { generateDocument } = await import("./generate.js");
       const bytes = await generateDocument(input);
       checkActive();
-      const artifact = saveDocumentArtifact(bytes, input.title, input.format);
+      const workspaceRoot = workspaceDelivery?.getWorkspaceRoot();
+      const artifact = saveDocumentArtifact(
+        bytes,
+        input.title,
+        input.format,
+        workspaceRoot && workspaceDelivery
+          ? {
+              workspaceRoot,
+              workspaceDir: workspaceDelivery.workspaceDir,
+              outputPath: input.outputPath,
+              onWritten: workspaceDelivery.onWritten
+            }
+          : undefined
+      );
       onArtifact(artifact);
-      return { name: artifact.name, size: artifact.size, link: `[${artifact.name.replace(/[\[\]]/g, "_")}](artifact:${artifact.id})` };
+      return {
+        name: artifact.name,
+        size: artifact.size,
+        ...(artifact.relativePath && { relativePath: artifact.relativePath, savedToWorkspace: true }),
+        link: `[${artifact.name.replace(/[\[\]]/g, "_")}](artifact:${artifact.id})`
+      };
     } catch (error) {
       count--;
       throw error;
@@ -427,7 +472,7 @@ export function createDocumentOutput(plan: DocumentPlan, onArtifact: (artifact: 
 
   // Publish chapter receipts in the tool response so the model can link to
   // the actual files in a table. Use the first document as the merged edition.
-  async function publish(input: DocumentInput) {
+  async function publish(input: DocumentInput & { outputPath?: string }) {
     const main = await save(input);
     saved.push(input);
     failures.delete(input.format);
@@ -450,12 +495,14 @@ export function createDocumentOutput(plan: DocumentPlan, onArtifact: (artifact: 
     return { ...main, chapters, warning: chapterNotice || undefined };
   }
 
-  const scopedSchema = buildScopedSchema(plan.formats);
+  const scopedSchema = buildScopedSchema(plan.formats, Boolean(workspaceDelivery));
   const documentTool = tool({
-    description: `生成本轮可下载的真实文件（${formats}）。title 不带路径或扩展名。支持按格式传 sections / tables / diagram / mindmap / scene3d / cad2d / rawContent 等结构化内容。`,
+    description: workspaceDelivery
+      ? `生成本轮真实文件（${formats}）并自动写入当前项目目录。title 不带路径或扩展名；可选传 outputPath 指定项目内相对路径。支持按格式传 sections / tables / diagram / mindmap / scene3d / cad2d / rawContent 等结构化内容。`
+      : `生成本轮可下载的真实文件（${formats}）。title 不带路径或扩展名。支持按格式传 sections / tables / diagram / mindmap / scene3d / cad2d / rawContent 等结构化内容。`,
     parameters: scopedSchema,
     execute: async (rawInput) => {
-      const input = rawInput as DocumentInput;
+      const input = rawInput as DocumentInput & { outputPath?: string };
       if (!plan.formats.includes(input.format)) return { ok: false, error: `本轮请使用 ${formats}` };
       try {
         return { ok: true, ...await publish({ ...input, sections: input.sections ?? [] }) };

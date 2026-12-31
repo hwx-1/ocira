@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Save } from "lucide-react";
+import { Code2, Columns2, Eye, Loader2, Save } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { currentTheme, type EditorTheme } from "../../lib/monaco-setup";
-import type { FsReadResult } from "../../lib/workspace-types";
+import { detectFilePreviewKind, type PreviewViewMode } from "../../lib/preview-types";
+import { baseName, type FsReadResult } from "../../lib/workspace-types";
 import { CodeEditor, type CodeEditorHandle } from "../editor/CodeEditor";
+import { UnifiedPreviewBody } from "../preview/UnifiedPreviewBody";
 
 interface EditorPaneProps {
   paneId: string;
@@ -24,6 +26,9 @@ export function EditorPane({ filePath }: EditorPaneProps) {
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const previewKind = filePath ? detectFilePreviewKind(filePath) : null;
+  const [viewMode, setViewMode] = useState<PreviewViewMode>(() => (previewKind ? "split" : "code"));
+  const [liveContent, setLiveContent] = useState("");
 
   // 主题跟随外壳（设置页切换 / 系统深浅色）
   useEffect(() => {
@@ -46,6 +51,7 @@ export function EditorPane({ filePath }: EditorPaneProps) {
     setState({ loading: true, error: null, content: "", binary: false });
     setDirty(false);
     setNotice(null);
+    setViewMode(detectFilePreviewKind(filePath) ? "split" : "code");
     daemonRpc
       .request<FsReadResult>("fs.read", { path: filePath })
       .then((res) => {
@@ -55,6 +61,7 @@ export function EditorPane({ filePath }: EditorPaneProps) {
           return;
         }
         setState({ loading: false, error: null, content: res.content, binary: res.binary });
+        setLiveContent(res.content);
       })
       .catch((err: unknown) => {
         if (!alive) return;
@@ -107,10 +114,40 @@ export function EditorPane({ filePath }: EditorPaneProps) {
 
   return (
     <div className="flex h-full w-full min-h-0 flex-col">
-      <div className="flex h-7 shrink-0 items-center gap-2 border-b border-line px-2 text-[11px] text-fg-muted">
+      <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line px-2 text-[11px] text-fg-muted">
         <span className="min-w-0 flex-1 truncate" title={filePath}>
           {filePath}
         </span>
+        {previewKind && (
+          <div role="tablist" aria-label="分屏文件视图" className="inline-flex shrink-0 items-center rounded-md bg-subtle p-0.5">
+            {(
+              [
+                { id: "code", label: "源码", Icon: Code2 },
+                { id: "split", label: "分屏", Icon: Columns2 },
+                { id: "preview", label: "预览", Icon: Eye }
+              ] as const
+            ).map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={viewMode === id}
+                onClick={() => {
+                  const latest = editorRef.current?.getValue();
+                  if (typeof latest === "string") setLiveContent(latest);
+                  setViewMode(id);
+                  if (id !== "preview") requestAnimationFrame(() => editorRef.current?.layout());
+                }}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+                  viewMode === id ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                <Icon size={11} />
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         {dirty && <span className="text-amber">未保存</span>}
         {notice && <span className="text-fg-faint">{notice}</span>}
         <button
@@ -123,16 +160,34 @@ export function EditorPane({ filePath }: EditorPaneProps) {
           保存
         </button>
       </div>
-      <div className="min-h-0 flex-1">
-        <CodeEditor
-          ref={editorRef}
-          path={filePath}
-          content={state.content}
-          theme={theme}
-          onChange={() => setDirty(true)}
-          onSave={(value) => void save(value)}
-          onCursor={() => undefined}
-        />
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div
+          className={`min-h-0 min-w-0 flex-1 ${viewMode === "split" && previewKind ? "border-r border-line" : ""}`}
+          hidden={Boolean(previewKind && viewMode === "preview")}
+        >
+          <CodeEditor
+            ref={editorRef}
+            path={filePath}
+            content={state.content}
+            theme={theme}
+            onChange={() => setDirty(true)}
+            onContentChange={previewKind && viewMode !== "code" ? setLiveContent : undefined}
+            onSave={(value) => void save(value)}
+            onCursor={() => undefined}
+          />
+        </div>
+        {previewKind && viewMode !== "code" && (
+          <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            <UnifiedPreviewBody
+              kind={previewKind}
+              content={liveContent || state.content}
+              title={baseName(filePath)}
+              filePath={filePath}
+              theme={theme === "myagent-dark" ? "dark" : "light"}
+              compact={viewMode === "split"}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

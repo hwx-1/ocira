@@ -167,7 +167,9 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     });
   }
   if (stepKind === "edit" &&
-      (!committed?.hasChanges || committed.commitSha === task.baseRef)) {
+      (task.isolation === "worktree"
+        ? (!committed?.hasChanges || committed.commitSha === task.baseRef)
+        : (intent.files?.applied ?? 0) <= 0)) {
     const dirty = intent.files?.dirty ?? (task.worktreeState === "active" && task.worktreePath && task.branchName && task.baseRef
       ? observeWorktreeDirty(worktree(task)) : undefined);
     const { diagnostic, error } = buildNoCommitDiagnostic({
@@ -280,6 +282,8 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       db.db.prepare("SELECT plan_recovery AS code FROM group_board_tasks WHERE id=? AND task_id=?")
         .get(projections.board.id, taskId) as { code?: string } | undefined : undefined;
     const actions = [...(intent.transcript?.interventions?.actions ?? [])];
+    if (intent.checks?.some(c => c.superseded && (c.status === "failed" || c.status === "stale"))) actions.push("check");
+    if (recovery?.code === "draft" || recovery?.code === "draft_check") actions.push("delivery");
     if (recovery?.code === "environment" || recovery?.code === "delivery" ||
         recovery?.code === "restart" || recovery?.code === "connection") actions.push(recovery.code);
     const interventions = compactInterventions(status, { ...intent.transcript?.interventions, actions }, error);
@@ -392,11 +396,18 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
     ? "没有本轮可交接的产出，未启动后续任务。" : undefined);
   const worker = task.workerId ? db.getWorker(task.workerId) : undefined;
   const hasContract = Boolean(worker?.run_task_id && db.getRunTask(worker.run_task_id)?.contract_json);
+  const resumedDraft = board?.planSourceId && db.db.prepare(
+    "SELECT 1 FROM group_board_tasks WHERE id=? AND task_id=? AND plan_recovery='draft_check'"
+  ).get(board.id, task.id);
+  const missingRecheck = resumedDraft && !options.reviewed &&
+    !options.checks?.some(check => !check.superseded && check.status === "passed" && check.exitCode === 0 && check.digest);
   const verdict = assessOutcome({
     status: options.status, round: task.round, error: options.error, input: options.input,
     cli: worker?.agent_kind === "cli",
-    reviewed: !!options.reviewed, unverifiable: options.unverifiable, reportError, checks: options.checks,
-    strictChecks: hasContract || board?.planKind === "verify"
+    reviewed: !!options.reviewed, unverifiable: options.unverifiable,
+    reportError: reportError || (missingRecheck && !options.checks?.some(c => !c.superseded && c.status !== "passed")
+      ? "已恢复上次草稿，仍需在当前文件上重新执行验证命令。" : undefined), checks: options.checks,
+    strictChecks: !!resumedDraft || hasContract || board?.planKind === "verify"
   });
   let intent: Intent = {
     ...verdict, transcript: options.transcript,

@@ -77,7 +77,7 @@ export type ArtifactDisplayCategory =
   | "archive"
   | "other";
 
-export type ArtifactPreviewMode = "markdown" | "svg-image" | "code" | "none";
+export type ArtifactPreviewMode = "markdown" | "html" | "svg-image" | "mermaid" | "table" | "code" | "none";
 
 export function attachmentFormat(file: Pick<AttachmentDisplay, "name" | "mimeType">): string {
   const lower = file.name.trim().toLowerCase();
@@ -101,12 +101,12 @@ export function attachmentFormat(file: Pick<AttachmentDisplay, "name" | "mimeTyp
 }
 
 const FORMAT_CATEGORIES: Record<string, ArtifactDisplayCategory> = {
-  PDF: "document", DOCX: "document", MD: "document", MARKDOWN: "document", RTF: "document", EPUB: "document", TXT: "document", LOG: "document", BIB: "document", TEX: "document",
+  PDF: "document", DOCX: "document", MD: "document", MARKDOWN: "document", MDX: "document", RTF: "document", EPUB: "document", TXT: "document", LOG: "document", BIB: "document", TEX: "document",
   PPTX: "presentation",
   XLSX: "spreadsheet", CSV: "spreadsheet", TSV: "spreadsheet",
-  JSON: "data", YAML: "data", YML: "data", XML: "data", TOML: "data", INI: "data", SQL: "data", HTML: "data",
+  JSON: "data", YAML: "data", YML: "data", XML: "data", TOML: "data", INI: "data", SQL: "data", HTML: "data", HTM: "data",
   SVG: "design", TOKENS: "design",
-  DRAWIO: "diagram", EXCALIDRAW: "diagram", MMD: "diagram", PUML: "diagram", DOT: "diagram", MM: "diagram", XMIND: "diagram",
+  DRAWIO: "diagram", EXCALIDRAW: "diagram", MMD: "diagram", MERMAID: "diagram", PUML: "diagram", DOT: "diagram", MM: "diagram", XMIND: "diagram",
   GLB: "model3d", GLTF: "model3d", OBJ: "model3d", STL: "model3d", SCAD: "model3d",
   DXF: "cad",
   ICS: "schedule", VCF: "schedule", SRT: "schedule", VTT: "schedule",
@@ -114,8 +114,8 @@ const FORMAT_CATEGORIES: Record<string, ArtifactDisplayCategory> = {
 };
 
 const CODE_PREVIEW_FORMATS = new Set([
-  "TOKENS", "JSON", "YAML", "YML", "XML", "TOML", "INI", "SQL", "HTML",
-  "CSV", "TSV", "TXT", "LOG", "BIB", "TEX", "MMD", "PUML", "DOT", "SCAD", "ICS", "VCF", "SRT", "VTT"
+  "TOKENS", "JSON", "YAML", "YML", "XML", "TOML", "INI", "SQL",
+  "TXT", "LOG", "BIB", "TEX", "PUML", "DOT", "SCAD", "ICS", "VCF", "SRT", "VTT"
 ]);
 
 export function artifactCategory(file: Pick<AttachmentDisplay, "name" | "mimeType">): ArtifactDisplayCategory {
@@ -123,10 +123,13 @@ export function artifactCategory(file: Pick<AttachmentDisplay, "name" | "mimeTyp
 }
 
 export function artifactPreviewMode(file: Pick<AttachmentDisplay, "kind" | "name" | "mimeType">): ArtifactPreviewMode {
-  if (file.kind !== "artifact") return "none";
+  if (file.kind === "image") return "none";
   const fmt = attachmentFormat(file);
-  if (fmt === "MD") return "markdown";
+  if (fmt === "MD" || fmt === "MARKDOWN" || fmt === "MDX") return "markdown";
+  if (fmt === "HTML" || fmt === "HTM") return "html";
   if (fmt === "SVG") return "svg-image";
+  if (fmt === "MMD" || fmt === "MERMAID") return "mermaid";
+  if (fmt === "CSV" || fmt === "TSV") return "table";
   if (CODE_PREVIEW_FORMATS.has(fmt)) return "code";
   return "none";
 }

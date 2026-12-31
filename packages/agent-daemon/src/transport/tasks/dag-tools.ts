@@ -38,7 +38,7 @@ import type { TaskHost } from "./task-host.js";
 import type { DagEngineHooks } from "../../orchestrator/dag-engine.js";
 
 /** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
-function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false, taskSignal?: AbortSignal) {
+export function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false, taskSignal?: AbortSignal) {
   if (!entry || typeof entry.execute !== "function") return entry;
   const execute = entry.execute.bind(entry);
   return {
@@ -112,7 +112,25 @@ export class DagTools {
           task.worktreePath === primary && this.tasks.approvals.isTrustedLocalWorkspaceAttempt(task, abortSignal)
           ? [task.workspacePath] : [];
         const fsTools = createWorkspaceTools({ primary, extra, reference }, taskId,
-          fileAuthority(this.tasks, taskId, entry, abortSignal, !!options?.delegated, canRequestExternalOutput),
+          fileAuthority(
+            this.tasks,
+            taskId,
+            entry,
+            abortSignal,
+            !!options?.delegated,
+            canRequestExternalOutput,
+            (info) => {
+              this.host.broadcast({
+                type: "fs.changed",
+                path: info.fullPath,
+                rootPath: info.rootPath,
+                relativePath: info.relativePath,
+                taskId,
+                kind: info.created ? "create" : "write",
+                source: "agent"
+              });
+            }
+          ),
           abortSignal, canRequestExternalOutput);
         const round = task && daemonDb.getTaskRound(taskId, task.round);
         const desktop = entry?.localWorkspace && entry.controller.signal === abortSignal && !options?.delegated &&

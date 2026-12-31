@@ -7,6 +7,14 @@ import { failureExplanation } from "../lib/task-answer";
 import { TaskThread } from "./TaskThread";
 import { TaskReliability } from "./settings/sections/TaskReliability";
 
+it("separates invalid group verdicts and valid blocks from successful reviews", () => {
+  const sample = { ...report, reviews: { affected: 3, rechecked: 2, passed: 1, blocked: 1, invalid: 1 } };
+  const zh = render(<TaskReliability report={sample} isEn={false} />);
+  expect(zh).toContain("自动补验 2 次");
+  expect(zh).toContain("最终通过 1 次，明确未通过 1 次，仍无有效结论 1 次");
+  expect(render(<TaskReliability report={sample} isEn />)).toContain("1 passed, 1 stayed blocked");
+});
+
 const report: TaskReliabilityReport = {
   limit: 500, total: 4, completed: 2, failed: 1, waiting: 1, cancelled: 0, interrupted: 0,
   retried: 2, recovered: 1, issues: [

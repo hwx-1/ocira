@@ -396,6 +396,18 @@ it.each([
   expect(db.currentGroupPlan(name)?.state).toBe("paused");
 });
 
+it("sends a document-only correction to the current worker and downstream steps without creating new work", async () => {
+  const { hub, send, tasks, answer } = fixture("steer-document");
+  await send("@all 开始实现多会话功能", "start");
+  const id = tasks()[0]!.taskId!;
+  const note = "请沿用已复核的原排查报告，补齐首页直接 blur 的入口。仅按原分工交付文档，不修改业务代码，不合并或推送。";
+  await send(note, "scope");
+  expect(hub.tasks.state.activeTasks.get(id)?.groupSteering).toEqual([note]);
+  expect(db.currentGroupPlan("steer-document")?.guidance).toEqual([expect.objectContaining({ content: note })]);
+  expect(db.listWorkers({ groupId: "steer-document" })).toHaveLength(1);
+  expect(answer).toHaveBeenCalledTimes(1);
+});
+
 it("allows mid-run direction adjustments during an active plan and propagates guidance to running and downstream steps", async () => {
   const { hub, send, tasks, answer } = fixture("mid-run-steer");
   await send("@all 开始实现多会话功能", "start");
@@ -1498,3 +1510,118 @@ it("resumes a legacy inventory as analysis and leaves its original failure intac
   expect(db.db.prepare("SELECT plan_recovery code FROM group_board_tasks WHERE id=?").get(before.id))
     .toMatchObject({code:"delivery"});
 });
+
+it.each(["recheck", "updated", "conflict", "stale", "unverified", "user-commit", "mixed-commit", "link", "new-member", "read-only"] as const)(
+  "preserves the failed branch and resumes only the same worker's verified file writes (%s)", async mode => {
+    const { settleAttempt } = await import("../system/task-settlement.js");
+    const { workspaceWriter } = await import("../sandbox/workspace-writer.js");
+    const { fileAuthority } = await import("./tasks/file-access.js");
+    const { resolveSafePathInRoots } = await import("../sandbox/fs-safe.js");
+    const { captureFiles } = await import("../delivery/evidence.js");
+    const { restoreGroupDrafts } = await import("./tasks/group-drafts.js");
+    const { reportChecks } = await import("../testing/report-checks.js");
+    const { reviewWorktree } = await import("../sandbox/worktree-transaction.js");
+    const project = path.join(root, "draft-" + mode);
+    fs.mkdirSync(project);
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, stdio: "pipe", encoding: "utf8" }).trim();
+    git(project, "init", "-q", "-b", "main");
+    git(project, "config", "user.name", "Test");
+    git(project, "config", "user.email", "test@invalid");
+    fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({ devDependencies: { prettier: "3" } }));
+    git(project, "add", "package.json");
+    git(project, "commit", "-qm", "initial");
+    const name = "plans/investigation.md";
+    const groupId = "draft-" + mode;
+    const { hub, send, tasks, answer } = fixture(groupId, project);
+    answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 20,
+      content: block([{ ...rows[0], kind: "edit", work: "写入排查报告", outputs: [name] },
+        { ...rows[1], kind: "verify", work: "检查报告内容" }]) }]);
+    await send("@all 开始编写排查报告", "initial");
+    const prepare = () => {
+      const id = tasks()[0]!.taskId!;
+      const info = hub.tasks.worktrees.materializeTaskWorktree(db.getTask(id)!);
+      const worker = db.getTask(id)!;
+      const entry = hub.tasks.state.activeTasks.get(id)!;
+      const signal = entry.controller.signal;
+      const dir = fs.realpathSync(info.worktreePath);
+      entry.fileBaseline = captureFiles(dir, tasks()[0]!.deliveryContract, true,
+        target => hub.tasks.approvals.fileAccess(worker, signal, target));
+      expect(entry.fileBaseline?.issue, worker.status).toBeUndefined();
+      expect(entry.fileBaseline).toMatchObject({ outputs: [name], before: [null] });
+      return { info, worker, dir, entry, signal, file: path.join(dir, name) };
+    };
+    const first = prepare();
+    const { recordPossibleChanges } = await import("../system/task-checkpoint.js");
+    expect(recordPossibleChanges(first.worker.id, first.entry.attemptId)).toBe(true);
+    const writer = workspaceWriter(first.worker.id, fileAuthority(hub.tasks, first.worker.id,
+      first.entry, first.signal, false, () => false), false, first.signal);
+    const wrote = await writer.write(resolveSafePathInRoots(first.dir, undefined, name), name, "report",
+      { kind: "file", content: "original draft\n" });
+    expect(wrote, JSON.stringify(wrote)).toMatchObject({ status: "applied" });
+    fs.writeFileSync(path.join(first.dir, "unrelated"), "never import");
+    const checks = mode === "stale" || mode === "unverified" ? await reportChecks(first.dir, name, false) : undefined;
+    const firstReceipt = settleAttempt(first.worker, {
+      status: "failed", error: "检查失败", attemptId: first.entry.attemptId, commit: false, checks,
+      fileBaseline: first.entry.fileBaseline, transcript: { content: "排查文档等待复核" }
+    });
+    expect(firstReceipt?.status).toBe("failed");
+    answer.mockResolvedValueOnce([]);
+    await hub.autoDispatch.coordinator.pump(groupId);
+    expect(db.currentGroupPlan(groupId)?.state).toBe("paused");
+    if (mode === "updated") fs.writeFileSync(first.file, "user changes");
+    if (mode === "link") {
+      fs.unlinkSync(first.file);
+      fs.symlinkSync(path.join(first.dir, "unrelated"), first.file);
+    }
+    if (mode === "user-commit" || mode === "mixed-commit") {
+      git(first.dir, "add", "--", name);
+      if (mode === "mixed-commit") git(first.dir, "add", "--", "unrelated");
+      git(first.dir, "commit", "-qm", "reviewed");
+    }
+    await send("继续", "resume");
+    await hub.autoDispatch.coordinator.pump(groupId);
+    const next = prepare();
+    expect(next.worker.id).not.toEqual(first.worker.id);
+    if (mode === "new-member") db.db.prepare("UPDATE task_attempts SET group_membership='old' WHERE id=?")
+      .run(first.entry.attemptId);
+    if (mode === "conflict") {
+      fs.mkdirSync(path.dirname(next.file), { recursive: true });
+      fs.writeFileSync(next.file, "existing");
+    }
+    if (mode === "read-only") settings.update({ sandbox: { mode: "read-only" } });
+    const hint = await restoreGroupDrafts(hub.tasks, next.worker, next.entry);
+    if (mode === "read-only") settings.update({ sandbox: { mode: "full-access" } });
+    expect(fs.existsSync(path.join(next.dir, "unrelated"))).toBe(false);
+    expect(fs.existsSync(first.file)).toBe(true);
+    if (mode === "conflict") return expect(fs.readFileSync(next.file, "utf8")).toBe("existing");
+    if (["new-member", "updated", "user-commit", "mixed-commit", "link", "read-only"].includes(mode)) {
+      if (mode === "user-commit") expect(hint).toContain(git(first.dir, "rev-parse", "HEAD"));
+      if (mode === "mixed-commit") expect(hint).not.toContain(git(first.dir, "rev-parse", "HEAD"));
+      expect(fs.existsSync(next.file)).toBe(false);
+      return;
+    }
+    expect(hint).toContain("已带入上次草稿");
+    expect(fs.readFileSync(next.file, "utf8")).toBe(checks ? "verified report\n" : "original draft\n");
+    expect(next.entry.restoredDraft).toMatchObject({ count: 1, before: { ok: true }, needsRecheck: !!checks });
+    const final = mode === "unverified" ? undefined : await reportChecks(next.dir, name);
+    const receipt = settleAttempt(next.worker, {
+      status: "completed", attemptId: next.entry.attemptId, commit: true, checks: final,
+      checkedRevision: reviewWorktree(next.info), fileBaseline: next.entry.fileBaseline,
+      transcript: { content: "已核实排查报告" }
+    });
+    if (mode === "unverified") {
+      expect(receipt?.status).toBe("failed");
+      expect(git(next.dir, "rev-parse", "HEAD")).toBe(next.info.baseRef);
+      return;
+    }
+    expect(receipt?.status).toBe("completed");
+    expect(git(next.dir, "diff", "--name-only", next.info.baseRef, "HEAD")).toEqual(name);
+    expect(git(project, "rev-parse", "HEAD")).toBe(next.info.baseRef);
+    expect(db.db.prepare("SELECT status FROM task_attempts WHERE id=?").get(first.entry.attemptId))
+      .toMatchObject({ status: "failed" });
+    expect(db.groupStepReceipt(next.worker.id)).toMatchObject({ status: "completed", fileOutcome: "satisfied" });
+    await hub.autoDispatch.coordinator.pump(groupId);
+    expect(tasks()[1]?.status).toBe("claimed");
+  }, 20_000
+);

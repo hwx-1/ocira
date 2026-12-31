@@ -74,6 +74,8 @@ export function migrateChatMessages(db: Database.Database) {
   }
   const attachmentCols = db.prepare("PRAGMA table_info(attachments)").all() as { name: string }[];
   if (!attachmentCols.some((c) => c.name === "kind")) db.exec("ALTER TABLE attachments ADD COLUMN kind TEXT");
+  if (!attachmentCols.some((c) => c.name === "workspace_path")) db.exec("ALTER TABLE attachments ADD COLUMN workspace_path TEXT");
+  if (!attachmentCols.some((c) => c.name === "relative_path")) db.exec("ALTER TABLE attachments ADD COLUMN relative_path TEXT");
   if (!chatMessageCols.some((c) => c.name === "task_id")) {
     db.exec("ALTER TABLE chat_messages ADD COLUMN task_id TEXT");
   }

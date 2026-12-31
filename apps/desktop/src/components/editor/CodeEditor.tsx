@@ -23,6 +23,8 @@ interface CodeEditorProps {
   theme: EditorTheme;
   /** 只通知"内容变了"，不传全文：避免每敲一个键都让父组件重渲染整棵树 */
   onChange: () => void;
+  /** 可选：仅在开启实时分屏预览时触发（防抖后回传当前缓冲区全文） */
+  onContentChange?: (value: string) => void;
   onSave: (value: string) => void;
   onCursor: (pos: { line: number; column: number }) => void;
 }
@@ -52,7 +54,7 @@ const BASE_OPTIONS: MonacoTypes.editor.IStandaloneEditorConstructionOptions = {
 
 /** Monaco 编辑器壳：一个实例 + 每文件一个 model（切换标签保住撤销栈与光标位置） */
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(props, ref) {
-  const { path, content, readOnly = false, theme, onChange, onSave, onCursor } = props;
+  const { path, content, readOnly = false, theme, onChange, onContentChange, onSave, onCursor } = props;
   const { prefs } = usePrefs();
   const { fontFamily, fontSize } = codeTypography(prefs);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -60,9 +62,10 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const activePathRef = useRef<string | null>(null);
   const replacing = useRef(false);
   const contentRef = useRef(content);
-  const callbacksRef = useRef({ onChange, onSave, onCursor });
+  const previewTimerRef = useRef<number | undefined>(undefined);
+  const callbacksRef = useRef({ onChange, onContentChange, onSave, onCursor });
   contentRef.current = content;
-  callbacksRef.current = { onChange, onSave, onCursor };
+  callbacksRef.current = { onChange, onContentChange, onSave, onCursor };
 
   useImperativeHandle(
     ref,
@@ -113,12 +116,21 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       callbacksRef.current.onSave(editor.getValue());
     });
     const contentSub = editor.onDidChangeModelContent(() => {
-      if (!replacing.current) callbacksRef.current.onChange();
+      if (!replacing.current) {
+        callbacksRef.current.onChange();
+        if (callbacksRef.current.onContentChange) {
+          window.clearTimeout(previewTimerRef.current);
+          previewTimerRef.current = window.setTimeout(() => {
+            callbacksRef.current.onContentChange?.(editor.getValue());
+          }, 160);
+        }
+      }
     });
     const cursorSub = editor.onDidChangeCursorPosition((e) =>
       callbacksRef.current.onCursor({ line: e.position.lineNumber, column: e.position.column })
     );
     return () => {
+      window.clearTimeout(previewTimerRef.current);
       contentSub.dispose();
       cursorSub.dispose();
       editor.dispose();

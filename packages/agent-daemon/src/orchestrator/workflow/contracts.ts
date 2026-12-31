@@ -48,8 +48,14 @@ export interface RuntimeDagNode extends PlannedDagNode {
   pendingEffects?: Set<string>;
   /** Bound from the current user request, not from prior tool output. */
   requestedCommand?: string;
+  /** A host-classified group setup needs the approved shell and reads, never a file writer. */
+  environmentSetup?: { command?: string };
+  /** Host-planned invocation only. The dependent probe owns version acceptance. */
+  sessionCheckId?: string;
   /** Only for a dedicated Node version step bound to the original request. */
   nodeProbe?: string;
+  /** A fresh-session check after a single explicit local setup script. */
+  sessionSetter?: string;
   /** The user explicitly accepts diagnosing a concrete blocker as the deliverable. */
   diagnoseAuth?: boolean;
   diagnosisReportFor?: string;
@@ -97,6 +103,11 @@ export interface DagEngineHooks {
   registerWorkflow?: (taskId: string, signal: AbortSignal | undefined, round: number,
     nodes: ReadonlyMap<string, RuntimeDagNode>, options: { generated: boolean; suggest: SuggestionSource }) => WorkflowEdits | undefined;
   getRunContract?: (taskId: string) => ProtectedRun | undefined;
+  getRestoredDraft?: (taskId: string, signal?: AbortSignal) => {
+    before: import("../workspace-evidence.js").Snapshot;
+    needsRecheck: boolean;
+    count: number;
+  } | undefined;
   /** Verify recorded host-side validation checks before exiting the turn so the agent can self-heal in-loop. */
   verifyWorkspaceChecks?: (taskId: string, signal?: AbortSignal) => Promise<TaskCheckReceipt[] | undefined>;
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;

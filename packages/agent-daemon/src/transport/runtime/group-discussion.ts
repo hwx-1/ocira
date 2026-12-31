@@ -25,6 +25,7 @@ export class GroupDiscussion {
   constructor(private readonly services: Pick<DaemonRuntime, "connections" | "plugins" | "autoDispatch" | "events" | "terminal" | "chatMcp" | "chatComputer">) {}
 
   private readonly active = new Map<string, { groupId: string; threadId: string; replay: (notify: (event: unknown) => void) => void }>();
+  get busy() { return this.active.size > 0; }
 
   /** Send on the ordered event channel. A late history RPC response must never
    * overwrite a newer delta, and other clients must not receive this replay. */
@@ -49,6 +50,8 @@ export class GroupDiscussion {
     skillsPrompt?: string;
     direction?: string;
     discussionOnly?: boolean;
+    /** One bounded recheck, with no new worker, tools, or chat turn. */
+    reviewFeedback?: (response: string) => string | undefined;
     /** Reviews commit together with the plan transition. The normal chat writer must not publish them independently. */
     commitReview?: (draft: { botId: string; content: string; meta: Record<string, unknown> }) => GroupMessageRow;
     executionOwner?: string;
@@ -186,28 +189,44 @@ export class GroupDiscussion {
               thinkingStartedAt = performance.now();
               stage("thinking", { active: true });
             };
-            for await (const part of boundedReply(continueTextStream(messages, startStream, signal), signal)) {
-              signal.throwIfAborted();
-              if (part.type === "text-delta" && typeof part.textDelta === "string") {
-                if (part.textDelta.trim()) {
-                  idle.progress(true);
-                  finishThinking();
+            const readAnswer = async (input: CoreMessage[]) => {
+              for await (const part of boundedReply(continueTextStream(input, startStream, signal), signal)) {
+                signal.throwIfAborted();
+                if (part.type === "text-delta" && typeof part.textDelta === "string") {
+                  if (part.textDelta.trim()) {
+                    idle.progress(true);
+                    finishThinking();
+                  }
+                  draft.append(part.textDelta);
+                } else if (part.type === "step-finish" && typeof part.replacement === "string") {
+                  draft.correct(part.replacement, part.removeChars ?? 0);
+                } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
+                  idle.progress(false);
+                  emitThinking(part.textDelta);
+                } else if (part.type === "error") {
+                  throw part.error instanceof Error ? part.error : new Error(String(part.error));
                 }
-                draft.append(part.textDelta);
-              } else if (part.type === "step-finish" && typeof part.replacement === "string") {
-                draft.correct(part.replacement, part.removeChars ?? 0);
-              } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
-                idle.progress(false);
-                emitThinking(part.textDelta);
-              } else if (part.type === "error") {
-                throw part.error instanceof Error ? part.error : new Error(String(part.error));
               }
-            }
 
-            // continueTextStream can return normally on cancellation.
-            signal.throwIfAborted();
-            const { body: finalText, progress } = finishDraft();
-            if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
+              // continueTextStream can return normally on cancellation.
+              signal.throwIfAborted();
+              return finishDraft();
+            };
+            let answer = await readAnswer(messages);
+            // Keep the original grant, cancellation, model route and deadline.
+            // Only the final answer can enter the review transaction. Untrusted
+            // text from an invalid answer is never copied into the retry prompt.
+            const feedback = options.commitReview && options.reviewFeedback?.(answer.body);
+            if (feedback) {
+              signal.throwIfAborted();
+              draft.reset();
+              stage("retry", { attempt: 1, waitMs: 0 });
+              answer = await readAnswer([...messages.slice(0, -1), {
+                role: "user", content: snapshot.userPrompt + "\n\n" + feedback
+              }]);
+            }
+            const { body: finalText, progress } = answer;
+            if (!finalText && !options.commitReview) throw new Error("模型没有返回回复内容，请重试或切换模型。");
             const ingested = options.commitReview ? { text: finalText, assets: [] } : ingestGeneratedAssets({
               text: finalText, projectPath: options.projectPath, sandbox: saveAssets && !options.discussionOnly ? engineSettings.get().sandbox : undefined
             });

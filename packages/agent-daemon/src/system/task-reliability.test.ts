@@ -11,6 +11,33 @@ beforeEach(() => {
   `);
 });
 afterEach(() => db.close());
+
+it("distinguishes a changed checkout from a permission refusal", () => {
+  expect(issueCode("只读分析或复测产生了文件改动，未作为交付。")).toBe("delivery");
+  expect(issueCode("只读沙箱禁止修改文件")).toBe("permission");
+});
+
+it("separates lead review corrections from completed workers, including legacy pauses", () => {
+  db.exec("CREATE TABLE group_messages(id INTEGER PRIMARY KEY, sender TEXT, meta TEXT)");
+  const insert = db.prepare("INSERT INTO group_messages(sender,meta) VALUES(?,?)");
+  const emit = (state: string, continuation?: string, result?: string, sender = "system") =>
+    insert.run(sender, JSON.stringify({ planSnapshot: { state, continuation },
+      reviewCorrection: result && { issue: "format", result }, private: "secret" }));
+  emit("paused", "review");
+  emit("paused", "retry");
+  emit("paused", "review", "invalid");
+  emit("paused", "repair", "BLOCKED");
+  emit("completed", undefined, "PASS");
+  emit("completed", undefined, "PASS", "bot");
+  insert.run("system", "not json");
+  const report = taskReliability(db);
+  expect(report.total).toBe(0);
+  expect(report.reviews).toEqual({ affected: 4, rechecked: 3, passed: 1, blocked: 1, invalid: 2 });
+  expect(JSON.stringify(report)).not.toContain("secret");
+  for (let i = 0; i < report.limit; i++) emit("executing");
+  expect(taskReliability(db).reviews).toBeUndefined();
+});
+
 function append(seq: number, status: string, interventions?: unknown, error?: string) {
   db.prepare("INSERT INTO task_attempts VALUES(?,?,?,?,?)").run("task", seq, JSON.stringify({ interventions }), status, seq);
   db.prepare("INSERT INTO task_events VALUES(?,?,?)").run(seq, "task", JSON.stringify({ error }));
@@ -20,6 +47,9 @@ it.each([
   ["本轮存在未完成节点（2 个）。原因：报告验证失败，但未观察到对应的失败命令", "verification"],
   ["没有观察到通过的验证命令或符合要求的静态检查", "verification"],
   ["本步骤要求修改文件，但未取得相对于任务基线的新提交。已停止后续派发。", "delivery"],
+  ["本步骤要求修改文件，但未取得相对于任务基线的新提交（共调用 43 次查询/只读工具，但未执行任何文件写入，工作区无改动）。已停止后续派发。", "delivery"],
+  ["本步骤要求修改文件，但未取得相对于任务基线的新提交（执行期间有 1 次操作审批被拒绝，本地 0 次文件写入）。", "permission"],
+  ["本轮存在未完成节点（2 个）：检查网络、配置认证。原因：命令执行失败（退出码 7）", "check"],
   ["后台命令尚未结束或缺少退出码", "background"],
   ["验证命令失败", "check"],
   ["目标服务拒绝认证或访问", "authorization"],

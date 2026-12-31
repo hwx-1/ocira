@@ -17,11 +17,14 @@ const labels: Record<TaskIssueCode, [string, string]> = {
 };
 
 export function TaskReliability({ report, isEn }: { report: TaskReliabilityReport; isEn: boolean }) {
-  const { total, failed, recovered, completed, retried, waiting, interrupted, cancelled, issues } = report;
+  const { total, failed, recovered, completed, retried, waiting, interrupted, cancelled, issues, reviews } = report;
   return <details className="my-2 text-[13px] tabular-nums" open>
     <summary className="cursor-pointer py-2 font-medium text-fg">
       {isEn ? `Task diagnostics · ${total} recent runs` : `任务诊断 · 最近 ${total} 轮`}
     </summary>
+    {reviews && <p className="leading-6 text-fg-muted">{isEn
+      ? `Group reviews are counted separately across the last ${report.limit} plan updates. ${reviews.affected} lacked a valid verdict. Ocira rechecked ${reviews.rechecked} automatically. ${reviews.passed} passed, ${reviews.blocked} stayed blocked and ${reviews.invalid} ended without a valid verdict.`
+      : `群聊验收单独统计。最近 ${report.limit} 条计划状态中，有 ${reviews.affected} 次验收结论无效，自动补验 ${reviews.rechecked} 次。最终通过 ${reviews.passed} 次，明确未通过 ${reviews.blocked} 次，仍无有效结论 ${reviews.invalid} 次。`}</p>}
     {total === 0 ? <p className="text-fg-muted">{isEn ? "No settled task runs yet." : "本机还没有已结束的执行记录。"}</p> : <>
       <p className="leading-6 text-fg-muted">{isEn
         ? `${completed} completed, ${failed} failed, ${waiting} waiting for input, ${cancelled} cancelled and ${interrupted} interrupted.`

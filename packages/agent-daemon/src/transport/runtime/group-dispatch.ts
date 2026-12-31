@@ -72,6 +72,7 @@ export class GroupDispatch {
             groupId,
             groupThreadId: threadId,
             botId: bot.id,
+            isolation: group.isolation,
             keepOpen: true
           });
           this.dispatchBreaker.recordSuccess(breakerKey);
@@ -84,15 +85,17 @@ export class GroupDispatch {
           });
           continue;
         }
-        // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
+        // 遵循群聊隔离模式（默认 local 直连原项目；如群聊选用 worktree 或基于提交的文件转交则使用独立 worktree）
         const extraRoots = groupProjectPaths(group)
           .slice(1)
           .filter((dir) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory());
+        const workerIsolation = params.request ? "worktree" : group.isolation;
         const dispatched = this.services.tasks.workers.createWorkerAndLaunch({
           // Only live desktop commands carry an owner. Autonomous board claims and mail never do.
           desktopOwner: params.desktopOwner,
           groupStep: params.groupStep,
           request: params.request,
+          isolation: workerIsolation,
           deliveryContract: mode === "task" && !params.request && !params.groupStep
             ? directedFiles(params.userRequest ?? content, bot, targets) : undefined,
           groupId,

@@ -76,6 +76,21 @@ it("stops a provider which ignores cancellation even if it keeps announcing prog
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it("clears a malformed review and its outline before the read-only correction", () => {
+  vi.useFakeTimers();
+  const frames: unknown[] = [];
+  const draft = new GroupReplyDraft(frame => frames.push(frame), publicReviewText);
+  draft.append('【思路摘要】REVIEW：BLOCKED private\n第一份答复\n**REVIEW：BLOCKED private**');
+  expect(draft.finish().body).toContain("private");
+  expect(draft.snapshot()).toEqual({ replace: true, delta: "第一份答复", summary: "" });
+  draft.reset();
+  expect(draft.snapshot()).toEqual({ replace: true, delta: "", summary: "" });
+  draft.append("核对完成\nREVIEW: PASS");
+  expect(draft.finish().body).toBe("核对完成\nREVIEW: PASS");
+  expect(JSON.stringify(frames)).not.toMatch(/private|BLOCKED|REVIEW/);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("never sends the machine directive in streamed tokens or reconnect snapshots", () => {
   vi.useFakeTimers();
   const frames: string[] = [];

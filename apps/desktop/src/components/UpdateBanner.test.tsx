@@ -1,11 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { requestDesktopRelaunch } from "./UpdateBanner";
+import { checkUpdateActivity, requestDesktopRelaunch } from "./UpdateBanner";
 import { zh } from "../locales/zh";
 import { en } from "../locales/en";
 
 describe("desktop update relaunch", () => {
+  it("checks again after download and warns only while the engine is working", async () => {
+    const read = vi.fn().mockResolvedValueOnce({ updateBusy: false }).mockResolvedValueOnce({ updateBusy: true });
+    expect(await checkUpdateActivity(read)).toBeNull();
+    expect(await checkUpdateActivity(read)).toBe("update.workActive");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not mistake a disconnected, older or unresponsive engine for an idle one", async () => {
+    expect(await checkUpdateActivity(async () => ({}))).toBe("update.stateUnknown");
+    expect(await checkUpdateActivity(async () => { throw new Error("offline"); })).toBe("update.stateUnknown");
+    vi.useFakeTimers();
+    try {
+      const stalled = checkUpdateActivity(() => new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(await stalled).toBe("update.stateUnknown");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("delegates restart to the native relaunch_desktop_app command", async () => {
     const invoker = vi.fn(async (_cmd: string) => {});
     await requestDesktopRelaunch(invoker);

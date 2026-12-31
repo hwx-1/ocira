@@ -1,4 +1,5 @@
 import { groupWorkerScope } from "../../system/group-handoff.js";
+import { restoreGroupDrafts } from "./group-drafts.js";
 import { assertReady, captureFiles } from "../../delivery/evidence.js";
 import { findGitIgnoredPaths } from "../../sandbox/worktree-transaction.js";
 import { boardFor } from "../../system/task-outcomes.js";
@@ -22,6 +23,7 @@ import { prepareTaskExecution } from "../../system/execution-preparation.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
 import { runHooks } from "../../system/hooks.js";
 import { runProjectEnv } from "../../system/project-env.js";
+import { engineSettings } from "../../system/settings.js";
 import { historySync } from "../../system/history-sync.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
@@ -42,7 +44,7 @@ interface TaskExecution {
 
 export class TaskPreparation {
   constructor(
-    private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady">,
+    private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady" | "appendGroupBoardMessage">,
     private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals" | "tools" | "context">
   ) {}
 
@@ -129,10 +131,43 @@ export class TaskPreparation {
       this.tasks.context.getPriorWorkflow(taskId, round, controller.signal)?.reportOnly);
     const plan = !entry.contextOnly && turnAnalysis?.deliverables.documentPlan;
     if (plan) {
-      const documents = createDocumentOutput(plan, (artifact) => {
-        daemonDb.linkTaskArtifact(taskId, round, artifact.id);
-        this.host.broadcast({ type: "task.artifact_created", taskId, round, artifact });
-      }, controller.signal);
+      const settings = engineSettings.get();
+      const deliveryMode = execution?.artifactDeliveryMode ?? settings.artifacts.deliveryMode;
+      const canWriteWorkspace =
+        deliveryMode === "workspace" &&
+        settings.sandbox.mode !== "read-only" &&
+        !taskRecord?.untrustedEvent &&
+        Boolean(executionRoot);
+      const documents = createDocumentOutput(
+        plan,
+        (artifact) => {
+          daemonDb.linkTaskArtifact(taskId, round, artifact.id);
+          this.host.broadcast({ type: "task.artifact_created", taskId, round, artifact });
+        },
+        controller.signal,
+        canWriteWorkspace
+          ? {
+              workspaceDelivery: {
+                getWorkspaceRoot: () => {
+                  const latest = daemonDb.getTask(taskId);
+                  return latest?.worktreePath ?? executionRoot;
+                },
+                workspaceDir: settings.artifacts.workspaceDir,
+                onWritten: (info) => {
+                  this.host.broadcast({
+                    type: "fs.changed",
+                    path: info.fullPath,
+                    rootPath: info.rootPath,
+                    relativePath: info.relativePath,
+                    taskId,
+                    kind: info.created ? "create" : "write",
+                    source: "artifact"
+                  });
+                }
+              }
+            }
+          : undefined
+      );
       this.tasks.state.taskDocuments.set(taskId, documents);
       prompt = `${prompt}\n\n${documents.rule}`;
     }
@@ -227,6 +262,22 @@ export class TaskPreparation {
     }
     const prepared = entry.contextOnly ? { prompt, beforeTools: undefined } : await prepare();
     let launchPrompt = prepared.prompt;
+    if (taskRecord?.groupId && round === 1 && !deferPreparation && !entry.contextOnly) {
+      const current = daemonDb.getTask(taskId);
+      const draft = current && await restoreGroupDrafts(this.tasks, current, entry);
+      controller.signal.throwIfAborted();
+      if (draft && current?.groupId) {
+        launchPrompt += "\n\n【失败步骤续接】" + draft;
+        const board = boardFor(current);
+        if (board?.planSourceId) this.host.appendGroupBoardMessage({
+          groupId: current.groupId, threadId: current.groupThreadId, sender: "system", botId: null, taskId,
+          content: entry.restoredDraft
+            ? `「${board.title}」已恢复 ${entry.restoredDraft.count} 份草稿，将在当前工作树继续核对。原工作树已保留。`
+            : `「${board.title}」沿用上次诊断。原工作树已保留，未自动复制文件。`,
+          meta: { boardTaskId: board.id, boardTitle: board.title, restoredFiles: entry.restoredDraft?.count ?? 0 }
+        });
+      }
+    }
     if (entry.groupSteering?.length) {
       const updates = entry.groupSteering.splice(0, entry.groupSteering.length);
       for (const text of updates) {

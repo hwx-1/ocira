@@ -1,10 +1,13 @@
 import { useConfirmAction } from "./ConfirmAction";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ShieldAlert } from "lucide-react";
+import { Columns2, Monitor, RefreshCw, ShieldAlert, Smartphone, Tablet } from "lucide-react";
 import type { FsReadBatchResult, GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { belongsToRoot, canReload, createRefreshBatch } from "../lib/editor-refresh";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { dispatchBrowserAnnotation } from "../lib/browser";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
+import { detectFilePreviewKind, type PreviewViewport, type PreviewViewMode } from "../lib/preview-types";
+import { usePreviewStore } from "../store/preview";
 import { taskModelName } from "../lib/task-models";
 import { buildEditPrompt, EDITOR_MODEL_STORAGE_KEY, type EditorSelection } from "../lib/editor-ai";
 import { useShortcuts } from "../lib/shortcuts";
@@ -29,6 +32,7 @@ import { EditorEmptyState } from "./editor/EditorEmptyState";
 import { AiRewritePanel } from "./editor/AiRewritePanel";
 import { QuickOpen } from "./editor/QuickOpen";
 import { ProposalReview } from "./editor/ProposalReview";
+import { UnifiedPreviewBody } from "./preview/UnifiedPreviewBody";
 import { TaskModelPicker } from "./TaskModelPicker";
 
 const SIDEBAR_WIDTH_KEY = "myagent.editor.sidebarWidth";
@@ -170,6 +174,12 @@ export function FilesView({
   const [reviewId, setReviewId] = useState<string | null>(null);
   const [quickOpen, setQuickOpen] = useState(false);
   const [theme, setTheme] = useState<EditorTheme>(() => currentTheme());
+  /** 预览模式按文件路径记忆（Markdown / HTML / SVG / Mermaid / CSV 支持源码 / 分屏 / 预览） */
+  const [fileViewModes, setFileViewModes] = useState<Record<string, PreviewViewMode>>({});
+  /** Monaco 编辑中的实时预览缓冲区（不覆盖磁盘快照，仅用于实时预览） */
+  const [livePreviewDrafts, setLivePreviewDrafts] = useState<Record<string, string>>({});
+  const [htmlViewport, setHtmlViewport] = useState<PreviewViewport>("responsive");
+  const [previewReloadNonce, setPreviewReloadNonce] = useState(0);
 
   /** 编辑器内「AI 改写」浮层：模型池与任务输入框同源，改动仍走 fs.writeFile 审批 */
   const [aiOpen, setAiOpen] = useState(false);
@@ -207,6 +217,43 @@ export function FilesView({
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const reviewProposal = proposals?.find(p => p.approvalId === reviewId) ?? null;
   const dirty = Boolean(activeTab?.dirty);
+  const activePreviewKind = activeTab && !activeTab.binary ? detectFilePreviewKind(activeTab.path) : null;
+  const defaultPreviewMode: PreviewViewMode = !activePreviewKind
+    ? "code"
+    : activePreviewKind === "html" && !docked
+      ? "split"
+      : "preview";
+  const activeViewMode: PreviewViewMode = activeTab && activePreviewKind
+    ? (fileViewModes[activeTab.path] ?? defaultPreviewMode)
+    : "code";
+  const activePreviewText = activeTab ? (livePreviewDrafts[activeTab.path] ?? activeTab.content) : "";
+  const previewTheme: "light" | "dark" = theme === "myagent-dark" ? "dark" : "light";
+
+  const setActiveFileViewMode = useCallback((mode: PreviewViewMode) => {
+    const path = activePathRef.current;
+    if (!path) return;
+    if (mode !== "code") {
+      const live = editorRef.current?.getValue();
+      if (typeof live === "string") {
+        setLivePreviewDrafts((prev) => (prev[path] === live ? prev : { ...prev, [path]: live }));
+      }
+    }
+    setFileViewModes((prev) => ({ ...prev, [path]: mode }));
+  }, []);
+
+  const sendActiveToPreviewPane = useCallback(() => {
+    if (!activeTab || !activePreviewKind) return;
+    const text = editorRef.current?.getValue() ?? livePreviewDrafts[activeTab.path] ?? activeTab.content;
+    usePreviewStore.getState().openPreview({
+      title: baseName(activeTab.path),
+      kind: activePreviewKind,
+      content: text,
+      source: "file",
+      filePath: activeTab.path,
+      size: activeTab.size,
+      initialMode: "preview"
+    });
+  }, [activeTab, activePreviewKind, livePreviewDrafts]);
 
   const searchRoots = workspaceRoots.includes(activeRoot) ? workspaceRoots : activeRoot ? [activeRoot] : [];
   const rootForTab = useCallback((path: string) => fileRoot(path, workspaceRoots) || fileRoot(path, roots), [workspaceRoots, roots]);
@@ -397,7 +444,15 @@ export function FilesView({
         markStale(path);
         return;
       }
-      if (!res.binary) editorRef.current?.setValue(res.content);
+      if (!res.binary) {
+        editorRef.current?.setValue(res.content);
+        setLivePreviewDrafts((prev) => {
+          if (!(path in prev)) return prev;
+          const next = { ...prev };
+          delete next[path];
+          return next;
+        });
+      }
       setTabs((prev) =>
         prev.map((t) =>
           t.path === path
@@ -587,12 +642,12 @@ export function FilesView({
     if (openRequest?.path) openFileRef.current(openRequest.path);
   }, [openRequest]);
 
-  // 从其它 Dock 标签切回：容器从 display:none 恢复，Monaco 需要重新测量尺寸
+  // 从其它 Dock 标签或纯预览模式切回编辑区：容器尺寸变化，Monaco 需要重新测量尺寸
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || activeViewMode === "preview") return;
     const frame = requestAnimationFrame(() => editorRef.current?.layout());
     return () => cancelAnimationFrame(frame);
-  }, [visible, docked, sidebarOpen, activePath, reviewProposal?.approvalId]);
+  }, [visible, docked, sidebarOpen, activePath, activeViewMode, reviewProposal?.approvalId]);
 
   const closeTab = async (path: string) => {
     const tab = tabsRef.current.find((t) => t.path === path);
@@ -882,6 +937,10 @@ export function FilesView({
           aiShortcut={AI_SHORTCUT_LABEL}
           canDispatchEdit={Boolean(onDispatchEdit && aiRoot)}
           canOpenInSplit={Boolean(onOpenInSplit)}
+          previewKind={activePreviewKind}
+          viewMode={activeViewMode}
+          onViewModeChange={setActiveFileViewMode}
+          onOpenInPreviewPane={sendActiveToPreviewPane}
           onRenameNameChange={setRenameName}
           onStartRename={() => {
             setRenaming(true);
@@ -917,23 +976,100 @@ export function FilesView({
           )}
           {/* Reviewing a patch should not tear down the open editor, cursor or unsaved model. */}
           {activeTab ? (
-            <div className="h-full" hidden={Boolean(reviewProposal)}>
+            <div className="flex h-full min-h-0 flex-col" hidden={Boolean(reviewProposal)}>
               {activeTab.binary ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
                   <div className="text-sm font-medium text-fg">二进制文件</div>
                   <p className="text-xs text-fg-muted">{activeTab.size} 字节，不支持文本编辑。可重命名或删除。</p>
                 </div>
               ) : (
-                <CodeEditor
-                  ref={editorRef}
-                  path={activeTab.path}
-                  content={activeTab.content}
-                  theme={theme}
-                  readOnly={disabled || activeTab.truncated}
-                  onChange={markDirty}
-                  onSave={(value) => void saveValue(value)}
-                  onCursor={setCursor}
-                />
+                <div className="flex min-h-0 flex-1 overflow-hidden">
+                  {/* 保持 Monaco 常驻挂载，切到「预览」时只隐藏不销毁，保住撤销栈与未保存草稿 */}
+                  <div
+                    className={`min-h-0 min-w-0 flex-1 ${activeViewMode === "split" ? "border-r border-line" : ""}`}
+                    hidden={activeViewMode === "preview"}
+                  >
+                    <CodeEditor
+                      ref={editorRef}
+                      path={activeTab.path}
+                      content={activeTab.content}
+                      theme={theme}
+                      readOnly={disabled || activeTab.truncated}
+                      onChange={markDirty}
+                      onContentChange={
+                        activePreviewKind && activeViewMode !== "code"
+                          ? (value) =>
+                              setLivePreviewDrafts((prev) =>
+                                prev[activeTab.path] === value ? prev : { ...prev, [activeTab.path]: value }
+                              )
+                          : undefined
+                      }
+                      onSave={(value) => void saveValue(value)}
+                      onCursor={setCursor}
+                    />
+                  </div>
+                  {activePreviewKind && activeViewMode !== "code" && (
+                    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+                      {activePreviewKind === "html" && (
+                        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line/70 bg-subtle/40 px-3 text-[11px] text-fg-muted">
+                          <span>网页原型实时预览</span>
+                          <div className="flex items-center gap-1">
+                            <div className="inline-flex items-center rounded-md bg-surface/80 p-0.5" role="group" aria-label="原型视口">
+                              {(
+                                [
+                                  { id: "responsive", label: "自适应", Icon: Columns2 },
+                                  { id: "desktop", label: "桌面 1280px", Icon: Monitor },
+                                  { id: "tablet", label: "平板 768px", Icon: Tablet },
+                                  { id: "mobile", label: "手机 390px", Icon: Smartphone }
+                                ] as const
+                              ).map(({ id, label, Icon }) => (
+                                <button
+                                  key={id}
+                                  type="button"
+                                  title={label}
+                                  aria-pressed={htmlViewport === id}
+                                  onClick={() => setHtmlViewport(id)}
+                                  className={`rounded p-1 transition-colors ${
+                                    htmlViewport === id ? "bg-active text-fg" : "text-fg-muted hover:text-fg"
+                                  }`}
+                                >
+                                  <Icon size={11} />
+                                </button>
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              title="刷新原型预览"
+                              onClick={() => setPreviewReloadNonce((n) => n + 1)}
+                              className="rounded p-1 hover:bg-hover hover:text-fg"
+                            >
+                              <RefreshCw size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="min-h-0 flex-1 overflow-hidden">
+                        <UnifiedPreviewBody
+                          kind={activePreviewKind}
+                          content={activePreviewText}
+                          title={baseName(activeTab.path)}
+                          filePath={activeTab.path}
+                          theme={previewTheme}
+                          viewport={htmlViewport}
+                          reloadNonce={previewReloadNonce}
+                          compact={activeViewMode === "split" || docked}
+                          onOpenRelativePath={(targetPath) => void openFile(targetPath)}
+                          onFixErrors={(summary) =>
+                            dispatchBrowserAnnotation({
+                              url: `preview://${baseName(activeTab.path)} (${activeTab.path})`,
+                              note: `请修复该原型运行时的以下错误：\n${summary}`
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           ) : !reviewProposal && (

@@ -39,16 +39,14 @@ export function resolveTaskWorkspace(taskId: string, params: Record<string, unkn
 
   const workspace = path.resolve(selected);
   const primary = realDirectory(workspace, "项目目录");
-  const inGit = input.isolation !== "local" && isGitRepo(workspace);
-  const isolation = input.isolation ?? (inGit ? "worktree" : "local");
+  // 所有项目默认直连本地目录（对齐 Codex 默认体验，修改后外部编辑器实时可见）；仅显式选择 worktree 时启用工作树隔离。
+  const isolation = input.isolation ?? "local";
   if (isolation === "worktree") {
-    if (!inGit) throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请选择本地目录模式。");
+    if (!isGitRepo(workspace)) throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请选择本地目录模式。");
     // Git 会从仓库根创建工作树，不能把只选中的子目录扩大为整个仓库。
     if (path.relative(primary, fs.realpathSync.native(repoRootOf(workspace)))) {
       throw new Error("工作树隔离需要选择 Git 仓库根目录。只访问子目录时请选择本地目录模式。");
     }
-  } else if (input.isolation === undefined && fs.existsSync(path.join(workspace, ".git"))) {
-    throw new Error("无法确认 Git 仓库状态，请检查 Git 环境或明确选择本地目录模式。");
   }
 
   const extraRoots: string[] = [];

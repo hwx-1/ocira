@@ -1,12 +1,74 @@
 import type { CoreTool } from "ai";
+import { freshSessionCondition, singleTerminalCommand, standaloneNodeProbe } from "../../intent/terminal-request.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
 import {
   isValidationCommand, staticVerificationOnly, type assessVerification
 } from "../dependency-handoff.js";
 import {
-  independentVersionQuery, latestTerminals, nodeSessionMode, operationProblems, sessionVersionResult
+  independentVersionQuery, latestTerminals, nodeSessionMode, observedNodeVersion, operationProblems, requestedCommandSettled,
+  sessionVersionResult, sessionVersionTarget
 } from "../operation-evidence.js";
 import type { RuntimeDagNode } from "./contracts.js";
+
+function isolatedOperation(node: RuntimeDagNode, edited: boolean) {
+  if (edited || node.verificationKind !== "operation" || !node.isVerificationStep || node.toolEventsObservable !== true ||
+      node.pendingEffects?.size || node.steered || node.inspectOnly || node.executionStop || node.requestedUserInput) return;
+  const ledger = node.toolLedger ?? [];
+  if (ledger.some(e => e.fileIssue || e.workspaceWriteApplied || e.workspaceWritePathDenied ||
+      !e.terminal && (!isReadOnlyTool(e.toolName) || e.status !== "ok"))) return;
+  const terminals = latestTerminals(ledger);
+  const last = terminals.at(-1);
+  if (last?.status === "ok" && last.terminal.exitCode === 0 && !last.terminal.issue &&
+      terminals.slice(0, -1).every(e => e.terminal.issue === "unavailable" && e.terminal.shellRetry)) return last;
+}
+
+/** For a single, user-bound Node question the host can report the actual
+ * value even when the model omits its marker or contradicts the measurement. */
+export function measuredNodeVersion(node: RuntimeDagNode, original: string, edited: boolean) {
+  if (!node.nodeProbe || node.requestedCommand) return;
+  const command = singleTerminalCommand(original);
+  const condition = command && freshSessionCondition(original);
+  const question = command && condition ? condition.replace(/^(?:让|使|并)/u, "") +
+    (/^nvm alias default\s/u.test(command) ? " Node" : "") : original;
+  if (!standaloneNodeProbe(question)) return;
+  const proof = isolatedOperation(node, edited);
+  if (!proof?.terminal.nodeVersionProbe) return;
+  const mode = nodeSessionMode(node.nodeProbe);
+  if (!mode || mode !== "either" && proof.terminal.nodeVersionProbe !== mode) return;
+  if (/\d+\.\d+\.\d+/u.test(question) && sessionVersionResult([proof], question) !== "match") return;
+  return observedNodeVersion(proof.terminal);
+}
+
+/** Only establish that the exact setter ran, never that the version is correct.
+ * A major-version alias cannot answer the dependent fresh-shell check. */
+function pendingSessionCheck(node: RuntimeDagNode, nodes: ReadonlyMap<string, RuntimeDagNode>) {
+  if (!node.sessionCheckId || !node.requestedCommand || nodes.size !== 2) return false;
+  const next = nodes.get(node.sessionCheckId);
+  if (!next || next.status !== "pending" || next.skipped || next.skippedByUser || next.inspectOnly ||
+      !next.isVerificationStep || next.verificationKind !== "operation" || next.requestedCommand ||
+      next.dependsOn.length !== 1 || next.dependsOn[0] !== node.id ||
+      !(next.nodeProbe || next.sessionSetter === node.requestedCommand) || !sessionVersionTarget(next.instruction)) return false;
+  return true;
+}
+
+/** The only candidate comes from singleInvocation's still-live reservation,
+ * never the model's final message or a persisted transcript. */
+export function pendingNvmSetup(node: RuntimeDagNode, nodes: ReadonlyMap<string, RuntimeDagNode>, edited: boolean) {
+  if (edited || !node.isVerificationStep || node.verificationKind !== "operation" ||
+      !pendingSessionCheck(node, nodes) || node.toolEventsObservable !== true || node.steered ||
+      node.pendingEffects?.size || node.executionStop || node.requestedUserInput || node.inspectOnly ||
+      node.skipped || node.skippedByUser || node.toolLedger?.length !== 1 ||
+      !/^nvm alias default v?\d{1,4}(?:\.\d{1,5}){0,2}$/u.test(node.requestedCommand ?? "")) return false;
+  const only = node.toolLedger[0]!;
+  return only.status === "error" && only.terminal?.exitCode === 127 &&
+    only.terminal.issue === "unavailable" && only.terminal.shellRetry === true;
+}
+
+export function observedSessionSetup(node: RuntimeDagNode, nodes: ReadonlyMap<string, RuntimeDagNode>, edited: boolean) {
+  if (!node.requestedCommand || !pendingSessionCheck(node, nodes)) return false;
+  const receipt = isolatedOperation(node, edited);
+  return !!receipt && requestedCommandSettled([receipt], node.requestedCommand);
+}
 
 export type Supplement = {
   kind: "report" | "invocation" | "version" | "check" | "static";
@@ -51,6 +113,13 @@ export function verificationSupplement(node: RuntimeDagNode, criteria: string,
     if (mode) return { kind: "version", hint: "仅核验 Node 默认版本。请用系统默认的" +
       (mode === "login" ? "非交互登录 shell（例如 zsh -lc 'node -v'）" : "交互式登录 shell（例如 zsh -lic 'node -v'）") +
       "执行一次 node -v，不设置别名、不修改 PATH。" };
+    // An unnamed runtime can be configured by a local script. A rejected
+    // guess about the shell did not run. Preserve the setter and give only
+    // its independent version query one more chance, under normal approval.
+    if (node.sessionSetter && sessionVersionTarget(criteria)) {
+      return { kind: "version", hint: "尚未执行有效核验。通过已有输出或只读查看上一步的配置脚本 " +
+        node.sessionSetter + "，确认它设置的目标程序。仅在指定的新会话中查询该程序的版本一次。禁止重做设置、输出环境变量或用 shell 版本代替。如果无法识别目标程序，先询问用户。" };
+    }
     return;
   }
   if (terminals.some(entry => entry.status !== "ok" || entry.terminal.issue) ||

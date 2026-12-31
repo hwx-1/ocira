@@ -48,7 +48,8 @@ export function parseGroupReview(response: string): GroupReview | undefined {
   const lines = response.trim().split(/\r?\n/);
   const last = lines.pop()?.trim() ?? "";
   const match = /^REVIEW:\s*(PASS|BLOCKED|RETRY)(?:[ \t]+(.+))?$/i.exec(last);
-  if (!match || lines.some(line => /^REVIEW:/i.test(line.trim()))) return;
+  // A quoted or decorated control line cannot supply a second, conflicting verdict.
+  if (!match || lines.some(line => /^[\s>*_~`#-]*REVIEW[ \t*_~`]*[:：]/iu.test(line))) return;
   let fence: string | undefined;
   for (const line of lines) {
     const marker = /^\s*(```+|~~~+)/.exec(line)?.[1];

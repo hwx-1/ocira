@@ -2485,8 +2485,8 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
           projects={projects}
           onAddProject={onAddProject}
           onClose={() => setCreation(null)}
-          onCreate={async ({ name, projectPath, projectPaths, memberIds }) => {
-            const g = await collab.createGroup({ name, projectPath, projectPaths, isolation: "worktree", memberIds });
+          onCreate={async ({ name, projectPath, projectPaths, isolation, memberIds }) => {
+            const g = await collab.createGroup({ name, projectPath, projectPaths, isolation, memberIds });
             setCreation(null);
             setMode("chat");
             setGroupView("messages");

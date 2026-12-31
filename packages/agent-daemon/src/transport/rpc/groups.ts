@@ -91,7 +91,7 @@ export class GroupRpc {
       if (!name) throw new Error("群聊名称不能为空");
       const projectPaths = this.normalizeGroupProjects(params);
       const projectPath = projectPaths[0]!;
-      const isolation = params.isolation === "local" ? "local" : "worktree";
+      const isolation = params.isolation === "worktree" ? "worktree" : "local";
       const lead = z.string().max(128).nullish().parse(params.coordinatorBotId);
       if (lead && (!Array.isArray(params.memberIds) || !params.memberIds.includes(lead) || !daemonDb.getBot(lead))) {
         throw new Error("总控必须是本群成员");

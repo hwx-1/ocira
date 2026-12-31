@@ -6,9 +6,32 @@ import { expect, it, vi } from "vitest";
 import { MultiExpertDagOrchestrator, type DagEngineHooks } from "../dag-engine.js";
 import { engineSettings } from "../../system/settings.js";
 import type { WorkflowServices } from "./services.js";
-import { singleInvocation } from "./node-tools.js";
+import { guardNativeLaunch, singleInvocation } from "./node-tools.js";
 import { assessVerification, classifyToolReceipt } from "../dependency-handoff.js";
 import { interactiveRetry, requestedCommandSettled } from "../operation-evidence.js";
+
+it("keeps setup probes available without launching a second live desktop", async () => {
+  const invoke = vi.fn(async (_args: { command: string }) => ({ status: "running", jobId: "ours" }));
+  const failed = vi.fn(() => false);
+  const terminal = guardNativeLaunch(tool({ parameters: z.object({ command: z.string() }), execute: invoke }),
+    "pnpm desktop:dev", failed);
+  const call = (command: string) => terminal.execute!({ command }, { toolCallId: "t", messages: [] });
+  for (const cmd of ['export TMPDIR="$HOME/tmp"; mkdir -p "$TMPDIR"\npnpm desktop:dev > dev.log 2>&1\necho "exit=$?"',
+    'pnpm desktop:dev | tee dev.log', 'bash -lc "pnpm desktop:dev; true"']) {
+    expect(await call(cmd)).toMatchObject({ code: "COMMAND_SCOPE" });
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  const first = call("source /tmp/env.sh && pnpm desktop:dev");
+  expect(await call("pnpm desktop:dev")).toMatchObject({ code: "ALREADY_DISPATCHED" });
+  await first;
+  await call("cargo -V");
+  expect(await call("pnpm desktop:dev")).toMatchObject({ code: "ALREADY_DISPATCHED" });
+  expect(failed).toHaveBeenCalledWith("ours");
+  expect(invoke).toHaveBeenCalledTimes(2);
+  failed.mockReturnValue(true);
+  await call("pnpm desktop:dev");
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
 
 it("reserves a requested action before approval and keeps duplicate refusals out of its evidence", async () => {
   const invoke = vi.fn(async (_args: { command: string }) => ({ output: "done", exitCode: 0 }));
@@ -62,6 +85,8 @@ it("distinguishes a missing requested executable from a script that already ran 
 
 function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
   clarify?: boolean; verify?: boolean; coordinatedStep?: boolean; resolveTools?: WorkflowServices["resolveTools"];
+  group?: "analysis" | "verify"; inspectTerminalJob?: DagEngineHooks["inspectTerminalJob"];
+  outputs?: string[];
   verifyWorkspaceChecks?: DagEngineHooks["verifyWorkspaceChecks"];
 } = {}) {
   const events: Record<string, unknown>[] = [];
@@ -74,11 +99,17 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
     getAllSystemTools: () => tools as ReturnType<DagEngineHooks["getAllSystemTools"]>,
     getTurnIntent: () => options.clarify ? "clarify" : "default",
     verifyWorkspaceChecks: options.verifyWorkspaceChecks,
+    inspectTerminalJob: options.inspectTerminalJob,
     broadcast: event => events.push(event), runAgentLoop, onTurnCompleted
   }, {
     tasks: {
-      getTask: () => undefined, getBot: () => undefined, upsertDagNode,
-      getTaskRound: () => options.coordinatedStep ? { groupStepKind: "verify", prompt: "复测布局", attachmentIds: [] } : undefined
+      getTask: () => options.group ? { groupId: "group", prompt: "核对结果" } as ReturnType<WorkflowServices["tasks"]["getTask"]> : undefined,
+      getBot: () => undefined, upsertDagNode,
+      getTaskRound: () => options.outputs ? { groupStepKind: "edit", prompt: "核对结果", rawPrompt: "开始吧",
+        deliveryContract: { inputs: ["README.md"], outputs: options.outputs }, attachmentIds: [] }
+        : options.group ? { groupStepKind: options.group, prompt: "核对结果",
+        groupEnvironment: { command: "pnpm desktop:dev" }, attachmentIds: [] } :
+        options.coordinatedStep ? { groupStepKind: "verify", prompt: "复测布局", attachmentIds: [] } : undefined
     },
     settings: { get: () => ({ ...settings, sandbox: { ...settings.sandbox, mode: "read-only" } }) },
     resolveTools: options.resolveTools ?? (() => ({
@@ -95,6 +126,38 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
 }
 
 const answer = (text: string) => ({ fullOutput: text, finalText: text, continuedBody: "", finishReason: "stop" });
+
+it.each(["analysis", "verify"] as const)("retains setup tools only on host-approved verification (%s)", async group => {
+  const command = "source /tmp/env.sh && pnpm desktop:dev";
+  const stub = tool({ parameters: z.object({}), execute: async () => "ok" });
+  const catalog = Object.fromEntries(["pty.execCommand", "job.status", "job.output", "job.kill", "fs.listDir",
+    "fs.readFile", "group.readSource", "fs.writeFile", "fs.editFile", "task.spawn", "agent.create", "collab.askBot",
+    "create_document"].map(name => [name, stub]));
+  const inspectTerminalJob = vi.fn(() => ({ id: "ours", taskId: "test", command, status: "running", exitCode: null, nativeLaunchReady: true }));
+  const engine = harness(async ({ tools, node, getStepTools, onSteering, allowWrite }) => {
+    expect(allowWrite).toBe(false);
+    for (const name of ["fs_listDir", "fs_readFile", "group_readSource"]) expect(tools[name], name).toBeDefined();
+    for (const name of ["fs_writeFile", "fs_editFile", "task_spawn", "agent_create", "collab_askBot", "create_document"]) {
+      expect(tools[name], name).toBeUndefined();
+    }
+    for (const name of ["pty_execCommand", "job_status", "job_output", "job_kill"]) {
+      expect(Boolean(tools[name]), name).toBe(group === "verify");
+    }
+    if (group === "analysis") return answer("只读核验完成。");
+    node.toolLedger!.push(classifyToolReceipt("pty_execCommand", command, { status: "running", jobId: "ours" }));
+    onSteering?.(["不要执行命令。"]);
+    expect(getStepTools!().pty_execCommand).toBeUndefined();
+    return answer("应用已启动。\n[VERIFY_PASSED]");
+  }, { group, inspectTerminalJob, resolveTools: () => ({
+    tools: catalog, scopedSystemTools: catalog, dynamicTools: {}, toolNames: Object.keys(catalog)
+  }) });
+  vi.mocked(engine.orchestrator.planDag).mockResolvedValue({ goalSummary: "核对环境", nodes: [{
+    id: "verify", title: "解除 Tauri 运行环境阻塞", expertId: DEFAULT_GENERAL_EXPERT_ID,
+    instruction: "核对结果", dependsOn: [], isVerificationStep: false, writePaths: []
+  }] });
+  await engine.run();
+  expect(inspectTerminalJob).toHaveBeenCalledTimes(group === "verify" ? 1 : 0);
+});
 
 it.each([0, 1])("gates the dependent step on the actual test exit after fixing PATH (exit %i)", async exitCode => {
   const downstream = vi.fn();
@@ -226,6 +289,28 @@ it("preserves a user question raised during supplemental verification", async ()
   expect(attempts).toBe(2);
   expect(TaskInputSchema.parse(engine.onTurnCompleted.mock.calls[0][0].input).sections[0].questions[0].question)
     .toBe("是否继续核对第二个项目？");
+});
+
+it.each([
+  { outputs: ["plans/report.md"], docs: true },
+  { outputs: ["plans/report.md", "src/menu.ts"], docs: false },
+  { outputs: [], docs: false }
+])("keeps scope during check recovery for $outputs", async ({ outputs, docs }) => {
+  const prompts: string[] = [];
+  const engine = harness(async input => {
+    prompts.push(input.prompt);
+    return answer("已核对当前交付和检查结果。");
+  }, {
+    outputs,
+    verifyWorkspaceChecks: async () => prompts.length < 2
+      ? [{ key: "k", runner: "pnpm", status: "blocked", reason: "timeout", exitCode: -1 }]
+      : [{ key: "k", runner: "pnpm", status: "passed", exitCode: 0 }]
+  });
+  await engine.run();
+  expect(prompts).toHaveLength(2);
+  for (const prompt of prompts) expect(prompt.includes("【文档验收范围】")).toBe(docs);
+  if (docs) expect(prompts[1]).toContain("plans/report.md");
+  expect(prompts[1]).toContain("不得用缩小范围");
 });
 
 it("runs one in-loop check_reverify pass for stale or timed-out checks, but never retries user-rejected checks", async () => {

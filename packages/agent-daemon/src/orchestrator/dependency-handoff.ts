@@ -478,7 +478,8 @@ export function assessVerification(
   result: string,
   instruction: string,
   entries: readonly ToolLedgerEntry[],
-  options?: { upstreamChecks?: readonly ToolLedgerEntry[]; kind?: "operation" | "code"; requestedCommand?: string }
+  options?: { upstreamChecks?: readonly ToolLedgerEntry[]; kind?: "operation" | "code"; requestedCommand?: string;
+    nativeReady?: TerminalObservation }
 ): {
   passed: boolean; evidence?: "command" | "static" | "operation"; recoverableFailure?: boolean; reason?: string;
 } {
@@ -503,7 +504,7 @@ export function assessVerification(
     };
   }
   if (operationVerification(instruction, options?.kind)) {
-    const reason = evaluateOperation(entries.slice(correctedWrite + 1), instruction, marker, options?.requestedCommand);
+    const reason = evaluateOperation(entries.slice(correctedWrite + 1), instruction, marker, options?.requestedCommand, options?.nativeReady);
     if (reason) return { passed: false, reason, recoverableFailure: false };
     return { passed: true, evidence: "operation" };
   }

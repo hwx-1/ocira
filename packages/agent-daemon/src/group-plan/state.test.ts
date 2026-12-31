@@ -2,8 +2,18 @@ import { describe, expect, it } from "vitest";
 import { parseGroupCommand, type GroupReviewDirective } from "@myagent/protocol-sdk";
 import { continuation, planSnapshot, StaleGroupPlan, transition, type GroupPlan, type PlannedWork } from "./state.js";
 import { decideContinuation, type SubsequentRequest } from "./continuation.js";
-import { readReviewRecord, revisionWork, type ReviewedStep } from "./review.js";
+import { consecutiveFailures, readReviewRecord, reviewCorrection, revisionWork, type ReviewedStep } from "./review.js";
 import { validateWorkGraph } from "./schedule.js";
+
+it("only counts adjacent matching diagnostics for the lead and the pause notice", () => {
+  const exit = { cause: "execution_error", summary: "检查失败（pnpm，退出码 1）" } as const;
+  const timeout = { cause: "execution_error", summary: "检查命令超时（pnpm test:scripts）" } as const;
+  expect(consecutiveFailures([exit, exit], timeout)).toBe(1);
+  expect(consecutiveFailures([exit, timeout], exit)).toBe(1);
+  expect(consecutiveFailures([exit, timeout, timeout], timeout)).toBe(3);
+  expect(consecutiveFailures([{ summary: "超时" }], undefined, "超时")).toBe(2);
+  expect(consecutiveFailures([{ summary: "" }])).toBe(1);
+});
 
 const first: GroupPlan = { groupId: "team", threadId: "thread", sourceId: 1, coordinatorId: "lead", request: "layout",
   state: "executing", version: 1, reviewCount: 0, lastMessageId: 2, guidance: [] };
@@ -15,6 +25,28 @@ const work: GroupReviewDirective = { action: "work", items: [{ issue: "工具区
 function blocked(directive: GroupReviewDirective = work) {
   return transition(reviewing, { type: "block", review: { round: 1, messageId: 4, verdict: "BLOCKED", body: "见回执", directive } });
 }
+
+describe("read-only review correction", () => {
+  const delivered: ReviewedStep[] = [
+    { id: "e", planKind: "edit", assigneeBotId: "dev" },
+    { id: "q", planKind: "verify", assigneeBotId: "qa" }
+  ];
+  it.each(["REVIEW: PASS", "REVIEW: BLOCKED", 'REVIEW: BLOCKED {"action":"decide"}',
+    'REVIEW: BLOCKED {"action":"work","items":[{"issue":"missing","verifyStepId":"q"}]}'])(
+    "leaves a valid verdict intact %s", text => expect(reviewCorrection(text, delivered)).toBeUndefined());
+  it.each(["REVIEW: RETRY", "不能给出 REVIEW: PASS", "**REVIEW：BLOCKED**\nREVIEW: PASS",
+    'REVIEW: BLOCKED {"action":"work","items":[{"issue":"x","verifyStepId":"e"}]}'])(
+    "never turns a failed or ambiguous decision into a pass %s", text =>
+      expect(reviewCorrection(text, delivered)?.blockedOnly).toBe(true));
+  it("rechecks against real assignments, without copying an invalid answer into the next prompt", () => {
+    expect(reviewCorrection("", delivered)?.issue).toBe("empty");
+    const next = reviewCorrection("old text", delivered);
+    expect(next).toMatchObject({ issue: "format", blockedOnly: false });
+    expect(next?.prompt).toContain('"verifyStepId":["q"]');
+    expect(next?.prompt).not.toContain("old text");
+    expect(reviewCorrection("old text", [delivered[0]!])?.prompt).toContain('"verifyStepId":["e"]');
+  });
+});
 
 describe("group plan transitions", () => {
   it("retains the review and resumes the existing plan via one revision, never a generic resume", () => {
