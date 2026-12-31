@@ -41,7 +41,7 @@
 .oc-brand .oc-wordmark { width: 72px; color: var(--text-primary); }
 .oc-new-task-cta {
   border-radius: 10px;
-  min-height: 34px;
+  min-height: 36px;
   box-shadow: 0 1px 3px rgb(17 17 17 / .12);
 }
 .oc-new-task-cta:hover:not(:disabled) {
@@ -49,19 +49,19 @@
 }
 .oc-destinations { display: grid; gap: 3px; }
 .gc-app-rail .oc-destinations { padding-bottom: 12px; }
-.oc-destinations > button { height: 35px; gap: 12px; font-size: 13.5px; }
+.oc-destinations > button { height: 37px; gap: 12px; font-size: var(--fs-md); }
 .oc-destinations kbd { font-family: var(--font-mono); }
 .oc-destinations > button svg { width: 17px; height: 17px; stroke-width: 1.8; }
 .oc-destinations > button[aria-current] { background: var(--bg-active); font-weight: 550; }
 .oc-destinations > button[aria-current] svg { color: var(--oc-coral); }
-.oc-count { border-radius: 999px; padding: 1px 6px; font-size: 10.5px; font-weight: 600; color: var(--oc-emphasis); background: var(--oc-warm); }
+.oc-count { border-radius: 999px; padding: 2px 7px; font-size: var(--fs-2xs-plus); line-height: 1.25; font-weight: 600; color: var(--oc-emphasis); background: var(--oc-warm); }
 .oc-bot-list { padding: 10px 0; margin-bottom: 6px; }
 .oc-bot-shortcuts { max-height: clamp(40px, calc(48vh - 323px), 145px); }
 .oc-sidebar-footer { flex: none; margin-top: 8px; color: var(--text-secondary); }
 .oc-profile { margin-top: 8px; padding-top: 8px; }
 .oc-profile > button:first-of-type { min-width: 0; flex: 1; }
 .oc-toolbar { gap: 10px; padding: 0 16px 0 20px; height: var(--oc-bar); background: var(--bg-main); }
-.oc-crumb { gap: 8px; min-width: 0; flex: 1; height: 100%; color: var(--text-secondary); font-size: 13px; }
+.oc-crumb { gap: 8px; min-width: 0; flex: 1; height: 100%; color: var(--text-secondary); font-size: var(--fs-base); }
 .oc-crumb svg { flex: none; }
 .oc-crumb span, .oc-crumb strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .oc-crumb > span { max-width: 55%; }
@@ -82,7 +82,7 @@
   .oc-sidebar-tools { height: 40px; }
   .oc-brand { padding-block: 4px; }
   .oc-destinations { gap: 1px; }
-  .oc-destinations > button { height: 31px; }
+  .oc-destinations > button { height: 33px; }
   .oc-bot-list { padding-block: 5px; }
   .oc-profile { margin-top: 2px; padding-top: 2px; }
   .oc-desktop { --oc-bar: 52px; }
@@ -101,21 +101,21 @@
   .oc-home > div:has(.oc-suggestions) { padding-bottom: min(16vh - 72px, 80px); }
 }
 .oc-home .oc-wordmark { width: clamp(112px, min(12cqi, 18vh), 146px); }
-.oc-home h1 { font-size: clamp(22px, 2.1vw, 29px); font-weight: 650; letter-spacing: -0.02em; margin: 16px 0 24px; }
+.oc-home h1 { font-size: clamp(24px, 2.25vw, 31px); font-weight: 650; letter-spacing: -0.02em; margin: 16px 0 24px; }
 .oc-suggestions {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
   gap: 8px; width: 100%; margin-top: 22px;
 }
 .oc-recipe {
   border: 0; background: var(--bg-subtle); color: var(--text-primary); min-height: 36px;
-  padding: 6px 15px; border-radius: 11px; font-size: 13px; font-weight: 500; gap: 7px;
+  padding: 6px 15px; border-radius: 11px; font-size: var(--fs-base); font-weight: 500; gap: 7px;
 }
 .oc-recipe svg { color: var(--text-secondary); }
 .oc-recipe:hover:not(:disabled) { background: var(--bg-active); }
 @container stage (width < 540px) {
   .oc-home > div { padding-inline: 16px; }
   .oc-suggestions { gap: 6px; }
-  .oc-recipe { padding-inline: 11px; font-size: 12px; }
+  .oc-recipe { padding-inline: 11px; font-size: var(--fs-sm); }
 }
 .oc-context { margin: 0 0 9px; }
 .oc-home .oc-context { justify-content: center; margin-bottom: 24px; }
@@ -148,7 +148,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-approval { background: transparent; padding: 12px 4px; }
 .oc-approval > pre {
   padding: 4px 0; background: transparent;
-  font-size: 12.5px; line-height: 1.65; user-select: text;
+  font-size: var(--fs-sm-plus); line-height: 1.65; user-select: text;
 }
 .oc-approval-actions { justify-content: flex-end; flex-wrap: wrap; }
 .oc-approval-actions button { border-radius: 9px; min-height: 36px; }
@@ -211,7 +211,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   height: 32px;
   padding-inline: 7px;
   border-radius: 9px;
-  font-size: 14px;
+  font-size: var(--fs-lg);
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: -.012em;
@@ -224,7 +224,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-thread-status > :is(i,svg) { color: var(--status-fg); }
 @container thread (width < 520px) {
   .oc-toolbar.oc-thread { padding-inline: 6px; gap: 2px; }
-  .oc-thread-title { font-size: 13px; padding-inline: 4px; gap: 4px; }
+  .oc-thread-title { font-size: var(--fs-base); padding-inline: 4px; gap: 4px; }
   .oc-composer { padding: 10px; }
   .oc-model .oc-popover { left: -42px; }
   .oc-composer-tools { gap: 3px; }
@@ -270,7 +270,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-summary > * { flex-shrink: 0; }
 .oc-summary-heading {
   display: inline-flex; align-items: center; gap: 6px; min-height: 26px;
-  font-size: 13px; font-weight: 550; border-radius: 5px; color: var(--text-primary);
+  font-size: var(--fs-base); font-weight: 550; border-radius: 5px; color: var(--text-primary);
 }
 .oc-summary-heading svg { color: var(--text-tertiary); }
 .oc-summary-heading:hover svg { color: currentColor; }
@@ -307,7 +307,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-desktop :is([data-agent-team],[data-models-modal]) > header {
   padding: 30px var(--page-gutter) 20px; flex-shrink: 0; gap: 12px; flex-wrap: wrap;
 }
-.oc-desktop :is([data-agent-team],[data-models-modal]) h2 { font-size: 25px; }
+.oc-desktop :is([data-agent-team],[data-models-modal]) h2 { font-size: calc(25px + var(--font-size-delta)); }
 :is([data-agent-team],[data-models-modal])[data-overview=true] section:not(:first-child)[tabindex="-1"] { display: none; }
 .oc-desktop [data-agent-team] [data-member-back], [data-models-modal] .oc-model-back { display: inline-flex; }
 [data-agent-team][data-overview=true] .team-rail, [data-models-modal][data-overview=true] [data-model-list] {
@@ -327,14 +327,14 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 [data-overview=true] .oc-roster .team-row:hover { border-color: var(--text-tertiary); }
 [data-overview=true] .oc-roster .team-row > :first-child { width: 54px; height: 54px; }
 [data-overview=true] .oc-roster .team-row > svg { grid-row: 1; grid-column: 3; }
-.oc-member-meta { display: grid; grid-template-columns: minmax(0,1fr); grid-column: 1 / -1; font-size: 12px; color: var(--text-secondary); gap: 12px; }
+.oc-member-meta { display: grid; grid-template-columns: minmax(0,1fr); grid-column: 1 / -1; font-size: var(--fs-sm); color: var(--text-secondary); gap: 12px; }
 .oc-member-meta > span:last-child { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); padding-top: 16px; }
 .oc-member-meta i { border-radius: 100%; background: var(--text-tertiary); width: 7px; height: 7px; }
 .oc-member-meta i[data-enabled=true] { background: var(--green); }
 .oc-catalog-head, .oc-cell { display: none; }
 [data-models-modal] [role=tablist] { padding: 0 var(--page-gutter); overflow-x: auto; }
 [data-models-modal] [role=tab], .oc-desktop .team-tabs > button {
-  padding: 12px 14px; border-radius: 0; background: transparent; border-bottom: 3px solid transparent; font-size: 13px; white-space: nowrap;
+  padding: 12px 14px; border-radius: 0; background: transparent; border-bottom: 3px solid transparent; font-size: var(--fs-base); white-space: nowrap;
 }
 [data-models-modal] [role=tab][aria-selected=true], .oc-desktop .team-tabs > button[aria-current] { border-bottom-color: var(--oc-coral); color: var(--text-primary); }
 [data-overview=true] [data-model-list] { padding: 14px calc(var(--page-gutter) - 10px) 0; }
@@ -346,14 +346,14 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   [data-overview=true] [data-model-select] > .oc-health-dot { display: none; }
   [data-overview=true] :is(.oc-catalog-head,[data-model-select]) {
     display: grid; grid-template-columns: minmax(0,2fr) 1.2fr .85fr 1fr .8fr 16px;
-    gap: 14px; align-items: center; padding-inline: 16px; font-size: 13px; border-bottom: 1px solid var(--border);
+    gap: 14px; align-items: center; padding-inline: 16px; font-size: var(--fs-base); border-bottom: 1px solid var(--border);
     min-height: 76px; margin: 0; border-radius: 0; background: transparent;
   }
   [data-overview=true] [data-model-select] > span:first-child > :first-child { width: 28px; height: 28px; }
   [data-overview=true] [data-model-select]:hover { background: var(--bg-subtle); }
-  [data-overview=true] .oc-catalog-head { min-height: 48px; font-size: 12px; color: var(--text-secondary); }
+  [data-overview=true] .oc-catalog-head { min-height: 48px; font-size: var(--fs-sm); color: var(--text-secondary); }
   [data-overview=true] .oc-cell { display: block; text-align: left; min-width: 0; }
-  [data-overview=true] .oc-cell[data-health] { width: fit-content; max-width: 100%; border-radius: 6px; font-size: 12px; padding: 4px 10px; background: var(--bg-subtle); }
+  [data-overview=true] .oc-cell[data-health] { width: fit-content; max-width: 100%; border-radius: 6px; font-size: var(--fs-sm); padding: 4px 10px; background: var(--bg-subtle); }
   [data-overview=true] .oc-cell[data-health=healthy] { color: var(--green); background: var(--green-bg); }
 }
 
@@ -361,7 +361,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-welcome, .oc-login-scroll { display: flex; flex-direction: column; align-items: center; min-width: 0; }
 .oc-welcome { background: #f7f7f8; color: #111111; justify-content: center; position: relative; padding: 0 8% 9vh; border-right: 1px solid var(--border); }
 .oc-welcome .oc-wordmark { width: clamp(188px, 19vw, 264px); }
-.oc-welcome p { font-size: 20px; color: #696d74; margin: 26px 0 20px; }
+.oc-welcome p { font-size: var(--fs-3xl-plus); color: #696d74; margin: 26px 0 20px; }
 .oc-welcome > div { display: flex; gap: 3%; margin-top: 11vh; width: min(500px,100%); }
 .oc-welcome > div img { width: 14%; height: auto; border-radius: 38%; }
 .oc-welcome > div img:nth-child(even) { transform: translateY(-33%); }
@@ -372,8 +372,8 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-login-form { width: min(436px,100%); margin: auto; }
 .oc-login-form > div:first-child { align-items: flex-start; margin-bottom: 14px; }
 .oc-login-form .oc-wordmark { display: none; width: 104px; }
-.oc-login-form h1 { font-size: 30px; font-weight: 600; }
-.oc-login-form p { text-align: left; line-height: 1.7; font-size: 14px; margin-top: 14px; }
+.oc-login-form h1 { font-size: calc(30px + var(--font-size-delta)); font-weight: 600; }
+.oc-login-form p { text-align: left; line-height: 1.7; font-size: var(--fs-lg); margin-top: 14px; }
 .oc-login-form .oc-field { height: 44px; background: var(--bg-main); border-color: var(--border-strong); }
 .oc-login-form button[type=submit] { min-height: 48px; margin-top: 20px; border-radius: 9px; }
 @media (max-width: 800px), (max-height: 500px) {
@@ -444,30 +444,30 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-handoff {
   display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
   margin-block: 6px clamp(0px, 6vh - 40px, 16px);
-  color: var(--text-secondary); font-size: 13px; text-align: left; min-width: 0;
+  color: var(--text-secondary); font-size: var(--fs-base); text-align: left; min-width: 0;
 }
-.oc-handoff strong { max-width: 46%; color: var(--text-primary); font-size: 14px; }
+.oc-handoff strong { max-width: 46%; color: var(--text-primary); font-size: var(--fs-lg); }
 .oc-handoff:hover strong { text-decoration: underline; }
 .oc-handoff time { font-variant-numeric: tabular-nums; }
 .oc-handoff span:last-child {
-  flex-basis: 100%; font-size: 14px; line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere;
+  flex-basis: 100%; font-size: var(--fs-lg); line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere;
 }
 .oc-running-operation {
   display: flex; gap: 12px; align-items: flex-start;
-  padding-block: clamp(6px, 7vh - 20px, 42px) 8px; font-size: 14px; text-align: left;
+  padding-block: clamp(6px, 7vh - 20px, 42px) 8px; font-size: var(--fs-lg); text-align: left;
 }
 .oc-running-operation > svg { margin-top: 2px; flex: none; color: var(--oc-running); }
 .oc-running-operation > button { align-self: flex-end; min-width: 88px; min-height: 36px; border-radius: 10px; }
 .oc-running-operation code {
   display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
-  margin-block: 9px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text;
+  margin-block: 9px; font-size: var(--fs-base); line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text;
 }
 .oc-execution { padding: 10px 0; min-width: 0; }
 @container stage (min-width: 920px) {
   .oc-execution, .oc-running-operation { padding-inline-end: 22px; }
 }
-.oc-execution header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 14px; }
-.oc-execution header > button { font-size: 13px; gap: 7px; }
+.oc-execution header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: var(--fs-lg); }
+.oc-execution header > button { font-size: var(--fs-base); gap: 7px; }
 .oc-execution > div { max-height: 310px; overflow-y: auto; }
 .oc-interval {
   --bar: #80abf6;
@@ -520,11 +520,11 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-tool-tab { min-height: 34px; }
 .oc-tool-header [data-compact=false] .oc-tool-tab { min-width: 110px; }
 .oc-tool-header [data-compact=false] .oc-tool-tab:has(#dock-tab-summary) { min-width: 135px; }
-.oc-tool-tab [role=tab] { font-size: 13px; }
+.oc-tool-tab [role=tab] { font-size: var(--fs-base); }
 .oc-tool-tab[data-selected=true] .oc-tool-tab-close { opacity: 1; }
 .oc-tool-tab .oc-tool-tab-close { opacity: 0; }
 .oc-tool-tab:hover .oc-tool-tab-close, .oc-tool-tab:focus-within .oc-tool-tab-close { opacity: 1; }
-.oc-tool-tab:only-child [role=tab] { font-size: 13px; }
+.oc-tool-tab:only-child [role=tab] { font-size: var(--fs-base); }
 @media (hover: none) { .oc-tool-tab .oc-tool-tab-close { opacity: 1; } }
 #dock-tool-menu button { min-height: 32px; justify-content: flex-start; }
 #dock-tool-menu button svg { color: var(--text-secondary); }
@@ -537,7 +537,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 [data-files-docked=true][data-tree-only] > aside {
   flex: 1; min-height: 0; width: 100% !important; border: 0; padding: 6px 4px;
 }
-[data-files-docked=true][data-tree-only] [role=treeitem] { height: 32px; gap: 6px; font-size: 13px; }
+[data-files-docked=true][data-tree-only] [role=treeitem] { height: 32px; gap: 6px; font-size: var(--fs-base); }
 [data-files-docked=true][data-tree-only] [data-file-filter] {
   background: var(--bg-subtle); border: 0; border-radius: 9px; margin: 4px 8px 6px; height: 34px;
 }
@@ -579,7 +579,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   grid-template-columns: minmax(0,1fr) auto; gap: 6px; text-align: left; flex: 1;
 }
 .oc-notice-open:hover { background: var(--bg-subtle); }
-.oc-notice-action { font-size: 12px; color: var(--text-primary); font-weight: 500; }
+.oc-notice-action { font-size: var(--fs-sm); color: var(--text-primary); font-weight: 500; }
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-reduce-motion=true]) .oc-task-notice { animation: oc-dialog .18s var(--oc-ease); }
 }
@@ -617,7 +617,7 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 /* 新任务页：标题层级与建议按钮规格统一（内边距/字号仍交给原有响应式规则）。 */
 .oc-home h1 {
   margin: 18px 0 26px;
-  font-size: clamp(22px, 2.1vw, 29px);
+  font-size: clamp(24px, 2.25vw, 31px);
   line-height: 1.28;
   font-weight: 650;
   letter-spacing: -.022em;
@@ -655,5 +655,5 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 /* 状态标签：主页面与悬浮执行视图共用同一套字号/字重（色值仍走状态变量）。
    更具体的局部规则（dock 身份行、迷你图内 11px 状态）保持原样。 */
 .oc-status { border-radius: 999px; font-weight: 500; }
-.oc-flow-status { font-size: 12px; font-weight: 500; }
+.oc-flow-status { font-size: var(--fs-sm); font-weight: 500; }
 :is(.oc-thread,.oc-summary) .oc-thread-status { border-radius: 8px; padding: 0; }

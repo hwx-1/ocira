@@ -43,5 +43,5 @@
 .oc-change-counts[data-aligned] { grid-template-columns: repeat(2, minmax(3.5ch, auto)); }
 .oc-change-counts [data-diff=add] { color: var(--diff-add-fg); }
 .oc-change-counts [data-diff=del] { color: var(--diff-del-fg); }
-.oc-summary-changes .oc-change-counts { font-size: 12px; }
-.oc-summary-changes > div .oc-change-counts { font-size: 13px; }
+.oc-summary-changes .oc-change-counts { font-size: var(--fs-sm); }
+.oc-summary-changes > div .oc-change-counts { font-size: var(--fs-base); }

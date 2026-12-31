@@ -6,7 +6,7 @@
   height: 100%;
   color: var(--text-primary);
   background: var(--bg-canvas);
-  font-size: 13px;
+  font-size: var(--fs-base);
   container: repository / inline-size;
   --go-divider: color-mix(in srgb, var(--border) 68%, transparent);
 }
@@ -20,9 +20,9 @@
   gap: 9px;
 }
 .go-actions { margin-left: auto; gap: 4px; flex: none; }
-.go-project { font-size: 25px; font-weight: 630; letter-spacing: -.65px; gap: 13px; line-height: 36px; cursor: pointer; }
+.go-project { font-size: calc(25px + var(--font-size-delta)); font-weight: 630; letter-spacing: -.65px; gap: 13px; line-height: 1.38; cursor: pointer; }
 .go-project svg, .go-target > svg, .go-name svg { color: var(--text-tertiary); }
-.go-time { font-size: 11.5px; color: var(--text-tertiary); margin-right: 7px; }
+.go-time { font-size: var(--fs-xs-plus); color: var(--text-tertiary); margin-right: 7px; }
 .go-icon { color: var(--text-secondary); display: grid; place-items: center; border-radius: 8px; width: 34px; height: 34px; cursor: pointer; }
 .go-icon:is(:hover,[data-state=open]) { background: var(--bg-hover); color: var(--text-primary); }
 .go-message { margin: 12px 0 0; color: var(--text-secondary); line-height: 1.65; overflow-wrap: anywhere; }
@@ -44,7 +44,7 @@
   padding: 5px 9px;
   display: flex;
   align-items: center;
-  font-size: 13px;
+  font-size: var(--fs-base);
   gap: 10px;
   border-radius: 7px;
   outline: none;
@@ -54,13 +54,13 @@
 .go-menu [data-disabled] { opacity: .48; cursor: default; }
 .go-menu [role=menuitem] span { flex: 1; }
 .go-menu [role=separator] { margin: 5px 8px; height: 1px; background: var(--border); }
-.go-menu > div:not([role]) { font-size: 11px; color: var(--text-tertiary); }
-.go-batch, .go-notice { margin-top: 12px; padding: 8px 10px 8px 14px; font-size: 12.5px; border-radius: 10px; background: var(--bg-subtle); flex-wrap: wrap; }
+.go-menu > div:not([role]) { font-size: var(--fs-xs); color: var(--text-tertiary); }
+.go-batch, .go-notice { margin-top: 12px; padding: 8px 10px 8px 14px; font-size: var(--fs-sm-plus); border-radius: 10px; background: var(--bg-subtle); flex-wrap: wrap; }
 .go-batch > span { margin-right: auto; }
 .go-notice { margin: 8px; justify-content: space-between; }
 .go-tabs { display: flex; gap: 28px; align-items: center; height: 53px; border-bottom: 1px solid var(--border); margin: 23px 0 7px; }
-.go-tabs button { position: relative; height: 100%; display: flex; gap: 10px; align-items: center; color: var(--text-secondary); font-size: 14px; cursor: pointer; }
-.go-tabs button span { font-size: 12px; }
+.go-tabs button { position: relative; height: 100%; display: flex; gap: 10px; align-items: center; color: var(--text-secondary); font-size: var(--fs-lg); cursor: pointer; }
+.go-tabs button span { font-size: var(--fs-sm); }
 .go-tabs button[aria-selected=true] { font-weight: 600; color: var(--text-primary); }
 .go-tabs button[aria-selected=true]::after { content: ""; position: absolute; bottom: -1px; inset-inline: 0; height: 2px; background: currentColor; border-radius: 3px; }
 .go-row { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--go-divider); min-width: 0; }
@@ -82,10 +82,10 @@
 }
 .go-tile { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 11px; color: var(--text-secondary); background: var(--bg-subtle); }
 .go-name { display: flex; flex-direction: column; gap: 7px; min-width: 0; flex: 1; }
-.go-name b { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 550; line-height: 1.45; min-width: 0; }
-.go-name code, .go-history code { font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-tertiary); }
+.go-name b { display: flex; align-items: center; gap: 7px; font-size: var(--fs-lg); font-weight: 550; line-height: 1.45; min-width: 0; }
+.go-name code, .go-history code { font-family: var(--font-mono, monospace); font-size: var(--fs-sm); color: var(--text-tertiary); }
 .go-name code, .go-name b span, .go-project > span, .go-history li span, .go-menu [role=menuitem] span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.go-row [data-tone] { font-size: 12px; text-align: right; max-width: 38%; line-height: 1.6; color: var(--text-tertiary); }
+.go-row [data-tone] { font-size: var(--fs-sm); text-align: right; max-width: 38%; line-height: 1.6; color: var(--text-tertiary); }
 .go-row [data-tone=ok] { color: var(--green); }
 .go-row [data-tone=warn] { color: var(--amber); }
 .go-row [data-tone=error] { color: var(--red); }
@@ -94,7 +94,7 @@
 .go-search input { outline: none; min-width: 0; flex: 1; }
 .go-history { margin-top: 48px; }
 .go-history header { justify-content: space-between; margin: 0 0 16px; }
-.go-history h3 { font-size: 15px; font-weight: 600; }
+.go-history h3 { font-size: var(--fs-xl); font-weight: 600; }
 .go-history ol { list-style: none; padding: 0; margin: 0; }
 .go-history li { position: relative; }
 .go-history li:not(:last-child)::after { position: absolute; content: ""; left: 12px; top: 31px; bottom: -21px; width: 1.5px; background: var(--border); }
@@ -103,26 +103,26 @@
 .go-history button { cursor: pointer; }
 .go-history li button { display: grid; grid-template-columns: 1fr 80px 86px; text-align: left; width: 100%; padding: 0 10px 0 40px; min-height: 52px; align-items: center; gap: 10px; border-radius: 8px; color: var(--text-secondary); }
 .go-history button:hover { color: var(--text-primary); background: var(--bg-hover); }
-.go-history time { text-align: right; font-size: 12px; color: var(--text-tertiary); }
+.go-history time { text-align: right; font-size: var(--fs-sm); color: var(--text-tertiary); }
 .go-back { flex: none; padding: 7px 14px 0; }
 .go-detail { flex: none; padding: 12px 17px; border-bottom: 1px solid var(--border); }
-.go-empty { display: flex; flex: 1; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 48px 20px; font-size: 13px; text-align: center; overflow-wrap: anywhere; color: var(--text-secondary); }
+.go-empty { display: flex; flex: 1; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 48px 20px; font-size: var(--fs-base); text-align: center; overflow-wrap: anywhere; color: var(--text-secondary); }
 @container repository (max-width: 650px) {
   .go-content { padding: 20px 16px 35px; }
-  .go-project { font-size: 21px; }
+  .go-project { font-size: calc(21px + var(--font-size-delta)); }
   .go-target { padding-inline: 0 4px; min-height: 72px; gap: 10px; }
   .go-tile { width: 33px; height: 33px; border-radius: 9px; }
   .go-tabs { margin-top: 8px; height: 45px; }
   .go-history { margin-top: 32px; }
   .go-history li button { grid-template-columns: 1fr 60px 74px; }
-  .go-name b { font-size: 13px; }
-  .go-name code { font-size: 11.5px; }
+  .go-name b { font-size: var(--fs-base); }
+  .go-name code { font-size: var(--fs-xs-plus); }
 }
 @container repository (max-width: 421px) {
   .go-tile, .go-time, .go-history li code { display: none; }
   .go-history li button { padding-left: 26px; grid-template-columns: 1fr 70px; }
   .go-row { gap: 6px; }
-  .go-row [data-tone] { font-size: 11px; }
+  .go-row [data-tone] { font-size: var(--fs-xs); }
   .go-detail { padding-inline: 12px; }
-  .go-name code { font-size: 11px; }
+  .go-name code { font-size: var(--fs-xs); }
 }
