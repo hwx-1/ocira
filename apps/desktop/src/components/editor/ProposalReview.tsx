@@ -37,7 +37,7 @@ interface LoadedState {
  */
 export function ProposalReview({ proposal, theme, compact = false, active = true, disabled, busy, onResolve, onClose }: ProposalReviewProps) {
   const { prefs } = usePrefs();
-  const { fontFamily, fontSize } = codeTypography(prefs, 12.5);
+  const { fontFamily, fontSize } = codeTypography(prefs);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const [state, setState] = useState<LoadedState>({ loading: true, error: null, original: "" });

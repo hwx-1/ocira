@@ -214,6 +214,8 @@ export function parseThemeFile(value: unknown): Partial<ThemePreferences> {
   return patch;
 }
 
+export const DEFAULT_UI_FONT_SIZE = 15;
+export const DEFAULT_CODE_FONT_SIZE = 14;
 export const fontSizeRange = [10, 26] as const;
 
 export function themePalette(prefs: DesktopPrefs, mode = resolveTheme(prefs.theme)): ThemePalette {
@@ -228,15 +230,19 @@ export function themePalette(prefs: DesktopPrefs, mode = resolveTheme(prefs.them
   };
 }
 
-function uiZoom(prefs: DesktopPrefs) {
-  return prefs.uiFontSize ? prefs.uiFontSize / 13 : LEGACY_ZOOM[prefs.fontSize] ?? 1;
+export function uiZoom(prefs: DesktopPrefs): number {
+  return prefs.uiFontSize ? prefs.uiFontSize / DEFAULT_UI_FONT_SIZE : LEGACY_ZOOM[prefs.fontSize] ?? 1;
 }
 
 export function displayUiFontSize(prefs: DesktopPrefs): number {
-  return Math.round(13 * uiZoom(prefs));
+  return prefs.uiFontSize ?? Math.round(DEFAULT_UI_FONT_SIZE * (LEGACY_ZOOM[prefs.fontSize] ?? 1));
 }
 
-export function codeTypography(prefs: DesktopPrefs, defaultSize = 13) {
+export function displayCodeFontSize(prefs: DesktopPrefs): number {
+  return prefs.codeFontSize ?? DEFAULT_CODE_FONT_SIZE;
+}
+
+export function codeTypography(prefs: DesktopPrefs, defaultSize = DEFAULT_CODE_FONT_SIZE) {
   const family = parseFontFamily(themePalette(prefs).codeFontFamily);
   return {
     fontFamily: family ? `${family}, ${DEFAULT_CODE_FONT}` : DEFAULT_CODE_FONT,

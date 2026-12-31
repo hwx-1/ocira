@@ -57,7 +57,7 @@
   z-index: 160;
   min-width: min(174px, 92vw);
   max-width: calc(100vw - 20px);
-  max-height: min(440px, var(--radix-dropdown-menu-content-available-height, 78vh));
+  max-height: min(440px, calc(var(--radix-dropdown-menu-content-available-height, 78vh) / var(--ui-zoom, 1)));
   overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
@@ -128,7 +128,7 @@
   display: grid;
   grid-template-columns: 76px minmax(0,1fr);
   align-items: stretch;
-  font: var(--rv-font-size,12.5px)/var(--rv-line-height,23px) var(--font-mono, ui-monospace, monospace);
+  font: var(--rv-font-size, var(--fs-sm))/var(--rv-line-height, 24px) var(--font-mono, ui-monospace, monospace);
   color: var(--text-secondary);
   background-color: var(--bg-canvas);
 }
@@ -213,8 +213,8 @@ button.rv-gap:hover { background: var(--bg-hover); color: var(--text-primary); c
 .rv-tree-rows > button:is(:hover,[aria-current=true]) { background: var(--bg-hover); }
 .rv-tree-rows > button > span:first-of-type { flex: 1; }
 .rv-tree-rows .oc-change-counts { font-size: var(--fs-xs); }
-.oc-popover.rv-tree-popup { padding: 0; max-height: var(--radix-popover-content-available-height, 70vh); }
-.rv-tree-popup .rv-tree { width: min(310px, calc(100vw - 24px)); max-height: min(410px, var(--radix-popover-content-available-height, 70vh)); border: 0; }
+.oc-popover.rv-tree-popup { padding: 0; max-height: calc(var(--radix-popover-content-available-height, 70vh) / var(--ui-zoom, 1)); }
+.rv-tree-popup .rv-tree { width: min(310px, calc((100vw - 24px) / var(--ui-zoom, 1))); max-height: min(410px, calc(var(--radix-popover-content-available-height, 70vh) / var(--ui-zoom, 1))); border: 0; }
 .rv-comment { display: flex; align-items: center; gap: 8px; margin: 4px 20px 4px 72px; padding: 8px 10px; background: var(--bg-subtle); border-radius: 7px; font-size: var(--fs-sm); white-space: pre-wrap; text-align: left; }
 .rv-footer { padding: 10px 16px; border-top: 1px solid var(--border); border-bottom: 0; font-size: var(--fs-sm); }
 .rv-footer > span { margin-right: auto; }
@@ -250,9 +250,9 @@ button.rv-gap:hover { background: var(--bg-hover); color: var(--text-primary); c
 }
 
 .rv-pr { flex: none; padding: 12px 16px; border-top: 1px solid var(--rv-line);
-  max-height: 47%; overflow: auto; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+  max-height: 47%; overflow: auto; color: var(--text-secondary); font-size: var(--fs-base); overflow-wrap: anywhere; }
 .rv-pr header, .rv-pr footer { display: flex; align-items: center; gap: 8px; }
-.rv-pr header strong { flex: none; color: var(--text-primary); font-weight: 550; font-size: 14px; }
+.rv-pr header strong { flex: none; color: var(--text-primary); font-weight: 550; font-size: var(--fs-lg); }
 .rv-pr p { margin: 7px 0; white-space: pre-wrap; }
 .rv-pr p[role=alert] { color: var(--red); }
 .rv-pr a { color: var(--blue); text-decoration: underline; }

@@ -32,7 +32,7 @@
   z-index: 160;
   min-width: 204px;
   max-width: min(380px, 90vw);
-  max-height: var(--radix-dropdown-menu-content-available-height, 78vh);
+  max-height: calc(var(--radix-dropdown-menu-content-available-height, 78vh) / var(--ui-zoom, 1));
   padding: 6px;
   color: var(--text-primary);
   border: 1px solid var(--border);

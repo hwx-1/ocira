@@ -443,21 +443,29 @@ export function BotModelSelector({
     setActiveGroupId(readyLocal?.id ?? groups[0].id);
   }, [groups, activeGroupId, value]);
 
-  // 动态定位浮层，避免在弹窗或底部输入栏里溢出屏幕
+  // 动态定位浮层，避免在弹窗或底部输入栏里溢出屏幕（同步折算 body { zoom: var(--ui-zoom) } 坐标系）
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
     if (!trigger) return;
+    const rawZoom = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--ui-zoom"));
+    const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
     const rect = trigger.getBoundingClientRect();
-    const popW = Math.min(468, window.innerWidth - 24);
+    const viewW = window.innerWidth / zoom;
+    const viewH = window.innerHeight / zoom;
+    const topEdge = rect.top / zoom;
+    const bottomEdge = rect.bottom / zoom;
+    const leftEdge = rect.left / zoom;
+    const rightEdge = rect.right / zoom;
+    const popW = Math.min(468, viewW - 24);
     const popH = 396;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const spaceAbove = rect.top;
+    const spaceBelow = viewH - bottomEdge;
+    const spaceAbove = topEdge;
     const openUp = spaceBelow < popH + 12 && spaceAbove > spaceBelow;
     const top = openUp
-      ? Math.max(12, rect.top - popH - 8)
-      : Math.min(window.innerHeight - popH - 12, rect.bottom + 8);
-    let left = align === "right" ? rect.right - popW : rect.left;
-    left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
+      ? Math.max(12, topEdge - popH - 8)
+      : Math.min(viewH - popH - 12, bottomEdge + 8);
+    let left = align === "right" ? rightEdge - popW : leftEdge;
+    left = Math.max(12, Math.min(viewW - popW - 12, left));
     setPos({ top, left, ready: true });
   }, [align]);
 
@@ -609,8 +617,8 @@ export function BotModelSelector({
           if (!importingKey) closeAndRestore();
         }
       }}
-      style={{ top: pos.top, left: pos.left, width: "min(468px, calc(100vw - 24px))" }}
-      className="oc-popover fixed z-[260] max-h-[calc(100vh-24px)] overflow-y-auto text-fg"
+      style={{ top: pos.top, left: pos.left, width: "min(468px, calc((100vw - 24px) / var(--ui-zoom, 1)))" }}
+      className="oc-popover fixed z-[260] max-h-[calc((100vh-24px)/var(--ui-zoom,1))] overflow-y-auto text-fg"
     >
       {/* 顶部「聊天默认」快捷项 */}
       <button

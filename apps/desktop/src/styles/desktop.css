@@ -228,8 +228,8 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   .oc-composer { padding: 10px; }
   .oc-model .oc-popover { left: -42px; }
   .oc-composer-tools { gap: 3px; }
-  .oc-composer-tools .oc-model > div > button,
-  .oc-composer-tools [data-execution-permissions] { max-width: clamp(84px, 50cqi - 85px, 160px); padding-inline: 6px; gap: 3px; }
+  .oc-composer-tools .oc-model > div > button { max-width: clamp(84px, 42cqi - 72px, 176px); padding-inline: 6px; gap: 3px; }
+  .oc-composer-tools [data-execution-permissions] { max-width: clamp(112px, 58cqi - 76px, 220px); padding-inline: 6px; gap: 3px; }
 }
 @container thread (width < 400px) {
   .oc-thread .oc-thread-status { padding-inline: 6px; }

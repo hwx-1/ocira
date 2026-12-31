@@ -51,9 +51,9 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
   overflow-y: auto; overscroll-behavior: contain;
 }
 .oc-choice-menu {
-  min-width: min(100%, max(180px, var(--radix-dropdown-menu-trigger-width)));
-  width: max-content; max-width: min(420px, var(--radix-dropdown-menu-content-available-width));
-  max-height: min(344px, var(--radix-dropdown-menu-content-available-height)); outline: none;
+  min-width: min(100%, max(180px, calc(var(--radix-dropdown-menu-trigger-width) / var(--ui-zoom, 1))));
+  width: max-content; max-width: min(420px, calc(var(--radix-dropdown-menu-content-available-width) / var(--ui-zoom, 1)));
+  max-height: min(344px, calc(var(--radix-dropdown-menu-content-available-height) / var(--ui-zoom, 1))); outline: none;
 }
 .oc-choice-item {
   display: flex; gap: 16px; border-radius: 8px; cursor: pointer; outline: 0; user-select: none;
@@ -93,8 +93,8 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
 .oc-color-trigger > span, .oc-color-swatch > span { width: 22px; height: 22px; border-radius: 7px; box-shadow: inset 0 0 0 1px #73768030; }
 .oc-color-swatch[aria-pressed=true] > span { outline: 1.5px solid var(--text-primary); outline-offset: 2px; }
 .oc-color-popover {
-  padding: 16px 21px 20px; width: min(316px, var(--radix-popover-content-available-width));
-  max-height: var(--radix-popover-content-available-height); border-radius: 17px;
+  padding: 16px 21px 20px; width: min(316px, calc(var(--radix-popover-content-available-width) / var(--ui-zoom, 1)));
+  max-height: calc(var(--radix-popover-content-available-height) / var(--ui-zoom, 1)); border-radius: 17px;
   transform-origin: var(--radix-popover-content-transform-origin);
 }
 .oc-color-swatches { margin: 12px -4px; display: flex; flex-wrap: wrap; justify-content: space-between; }
@@ -116,8 +116,8 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
 .oc-radio:disabled { opacity: .46; }
 .oc-date-field { font-variant-numeric: tabular-nums; }
 .oc-date-popover {
-  width: min(316px, var(--radix-popover-content-available-width)); border-radius: 17px; padding: 16px 21px 20px;
-  max-height: var(--radix-popover-content-available-height); transform-origin: var(--radix-popover-content-transform-origin);
+  width: min(316px, calc(var(--radix-popover-content-available-width) / var(--ui-zoom, 1))); border-radius: 17px; padding: 16px 21px 20px;
+  max-height: calc(var(--radix-popover-content-available-height) / var(--ui-zoom, 1)); transform-origin: var(--radix-popover-content-transform-origin);
 }
 .oc-date-arrow, .oc-date-grid button { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 11px; max-width: 100%; }
 .oc-date-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); justify-items: center; align-items: center; row-gap: 2px; font-size: var(--fs-base); font-variant-numeric: tabular-nums; }

@@ -59,10 +59,10 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
         aria-label={ready ? t("composer.permission.trigger", { mode: label, policy: grant ? always : policy }) : label}
         title={grant ? (lang === "en" ? "Always allow in this conversation" : "当前对话已设为始终允许")
           : ready ? `${t("general.mode")}: ${label} · ${t("configuration.policy")}: ${policy}` : label}
-        className={`flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full px-2 text-xs disabled:opacity-50 ${
+        className={`flex h-7 min-w-0 max-w-[280px] items-center gap-1.5 rounded-full px-2 text-xs disabled:opacity-50 ${
           ready && (mode === "full-access" || grant) ? "text-amber" : "text-fg-muted hover:bg-hover"
         }`}>
-        {ready && mode === "full-access" ? <ShieldAlert size={13} aria-hidden /> : <ShieldCheck size={13} aria-hidden />}
+        {ready && mode === "full-access" ? <ShieldAlert size={13} className="shrink-0" aria-hidden /> : <ShieldCheck size={13} className="shrink-0" aria-hidden />}
         <span className="truncate">{grant ? label + " · " + always : labelText}</span>
         <ChevronDown size={12} className="shrink-0" aria-hidden />
       </Popover.Trigger>
@@ -75,7 +75,7 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
               keepFocus.current = false;
             }
           }}
-          className="oc-dialog-surface z-[80] w-72 max-w-[calc(100vw-16px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1.5">
+          className="oc-dialog-surface z-[80] w-72 max-w-[calc((100vw-16px)/var(--ui-zoom,1))] max-h-[calc(var(--radix-popover-content-available-height)/var(--ui-zoom,1))] overflow-y-auto p-1.5">
           {grant && <div className="mb-1 border-b border-line/60 pb-1">
             <div className="px-2 py-1 text-[11px] text-fg-muted">{lang === "en" ? "This conversation" : "当前对话"}</div>
             <RestoreApprovals scope={grant} onDone={() => setOpen(false)} />
