@@ -1,11 +1,12 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { buildNoCommitDiagnostic, sanitizeWorkerNote } from "./delivery-diagnostic.js";
+import { buildNoCommitDiagnostic, collectAttemptExecutionFacts, sanitizeWorkerNote } from "./delivery-diagnostic.js";
 
 function createTestDb() {
   const db = new Database(":memory:");
   db.exec(`
-    CREATE TABLE tool_calls (id TEXT PRIMARY KEY, task_id TEXT, tool_name TEXT, created_at INTEGER);
+    CREATE TABLE tool_calls (id TEXT PRIMARY KEY, task_id TEXT, tool_name TEXT, created_at INTEGER, attempt_id TEXT);
+    CREATE TABLE task_attempts (id TEXT PRIMARY KEY, task_id TEXT);
     CREATE TABLE task_file_operations (id TEXT PRIMARY KEY, attempt_id TEXT, state TEXT);
     CREATE TABLE approvals (id TEXT PRIMARY KEY, task_id TEXT, attempt_id TEXT, status TEXT, resolved_by TEXT);
   `);
@@ -17,7 +18,7 @@ const baseTask = { id: "task_diag", baseRef: "a".repeat(40), branchName: "myagen
 describe("delivery-diagnostic", () => {
   it("classifies governor circuit-breaker stops with full execution counts and worker note", () => {
     const db = createTestDb();
-    db.prepare("INSERT INTO tool_calls VALUES ('t1','task_diag','fs.readFile',1),('t2','task_diag','fs.searchCode',2)").run();
+    db.prepare("INSERT INTO tool_calls VALUES ('t1','task_diag','fs.readFile',1,NULL),('t2','task_diag','fs.searchCode',2,'att_1')").run();
     db.prepare("INSERT INTO approvals VALUES ('a1','task_diag','att_1','rejected','policy:denied')").run();
 
     const { diagnostic, error } = buildNoCommitDiagnostic({
@@ -95,7 +96,7 @@ describe("delivery-diagnostic", () => {
 
   it("distinguishes writes_not_committed vs worktree_dirty vs no_write_attempted", () => {
     const db = createTestDb();
-    db.prepare("INSERT INTO tool_calls VALUES ('t1','task_diag','fs.readFile',1)").run();
+    db.prepare("INSERT INTO tool_calls VALUES ('t1','task_diag','fs.readFile',1,NULL)").run();
 
     const cleanNoWrite = buildNoCommitDiagnostic({ sqlite: db, task: baseTask, attemptId: "att_clean" });
     expect(cleanNoWrite.diagnostic.cause).toBe("no_write_attempted");
@@ -129,4 +130,16 @@ describe("delivery-diagnostic", () => {
     expect(note).toContain("HEAD_MARKER");
     expect(note).toContain("TAIL_MARKER");
   });
+});
+
+it("keeps a previous attempt's tools and unbound approvals out of the retry", () => {
+  const db = createTestDb();
+  db.exec(`
+    INSERT INTO task_attempts VALUES ('old','task_diag'),('new','task_diag');
+    INSERT INTO tool_calls VALUES ('1','task_diag','pty.execCommand',1,'old'),('2','task_diag','fs.readFile',2,NULL),
+      ('3','task_diag','fs.readFiles',3,'new');
+    INSERT INTO approvals VALUES ('a','task_diag','old','rejected','user'),('b','task_diag',NULL,'rejected','legacy');
+  `);
+  expect(collectAttemptExecutionFacts(db, 'task_diag', 'new')).toEqual({toolCalls:1, fileWritesApplied:0, rejectedApprovals:0});
+  db.close();
 });

@@ -11,7 +11,9 @@ async function readPdf({ bytes, maxText, truncationNote }: PdfInput): Promise<st
     useWorkerFetch: false,
     useWasm: false,
     maxImageSize: 4_194_304,
-    stopAtErrors: true,
+    // Real-world PDFs (CNKI, WPS, Word, Chrome Print-to-PDF) frequently carry non-fatal
+    // xref/font warnings that stopAtErrors:true aborts on unnecessarily.
+    stopAtErrors: false,
     verbosity: 0
   });
   try {
@@ -36,9 +38,16 @@ async function readPdf({ bytes, maxText, truncationNote }: PdfInput): Promise<st
             if (item.str.length > remaining) truncated = true;
             if (remaining > 0) {
               const piece = item.str.slice(0, remaining);
+              const prev = parts.at(-1) ?? "";
+              if (piece && prev && !/\s$/.test(prev) && !/^\s/.test(piece)
+                && /[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(piece)
+                && remaining > piece.length) {
+                parts.push(" ");
+                pageLength++;
+              }
               parts.push(piece);
               pageLength += piece.length;
-              if (item.hasEOL && remaining > piece.length) {
+              if (item.hasEOL && maxText - length - pageLabel.length - pageLength - 2 > 0) {
                 parts.push("\n");
                 pageLength++;
               }
@@ -64,6 +73,9 @@ async function readPdf({ bytes, maxText, truncationNote }: PdfInput): Promise<st
   } catch (error) {
     if (error instanceof Error && error.name === "PasswordException") {
       throw new Error("PDF 已加密，请先解密或导出不需要密码的副本。");
+    }
+    if (error instanceof Error && error.name === "InvalidPDFException") {
+      throw new Error("PDF 结构损坏或格式无效，请重新导出后重试。");
     }
     if (error instanceof Error && /^(?:PDF 超过|PDF 中没有)/.test(error.message)) throw error;
     throw new Error("无法读取 PDF 文字，请重新导出文件后重试。");

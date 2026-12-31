@@ -3,6 +3,7 @@ import { DEFAULT_GENERAL_EXPERT_ID, DagExecutionPlanSchema, type DagExecutionPla
 import { isValidationCommand, normalizePlannerIds, validateDagDependencies } from "../dependency-handoff.js";
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
+import { hasExplicitWorkspaceFileTarget } from "../delivery-contract.js";
 import { retryStatus } from "../agent/progress.js";
 import { ToolPolicy } from "../tool-policy.js";
 import type { RuntimeDagNode, WorkflowInput, WorkflowHost } from "./contracts.js";
@@ -11,7 +12,8 @@ import { normalizePlanRoutes } from "./plan-routing.js";
 import { loadWorkflowContext } from "./turn-context.js";
 import { suggestionSource } from "./suggestion.js";
 import { reportRequested } from "./resume.js";
-import { commandForStep, operationVerification, singleTerminalCommand } from "../../intent/terminal-request.js";
+import { diagnosticProbe } from "./outcome-report.js";
+import { commandForStep, freshSessionCondition, operationVerification, singleTerminalCommand, standaloneNodeProbe } from "../../intent/terminal-request.js";
 
 export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, nid: (id: string) => string, onPreparing?: () => void) {
   const { taskId, userPrompt, forcedExpertId, modelSelection, abortSignal, round, beforeTools } = input;
@@ -57,8 +59,13 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     const original = resumed?.originalRequest ?? roundRecord.rawPrompt ?? userPrompt;
     for (const node of normalizedPlan.nodes) {
       if (node.writePaths?.length || resumed?.uncertain.includes(node.id)) continue;
-      const command = !structured && !resumed && normalizedPlan.nodes.length === 1 && node.verificationKind === "operation"
-        ? singleTerminalCommand(original) : commandForStep(original, node.title, node.instruction);
+      const standalone = !structured && !resumed && normalizedPlan.nodes.length === 1;
+      const command = standalone && node.isVerificationStep ? singleTerminalCommand(original)
+        : commandForStep(original, node.title, node.instruction);
+      if (standalone && command && isValidationCommand(command) && node.verificationKind === "code") {
+        requested.set(nid(node.id), command);
+        continue;
+      }
       if (!command || node.verificationKind === "code" || isValidationCommand(command) ||
           !operationVerification(node.title + "\n" + node.instruction, "operation")) continue;
       node.isVerificationStep = true;
@@ -68,6 +75,13 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   }
   // A previously approved scope may be narrowed but never re-inferred or widened.
   const routeNotes = resumed ? [] : normalizePlanRoutes(host, normalizedPlan, userPrompt, forcedExpertId);
+  if (roundRecord?.groupEnvironment && roundRecord.groupStepKind === "verify" && taskRecord?.groupId &&
+      normalizedPlan.nodes.length === 1 && !resumed && !contract) {
+    const setup = normalizedPlan.nodes[0]!;
+    setup.isVerificationStep = true;
+    setup.verificationKind = "operation";
+    setup.writePaths = [];
+  }
   if (resumed) {
     for (const node of normalizedPlan.nodes) {
       if (resumed.uncertain.includes(node.id)) node.writePaths = [];
@@ -88,6 +102,15 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
         }
       : normalizedPlan;
 
+  const diagnostic = ordinary && !resumed && intent === "default" &&
+    diagnosticProbe(roundRecord.rawPrompt ?? userPrompt, plan.nodes, requested);
+  if (diagnostic) for (const report of diagnostic.reports) {
+    // An analysis of a probe is not a second operation. Establish the
+    // read-only boundary before plan review and before acquiring tools.
+    report.isVerificationStep = false;
+    delete report.verificationKind;
+    report.writePaths = [];
+  }
   host.hooks.broadcast({
     type: "dag.plan_created",
     taskId,
@@ -129,11 +152,19 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
 
   let executionContextPrefix = resumed?.context ?? "";
   const nodeMap = new Map<string, RuntimeDagNode>();
+  const original = resumed?.originalRequest ?? roundRecord?.rawPrompt ?? userPrompt;
+  const standalone = ordinary && plan.nodes.length === 1 && standaloneNodeProbe(original);
+  const nvmDefault = ordinary && /^nvm alias default\s/u.test(singleTerminalCommand(original) ?? "") && freshSessionCondition(original);
   for (const n of plan.nodes) {
     // FIX: 显式兜底 dependsOn / isVerificationStep，避免 zod default() 推断出的 optional 与 RuntimeDagNode 必填冲突
     const runtimeNode: RuntimeDagNode = {
       ...n,
       requestedCommand: requested.get(n.id),
+      ...(diagnostic && diagnostic.probe === n && { diagnoseAuth: true }),
+      ...(diagnostic && diagnostic.reports.includes(n) && { diagnosisReportFor: diagnostic.probe.id }),
+      ...(n.isVerificationStep && n.verificationKind === "operation" && !requested.has(n.id) &&
+        (standalone || nvmDefault && /\bnode\b/iu.test(n.instruction)) &&
+        { nodeProbe: standalone ? original : n.instruction }),
       ...(resumed?.uncertain.some(id => nid(id) === n.id) && { inspectOnly: true }),
       clarification: intent === "clarify",
       dependsOn: n.dependsOn ?? [],
@@ -174,11 +205,14 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   // A continuation containing just checks/read-only reports must not replay an
   // already completed writer to satisfy a new workspace-diff requirement.
   const verificationOnly = resumed && plan.nodes.every(n => n.isVerificationStep || n.writePaths?.length === 0);
-  const evidenceBefore = !contract && !contextOnly && !verificationOnly && (intent === "edit" || intent === "resume_edit")
+  const explicitEdit = !!(analysis.deliverables.explicitWorkspaceTarget ||
+    resumed && !contextOnly && !verificationOnly && hasExplicitWorkspaceFileTarget(resumed.originalRequest));
+  const evidenceBefore = !contract && !contextOnly && !verificationOnly && (intent === "edit" || intent === "resume_edit" || explicitEdit)
     ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
   const allSystemTools = host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
   const maxConcurrent = Math.max(4, host.services.settings.get().execution.maxNodesPerTask * 2);
   const policy = ToolPolicy.fromConstraints(analysis.constraints, roundRecord?.groupStepKind === "analysis");
+  if (round > 1 && taskRecord?.groupId && roundRecord?.groupStepKind) policy.restrict([taskRecord.prompt]);
   if (resumed) policy.restrict([resumed.originalRequest]);
   if (contextOnly) {
     // Honor a stop choice even when the previous graph can no longer be loaded.
@@ -209,7 +243,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
         }) : undefined,
     nodeMap, allSystemTools, turn, executionContextPrefix, retrieval, roundRecord, guidance, groupHandoff, groupBotPrompt,
     coordinatedStep: Boolean(roundRecord?.groupStepKind && !roundRecord.groupRequestId),
-    hasWriters, hasDeclarations, evidenceRoots, evidenceBefore, nid, delegationAttemptId,
+    hasWriters, hasDeclarations, evidenceRoots, evidenceBefore, explicitEdit, nid, delegationAttemptId,
     delegation: {
       collaborators, maxConcurrent, publicHandoff, guidance,
       recallClaim: retrieval.claim

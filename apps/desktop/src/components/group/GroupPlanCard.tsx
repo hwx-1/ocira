@@ -375,6 +375,7 @@ export function GroupProgressCard({
 }) {
   const steps = useMemo(() => parseProgressSteps(message, bots), [message, bots]);
   const summary = message.meta?.planProgress?.summary;
+  const detail = message.meta?.planProgress?.detail;
   const [expanded, setExpanded] = useState(!summary && steps.length <= COLLAPSE_THRESHOLD);
 
   if (steps.length === 0) {
@@ -413,6 +414,7 @@ export function GroupProgressCard({
           </button>
         )}
       </div>
+      {detail && <p className="m-0 whitespace-pre-line break-words px-3.5 pb-2 text-[12px] leading-5 text-fg-muted">{detail}</p>}
       {visible.length > 0 && <ol className="m-0 list-none space-y-0.5 px-2 pb-2">
         {visible.map((step) => {
           const bot = step.botId ? bots.get(step.botId) : undefined;

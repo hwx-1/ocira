@@ -1,11 +1,14 @@
 import type { TaskModelChoice, TurnCollaborationMode } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
+import { environmentRequirement } from "../../group-plan/environment.js";
 import { daemonDb, type TaskRow, type TaskRoundExecution } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import type { DagEngineHooks, TaskModelSelection } from "../../orchestrator/dag-engine.js";
 import { buildFollowUpTurn, buildVisionContext, stripRecordedHistory } from "../../orchestrator/turn-context.js";
 import { buildTurnConversationMessages } from "../../orchestrator/turn-history.js";
 import { settledCheckpoint } from "../../system/task-history-reader.js";
+import { boardFor } from "../../system/task-outcomes.js";
+import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { resumeContext } from "../../system/task-checkpoint.js";
 import { priorWorkflow } from "../../system/workflow-checkpoint.js";
 import { isImageAttachment, requireAttachments } from "../../system/attachments.js";
@@ -42,11 +45,22 @@ export function buildFollowUpContext(
   );
   // 图片分析跨轮持久化：把此前轮次的视觉结论放在历史上下文之前，切到新模型/新轮次后仍可引用。
   const vision = buildVisionContext(daemonDb.listTaskVision(task.id), round);
+  // Re-bind only a still-active step owned by this task's Bot. A short
+  // answer to a worker question must not turn a review into a writer, or
+  // lose the delivery contract of the pending edit.
+  const board = boardFor(task);
+  const groupStepKind = board?.planKind;
+  const step = groupStepKind && { groupStepKind, groupEnvironment: environmentRequirement(board), deliveryContract: board.deliveryContract };
+  const readOnly = groupStepKind === "analysis" || groupStepKind === "verify";
+  const resumeEdit = groupStepKind === "edit" && !taskToolRestrictions(newPrompt).noWrite &&
+    !taskToolRestrictions(task.prompt).noWrite;
   const prompt = [
     vision,
+    board?.planKind && `【当前群组步骤，仍受原权限和本轮限制】${board.instruction}`,
     current?.botPrompt, current?.skillPrompt, context
   ].filter(Boolean).join("\n\n");
-  return { prompt, turnIntent: intent };
+  const turnIntent: typeof intent = intent === "clarify" ? intent : readOnly ? "default" : resumeEdit ? "resume_edit" : intent;
+  return { prompt, turnIntent, step };
 }
 
 export class TaskContext {

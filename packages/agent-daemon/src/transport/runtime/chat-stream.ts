@@ -4,7 +4,7 @@ import type { AttachmentInfo, ChatMessageView, ChatTurnTarget } from "@myagent/p
 import { daemonDb, type BotRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { timing } from "../../context/turn-timing.js";
-import { createDocumentOutput } from "../../documents/document-tools.js";
+import { createAttachmentReadTool, createDocumentOutput } from "../../documents/document-tools.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../../system/generated-assets.js";
 import { continueTextStream, publicTextStream, replaceTextStep } from "../../model-pool/text-continuation.js";
 import { captureChatMemories } from "../../system/memory-auto.js";
@@ -105,10 +105,17 @@ export class ChatStream {
         const { id, role, content, createdAt } = savedUser;
         committedUser = { id, role, content, createdAt, sessionId };
       }
-      const { messages, hasImages } = await buildChatMessages(history, this.services.connections.remotePairingIds.has(ws));
-
       await this.services.plugins.pluginRuntimeReady;
+      const remote = this.services.connections.remotePairingIds.has(ws);
       const supportsTools = modelPool.supportsChatTools(options.modelSelection);
+      const contextWindow = modelPool.resolveContextWindow(options.modelSelection);
+      const { messages, hasImages, documentRows } = await buildChatMessages(history, remote, {
+        contextWindow,
+        readToolName: supportsTools ? "attachment_read" : undefined
+      });
+      const attachmentReadTool = !remote && supportsTools && documentRows.length
+        ? createAttachmentReadTool(documentRows, controller.signal, contextWindow)
+        : undefined;
       const browser = chatBrowser(this.services.connections, {
         ws, owner: options.browserOwner, sessionId, signal: controller.signal, supportsTools,
         botId: options.activeBotId, expertId: options.expertId, request: savedUser?.content ?? ""
@@ -123,7 +130,7 @@ export class ChatStream {
         botId: options.activeBotId, expertId: options.expertId, request: savedUser?.content ?? "",
         modelSelection: options.modelSelection, supportsTools
       });
-      const memoryTools = !this.services.connections.remotePairingIds.has(ws)
+      const memoryTools = !remote
         && this.services.connections.isStdio(ws)
         && options.memoryReadGuard
         && supportsTools
@@ -142,6 +149,7 @@ export class ChatStream {
         ...computer?.tools,
         ...mcp.tools,
         ...memoryTools?.tools,
+        ...(attachmentReadTool ? { attachment_read: attachmentReadTool } : {}),
         ...(offerDocumentTool && documents ? { create_document: documents.tool } : {})
       };
       const system = [currentSystem, documentRule, mcp.rule, computer?.rule, browser?.rule, memoryTools?.rule].filter(Boolean).join("\n\n");
@@ -155,7 +163,7 @@ export class ChatStream {
         temperature: options.temperature,
         contextSources: options.contextSources,
         system, tools: Object.keys(tools).length ? tools : undefined,
-        maxSteps: computer?.tools ? 24 : mcp?.tools || browser?.tools ? 12 : memoryTools?.tools ? 6 : offerDocumentTool ? 5 : undefined,
+        maxSteps: computer?.tools ? 24 : mcp?.tools || browser?.tools ? 12 : attachmentReadTool ? 8 : memoryTools?.tools ? 6 : offerDocumentTool ? 5 : undefined,
         messages: continuationMessages,
         abortSignal: controller.signal,
         onCompactingChange: (active) => this.services.connections.sendTo(ws, { type: "chat.compaction", ...ids, active }),

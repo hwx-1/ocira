@@ -7,7 +7,7 @@ export class AttachmentRpc {
   readonly routes: RpcRoutes = {
     "attachment.upload": ({ params, remote, clientOwner, reply }) => {
       const input = params as { name?: string; mimeType?: string; data: string };
-      const declared = (input.mimeType || /^data:([^;,]+)/.exec(String(input.data ?? ""))?.[1] || "").trim().toLowerCase();
+      const declared = (input.mimeType || /^data:([^;,]*)/i.exec(String(input.data ?? ""))?.[1] || "").trim().toLowerCase().split(";")[0]?.trim() ?? "";
       if (remote && !isImageAttachment({ mimeType: declared })) {
         throw new Error("文档附件目前仅在本机桌面端使用");
       }

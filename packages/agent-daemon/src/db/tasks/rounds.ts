@@ -17,6 +17,7 @@ export interface TaskRoundExecution {
   groupBoardMode?: boolean;
   groupRequestId?: number;
   groupStepKind?: import("../groups/plans.js").GroupStepKind;
+  groupEnvironment?: { command?: string };
   /** Host-bound obligations only. No live execution authority is persisted. */
   deliveryContract?: import("../../delivery/contract.js").DeliveryContract;
   disableDocumentOutput?: boolean;

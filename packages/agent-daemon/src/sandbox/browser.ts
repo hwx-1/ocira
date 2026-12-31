@@ -40,15 +40,68 @@ function permittedUrl(raw: string, settings = engineSettings.get()): URL {
   return checked.url;
 }
 
+export type BrowserAccessBarrier = "captcha" | "anti_bot" | "login";
+
 const redirects = new Set([301, 302, 303, 307, 308]);
+const CAPTCHA_URL_RE = /(?:^|\/)(?:verify\/home|captcha|verifycode|seccode|slidercaptcha|antispider|wafverify|sorry\/index|cdn-cgi\/challenge-platform)(?:[/?#.]|$)|[?&](?:captchaType|captcha_type|__cf_chl_tk|__cf_chl_rt_tk|__cf_chl_f_tk|turing_captcha)=/i;
+const CAPTCHA_HINT_URL_RE = /(?:blockpuzzle|geetest|turnstile|hcaptcha|recaptcha|verify\/)/i;
+const LOGIN_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|passport|sso|oauth\/authorize|auth\/login|account\/login|cas\/login)(?:[/?#.]|$)/i;
+const CAPTCHA_TITLE_RE = /(?:安全验证|人机验证|行为验证|滑块验证|访问验证|请输入验证码|验证码|Just a moment|Attention Required!?\s*\|\s*Cloudflare|Verify you are (?:a )?human|Are you a robot|Security Check|Bot Verification|Access Denied)/iu;
+const CAPTCHA_BODY_RE = /(?:拖动滑块|滑动滑块|完成拼图|点选文字|人机验证|安全验证|行为验证|滑块验证|请完成安全验证|请输入验证码|访问过于频繁|检测到异常访问|Verify you are (?:a )?human|complete the (?:security check|captcha)|enable JavaScript and cookies to continue|Checking your browser before accessing|cf-browser-verification|captchaType=blockPuzzle|Cloudflare Ray ID)/iu;
+const ANTIBOT_TEXT_RE = /(?:access denied|forbidden|blocked|waf|firewall|rate limit|too many requests|拒绝访问|访问受限|请求过于频繁)/iu;
 
 function localTarget(url: URL) {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   return isLocalUrl(url.href) || !!isIP(host) && isPrivateOrLocalIp(host);
 }
 
+/** Detect interactive CAPTCHA / anti-bot / login-redirect interstitials that a
+ * stateless HTTP fetch cannot pass. Never false-positive on localhost or long articles. */
+export function detectBrowserAccessBarrier(
+  requested: URL,
+  finalUrl: URL,
+  status: number,
+  page: { title: string; text: string; links: readonly unknown[] }
+): BrowserAccessBarrier | undefined {
+  if (localTarget(finalUrl)) return undefined;
+  const pathAndQuery = finalUrl.pathname + finalUrl.search;
+  const redirected = requested.href !== finalUrl.href;
+  const shortBody = page.text.length <= 2_500;
+  if (CAPTCHA_URL_RE.test(pathAndQuery)) return "captcha";
+  if (CAPTCHA_HINT_URL_RE.test(pathAndQuery) && (redirected || shortBody)) return "captcha";
+  if (CAPTCHA_TITLE_RE.test(page.title) && (page.text.length <= 2_000 || redirected || status === 403 || status === 429 || status === 503)) {
+    return "captcha";
+  }
+  if (page.text.length <= 1_800 && CAPTCHA_BODY_RE.test(page.text)) return "captcha";
+  if (redirected && !LOGIN_PATH_RE.test(requested.pathname) && LOGIN_PATH_RE.test(finalUrl.pathname) && shortBody) {
+    return "login";
+  }
+  if ((status === 403 || status === 429) && (page.text.length <= 1_200 || ANTIBOT_TEXT_RE.test(`${page.title} ${page.text.slice(0, 500)}`))) {
+    return "anti_bot";
+  }
+  return undefined;
+}
+
+function barrierDescription(barrier: BrowserAccessBarrier): string {
+  if (barrier === "captcha") return "交互式人机验证（CAPTCHA/滑块验证）";
+  if (barrier === "login") return "登录或机构认证拦截";
+  return "站点反爬或访问频率限制";
+}
+
+function barrierNotice(barrier: BrowserAccessBarrier, host: string, isSearch: boolean, shortCircuited = false): string {
+  const label = barrierDescription(barrier);
+  if (isSearch) {
+    return `当前搜索引擎（${host}）返回了${label}，未取得有效检索结果。请勿以相同查询反复重试；可简化关键词、尝试已知公开来源链接，或提示用户切换默认搜索引擎。`;
+  }
+  return (shortCircuited
+    ? `站点 ${host} 已确认触发${label}，已熔断对 ${host} 的无状态 browser_fetch 重复请求。`
+    : `站点 ${host} 返回了${label}，无状态 browser_fetch 不运行网页脚本且不携带登录态，无法通过该验证。`)
+    + `请立即停止继续用 browser_fetch 尝试 ${host} 的其他路径或入口，改用 browser_search 检索该内容的公开镜像、期刊官网、机构门户或学术索引页；若任务明确要求核验该主站交互页面，可用 browser_open 打开页面并调用 user_ask 请用户协助，不得编造或试图绕过限制。`;
+}
+
 async function readPage(raw: string, maxChars: number, signal: AbortSignal, ensureLive: () => void, query?: string) {
-  let url = permittedUrl(raw);
+  const requestedUrl = permittedUrl(raw);
+  let url = requestedUrl;
   const chinese = query && /\p{Script=Han}/u.test(query) && !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(query);
   for (let hop = 0; ; hop++) {
     ensureLive();
@@ -85,6 +138,27 @@ async function readPage(raw: string, maxChars: number, signal: AbortSignal, ensu
           try { return !localTarget(permittedUrl(href, settings)) || localTarget(url); } catch { return false; }
         }, Boolean(query))
       : { title: "", text: body, links: [] };
+    const barrier = detectBrowserAccessBarrier(requestedUrl, url, response.status, page);
+    if (barrier) {
+      const barrierHost = requestedUrl.hostname.toLowerCase();
+      const cap = Math.min(500, maxChars);
+      return {
+        ok: false,
+        url: url.href,
+        ...(requestedUrl.href !== url.href ? { redirectedFrom: requestedUrl.href } : {}),
+        status: response.status,
+        contentType,
+        title: page.title,
+        content: page.text.slice(0, cap),
+        links: [],
+        truncated: truncated || page.text.length > cap,
+        accessBarrier: barrier,
+        barrierHost,
+        ...(query ? { kind: "search_results" as const } : {}),
+        error: `访问 ${barrierHost} 被${barrierDescription(barrier)}拦截（HTTP ${response.status}）`,
+        notice: barrierNotice(barrier, barrierHost, Boolean(query))
+      };
+    }
     const limit = response.ok ? maxChars : Math.min(500, maxChars);
     return {
       ok: response.ok, url: url.href, status: response.status, contentType,
@@ -118,23 +192,49 @@ export function createBrowserTools(params: {
 }): BrowserTools {
   // A model can keep changing the numbers in a nonexistent URL, defeating
   // exact-call deduplication. Limit guesses, never a link found in a result.
+  // Also track per-host interactive barriers (CAPTCHA/login/anti-bot) across the
+  // task so parallel nodes immediately pivot to public mirrors/search instead of
+  // burning steps hammering the same gated host.
   const sources = new Set<string>();
   const misses = new Map<string, number>();
+  const barrierHosts = new Map<string, { barrier: BrowserAccessBarrier; count: number; finalUrl: string }>();
   let firstSource = params.sourceUrl;
   const read = async (raw: string, maxChars: number, signal: AbortSignal, check: () => void, query?: string) => {
-    if (!params.lookup) return readPage(raw, maxChars, signal, check, query);
     const url = permittedUrl(raw);
-    const guess = !query && !localTarget(url) && /\d/.test(url.pathname) && !sources.has(url.href);
+    const host = url.hostname.toLowerCase();
+    if (!query && !localTarget(url)) {
+      const prior = barrierHosts.get(host);
+      if (prior && (prior.barrier === "captcha" ? prior.count >= 1 : prior.count >= 2)) {
+        return {
+          ok: false,
+          url: url.href,
+          accessBarrier: prior.barrier,
+          barrierHost: host,
+          shortCircuited: true,
+          error: `站点 ${host} 已确认触发${barrierDescription(prior.barrier)}，无状态 browser_fetch 无法通过，已熔断对该域名的重复请求`,
+          notice: barrierNotice(prior.barrier, host, false, true)
+        };
+      }
+    }
+    const guess = Boolean(params.lookup) && !query && !localTarget(url) && /\d/.test(url.pathname) && !sources.has(url.href);
     const key = url.origin + url.pathname.replace(/\d+/g, "#");
     if (guess && (misses.get(key) ?? 0) >= 2) {
       return { ok: false, error: "多个相似地址不存在，已停止重复尝试。请改用可靠来源中实际出现的链接，找不到时说明无法核实。" };
     }
     const result = await readPage(raw, maxChars, signal, check, query);
-    if (result.ok) {
+    if ("accessBarrier" in result && result.accessBarrier && !query && !localTarget(url)) {
+      const prev = barrierHosts.get(host);
+      barrierHosts.set(host, {
+        barrier: result.accessBarrier,
+        count: (prev?.count ?? 0) + 1,
+        finalUrl: result.url
+      });
+    } else if (result.ok) {
+      if (!query) barrierHosts.delete(host);
       for (const link of result.links) sources.add(link.url);
       // Do not pass an engine-generated overview off as the requested source.
       // Keep general searches and search-only roles useful. No extra GET here.
-      if (query && params.primarySource && result.links.length && params.live?.("browser.fetch")) {
+      if (params.lookup && query && params.primarySource && result.links.length && params.live?.("browser.fetch")) {
         return {
           ok: true, kind: "search_results", url: result.url, status: result.status, title: result.title,
           links: result.links,

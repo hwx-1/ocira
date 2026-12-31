@@ -239,6 +239,8 @@ export class AgentExecutionGovernor {
   private emptySearchSteps = 0;
   private consecutiveBlockedSteps = 0;
   private deniedShellSteps = 0;
+  private browserBarrierSpinSteps = 0;
+  private browserBarrierNudged = false;
   private stepsSinceLastNudge = 0;
   private consecutiveSelectOnlySteps = 0;
   private consecutiveDuplicateSteps = 0;
@@ -279,6 +281,8 @@ export class AgentExecutionGovernor {
     this.emptySearchSteps = 0;
     this.consecutiveBlockedSteps = 0;
     this.deniedShellSteps = 0;
+    this.browserBarrierSpinSteps = 0;
+    this.browserBarrierNudged = false;
     this.stepsSinceLastNudge = 0;
     this.consecutiveSelectOnlySteps = 0;
     this.consecutiveDuplicateSteps = 0;
@@ -335,6 +339,9 @@ export class AgentExecutionGovernor {
     let sawAsk = false;
     let sawShell = false;
     let deniedShell = false;
+    let sawBrowserBarrier = false;
+    let sawShortCircuitedBarrier = false;
+    let barrierHostLabel = "";
     let sawNovelDiscovery = false;
     let sawRejected = false;
     let sawFailed = false;
@@ -362,6 +369,12 @@ export class AgentExecutionGovernor {
       }
       const rejected = isRejectedToolResult(rawResult);
       if (rejected && normalized === "pty.execCommand") deniedShell = true;
+      const rawObj = asRecord(rawResult);
+      if ((normalized === "browser.fetch" || normalized === "browser.search") && typeof rawObj?.accessBarrier === "string") {
+        sawBrowserBarrier = true;
+        if (rawObj.shortCircuited === true) sawShortCircuitedBarrier = true;
+        if (!barrierHostLabel && typeof rawObj.barrierHost === "string") barrierHostLabel = rawObj.barrierHost;
+      }
       const failed = isFailedToolResult(rawResult);
       const emptySearch = isEmptySearchResult(call.toolName, rawResult);
       if (rejected) sawRejected = true;
@@ -396,7 +409,11 @@ export class AgentExecutionGovernor {
 
     // Changing argv cannot resolve a denied authorization. Apply this limit to
     // verification and read-only tasks as well, independently of write progress.
-    if (!allUnproductive && !allSelect) this.deniedShellSteps = 0;
+    if (!allUnproductive && !allSelect) {
+      this.deniedShellSteps = 0;
+      this.browserBarrierSpinSteps = 0;
+      this.browserBarrierNudged = false;
+    }
     if (deniedShell && allUnproductive) {
       this.deniedShellSteps++;
       if (this.deniedShellSteps >= 4) return {
@@ -407,6 +424,34 @@ export class AgentExecutionGovernor {
         action: "nudge", reason: "blocked-tools",
         message: "终端执行连续被拒绝，请勿更换命令写法重复尝试。仅在已有权限内核对其他证据，无法继续时请明确汇报阻塞原因。"
       };
+    }
+
+    // Per-host CAPTCHA/login/anti-bot barriers cannot be passed by retrying paths on the
+    // same host with stateless browser_fetch. Nudge read-only research nodes to pivot early.
+    if (sawBrowserBarrier && allUnproductive) {
+      this.browserBarrierSpinSteps++;
+      if (this.browserBarrierSpinSteps >= 4) {
+        return {
+          action: "stop",
+          reason: "blocked-tools",
+          message: `网页读取持续在受限站点${barrierHostLabel ? `（${barrierHostLabel}）` : ""}触发人机验证或访问拦截。请停止继续请求该受限域名，基于已有证据汇总当前结果并明确说明受限条目与原因。`
+        };
+      }
+      if ((sawShortCircuitedBarrier || this.browserBarrierSpinSteps >= 2) && !this.browserBarrierNudged) {
+        this.browserBarrierNudged = true;
+        const canSearch = availableTools.includes("browser_search");
+        const canOpen = availableTools.includes("browser_open");
+        const canAsk = availableTools.includes("user_ask");
+        const pivot = [
+          canSearch ? "立即改用 browser_search 检索公开期刊官网、镜像、出版社或学术索引页逐条查证" : "",
+          canOpen && canAsk ? "若任务严格要求核验该主站交互页面，用 browser_open 打开并调用 user_ask 请用户协助" : ""
+        ].filter(Boolean).join("；");
+        return {
+          action: "nudge",
+          reason: "blocked-tools",
+          message: `【执行纠偏】站点${barrierHostLabel ? ` ${barrierHostLabel}` : ""} 触发人机验证/访问拦截，无状态 browser_fetch 无法通过，请立即停止尝试该域名的其他入口。${pivot || "请改用其他公开来源或如实汇报受限项"}。`
+        };
+      }
     }
 
     // 1. tools_select churn: selecting tools repeatedly without invoking any working tool.

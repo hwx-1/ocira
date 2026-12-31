@@ -1149,3 +1149,352 @@ it("records structured failure diagnostics, carries context into retries, and fl
   const notices = db.getGroupMessages("diag-retry", 30).filter(m => m.sender === "system").map(m => m.content);
   expect(notices.at(-1)).toContain("已连续 2 次因相同原因受阻");
 });
+
+it.each(["edit", "analysis", "verify"] as const)("keeps the active board contract on %s follow-ups only", async kind => {
+  const { buildFollowUpContext } = await import("./tasks/task-context.js");
+  const { send, tasks, answer } = fixture("worker-reply-" + kind);
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 7, content: block([{
+    ...rows[0], kind, work: kind === "edit" ? "修改 layout.css" : kind === "analysis" ? "分析布局" : "运行布局测试"
+  }]) }]);
+  await send("@all 开始实现项目功能");
+  const current = tasks()[0]!;
+  const task = db.getTask(current.taskId!)!;
+  const reply = buildFollowUpContext(task, "选择 A，继续", 2, { explicitInputReply: true });
+  expect(reply.step).toMatchObject({ groupStepKind: kind, deliveryContract: current.deliveryContract });
+  expect(reply.turnIntent).toBe(kind === "edit" ? "resume_edit" : "default");
+  expect(reply.prompt).toContain(current.instruction);
+  expect(buildFollowUpContext({ ...task, botId: "qa" }, "继续", 2).step).toBeUndefined();
+  finish(current.id, "交付");
+  expect(buildFollowUpContext(task, "继续", 2).step).toBeUndefined();
+});
+
+it("turns a read-only first pass into an actual isolated board commit with one file-only continuation", async () => {
+  const { MultiExpertDagOrchestrator } = await import("../orchestrator/dag-engine.js");
+  const { classifyToolReceipt } = await import("../orchestrator/dependency-handoff.js");
+  const { taskReliability } = await import("../system/task-reliability.js");
+  const { captureFiles } = await import("../delivery/evidence.js");
+  const { tool } = await import("ai");
+  const { z } = await import("zod");
+  const project = path.join(root, "delivery-recovery");
+  fs.mkdirSync(project);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@invalid");
+  fs.writeFileSync(path.join(project, "layout.css"), ".root { width: 8px; }\n");
+  git("add", "layout.css");
+  git("commit", "-qm", "initial");
+  const base = git("rev-parse", "HEAD");
+  const { send, tasks, answer, hub } = fixture("board-commit-recovery", project);
+  hub.autoDispatch.scheduleBoardAutoDispatch = vi.fn();
+  hub.events.scheduleRowsChanged = vi.fn();
+  hub.events.emit = vi.fn();
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 5, content: block([
+    { ...rows[0], kind: "edit", work: "修改布局的宽度为 16px", outputs: ["layout.css"] },
+    { ...rows[1], kind: "verify", work: "运行布局验证" }
+  ]) }]);
+  await send("@all 开始实现布局宽度");
+  const id = tasks()[0]!.taskId!;
+  const { worktreePath: cwd } = hub.tasks.worktrees.materializeTaskWorktree(db.getTask(id)!);
+  const task = db.getTask(id)!;
+  const active = hub.tasks.state.activeTasks.get(id)!;
+  const round = db.getTaskRound(id, 1)!;
+  const baseline = captureFiles(cwd, round.deliveryContract, true,
+    target => hub.tasks.approvals.fileAccess(task, active.controller.signal, target));
+  const file = path.join(cwd, "layout.css");
+  const inert = tool({ parameters: z.object({}), execute: async () => ({ exitCode: 0 }) });
+  const write = vi.fn(async ({ filePath }: { filePath: string }) => {
+    fs.writeFileSync(path.join(cwd, filePath), ".root { width: 16px; }\n");
+    return { status: "applied" };
+  });
+  const tools = { "pty.execCommand": inert, "fs.readFile": inert, "git.status": inert,
+    "fs.editFile": tool({ parameters: z.object({ filePath: z.string() }), execute: write }) };
+  const completed = vi.fn();
+  const engine = new MultiExpertDagOrchestrator({
+    broadcast: vi.fn(), getTurnIntent: () => round.turnIntent, onTurnCompleted: completed,
+    getAllSystemTools: () => tools as never, getExtraTools: () => ({ "collab.replyMail": inert }),
+    runAgentLoop: async input => {
+      input.node.toolEventsObservable = true;
+      let finalText: string;
+      if (input.node.id !== "delivery_retry") {
+        expect(input.prompt).toContain("宿主会核验差异并提交");
+        input.node.mayHaveSideEffects = true;
+        input.node.toolLedger!.push(classifyToolReceipt("fs.readFile", "layout.css", { content: fs.readFileSync(file, "utf8") }),
+          classifyToolReceipt("pty.execCommand", "git status", { exitCode: 0 }));
+        finalText = "已核对 layout.css，宽度来自 .root 规则。";
+      } else {
+        expect(input.prompt).toContain("宽度来自 .root 规则");
+        expect(input.allowWrite).toBe(false);
+        expect(Object.keys(input.getStepTools!())).not.toContain("pty_execCommand");
+        expect(input.tools.agent_create).toBeUndefined();
+        expect(input.tools.collab_replyMail).toBeUndefined();
+        const edit = (filePath: string) => input.tools.fs_editFile.execute!({ filePath }, { toolCallId: "edit", messages: [] });
+        expect(await edit("other.css")).toMatchObject({ code: "WORKSPACE_WRITE_PATH_DENIED" });
+        const receipt = await edit("layout.css");
+        input.node.toolLedger!.push(classifyToolReceipt("fs_editFile", "layout.css", receipt));
+        finalText = "已修改 layout.css，宽度为 16px。";
+      }
+      return { fullOutput: finalText, finalText, continuedBody: "", finishReason: "stop" };
+    }
+  }, {
+    resolveTools: () => ({ tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools) }),
+    skills: { skillSources: () => [] }
+  });
+  vi.spyOn(engine, "planDag").mockResolvedValue({ goalSummary: "布局", nodes: [{
+    id: "edit", title: "修改宽度", instruction: round.prompt, expertId: "general-assistant",
+    dependsOn: [], isVerificationStep: false
+  }] });
+  await engine.executeTask(id, round.prompt, cwd, undefined, undefined, active.controller.signal);
+  expect(write).toHaveBeenCalledOnce();
+  const turn = completed.mock.calls[0][0];
+  expect(turn.status).toBe("completed");
+  expect(turn.interventions).toEqual({ actions: ["delivery"] });
+  const before = taskReliability(db.db).recovered;
+  const receipt = hub.tasks.receipts.recordOutcome(task, {
+    status: "completed", instructionId: hub.workers.workerCurrentInstruction.get(task.workerId!),
+    attemptId: active.attemptId, commit: true, fileBaseline: baseline,
+    transcript: { content: turn.assistantOutput, publish: true, interventions: turn.interventions }
+  });
+  expect(receipt?.status).toBe("completed");
+  expect(taskReliability(db.db).recovered).toBe(before + 1);
+  expect(db.validGroupDelivery(tasks()[0]!)).toBe(true);
+  expect(git("show", task.branchName + ":layout.css")).toContain("16px");
+  expect(git("rev-parse", "HEAD")).toBe(base);
+  expect(git("status", "--porcelain")).toBe("");
+  expect(fs.readFileSync(path.join(project, "layout.css"), "utf8")).toContain("8px");
+}, 15_000);
+
+const nativeToolchain = {
+  id: "native", botId: "pm", kind: "edit", goal: "解除Tauri原生运行环境阻塞",
+  work: "沿用已完成的环境排查结果，不重复基础检查。优先使用现有工具链、用户级或临时隔离环境解决Rust、Cargo及Bun缺失。在权限允许范围内从官方来源准备依赖，禁止提权或擅自修改系统配置。按需构建sidecar并实际执行pnpm desktop:dev，验证原生窗口可启动。交付可复用的环境变量、启动命令及运行证据，确保后续验收可以复用环境。若受沙箱或安装权限限制，明确最小阻塞项，不修改项目源码。",
+  inputs: ["package.json", "apps/desktop/package.json", "apps/desktop/src-tauri/tauri.conf.json"], outputs: []
+};
+it("separates toolchain setup from repository edits even when the planner calls both edit", () => {
+  const bots = members.map(id => db.getBot(id)!);
+  const parse = (step: object) => planning.readGroupPlan(block([step]), bots, bots[1]!)[0];
+  expect(parse(nativeToolchain)).toMatchObject({ kind: "verify", recovery: "environment", deliveryContract: {
+    inputs: nativeToolchain.inputs, outputs: []
+  } });
+  expect(parse({ ...nativeToolchain, outputs: ["tools/bootstrap.sh"] })).toMatchObject({ kind: "edit" });
+  expect(parse({ ...nativeToolchain, work: "安装本机工具链，同时修改项目配置，提交到仓库。" })).toMatchObject({ kind: "edit" });
+  expect(parse({ ...nativeToolchain, work: "设置环境变量并修改 package.json" })).toMatchObject({ kind: "edit" });
+  expect(parse({ ...nativeToolchain, goal: "修复桌面字号缩放及布局缺陷" })).toMatchObject({ kind: "edit" });
+  expect(parse({ ...nativeToolchain, kind: "analysis" })).toMatchObject({ kind: "analysis" });
+});
+
+it("continues independent verification after a failed native setup, and answers why from receipts", async () => {
+  const id = "branch-readiness";
+  const { send, tasks, answer, hub } = fixture(id);
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 20, content: block([
+    { ...rows[0], kind: "edit", goal: "修复桌面字号" }, nativeToolchain,
+    { ...rows[1], kind: "verify", goal: "独立验证字号", work: "运行 typecheck" },
+    { id: "window", botId: "dev", kind: "verify", goal: "原生验收", work: "实际启动桌面", dependsOn: ["native", "one"] }
+  ]) }]);
+  await send("@all 开始干活");
+  const [edit, env] = tasks();
+  expect(env).toMatchObject({ status: "claimed", planKind: "verify" });
+  db.updateTaskStatus(env!.taskId!, "failed");
+  db.finishGroupBoardTask(env!.id, "failed", null, "权限不足，private=secret");
+  finish(edit!.id, "字号修改完成", "a".repeat(40));
+  await hub.autoDispatch.coordinator.pump(id);
+  expect(tasks()[2]).toMatchObject({ status: "claimed", planKind: "verify" });
+  expect(tasks()[3]).toMatchObject({ status: "waiting_dependency", taskId: null });
+  const calls = answer.mock.calls.length;
+  await send("为什么又没有完成？", "why");
+  expect(answer).toHaveBeenCalledTimes(calls);
+  const progress = db.getGroupMessages(id).at(-1)!;
+  expect(progress.meta?.planProgress).toMatchObject({ detail: expect.stringContaining("权限或审批") });
+  expect(progress.content).toContain("1 项后续任务");
+  expect(progress.content).not.toContain("secret");
+  expect(db.currentGroupPlan(id)?.state).toBe("executing");
+});
+
+it("uses a one-time local desktop scope after a restart without replaying a completed parent", async () => {
+  const id = "restart-resume-ready";
+  const { tasks, send, hub } = fixture(id);
+  await send("@all 开始干活");
+  const original = tasks()[0]!;
+  finish(original.id, "done");
+  hub.autoDispatch.coordinator.forget(id);
+  hub.autoDispatch.coordinator.recover(id, true);
+  await tick();
+  expect(db.currentGroupPlan(id)?.state).toBe("executing");
+  expect(tasks()[0]).toMatchObject({ status: "completed", taskId: original.taskId });
+  expect(tasks()[1]).toMatchObject({ status: "claimed" });
+  hub.autoDispatch.coordinator.forget(id);
+  hub.autoDispatch.coordinator.recover(id, true);
+  expect(db.currentGroupPlan(id)).toMatchObject({ state: "paused", pauseReason: "restart" });
+  expect(tasks()).toHaveLength(2);
+});
+it.each(["manual","off","approval","workspace","instruction","remote"] as const)(
+  "does not auto-resume on a %s change or explicit hold", async mode => {
+    const id = "no-restart-" + mode;
+    const { tasks, send, hub } = fixture(id);
+    await send("@all 开始干活");
+    if (mode === "manual") await send("暂停计划", "pause");
+    finish(tasks()[0]!.id, "done");
+    hub.autoDispatch.coordinator.forget(id);
+    if (mode === "off") settings.update({ execution: { groupChatAutoDispatch: false } });
+    if (mode === "approval") settings.update({ approval: { policy: "always" } });
+    if (mode === "workspace") db.db.prepare("UPDATE groups SET project_path=? WHERE id=?").run(os.tmpdir(), id);
+    if (mode === "instruction") db.db.prepare("UPDATE group_board_tasks SET instruction='changed' WHERE group_id=?").run(id);
+    hub.autoDispatch.coordinator.recover(id, mode !== "remote");
+    await tick();
+    expect(db.currentGroupPlan(id)).toMatchObject({ state: "paused", pauseReason: mode === "manual" ? "manual" : "restart" });
+    expect(tasks()[1]?.taskId).toBeNull();
+  }
+);
+
+it.each(["read", "dirty", "unknown", "approval"] as const)(
+  "reconciles a real interrupted worktree once and protects side effects (%s)", async mode => {
+    const { prepareRecovery } = await import("../system/task-settlement.js");
+    const project = path.join(root, "startup-" + mode);
+    fs.mkdirSync(project);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: project, stdio: "pipe" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@invalid");
+    fs.writeFileSync(path.join(project, "layout.css"), "unchanged");
+    git("add", "layout.css");
+    git("commit", "-qm", "initial");
+    const groupId = "interrupt-" + mode;
+    const { hub, send, tasks } = fixture(groupId, project);
+    await send("@all 开始干活");
+    const id = tasks()[0]!.taskId!;
+    const { worktreePath } = hub.tasks.worktrees.materializeTaskWorktree(db.getTask(id)!);
+    const file = path.join(worktreePath, "layout.css");
+    db.recordToolCall(id, mode === "unknown" ? "pty.execCommand" : "fs.readFile");
+    if (mode === "dirty") fs.writeFileSync(file, "retain this draft");
+    if (mode === "approval") {
+      db.db.prepare("INSERT INTO approvals(id,task_id,action_type,summary,payload,status,created_at) VALUES(?,?,'pty.execCommand','cmd','{}','expired',?)")
+        .run("approval-interrupted", id, Date.now());
+    }
+    const interrupt = prepareRecovery(db.getTask(id)!);
+    expect(interrupt?.()?.status).toBe("interrupted");
+    hub.autoDispatch.coordinator.forget(groupId);
+    expect(db.groupStepReceipt(id)?.status).toBe("interrupted");
+    const restarted = createTestRuntime();
+    restarted.terminal.keepAwake.acquire = vi.fn();
+    restarted.tasks.state.taskSemaphore.acquire = () => new Promise(() => {});
+    vi.spyOn(restarted.discussion, "runGroupChatDiscussion").mockResolvedValue([]);
+    restarted.autoDispatch.coordinator.recover(groupId, true);
+    await tick();
+    if (mode === "read") {
+      expect(tasks()[0]?.taskId).toBeTruthy();
+      expect(tasks()[0]?.taskId).not.toBe(id);
+      expect(tasks()[0]?.failureHistory?.[0]?.taskId).toBe(id);
+      expect(db.db.prepare("SELECT plan_recovery FROM group_board_tasks WHERE id=?").get(tasks()[0]!.id))
+        .toMatchObject({ plan_recovery: "restart" });
+    } else {
+      expect(tasks()[0]).toMatchObject({ status: "failed", taskId: id });
+      expect(db.getTask(id)?.status).toBe("interrupted");
+    }
+    expect(fs.readFileSync(file, "utf8")).toBe(mode === "dirty" ? "retain this draft" : "unchanged");
+    expect(tasks()[1]?.taskId).toBeNull();
+  }, 20_000
+);
+
+it("corrects old environment contracts on explicit retry without rewriting the old receipt", async () => {
+  const { send, tasks, hub, answer } = fixture("legacy-native");
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 20, content: block([nativeToolchain]) }]);
+  await send("@all 开始干活");
+  const before = tasks()[0]!;
+  const id = before.taskId!;
+  expect(db.getTaskRound(id, 1)?.groupEnvironment).toEqual({ command: "pnpm desktop:dev" });
+  db.db.prepare("UPDATE group_board_tasks SET plan_kind='edit', plan_recovery=NULL WHERE id=?").run(before.id);
+  db.updateTaskStatus(id, "failed");
+  db.finishGroupBoardTask(before.id, "failed", null, "未取得相对于任务基线的新提交");
+  await hub.autoDispatch.coordinator.pump("legacy-native");
+  expect(db.currentGroupPlan("legacy-native")?.state).toBe("paused");
+  await send("为什么又没有完成？", "why");
+  expect(db.getGroupMessages("legacy-native").at(-1)?.content).toContain("环境核验被当成了代码修改");
+  await send("继续", "continue");
+  expect(tasks()[0]).toMatchObject({ planKind: "verify", status: "claimed" });
+  expect(tasks()[0]!.taskId).not.toBe(id);
+  expect(db.getTask(id)?.status).toBe("failed");
+  expect(db.getTaskRound(tasks()[0]!.taskId!, 1)?.groupStepKind).toBe("verify");
+});
+
+it("isolates a worker startup failure and releases a different worker's child first", async () => {
+  const id = "worker-startup-failure";
+  const { send, tasks, answer, hub } = fixture(id);
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 1, content: block([
+    { id: "bad", botId: "pm", goal: "核对远端环境", work: "运行检查" },
+    rows[0], rows[1]
+  ]) }]);
+  vi.spyOn(hub.dispatch, "dispatchGroupWork").mockResolvedValueOnce([{
+    botId: "pm", botName: "pm", workerId: "", taskId: "", status: "failed", error: "模型不可用"
+  }]);
+  await send("@all 开始干活");
+  expect(tasks().map(t => t.status)).toEqual(["failed","claimed","waiting_dependency"]);
+  finish(tasks()[1]!.id, "done");
+  await hub.autoDispatch.coordinator.pump(id);
+  expect(tasks().map(t => t.status)).toEqual(["failed","completed","claimed"]);
+  expect(db.currentGroupPlan(id)?.state).toBe("executing");
+});
+
+it("holds only consumers of an invalid commit while an independent branch can still run", async () => {
+  const id = "incomplete-commit-independent";
+  const { send, tasks, answer, hub } = fixture(id);
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 1, content: block([
+    { id: "invalid", botId: "pm", goal: "修改配置", work: "更新源码", kind: "edit" }, rows[0], rows[1],
+    { id: "blocked", botId: "pm", goal: "核对配置", work: "审查修改", dependsOn: ["invalid"] }
+  ]) }]);
+  await send("@all 开始干活");
+  finish(tasks()[0]!.id, "false pass");
+  finish(tasks()[1]!.id, "done");
+  await hub.autoDispatch.coordinator.pump(id);
+  expect(tasks()[2]!.status).toBe("claimed");
+  expect(tasks()[3]!.taskId).toBeNull();
+  finish(tasks()[2]!.id, "done");
+  await hub.autoDispatch.coordinator.pump(id);
+  expect(db.currentGroupPlan(id)?.pauseReason).toBe("invalid_delivery");
+});
+
+const readOnlyInventory = {
+  id: "inventory", botId: "pm", goal: "原型与前端实现规范盘点",
+  work: "只读检查原型和应用，阅读设计说明、原型文档、组件规范、主题配置和前端开发要求。交付设计依据索引、组件复用规则、页面实现约束、交互要求及原型与应用之间的差异。每项注明来源，区分明确规定与现有实现，不修改文件。"
+};
+
+it("recognizes textual handoffs independently of a missing or incorrect edit label", () => {
+  const bots = members.map(id => db.getBot(id)!);
+  const parse = (step: object) => planning.readGroupPlan(block([step]), bots, bots[1]!)[0];
+  for (const kind of ["edit", "general", undefined]) {
+    expect(parse({ ...readOnlyInventory, kind })).toMatchObject({ kind: "analysis", recovery: "delivery" });
+  }
+  expect(parse({ ...readOnlyInventory, kind: "analysis" })?.recovery).toBeUndefined();
+  expect(parse({ ...readOnlyInventory, kind: "edit", inputs: ["CONTRIBUTING.md"], outputs: [] }))
+    .toMatchObject({ kind: "analysis", deliveryContract: { inputs: ["CONTRIBUTING.md"], outputs: [] } });
+  expect(parse({ ...readOnlyInventory, kind: "edit", outputs: ["report.md"] })).toMatchObject({ kind: "edit" });
+  expect(planning.stepKind("检查前端", "只读梳理代码，之后修改入口组件并验证", "edit")).toBe("edit");
+  expect(planning.stepKind("盘点规范", "阅读原文并创建验收文档，不修改源代码。", "edit")).toBe("edit");
+  expect(planning.stepKind("检查前端", "运行 pnpm test，不修改文件", "edit")).toBe("verify");
+  expect(planning.stepKind("检查前端", "只读检查，不修改 app.ts")).toBe("analysis");
+  expect(planning.stepKind("分析实现规范", "Review the code, do not modify files.", "edit")).toBe("analysis");
+  expect(planning.stepKind("修改测试代码", "不要修改无关文件，按计划修改测试文件。")).toBe("edit");
+});
+
+it("resumes a legacy inventory as analysis and leaves its original failure intact", async () => {
+  const group = "inventory-retry";
+  const { send, tasks, hub, answer } = fixture(group);
+  answer.mockResolvedValueOnce([{ botId:"lead",botName:"总控",messageId:20,content:block([readOnlyInventory]) }]);
+  await send("@all 开始干活");
+  const before = tasks()[0]!;
+  const id = before.taskId!;
+  expect(db.getTaskRound(id, 1)?.groupStepKind).toBe("analysis");
+  db.db.prepare("UPDATE group_board_tasks SET plan_kind='edit', plan_recovery=NULL WHERE id=?").run(before.id);
+  db.updateTaskStatus(id, "failed");
+  db.finishGroupBoardTask(before.id, "failed", null, "本步骤要求修改文件，但未取得相对于任务基线的新提交。");
+  await hub.autoDispatch.coordinator.pump(group);
+  expect(db.currentGroupPlan(group)?.state).toBe("paused");
+  await send("为什么又没有完成？", "why");
+  expect(db.getGroupMessages(group).at(-1)?.content).toContain("只读任务被当成了代码修改");
+  await send("继续", "resume-inventory");
+  const step = tasks()[0]!;
+  expect(step).toMatchObject({ planKind:"analysis", status:"claimed" });
+  expect(db.getTask(id)?.status).toBe("failed");
+  expect(step.taskId).not.toBe(id);
+  expect(db.getTaskRound(step.taskId!, 1)?.groupStepKind).toBe("analysis");
+  expect(db.db.prepare("SELECT plan_recovery code FROM group_board_tasks WHERE id=?").get(before.id))
+    .toMatchObject({code:"delivery"});
+});

@@ -14,8 +14,11 @@ import type { WorkflowEdits } from "./revisions.js";
 import type { SuggestionSource } from "./suggestion.js";
 import type { planDag, PlanArguments } from "./planner.js";
 import type { ResumedWorkflow, WorkflowSnapshot } from "./resume.js";
+import type { InspectTerminalJob } from "./terminal-jobs.js";
+import type { TaskInterventions } from "../../system/task-reliability.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
+  recoveryActions?: TaskInterventions["actions"];
   status: DagNodeStatus;
   output?: string;
   deliverable?: string;
@@ -36,6 +39,7 @@ export interface RuntimeDagNode extends PlannedDagNode {
   clarification?: boolean;
   requestedUserInput?: boolean;
   waitingForSetup?: boolean;
+  setupIssue?: "permission" | "authorization";
   inspectOnly?: boolean;
   askedQuestionsText?: string;
   inputSections?: TaskInput["sections"];
@@ -44,8 +48,17 @@ export interface RuntimeDagNode extends PlannedDagNode {
   pendingEffects?: Set<string>;
   /** Bound from the current user request, not from prior tool output. */
   requestedCommand?: string;
+  /** Only for a dedicated Node version step bound to the original request. */
+  nodeProbe?: string;
+  /** The user explicitly accepts diagnosing a concrete blocker as the deliverable. */
+  diagnoseAuth?: boolean;
+  diagnosisReportFor?: string;
+  diagnosedAuth?: boolean;
   steered?: boolean;
   canWriteWorkspace?: boolean;
+  canEditFiles?: boolean;
+  /** Host-created continuation. No shell, delegation, native CLI writes or external actions. */
+  deliveryOnly?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: ToolLedgerEntry[];
   executionStop?: ExecutionStopSummary;
@@ -70,6 +83,7 @@ export interface PlanReviewDecision {
 }
 
 export interface DagEngineHooks {
+  inspectTerminalJob?: InspectTerminalJob;
   /** Injected per node by the plugin kernel. Legacy and standalone callers use the same built-in loop. */
   runAgentLoop?: (input: AgentLoopInput) => Promise<AgentLoopResult>;
   onFailure?: (taskId: string, signal: AbortSignal | undefined, failure: DagFailure) => void;
@@ -108,6 +122,7 @@ export interface DagEngineHooks {
     assistantOutput: string;
     /** Host-authored receipt only. Never a fallback to the executor's proposal. */
     failureReport?: string;
+    interventions?: TaskInterventions;
     workflow?: WorkflowSnapshot;
     followUp?: TurnFollowUp;
     sourceNodeId?: string;

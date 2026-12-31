@@ -70,7 +70,9 @@ export function createUsageRepository(db: Database.Database) {
 
   /** 记录一次工具调用（用量分析「工具活动」） */
   function recordToolCall(taskId: string, toolName: string) {
-    db.prepare("INSERT INTO tool_calls (task_id, tool_name, created_at) VALUES (?, ?, ?)").run(taskId, toolName, Date.now());
+    db.prepare(`INSERT INTO tool_calls (task_id, tool_name, created_at, attempt_id)
+      VALUES (?, ?, ?, (SELECT id FROM task_attempts WHERE task_id=? AND status='running'))`)
+      .run(taskId, toolName, Date.now(), taskId);
   }
 
   return { getUsageStats, recordUsage, recordToolCall };

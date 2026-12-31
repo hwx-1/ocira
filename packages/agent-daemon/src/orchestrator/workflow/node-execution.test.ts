@@ -260,3 +260,87 @@ it("runs one in-loop check_reverify pass for stale or timed-out checks, but neve
   expect(rejectedCalls).toBe(1);
   expect(rejectedEngine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
 });
+
+it("exposes workflow_readHandoff to downstream DAG nodes for lossless recovery of truncated upstream evidence and preserves browser guidance on follow-up turns", async () => {
+  const events: Record<string, unknown>[] = [];
+  const onTurnCompleted = vi.fn();
+  const stub = tool({ parameters: z.object({}), execute: async () => ({ ok: true }) });
+  const tools = { "browser.search": stub, "browser.fetch": stub, "browser.open": stub, "fs.readFile": stub, "fs.writeFile": stub };
+  const settings = engineSettings.get();
+  const longBatch = Array.from({ length: 12 }, (_, idx) =>
+    `[${idx + 7}] 篇名${idx + 7} | URL=https://portal${idx + 7}.cbpt.cnki.net/article/${idx + 7} | ` + "详细字段".repeat(90)
+  ).join("\n");
+  const seenPrompts = new Map<string, string>();
+  const seenSystems = new Map<string, string>();
+  const seenToolNames = new Map<string, string[]>();
+  let recoveredMiddle = "";
+  let rejectedUnrelated = false;
+
+  const orchestrator = new MultiExpertDagOrchestrator({
+    getAllSystemTools: () => tools as ReturnType<DagEngineHooks["getAllSystemTools"]>,
+    getTurnIntent: () => "default",
+    broadcast: event => events.push(event),
+    onTurnCompleted,
+    runAgentLoop: async input => {
+      seenPrompts.set(input.node.id, input.prompt);
+      seenSystems.set(input.node.id, input.systemPrompt);
+      seenToolNames.set(input.node.id, Object.keys(input.tools));
+      if (input.node.id === "step_1") return answer("主站触发滑块验证，[1]-[6] 待查。");
+      if (input.node.id === "step_2") return answer(longBatch);
+      if (input.node.id === "step_3") {
+        const read = input.tools.workflow_readHandoff?.execute;
+        expect(read).toBeTypeOf("function");
+        await expect(read!({ nodeId: "nonexistent" }, { toolCallId: "bad", messages: [] }))
+          .rejects.toThrow("直接前置依赖范围");
+        rejectedUnrelated = true;
+        let offset: number | null = 0;
+        while (offset !== null) {
+          const page = await read!({ nodeId: "step_2", offset, limit: 3_000 }, { toolCallId: "r", messages: [] }) as {
+            text: string; nextOffset: number | null;
+          };
+          recoveredMiddle += page.text;
+          offset = page.nextOffset;
+        }
+        return answer("已完整读取 step_2 的全部文献明细并汇总。");
+      }
+      return answer("ok");
+    }
+  }, {
+    tasks: { getTask: () => undefined, getBot: () => undefined, upsertDagNode: vi.fn(), getTaskRound: () => undefined },
+    models: {
+      generateStructuredWithFallback: vi.fn() as never,
+      streamWithFallback: vi.fn() as never,
+      resolveContextWindow: () => 8_192
+    },
+    settings: { get: () => settings },
+    resolveTools: () => ({ tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools) }),
+    skills: { skillSources: () => [] }
+  });
+
+  vi.spyOn(orchestrator, "planDag").mockResolvedValue({
+    goalSummary: "分批核验 15 条知网文献并汇总",
+    nodes: [
+      { id: "step_1", title: "检索并核验[1]-[6]", expertId: DEFAULT_GENERAL_EXPERT_ID,
+        instruction: "联网检索并核对知网文献 [1]-[6] 的收录与字段", dependsOn: [], isVerificationStep: false },
+      { id: "step_2", title: "检索并核验[7]-[18]", expertId: DEFAULT_GENERAL_EXPERT_ID,
+        instruction: "联网检索并核对知网文献 [7]-[18] 的收录与字段", dependsOn: [], isVerificationStep: false },
+      { id: "step_3", title: "汇总核验报告", expertId: DEFAULT_GENERAL_EXPERT_ID,
+        instruction: "汇总全部文献核验明细并输出报告", dependsOn: ["step_1", "step_2"], isVerificationStep: false }
+    ]
+  });
+
+  // Follow-up prompt carries no explicit web-search keywords, yet node instructions do.
+  await orchestrator.executeTask("cnki-handoff", "目前存在 [1]...[15] 这是我的所有文献", os.homedir());
+
+  expect(seenToolNames.get("step_1")).not.toContain("workflow_readHandoff");
+  expect(seenToolNames.get("step_3")).toContain("workflow_readHandoff");
+  expect(seenPrompts.get("step_3")).toContain("【完整交接读取】");
+  expect(seenPrompts.get("step_3")).toContain('workflow_readHandoff({ nodeId: "step_2"');
+  // Multi-turn follow-up still injects full browser anti-bot/pivot guidance from node instruction.
+  expect(seenSystems.get("step_1")).toContain("accessBarrier");
+  expect(seenSystems.get("step_1")).toContain("browser_search");
+  expect(rejectedUnrelated).toBe(true);
+  expect(recoveredMiddle).toBe(longBatch);
+  expect(recoveredMiddle).toContain("https://portal13.cbpt.cnki.net/article/13");
+  expect(recoveredMiddle).toContain("https://portal14.cbpt.cnki.net/article/14");
+});

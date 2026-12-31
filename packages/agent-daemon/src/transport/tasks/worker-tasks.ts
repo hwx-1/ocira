@@ -1,4 +1,5 @@
 import type { GroupStepClaim } from "../../group-plan/state.js";
+import { environmentRequirement } from "../../group-plan/environment.js";
 import { randomUUID } from "node:crypto";
 import type { TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonDb, type WorkerInstructionRow, type WorkerRow } from "../../db/sqlite.js";
@@ -128,6 +129,7 @@ export class WorkerTasks {
           ...(params.groupId ? { groupBeforeMessageId: params.groupBeforeMessageId, groupBoardMode: params.groupBoardMode === true } : {}),
           // Restrictive policy is derived from the user message. Delivery evidence is per step.
           groupStepKind,
+          groupEnvironment: environmentRequirement(step),
           ...(request && { groupRequestId: request.mailId }),
           deliveryContract: files,
           turnIntent: userIntent === "clarify" ? userIntent : groupStepKind === "edit" || files?.outputs.length ? "edit"
@@ -193,14 +195,14 @@ export class WorkerTasks {
       daemonDb.getTaskRound(task.id, task.round), attachmentIds,
       instruction.model_choice ? JSON.parse(instruction.model_choice) as TaskModelChoice : undefined
     );
-    const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, instruction.prompt, task.round + 1);
+    const { prompt: effectivePrompt, turnIntent, step } = buildFollowUpContext(task, instruction.prompt, task.round + 1);
     const desktopOwner = instruction.source === "user" ? instruction.desktop_owner ?? undefined : undefined;
     const origin = desktopOwner && task.botId && !task.groupId && !worker.run_id && !task.untrustedEvent
       ? daemonDb.getTaskRound(task.id, 1) : undefined;
     const round = daemonDb.queueTaskFollowUp(task.id, task.round, {
       desktopOwner,
       autoWorkflow: origin?.autoWorkflow === true && origin.desktopOwner === desktopOwner,
-      prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent,
+      prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent, ...step,
       expertId: instruction.expert_id ?? undefined,
       attachmentIds,
       modelChoice,

@@ -19,6 +19,7 @@ import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoin
 import { recordBotReminder } from "./bot-reminders.js";
 import { settleGroupRequests } from "./group-requests.js";
 import { recordBotReceipt, resumeReturnedRun } from "./bot-review.js";
+import { compactInterventions, type TaskInterventions } from "./task-reliability.js";
 
 interface Attempt {
   id: string;
@@ -30,6 +31,7 @@ interface Attempt {
 
 export interface TurnTranscript {
   content: string;
+  interventions?: TaskInterventions;
   /** Separate from the model answer. Only set by the host after an observed workflow failure. */
   failureReport?: string;
   followUp?: TurnFollowUp;
@@ -274,7 +276,15 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       ...(status === "interrupted" && { reason: "daemon-restart" })
     };
     // Retain compact evidence independently of editable conversation history. No prompts, tool output or questions.
+    const recovery = task.round === 1 && projections.board?.planSourceId ?
+      db.db.prepare("SELECT plan_recovery AS code FROM group_board_tasks WHERE id=? AND task_id=?")
+        .get(projections.board.id, taskId) as { code?: string } | undefined : undefined;
+    const actions = [...(intent.transcript?.interventions?.actions ?? [])];
+    if (recovery?.code === "environment" || recovery?.code === "delivery" ||
+        recovery?.code === "restart" || recovery?.code === "connection") actions.push(recovery.code);
+    const interventions = compactInterventions(status, { ...intent.transcript?.interventions, actions }, error);
     const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks, files: intent.files,
+      ...(Object.keys(interventions).length && { interventions }),
       ...(status === "failed" && intent.diagnostic && { diagnostic: intent.diagnostic }),
       commitSha: committed?.commitSha, checkedCommit: !!(committed && intent.checkedCommit), delivery: receipt.delivery };
     db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")

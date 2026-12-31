@@ -46,6 +46,41 @@ describe("AgentExecutionGovernor", () => {
     expect(stop).toMatchObject({ action: "stop", reason: "duplicate-loop" });
   });
 
+  it("nudges read-only web research nodes to pivot away from CAPTCHA-blocked hosts and resets after productive search", () => {
+    const governor = new AgentExecutionGovernor({});
+    const tools = ["browser_fetch", "browser_search", "browser_open", "user_ask"];
+
+    const first = governor.evaluate(stepMessages("browser_fetch", { url: "https://kns.cnki.net/kns8s" }, {
+      ok: false, accessBarrier: "captcha", barrierHost: "kns.cnki.net", error: "人机验证拦截"
+    }, "b1"), tools);
+    expect(first).toEqual({ action: "continue" });
+
+    const pivot = governor.evaluate(stepMessages("browser_fetch", { url: "https://kns.cnki.net/AdvSearch" }, {
+      ok: false, accessBarrier: "captcha", barrierHost: "kns.cnki.net", shortCircuited: true, error: "已熔断"
+    }, "b2"), tools);
+    expect(pivot).toMatchObject({ action: "nudge", reason: "blocked-tools" });
+    if (pivot.action === "nudge") {
+      expect(pivot.message).toContain("kns.cnki.net");
+      expect(pivot.message).toContain("browser_search");
+    }
+
+    // Switching to browser_search resets the barrier spin counter.
+    expect(governor.evaluate(stepMessages("browser_search", { query: "三维建模 虚拟试衣 纺织科技进展" }, {
+      ok: true, kind: "search_results", links: [{ url: "https://fzkj.cbpt.cnki.net/1", title: "ok" }]
+    }, "b3"), tools)).toEqual({ action: "continue" });
+
+    // Persistent unpivoted barrier hits eventually stop cleanly instead of burning all steps.
+    for (let i = 1; i <= 3; i++) {
+      governor.evaluate(stepMessages("browser_fetch", { url: `https://kns.cnki.net/p${i}` }, {
+        ok: false, accessBarrier: "captcha", barrierHost: "kns.cnki.net", shortCircuited: true, error: "已熔断"
+      }, `s${i}`), tools);
+    }
+    const stopped = governor.evaluate(stepMessages("browser_fetch", { url: "https://kns.cnki.net/p4" }, {
+      ok: false, accessBarrier: "captcha", barrierHost: "kns.cnki.net", shortCircuited: true, error: "已熔断"
+    }, "s4"), tools);
+    expect(stopped).toMatchObject({ action: "stop", reason: "blocked-tools" });
+  });
+
   it("does not misclassify legitimate background job polling as a duplicate loop", () => {
     const governor = new AgentExecutionGovernor({ verification: true });
     for (let i = 1; i <= 6; i++) {

@@ -10,13 +10,27 @@ const DOCUMENT_TYPES: Record<string, string> = {
   pdf: "application/pdf",
   txt: "text/plain",
   md: "text/markdown",
+  markdown: "text/markdown",
   csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  json: "application/json",
+  yaml: "application/yaml",
+  yml: "application/yaml",
+  xml: "application/xml",
+  log: "text/plain",
+  bib: "application/x-bibtex",
+  tex: "application/x-tex",
+  sql: "application/sql",
+  toml: "application/toml",
+  ini: "text/plain",
+  srt: "application/x-subrip",
+  vtt: "text/vtt",
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 };
 export const COMPOSER_ATTACHMENT_ACCEPT = [...IMAGE_TYPES, ...Object.keys(DOCUMENT_TYPES).map((ext) => `.${ext}`)].join(",");
 export const COMPOSER_ATTACHMENT_LABEL = "添加附件";
-export const COMPOSER_ATTACHMENT_HINT = "添加图片、Word、PDF、PPT 或 Excel（也可粘贴或拖入）";
+export const COMPOSER_ATTACHMENT_HINT = "添加图片、Word、PDF、PPT、Excel 或文本/数据文件（也可粘贴或拖入）";
 
 export type AttachmentDisplay = Pick<AttachmentInfo, "id" | "name"> & Partial<Omit<AttachmentInfo, "id" | "name">> & {
   kind?: "image" | "document" | "artifact";
@@ -35,7 +49,7 @@ export function validateComposerFile(file: InputFile): string {
   const mimeType = inputAttachmentMime(file);
   if (!mimeType) {
     if (/\.(doc|ppt|xls)$/i.test(file.name)) throw new Error(`「${file.name}」是旧版 Office 文件，请另存为 .docx、.pptx 或 .xlsx 后上传。`);
-    throw new Error(`「${file.name}」格式不支持，可上传图片、DOCX、PDF、PPTX、XLSX、TXT、Markdown 或 CSV。`);
+    throw new Error(`「${file.name}」格式不支持，可上传图片、DOCX、PDF、PPTX、XLSX、TXT、Markdown、CSV、TSV、JSON、YAML、XML、LOG、BIB、TEX、SQL、TOML、INI、SRT 或 VTT。`);
   }
   if (!file.size) throw new Error(`「${file.name}」是空文件。`);
   const image = IMAGE_TYPES.has(mimeType);
@@ -87,10 +101,10 @@ export function attachmentFormat(file: Pick<AttachmentDisplay, "name" | "mimeTyp
 }
 
 const FORMAT_CATEGORIES: Record<string, ArtifactDisplayCategory> = {
-  PDF: "document", DOCX: "document", MD: "document", RTF: "document", EPUB: "document", TXT: "document",
+  PDF: "document", DOCX: "document", MD: "document", MARKDOWN: "document", RTF: "document", EPUB: "document", TXT: "document", LOG: "document", BIB: "document", TEX: "document",
   PPTX: "presentation",
   XLSX: "spreadsheet", CSV: "spreadsheet", TSV: "spreadsheet",
-  JSON: "data", YAML: "data", YML: "data", XML: "data", TOML: "data", SQL: "data", HTML: "data",
+  JSON: "data", YAML: "data", YML: "data", XML: "data", TOML: "data", INI: "data", SQL: "data", HTML: "data",
   SVG: "design", TOKENS: "design",
   DRAWIO: "diagram", EXCALIDRAW: "diagram", MMD: "diagram", PUML: "diagram", DOT: "diagram", MM: "diagram", XMIND: "diagram",
   GLB: "model3d", GLTF: "model3d", OBJ: "model3d", STL: "model3d", SCAD: "model3d",
@@ -100,8 +114,8 @@ const FORMAT_CATEGORIES: Record<string, ArtifactDisplayCategory> = {
 };
 
 const CODE_PREVIEW_FORMATS = new Set([
-  "TOKENS", "JSON", "YAML", "YML", "XML", "TOML", "SQL", "HTML",
-  "CSV", "TSV", "TXT", "MMD", "PUML", "DOT", "SCAD", "ICS", "VCF", "SRT", "VTT"
+  "TOKENS", "JSON", "YAML", "YML", "XML", "TOML", "INI", "SQL", "HTML",
+  "CSV", "TSV", "TXT", "LOG", "BIB", "TEX", "MMD", "PUML", "DOT", "SCAD", "ICS", "VCF", "SRT", "VTT"
 ]);
 
 export function artifactCategory(file: Pick<AttachmentDisplay, "name" | "mimeType">): ArtifactDisplayCategory {
@@ -122,6 +136,46 @@ export function attachmentSize(size?: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KiB`;
   return `${(size / 1024 ** 2).toFixed(1)} MiB`;
+}
+
+/**
+ * Decide whether a paste event should attach clipboard files or fall back to
+ * native text paste. On macOS, copying formatted text or tables from Word,
+ * WPS, Excel, Numbers, WeChat, or Chrome puts both `text/plain` and a
+ * synthesized `image.png` into `clipboardData.files`; intercepting that paste
+ * would discard the user's text.
+ */
+export function extractClipboardUploadFiles(
+  clipboardData: {
+    files?: ArrayLike<File> | null;
+    items?: ArrayLike<{ kind?: string; getAsFile?: () => File | null }> | null;
+    getData?: (format: string) => string;
+  } | null | undefined
+): File[] {
+  if (!clipboardData) return [];
+  let files = Array.from(clipboardData.files ?? []);
+  if (files.length === 0 && clipboardData.items && clipboardData.items.length > 0) {
+    const fromItems: File[] = [];
+    for (let i = 0; i < clipboardData.items.length; i += 1) {
+      const item = clipboardData.items[i];
+      if (!item || item.kind !== "file") continue;
+      const file = item.getAsFile?.();
+      if (file) fromItems.push(file);
+    }
+    files = fromItems;
+  }
+  if (files.length === 0) return [];
+  if (files.some((file) => !file.type.startsWith("image/"))) return files;
+  const plain = clipboardData.getData?.("text/plain")?.trim() ?? "";
+  if (!plain) return files;
+  const fileNames = new Set(files.flatMap((file) => {
+    const trimmed = file.name.trim().toLowerCase();
+    const stem = trimmed.replace(/\.[^.]+$/, "");
+    return stem && stem !== trimmed ? [trimmed, stem] : [trimmed];
+  }));
+  const lines = plain.split(/\r?\n/).map((line) => line.trim().toLowerCase()).filter(Boolean);
+  if (lines.length > 0 && lines.every((line) => fileNames.has(line))) return files;
+  return [];
 }
 
 /** 顺序上传，避免大文件同时进行；一个失败不移除已经准备好的附件。 */

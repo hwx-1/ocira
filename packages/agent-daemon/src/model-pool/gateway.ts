@@ -4,7 +4,7 @@ import type { ProviderEndpoint, StreamWithFallbackParams } from "./gateway/types
 import { cloudSession } from "../system/cloud-session.js";
 import { PlatformConnection, type PlatformStoreAdapter } from "./gateway/platform.js";
 import { ModelPoolState } from "./gateway/state.js";
-import { supportsChatTools, selectBotModel, selectTaskModel } from "./gateway/model-options.js";
+import { supportsChatTools, resolveSelectionContextWindow, selectBotModel, selectTaskModel } from "./gateway/model-options.js";
 import { addPersonalModel, updatePersonalModel } from "./gateway/personal-models.js";
 import { bootstrapDefaultPool } from "./gateway/bootstrap.js";
 import {
@@ -49,6 +49,10 @@ export class ModelPoolGateway {
 
   supportsChatTools(selection?: { endpointId?: string; preferredModelId?: string; logicalModelId?: string }): boolean {
     return supportsChatTools(this.state, selection);
+  }
+
+  resolveContextWindow(selection?: { endpointId?: string; preferredModelId?: string; logicalModelId?: string }): number | undefined {
+    return resolveSelectionContextWindow(this.state, selection);
   }
 
   selectBotModel(preferredModelId?: string | null, effort?: ReasoningEffort) {

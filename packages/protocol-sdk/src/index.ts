@@ -7,6 +7,7 @@ export * from "./memory-insights.js";
 export * from "./memory.js";
 export * from "./memory-contracts.js";
 export * from "./task-replay.js";
+export * from "./task-reliability.js";
 export * from "./auth.js";
 export * from "./billing.js";
 export * from "./cloud.js";

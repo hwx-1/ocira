@@ -62,7 +62,7 @@ import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
 import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS,
-  isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
+  extractClipboardUploadFiles, isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentCards, DocumentDraftChip } from "./thread/DocumentCards";
 import { OpenProjectActivity } from "./ProjectActivity";
 import { ThreadMemoryControls } from "./ThreadMemoryControls";
@@ -724,8 +724,29 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
       id: file.id, name: file.name, mimeType: file.mimeType ?? "application/octet-stream",
       size: file.size ?? 0, createdAt: file.createdAt ?? Date.now(), kind: "document"
     }));
+    let dispatchAttachmentIds: string[] | undefined;
+    if (taskMode && attachments.length > 0) {
+      try {
+        dispatchAttachmentIds = [];
+        for (const file of attachments) {
+          if (isImageAttachment(file) && file.dataURL && !file.id.startsWith("att_")) {
+            const info = await daemonRpc.request<AttachmentInfo>("attachment.upload", {
+              name: file.name,
+              mimeType: file.mimeType || "image/png",
+              data: file.dataURL
+            });
+            dispatchAttachmentIds.push(info.id);
+          } else {
+            dispatchAttachmentIds.push(file.id);
+          }
+        }
+      } catch (err) {
+        setAttachmentErrors((prev) => ({ ...prev, [draftKey]: err instanceof Error ? err.message : String(err) }));
+        return;
+      }
+    }
     const accepted = taskMode
-      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds, attachments.map((file) => file.id))
+      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds, dispatchAttachmentIds)
       : await chat.send(
           textToSend,
           imageData,
@@ -1623,7 +1644,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
               void submit();
             }}
             onPaste={(e) => {
-              const files = Array.from(e.clipboardData?.files ?? []);
+              const files = extractClipboardUploadFiles(e.clipboardData);
               if (files.length > 0) {
                 e.preventDefault();
                 void attachFiles(files);

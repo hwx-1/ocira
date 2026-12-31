@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { defaultGroupThreadId, isBlockedReview } from "@myagent/protocol-sdk";
 import { readReviewRecord, resolveReview } from "../../group-plan/review.js";
+import { readOnlyAssignment } from "../../group-plan/step-scope.js";
 import { isLiveStep, isPendingStep, schedule, validateWorkGraph } from "../../group-plan/schedule.js";
 import { planSnapshot, ReviewRecordSchema, StaleGroupPlan, transition,
   type GroupPlan, type GroupPlanGuidance, type GroupStepClaim, type PlannedWork, type PlanEvent } from "../../group-plan/state.js";
@@ -57,6 +58,11 @@ export function createGroupPlansRepository(db: Database.Database,
   messages: Pick<ReturnType<typeof createGroupMessagesRepository>, "appendGroupMessage">,
   board: Pick<ReturnType<typeof createBoardRepository>, "finishGroupBoardTask" | "getGroupBoardTask">) {
   const evidence = createPlanDeliveries(db);
+  function setGroupRestartScope(plan: GroupPlan, scope?: string) {
+    db.prepare("UPDATE group_plans SET restart_scope=? WHERE source_id=? AND group_id=? AND thread_id=? AND version=? AND state='executing'")
+      .run(scope ?? null, plan.sourceId, plan.groupId, plan.threadId, plan.version);
+  }
+
   function currentGroupPlan(groupId: string, threadId?: string | null) {
     const row = db.prepare(PLAN_SELECT + " WHERE p.group_id=? AND p.thread_id=? ORDER BY p.source_id DESC LIMIT 1")
       .get(groupId, threadId?.trim() || defaultGroupThreadId(groupId)) as RawPlan | undefined;
@@ -123,7 +129,7 @@ export function createGroupPlansRepository(db: Database.Database,
     const now = Date.now();
     const ids = new Map(steps.map(s => [s.key, "bt_" + randomUUID().slice(0, 12)]));
     const insert = db.prepare(`INSERT INTO group_board_tasks(id,group_id,title,instruction,publisher,status,
-      assignee_bot_id,plan_source,plan_dependencies,plan_kind,plan_contract,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      assignee_bot_id,plan_source,plan_dependencies,plan_kind,plan_contract,plan_recovery,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     for (const step of steps) {
       const deps = step.dependencies.map(key => {
         const id = ids.get(key);
@@ -133,7 +139,7 @@ export function createGroupPlansRepository(db: Database.Database,
       if (!deps.length) deps.push(...roots);
       insert.run(ids.get(step.key), groupId, step.title, step.instruction, coordinatorId,
         deps.length ? "waiting_dependency" : "queued", step.botId, String(sourceId), JSON.stringify(deps), step.kind ?? "general",
-        step.deliveryContract ? JSON.stringify(step.deliveryContract) : null, now, now);
+        step.deliveryContract ? JSON.stringify(step.deliveryContract) : null, step.recovery ?? null, now, now);
     }
     return [...ids.values()];
   }
@@ -174,10 +180,22 @@ export function createGroupPlansRepository(db: Database.Database,
       const prior = groupPlanSteps(plan);
       const changed: GroupBoardTaskRow[] = [];
       const retry = (step: GroupBoardTaskRow) => {
-        if (!retryGroupStep(step)) throw new StaleGroupPlan();
+        if (!retryGroupStep(step, event.type === "recover" ? "restart" : event.type === "retry" ? "connection" : undefined)) throw new StaleGroupPlan();
         changed.push(board.getGroupBoardTask(step.id)!);
       };
       switch (event.type) {
+        case "recover": {
+          const consumed = db.prepare("UPDATE group_plans SET restart_scope=NULL WHERE source_id=? AND restart_scope=?")
+            .run(sourceId, event.scope);
+          if (!event.scope || consumed.changes !== 1) throw new StaleGroupPlan();
+          for (const id of event.interrupted) {
+            const step = prior.find(row => row.id === id);
+            if (!step?.taskId || step.status !== "failed" || step.failureHistory?.length ||
+              evidence.groupStepReceipt(step.taskId)?.status !== "interrupted") throw new StaleGroupPlan();
+            retry(step);
+          }
+          break;
+        }
         case "begin_review":
           if (schedule(prior, evidence.validGroupDelivery).kind !== "review") throw new StaleGroupPlan();
           break;
@@ -211,10 +229,11 @@ export function createGroupPlansRepository(db: Database.Database,
           break;
         }
       }
-      const saved = db.prepare(`UPDATE group_plans SET state=?,version=?,review_count=?,pause_reason=?,review_json=?
+      const saved = db.prepare(`UPDATE group_plans SET state=?,version=?,review_count=?,pause_reason=?,review_json=?,
+        restart_scope=CASE WHEN ? IN ('executing','reviewing') THEN restart_scope ELSE NULL END
         WHERE source_id=? AND group_id=? AND thread_id=? AND version=? AND state=?`)
         .run(next.state, next.version, next.reviewCount, next.pauseReason ?? null,
-          next.lastReview ? JSON.stringify(next.lastReview) : null, sourceId, groupId, threadId, plan.version, plan.state);
+          next.lastReview ? JSON.stringify(next.lastReview) : null, next.state, sourceId, groupId, threadId, plan.version, plan.state);
       if (saved.changes !== 1) throw new StaleGroupPlan();
       return record(next, changed, notice);
     })();
@@ -262,7 +281,7 @@ export function createGroupPlansRepository(db: Database.Database,
     })();
   }
 
-  function retryGroupStep(step: GroupBoardTaskRow) {
+  function retryGroupStep(step: GroupBoardTaskRow, recovery?: "restart" | "connection") {
     const receipt = step.taskId ? evidence.groupStepReceipt(step.taskId) : undefined;
     const diag = receipt?.diagnostic;
     const priorHistory = step.failureHistory ?? [];
@@ -284,10 +303,16 @@ export function createGroupPlansRepository(db: Database.Database,
       failedAt: step.completedAt ?? step.updatedAt ?? Date.now()
     };
     const nextHistory = [...priorHistory, entry].slice(-5);
+    // Explicit continuation of an old, incorrectly typed non-writing task.
+    // Keep the original failed receipt. The new attempt cannot write project files.
+    const correction = step.planKind === "edit" && !step.deliveryContract?.outputs.length
+      ? readOnlyAssignment(step.title, step.instruction) : undefined;
     return db.prepare(`UPDATE group_board_tasks SET status='queued', task_id=NULL, claimed_by_bot_id=NULL,
-      delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, failure_history=?, updated_at=?
+      delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, failure_history=?, updated_at=?,
+      plan_kind=COALESCE(?, plan_kind), plan_recovery=?
       WHERE id=? AND status='failed' AND plan_source=?`)
-      .run(JSON.stringify(nextHistory), Date.now(), step.id, String(step.planSourceId)).changes === 1;
+      .run(JSON.stringify(nextHistory), Date.now(), correction?.kind ?? null, correction?.recovery ?? recovery ?? null,
+        step.id, String(step.planSourceId)).changes === 1;
   }
 
   function queueGroupStep(plan: GroupPlan, id: string) {
@@ -315,6 +340,6 @@ export function createGroupPlansRepository(db: Database.Database,
     if (!result.changes) throw new Error("任务已认领、已暂停或前置任务未完成");
   }
 
-  return { ...evidence, currentGroupPlan, listActiveGroupPlans, getGroupPlanBySource, groupPlanSteps,
+  return { ...evidence, currentGroupPlan, listActiveGroupPlans, getGroupPlanBySource, groupPlanSteps, setGroupRestartScope,
     appendGroupPlanGuidance, publishGroupPlan, transitionGroupPlan, commitGroupReview, queueGroupStep, bindGroupStep };
 }

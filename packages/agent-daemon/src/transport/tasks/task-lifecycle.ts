@@ -1,4 +1,5 @@
 import { redactProviderText } from "../../model-provider-runtime/protocol.js";
+import { ReportedNodeFailure } from "../../orchestrator/dag-failure.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { TurnTiming } from "../../context/turn-timing.js";
@@ -161,7 +162,9 @@ export class TaskLifecycle {
             this.finishTask(taskId, "cancelled");
           } else {
             console.error(`[Daemon] 任务 ${taskId} 异常: ${String(err)}`);
-            this.finishTask(taskId, "failed", redactProviderText(err instanceof Error ? err.message : String(err)).slice(0, 600));
+            const detail = err instanceof ReportedNodeFailure ? err.failure.summary
+              : err instanceof Error ? err.message : String(err);
+            this.finishTask(taskId, "failed", redactProviderText(detail).slice(0, 600));
           }
         })
         .finally(() => {

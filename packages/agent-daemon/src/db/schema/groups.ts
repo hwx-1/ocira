@@ -32,6 +32,7 @@ export const groupTables = `
         version INTEGER NOT NULL DEFAULT 1,
         last_message_id INTEGER,
         pause_reason TEXT,
+        restart_scope TEXT,
         review_json TEXT,
         guidance_json TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL
@@ -88,7 +89,8 @@ export function migrateGroups(db: Database.Database) {
   }
   const upgradePlans = !planCols.some(c => c.name === "version");
   for (const [name, type] of [
-    ["version", "INTEGER NOT NULL DEFAULT 1"], ["last_message_id", "INTEGER"], ["pause_reason", "TEXT"], ["review_json", "TEXT"]
+    ["version", "INTEGER NOT NULL DEFAULT 1"], ["last_message_id", "INTEGER"], ["pause_reason", "TEXT"], ["review_json", "TEXT"],
+    ["restart_scope", "TEXT"]
   ]) {
     if (!planCols.some(c => c.name === name)) db.exec("ALTER TABLE group_plans ADD COLUMN " + name + " " + type);
   }

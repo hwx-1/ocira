@@ -9,6 +9,7 @@ import { distributedQueueWorker } from "../../system/distributed-queue.js";
 import { APP_VERSION, DAEMON_VERSION } from "../../version.js";
 import { transcribeAudio, voiceChannelStatus } from "../../system/voice.js";
 import { engineSettings } from "../../system/settings.js";
+import { taskReliability } from "../../system/task-reliability.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
@@ -30,7 +31,12 @@ export class SystemRpc {
     "system.diagnostics": ({ reply, stdio, remote, clientOwner }) => {
       // 设置页「构成 → 诊断」：版本、路径、当前档位与模型通道健康度（不含任何密钥）
       const settings = engineSettings.get();
+      let reliability;
+      if (stdio && !remote) {
+        try { reliability = taskReliability(daemonDb.db); } catch { /* Older databases may lack receipt history. */ }
+      }
       reply({
+        ...(reliability && { reliability }),
         daemonVersion: DAEMON_VERSION,
         appVersion: APP_VERSION,
         platform: `${os.platform()} ${os.arch()}`,

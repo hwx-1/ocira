@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { CLI_IDLE_MS } from "../../workers/cli-runtime.js";
 import { browserRequest, singleBrowserSource } from "../../intent/browser.js";
 import { fileAuthority } from "./file-access.js";
@@ -12,6 +13,9 @@ import type { SystemToolName } from "@myagent/protocol-sdk";
 import { groupSourceDetail, groupWorkerScope } from "../../system/group-handoff.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { createWorkspaceTools } from "../../sandbox/fs-safe.js";
+import { canReadUpload, isImageAttachment } from "../../system/attachments.js";
+import { createAttachmentReadTool } from "../../documents/document-tools.js";
+import { modelPool } from "../../model-pool/gateway.js";
 import { createTaskHistoryReader } from "../../system/task-history-reader.js";
 import { isReadOnlyTool } from "../../orchestrator/agent-loop.js";
 import { recordPossibleChanges } from "../../system/task-checkpoint.js";
@@ -289,10 +293,39 @@ export class DagTools {
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
       getExtraTools: (taskId) => {
         const task = daemonDb.getTask(taskId);
+        const active = task && this.tasks.state.activeTasks.get(taskId);
         const document = this.tasks.state.taskDocuments.get(taskId)?.tool;
-        const localTools = document ? { create_document: document } : {};
+        const attachmentRead = (() => {
+          if (!task) return undefined;
+          const ids = new Set<string>();
+          if (task.attachmentIdsJson) {
+            try {
+              const parsed = JSON.parse(task.attachmentIdsJson);
+              if (Array.isArray(parsed)) for (const id of parsed) if (typeof id === "string") ids.add(id);
+            } catch { /* ignore malformed legacy json */ }
+          }
+          for (let r = 1; r <= Math.max(1, task.round); r++) {
+            const roundExec = daemonDb.getTaskRound(taskId, r);
+            for (const id of roundExec?.attachmentIds ?? []) ids.add(id);
+          }
+          for (const item of daemonDb.listTaskVision(taskId)) {
+            for (const id of item.attachmentIds) ids.add(id);
+          }
+          if (!ids.size) return undefined;
+          const roundExec = daemonDb.getTaskRound(taskId, task.round);
+          const owner = active?.delegationOwner ?? active?.guidanceOwner ?? roundExec?.desktopOwner;
+          const rows = [...ids].flatMap((id) => {
+            const row = daemonDb.getAttachment(id);
+            return row && fs.existsSync(row.filePath) && !isImageAttachment(row) && canReadUpload(row, owner) ? [row] : [];
+          });
+          const contextWindow = modelPool.resolveContextWindow(roundExec?.modelSelection);
+          return createAttachmentReadTool(rows, active?.controller.signal, contextWindow);
+        })();
+        const localTools = {
+          ...(document ? { create_document: document } : {}),
+          ...(attachmentRead ? { "attachment.read": attachmentRead } : {})
+        };
         if (!task?.groupId || !task.botId) {
-          const active = task && this.tasks.state.activeTasks.get(taskId);
           const history = task && active && createTaskHistoryReader(task, active.attemptId, active.controller.signal);
           const memoryBundle = task && active && !task.untrustedEvent && !task.archivedAt && this.host.createMemoryTools
             ? this.host.createMemoryTools({

@@ -5,6 +5,7 @@ import { MAX_TASK_ATTACHMENTS, type AttachmentInfo } from "@myagent/protocol-sdk
 import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import { getArtifactFormat, stripKnownArtifactExtension, type ArtifactFormatId } from "../documents/formats.js";
+import { decodeTextBytes } from "../documents/text-encoding.js";
 
 /** 允许的图片类型与体积上限（base64 解码后） */
 const ALLOWED_MIME: Record<string, string> = {
@@ -23,7 +24,21 @@ const documents = {
   ".xlsx": ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
   ".txt": ["text", "text/plain"],
   ".md": ["text", "text/markdown"],
-  ".csv": ["text", "text/csv"]
+  ".markdown": ["text", "text/markdown"],
+  ".csv": ["text", "text/csv"],
+  ".tsv": ["text", "text/tab-separated-values"],
+  ".json": ["text", "application/json"],
+  ".yaml": ["text", "application/yaml"],
+  ".yml": ["text", "application/yaml"],
+  ".xml": ["text", "application/xml"],
+  ".log": ["text", "text/plain"],
+  ".bib": ["text", "application/x-bibtex"],
+  ".tex": ["text", "application/x-tex"],
+  ".sql": ["text", "application/sql"],
+  ".toml": ["text", "application/toml"],
+  ".ini": ["text", "text/plain"],
+  ".srt": ["text", "application/x-subrip"],
+  ".vtt": ["text", "text/vtt"]
 } as const;
 type DocumentExtension = keyof typeof documents;
 type AttachmentRow = NonNullable<ReturnType<typeof daemonDb.getAttachment>>;
@@ -103,18 +118,19 @@ const uploadsDir = path.join(daemonConfig.homeDir, "uploads");
  * 任务派发与对话识图均以附件 id 引用，避免大 payload 在 RPC 间反复传输。
  */
 export function saveAttachment(input: { name?: string; mimeType?: string; data: string }, owner?: string): AttachmentInfo {
-  let mimeType = String(input.mimeType ?? "").trim().toLowerCase();
+  let mimeType = String(input.mimeType ?? "").trim().toLowerCase().split(";")[0]?.trim() ?? "";
   let base64 = String(input.data ?? "").trim();
-  const dataUrl = /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]*)$/s.exec(base64);
+  const dataUrl = /^data:([^;,]*)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]*)$/is.exec(base64);
   if (dataUrl) {
-    if (mimeType && mimeType !== dataUrl[1].toLowerCase() && isImageAttachment({ mimeType })) throw new Error("invalid_image_payload: 图片类型不一致");
-    mimeType = mimeType || dataUrl[1].toLowerCase();
-    base64 = dataUrl[2];
+    const urlMime = dataUrl[1].trim().toLowerCase();
+    if (mimeType && urlMime && mimeType !== urlMime && isImageAttachment({ mimeType })) throw new Error("invalid_image_payload: 图片类型不一致");
+    mimeType = mimeType || urlMime;
+    base64 = dataUrl[2].replace(/\s+/g, "");
   }
   const imageExt = Object.hasOwn(ALLOWED_MIME, mimeType) ? ALLOWED_MIME[mimeType] : undefined;
   const document = imageExt ? null : identifyDocument(input.name);
   if (!imageExt && !document) {
-    throw new Error("不支持的图片类型或文档格式。请选择 PDF、DOCX、PPTX、XLSX、TXT、MD、CSV 或 PNG、JPEG、WebP、GIF；旧版 DOC/PPT/XLS 请先另存为 DOCX/PPTX/XLSX。");
+    throw new Error("不支持的图片类型或文档格式。请选择 PDF、DOCX、PPTX、XLSX、TXT、MD、CSV、TSV、JSON、YAML、XML、LOG、BIB、TEX、SQL、TOML、INI、SRT、VTT 或 PNG、JPEG、WebP、GIF；旧版 DOC/PPT/XLS 请先另存为 DOCX/PPTX/XLSX。");
   }
   const label = imageExt ? "图片" : "文档";
   const max = imageExt ? MAX_BYTES : MAX_DOCUMENT_BYTES;
@@ -134,9 +150,8 @@ export function saveAttachment(input: { name?: string; mimeType?: string; data: 
         !(buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 3 && buf[3] === 4)) throw new Error("Office 文档无效、已损坏或受密码保护");
     if (document.format === "text") {
       try {
-        if (buf.includes(0)) throw new Error("binary");
-        new TextDecoder("utf-8", { fatal: true }).decode(buf);
-      } catch { throw new Error("请将文本文件保存为 UTF-8 后再上传"); }
+        decodeTextBytes(buf);
+      } catch { throw new Error("文本编码不受支持或包含二进制内容，请将文本文件保存为 UTF-8 后再上传"); }
     }
   }
   const extension = imageExt ?? document!.extension;

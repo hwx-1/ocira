@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { contractPaths, deliveryContract } from "../delivery/contract.js";
+import { contractPaths, deliveryContract, withoutNegatedWrites } from "../delivery/contract.js";
 import { findGitIgnoredPaths } from "../sandbox/worktree-transaction.js";
 import { expertRegistry, hasCapability } from "../experts/loader.js";
 import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, groupMentions, parseGroupCommand,
@@ -7,6 +7,7 @@ import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, groupMentions, pars
 import type { BotRow, GroupRow } from "../db/sqlite.js";
 import { readOnlyGroupFiles, type GroupStepKind, type PlannedWork } from "../group-plan/state.js";
 import { validateWorkGraph } from "../group-plan/schedule.js";
+import { readOnlyAssignment } from "../group-plan/step-scope.js";
 
 export function groupRoute(group: GroupRow, members: BotRow[], content: string, mode: "chat" | "task",
   targetIds?: string[], replyBotId?: string, command = parseGroupCommand(content)) {
@@ -50,14 +51,27 @@ const item = z.object({
 
 // Legacy planners may omit the step type. Only infer concrete actions, not
 // references to implementation in a specification or an upstream result.
-export function stepKind(goal: string, work: string, declared?: GroupStepKind): GroupStepKind {
-  if (declared === "analysis" || declared === "verify") return declared;
-  const text = (goal + "\n" + work).replace(/(?:不要|不得|无需|不必|禁止|不允许|不能|不需要)[^，。\n；]{0,50}/g, "");
+function inferredKind(goal: string, work: string, declared?: GroupStepKind): GroupStepKind {
+  const text = withoutNegatedWrites(goal + "\n" + work);
   if (declared === "edit" || /(?:新建|新增|写入|修改|编辑|创建|更新|编写|保存到|落盘)[^，。\n；]{0,32}(?:\.[a-z]{1,8}\b|文件|源码|代码|脚本|组件)|(?:^|\s)(?:create|write|edit|modify)\s+\S+\.\w+\b/i.test(text)) return "edit";
   if (declared) return declared;
   if (/^(?:独立)?(?:编译|运行|跑测试|执行测试)/.test(goal)) return "verify";
   if (/^(?:分析|梳理|评审|审查|拆解|制定方案|产品需求|架构设计)/.test(goal)) return "analysis";
   return "general";
+}
+
+function classifyStep(title: string, work: string, declared?: GroupStepKind): { kind: GroupStepKind; recovery?: PlannedWork["recovery"] } {
+  if (declared === "analysis" || declared === "verify") return { kind: declared };
+  const scope = readOnlyAssignment(title, work);
+  if (scope) {
+    const corrected = declared === "edit" || /(?:不|勿)(?:修改|写入|编辑)(?:任何|项目|源)?(?:文件|代码|源码)/u.test(work);
+    return corrected ? scope : { kind: scope.kind };
+  }
+  return { kind: inferredKind(title, work, declared) };
+}
+
+export function stepKind(goal: string, work: string, declared?: GroupStepKind): GroupStepKind {
+  return classifyStep(goal, work, declared).kind;
 }
 
 export class GroupAssignmentError extends Error {}
@@ -117,14 +131,16 @@ export function readGroupPlan(text: string, members: BotRow[], lead: BotRow, pro
     }
     const files = deliveryContract([row.goal, row.work, row.deliverables && "交付 " + row.deliverables].filter(Boolean).join("\n"),
       { inputs: row.inputs, outputs: readOnlyGroupFiles(row.kind) ? [] : row.outputs });
-    const kind: GroupStepKind = files?.outputs.length ? "edit" : stepKind(row.goal, row.work, row.kind);
+    const scope = [row.work, row.deliverables, row.acceptanceCriteria].filter(Boolean).join("\n");
+    const assignment = files?.outputs.length ? { kind: "edit" as const } : classifyStep(row.goal, scope, row.kind);
+    const { kind } = assignment;
     checkAssignment(bot, kind);
     keys.add(key);
     const instruction = [row.work, row.deliverables && "交付物：" + row.deliverables,
       row.acceptanceCriteria && "验收要求：" + row.acceptanceCriteria,
       files?.inputs.length && "必需输入文件：" + JSON.stringify(files.inputs),
       files?.outputs.length && "必交文件：" + JSON.stringify(files.outputs)].filter(Boolean).join("\n");
-    return { key, kind, botId: bot.id, title: row.goal, instruction,
+    return { key, ...assignment, botId: bot.id, title: row.goal, instruction,
       ...(files && { deliveryContract: files }), dependencies: [...new Set(row.dependsOn)] };
   });
   const linked = linkDependencies(steps);
@@ -144,8 +160,9 @@ export function directedFiles(text: string, bot: BotRow, recipients: BotRow[]) {
 export function directedPlan(text: string, recipients: BotRow[]): PlannedWork[] {
   return linkDependencies(recipients.map(bot => {
     const files = directedFiles(text, bot, recipients);
+    const assignment = files?.outputs.length ? { kind: "edit" as const } : classifyStep("", text);
     return { botId: bot.id, key: bot.id, title: text.slice(0, 120), instruction: text, dependencies: [],
-      kind: files?.outputs.length ? "edit" : stepKind("", text), deliveryContract: files };
+      ...assignment, deliveryContract: files };
   }));
 }
 
@@ -183,6 +200,8 @@ export function planningDirection(lead: BotRow, members: BotRow[], busy: Set<str
       "用户已要求开工。沿用已确定的范围，直接分工，不再询问是否开始。用一句话说明选人和顺序，再输出一个紧凑的 dispatch JSON 数组代码块。不要表格、重复需求或额外状态行。每项用简短 goal 和自足的 work 说明文件、交付和验收。确实缺少关键决策时只问具体问题，不附任务。",
       "严禁只在正文里 @成员 口头派活而不输出 dispatch 代码块：纯文字 @ 不会启动成员执行，也不会更新任务板「进行中」状态。",
       "每步必须指定 kind。analysis 为只读分析和文字交付，不能改文件或运行终端。edit 必须实际新增或修改项目文件。verify 运行已有验证命令，不要求修改文件。其他任务用 general。写测试文件也属于 edit。",
+      "阅读规范、只读盘点、汇总清单和审阅现有实现时选 analysis。文件名作为资料来源时只放在 inputs 中。文字结论不需要 Git 提交。",
+      "仅准备工具链、核对运行环境和提供启动证据时用 verify，不得为了取得提交修改项目。源码修复和独立测试不应依赖原生运行环境，只有确实需要该环境的验收才添加这条依赖。",
       "已知文件路径时，用 inputs 和 outputs 数组声明必需读取和必须新增或修改的项目相对文件路径。只列明确文件，不写目录、通配符或示例。outputs 路径不得命中项目 .gitignore 忽略规则，否则无法进入任务分支交付。输入来自其他步骤时同时声明 dependsOn。",
       "按需选择成员，不给自己派任务。只用成员表中的精确 botId。每个 id 唯一，dependsOn 只能引用本计划任务 id。无依赖可并行，依赖代码或接口的步骤必须等上游完成；写清文件边界和验收。最多 16 项。",
       '```dispatch\n[{"id":"a","botId":"成员ID","kind":"edit","goal":"标题","work":"具体工作和验证标准","dependsOn":[]}]\n```'

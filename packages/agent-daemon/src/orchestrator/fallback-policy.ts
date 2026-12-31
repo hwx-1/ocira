@@ -136,6 +136,20 @@ export function classifyExternalToolFailure(
   userRequest = ""
 ): ClassifiedExternalFailure | undefined {
   if (!EXTERNAL_TOOL_RE.test(toolName)) return undefined;
+  // A single target website returning CAPTCHA/403/429/timeout on browser_fetch is a
+  // per-host access barrier handled by browser.ts + governor, NOT a tool-wide outage.
+  // Never tell the agent to abandon browser_fetch for other public hosts.
+  if (/^browser[._]fetch$/iu.test(toolName) && result && typeof result === "object") {
+    const record = result as Record<string, unknown>;
+    if (
+      typeof record.accessBarrier === "string"
+      || typeof record.barrierHost === "string"
+      || typeof record.status === "number"
+      || (typeof record.error === "string" && /网页读取超时|网页返回 HTTP/u.test(record.error))
+    ) {
+      return undefined;
+    }
+  }
   const { failed, text } = extractErrorText(result);
   if (!failed || !text) return undefined;
 

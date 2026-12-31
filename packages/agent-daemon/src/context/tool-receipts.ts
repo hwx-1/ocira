@@ -6,13 +6,15 @@ export type ToolReceipt = {
   fields?: Record<string, unknown>;
   protected: boolean;
   readFile: boolean;
+  pagedAttachment?: boolean;
   delegated?: { id: string; status: string; text: string }[];
 };
 
 const controlKeys = ["approved", "approval", "approvalId", "permissions", "permission", "decision", "feedback"];
 const evidenceKeys = [
   "ok", "success", "status", "isError", "error", "code", "exitCode", "signal", "cancelled", "timedOut",
-  "jobId", "taskId", "boardTaskId", "agentId", "filePath", "path", "startLine", "endLine", "totalLines"
+  "jobId", "taskId", "boardTaskId", "agentId", "filePath", "path", "startLine", "endLine", "totalLines",
+  "attachmentId", "offset", "nextOffset", "totalChars"
 ];
 
 /** Provider JSON can put the only exit code/error *after* a long output.
@@ -46,9 +48,10 @@ export function inspectReceipt(name: string, value: unknown, isError = false): T
     raw, encoded, delegated,
     fields: Object.keys(fields).length ? fields : undefined,
     readFile: /^fs[._]readFile$/.test(name),
+    pagedAttachment: /^attachment[._]read$/.test(name),
     // Decisions, including rejected edits and user review feedback, and the
     // paged direct-dependency handoff are not disposable stdout.
-    protected: /^(?:user[._]ask|agent[._]readHandoff)$/.test(name)
+    protected: /^(?:user[._]ask|agent[._]readHandoff|workflow[._]readHandoff)$/.test(name)
       || !!data && (controlKeys.some(key => Object.hasOwn(data, key))
         || /^(?:waiting_for_user|awaiting_approval|pending|pending_approval|rejected|denied|approved)$/.test(String(data.status)))
   };
@@ -93,7 +96,7 @@ export function receiptPreview(receipt: ToolReceipt, chars: number, older: boole
   }
   const marker = older ? "较早工具输出已折叠" : "工具结果过长，工具输出已折叠";
   const note = "[" + marker + " · 原长 " + raw.length + " 字符，仅首尾摘录，不代表成功或授权，勿重放有副作用的操作"
-    + (readFile ? "；按需用 startLine/endLine 分段读取" : "") + "]";
+    + (readFile ? "；按需用 startLine/endLine 分段读取" : receipt.pagedAttachment ? "；按需用 offset/limit 分段读取" : "") + "]";
   const preview = note + "\n" + excerpt(raw, chars);
   if (encoded && !fields) return preview;
   const result = { ...fields, truncated: true, originalLength: raw.length, preview };

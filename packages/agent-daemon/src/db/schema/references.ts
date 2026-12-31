@@ -6,6 +6,7 @@ export function migrateReferences(db: Database.Database) {
     ["bot_runs", ["scheduled_timezone"]],
     ["bot_webhook_deliveries", ["content_hash"]],
     ["approvals", ["attempt_id", "file_result"]],
+    ["tool_calls", ["attempt_id"]],
     ["task_checkpoints", ["continuity"]],
     ["group_members", ["membership_id"]],
     ["task_attempts", ["group_membership"]],
@@ -13,7 +14,7 @@ export function migrateReferences(db: Database.Database) {
     ["decision_gates", ["source_attempt_id"]],
     ["group_messages", ["request_id", "send_result", "author_id"]],
     ["worker_instructions", ["return_attempt_id", "desktop_owner"]],
-    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind", "plan_contract", "delivery_attempt_id", "failure_history"]]
+    ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id", "plan_source", "plan_dependencies", "plan_kind", "plan_contract", "delivery_attempt_id", "failure_history", "plan_recovery"]]
   ] as const) {
     const existing = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     for (const column of columns) {

@@ -147,4 +147,22 @@ describe("governed execution fallback policy", () => {
     expect(requests[1].tools).toHaveProperty("computer_activate");
     expect(String(requests[1].messages?.at(-1)?.content)).toContain("自动降级策略");
   });
+
+  it("does not treat a per-host browser_fetch CAPTCHA, 403, or timeout as a global tool outage", () => {
+    expect(classifyExternalToolFailure(
+      "browser_fetch",
+      { ok: false, status: 200, accessBarrier: "captcha", barrierHost: "kns.cnki.net", error: "访问 kns.cnki.net 被交互式人机验证拦截" },
+      "核验知网文献"
+    )).toBeUndefined();
+    expect(classifyExternalToolFailure(
+      "browser_fetch",
+      { ok: false, status: 403, error: "网页返回 HTTP 403" },
+      "核验知网文献"
+    )).toBeUndefined();
+    expect(classifyExternalToolFailure(
+      "browser_fetch",
+      { ok: false, error: "网页读取超时" },
+      "核验知网文献"
+    )).toBeUndefined();
+  });
 });

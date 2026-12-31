@@ -319,7 +319,7 @@ export type TimelineItem =
       changedFiles?: number;
       hasChanges?: boolean;
     }
-  | { kind: "finished"; status: TurnEndStatus; error?: string; receiptSummary?: string; files?: FileDelivery };
+  | { kind: "finished"; status: TurnEndStatus; error?: string; failureReport?: true; receiptSummary?: string; files?: FileDelivery };
 
 export interface WorktreeView {
   branch: string;
@@ -1158,6 +1158,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         ? ev.receiptSummary.replace("请检查未提交的改动", "历史回执未核实是否存在文件改动")
         : ev.receiptSummary;
       next.items.push({ kind: "finished", status, ...(files && { files }),
+        ...(status === "failed" && ev.finalAnswerKind === "failure_report" &&
+          typeof ev.finalAnswer === "string" && ev.finalAnswer.trim() && { failureReport: true as const }),
         ...(typeof ev.error === "string" && { error: ev.error }),
         ...(typeof receiptSummary === "string" && { receiptSummary }) });
       // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」

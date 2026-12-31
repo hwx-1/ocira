@@ -1,6 +1,9 @@
 import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
 import { fileIssueMessage, isFileBlock } from "../../delivery/decision.js";
+import { deliveryContract } from "../../delivery/contract.js";
+import { isReadOnlyTool } from "../agent/receipts.js";
+import { latestTerminals } from "../operation-evidence.js";
 import { assessNoChangeDelivery } from "../output-guards.js";
 import { snapshotWorkspace } from "../workspace-evidence.js";
 import type { RuntimeDagNode } from "./contracts.js";
@@ -11,6 +14,34 @@ export type DeliveryDecision =
   | { action: "retry"; node: RuntimeDagNode }
   | { action: "reject"; reason: string };
 
+/** A grounded inspection can finish a review, but cannot deliver a board edit.
+ * Continue from the receipts in the same worktree without replaying the plan.
+ * A settled shell call is never offered a second time, even for discovery. */
+function continueFileEdit(run: PreparedWorkflow, nodes: RuntimeDagNode[]): DeliveryDecision | undefined {
+  if (run.hasDeclarations || run.edits?.hasChanges || nodes.some(n =>
+    n.status !== "completed" || n.steered || n.skipped || n.manualRetries || n.requestedUserInput ||
+    n.toolEventsObservable !== true || n.pendingEffects?.size || n.inspectOnly ||
+    n.mayHaveSideEffects && !n.toolLedger?.length ||
+    n.toolLedger?.some(entry => entry.status === "rejected" || entry.executionBlocked ||
+      entry.fileIssue || entry.workspaceWritePathDenied || (!isReadOnlyTool(entry.toolName) && !entry.terminal)) ||
+    latestTerminals(n.toolLedger ?? []).some(entry => entry.status !== "ok" || entry.terminal.issue)
+  )) return;
+  const writer = nodes.find(n => n.canEditFiles && !n.isVerificationStep && !n.clarification && !n.writePaths);
+  if (!writer) return;
+  const outputs = run.roundRecord?.deliveryContract?.outputs ??
+    (!run.coordinatedStep ? deliveryContract(run.resumed?.originalRequest ?? run.roundRecord?.rawPrompt ?? "")?.outputs : undefined);
+  return { action: "retry", node: {
+    id: run.nid("delivery_retry"), title: "按已核对的源码补全本步修改",
+    expertId: writer.expertId, deliveryOnly: true,
+    ...(outputs?.length && { writePaths: [...outputs] }),
+    instruction: (run.resumed?.originalRequest ?? run.userPrompt) +
+      "\n\n工作树尚无差异。重新核对当前可用工具，历史权限状态不能代表本轮。仅用文件工具完成本步要求的实际修改。" +
+      "已有文件优先调用 fs_editFile，传入 filePath、oldText、newText，按当前策略申请审批。" +
+      "不重跑命令或安装，不自行提交。若确实缺少输入或无须改动，请说明依据，禁止制造无关差异。",
+    dependsOn: nodes.map(n => n.id), isVerificationStep: false, status: "pending", retryCount: 0
+  } };
+}
+
 /** Evidence evaluation never publishes events, edits the graph or starts an agent. */
 export async function checkDelivery(
   run: PreparedWorkflow, nodes: RuntimeDagNode[], retried: boolean
@@ -18,7 +49,7 @@ export async function checkDelivery(
   const { evidenceBefore, evidenceRoots, abortSignal, turn } = run;
   const blocked = nodes.flatMap(n => n.toolLedger ?? []).find(r => r.fileIssue && isFileBlock(r.fileIssue));
   if (blocked?.fileIssue) return { action: "reject", reason: fileIssueMessage(blocked.fileIssue) };
-  if (!evidenceBefore || turn.policy.limits.noWrite || !nodes.some(n => n.canWriteWorkspace !== false)) {
+  if (!evidenceBefore || turn.policy.limits.noWrite || !run.explicitEdit && !nodes.some(n => n.canWriteWorkspace !== false)) {
     return { action: "accept" };
   }
   const after = await snapshotWorkspace(evidenceRoots, abortSignal);
@@ -31,10 +62,21 @@ export async function checkDelivery(
       : "无法核验本轮工作区的文件改动（目录不可读或超过核验上限），未将任务标记为完成。请检查工作区后重试" };
   }
   if (evidenceBefore.digest !== after.digest) return { action: "accept" };
-  const verdict = assessNoChangeDelivery(nodes);
+  const verdict = assessNoChangeDelivery(nodes, run.explicitEdit);
+  const boardEdit = run.coordinatedStep && run.roundRecord?.groupStepKind === "edit";
+  if (boardEdit || run.explicitEdit && verdict.decision === "retry") {
+    const continuation = !retried && continueFileEdit(run, nodes);
+    if (continuation) return continuation;
+  }
+  // A legitimate no-change explanation still goes through the board's
+  // commit/dirty-tree gate. Never replay a group task as an ordinary edit.
   if (verdict.decision === "allow") return { action: "accept" };
+  if (run.explicitEdit && nodes.every(n => n.canWriteWorkspace === false)) {
+    return { action: "reject", reason: "当前步骤没有文件写入权限，未确认指定文件已修改。请核对任务权限与审批设置。" };
+  }
   // Only a single retry after observable, read-only work can be safe.
-  if (verdict.decision === "retry" && !retried && nodes.every(n => n.toolEventsObservable === true && !n.mayHaveSideEffects)) {
+  if (!boardEdit && !run.explicitEdit && verdict.decision === "retry" && !retried &&
+      nodes.every(n => n.toolEventsObservable === true && !n.mayHaveSideEffects && !n.steered && !n.pendingEffects?.size)) {
     if (run.hasDeclarations) return { action: "reject", reason: "声明范围内未观察到实际修改，不扩大写入权限重试" };
     // The synthetic delivery retry replays the original request and has no
     // step identity. It cannot safely supersede an edited plan.

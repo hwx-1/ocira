@@ -120,4 +120,69 @@ describe("document extraction", () => {
     await expect(extractDocument(Buffer.from("not a pdf"), "pdf")).rejects.toThrow(/PDF/);
     expect(await extractDocument(Buffer.from("a".repeat(70_000)), "text")).toMatch(/\[文档过长，已截断\]$/);
   });
+
+  it("extracts GB18030/GBK Chinese text files and rejects binary control blobs", async () => {
+    // "你好,世界\r\n测试,123" in GB18030
+    const gbk = Buffer.from([
+      0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0xca, 0xc0, 0xbd, 0xe7, 0x0d, 0x0a,
+      0xb2, 0xe2, 0xca, 0xd4, 0x2c, 0x31, 0x32, 0x33
+    ]);
+    expect(await extractDocument(gbk, "text")).toBe("你好,世界\n测试,123");
+    await expect(extractDocument(Buffer.from([0xff, 0x01, 0x02]), "text")).rejects.toThrow(/UTF-8/);
+  });
+
+  it("tolerates ZIP padding/ZIP64 locators, document2.xml, mc:Fallback dedup, and DOCX footnotes", async () => {
+    const rawZip = officeZip({
+      "_rels/.rels": '<Relationships xmlns="' + packageNs + '"><Relationship Id="rId1" Target="/word/document2.xml" Type="' + relNs + '/officeDocument"/></Relationships>',
+      "word/document2.xml":
+        '<w:document xmlns:w="' + wordNs + '" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+        '<w:body><w:p><w:r><w:t>正文段落</w:t></w:r></w:p>' +
+        '<mc:AlternateContent><mc:Choice><w:p><w:r><w:t>文本框内容</w:t></w:r></w:p></mc:Choice>' +
+        '<mc:Fallback><w:p><w:r><w:t>文本框内容</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>' +
+        "</w:body></w:document>",
+      "word/_rels/document2.xml.rels": '<Relationships xmlns="' + packageNs + '"><Relationship Id="rId2" Target="./footnotes.xml" Type="' + relNs + '/footnotes"/></Relationships>',
+      "word/footnotes.xml":
+        '<w:footnotes xmlns:w="' + wordNs + '">' +
+        '<w:footnote w:type="separator"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:footnote>' +
+        '<w:footnote w:id="1"><w:p><w:r><w:t>参考来源脚注</w:t></w:r></w:p></w:footnote>' +
+        "</w:footnotes>"
+    });
+    // Insert 16 bytes of benign padding between central directory and EOCD (simulating ZIP64 / alignment padding).
+    const eocdOffset = rawZip.length - 22;
+    const padded = Buffer.concat([rawZip.subarray(0, eocdOffset), Buffer.alloc(16), rawZip.subarray(eocdOffset)]);
+    const text = await extractDocument(padded, "docx");
+    expect(text).toBe("正文段落\n文本框内容\n\n[脚注]\n参考来源脚注");
+  });
+
+  it("handles real-world XLSX case variants, relative targets, phonetic exclusion, booleans, and sparse columns", async () => {
+    const ssNs = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const xlsx = officeZip({
+      "xl/workbook.xml":
+        '<workbook xmlns="' + ssNs + '" xmlns:r="' + relNs + '"><sheets><sheet name="明细" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels":
+        '<Relationships xmlns="' + packageNs + '">' +
+        '<Relationship Id="rId1" Target="../xl/worksheets/Sheet0.xml" Type="' + relNs + '/worksheet"/>' +
+        '<Relationship Id="rId2" Target="./SharedStrings.xml" Type="' + relNs + '/sharedStrings"/>' +
+        "</Relationships>",
+      "xl/SharedStrings.xml":
+        '<sst xmlns="' + ssNs + '"><si><t>文献名称</t><rPh sb="0" eb="2"><t>wenxian</t></rPh></si><si><t>已核实</t></si></sst>',
+      "xl/worksheets/Sheet0.xml":
+        '<worksheet xmlns="' + ssNs + '"><sheetData>' +
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>状态</t></is></c><c r="D1" t="b"><v>1</v></c></row>' +
+        '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="D2" t="b"><v>0</v></c></row>' +
+        "</sheetData></worksheet>"
+    });
+    const text = await extractDocument(xlsx, "xlsx");
+    expect(text).toBe("[工作表: 明细]\n文献名称\t\t状态\tTRUE\n已核实\t\t\tFALSE");
+  });
+
+  it("resolves relative/case-variant PPTX slides while rejecting path traversal", async () => {
+    const valid = officeZip({
+      "ppt/presentation.xml": '<p:presentation xmlns:p="' + pptNs + '" xmlns:r="' + relNs + '"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+      "ppt/_rels/presentation.xml.rels": '<Relationships xmlns="' + packageNs + '"><Relationship Id="rId1" Target="../ppt/slides/Slide1.xml" Type="' + relNs + '/slide"/></Relationships>',
+      "ppt/slides/Slide1.xml": slide("相对路径幻灯片")
+    });
+    expect(await extractDocument(valid, "pptx")).toBe("[第 1 张幻灯片]\n相对路径幻灯片");
+    await expect(extractDocument(pptx("../../etc/passwd.xml"), "pptx")).rejects.toThrow(/外部资源/);
+  });
 });

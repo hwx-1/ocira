@@ -45,6 +45,12 @@ export function createToolSession(options: ToolSessionOptions) {
   };
   return {
     compact: Boolean(profile), canWriteWorkspace, available, getStepTools,
+    /** A host-directed check uses only existing authorized tools. Discovery
+     * and the model's last compact selection are irrelevant to this subset. */
+    getHostTools(): Tools {
+      signal?.throwIfAborted();
+      return Object.fromEntries(Object.entries(catalog).filter(([name]) => available(name)));
+    },
     promoteGroup: (group: Parameters<NonNullable<typeof profile>["promote"]>[0]) => {
       signal?.throwIfAborted();
       return profile?.promote(group) ?? [];

@@ -46,6 +46,7 @@ export interface AgentLoopInput {
   onSteering?: (updates: string[]) => void;
   /** Host-only gate at a settled tool boundary. Never supplied by the model. */
   checkPrerequisite?: () => void;
+  onRecovery?: (category: "model" | "connection") => void;
   shouldSummarizeReceipt?: () => boolean;
   revision?: { pending(): boolean; take(): string | undefined };
   beforeStep?: (kind?: "tool") => Promise<void>;

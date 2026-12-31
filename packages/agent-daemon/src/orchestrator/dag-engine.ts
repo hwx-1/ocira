@@ -1,5 +1,5 @@
 import type { DagFailure } from "@myagent/protocol-sdk";
-import { nodeFailure, summarizeDagError, unresolvedNodes } from "./dag-failure.js";
+import { nodeFailure, ReportedNodeFailure, summarizeDagError, unresolvedNodes } from "./dag-failure.js";
 import { ModelConnectionError } from "../model-pool/model-retry.js";
 import { ConversationCollaborators } from "./conversation-collaborators.js";
 import type { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
@@ -90,6 +90,8 @@ export class MultiExpertDagOrchestrator {
           status: "failed",
           outputChunk: "\n⏹ [任务已取消] 用户主动终止，未完成的节点已停止调度\n"
         });
+      } else if (err instanceof ReportedNodeFailure) {
+        this.hooks.onFailure?.(taskId, abortSignal, err.failure);
       } else {
         const origin = nodes && unresolvedNodes(nodes).find(node => !node.skipped);
         const failure: DagFailure = origin ? nodeFailure(origin) : {

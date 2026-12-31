@@ -1,6 +1,6 @@
 import { DEFAULT_GENERAL_EXPERT_ID, type DagExecutionPlan } from "@myagent/protocol-sdk";
 import { analyzeNodeConstraints } from "../../intent/constraints.js";
-import { operationVerification } from "../../intent/terminal-request.js";
+import { operationVerification, sessionProbeStep } from "../../intent/terminal-request.js";
 import type { WorkflowHost } from "./contracts.js";
 import { GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
 
@@ -13,11 +13,16 @@ export function normalizePlanRoutes(host: Pick<WorkflowHost, "services">, plan: 
 
   for (const node of plan.nodes) {
     const nodeInstruction = `${node.title}\n${node.instruction}`;
-    const { needsWrite, needsTerminal, explicitReadOnly } = analyzeNodeConstraints(nodeInstruction);
-    const actionWithoutReadOnlyBan = (needsWrite || needsTerminal) && !explicitReadOnly;
+    const needs = analyzeNodeConstraints(nodeInstruction);
+    const { needsWrite, explicitReadOnly } = needs;
     if (!node.isVerificationStep) delete node.verificationKind;
-    else if (operationVerification(nodeInstruction, node.verificationKind)) node.verificationKind = "operation";
+    else if (operationVerification(nodeInstruction, node.verificationKind) || sessionProbeStep(nodeInstruction)) {
+      if (node.verificationKind === "code") notes.push(`${node.title}: 按新会话中的运行时版本核验`);
+      node.verificationKind = "operation";
+    }
     else if (node.verificationKind !== "code") delete node.verificationKind;
+    const needsTerminal = needs.needsTerminal || node.verificationKind === "operation";
+    const actionWithoutReadOnlyBan = (needsWrite || needsTerminal) && !explicitReadOnly;
 
     // 防御规划器误填 writePaths 导致节点被 scopeTools 剥夺编辑或终端能力（常见于结构化输出模型给验证/修复节点填 []）
     if (node.isVerificationStep && node.writePaths !== undefined) {

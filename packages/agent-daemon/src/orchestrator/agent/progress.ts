@@ -12,8 +12,15 @@ export function describeToolCall(toolName: string, args: unknown): string {
   const normalized = toolName.replace(/_/g, ".");
   const record = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
   const str = (key: string) => (typeof record[key] === "string" ? record[key].trim() : "");
-  const target = str("filePath") || str("path") || str("dirPath") || str("command") || str("query") || str("pattern") || str("url");
+  const target = str("filePath") || str("path") || str("dirPath") || str("command") || str("query") || str("pattern") || str("url") || str("nodeId") || str("dependencyId") || str("attachmentId");
   const shortTarget = target.length > 72 ? `${target.slice(0, 69)}...` : target;
+
+  if (normalized === "workflow.readHandoff" || normalized === "agent.readHandoff") {
+    return shortTarget ? `读取前置交接 ${shortTarget}` : "读取前置交接";
+  }
+  if (normalized === "attachment.read") {
+    return shortTarget ? `读取附件正文 ${shortTarget}` : "读取附件正文";
+  }
 
   if (normalized === "fs.readFiles" && Array.isArray(record.files)) return `读取 ${record.files.length} 个文件`;
   if (normalized.includes("readFile") || normalized.includes("read.file")) {

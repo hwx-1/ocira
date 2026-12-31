@@ -82,6 +82,40 @@ test("上传文档对扩展名、签名和编码进行验证，防止伪装文�
   assert.throws(() => attachments.saveAttachment({ name: "伪装.pdf", data: Buffer.from("hello").toString("base64") }), /有效的 PDF/);
   assert.throws(() => attachments.saveAttachment({ name: "旧演示.ppt", data: Buffer.from("hello").toString("base64") }), /DOC\/PPT/);
   assert.throws(() => attachments.saveAttachment({ name: "损坏.txt", data: encoded([0xff, 0x01]) }), /UTF-8/);
+  assert.throws(() => attachments.saveAttachment({ name: "空字节.txt", data: Buffer.from([0xff, 0xfe, 0x00, 0x00]).toString("base64") }), /UTF-8/);
+});
+
+test("兼容带参数/空 MIME/换行的 Data URL，以及 UTF-16 BOM、GBK/GB18030 与常见纯文本格式", () => {
+  const utf8 = Buffer.from("中文内容\n第二行", "utf8");
+  const withCharset = attachments.saveAttachment({
+    name: "notes.txt",
+    mimeType: "text/plain; charset=utf-8",
+    data: `data:text/plain;charset=utf-8;base64,${utf8.toString("base64").slice(0, 8)}\n${utf8.toString("base64").slice(8)}`
+  });
+  assert.equal(withCharset.kind, "document");
+  assert.equal(withCharset.mimeType, "text/plain");
+
+  const emptyMime = attachments.saveAttachment({
+    name: "refs.bib",
+    data: `data:;base64,${Buffer.from("@article{a, title={虚拟试衣}}", "utf8").toString("base64")}`
+  });
+  assert.equal(emptyMime.kind, "document");
+  assert.equal(emptyMime.name, "refs.bib");
+
+  // UTF-16LE BOM & UTF-16BE BOM
+  const utf16le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("中文 UTF-16", "utf16le")]);
+  assert.equal(attachments.saveAttachment({ name: "u16le.txt", data: utf16le.toString("base64") }).kind, "document");
+  const utf16be = Buffer.from([0xfe, 0xff, 0x4e, 0x2d, 0x65, 0x87]); // "中文" in UTF-16BE
+  assert.equal(attachments.saveAttachment({ name: "u16be.md", data: utf16be.toString("base64") }).kind, "document");
+
+  // GB18030 / GBK Chinese CSV ("你好,123")
+  const gbkCsv = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x31, 0x32, 0x33]);
+  assert.equal(attachments.saveAttachment({ name: "导出.csv", data: gbkCsv.toString("base64") }).kind, "document");
+
+  for (const name of ["data.json", "cfg.yaml", "table.tsv", "run.log", "paper.tex", "query.sql", "sub.srt"]) {
+    const saved = attachments.saveAttachment({ name, data: Buffer.from("content").toString("base64") });
+    assert.equal(saved.kind, "document");
+  }
 });
 
 test("文件成果有独立类型并以真实 Office 字节保存，不写入模型提供的路径", () => {

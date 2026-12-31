@@ -17,7 +17,7 @@ import { hasExplicitWorkspaceFileTarget } from "../orchestrator/delivery-contrac
 import { isComputerRequest } from "../orchestrator/computer-guidance.js";
 import { analyzeConstraints, type TurnConstraints } from "./constraints.js";
 import { sanitizeUserTurn } from "./sanitize.js";
-import { singleTerminalCommand } from "./terminal-request.js";
+import { singleTerminalCommand, standaloneNodeProbe } from "./terminal-request.js";
 
 export type TaskTurnIntent = "default" | "clarify" | "edit" | "resume_edit";
 export type OrchestrationStrategy = "single_loop" | "native_swarm" | "structured_dag";
@@ -195,7 +195,7 @@ export function isDirectTask(input: string, intent: TaskTurnIntent): boolean {
 /** Match the user's action, not a product name in an explanation or a quote. */
 function wantsDesktopWorkflow(text: string, intent: TaskTurnIntent, direct: boolean): boolean {
   if (!text) return false;
-  if (intent === "default" && singleTerminalCommand(text)) return false;
+  if (intent === "default" && (singleTerminalCommand(text) || standaloneNodeProbe(text))) return false;
   const combined = /(?:然后|之后|并且|并|再|[，,])\s*(?:请|帮我)?(?:调用|连接|配置|执行|排查|生成|搭建|整理|核对|对比|验证|运行|检查|导出|实现|修改)/u.test(text);
   if (combined) return true;
   if (direct) return false;

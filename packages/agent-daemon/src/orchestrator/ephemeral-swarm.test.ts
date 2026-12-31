@@ -568,3 +568,27 @@ it("rejects capabilities beyond the publisher and inherits its exact tool whitel
   expect(seen[0]).not.toContain("fs.searchCode");
   expect(seen[0]).not.toContain("pty.execCommand");
 });
+
+it("signals truncation in waitTasks and lets the publisher read full child deliverables via agent.readHandoff", async () => {
+  const fullChild = "[7] START\n" + "核验明细内容".repeat(600) + "\n[11] END";
+  const swarm = new EphemeralAgentSwarm({
+    taskId: "pub-handoff", broadcast: () => {}, resolveScopedTools: () => ({}),
+    runSubagent: async () => ({ output: "raw", deliverable: fullChild })
+  });
+  try {
+    const tools = swarm.createToolsForAgent({ agentId: "root", depth: 0, canDelegate: true, capabilityCeiling: ["read"] });
+    const call = { toolCallId: "t", messages: [] };
+    const worker = await tools["agent.create"].execute!({ name: "Verifier", role: "worker", systemPrompt: "verify", capabilities: ["read"] }, call) as { agentId: string };
+    const pub = await tools["agent.publishTask"].execute!({ title: "verify batch", instruction: "verify", assigneeAgentId: worker.agentId }, call) as { boardTaskId: string };
+    const waited = await tools["agent.waitTasks"].execute!({ taskIds: [pub.boardTaskId] }, call) as {
+      tasks: Array<{ id: string; outputTruncated?: boolean; totalOutputChars?: number; readHandoffHint?: string }>;
+    };
+    expect(waited.tasks[0]).toMatchObject({ id: pub.boardTaskId, outputTruncated: true, totalOutputChars: Array.from(fullChild).length });
+    expect(waited.tasks[0].readHandoffHint).toContain("agent_readHandoff");
+    const page = await tools["agent.readHandoff"].execute!({ dependencyId: pub.boardTaskId, offset: 0, limit: 6000 }, call) as {
+      text: string; nextOffset: number | null;
+    };
+    expect(page.text).toBe(fullChild);
+    expect(page.nextOffset).toBeNull();
+  } finally { swarm.destroyAll(); }
+});

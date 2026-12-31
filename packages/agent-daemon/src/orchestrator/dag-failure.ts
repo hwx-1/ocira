@@ -4,6 +4,14 @@ import type { RuntimeDagNode } from "./workflow/contracts.js";
 import { describeNodeOutputProblem, type NodeOutputProblem } from "./output-guards.js";
 import { operationProblems } from "./operation-evidence.js";
 
+/** The node, diagnostic and final answer have already been published. The
+ * scheduler must persist failure, without reporting an engine crash too. */
+export class ReportedNodeFailure extends Error {
+  constructor(message: string, readonly failure: DagFailure) {
+    super(message);
+  }
+}
+
 const publicFailures = new Set([
   ...Object.values(operationProblems),
   "上轮操作结果不明，尚未核实，未重复执行",
@@ -24,7 +32,10 @@ export function summarizeDagError(err: unknown): string {
   }
   if (/InvalidToolArgumentsError|invalid tool arguments/i.test(text)) return "模型提供的工具参数无效";
   if (/Corrupted thought signature|拒绝了工具调用的思考签名/i.test(text)) return "模型网关拒绝了工具调用的思考签名";
-  if (/没有观察到通过|验证未通过/.test(text)) return "未取得通过验证的凭据";
+  if (/没有观察到通过|验证未通过/.test(text)) return "没有可确认的检查结果，请核对检查命令和执行环境";
+  if (/缺少独立的验证结果标记/.test(text)) return "已有执行记录，尚未确认是否满足全部验收条件";
+  if (/写入后的验证命令/.test(text)) return "文件已更新，仍需针对最新内容重新检查";
+  if (/未取得范围内的成功写入回执/.test(text)) return "未在约定路径完成写入，请核对目标文件和权限";
   if (/\b(?:401|403)\b|unauthorized|forbidden/i.test(text)) return "请求未获授权，请检查模型凭据或权限";
   if (/429|rate.?limit|quota/i.test(text)) return "模型服务限流或配额不足";
   if (/timeout|timed out|超时/i.test(text)) return "请求超时";

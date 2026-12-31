@@ -6,7 +6,7 @@ import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import { assessNodeOutput, describeNodeOutputProblem } from "../output-guards.js";
 import { assessVerification, extractVerificationMarker, type ToolLedgerEntry } from "../dependency-handoff.js";
 import { describeTerminalIssue, latestTerminals, operationProblems, requestedCommandSettled, sessionVersionResult } from "../operation-evidence.js";
-import { singleTerminalCommand } from "../../intent/terminal-request.js";
+import { sessionProbeStep, singleTerminalCommand } from "../../intent/terminal-request.js";
 import { buildNodeContext } from "./node-context.js";
 import { executeAgentLoop } from "../agent/execution.js";
 import type { DagEngineHooks, RuntimeDagNode, WorkflowHost } from "./contracts.js";
@@ -18,7 +18,9 @@ import type { PreparedWorkflow } from "./prepare.js";
 import { resolveDependency } from "./dependencies.js";
 import { captureInterviewQuestion } from "./questions.js";
 import { prepareNodeTools } from "./node-tools.js";
-import { requestLocalSetup } from "./outcome-report.js";
+import { confirmedAuthReport, requestLocalSetup, requestWriteSetup } from "./outcome-report.js";
+import { supplementTools, verificationSupplement, type Supplement } from "./verification-recovery.js";
+import { reconcileTerminalJobs } from "./terminal-jobs.js";
 
 export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkflow,
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
@@ -45,77 +47,134 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     const executorLabel = bot ? `${bot.name} (${expert.name})` : expert.name;
     emitNodeStatus(host, taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${executorLabel}\n`);
 
+    const diagnosed = node.diagnosisReportFor && nodeMap.get(node.diagnosisReportFor);
+    if (diagnosed && diagnosed.diagnosedAuth && diagnosed.deliverable && !run.edits?.hasChanges &&
+        !diagnosed.steered && !node.steered) {
+      node.status = "completed";
+      node.output = node.deliverable = diagnosed.deliverable;
+      emitNodeStatus(host, taskId, node, "已依据检查回执汇总认证阻塞和本机处理步骤，未重复执行。\n");
+      return;
+    }
+
     const catalog = prepareNodeTools(host, run, node, expert, swarm, taskRecord, bot);
     const { canSwarmDelegate, rootHistory, controls } = catalog;
     const { contextSources, systemPrompt, promptWithContext } = buildNodeContext(host.services, {
       node, expert, contextPrefix, run, bot, catalog
     });
 
-    const structuredHistory = rootHistory
+    // A preflight pause had no execution. The restored plan contains the
+    // original request. A stale permission message is not today's tool state.
+    const structuredHistory = rootHistory && !run.resumed?.recheckWrite
       ? host.hooks.getConversationMessages?.(taskId, round, promptWithContext)
       : undefined;
     node.canWriteWorkspace = controls.canWriteWorkspace;
-    const criteria = node.verificationKind === "operation" && !run.generated && nodeMap.size === 1
-      ? run.roundRecord?.rawPrompt ?? node.instruction : node.instruction;
+    node.canEditFiles = controls.canWriteWorkspace && (controls.available("fs_writeFile") || controls.available("fs_editFile"));
+    const target = [node.title, node.instruction].join("\n");
+    // The surrounding group request can describe edits and build steps
+    // assigned to other members. Evaluate only this setup's terminal proof.
+    const environment = run.coordinatedStep && nodeMap.size === 1 && node.verificationKind === "operation" ?
+      run.roundRecord?.groupEnvironment : undefined;
+    const criteria = environment ? "核验运行环境" : node.nodeProbe ?? (node.verificationKind === "operation" && !run.generated && nodeMap.size === 1
+      ? run.roundRecord?.rawPrompt ?? node.instruction : sessionProbeStep(target) ? target : node.instruction);
     const requestedCommand = node.requestedCommand ?? (node.verificationKind === "operation" && singleTerminalCommand(criteria));
     const canPauseForSetup = run.roundRecord?.autoWorkflow && !run.coordinatedStep &&
       !taskRecord?.groupId && !taskRecord?.botId && !taskRecord?.workerId && !taskRecord?.parentTaskId &&
       !taskRecord?.untrustedEvent && !host.hooks.getRunContract?.(taskId) && !run.turn.analysis.constraints.questionOnly &&
       !run.turn.analysis.constraints.diagnosisOnly && controls.available("user_ask");
+    if (canPauseForSetup && run.explicitEdit && run.evidenceBefore && !run.turn.policy.limits.noWrite &&
+        nodeMap.size === 1 && !node.isVerificationStep && !node.clarification && !node.inspectOnly &&
+        !node.canWriteWorkspace && !run.hasDeclarations) {
+      const access = host.hooks.fileAccess?.(taskId, abortSignal);
+      if (access === "read-only" || access === "blocked") {
+        throwIfAborted(abortSignal);
+        requestWriteSetup(node);
+        node.status = "completed";
+        node.output = node.deliverable = node.askedQuestionsText;
+        emitNodeStatus(host, taskId, node, "等待核对文件写入权限，尚未产生改动。\n");
+        return;
+      }
+    }
     const execute: NonNullable<DagEngineHooks["runAgentLoop"]> = host.hooks.runAgentLoop ?? (input => executeAgentLoop(input, host.services.models));
     // All attempts share the original ceiling, including plugin hooks and verification retries.
-    const runAttempt = (prompt: string, history?: typeof structuredHistory) => execute({
-      taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt,
-      beforeStep: control && (kind => control.boundary(abortSignal, kind === "tool" ? undefined : node.id)),
-      advisoryReasoningEffort: run.turn.analysis?.recommendedEffort,
-      get allowWrite() { return controls.cliWritable(); },
-      readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
-      systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: controls.getStepTools(),
-      checkPrerequisite: canPauseForSetup && node.verificationKind === "operation"
-        ? () => requestLocalSetup(node) : undefined,
-      shouldSummarizeReceipt: node.verificationKind === "operation" ? () => !node.steered && !run.edits?.hasChanges &&
-        (requestedCommand ? requestedCommandSettled(node.toolLedger ?? [], requestedCommand)
-          : sessionVersionResult(node.toolLedger ?? [], criteria) !== undefined) : undefined,
-      getStepTools: controls.getStepTools,
-      onSteering(updates) {
-        node.steered = true;
-        if (run.edits) run.turn.policy.restrict(updates);
-        controls.onSteering(updates);
-      },
-      revision: run.edits && {
-        pending: () => run.edits?.current(node)?.state === "queued",
-        take() {
-          const instruction = run.edits?.take(node);
-          if (instruction) controls.onSteering([instruction]);
-          return instruction;
-        }
-      },
-      expectation: {
-        workspaceWrite: controls.canWriteWorkspace && (run.turn.intent === "edit" || run.turn.intent === "resume_edit")
-          && !node.isVerificationStep && !node.clarification,
-        documentOutput: controls.available("create_document") && !node.clarification,
-        verification: node.isVerificationStep
-      },
-      fallback: {
-        userRequest: run.retrieval.query,
-        capabilities: () => ({
-          canUseComputer: controls.available("computer_apps"),
-          canCreateDocument: controls.available("create_document"),
-          canWriteWorkspace: controls.canWriteWorkspace && (controls.available("fs_writeFile") || controls.available("fs_editFile")),
-          canAskUser: controls.available("user_ask")
-        }),
-        promoteGroup: (group) => controls.promoteGroup(group)
-      },
-      broadcast: host.hooks.broadcast,
-      consumeSteeringMessages: host.hooks.consumeSteeringMessages,
-      consumePeerReplies: host.hooks.consumePeerReplies,
-      progress: (chunk, retry) => emitNodeStatus(host, taskId, node, chunk, retry)
-    });
-    const attemptResult = await runAttempt(promptWithContext, structuredHistory);
+    const runAttempt = (prompt: string, history?: typeof structuredHistory, supplement?: Supplement) => {
+      const getStepTools = supplement ? supplementTools(controls.getHostTools, supplement.kind, criteria) : controls.getStepTools;
+      return execute({
+        taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt,
+        beforeStep: control && (kind => control.boundary(abortSignal, kind === "tool" ? undefined : node.id)),
+        advisoryReasoningEffort: run.turn.analysis?.recommendedEffort,
+        get allowWrite() { return !supplement && !node.deliveryOnly && controls.cliWritable(); },
+        readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
+        systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: getStepTools(),
+        checkPrerequisite: canPauseForSetup && !node.diagnoseAuth && node.verificationKind === "operation"
+          ? () => requestLocalSetup(node) : undefined,
+        shouldSummarizeReceipt: node.verificationKind === "operation" ? () => !node.steered && !run.edits?.hasChanges &&
+          (requestedCommand ? requestedCommandSettled(node.toolLedger ?? [], requestedCommand)
+            : sessionVersionResult(node.toolLedger ?? [], criteria) !== undefined) : undefined,
+        getStepTools,
+        onRecovery: category => { (node.recoveryActions ??= []).push(category); },
+        onSteering(updates) {
+          node.steered = true;
+          if (run.edits) run.turn.policy.restrict(updates);
+          controls.onSteering(updates);
+        },
+        revision: run.edits && {
+          pending: () => run.edits?.current(node)?.state === "queued",
+          take() {
+            const instruction = run.edits?.take(node);
+            if (instruction) controls.onSteering([instruction]);
+            return instruction;
+          }
+        },
+        expectation: {
+          workspaceWrite: controls.canWriteWorkspace && (run.explicitEdit || run.turn.intent === "edit" || run.turn.intent === "resume_edit")
+            && !node.isVerificationStep && !node.clarification,
+          documentOutput: controls.available("create_document") && !node.clarification,
+          verification: node.isVerificationStep
+        },
+        fallback: supplement ? undefined : {
+          userRequest: run.retrieval.query,
+          capabilities: () => ({
+            canUseComputer: controls.available("computer_apps"),
+            canCreateDocument: controls.available("create_document"),
+            canWriteWorkspace: controls.canWriteWorkspace && (controls.available("fs_writeFile") || controls.available("fs_editFile")),
+            canAskUser: controls.available("user_ask")
+          }),
+          promoteGroup: (group) => controls.promoteGroup(group)
+        },
+        broadcast: host.hooks.broadcast,
+        consumeSteeringMessages: host.hooks.consumeSteeringMessages,
+        consumePeerReplies: host.hooks.consumePeerReplies,
+        progress: (chunk, retry) => emitNodeStatus(host, taskId, node, chunk, retry)
+      });
+    };
+    const reconcile = async () => {
+      if (!node.isVerificationStep || node.requestedUserInput || !host.hooks.inspectTerminalJob) return;
+      const count = await reconcileTerminalJobs(taskId, node.toolLedger ?? [], host.hooks.inspectTerminalJob, abortSignal, 15_000);
+      if (count) {
+        (node.recoveryActions ??= []).push("background");
+        emitNodeStatus(host, taskId, node, "已核对 " + count + " 个后台任务的最终退出状态。\n");
+      }
+    };
+    const availability = (run.resumed?.recheckWrite || node.deliveryOnly) && node.canEditFiles
+      ? "\n\n【当前工具状态】本轮已核对文件工具可用。先读取目标内容，再通过 " +
+        (controls.available("fs_editFile") ? "fs_editFile（filePath、oldText、newText）" : "fs_writeFile") +
+        " 发起实际修改，由宿主按当前策略审批。历史中的权限信息和结果不能代替本轮回执。" : "";
+    const attemptResult = await runAttempt(promptWithContext + availability, structuredHistory);
+    await reconcile();
     let { fullOutput, finalText, continuedBody, finishReason } = attemptResult;
     node.executionStop = attemptResult.executionStop;
     node.executionTelemetry = attemptResult.executionTelemetry;
     throwIfAborted(abortSignal);
+    const deliverDiagnosis = () => {
+      const diagnosis = !run.edits?.hasChanges && confirmedAuthReport(node);
+      if (!diagnosis) return false;
+      node.diagnosedAuth = true;
+      node.status = "completed";
+      node.output = node.deliverable = diagnosis;
+      emitNodeStatus(host, taskId, node, "已核实认证阻塞，仅交付诊断，操作未成功。\n");
+      return true;
+    };
+    if (deliverDiagnosis()) return;
 
     // A generated summary is not proof that an implementation or verification happened.
     const assessment = assessNodeOutput(finalText, { finishReason: finishReason ?? "interrupted" });
@@ -164,32 +223,21 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           if (entry.evidence === "validation-command") upstreamChecks.push(entry);
         }
       }
-      const verification = { upstreamChecks, kind: node.verificationKind ?? "code" as const, requestedCommand: node.requestedCommand };
+      const verification = { upstreamChecks, kind: node.verificationKind ?? "code" as const,
+        requestedCommand: node.requestedCommand ?? environment?.command };
       let verdict = assessVerification(finalText, criteria, node.toolLedger ?? [], verification);
-      // A model may answer from the previous round without calling any tool.
-      // Prompt once only when the host can prove no dispatch took place. Keep
-      // the same gated tool instance and never replay an observed operation.
-      const missingInvocation = node.verificationKind === "operation" && !!node.requestedCommand &&
-        !verdict.passed && verdict.reason === operationProblems.unknown && node.toolLedger.length === 0 &&
-        !node.inspectOnly && !node.steered && !run.edits?.hasChanges && !node.executionStop &&
-        !node.mayHaveSideEffects && !node.pendingEffects?.size;
-      const canRetryVerification =
-        (missingInvocation || node.verificationKind !== "operation" && marker !== "VERIFY_FAILED") &&
-        !verdict.passed &&
-        !verdict.recoverableFailure &&
-        node.toolEventsObservable === true &&
-        controls.available("pty_execCommand") &&
-        !(node.toolLedger ?? []).some((entry) => entry.workspaceWritePathDenied || entry.status === "rejected" || entry.executionBlocked);
-      if (canRetryVerification) {
-        const retryHint = missingInvocation
-          ? "本轮还没有发起指定命令。历史记录不能证明本轮结果。请在当前权限内通过 pty_execCommand 单独核验本步指定的命令，按需请求审批，不得重做已完成的步骤或读取凭据。若无法执行，请说明原因。"
-          : verdict.reason === "缺少独立的验证结果标记"
-          ? "验证命令回执已记录，但回复缺少独立的验证标记。请简短总结并在最后单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
-          : "尚未取得可核验的检查回执。用 pty_execCommand 单独执行相关测试或类型检查，如 cd 目录 && node --import tsx --test 测试文件。保留原始退出码，不追加 echo、管道或 || true。不要重复提交、推送或其他写入操作。结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。";
-        emitNodeStatus(host, taskId, node, `\n↪ [补充验证] ${verdict.reason}，正在本节点内补齐真实检查…\n`);
-        const previous = missingInvocation ? "" : `\n\n【上一次回复摘录】\n${finalText.slice(-2000)}`;
-        const retryResult = await runAttempt(`${promptWithContext}${previous}\n\n【补充验证要求】${retryHint}`);
+      const supplement = verificationSupplement(node, criteria, verdict, marker, controls.available, !!run.edits?.hasChanges);
+      if (supplement) {
+        (node.recoveryActions ??= []).push("verification");
+        emitNodeStatus(host, taskId, node, supplement.kind === "report"
+          ? "正在根据已有回执核对结论，不重复执行命令。\n" : "正在补齐本步所需的检查。\n");
+        const previous = supplement.kind !== "report" ? "" :
+          "\n\n【上一份结论，仅供核对】" + JSON.stringify(finalText.slice(-2000));
+        const retryResult = await runAttempt(promptWithContext + previous + "\n\n【补充验证要求】" + supplement.hint +
+          "末行单独写 [VERIFY_PASSED] 或 [VERIFY_FAILED]。", undefined, supplement);
+        await reconcile();
         throwIfAborted(abortSignal);
+        if (deliverDiagnosis()) return;
         const retryAssessment = assessNodeOutput(retryResult.finalText, { finishReason: retryResult.finishReason ?? "interrupted" });
         if (retryAssessment.ok) {
           fullOutput = fullOutput ? `${fullOutput}\n\n${retryResult.fullOutput}` : retryResult.fullOutput;
@@ -198,6 +246,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           finishReason = retryResult.finishReason;
           node.executionStop = retryResult.executionStop ?? node.executionStop;
           node.executionTelemetry = retryResult.executionTelemetry ?? node.executionTelemetry;
+          if (canPauseForSetup && node.verificationKind === "operation") requestLocalSetup(node);
           verdict = assessVerification(finalText, criteria, node.toolLedger ?? [], verification);
         }
       }

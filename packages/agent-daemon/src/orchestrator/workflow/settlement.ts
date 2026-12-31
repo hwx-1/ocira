@@ -3,7 +3,7 @@ import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
 import { DEFAULT_GENERAL_EXPERT_ID, type TaskCheckReceipt, type TaskInput } from "@myagent/protocol-sdk";
 import { assessOutcome, describeCheckReason, isRecoverableCheckInLoop } from "../assess-outcome.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
-import { nodeFailure, unresolvedNodes } from "../dag-failure.js";
+import { nodeFailure, ReportedNodeFailure, unresolvedNodes } from "../dag-failure.js";
 import { composeFinalAnswer } from "../final-answer.js";
 import { resolveTurnFollowUp } from "../turn-follow-up.js";
 import type { ExecutionStopSummary, ExecutionTelemetry } from "../agent/governor.js";
@@ -71,6 +71,7 @@ function buildCheckRecoveryNode(
   const prior = nodes.map(node => node.deliverable?.trim() || node.output?.trim() || "").filter(Boolean).join("\n\n").slice(-6000);
   return {
     id: run.nid("check_reverify"),
+    recoveryActions: ["check"],
     title: "闭环复核检查结果",
     expertId: run.forcedExpertId ?? nodes.at(-1)?.expertId ?? DEFAULT_GENERAL_EXPERT_ID,
     ...(run.hasDeclarations ? { writePaths: [] } : {}),
@@ -148,6 +149,7 @@ async function resolveOutcome(host: WorkflowHost, run: PreparedWorkflow,
       return { status: "completed" };
     }
     const retry = decision.node;
+    retry.recoveryActions = ["delivery"];
     retried = true;
     nodeMap.set(retry.id, retry);
     emitNodeStatus(host, taskId, retry, "\n↪ [继续执行] 本轮尚未产生实际改动，将在原权限范围内再尝试一次。\n");
@@ -215,7 +217,7 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   const interactiveTask = !run.coordinatedStep && !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId;
   const workflow = interactiveTask && outcome.status !== "completed" && run.roundRecord?.autoWorkflow &&
     !taskRecord?.requirePlanApproval && !run.edits?.hasChanges && !run.resumed?.reportOnly &&
-    (run.generated || nodes.some(n => n.verificationKind === "operation"))
+    (run.generated || nodes.some(n => n.verificationKind === "operation" || n.waitingForSetup))
     ? workflowSnapshot(nodes, run.resumed?.previousRound) : undefined;
   const followUp = interactiveTask
     ? resolveTurnFollowUp({
@@ -230,8 +232,11 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
     : undefined;
   throwIfAborted(abortSignal);
   const { executionStop, executionTelemetry } = aggregateTelemetry(nodes);
+  const actions = nodes.flatMap(n => [...(n.recoveryActions ?? []), ...(n.recoveryStage === "repair" ? ["check" as const] : [])]);
+  const setup = nodes.find(n => n.waitingForSetup)?.setupIssue ?? (nodes.some(n => n.diagnosedAuth) ? "authorization" : undefined);
   host.hooks.onTurnCompleted?.({
     taskId, signal: abortSignal, round, status: outcome.status, assistantOutput, followUp, sourceNodeId: answer.sourceNodeId,
+    ...(actions.length || setup ? { interventions: { actions, ...(setup && { issue: setup }) } } : {}),
     ...(outcome.status === "failed" && interactiveTask && { failureReport: assistantOutput }),
     ...(workflow && { workflow }),
     input: outcome.status === "waiting_input" ? outcome.input : undefined,
@@ -256,6 +261,11 @@ export async function settleWorkflow(host: WorkflowHost, run: PreparedWorkflow,
   if (!host.hooks.deferFinalAnswer) {
     emitFinalAnswer(host, taskId, round, outcome.status, assistantOutput, answer.sourceNodeId, delegationAttemptId, followUp);
   }
-  if (outcome.status === "failed") throw outcome.error;
+  if (outcome.status === "failed") {
+    if (outcome.origin && !outcome.origin.connectionError) {
+      throw new ReportedNodeFailure(outcome.error.message, nodeFailure(outcome.origin));
+    }
+    throw outcome.error;
+  }
   if (outcome.status === "waiting_input") return outcome.status;
 }

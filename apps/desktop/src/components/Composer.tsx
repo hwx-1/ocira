@@ -29,7 +29,7 @@ import { MenuItem, Picker } from "./Picker";
 import { ExecutionPermissions } from "./ExecutionPermissions";
 import { ContextUsageEntry } from "./ContextUsageEntry";
 
-import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
+import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, extractClipboardUploadFiles, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentDraftChip } from "./thread/DocumentCards";
 
 export type PendingAttachment = ComposerAttachment;
@@ -410,7 +410,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    const files = Array.from(e.clipboardData?.files ?? []);
+    const files = extractClipboardUploadFiles(e.clipboardData);
     if (files.length > 0) {
       e.preventDefault();
       pickAttachments(files);

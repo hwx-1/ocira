@@ -46,6 +46,13 @@ describe("group-image-queue", () => {
       files: [imgA, makeFile("note.txt", "text/plain", 100), imgB]
     };
     expect(extractClipboardImageFiles(fallbackClipboard).map((f) => f.name)).toEqual(["a.webp", "b.jpg"]);
+
+    const richTextClipboard = {
+      items: [{ kind: "file", type: "image/png", getAsFile: () => makeFile("image.png", "image/png", 512) }],
+      files: [makeFile("image.png", "image/png", 512)],
+      getData: (type: string) => (type === "text/plain" ? "这是一段从 Word 复制的正文" : "")
+    };
+    expect(extractClipboardImageFiles(richTextClipboard)).toEqual([]);
   });
 
   it("validates image mime types, empty files, and 8 MiB size limit", () => {

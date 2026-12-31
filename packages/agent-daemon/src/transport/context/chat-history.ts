@@ -2,7 +2,8 @@ import fs from "node:fs";
 import type { CoreMessage } from "ai";
 import type { ChatMessageView } from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
-import { buildAttachmentContext } from "../../documents/document-tools.js";
+import { isImageAttachment } from "../../system/attachments.js";
+import { buildAttachmentContext, type AttachmentContextOptions } from "../../documents/document-tools.js";
 /** 从对话消息 content（字符串或多模态 parts）提取纯文本 */
 export function chatTextOf(content: unknown): string {
   if (typeof content === "string") return content;
@@ -32,14 +33,16 @@ export function chatTaskView(taskId: string, waiting?: Set<string>): NonNullable
 /** Keep the database history intact. Only the latest user message receives document excerpts. */
 export async function buildChatMessages(
   history: ReturnType<typeof daemonDb.getChatMessages>,
-  remote: boolean
+  remote: boolean,
+  options?: Pick<AttachmentContextOptions, "contextWindow" | "readToolName">
 ) {
   const recentAttachmentIds = [...new Set(history.slice(-12).flatMap((m) => m.attachmentIds ?? []))].slice(-4);
   const currentRows = (remote ? [] : recentAttachmentIds).flatMap((id) => {
     const row = daemonDb.getAttachment(id);
     return row && fs.existsSync(row.filePath) ? [row] : [];
   });
-  const documentContext = await buildAttachmentContext(currentRows);
+  const documentRows = currentRows.filter((row) => !isImageAttachment(row));
+  const documentContext = await buildAttachmentContext(documentRows, options);
   let lastUserIndex = history.length - 1;
   while (lastUserIndex >= 0 && history[lastUserIndex].role !== "user") lastUserIndex--;
   const messages: CoreMessage[] = history.map((m, index) => {
@@ -61,5 +64,5 @@ export async function buildChatMessages(
     return { role: m.role, content: text };
   });
   const hasImages = history.some((m) => m.images && m.images.length > 0);
-  return { messages, hasImages };
+  return { messages, hasImages, documentRows };
 }

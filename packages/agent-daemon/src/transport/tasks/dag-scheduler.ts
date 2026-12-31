@@ -22,7 +22,7 @@ import { registerWorkflow } from "./task-workflow.js";
 
 export class DagScheduler {
   constructor(
-    private readonly host: Pick<TaskHost, "broadcast" | "openMcpOAuth" | "closeMcpOAuth">,
+    private readonly host: Pick<TaskHost, "broadcast" | "openMcpOAuth" | "closeMcpOAuth" | "jobManager">,
     private readonly tasks: Pick<TaskRuntime, "approvals" | "context" | "preparation" | "queue" | "state" | "tools">
   ) {}
 
@@ -90,6 +90,18 @@ export class DagScheduler {
         const task = daemonDb.getTask(taskId);
         if (task?.workerId) return executionContract(task);
       },
+      inspectTerminalJob: (taskId, id, signal) => {
+        const active = this.tasks.state.activeTasks.get(taskId);
+        if (!active || active.controller.signal !== signal || signal?.aborted) return;
+        const row = daemonDb.getJob(id);
+        if (row?.taskId !== taskId) return;
+        if (row.status === "running" || row.status === "terminating") return row;
+        try {
+          const result = this.host.jobManager.status(taskId, id);
+          if ("logTail" in result) return result;
+        } catch { /* A missing log cannot erase a recorded exit code. */ }
+        return row;
+      },
       verifyWorkspaceChecks: async (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || !active.checks?.size || active.checksForMemoryOnly) return;
@@ -101,7 +113,7 @@ export class DagScheduler {
       },
       fileAccess: (id, signal) => this.tasks.approvals.fileAccess(daemonDb.getTask(id), signal),
       deferFinalAnswer: true,
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, failureReport, workflow, followUp, sourceNodeId, toolSummary, input, signal, executionStop, executionTelemetry }) => {
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, failureReport, interventions, workflow, followUp, sourceNodeId, toolSummary, input, signal, executionStop, executionTelemetry }) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || signal?.aborted) return;
         active.reported = status;
@@ -111,9 +123,10 @@ export class DagScheduler {
         active.executionStop = executionStop;
         active.executionTelemetry = executionTelemetry;
         if (status === "waiting_input" && input?.round === round) active.input = input;
-        if (assistantOutput.trim() || toolSummary?.trim() || followUp) {
+        if (assistantOutput.trim() || toolSummary?.trim() || followUp || interventions) {
           active.transcript = {
             content: assistantOutput.trim(),
+            ...(interventions && { interventions }),
             ...(status === "failed" && failureReport && { failureReport }),
             ...(followUp && (status === "completed" || status === "failed") ? { followUp, followUpStatus: status } : {}),
             sourceNodeId,

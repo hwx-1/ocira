@@ -100,6 +100,7 @@ function defaultClipboardImageName(mimeType: string, index: number): string {
 export interface ClipboardDataLike {
   items?: ArrayLike<{ kind?: string; type?: string; getAsFile?: () => File | null }> | null;
   files?: ArrayLike<File> | null;
+  getData?: (format: string) => string;
 }
 
 /**
@@ -130,6 +131,21 @@ export function extractClipboardImageFiles(clipboardData: ClipboardDataLike | nu
       const type = String(file.type || "").toLowerCase();
       if (type.startsWith("image/") || resolveGroupImageMime(file) !== null) {
         rawFiles.push(file);
+      }
+    }
+  }
+
+  if (rawFiles.length > 0) {
+    const plain = clipboardData.getData?.("text/plain")?.trim() ?? "";
+    if (plain) {
+      const fileNames = new Set(rawFiles.flatMap((file) => {
+        const trimmed = file.name.trim().toLowerCase();
+        const stem = trimmed.replace(/\.[^.]+$/, "");
+        return stem && stem !== trimmed ? [trimmed, stem] : [trimmed];
+      }));
+      const lines = plain.split(/\r?\n/).map((line) => line.trim().toLowerCase()).filter(Boolean);
+      if (lines.length > 0 && !lines.every((line) => fileNames.has(line))) {
+        return [];
       }
     }
   }

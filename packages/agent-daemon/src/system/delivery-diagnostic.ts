@@ -78,14 +78,17 @@ export function collectAttemptExecutionFacts(
   attemptId: string
 ): AttemptExecutionFacts {
   try {
-    const toolsRow = sqlite.prepare("SELECT COUNT(*) AS cnt FROM tool_calls WHERE task_id = ?")
-      .get(taskId) as { cnt?: number } | undefined;
+    // Legacy unbound observations can only be attributed to a single attempt.
+    // Never import an earlier round's denials or tool count into a new failure.
+    const only = !sqlite.prepare("SELECT 1 FROM task_attempts WHERE task_id=? AND id<>? LIMIT 1").get(taskId, attemptId);
+    const toolsRow = sqlite.prepare("SELECT COUNT(*) AS cnt FROM tool_calls WHERE task_id=? AND (attempt_id=? OR (? AND attempt_id IS NULL))")
+      .get(taskId, attemptId, Number(only)) as { cnt?: number } | undefined;
     const writesRow = sqlite.prepare("SELECT COUNT(*) AS cnt FROM task_file_operations WHERE attempt_id = ? AND state = 'applied'")
       .get(attemptId) as { cnt?: number } | undefined;
     const rejectedRow = sqlite.prepare(
       `SELECT COUNT(*) AS cnt, MAX(resolved_by) AS resolvedBy
-       FROM approvals WHERE task_id = ? AND (attempt_id = ? OR attempt_id IS NULL) AND status = 'rejected'`
-    ).get(taskId, attemptId) as { cnt?: number; resolvedBy?: string | null } | undefined;
+       FROM approvals WHERE task_id = ? AND (attempt_id = ? OR (? AND attempt_id IS NULL)) AND status = 'rejected'`
+    ).get(taskId, attemptId, Number(only)) as { cnt?: number; resolvedBy?: string | null } | undefined;
     return {
       toolCalls: Number(toolsRow?.cnt ?? 0),
       fileWritesApplied: Number(writesRow?.cnt ?? 0),

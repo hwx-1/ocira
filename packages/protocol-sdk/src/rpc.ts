@@ -1968,6 +1968,7 @@ export interface GroupMessageMeta {
   /** 查询当时的任务板快照。展示名、标题和状态无需从回复正文反推。 */
   planProgress?: {
     summary: string;
+    detail?: string;
     steps: Array<{ id: string; botId?: string; botName: string; title: string; status: GroupBoardTaskStatus }>;
   };
   reviewVerdict?: GroupReviewVerdict;

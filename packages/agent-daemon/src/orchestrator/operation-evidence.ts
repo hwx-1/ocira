@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ToolLedgerEntry } from "./dependency-handoff.js";
-import { singleTerminalCommand } from "../intent/terminal-request.js";
+import { FRESH_SESSION, singleTerminalCommand } from "../intent/terminal-request.js";
 
 /** Command execution is separate from code acceptance. Never store argv, the
  * environment, URLs, or raw stdout in the handoff, summary or checkpoint. */
@@ -16,9 +16,16 @@ export interface TerminalObservation {
   commands: string[];
   versions: string[];
   versionProbe?: boolean;
+  nodeVersionProbe?: "interactive" | "login";
 }
 
 const digest = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
+// Host-only join key. Do not add job IDs, argv or log text to serialized handoffs.
+const jobs = new WeakMap<TerminalObservation, { id: string; commandDigest: string }>();
+export function trackedTerminalJob(observation: TerminalObservation) {
+  const job = jobs.get(observation);
+  return job && { id: job.id, matches: (command: string) => digest(command) === job.commandDigest };
+}
 export const commandKey = (value: string) => digest(value.replace(/\s+/gu, " "));
 const versions = (text: string) => [...new Set(Array.from(text.matchAll(/\bv?(\d{1,4}\.\d{1,4}\.\d{1,5})\b/gu),
   match => digest(match[1])))].slice(0, 12);
@@ -57,10 +64,11 @@ function observedCommands(command: string, outputVersions: string[]) {
 
 export function observeTerminal(command: string, status: ToolLedgerEntry["status"], exitCode: number | undefined,
     result: Record<string, unknown> | undefined, trackedJobId?: string): TerminalObservation {
-  const output = typeof result?.output === "string" ? result.output.slice(-16_384) : "";
+  const raw = result?.output ?? (trackedJobId ? result?.logTail ?? result?.content : undefined);
+  const output = typeof raw === "string" ? raw.slice(-16_384) : "";
   // Paths and aliases can mention the requested version even if the runtime
   // above them reported a different one or did not start at all.
-  const versionLine = output.split(/\r?\n/u).find(line =>
+  const versionLine = output.replace(/\x1b\[[0-9;]*m/gu, "").split(/\r?\n/u).find(line =>
     /^\s*(?:[a-z][\w.-]*[ :]+){0,5}v?\d{1,4}\.\d{1,4}\.\d{1,5}\b/iu.test(line));
   const seen = versionLine ? versions(versionLine).slice(0, 1) : [];
   const commands = status === "ok" && exitCode === 0 ? observedCommands(command, seen) : [];
@@ -76,12 +84,15 @@ export function observeTerminal(command: string, status: ToolLedgerEntry["status
     exitCode === -1 || status === "error" && exitCode === undefined ? "interrupted" : undefined;
   const job = trackedJobId ?? (status === "pending" && typeof result?.jobId === "string" ? result.jobId : undefined);
   const versionProbe = /(?:^|\s)(?:-v|--?version|version|current)(?=$|\s|['";])/iu.test(command);
-  return { key: digest(job ? "job\0" + job : command), exitCode, commands, versions: seen,
+  const nodeVersionProbe = nodeVersionQuery(command);
+  const observation: TerminalObservation = { key: digest(job ? "job\0" + job : command), exitCode, commands, versions: seen,
     ...(attempted.length === 1 && { attempted: attempted[0] }),
     ...(issue === "unavailable" && result?.shellRetry === true && { shellRetry: true }),
-    ...(versionProbe && { versionProbe: true }), ...(issue && { issue }),
+    ...(versionProbe && { versionProbe: true }), ...(nodeVersionProbe && { nodeVersionProbe }), ...(issue && { issue }),
     ...(issue === "authorization" && code && { httpStatus: code === "401" ? 401 : 403 }),
     ...(issue === "authorization" && missingAuthorization && { missingAuthorization: true }) };
+  if (job) jobs.set(observation, { id: job, commandDigest: digest(command) });
+  return observation;
 }
 
 export function authenticationDetail(observation: TerminalObservation) {
@@ -156,17 +167,35 @@ export function repeatsOperation(proposal: string, completed: ReadonlySet<string
   });
 }
 
-const SESSION = /(?:新会话|新终端|新\s*shell|(?:fresh|new)\s+(?:session|terminal|shell))/iu;
-
 export function sessionVersionTarget(instruction: string) {
-  if (!SESSION.test(instruction) || /(?:以及|同时|然后|并(?:检查|验证|确认|运行|执行)|\band\b)/iu.test(instruction)) return;
+  if (!FRESH_SESSION.test(instruction) || /(?:以及|同时|然后|并(?:检查|验证|确认|运行|执行)|\band\b)/iu.test(instruction)) return;
   const required = versions(instruction);
   if (required.length === 1) return required[0];
 }
 
+function nodeVersionQuery(proposal: string) {
+  const command = proposal.trim();
+  const nested = wrapper.exec(command);
+  const body = (nested?.[2] ?? command).trim();
+  if (!/^node[ \t]+(?:-v|--version)$/u.test(body)) return;
+  return nested && /\s-[a-z]*i[a-z]*\s/u.test(command) ? "interactive" as const : "login" as const;
+}
+
+export function nodeSessionMode(instruction: string) {
+  if (!FRESH_SESSION.test(instruction) || !/\bnode(?:\.js)?\b|\bnvm\s+alias\s+default\b/iu.test(instruction)) return;
+  if (/非交互|non[- ]?interactive/iu.test(instruction)) return "login";
+  if (/交互|新(?:的|开)?终端|\binteractive\b|\b(?:new|fresh) terminal\b/iu.test(instruction)) return "interactive";
+  return "either";
+}
+
 /** The dedicated fresh-session check must observe the default environment.
  * Inline PATH overrides and extra shell commands would invalidate that check. */
-export function independentVersionQuery(proposal: string) {
+export function independentVersionQuery(proposal: string, instruction = "") {
+  const expected = nodeSessionMode(instruction);
+  if (expected) {
+    const actual = nodeVersionQuery(proposal);
+    return !!actual && (expected === "either" || actual === expected);
+  }
   const command = proposal.trim();
   const body = (wrapper.exec(command)?.[2] ?? command).trim();
   return !trivial.test(body) && /^[\w./+-]+[ \t]+(?:-v|--?version|version|current)$/iu.test(body);
@@ -179,7 +208,9 @@ export function sessionVersionResult(entries: readonly ToolLedgerEntry[], instru
   if (!required) return;
   const terminals = latestTerminals(entries);
   if (terminals.some(t => t.status === "pending")) return;
-  const probe = terminals.filter(t => t.terminal.versionProbe && t.terminal.commands.length).at(-1);
+  const mode = nodeSessionMode(instruction);
+  const probe = terminals.filter(t => t.terminal.versionProbe && t.terminal.commands.length &&
+    (!mode || t.terminal.nodeVersionProbe && (mode === "either" || mode === t.terminal.nodeVersionProbe))).at(-1);
   if (probe?.status !== "ok" || !probe.terminal.versions.length) return;
   return probe.terminal.versions.includes(required) ? "match" : "mismatch";
 }
@@ -212,8 +243,11 @@ export function evaluateOperation(entries: readonly ToolLedgerEntry[], instructi
   }
   if (!marker) return operationProblems.unconfirmed;
   const required = versions(instruction);
-  if (/(?:版本|\bversion\b| -v\b)/iu.test(instruction) || required.length && SESSION.test(instruction)) {
-    const probes = useful.filter(t => t.terminal.versionProbe);
+  if (/(?:版本|\bversion\b| -v\b)/iu.test(instruction) || required.length && FRESH_SESSION.test(instruction)) {
+    const mode = nodeSessionMode(instruction);
+    const probes = useful.filter(t => t.terminal.versionProbe &&
+      (!mode || t.terminal.nodeVersionProbe && (mode === "either" || mode === t.terminal.nodeVersionProbe)));
+    if (mode && !probes.at(-1)?.terminal.versions.length) return operationProblems.unknown;
     if (required.length === 1 && !probes.at(-1)?.terminal.versions.includes(required[0])) {
       return operationProblems.mismatch;
     }

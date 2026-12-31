@@ -237,12 +237,12 @@ export class TaskCommands {
       // A different client may have answered, cancelled or rewritten this same round during routing.
       if (input) this.tasks.followUps.requirePendingInput(taskId, params.inputReply);
       const followUpTurnMode = !input && params.turnMode !== undefined ? TurnCollaborationModeSchema.parse(params.turnMode) : undefined;
-      const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, prompt, task.round + 1, {
+      const { prompt: effectivePrompt, turnIntent, step } = buildFollowUpContext(task, prompt, task.round + 1, {
         botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, mode: followUpTurnMode, explicitInputReply: Boolean(input)
       });
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode,
+          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode, ...step,
           autoWorkflow: input ? stdio && !remote && previous?.autoWorkflow : autoWorkflow,
           sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
           expertId, attachmentIds, modelChoice, modelSelection,

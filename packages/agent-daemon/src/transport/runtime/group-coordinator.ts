@@ -76,7 +76,7 @@ export class GroupCoordinator {
     this.runner.control(groupId, action, threadId);
   }
 
-  recover(groupId: string) { this.runner.recover(groupId); }
+  recover(groupId: string, localDesktop = false) { this.runner.recover(groupId, localDesktop); }
   pump(groupId: string, threadId?: string) { return this.runner.pump(groupId, threadId); }
 
   async handle(turn: Turn, route: Route) {

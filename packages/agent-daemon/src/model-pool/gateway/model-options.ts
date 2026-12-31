@@ -121,6 +121,29 @@ export function supportsChatTools(pool: ModelPoolState, selection?: { endpointId
   return !model || model.capabilities.includes("tool_use");
 }
 
+/** Resolve the declared context window for a task model selection when known, without falling back to a guess. */
+export function resolveSelectionContextWindow(
+  pool: ModelPoolState,
+  selection?: { endpointId?: string; preferredModelId?: string; logicalModelId?: string }
+): number | undefined {
+  const modelId = selection?.preferredModelId ?? selection?.logicalModelId;
+  const endpoint = selection?.endpointId
+    ? pool.endpoints.find(ep => ep.endpointId === selection.endpointId)
+    : modelId && pool.endpoints.find(ep => ep.logicalModelId === modelId && ep.enabled);
+  const id = endpoint ? endpoint.logicalModelId : modelId;
+  if (!id) return undefined;
+  const logical = pool.logicalModels.get(id);
+  if (logical) {
+    if (endpoint && logical.id.startsWith("personal-")) return personalWindow(endpoint, logical);
+    if (endpoint && ["ollama", "lm-studio"].includes(endpoint.extraConfig?.localAppKind ?? "")) return undefined;
+    return Number.isSafeInteger(logical.contextWindow) && logical.contextWindow > 0 ? logical.contextWindow : undefined;
+  }
+  const providerModel = providerRegistry.taskModels().find(item => item.logicalModelId === id);
+  return providerModel && Number.isSafeInteger(providerModel.contextWindow) && (providerModel.contextWindow ?? 0) > 0
+    ? providerModel.contextWindow
+    : undefined;
+}
+
 /** 单聊和群聊共用 Bot 的选择。已接入本机应用时，默认对话也不能在故障时转到计费云。 */
 export function selectBotModel(pool: ModelPoolState, preferredModelId?: string | null, effort?: ReasoningEffort) {
   const id = preferredModelId?.trim();

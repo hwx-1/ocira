@@ -66,18 +66,26 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
     observer: {
       ...nodeReporter(input),
       onRoute: info => { node.toolEventsObservable = info.toolEventsObservable === true; },
-      onRetry: event => progress(retryStatus(event), event),
+      onRetry: event => {
+        input.onRecovery?.(event.phase === "structure" || /signature|签名/iu.test(event.reason) ? "model" : "connection");
+        progress(retryStatus(event), event);
+      },
       onCompactingChange: active => input.broadcast({
         type: "dag.node_update", taskId, nodeId: node.id, expertId: expert.id,
         status: "running", chunkKind: "status", contextCompacting: active, timestamp: Date.now()
       }),
-      repair: (attempt, limit) => progress(`\n🔧 [自动纠错 ${attempt}/${limit}] 已回传工具校验错误与参数结构，正在重试。\n`),
+      repair: (attempt, limit) => {
+        input.onRecovery?.("model");
+        progress(`\n🔧 [自动纠错 ${attempt}/${limit}] 已回传工具校验错误与参数结构，正在重试。\n`);
+      },
       governed: (decision) => progress(
         decision.action === "fallback"
           ? decision.plan.progressNotice
           : decision.action === "stop"
             ? decision.reason === "blocked-tools"
-              ? "\n🛑 [执行受阻] 终端执行多次被拒绝，正在汇总权限阻塞和已有结果。\n"
+              ? decision.message.includes("网页读取")
+                ? "\n🛑 [执行受阻] 目标站点持续触发人机验证或访问拦截，正在收敛并汇总已有结果。\n"
+                : "\n🛑 [执行受阻] 终端执行多次被拒绝，正在汇总权限阻塞和已有结果。\n"
               : decision.reason === "stalled-no-action"
               ? "\n🛑 [执行熔断] 探索步数已达上限且尚未开始写入修改，正在收敛并汇总阻塞原因...\n"
               : "\n🛑 [执行熔断] 检测到持续空转或重复调用，正在收敛并汇总当前结果...\n"
