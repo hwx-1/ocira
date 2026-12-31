@@ -246,8 +246,17 @@ export function codeTypography(prefs: DesktopPrefs, defaultSize = DEFAULT_CODE_F
   const family = parseFontFamily(themePalette(prefs).codeFontFamily);
   return {
     fontFamily: family ? `${family}, ${DEFAULT_CODE_FONT}` : DEFAULT_CODE_FONT,
-    fontSize: prefs.codeFontSize ? prefs.codeFontSize / uiZoom(prefs) : defaultSize
+    // Both default and explicit code sizes are screen pixels. The body applies zoom once.
+    fontSize: (prefs.codeFontSize ?? defaultSize) / uiZoom(prefs)
   };
+}
+
+export function monacoTypography(prefs: DesktopPrefs) {
+  const { fontFamily, fontSize: logicalSize } = codeTypography(prefs);
+  // Monaco clamps fontSize to at least 6 CSS px. At large interface zoom the
+  // smallest code sizes need the remaining scale applied to the host.
+  const fontSize = Math.max(6, logicalSize);
+  return { fontFamily, fontSize, hostZoom: logicalSize / fontSize };
 }
 
 function readableAccentText(hex: string): string {
@@ -365,7 +374,6 @@ export function applyPrefs(prefs: DesktopPrefs) {
   root.dataset.accent = palette.accent;
   root.dataset.pointerCursors = String(prefs.pointerCursors);
   root.dataset.translucentSidebar = String(palette.sidebarTranslucent);
-  root.dataset.customCodeSize = String(prefs.codeFontSize != null);
   setLanguage(resolveLanguage(prefs.language));
   const accentColor = parseHexColor(palette.accentColor);
   const uiFont = parseFontFamily(palette.uiFontFamily);
@@ -376,7 +384,7 @@ export function applyPrefs(prefs: DesktopPrefs) {
     "--ui-zoom": String(uiZoom(prefs)),
     "--font-ui": uiFont ? `${uiFont}, ${DEFAULT_UI_FONT}` : undefined,
     "--font-mono": code.fontFamily,
-    "--code-font-size": prefs.codeFontSize ? `${code.fontSize}px` : undefined,
+    "--code-font-size": `${code.fontSize}px`,
     "--bg-main": palette.background,
     "--sidebar-base": palette.sidebarBackground,
     "--text-primary": foreground,

@@ -1858,8 +1858,8 @@ button {
   cursor: default !important;
 }
 
-:root[data-custom-code-size="true"] :is(pre, code, .diff-lines, .diff-line, [data-code-text]) {
-  font-size: var(--code-font-size);
+:root[data-theme] :is(pre, code, .diff-lines, .diff-line, [data-code-text]) {
+  font-size: var(--code-font-size, 14px);
 }
 :root[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #4a4a4a; background-clip: content-box; }
 

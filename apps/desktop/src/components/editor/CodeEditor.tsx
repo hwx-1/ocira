@@ -3,7 +3,7 @@ import type * as MonacoTypes from "monaco-editor";
 import { acquireModel, languageOf, monaco, stashViewState, takeViewState, type EditorTheme } from "../../lib/monaco-setup";
 import type { EditorSelection } from "../../lib/editor-ai";
 import { usePrefs } from "../../hooks/usePrefs";
-import { codeTypography } from "../../lib/prefs";
+import { monacoTypography } from "../../lib/prefs";
 
 export interface CodeEditorHandle {
   /** 外部重载：全量替换但保留撤销栈 */
@@ -56,7 +56,7 @@ const BASE_OPTIONS: MonacoTypes.editor.IStandaloneEditorConstructionOptions = {
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(props, ref) {
   const { path, content, readOnly = false, theme, onChange, onContentChange, onSave, onCursor } = props;
   const { prefs } = usePrefs();
-  const { fontFamily, fontSize } = codeTypography(prefs);
+  const { fontFamily, fontSize, hostZoom } = monacoTypography(prefs);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MonacoTypes.editor.IStandaloneCodeEditor | null>(null);
   const activePathRef = useRef<string | null>(null);
@@ -165,5 +165,5 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     monaco.editor.setTheme(theme);
   }, [theme]);
 
-  return <div ref={hostRef} className="code-editor-host" data-language={languageOf(path)} />;
+  return <div ref={hostRef} className="code-editor-host" style={{ zoom: hostZoom }} data-language={languageOf(path)} />;
 });

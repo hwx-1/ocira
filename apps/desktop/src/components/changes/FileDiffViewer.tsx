@@ -19,7 +19,7 @@ import type { GitFileDiffResult } from "@myagent/protocol-sdk";
 import { languageOf, monaco, type EditorTheme } from "../../lib/monaco-setup";
 import { exceedsDiffBudget, type ReviewNote } from "../../lib/unified-diff";
 import { usePrefs } from "../../hooks/usePrefs";
-import { codeTypography } from "../../lib/prefs";
+import { monacoTypography } from "../../lib/prefs";
 
 interface FileDiffViewerProps {
   data: GitFileDiffResult | null;
@@ -74,7 +74,7 @@ function lineAt(data: GitFileDiffResult, side: "old" | "new", line: number): str
 /** Monaco 左右/行内 Diff + 行号/选区批注；同一文件只创建一次编辑器实例。 */
 export function FileDiffViewer(props: FileDiffViewerProps) {
   const { prefs } = usePrefs();
-  const { fontFamily, fontSize } = codeTypography(prefs);
+  const { fontFamily, fontSize, hostZoom } = monacoTypography(prefs);
   const {
     data,
     loading,
@@ -382,7 +382,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
 
       <div className="relative min-h-0 flex-1">
         {/* 始终挂载：首屏 data 尚未返回时也要让 Monaco 创建实例，否则 host 出现后不会重建 */}
-        <div ref={hostRef} className={data && !unavailable ? "absolute inset-0" : "hidden"} />
+        <div ref={hostRef} style={{ zoom: hostZoom }} className={data && !unavailable ? "absolute inset-0" : "hidden"} />
         {loading && (
           <div className="absolute top-2 right-3 z-10 flex items-center gap-1.5 oc-popover px-2.5 py-1 text-[11px] text-fg-muted">
             <Loader2 size={12} className="animate-spin" /> 正在读取差异…

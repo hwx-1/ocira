@@ -5,7 +5,7 @@ import { languageOf, monaco, type EditorTheme } from "../../lib/monaco-setup";
 import { applyUnifiedDiff, diffStat, exceedsDiffBudget, listHunks } from "../../lib/unified-diff";
 import type { FileProposal, FsReadResult } from "../../lib/workspace-types";
 import { usePrefs } from "../../hooks/usePrefs";
-import { codeTypography } from "../../lib/prefs";
+import { monacoTypography } from "../../lib/prefs";
 import { DiffAnnotator } from "../DiffAnnotator";
 import { DiffView } from "../DiffView";
 
@@ -37,7 +37,7 @@ interface LoadedState {
  */
 export function ProposalReview({ proposal, theme, compact = false, active = true, disabled, busy, onResolve, onClose }: ProposalReviewProps) {
   const { prefs } = usePrefs();
-  const { fontFamily, fontSize } = codeTypography(prefs);
+  const { fontFamily, fontSize, hostZoom } = monacoTypography(prefs);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const [state, setState] = useState<LoadedState>({ loading: true, error: null, original: "" });
@@ -272,7 +272,7 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
                 </div>
               </>
             )}
-            <div ref={hostRef} className="review-diff" style={canDiff ? undefined : { display: "none" }} />
+            <div ref={hostRef} className="review-diff" style={{ zoom: hostZoom, display: canDiff ? undefined : "none" }} />
           </>
         )}
       </div>

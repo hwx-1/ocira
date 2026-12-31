@@ -9,6 +9,7 @@ import {
   displayUiFontSize,
   ISOLATION_STORAGE_KEY,
   loadPrefs,
+  monacoTypography,
   normalizeDesktopPrefs,
   parseThemeFile,
   savePrefs,
@@ -54,7 +55,7 @@ test("preserves the configured code size under interface zoom and resets cleanly
   expect(displayUiFontSize(scaled)).toBe(18);
   expect(uiZoom(scaled)).toBeCloseTo(18 / 15);
   expect(displayCodeFontSize(scaled)).toBe(14);
-  expect(codeTypography(scaled).fontSize).toBe(14);
+  expect(codeTypography(scaled).fontSize * uiZoom(scaled)).toBeCloseTo(14);
 
   const reset = { ...scaled, ...themePreferences(DEFAULT_PREFS) };
   expect(reset.uiFontSize).toBeNull();
@@ -64,7 +65,33 @@ test("preserves the configured code size under interface zoom and resets cleanly
   expect(uiZoom(reset)).toBe(1);
 });
 
-test("applies and clears zoom and custom code size CSS properties consistently", () => {
+test("keeps code text at the displayed size under every interface zoom, including legacy presets", () => {
+  const sizes = Array.from({ length: 17 }, (_, index) => 10 + index);
+  const scales = [
+    ...sizes.map(uiFontSize => ({ ...DEFAULT_PREFS, uiFontSize })),
+    ...(["s", "m", "l"] as const).map(fontSize => ({ ...DEFAULT_PREFS, uiFontSize: null, fontSize }))
+  ];
+  for (const scale of scales) {
+    for (const codeFontSize of [null, ...sizes]) {
+      const prefs = { ...scale, codeFontSize };
+      expect(codeTypography(prefs).fontSize * uiZoom(prefs)).toBeCloseTo(displayCodeFontSize(prefs));
+      const editor = monacoTypography(prefs);
+      expect(editor.fontSize).toBeGreaterThanOrEqual(6);
+      expect(editor.fontSize * editor.hostZoom * uiZoom(prefs)).toBeCloseTo(displayCodeFontSize(prefs));
+    }
+  }
+});
+
+test("only compensates Monaco's minimum at the smallest effective code size", () => {
+  const tiny = { ...DEFAULT_PREFS, uiFontSize: 26, codeFontSize: 10 };
+  const editor = monacoTypography(tiny);
+  expect(editor.fontSize).toBe(6);
+  expect(editor.hostZoom).toBeCloseTo(25 / 26);
+  expect(monacoTypography({ ...tiny, uiFontSize: 25 }).hostZoom).toBe(1);
+  expect(monacoTypography({ ...tiny, codeFontSize: null }).hostZoom).toBe(1);
+});
+
+test("applies the effective code size for a single reset and for a full appearance reset", () => {
   const props = new Map<string, string>();
   const dataset: Record<string, string> = {};
   vi.stubGlobal("document", {
@@ -82,13 +109,15 @@ test("applies and clears zoom and custom code size CSS properties consistently",
 
   applyPrefs({ ...DEFAULT_PREFS, uiFontSize: 18, codeFontSize: 16 });
   expect(Number(props.get("--ui-zoom"))).toBeCloseTo(18 / 15);
-  expect(dataset.customCodeSize).toBe("true");
   expect(Number.parseFloat(props.get("--code-font-size") ?? "0") * (18 / 15)).toBeCloseTo(16);
+
+  applyPrefs({ ...DEFAULT_PREFS, uiFontSize: 18, codeFontSize: null });
+  expect(Number(props.get("--ui-zoom"))).toBeCloseTo(18 / 15);
+  expect(Number.parseFloat(props.get("--code-font-size") ?? "0") * (18 / 15)).toBeCloseTo(14);
 
   applyPrefs(DEFAULT_PREFS);
   expect(props.get("--ui-zoom")).toBe("1");
-  expect(dataset.customCodeSize).toBe("false");
-  expect(props.has("--code-font-size")).toBe(false);
+  expect(props.get("--code-font-size")).toBe("14px");
 });
 
 afterEach(() => vi.unstubAllGlobals());
