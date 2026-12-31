@@ -16,6 +16,26 @@ const CONVERSATIONAL_PREFIX_EN_RE =
 
 const ERROR_APPENDIX_RE = /\s*(?:[。；;]\s*)?(?:原因\s*[:：]|Error executing tool\b|AI_ToolExecutionError\b|at\s+\S+\s*\([^)]+\))[\s\S]*$/iu;
 
+/** 网址：标题不直接展示链接，避免长 URL 撑满侧栏 */
+const URL_RE = /https?:\/\/[^\s<>"'`，。；;）)】\]]+/giu;
+
+/** 标题里没有可读的字母/数字（纯符号、纯表情、纯代码围栏）时回退默认标题 */
+function hasReadableContent(text: string): boolean {
+  return /[\p{L}\p{N}]/u.test(text);
+}
+
+/** 去掉 Markdown 装饰符号（标题井号、引用、列表符、强调、链接语法），保留可读文字 */
+function cleanMarkdownNoise(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(URL_RE, " ")
+    .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]*|[-*+•][ \t]+)/gmu, "")
+    .replace(/\*\*|~~/g, "")
+    .replace(/(^|\s)__([^_\n]+)__(?=\s|$)/g, "$1$2")
+    .replace(/^[ \t]*([*_]{1,3})([^*_\n]+)\1[ \t]*$/gmu, "$2");
+}
+
 function visualUnits(text: string): number {
   let units = 0;
   for (const ch of text) {
@@ -76,21 +96,23 @@ export function simplifyTaskTitle(rawPrompt: string, maxUnits = 22): string {
   const original = rawPrompt.replace(/\r\n?/g, "\n").trim();
   if (!original) return "";
 
-  // 去掉围栏代码块，保留行内代码文本
-  let text = original
+  // 去掉围栏代码块与 Markdown 装饰，保留行内代码文本
+  const withoutCode = original
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`\n]+)`/g, "$1")
-    .replace(/^\s*(?:\/[a-z0-9_-]+|@[\w\u4e00-\u9fff-]+)\s+/iu, "");
+    .replace(/`([^`\n]+)`/g, "$1");
+  const cleanedSource = cleanMarkdownNoise(withoutCode);
+  let text = cleanedSource.replace(/^\s*(?:\/[a-z0-9_-]+|@[\w\u4e00-\u9fff-]+)\s+/iu, "");
 
   // 抽取首条有意义的非空行（跳过“任务执行失败”之类纯壳行）
   const lines = text
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !/^[-=*_]{3,}$/.test(line));
-  text = lines.find((line) => !/^(?:任务执行失败|错误详情|报错信息)[:：]?$/u.test(line)) ?? lines[0] ?? original;
+  text = lines.find((line) => !/^(?:任务执行失败|错误详情|报错信息)[:：]?$/u.test(line)) ?? lines[0] ?? "";
 
   text = text.replace(LEADING_SCAFFOLD_RE, "").replace(ERROR_APPENDIX_RE, "");
-  text = shortenPaths(text).replace(/\s+/g, " ").trim();
+  // 去掉 URL 等片段后，中文之间遗留的分隔空格一并消除（如“总结 的内容”→“总结的内容”）
+  text = shortenPaths(text).replace(/\s+/g, " ").replace(/(?<=[\p{Script=Han}，、；：]) (?=[\p{Script=Han}，、；：])/gu, "").trim();
 
   // 循环剥离口语客套前缀（最多 3 层，避免误删正文）
   for (let i = 0; i < 3; i++) {
@@ -125,11 +147,21 @@ export function simplifyTaskTitle(rawPrompt: string, maxUnits = 22): string {
   }
 
   text = text
-    .replace(/(?:一下|看看|吧|呢|吗|呀|啊)?[，,。.！!？?；;：:\s]+$/u, "")
+    .replace(/(?:一下|看看|吧|呢|呀|啊)?[，,。.！!？?；;：:\s]+$/u, "")
     .trim();
 
-  const fallback = original.split("\n").map((l) => l.trim()).find(Boolean) ?? original;
-  return truncateByVisualUnits(text || fallback, maxUnits);
+  const fallback = cleanedSource.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  const result = truncateByVisualUnits(text || fallback, maxUnits);
+  // 纯符号/纯代码/空内容无法构成可读标题，交由调用方回退到本地化默认标题
+  return hasReadableContent(result) ? result : "";
+}
+
+/** 会话/私聊标题（本地规则，零延迟、无外部依赖）：
+ * 归一化首条用户消息（去代码块、URL、Markdown 装饰、多余空白与换行）后按视觉宽度截断；
+ * 空、纯符号或纯代码输入回退调用方传入的本地化默认标题。 */
+export function deriveConversationTitle(raw: string, fallback = "新对话", maxUnits = 22): string {
+  const title = simplifyTaskTitle(raw ?? "", maxUnits);
+  return title || fallback;
 }
 
 /** 统一展示标题：优先使用已提炼/重命名的 title，历史任务无 title 时自动简化 prompt */

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WebSocket } from "ws";
-import { simplifyTaskTitle, type ChatSendInput, type ChatTurnTarget, isBotCreatedKickoff } from "@myagent/protocol-sdk";
+import { deriveConversationTitle, type ChatSendInput, type ChatTurnTarget, isBotCreatedKickoff } from "@myagent/protocol-sdk";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -90,7 +90,7 @@ export class ChatTurns {
       });
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
-      : simplifyTaskTitle(chatTextOf(firstUser?.content)) || attachmentTitle(attached) || "新对话";
+      : deriveConversationTitle(chatTextOf(firstUser?.content), attachmentTitle(attached) || "新对话");
     // Build edits from a temporary prefix. Persist both sides only after a complete answer.
     const chatId = `chat_${randomUUID()}`;
     const receipt = { chatId, sessionId, status: "accepted" };
@@ -110,7 +110,7 @@ export class ChatTurns {
       });
       if (pairingId && !existing) daemonDb.recordRemoteChatOrigin(sessionId, pairingId, sessionProject);
       if ((existing?.title === "新对话" || existing?.title === "初始化向导") && lastText && !isFirstRunKickoff) {
-        daemonDb.renameChatSession(sessionId, simplifyTaskTitle(lastText) || lastText.slice(0, 40));
+        daemonDb.renameChatSession(sessionId, deriveConversationTitle(lastText));
       }
       admission?.accept(receipt);
       return rows;

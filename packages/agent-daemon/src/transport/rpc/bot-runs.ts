@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
-import type { BotTaskCreatedResult } from "@myagent/protocol-sdk";
+import { deriveConversationTitle, type BotTaskCreatedResult } from "@myagent/protocol-sdk";
 import { daemonDb } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { isGitRepo } from "../../sandbox/git-worktree.js";
@@ -136,7 +136,7 @@ export class BotRunsRpc {
       attachmentIds
     });
     try {
-      const sessionId = this.recordBotTaskChat(bot.id, taskId, input.prompt, input.prompt.slice(0, 40), session?.id, attachmentIds, projectPath);
+      const sessionId = this.recordBotTaskChat(bot.id, taskId, input.prompt, deriveConversationTitle(input.prompt), session?.id, attachmentIds, projectPath);
       return { sessionId, taskId, workerId };
     } catch (err) {
       this.services.tasks.lifecycle.cancelBotTask(taskId);

@@ -1,3 +1,4 @@
+import { deriveConversationTitle } from "@myagent/protocol-sdk";
 import { CloudMemory } from "./memory.js";
 import { randomId } from "../auth/tokens.js";
 import type { RelayDb } from "../db/index.js";
@@ -53,11 +54,9 @@ function asRole(value: string): ChatStoredMessage["role"] {
   return value === "assistant" || value === "system" ? value : "user";
 }
 
-/** 会话标题：首条用户消息取首行前 20 字，空白会话用默认标题 */
+/** 会话标题：与桌面端同一套本地规则（去代码块/URL/Markdown 装饰后按视觉宽度收敛），空白会话用默认标题 */
 export function deriveTitle(text: string): string {
-  const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "";
-  const title = firstLine.slice(0, 20);
-  return title || "新对话";
+  return deriveConversationTitle(text);
 }
 
 export class ChatService {

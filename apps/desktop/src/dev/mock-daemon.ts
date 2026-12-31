@@ -13,6 +13,7 @@ import {
   TaskInputSchema,
   TaskInputKeySchema,
   formatTaskInputReply,
+  deriveConversationTitle,
   expandExpertCapabilities,
   ExpertSaveParamsSchema,
   DEFAULT_ENGINE_SETTINGS,
@@ -47,6 +48,7 @@ const sockets = new Set<FakeDaemonSocket>();
 interface MockTask {
   id: string;
   prompt: string;
+  title?: string | null;
   workspacePath: string;
   extraRoots?: string[];
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting_input";
@@ -1886,7 +1888,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const path = params.projectPath;
       const rows = [
         ...tasks.filter(t => !t.archivedAt && t.workspacePath === path).map(t => ({
-          kind: "task", id: t.id, title: t.prompt.slice(0, 60), updatedAt: t.updatedAt, status: t.status, groupId: null, botId: null
+          kind: "task", id: t.id, title: t.title || deriveConversationTitle(t.prompt), updatedAt: t.updatedAt, status: t.status, groupId: null, botId: null
         })),
         ...chatSessions.filter(s => !s.archivedAt && s.projectPath === path).map(s => ({
           kind: "chat", id: s.id, title: s.title, updatedAt: s.updatedAt, botId: s.botId ?? null
@@ -2547,7 +2549,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (previous?.projectPath && [requestedProject, bot?.projectPath].some(path => path && path !== previous.projectPath)) {
         throw new Error("该会话已绑定其他项目，请新建会话");
       }
-      const session = previous ?? createMockChatSession(text.trim().slice(0, 40) || "新对话", botId, bot?.projectPath ?? requestedProject);
+      const session = previous ?? createMockChatSession(deriveConversationTitle(text), botId, bot?.projectPath ?? requestedProject);
       const sessionId = session.id;
       const documents = mockAttachmentMetadata(params.attachmentIds);
       const savedUser = { id: ++chatMsgSeq, sessionId, role: "user" as const, content: text,
@@ -2693,7 +2695,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!workspace) throw new Error("请选择要执行任务的项目");
       const existing = getMockChatSession(String(params.sessionId ?? ""), bot.id);
       const { taskId } = handleRpc("task.start", { workspace, prompt, isolation: "worktree", attachmentIds: params.attachmentIds }, socket) as { taskId: string };
-      const session = existing ?? createMockChatSession(prompt.slice(0, 40), bot.id);
+      const session = existing ?? createMockChatSession(deriveConversationTitle(prompt), bot.id);
       recordMockBotTaskChat(bot.id, prompt, taskId, session);
       return { taskId, workerId: `worker_${taskId}`, sessionId: session.id };
     }
