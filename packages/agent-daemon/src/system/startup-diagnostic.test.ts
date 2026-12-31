@@ -1,15 +1,18 @@
 import fs from "node:fs";
 import { expect, it, vi } from "vitest";
-import { memoryMigrationProgress, setStartupTracing } from "./startup-diagnostic.js";
+import { memoryMigrationProgress, setStartupTracing, workspaceRecoveryProgress } from "./startup-diagnostic.js";
 
-it("reports completed migration work at most once a second with no user fields or timer", () => {
+it.each([
+  { stage: "startup.memory", tool: "sqlite", progress: memoryMigrationProgress },
+  { stage: "startup.recovery", tool: "daemon", progress: workspaceRecoveryProgress }
+])("reports completed $stage work at most once a second with no user fields or timer", ({ stage, tool, progress }) => {
   let now = 30;
   const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
   const sink = vi.spyOn(fs, "writeSync").mockReturnValue(0);
   try {
-    expect(memoryMigrationProgress()).toBeUndefined();
+    expect(progress()).toBeUndefined();
     setStartupTracing(true);
-    const completed = memoryMigrationProgress()!;
+    const completed = progress()!;
     completed();
     now += 999;
     completed();
@@ -23,7 +26,7 @@ it("reports completed migration work at most once a second with no user fields o
     now += 5000;
     completed();
     expect(sink.mock.calls).toEqual([1000, 5000].map((elapsedMs, i) => [2, "OCIRA_STARTUP " + JSON.stringify({
-      stage: "startup.memory", tool: "sqlite", phase: "progress", elapsedMs, checkpoint: i + 1
+      stage, tool, phase: "progress", elapsedMs, checkpoint: i + 1
     }) + "\n"]));
   } finally {
     setStartupTracing(false);

@@ -11,9 +11,19 @@ describe("native engine startup diagnosis", () => {
     expect(nativeConnectionDetail({ state: "failed", memoryMigration: true }).memoryMigration).toBeUndefined();
     expect(nativeConnectionDetail({ state: "starting", alive: true, memoryMigration: true }).memoryMigration).toBeUndefined();
   });
+  it("only displays verified workspace recovery during native startup or restart", () => {
+    expect(nativeConnectionDetail({ state: "starting", workspaceRecovery: true }))
+      .toMatchObject({ state: "connecting", workspaceRecovery: true });
+    expect(nativeConnectionDetail({ state: "restarting", workspaceRecovery: true }).workspaceRecovery).toBe(true);
+    expect(nativeConnectionDetail({ state: "starting", workspaceRecovery: "true" }).workspaceRecovery).toBeUndefined();
+    expect(nativeConnectionDetail({ state: "restarting", workspaceRecovery: true, alive: true }).workspaceRecovery).toBeUndefined();
+    for (const state of ["open", "closed", "failed", "unknown", undefined]) {
+      expect(nativeConnectionDetail({ state, workspaceRecovery: true }).workspaceRecovery).toBeUndefined();
+    }
+  });
   it("separates permission errors, handshake timeout and process errors without guessing from prose", () => {
     expect(engineDiagnosticText("spawn_permission")?.next).toContain("不需要关闭安全保护");
-    expect(engineDiagnosticText("handshake_timeout")?.next).toContain("还没进入模型或工具阶段");
+    expect(engineDiagnosticText("handshake_timeout")?.next).toContain("自动连接");
     expect(nativeConnectionDetail({ state: "failed", diagnostic: "process_exit", code: 0 })).toMatchObject({
       state: "failed", diagnostic: "process_exit", exitCode: 0
     });

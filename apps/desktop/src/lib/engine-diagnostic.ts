@@ -6,7 +6,7 @@ const diagnoses: Record<EngineDiagnostic, { title: string; next: string }> = {
   sidecar_missing: { title: "安装包中的本机引擎不可用", next: "请确认安装包完整，或重新安装与当前系统架构匹配的官方版本。" },
   spawn_failed: { title: "系统未能启动本机引擎", next: "请核对安装版本和引擎日志；重试后若仍失败，先保留日志再修复安装。" },
   spawn_permission: { title: "系统拒绝启动本机引擎", next: "请核对系统安全或组织策略是否阻止了引擎。不需要关闭安全保护或额外授予管理员权限。" },
-  handshake_timeout: { title: "引擎已启动，但就绪握手超时", next: "当前还没进入模型或工具阶段。先查看引擎日志，确认数据目录和初始化状态，再重试。" },
+  handshake_timeout: { title: "引擎已启动，但就绪握手超时", next: "引擎可能仍在初始化，就绪后会自动连接。若长时间没有进展，请查看引擎日志，再重试连接。重试会重启引擎。" },
   handshake_invalid: { title: "引擎返回了不兼容的就绪响应", next: "请确认桌面应用和内置引擎来自同一个安装版本，再重新启动应用。" },
   engine_locked: { title: "本机已有引擎在使用数据目录", next: "请正常退出另一个 Ocira 窗口或你手动启动的引擎，然后重试。重试不会强制结束其他进程。" },
   lock_unavailable: { title: "引擎无法读取或创建数据目录锁", next: "请核对当前账号对数据目录的读写权限和磁盘空间。不要手动删除其他进程使用的锁。" },

@@ -10,74 +10,70 @@ pub enum Signal {
     DatabaseBegin,
     MemoryProgress(u32),
     DatabaseEnd,
+    RecoveryBegin,
+    RecoveryProgress(u32),
+    RecoveryEnd,
     Other,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Probe {
-    Wait,
-    Ping(Duration),
-    Timeout,
-}
-
 #[derive(Default, PartialEq)]
-enum DatabasePhase {
+enum Phase {
     #[default]
     Pending,
-    Running,
+    Database,
+    Runtime,
+    Recovery,
     Finished,
 }
 
-/// Scoped to one child. Only advancing SQLite checkpoints inside the database
-/// startup phase count. Ignore child timestamps when enforcing the idle limit.
+/// Scoped to one child. Each stage has its own sequence of completed work.
+/// Child timestamps and repeated, out-of-order or unrelated logs never renew the deadline.
 #[derive(Default)]
 pub struct Readiness {
-    database: DatabasePhase,
+    phase: Phase,
     checkpoint: u32,
     last_progress: Option<Instant>,
 }
 
 impl Readiness {
     pub fn migrating(&self) -> bool {
-        self.database == DatabasePhase::Running && self.checkpoint > 0
+        self.phase == Phase::Database && self.checkpoint > 0
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.phase == Phase::Recovery && self.checkpoint > 0
     }
 
     pub fn observe(&mut self, signal: Signal, now: Instant) -> bool {
-        let previous = self.migrating();
-        match signal {
-            Signal::DatabaseBegin if self.database == DatabasePhase::Pending => {
-                self.database = DatabasePhase::Running;
-            }
-            Signal::MemoryProgress(n)
-                if self.database == DatabasePhase::Running && n > self.checkpoint =>
-            {
+        let previous = (self.migrating(), self.recovering());
+        match (&self.phase, signal) {
+            (Phase::Pending, Signal::DatabaseBegin) => self.phase = Phase::Database,
+            (Phase::Database, Signal::MemoryProgress(n))
+            | (Phase::Recovery, Signal::RecoveryProgress(n)) if n > self.checkpoint => {
                 self.checkpoint = n;
                 self.last_progress = Some(now);
             }
-            Signal::DatabaseEnd if self.database == DatabasePhase::Running => {
-                self.database = DatabasePhase::Finished;
-                if previous {
+            (Phase::Database, Signal::DatabaseEnd) => {
+                self.phase = Phase::Runtime;
+                if self.checkpoint > 0 {
                     self.last_progress = Some(now);
                 }
+                self.checkpoint = 0;
+            }
+            (Phase::Runtime, Signal::RecoveryBegin) => self.phase = Phase::Recovery,
+            (Phase::Recovery, Signal::RecoveryEnd) => {
+                self.phase = Phase::Finished;
+                // Even older engines report this once, just before attaching stdio.
+                self.last_progress = Some(now);
             }
             _ => {}
         }
-        previous != self.migrating()
+        previous != (self.migrating(), self.recovering())
     }
 
-    pub fn probe(&self, started: Instant, now: Instant) -> Probe {
+    pub fn remaining(&self, started: Instant, now: Instant) -> Duration {
         let idle = now.saturating_duration_since(self.last_progress.unwrap_or(started));
-        let remaining = READY_IDLE.saturating_sub(idle);
-        let ping = Duration::from_secs(2);
-        if remaining.is_zero() {
-            Probe::Timeout
-        } else if self.migrating() && remaining > ping {
-            // Stdio is attached only after migration. Avoid filling stdin
-            // with expired requests. Still probe if the last signal was lost.
-            Probe::Wait
-        } else {
-            Probe::Ping(remaining.min(ping))
-        }
+        READY_IDLE.saturating_sub(idle)
     }
 }
 
@@ -91,14 +87,19 @@ pub fn startup_log(line: &str) -> Option<(String, Signal)> {
     let tool = record.get("tool")?.as_str()?;
     let phase = record.get("phase")?.as_str()?;
     let elapsed = record.get("elapsedMs")?.as_u64()?;
-    if (stage, tool, phase) == ("startup.memory", "sqlite", "progress") {
+    if phase == "progress" {
         let checkpoint = u32::try_from(record.get("checkpoint")?.as_u64()?).ok()?;
         if checkpoint == 0 {
             return None;
         }
+        let signal = match (stage, tool) {
+            ("startup.memory", "sqlite") => Signal::MemoryProgress(checkpoint),
+            ("startup.recovery", "daemon") => Signal::RecoveryProgress(checkpoint),
+            _ => return None,
+        };
         return Some((
             format!("stage={stage} tool={tool} phase={phase} elapsedMs={elapsed}"),
-            Signal::MemoryProgress(checkpoint),
+            signal,
         ));
     }
     if !matches!(
@@ -168,6 +169,8 @@ pub fn startup_log(line: &str) -> Option<(String, Signal)> {
     let signal = match (stage, tool, phase) {
         ("startup.database", "sqlite", "begin") => Signal::DatabaseBegin,
         ("startup.database", "sqlite", "ok" | "failed") => Signal::DatabaseEnd,
+        ("startup.recovery", "daemon", "begin") => Signal::RecoveryBegin,
+        ("startup.recovery", "daemon", "ok") => Signal::RecoveryEnd,
         _ => Signal::Other,
     };
     Some((result, signal))
@@ -230,12 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_real_migration_work_and_still_requires_a_ping() {
+    fn completed_migration_work_extends_the_idle_budget() {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let mut host = Readiness::default();
         assert!(!host.observe(Signal::MemoryProgress(1), at(20)));
-        assert_eq!(host.probe(start, at(25)), Probe::Timeout);
+        assert_eq!(host.remaining(start, at(25)), Duration::ZERO);
         let mut host = Readiness::default();
         let begin = r#"OCIRA_STARTUP {"stage":"startup.database","tool":"sqlite","phase":"begin","elapsedMs":0}"#;
         host.observe(startup_log(begin).unwrap().1, start);
@@ -244,7 +247,7 @@ mod tests {
         assert!(!message.contains("PRIVATE"));
         assert!(host.observe(signal, at(10)));
         for i in 2..=80 {
-            assert_eq!(host.probe(start, at(i * 10)), Probe::Wait);
+            assert_eq!(host.remaining(start, at(i * 10)), Duration::from_secs(15));
             assert!(!host.observe(Signal::MemoryProgress(i as u32), at(i * 10)));
         }
         assert!(host.observe(
@@ -253,11 +256,11 @@ mod tests {
         ));
         assert!(!host.migrating());
         assert_eq!(
-            host.probe(start, at(806)),
-            Probe::Ping(Duration::from_secs(2))
+            host.remaining(start, at(806)),
+            Duration::from_secs(24)
         );
         assert!(!host.observe(Signal::MemoryProgress(81), at(829)));
-        assert_eq!(host.probe(start, at(830)), Probe::Timeout);
+        assert_eq!(host.remaining(start, at(830)), Duration::ZERO);
         for fake in [
             line.replace("sqlite", "daemon"),
             line.replace("progress", "ok"),
@@ -281,13 +284,13 @@ mod tests {
         host.observe(Signal::MemoryProgress(5), at(22));
         host.observe(Signal::MemoryProgress(4), at(23));
         assert_eq!(
-            host.probe(start, at(27)),
-            Probe::Ping(Duration::from_secs(1))
+            host.remaining(start, at(27)),
+            Duration::from_secs(1)
         );
-        assert_eq!(host.probe(start, at(28)), Probe::Timeout);
+        assert_eq!(host.remaining(start, at(28)), Duration::ZERO);
         let new_child = Readiness::default();
         assert!(!new_child.migrating());
-        assert_eq!(new_child.probe(start, at(25)), Probe::Timeout);
+        assert_eq!(new_child.remaining(start, at(25)), Duration::ZERO);
     }
 
     #[test]
@@ -299,7 +302,56 @@ mod tests {
         host.observe(Signal::DatabaseBegin, start + Duration::from_secs(15));
         host.observe(Signal::MemoryProgress(1), start + Duration::from_secs(16));
         assert!(!host.migrating());
-        assert_eq!(host.probe(start, start + READY_IDLE), Probe::Timeout);
+        assert_eq!(host.remaining(start, start + READY_IDLE), Duration::ZERO);
+    }
+
+    #[test]
+    fn recovery_advances_independently_of_migration_and_ignores_replayed_progress() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut host = Readiness::default();
+        let line = r#"OCIRA_STARTUP {"stage":"startup.recovery","tool":"daemon","phase":"progress","checkpoint":1,"elapsedMs":999999999,"path":"PRIVATE"}"#;
+        let (safe, signal) = startup_log(line).unwrap();
+        assert!(!safe.contains("PRIVATE"));
+        assert_eq!(signal, Signal::RecoveryProgress(1));
+        assert!(startup_log(&line.replace("daemon", "sqlite")).is_none());
+        assert!(startup_log(&line.replace(":1,", ":0,")).is_none());
+
+        host.observe(Signal::DatabaseBegin, start);
+        host.observe(Signal::MemoryProgress(9), at(5));
+        assert!(!host.observe(signal, at(10)));
+        host.observe(Signal::DatabaseEnd, at(11));
+        host.observe(startup_log(&line.replace("progress", "begin")).unwrap().1, at(12));
+        assert!(host.observe(Signal::RecoveryProgress(1), at(20)));
+        assert!(host.recovering());
+        assert!(!host.migrating());
+        assert!(!host.observe(Signal::RecoveryProgress(2), at(40)));
+        assert!(!host.observe(Signal::RecoveryBegin, at(45)));
+        assert!(!host.observe(Signal::RecoveryProgress(2), at(48)));
+        assert!(!host.observe(Signal::RecoveryProgress(1), at(50)));
+        assert!(!host.observe(Signal::MemoryProgress(100), at(55)));
+        assert_eq!(host.remaining(start, at(64)), Duration::from_secs(1));
+        assert_eq!(host.remaining(start, at(65)), Duration::ZERO);
+
+        assert!(host.observe(startup_log(&line.replace("progress", "ok")).unwrap().1, at(66)));
+        assert!(!host.recovering());
+        host.observe(Signal::RecoveryBegin, at(75));
+        host.observe(Signal::RecoveryProgress(3), at(80));
+        host.observe(Signal::RecoveryEnd, at(85));
+        assert_eq!(host.remaining(start, at(91)), Duration::ZERO);
+    }
+
+    #[test]
+    fn completed_recovery_at_the_old_deadline_leaves_time_for_stdio() {
+        let start = Instant::now();
+        let mut host = Readiness::default();
+        host.observe(Signal::DatabaseBegin, start);
+        host.observe(Signal::DatabaseEnd, start);
+        host.observe(Signal::RecoveryBegin, start);
+        let end = start + Duration::from_millis(24_900);
+        host.observe(Signal::RecoveryEnd, end);
+        assert_eq!(host.remaining(start, start + READY_IDLE), Duration::from_millis(24_900));
+        assert_eq!(host.remaining(start, end + READY_IDLE), Duration::ZERO);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { daemonDb } from "../db/sqlite.js";
 import { pendingRecoveryTasks, prepareRecovery } from "./task-settlement.js";
 import { prepareApplicationRecovery } from "./worktree-delivery.js";
 import { reconcileTaskWorkspacesAfterRecovery } from "./task-workspace-lifecycle.js";
+import { workspaceRecoveryProgress } from "./startup-diagnostic.js";
 
 /** Only stranded executions and automation queues are interrupted. Shared queue jobs keep their place. */
 export function recoverInterruptedTaskEvents(options: { now?: number } = {}) {
@@ -30,6 +31,7 @@ export function recoverInterruptedTaskEvents(options: { now?: number } = {}) {
     // 重启恢复：只刷新任务工作区绑定与状态（不创建/删除工作树、不重放应用），历史任务补齐绑定。
     const workspaces = reconcileTaskWorkspacesAfterRecovery(daemonDb.db, {
       limit: 500,
+      onProgress: workspaceRecoveryProgress(),
       ...(options?.now ? { now: options.now } : {})
     });
     return { expiredApprovals: staleApprovals.length, interruptedTasks, reconciledTasks, workspaces };

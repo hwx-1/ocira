@@ -3,11 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { migrateGitCollab } from "../db/schema/git-collab.js";
 import { migrateGitWorkspace } from "../db/schema/git-workspace.js";
 import { createGitWorkspaceRepository } from "../db/git-workspace.js";
-import { identifyRepository } from "../git/repository.js";
+import * as gitExec from "../git/exec.js";
+import * as gitRepository from "../git/repository.js";
 import { createWorktree, worktreeRootOf, type WorktreeInfo } from "../sandbox/git-worktree.js";
 import {
   bindTaskWorkspace,
@@ -105,6 +106,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   db.close();
   if (root.startsWith(os.tmpdir())) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -118,7 +120,7 @@ describe("task workspace lifecycle bindings", () => {
     });
 
     const binding = bindTaskWorkspace(db, "task_a", { worktree: info });
-    const identity = identifyRepository(repo, { allowTmpdir: true });
+    const identity = gitRepository.identifyRepository(repo, { allowTmpdir: true });
 
     expect(binding.repoId).toBe(identity.repoId);
     expect(binding.repoId).toMatch(/^repo_[a-f0-9]{16}$/);
@@ -216,6 +218,100 @@ describe("task workspace lifecycle bindings", () => {
     expect(createGitWorkspaceRepository(db).listTaskWorkspaceBindings()).toHaveLength(1);
   });
 
+  it("resolves each real project once per recovery and checks each active worktree with one Git call", () => {
+    const alias = path.join(root, "项目别名");
+    fs.symlinkSync(repo, alias, "junction");
+    const first = newWorktree("first").worktreePath;
+    const second = path.join(root, "另一 工作树");
+    git(repo, "worktree", "add", "-q", "-b", "second", second, "HEAD");
+    git(second, "commit", "--allow-empty", "-qm", "new head");
+    const secondHead = git(second, "rev-parse", "HEAD");
+    insertTask({ id: "first", workspacePath: repo, worktreePath: first, status: "completed" });
+    insertTask({ id: "second", workspacePath: alias, worktreePath: second, status: "completed" });
+    insertTask({ id: "done", workspacePath: repo, worktreePath: first, status: "completed", worktreeState: "applied" });
+    const identify = vi.spyOn(gitRepository, "identifyRepository");
+    const run = vi.spyOn(gitExec, "runGit");
+    const result = vi.spyOn(gitExec, "runGitResult");
+    const progress = vi.fn(() => createGitWorkspaceRepository(db).listTaskWorkspaceBindings().length);
+
+    const recovery = reconcileTaskWorkspacesAfterRecovery(db, { onProgress: progress });
+    expect(recovery.created).toBe(3);
+    expect(progress.mock.results.map(call => call.value)).toEqual([1, 2, 3]);
+    expect(identify).toHaveBeenCalledTimes(1);
+    const calls = [...run.mock.calls, ...result.mock.calls];
+    for (const dir of [first, second]) {
+      const probes = calls.filter(([cwd]) => real(cwd) === real(dir));
+      expect(probes).toHaveLength(1);
+      expect(probes[0][1]).toEqual(expect.arrayContaining(["rev-parse", "--git-common-dir", "HEAD"]));
+    }
+    expect(getTaskWorkspaceBinding(db, "first")).toMatchObject({ state: "active", headSha: baseSha });
+    expect(getTaskWorkspaceBinding(db, "second")).toMatchObject({ state: "active", headSha: secondHead });
+    expect(getTaskWorkspaceBinding(db, "done")?.state).toBe("applied");
+
+    git(first, "commit", "--allow-empty", "-qm", "changed between recoveries");
+    reconcileTaskWorkspacesAfterRecovery(db);
+    expect(identify).toHaveBeenCalledTimes(2);
+    expect(getTaskWorkspaceBinding(db, "first")?.headSha).toBe(git(first, "rev-parse", "HEAD"));
+    bindTaskWorkspace(db, "first");
+    expect(identify).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not trust a stale worktree listing after a different repository replaces the directory", () => {
+    const { worktreePath } = newWorktree("replaced");
+    insertTask({ id: "replaced", workspacePath: repo, worktreePath, status: "completed" });
+    reconcileTaskWorkspacesAfterRecovery(db);
+    fs.rmSync(worktreePath, { recursive: true, force: true });
+    initRepo(worktreePath);
+    git(worktreePath, "commit", "--allow-empty", "-qm", "foreign");
+    expect(git(repo, "worktree", "list", "--porcelain")).toContain(real(worktreePath).split(path.sep).join("/"));
+    reconcileTaskWorkspacesAfterRecovery(db);
+    expect(getTaskWorkspaceBinding(db, "replaced")).toMatchObject({
+      state: "invalid", stateReason: "repo-common-dir-mismatch", headSha: baseSha
+    });
+  });
+
+  it("retains a valid binding with its baseline when the worktree has an unborn HEAD", () => {
+    const { worktreePath } = newWorktree("unborn");
+    git(worktreePath, "checkout", "-q", "--orphan", "new-branch");
+    insertTask({ id: "unborn", workspacePath: repo, worktreePath, baseRef: baseSha, status: "completed" });
+    reconcileTaskWorkspacesAfterRecovery(db);
+    expect(getTaskWorkspaceBinding(db, "unborn")).toMatchObject({ state: "active", headSha: baseSha });
+  });
+
+  it("still checks existing ownership and retries repository identification after a transient failure", () => {
+    const { worktreePath } = newWorktree("original");
+    insertTask({ id: "original", workspacePath: repo, worktreePath, status: "completed" });
+    bindTaskWorkspace(db, "original");
+    fs.rmSync(worktreePath, { recursive: true, force: true });
+    initRepo(worktreePath);
+    insertTask({ id: "later", workspacePath: repo, status: "completed" });
+    db.prepare("UPDATE tasks SET updated_at = 0 WHERE id = 'later'").run();
+    const identify = vi.spyOn(gitRepository, "identifyRepository").mockImplementationOnce(() => {
+      throw new Error("temporary failure");
+    });
+
+    reconcileTaskWorkspacesAfterRecovery(db);
+    expect(identify).toHaveBeenCalledTimes(2);
+    expect(getTaskWorkspaceBinding(db, "original")).toMatchObject({
+      state: "invalid", stateReason: "repo-common-dir-mismatch"
+    });
+    expect(getTaskWorkspaceBinding(db, "later")?.repoId).toBe(getTaskWorkspaceBinding(db, "original")?.repoId);
+  });
+
+  it("falls back to separate ownership and HEAD checks on malformed combined output", () => {
+    const { worktreePath } = newWorktree("fallback");
+    insertTask({ id: "fallback", workspacePath: repo, worktreePath, status: "completed" });
+    const original = gitExec.runGit;
+    const run = vi.spyOn(gitExec, "runGit").mockImplementation((cwd, args, options) =>
+      cwd === worktreePath && args.includes("--git-common-dir") && args.includes("HEAD")
+        ? "true\nfalse\n.git\ntruncated\n"
+        : original(cwd, args, options)
+    );
+    reconcileTaskWorkspacesAfterRecovery(db);
+    expect(run).toHaveBeenCalledWith(worktreePath, ["rev-parse", "HEAD"]);
+    expect(getTaskWorkspaceBinding(db, "fallback")).toMatchObject({ state: "active", headSha: baseSha });
+  });
+
   it("flags a removed worktree directory as missing and keeps the branch and task record intact", () => {
     const info = newWorktree("task_missing");
     insertTask({
@@ -273,8 +369,10 @@ describe("task workspace lifecycle bindings", () => {
     expect(kept.state).toBe("active");
     expect(kept.stateReason).toContain("protected:");
 
-    const recovery = reconcileTaskWorkspacesAfterRecovery(db);
+    const onProgress = vi.fn();
+    const recovery = reconcileTaskWorkspacesAfterRecovery(db, { onProgress });
     expect(recovery.protectedSkipped).toBe(1);
+    expect(onProgress).not.toHaveBeenCalled();
     expect(getTaskWorkspaceBinding(db, "task_running")?.state).toBe("active");
   });
 

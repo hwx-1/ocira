@@ -109,30 +109,58 @@ function commonDirOf(worktreePath: string): string | null {
   }
 }
 
+/** 从工作树自身核实仓库和 HEAD，不能依赖主仓库中可能过期的 worktree 列表。 */
+function readWorktreeRevision(worktreePath: string) {
+  try {
+    const raw = runGit(worktreePath, [
+      "rev-parse", "--is-inside-work-tree", "--is-bare-repository", "--git-common-dir", "--verify", "HEAD"
+    ], { raw: true });
+    // 路径可能包含空格和换行，仅按前两个布尔值及末尾完整的对象 ID 定界。
+    const fields = /^(true|false)\n(true|false)\n([\s\S]+)\n([a-f0-9]{40}(?:[a-f0-9]{24})?)\n$/.exec(raw);
+    if (fields && (fields[1] === "true" || fields[2] === "true")) {
+      const commonDir = fs.realpathSync.native(path.resolve(fs.realpathSync.native(worktreePath), fields[3]));
+      return { commonDir, headSha: fields[4] };
+    }
+  } catch { /* 无 HEAD、旧版 Git 或路径无法解析时，沿用独立的仓库校验与 HEAD 回退。 */ }
+  return null;
+}
+
 export interface WorkspaceInspection {
   state: TaskWorkspaceState;
   reason: string | null;
 }
+
+type WorkspaceTarget = Pick<TaskWorkspaceLike, "isolation" | "worktreePath" | "worktreeState">;
 
 /**
  * 判定任务工作区当前状态（只读，不改任何 Git 状态）。
  * 终态（applied/discarded）优先；工作树目录缺失 → missing；目录存在但不是同一仓库工作树 → invalid。
  */
 export function inspectTaskWorkspace(
-  task: Pick<TaskWorkspaceLike, "isolation" | "worktreePath" | "worktreeState">,
+  task: WorkspaceTarget,
   expectedCommonDir: string | null
 ): WorkspaceInspection {
+  return inspectWorkspace(task, expectedCommonDir, false);
+}
+
+function inspectWorkspace(
+  task: WorkspaceTarget,
+  expectedCommonDir: string | null,
+  includeRevision: boolean
+): WorkspaceInspection & { headSha?: string } {
   if (task.worktreeState === "discarded") return { state: "discarded", reason: null };
   if (task.worktreeState === "applied") return { state: "applied", reason: null };
   if (task.isolation !== "worktree") return { state: "active", reason: null };
   if (!task.worktreePath) return { state: "pending", reason: "worktree-not-materialized" };
   if (!isDirectory(task.worktreePath)) return { state: "missing", reason: "worktree-directory-missing" };
   if (expectedCommonDir) {
-    const actual = commonDirOf(task.worktreePath);
+    const revision = includeRevision ? readWorktreeRevision(task.worktreePath) : null;
+    const actual = revision?.commonDir ?? commonDirOf(task.worktreePath);
     if (!actual) return { state: "invalid", reason: "not-a-worktree" };
     if (realOrRaw(actual) !== realOrRaw(expectedCommonDir)) {
       return { state: "invalid", reason: "repo-common-dir-mismatch" };
     }
+    if (revision) return { state: "active", reason: null, headSha: revision.headSha };
   }
   return { state: "active", reason: null };
 }
@@ -181,6 +209,15 @@ export function bindTaskWorkspace(
   taskId: string,
   options: BindTaskWorkspaceOptions = {}
 ): TaskWorkspaceBindingRecord {
+  return bindWorkspace(db, taskId, options);
+}
+
+function bindWorkspace(
+  db: Database.Database,
+  taskId: string,
+  options: BindTaskWorkspaceOptions,
+  recoveryIdentities?: Map<string, TaskRepositoryIdentity>
+): TaskWorkspaceBindingRecord {
   const repo = createGitWorkspaceRepository(db);
   const task = options.task ?? (loadTaskRow(db, taskId) as TaskWorkspaceLike | undefined);
   if (!task) throw new Error(`任务不存在: ${taskId}`);
@@ -213,14 +250,18 @@ export function bindTaskWorkspace(
   const branch = worktree?.branch ?? task.branchName ?? existing?.branch ?? null;
   const baseRef = worktree?.baseRef ?? task.baseRef ?? existing?.baseRef ?? null;
 
-  const identity = identifyTaskRepository(workspacePath);
+  // 一次识别失败不能让整个项目跳过归属校验。已有绑定仍可用于核对原仓库。
+  const cached = recoveryIdentities?.get(workspacePath);
+  const identity = cached ?? identifyTaskRepository(workspacePath);
+  if (!cached && identity) recoveryIdentities?.set(workspacePath, identity);
   const member = taskMemberOf(task);
-  const effective: Pick<TaskWorkspaceLike, "isolation" | "worktreePath" | "worktreeState"> = {
+  const effective: WorkspaceTarget = {
     isolation: task.isolation,
     worktreePath,
     worktreeState: task.worktreeState
   };
-  const inspection = inspectTaskWorkspace(effective, identity?.commonDir ?? null);
+  const expected = identity?.commonDir ?? (recoveryIdentities ? existing?.commonDir : null);
+  const inspection = inspectWorkspace(effective, expected ?? null, !!recoveryIdentities);
   const source: WorktreeSource =
     task.isolation !== "worktree" ? "primary" : worktreePath ? "orica_task" : "primary";
   const protectedTask = isTaskExecutionProtected(task);
@@ -248,7 +289,9 @@ export function bindTaskWorkspace(
     branch,
     worktreePath,
     baseRef,
-    headSha: worktreePath && state === "active" ? headOf(worktreePath) ?? baseRef : existing?.headSha ?? baseRef,
+    headSha: worktreePath && state === "active"
+      ? inspection.headSha ?? headOf(worktreePath) ?? baseRef
+      : existing?.headSha ?? baseRef,
     isolation: task.isolation,
     source,
     state,
@@ -316,11 +359,13 @@ export function refreshTaskWorkspaceBinding(
  */
 export function reconcileTaskWorkspacesAfterRecovery(
   db: Database.Database,
-  options: { now?: number; limit?: number } = {}
+  options: { now?: number; limit?: number; onProgress?: () => void } = {}
 ): { total: number; created: number; updated: number; protectedSkipped: number } {
   const repo = createGitWorkspaceRepository(db);
   const now = options.now ?? Date.now();
   const rows = repo.listWorkspaceTaskRows(options.limit ?? 500);
+  // 仅本轮恢复共享主项目识别结果。独立工作树仍逐个检查，正常派发和下一次恢复均重新识别。
+  const identities = new Map<string, TaskRepositoryIdentity>();
   let created = 0;
   let updated = 0;
   let protectedSkipped = 0;
@@ -330,21 +375,9 @@ export function reconcileTaskWorkspacesAfterRecovery(
       protectedSkipped++;
       continue;
     }
-    const task: TaskWorkspaceLike = {
-      id: row.id,
-      workspacePath: row.workspacePath,
-      isolation: row.isolation,
-      worktreePath: row.worktreePath,
-      branchName: row.branchName,
-      baseRef: row.baseRef,
-      worktreeState: row.worktreeState,
-      status: row.status,
-      workerId: row.workerId,
-      botId: row.botId,
-      groupId: row.groupId
-    };
     const before = existing?.state;
-    const after = bindTaskWorkspace(db, row.id, { task, now });
+    const after = bindWorkspace(db, row.id, { task: row, now }, identities);
+    options.onProgress?.();
     if (!existing) created++;
     else if (before !== after.state || existing.taskStatus !== after.taskStatus) updated++;
   }
