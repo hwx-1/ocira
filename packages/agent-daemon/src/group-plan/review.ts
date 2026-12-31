@@ -88,6 +88,7 @@ export interface FailedReviewStep {
   retryable: boolean;
   failureCount?: number;
   repeatedCause?: boolean;
+  escalation?: string;
   diagnosticSummary?: string;
 }
 
@@ -96,9 +97,14 @@ export function resolveReview(review: ReviewRecord | undefined, count: number,
   failed: readonly FailedReviewStep[]): ReviewResult {
   const only = failed.length === 1 && failed[0];
   if (failed.length) {
-    if (only && only.retryable && review?.round === 1 && review.verdict === "RETRY") {
+    if (only && !only.repeatedCause && only.retryable && review?.round === 1 && review.verdict === "RETRY") {
       return { event: { type: "retry", stepId: only.id, review }, notice: "总控已安排原负责人重试「" + only.title + "」。" };
     }
+    const escalated = failed.find(step => (step.failureCount ?? 0) >= 3 && step.repeatedCause);
+    if (escalated) return {
+      event: { type: "pause", reason: "invalid_delivery" },
+      notice: `步骤「${escalated.title}」同因连续失败三轮，已停止派发并升级人工核对。${escalated.escalation ?? ""}。请拆分步骤或明确调整基线后重新规划。`
+    };
     const repeated = failed.find(step => step.repeatedCause && (step.failureCount ?? 1) >= 2);
     if (repeated) {
       const detail = repeated.diagnosticSummary ? "（" + repeated.diagnosticSummary.slice(0, 160) + "）" : "";

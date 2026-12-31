@@ -1,3 +1,4 @@
+import { failureStreak } from "../../system/delivery-diagnostic.js";
 import type { GroupMessageMeta, GroupPlanContinuation, GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type GroupBoardTaskRow, type BotRow } from "../../db/sqlite.js";
 import { continuation, type GroupPlan } from "../../group-plan/state.js";
@@ -27,16 +28,13 @@ export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
   return rows.map(row => {
     const receipt = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
     const history = row.failureHistory ?? [];
-    const currentCause = receipt?.diagnostic?.cause;
-    const repeatedFailure = row.status === "failed" && (
-      Boolean(currentCause && history.some(item => item.cause === currentCause)) ||
-      (!currentCause && history.length > 0 && history.at(-1)?.error === row.error)
-    );
+    const repeatedFailure = row.status === "failed" && failureStreak(history, receipt?.diagnostic, row.error) >= 2;
     const attemptCount = history.length + (row.taskId ? 1 : 0);
     return {
       id: row.id, kind: row.planKind, title: row.title, bot: members.find(b => b.id === row.assigneeBotId)?.name,
       instruction: row.instruction.slice(0, 1200), status: row.status, taskId: row.taskId, dependencies: row.dependencyIds,
-      receipt,
+      receipt: receipt?.diagnostic?.git ? { ...receipt, diagnostic: { ...receipt.diagnostic,
+        git: { ...receipt.diagnostic.git, worktreePath: undefined } } } : receipt,
       ...(history.length > 0 && {
         attemptCount,
         repeatedFailure,

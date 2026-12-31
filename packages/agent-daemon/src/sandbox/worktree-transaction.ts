@@ -106,11 +106,11 @@ export function findGitIgnoredPaths(cwd: string, paths: readonly string[]): stri
 
 /** Examine the exact isolated tree that will be committed. A rename away, deletion,
  * ignored file or symlink can never count as a delivered file. */
-export function checkDeliveryTree(info: WorktreeInfo, tree: string, outputs: string[], versions?: ReadonlyMap<string, string>) {
+export function checkDeliveryTree(info: WorktreeInfo, tree: string, outputs: string[], versions?: ReadonlyMap<string, string>, strict = !!versions) {
   const paths = outputs.map(file => ":(literal)" + file);
   const changed = new Set(runGitRaw(info.worktreePath, ["diff", "--no-ext-diff", "--no-renames",
-    "--name-only", "-z", info.baseRef, tree, "--", ...(versions ? [] : paths)]).split("\0").filter(Boolean));
-  const outside = !!versions && [...changed].some(name => !outputs.includes(name));
+    "--name-only", "-z", info.baseRef, tree, "--", ...(strict ? [] : paths)]).split("\0").filter(Boolean));
+  const outside = strict && [...changed].some(name => !outputs.includes(name));
   const verified = outputs.map(name => {
     if (!changed.has(name)) return false;
     const file = runGitRaw(info.worktreePath, ["--literal-pathspecs", "ls-tree", "-z", "-l", tree, "--", name]);
@@ -260,7 +260,15 @@ function assertWorktreeBranch(info: WorktreeInfo): void {
   if (!info.worktreePath || !fs.existsSync(info.worktreePath)) {
     throw new WorktreeCommitError("WORKTREE_MISSING", "任务工作树已不存在");
   }
-  const headRef = runGit(info.worktreePath, ["symbolic-ref", "--quiet", "HEAD"]);
+  const [root, common, headRef] = runGit(info.worktreePath,
+    ["rev-parse", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"]).split(/\r?\n/);
+  const repoGit = path.join(info.repoRoot, ".git");
+  const expected = fs.statSync(repoGit).isDirectory() ? repoGit :
+    path.resolve(info.repoRoot, runGit(info.repoRoot, ["rev-parse", "--git-common-dir"]));
+  if (fs.realpathSync(root) !== fs.realpathSync(info.worktreePath) ||
+      fs.realpathSync(path.resolve(root, common)) !== fs.realpathSync(expected)) {
+    throw new WorktreeCommitError("BRANCH_MISMATCH", "工作树路径或所属仓库不一致");
+  }
   if (headRef !== `refs/heads/${info.branch}`) {
     throw new WorktreeCommitError("BRANCH_MISMATCH", "工作树当前分支与任务分支不一致");
   }
@@ -331,7 +339,10 @@ export function inspectWorktreeCommit(
   if (runGit(worktreePath, [...status, ...WORKTREE_COMMIT_PATHS])) {
     throw new WorktreeCommitError("VERIFICATION_FAILED", mismatch);
   }
-  return { ...summarizeWorktreeDiff(worktreePath, baseRef), commitSha };
+  const names = runGitRaw(worktreePath, ["diff", "--no-renames", "--name-only", "-z", baseRef, commitSha, "--"]);
+  const changedFiles = names.split("\0").filter(Boolean).length;
+  const diffStat = runGit(worktreePath, ["diff", "--stat", baseRef, commitSha, "--"]).slice(0, 4000);
+  return { hasChanges: changedFiles > 0, changedFiles, diffStat, commitSha };
 }
 
 function buildSafeCommitArgs(cwd: string, message: string, trailer: readonly string[]): string[] {
@@ -363,7 +374,7 @@ function commitWithLockRetry(cwd: string, args: readonly string[]): void {
 /**
  * 执行完整三阶段原子提交事务：
  * 1. 隔离快照 + 人工审阅校验 + 持久化 prepare 意图；
- * 2. 将真实工作树索引干净对齐到 parent 后暂存并执行非交互安全提交（自动防 GPG/gc/缺省身份与短暂锁冲突）；
+ * 2. 核对真实索引无独立修改后暂存并执行非交互安全提交（自动防 GPG/gc/缺省身份与短暂锁冲突）；
  * 3. 只读复核 HEAD 凭据，确保落盘结果与快照字节级一致。
  */
 export function commitWorktreeChanges(
@@ -404,7 +415,13 @@ export function commitWorktreeChanges(
   }
 
   if (prepared || runGit(worktreePath, ["status", "--porcelain", ...WORKTREE_COMMIT_PATHS])) {
-    if (prepared) runGit(worktreePath, ["read-tree", parent]);
+    // Never discard a distinct index-only draft (including a partially staged file).
+    if (prepared) {
+      const index = runGit(worktreePath, ["write-tree"]);
+      if (index !== previousTree && index !== prepared.snapshot.tree) {
+        throw new WorktreeCommitError("CONTENT_DRIFT", "暂存区存在独立修改，已保留现场");
+      }
+    }
     stageWorktreeChanges(worktreePath);
   }
   const tree = runGit(worktreePath, ["write-tree"]);
@@ -429,4 +446,37 @@ export function commitWorktreeChanges(
   }
   const summary = summarizeWorktreeDiff(worktreePath, baseRef);
   return { ...summary, commitSha: runGit(worktreePath, ["rev-parse", "HEAD"]) };
+}
+
+const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const localEnv = () => ({ ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
+
+/** Read-only evidence: never synthesize a tree with add/write-tree during recovery. */
+export function deliverySnapshot(cwd: string, baseRef: string) {
+  if (!objectId.test(baseRef)) throw new WorktreeCommitError("VERIFICATION_FAILED", "无效基线");
+  const env = localEnv();
+  const [headSha, treeSha, baseTree] = runGit(cwd, ["rev-parse", "HEAD", "HEAD^{tree}", `${baseRef}^{tree}`], GIT_TIMEOUT_MS, env).split(/\r?\n/);
+  const actualBranch = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_TIMEOUT_MS, env);
+  const pending = runGitRaw(cwd, ["--no-optional-locks", "status", "--porcelain", "-z", "-uall", ...WORKTREE_COMMIT_PATHS], { env });
+  const changed = runGitRaw(cwd, ["diff", "--name-only", "--no-renames", "-z", baseRef, headSha, "--"], { env });
+  return { headSha, treeSha, baseTree, actualBranch, dirty: !!pending,
+    pendingFiles: parsePorcelainV1Paths(pending).length, changedFiles: changed.split("\0").filter(Boolean).length };
+}
+
+/** Validate immutable objects rather than trusting the event's changedFiles counter. */
+export function verifiedHistory(root: string, branch: string, base: string, sha: string,
+  tree: string, baseTree: string, outputs: string[], edit: boolean) {
+  if (![base, sha, tree, baseTree].every(value => objectId.test(value)) || !branch) return false;
+  const git = (...args: string[]) => runGit(root, args, GIT_TIMEOUT_MS, localEnv());
+  try {
+    git("check-ref-format", `refs/heads/${branch}`);
+    if (git("rev-parse", `${sha}^{tree}`) !== tree || git("rev-parse", `${base}^{tree}`) !== baseTree) return false;
+    git("merge-base", "--is-ancestor", base, sha);
+    try { git("merge-base", "--is-ancestor", sha, `refs/heads/${branch}`); }
+    catch { git("merge-base", "--is-ancestor", sha, "HEAD"); }
+    if (!edit) return true;
+    if (tree === baseTree) return false;
+    const names = git("diff", "--no-renames", "--name-only", "-z", base, sha, "--").split("\0").filter(Boolean);
+    return names.length > 0 && (!outputs.length || names.length === outputs.length && names.every(n => outputs.includes(n)));
+  } catch { return false; }
 }

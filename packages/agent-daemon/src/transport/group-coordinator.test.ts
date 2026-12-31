@@ -6,6 +6,14 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { GroupReviewDirective, GroupSendResult } from "@myagent/protocol-sdk";
 import type { WebSocket } from "ws";
 
+// Scheduler fixtures stop before checkout. Stub only the Git object store for synthetic IDs;
+// worktree-delivery-recovery.test.ts exercises the same SQL with real Git objects.
+vi.mock("../sandbox/worktree-transaction.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../sandbox/worktree-transaction.js")>();
+  return { ...real, verifiedHistory: (...args: Parameters<typeof real.verifiedHistory>) =>
+    args[1] === "fixture-only" ? /^[a-d]{40}$/.test(args[3]) : real.verifiedHistory(...args) };
+});
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-group-lead-"));
 let db: typeof import("../db/sqlite.js").daemonDb;
 let createTestRuntime: typeof import("../testing/daemon-runtime.js").createTestRuntime;
@@ -40,8 +48,14 @@ afterAll(() => {
 // written by task settlement, separately from the user-visible board status.
 function finish(id: string, output: string, commitSha?: string) {
   const step = db.getGroupBoardTask(id)!;
-  const proof = { status: "completed", evidence: "executor", delivery: "task_branch", commitSha: commitSha ?? "a".repeat(40) };
-  const result = db.db.prepare("UPDATE task_attempts SET status='completed',receipt_json=? WHERE task_id=? AND status='running'")
+  const sha = commitSha ?? "a".repeat(40);
+  const baseRef = step.planKind === "edit" ? "0".repeat(40) : sha;
+  const proof = { status: "completed", evidence: "executor", delivery: "task_branch", commitSha: sha,
+    revision: { parent: baseRef, tree: sha }, baseRef, baseTree: baseRef, files: { outcome: "satisfied", required: 0, missing: 0, applied: 0 } };
+  db.db.prepare("UPDATE tasks SET base_ref=?,branch_name='fixture-only' WHERE id=?").run(baseRef, step.taskId);
+  db.db.prepare(`UPDATE group_board_tasks SET delivery_attempt_id=(SELECT id FROM task_attempts
+    WHERE task_id=? AND status='running') WHERE id=?`).run(step.taskId, id);
+  const result = db.db.prepare("UPDATE task_attempts SET status='completed',operation_id=id,receipt_json=? WHERE task_id=? AND status='running'")
     .run(JSON.stringify(proof), step.taskId);
   expect(result.changes).toBe(1);
   if (step.planKind === "edit" && commitSha) {

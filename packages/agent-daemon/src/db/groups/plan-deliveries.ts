@@ -1,3 +1,4 @@
+import { verifiedHistory } from "../../sandbox/worktree-transaction.js";
 import { matchesGroupDelivery } from "../../group-plan/delivery.js";
 import type Database from "better-sqlite3";
 import type { DeliveryDiagnostic } from "../../system/delivery-diagnostic.js";
@@ -8,7 +9,8 @@ export function createPlanDeliveries(db: Database.Database) {
   /** The first terminal delivery can follow an input clarification. Later worker
    * conversations must not silently replace the commit that the lead reviewed. */
   function groupStepReceipt(taskId: string) {
-    const row = db.prepare(`SELECT a.status, a.group_delivery_version AS groupDeliveryVersion,
+    const row = db.prepare(`SELECT a.id AS attemptId, a.status,
+      json_extract(a.receipt_json, '$.snapshot') AS snapshotJson, a.group_delivery_version AS groupDeliveryVersion,
       t.base_ref AS baseRef, json_extract(a.receipt_json, '$.commitSha') AS commitSha,
       json_extract(w.event_json, '$.changedFiles') AS changedFiles,
       substr(json_extract(w.event_json, '$.diffStat'),1,1000) AS diffStat,
@@ -34,7 +36,7 @@ export function createPlanDeliveries(db: Database.Database) {
       WHERE a.task_id=? AND b.plan_source IS NOT NULL AND a.status IN ('completed','failed','interrupted','cancelled') AND a.receipt_json IS NOT NULL
         AND (b.delivery_attempt_id IS NULL OR a.id=b.delivery_attempt_id)
       ORDER BY a.round, a.receipt_seq DESC LIMIT 1`).get(taskId) as
-        { status: string; groupDeliveryVersion: number; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
+        { attemptId: string; snapshotJson?: string; status: string; groupDeliveryVersion: number; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
           fileOutcome?: string; required?: number; missing?: number; diagnosticJson?: string | null;
           changedFiles: number | null; diffStat: string | null; stage?: string; summary?: string; noRecordedActions: number } | undefined;
     if (!row) return;
@@ -62,6 +64,24 @@ export function createPlanDeliveries(db: Database.Database) {
   function verifiedGroupCommit(step: GroupBoardTaskRow) {
     const proof = step.taskId ? groupStepReceipt(step.taskId) : undefined;
     const required = step.deliveryContract?.outputs.length ?? 0;
+    if (!step.planKind || !proof?.commitSha || !proof.baseRef) return;
+    if (proof.groupDeliveryVersion === 2 || step.planKind === "edit") {
+      const binding = db.prepare(`SELECT t.workspace_path AS root, t.branch_name AS branch,
+        json_extract(a.receipt_json,'$.revision.tree') AS tree, json_extract(a.receipt_json,'$.baseTree') AS baseTree,
+        json_extract(a.receipt_json,'$.baseRef') AS original, json_extract(a.receipt_json,'$.revision.parent') AS parent,
+        a.operation_id AS operationId FROM group_board_tasks b JOIN tasks t ON b.task_id=t.id
+        JOIN task_attempts a ON a.task_id=t.id AND a.id=b.delivery_attempt_id
+        JOIN group_plans p ON p.group_id=b.group_id AND p.source_id=b.plan_source AND p.thread_id=t.group_thread_id
+        WHERE b.id=? AND b.group_id=? AND b.plan_source=? AND b.plan_kind=? AND b.status='completed'
+        AND b.task_id=? AND a.id=? AND json_extract(a.receipt_json,'$.status')='completed'`)
+        .get(step.id, step.groupId, String(step.planSourceId), step.planKind, step.taskId, proof.attemptId) as
+        {root: string; branch: string; tree: string; baseTree: string; original: string; parent: string; operationId: string} | undefined;
+      const edit = step.planKind === "edit";
+      if (!binding || binding.original !== proof.baseRef ||
+          edit && (!binding.operationId || !binding.parent || binding.parent === proof.commitSha || proof.fileOutcome !== "satisfied") ||
+          !verifiedHistory(binding.root, binding.branch, proof.baseRef, proof.commitSha, binding.tree, binding.baseTree,
+            step.deliveryContract?.outputs ?? [], edit)) return;
+    }
     return step.status === "completed" && !!step.output?.trim() &&
       proof?.status === "completed" && proof.delivery === "task_branch" &&
       (!proof.fileOutcome || proof.fileOutcome === "satisfied") &&
@@ -81,12 +101,15 @@ export function createPlanDeliveries(db: Database.Database) {
     if (!raw) return [];
     const step = parseGroupBoardTask(raw);
     const parent = db.prepare(GROUP_BOARD_TASK_SELECT + " WHERE id=? AND group_id=? AND plan_source=?");
-    return [...new Set((step.dependencyIds ?? []).map(id => {
+    const dependencies = [...new Set((step.dependencyIds ?? []).map(id => {
       const row = parent.get(id, step.groupId, String(step.planSourceId)) as GroupBoardTaskRaw | undefined;
       const sha = row && verifiedGroupCommit(parseGroupBoardTask(row));
       if (!sha) throw new Error("前置任务缺少有效交付提交，已停止下游执行。");
       return sha;
     }))];
+    // Reuse the exact original prerequisite merge (or root HEAD), never today's workspace tip.
+    const original = step.failureHistory?.find(item => item.baseRef)?.baseRef;
+    return original ? [original] : dependencies;
   }
 
   return { groupStepReceipt, validGroupDelivery, groupDependencyCommits };

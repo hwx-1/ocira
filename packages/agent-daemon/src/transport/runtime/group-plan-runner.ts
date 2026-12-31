@@ -1,3 +1,4 @@
+import { failureStreak } from "../../system/delivery-diagnostic.js";
 import { defaultGroupThreadId, resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type BotRow, type GroupBoardTaskRow } from "../../db/sqlite.js";
 import type { PlanChange } from "../../db/groups/plans.js";
@@ -78,6 +79,10 @@ export class GroupPlanRunner {
               const rows = items(plan);
               const interrupted = rows.filter(row => retryableInterruption(row, plan, grant)).map(row => row.id);
               const preserved = rows.filter(row => row.status === "failed" && !interrupted.includes(row.id));
+              if (preserved.some(row => row.taskId && db.groupStepReceipt(row.taskId)?.status === "interrupted")) {
+                this.advance(plan, { type: "pause", reason: "restart" }, "中断现场无法核验，已保留原分支及工作树，请在本机人工核对。");
+                continue;
+              }
               const content = ["引擎已恢复，已交付的步骤保留。",
                 interrupted.length ? "重新派发 " + interrupted.length + " 项仅做过读取或尚未开始的任务。" : "",
                 preserved.length ? "保留 " + preserved.length + " 项失败记录或待核实的操作，继续处理独立步骤。" : "继续处理剩余步骤。"].join("");
@@ -187,6 +192,17 @@ export class GroupPlanRunner {
         return;
       }
       const rows = items(plan);
+      for (const row of rows) {
+        if (row.status !== "failed" || !row.failureHistory?.length) continue;
+        const diag = row.taskId ? db.groupStepReceipt(row.taskId)?.diagnostic : undefined;
+        if (failureStreak(row.failureHistory, diag, row.error) < 3) continue;
+        const summaries = [...row.failureHistory.slice(-2).map(item => item.summary), diag?.summary ?? row.error ?? "未知"];
+        this.advance(plan, { type: "pause", reason: "invalid_delivery" },
+          `步骤「${row.title}」同因连续失败三轮，已停止派发并升级人工核对。` +
+          summaries.map(text => text.slice(0, 90)).join(" / ") +
+          `；现场：${diag?.git?.branch ?? row.taskId ?? row.id}。请拆分步骤或明确调整基线后重新规划。`);
+        return;
+      }
       const action = schedule(rows, db.validGroupDelivery);
       switch (action.kind) {
         case "wait": return;
@@ -265,6 +281,7 @@ export class GroupPlanRunner {
         const retryHandoff = previousFailure ? {
           attempt: previousFailure.attempt,
           cause: previousFailure.cause,
+          ...(previousFailure.git && { git: { ...previousFailure.git, worktreePath: undefined } }),
           summary: previousFailure.summary,
           toolCalls: previousFailure.toolCalls,
           fileWritesApplied: previousFailure.fileWritesApplied,

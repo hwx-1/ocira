@@ -29,7 +29,7 @@ export function assessAttemptFiles(task: TaskRow, attemptId: string, baseline?: 
 
   function verifyTree(info: WorktreeInfo, tree: string): { files: FileDelivery; detail?: string } | undefined {
     if (!result || !baseline?.outputs.length) return;
-    const { missing, outside, ignored } = checkDeliveryTree(info, tree, baseline.outputs, versions);
+    const { missing, outside, ignored } = checkDeliveryTree(info, tree, baseline.outputs, versions, !!versions || !!task.groupId);
     if (!missing && !outside) return;
     const files: FileDelivery = {
       ...result,

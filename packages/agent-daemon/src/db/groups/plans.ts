@@ -6,7 +6,7 @@ import { readOnlyAssignment } from "../../group-plan/step-scope.js";
 import { isLiveStep, isPendingStep, schedule, validateWorkGraph } from "../../group-plan/schedule.js";
 import { planSnapshot, ReviewRecordSchema, StaleGroupPlan, transition,
   type GroupPlan, type GroupPlanGuidance, type GroupStepClaim, type PlannedWork, type PlanEvent } from "../../group-plan/state.js";
-import type { StepFailureRecord } from "../../system/delivery-diagnostic.js";
+import { failureStreak, type StepFailureRecord } from "../../system/delivery-diagnostic.js";
 import { GROUP_BOARD_TASK_SELECT, parseGroupBoardTask, type GroupBoardTaskRaw, type GroupBoardTaskRow } from "./board-records.js";
 import type { createBoardRepository } from "./board.js";
 import type { createGroupMessagesRepository, GroupMessageRow } from "./messages.js";
@@ -212,7 +212,7 @@ export function createGroupPlansRepository(db: Database.Database,
         case "retry": {
           const failed = prior.filter(row => row.status === "failed");
           const step = failed[0];
-          if (failed.length !== 1 || step?.id !== event.stepId || !step.taskId ||
+          if (failed.length !== 1 || step?.failureHistory?.length || step?.id !== event.stepId || !step.taskId ||
               !evidence.groupStepReceipt(step.taskId)?.retryablePlanningFailure) throw new StaleGroupPlan();
           retry(step);
           break;
@@ -247,17 +247,18 @@ export function createGroupPlansRepository(db: Database.Database,
       const rows = groupPlanSteps(plan);
       const failed = rows.filter(row => row.status === "failed").map(row => {
         const receipt = row.taskId ? evidence.groupStepReceipt(row.taskId) : undefined;
-        const cause = receipt?.diagnostic?.cause;
         const history = row.failureHistory ?? [];
-        const failureCount = history.length + 1;
-        const repeatedCause = Boolean(cause && history.some(item => item.cause === cause)) ||
-          (!cause && history.length > 0 && history.at(-1)?.error === row.error);
+        const failureCount = failureStreak(history, receipt?.diagnostic, row.error);
+        const repeatedCause = failureCount >= 2;
         return {
           id: row.id,
           title: row.title,
           retryable: !!receipt?.retryablePlanningFailure,
           failureCount,
           repeatedCause,
+          escalation: failureCount >= 3 ? [...history.slice(-2).map(item => item.summary),
+            receipt?.diagnostic?.summary ?? row.error ?? "未知"].map(text => text.slice(0, 90)).join(" / ") +
+            `；现场：${receipt?.diagnostic?.git?.branch ?? row.taskId ?? row.id}` : undefined,
           diagnosticSummary: receipt?.diagnostic?.summary ?? row.error ?? undefined
         };
       });
@@ -287,7 +288,7 @@ export function createGroupPlansRepository(db: Database.Database,
     const priorHistory = step.failureHistory ?? [];
     const entry: StepFailureRecord = {
       attempt: priorHistory.length + 1,
-      taskId: step.taskId,
+      taskId: step.taskId, attemptId: receipt?.attemptId, git: diag?.git,
       ...(diag?.cause ? { cause: diag.cause } : {}),
       summary: diag?.summary ?? step.error ?? "上次执行失败",
       error: step.error ?? diag?.summary ?? "上次执行失败",
@@ -302,10 +303,10 @@ export function createGroupPlansRepository(db: Database.Database,
       ...(diag?.workerNote ? { workerNote: diag.workerNote } : {}),
       failedAt: step.completedAt ?? step.updatedAt ?? Date.now()
     };
-    const nextHistory = [...priorHistory, entry].slice(-5);
+    const nextHistory = [...priorHistory, entry];
     // Explicit continuation of an old, incorrectly typed non-writing task.
     // Keep the original failed receipt. The new attempt cannot write project files.
-    const correction = step.planKind === "edit" && !step.deliveryContract?.outputs.length
+    const correction = receipt?.groupDeliveryVersion !== 2 && step.planKind === "edit" && !step.deliveryContract?.outputs.length
       ? readOnlyAssignment(step.title, step.instruction) : undefined;
     return db.prepare(`UPDATE group_board_tasks SET status='queued', task_id=NULL, claimed_by_bot_id=NULL,
       delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, failure_history=?, updated_at=?,
