@@ -8,6 +8,14 @@ export type { UsageLogInput } from "./usage.js";
 export type { TaskRoundExecution } from "./tasks/rounds.js";
 export type { TaskTranscriptEntry, TaskVisionEntry } from "./tasks/transcript.js";
 export type { QueuedFollowUp } from "./tasks/follow-ups.js";
+export type {
+  GitRepositoryRegistration,
+  GitWorktreeRegistration,
+  TaskWorkspaceBindingRecord,
+  TaskWorkspaceMemberKind,
+  TaskWorkspaceState,
+  WorkspaceTaskRow
+} from "./git-workspace.js";
 export type { JobRow } from "./jobs.js";
 export type { PluginRow } from "./plugins.js";
 export type { BotAutomationRow } from "./bots/automations.js";

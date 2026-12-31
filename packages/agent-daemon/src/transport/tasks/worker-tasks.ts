@@ -9,6 +9,7 @@ import type { DeliveryContract } from "../../delivery/contract.js";
 import { bindRequest } from "../../system/group-requests.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { createWorktree } from "../../sandbox/git-worktree.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { linkCheckTask } from "../../system/github-check.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
 import type { TaskHost } from "./task-host.js";
@@ -163,6 +164,14 @@ export class WorkerTasks {
       return instruction;
     };
     const instruction = daemonDb.transaction(prepareWorker);
+    // 成员（worker/bot/group）派发的任务：记录仓库身份、成员、分支与工作树绑定。
+    if (isolation === "worktree") {
+      bindTaskWorkspace(daemonDb.db, taskId, {
+        worktree: worktree.worktreePath && worktree.branch && worktree.baseRef
+          ? { worktreePath: worktree.worktreePath, branch: worktree.branch, baseRef: worktree.baseRef }
+          : null
+      });
+    }
     this.host.workerCurrentInstruction.set(workerId, instruction.id);
     if (params.groupId && params.botId) {
       this.host.groupTasks.set(taskId, { groupId: params.groupId, threadId: params.groupThreadId, botId: params.botId });

@@ -1,6 +1,6 @@
 import { parseGroupReview, type GroupReviewDirective } from "@myagent/protocol-sdk";
 import { legacyDirective } from "./legacy-review.js";
-import type { DeliveryDiagnostic, StepFailureRecord } from "../system/delivery-diagnostic.js";
+export { failureStreak as consecutiveFailures } from "../system/delivery-diagnostic.js";
 import type { GroupPlan, GroupStepKind, PlannedWork, PlanEvent, ReviewRecord } from "./state.js";
 
 export interface ReviewedStep {
@@ -108,33 +108,13 @@ type ReviewResult = {
   notice: string;
 };
 
-/** The diagnostic category alone is too coarse. In particular, an exit code
- * and a later timeout are both execution_error. Count the contiguous suffix
- * supported by the recorded diagnostics, never every attempt on this step. */
-export function consecutiveFailures(
-  history: readonly Pick<StepFailureRecord, "cause" | "summary" | "governorStopReason">[],
-  diagnostic?: DeliveryDiagnostic, error?: string | null
-) {
-  const summary = (diagnostic?.summary ?? error)?.trim();
-  const stop = diagnostic?.execution?.governorStopReason;
-  let count = 1;
-  for (let i = history.length - 1; i >= 0; i--) {
-    const previous = history[i]!;
-    if (previous.cause !== diagnostic?.cause) break;
-    if (stop || previous.governorStopReason) {
-      if (stop !== previous.governorStopReason) break;
-    } else if (!summary || summary !== previous.summary?.trim()) break;
-    count++;
-  }
-  return count;
-}
-
 export interface FailedReviewStep {
   id: string;
   title: string;
   retryable: boolean;
   failureCount?: number;
   repeatedCause?: boolean;
+  escalation?: string;
   diagnosticSummary?: string;
 }
 
@@ -143,9 +123,14 @@ export function resolveReview(review: ReviewRecord | undefined, count: number,
   failed: readonly FailedReviewStep[]): ReviewResult {
   const only = failed.length === 1 && failed[0];
   if (failed.length) {
-    if (only && only.retryable && review?.round === 1 && review.verdict === "RETRY") {
+    if (only && !only.repeatedCause && only.retryable && review?.round === 1 && review.verdict === "RETRY") {
       return { event: { type: "retry", stepId: only.id, review }, notice: "总控已安排原负责人重试「" + only.title + "」。" };
     }
+    const escalated = failed.find(step => (step.failureCount ?? 0) >= 3 && step.repeatedCause);
+    if (escalated) return {
+      event: { type: "pause", reason: "invalid_delivery" },
+      notice: `步骤「${escalated.title}」同因连续失败三轮，已停止派发并升级人工核对。${escalated.escalation ?? ""}。请拆分步骤或明确调整基线后重新规划。`
+    };
     const repeated = failed.find(step => step.repeatedCause && (step.failureCount ?? 1) >= 2);
     if (repeated) {
       const detail = repeated.diagnosticSummary ? "（" + repeated.diagnosticSummary.slice(0, 160) + "）" : "";

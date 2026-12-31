@@ -11,6 +11,7 @@ import { captureTaskMemories } from "../../system/memory-auto.js";
 import { captureContribution, explicitMemoryRevision, canContributeTaskMemory } from "../../system/thread-memory.js";
 import { historySync } from "../../system/history-sync.js";
 import { checkForTask, validateCheckTask } from "../../system/github-check.js";
+import { refreshTaskWorkspaceBinding } from "../../system/task-workspace-lifecycle.js";
 import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
@@ -202,6 +203,12 @@ export class TaskLifecycle {
     });
     const instructionId = task.workerId ? this.host.workerCurrentInstruction.get(task.workerId) : undefined;
     const replaced = instructionId != null && daemonDb.getWorkerInstruction(instructionId)?.state === "overridden";
+    // 任务收尾：同步工作区绑定状态（终态/失败不删除工作树与分支）。
+    try {
+      refreshTaskWorkspaceBinding(daemonDb.db, taskId);
+    } catch (error) {
+      console.error(`[Daemon] 刷新任务工作区绑定失败 (${taskId}): ${String(error)}`);
+    }
     const receipt = this.tasks.receipts.recordOutcome(task, {
       status, attemptId: active?.attemptId, instructionId, commit: active?.preparationStarted,
       fileBaseline: active?.fileBaseline,

@@ -21,6 +21,13 @@ export interface DeliveryDiagnostic {
   git?: {
     baseRef?: string;
     headSha?: string;
+    worktreePath?: string;
+    actualBranch?: string;
+    treeSha?: string;
+    baseTree?: string;
+    stage?: string;
+    code?: string;
+    pendingFiles?: number;
     branch?: string;
     dirty?: boolean;
     changedFiles?: number;
@@ -41,6 +48,8 @@ export interface DeliveryDiagnostic {
 
 export interface StepFailureRecord {
   attempt: number;
+  attemptId?: string;
+  git?: DeliveryDiagnostic["git"];
   taskId: string | null;
   cause?: DeliveryFailureCause;
   summary: string;
@@ -161,7 +170,10 @@ export function buildNoCommitDiagnostic(params: {
   let cause: DeliveryFailureCause;
   let summary: string;
 
-  if (appliedWrites > 0) {
+  if (isDirty || committed?.hasChanges) {
+    cause = isDirty ? "worktree_dirty" : "writes_not_committed";
+    summary = isDirty ? "存在未提交修改，已保留工作树" : "仅检测到已有 HEAD，缺少本次新提交凭据";
+  } else if (appliedWrites > 0) {
     cause = isDirty ? "worktree_dirty" : "writes_not_committed";
     summary = isDirty
       ? `本地有 ${appliedWrites} 次文件写入且工作树存在未提交改动，未能形成相对于基线的新提交`
@@ -240,4 +252,30 @@ export function buildFailureDiagnostic(params: {
     },
     ...(workerNote ? { workerNote } : {})
   };
+}
+
+/** The diagnostic category alone is too coarse. In particular, an exit code
+ * and a later timeout are both execution_error. Count the contiguous suffix
+ * supported by the recorded diagnostics, never every attempt on this step. */
+export function failureStreak(
+  history: readonly Pick<StepFailureRecord, "cause" | "summary" | "governorStopReason" | "git" | "baseRef">[],
+  diagnostic?: DeliveryDiagnostic, error?: string | null
+) {
+  const summary = (diagnostic?.summary ?? error)?.trim();
+  const stop = diagnostic?.execution?.governorStopReason;
+  let count = 1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const previous = history[i]!;
+    if (previous.cause !== diagnostic?.cause) break;
+    // Older diagnostic records may lack a Git snapshot. A different known
+    // baseline or tree invalidates a streak even when the message is identical.
+    const base = previous.git?.baseRef ?? previous.baseRef;
+    if (base && diagnostic?.git?.baseRef && base !== diagnostic.git.baseRef) break;
+    if (previous.git?.treeSha && diagnostic?.git?.treeSha && previous.git.treeSha !== diagnostic.git.treeSha) break;
+    if (stop || previous.governorStopReason) {
+      if (stop !== previous.governorStopReason) break;
+    } else if (!summary || summary !== previous.summary?.trim()) break;
+    count++;
+  }
+  return count;
 }

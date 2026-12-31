@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { daemonDb as db, type GroupBoardTaskRow } from "../../db/sqlite.js";
 import type { GroupPlan } from "../../group-plan/state.js";
-import { observeWorktreeDirty, reviewWorktree } from "../../sandbox/worktree-transaction.js";
+import { deliverySnapshot, observeWorktreeDirty } from "../../sandbox/worktree-transaction.js";
 import { engineSettings } from "../../system/settings.js";
 import { items, roster, type Grant } from "./group-plan-context.js";
 
@@ -48,7 +48,11 @@ export function retryableInterruption(row: GroupBoardTaskRow, plan: GroupPlan, g
   if (!tools.length && db.db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND json_extract(event_json,'$.type')='dag.node_update' LIMIT 1").get(id)) return false;
   const info = { worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef, repoRoot: task.workspacePath };
   try {
-    return observeWorktreeDirty(info) === false && reviewWorktree(info).parent === task.baseRef;
+    const recorded = JSON.parse(db.groupStepReceipt(id)?.snapshotJson ?? "null");
+    const now = deliverySnapshot(info.worktreePath, info.baseRef);
+    return recorded?.dirty === false && recorded.actualBranch === info.branch && recorded.headSha === info.baseRef &&
+      recorded.treeSha === now.treeSha && recorded.baseTree === now.baseTree && now.headSha === info.baseRef &&
+      now.actualBranch === info.branch && observeWorktreeDirty(info) === false;
   } catch {
     return false;
   }

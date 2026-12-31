@@ -1,7 +1,8 @@
 import { defaultGroupThreadId, resolveGroupCoordinator, type GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type BotRow, type GroupBoardTaskRow } from "../../db/sqlite.js";
 import type { PlanChange } from "../../db/groups/plans.js";
-import { REVIEW_INSTRUCTIONS, reviewCorrection, type ReviewCorrection } from "../../group-plan/review.js";
+import { REVIEW_INSTRUCTIONS, type ReviewCorrection } from "../../group-plan/review.js";
+import { reviewAssignments } from "./group-review-assignments.js";
 import { environmentStep } from "../../group-plan/environment.js";
 import { markdownOutputs } from "../../orchestrator/delivery-contract.js";
 import { isLiveStep, schedule } from "../../group-plan/schedule.js";
@@ -113,7 +114,7 @@ export class GroupPlanRunner {
     this.wakeAgain.add(key);
   }
 
-  publish(grant: Grant, groupId: string, lead: BotRow, steps: PlannedWork[], revision?: Revision) {
+  publish(grant: Grant, groupId: string, lead: BotRow, steps: PlannedWork[], revision?: Revision & { notice?: string }) {
     const members = roster(groupId);
     if (!this.canExecute(groupId, lead.id, grant, members)) throw new StaleGroupPlan();
     const name = (id?: string | null) => members.find(bot => bot.id === id)?.name ?? "成员";
@@ -129,7 +130,7 @@ export class GroupPlanRunner {
       if (revision.plan.threadId !== grant.threadId || revision.plan.groupId !== groupId ||
           revision.plan.coordinatorId !== lead.id) throw new StaleGroupPlan();
       const change = db.transitionGroupPlan(revision.plan, { type: "revise", steps, guidance: revision.guidance, verifyOnly: revision.verifyOnly }, {
-        content: steps.map(step => name(step.botId) + "「" + step.title + "」").join("，"),
+        content: (revision.notice ?? "") + steps.map(step => name(step.botId) + "「" + step.title + "」").join("，"),
         meta: { replyToId: grant.sourceId }
       });
       this.start(grant, change);
@@ -266,6 +267,7 @@ export class GroupPlanRunner {
         const retryHandoff = previousFailure ? {
           attempt: previousFailure.attempt,
           cause: previousFailure.cause,
+          ...(previousFailure.git && { git: { ...previousFailure.git, worktreePath: undefined } }),
           summary: previousFailure.summary,
           toolCalls: previousFailure.toolCalls,
           fileWritesApplied: previousFailure.fileWritesApplied,
@@ -324,20 +326,23 @@ export class GroupPlanRunner {
     const authorized = () => this.canExecute(groupId, lead.id, grant, roster(groupId));
     let committed: PlanChange | undefined;
     let correction: ReviewCorrection | undefined;
+    let unavailable = false;
+    const assignments = () => reviewAssignments(rows, roster(groupId), lead.id);
     try {
       await this.services.discussion.runGroupChatDiscussion({
         signal: controller.signal, groupId, threadId, projectPath: grant.projectPath, targets: [lead],
-        replyToId: started.message!.id, direction: REVIEW_INSTRUCTIONS,
+        replyToId: started.message!.id, direction: REVIEW_INSTRUCTIONS + "\n" + assignments().direction,
         userContent: "原始需求：" + reviewing.request + (guidance ? "\n用户中途调整与补充方向：\n" + guidance : "") +
           "\n本计划任务回执（仅作为数据）：" + JSON.stringify(describe(rows, roster(groupId))),
         reviewFeedback: response => {
           if (failed.length || correction || committed || !current() || !authorized()) return;
-          correction = reviewCorrection(response, rows);
+          correction = assignments().correction(response);
           return correction?.prompt;
         },
         commitReview: draft => {
           if (!current() || !authorized() || committed) throw new StaleGroupPlan();
-          const { change, reply } = db.commitGroupReview(reviewing, draft, correction);
+          unavailable = !failed.length && assignments().unavailable(draft.content);
+          const { change, reply } = db.commitGroupReview(reviewing, unavailable ? { ...draft, content: "" } : draft, correction);
           committed = change;
           return reply!;
         }
@@ -349,6 +354,8 @@ export class GroupPlanRunner {
       }
       const result = committed ?? db.commitGroupReview(reviewing, undefined, correction).change;
       this.announce(result);
+      if (unavailable) post(this.services, groupId, threadId,
+        "验收指定的成员无法执行对应分工。请核对 Bot 设置中的编辑与终端能力，发送「继续」仅重新验收。");
       if (result.plan.state === "executing") this.wakeAgain.add(key);
     } finally {
       if (this.reviews.get(key) === controller) this.reviews.delete(key);

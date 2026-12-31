@@ -212,7 +212,7 @@ export function createGroupPlansRepository(db: Database.Database,
         case "retry": {
           const failed = prior.filter(row => row.status === "failed");
           const step = failed[0];
-          if (failed.length !== 1 || step?.id !== event.stepId || !step.taskId ||
+          if (failed.length !== 1 || step?.failureHistory?.length || step?.id !== event.stepId || !step.taskId ||
               !evidence.groupStepReceipt(step.taskId)?.retryablePlanningFailure) throw new StaleGroupPlan();
           retry(step);
           break;
@@ -248,13 +248,18 @@ export function createGroupPlansRepository(db: Database.Database,
       const rows = groupPlanSteps(plan);
       const failed = rows.filter(row => row.status === "failed").map(row => {
         const receipt = row.taskId ? evidence.groupStepReceipt(row.taskId) : undefined;
-        const failureCount = consecutiveFailures(row.failureHistory ?? [], receipt?.diagnostic, row.error);
+        const history = row.failureHistory ?? [];
+        const failureCount = consecutiveFailures(history, receipt?.diagnostic, row.error);
+        const repeatedCause = failureCount >= 2;
         return {
           id: row.id,
           title: row.title,
           retryable: !!receipt?.retryablePlanningFailure,
           failureCount,
-          repeatedCause: failureCount > 1,
+          repeatedCause,
+          escalation: failureCount >= 3 ? [...history.slice(-2).map(item => item.summary),
+            receipt?.diagnostic?.summary ?? row.error ?? "未知"].map(text => text.slice(0, 90)).join(" / ") +
+            `；现场：${receipt?.diagnostic?.git?.branch ?? row.taskId ?? row.id}` : undefined,
           diagnosticSummary: receipt?.diagnostic?.summary ?? row.error ?? undefined
         };
       });
@@ -291,7 +296,7 @@ export function createGroupPlansRepository(db: Database.Database,
     const priorHistory = step.failureHistory ?? [];
     const entry: StepFailureRecord = {
       attempt: (priorHistory.at(-1)?.attempt ?? priorHistory.length) + 1,
-      taskId: step.taskId,
+      taskId: step.taskId, attemptId: receipt?.attemptId, git: diag?.git,
       ...(diag?.cause ? { cause: diag.cause } : {}),
       summary: diag?.summary ?? step.error ?? "上次执行失败",
       error: step.error ?? diag?.summary ?? "上次执行失败",
@@ -306,10 +311,10 @@ export function createGroupPlansRepository(db: Database.Database,
       ...(diag?.workerNote ? { workerNote: diag.workerNote } : {}),
       failedAt: step.completedAt ?? step.updatedAt ?? Date.now()
     };
-    const nextHistory = [...priorHistory, entry].slice(-5);
+    const nextHistory = [...priorHistory, entry];
     // Explicit continuation of an old, incorrectly typed non-writing task.
     // Keep the original failed receipt. The new attempt cannot write project files.
-    const correction = step.planKind === "edit" && !step.deliveryContract?.outputs.length
+    const correction = receipt?.groupDeliveryVersion !== 2 && step.planKind === "edit" && !step.deliveryContract?.outputs.length
       ? readOnlyAssignment(step.title, step.instruction) : undefined;
     return db.prepare(`UPDATE group_board_tasks SET status='queued', task_id=NULL, claimed_by_bot_id=NULL,
       delivery_attempt_id=NULL, output=NULL, error=NULL, completed_at=NULL, failure_history=?, updated_at=?,

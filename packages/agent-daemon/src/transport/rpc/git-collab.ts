@@ -14,7 +14,7 @@ import { admissions } from '../../db/offline-inbox.js';
 
 export class GitCollabRpc {
  readonly routes:Record<string,RpcHandler>={};
- private service:CollabService;
+ readonly service:CollabService;
  constructor(private events:DaemonEvents){
    this.service=new CollabService({
      journal:new SqliteJournal(daemonDb.db),
@@ -25,9 +25,9 @@ export class GitCollabRpc {
        return {...settings.git,registeredProjects:daemonDb.listProjects().map(p=>p.path),permits:path=>!actor.remote||!policy.workspaceDenial(path),tasks:daemonDb.db.prepare(`SELECT id,title,status,worktree_state worktreeState,worktree_path worktreePath,branch_name branchName,base_ref baseRef FROM tasks WHERE worktree_path IS NOT NULL ORDER BY created_at ASC`).all() as TaskBranchRow[]};
      },
      approval:id=>daemonDb.db.prepare('SELECT * FROM approvals WHERE id=?').get(id) as Approval|undefined,
-     requestApproval:(taskId,plan,targets,planFingerprint)=>{
+     requestApproval:(taskId,plan,targets,planFingerprint,actor)=>{
        const approvalId=`git_${randomUUID()}`;
-       const payload={planId:plan.planId,planFingerprint,action:plan.action,repoId:plan.repo.repoId,targets,expiresAt:plan.expiresAt,details:plan.targets,message:plan.message};
+       const payload={identity:actor.nlq?.identity,conversation:actor.nlq?.conversation,taskId,effects:plan.effects,excludes:plan.excludes,planId:plan.planId,planFingerprint,action:plan.action,repoId:plan.repo.repoId,targets,expiresAt:plan.expiresAt,details:plan.targets,message:plan.message};
        const key=digest(payload);
        const pending=daemonDb.db.prepare(`SELECT id FROM approvals WHERE action_type=? AND status='pending' AND json_extract(payload,'$.key')=?`).get(`git.${plan.action}`,key) as {id:string}|undefined;
        if(pending)return pending.id;

@@ -6,6 +6,7 @@ import { daemonDb, type WorkerRow, type WorkerInstructionRow } from "../../db/sq
 import { scanLocalAgents } from "../../model-pool/local-agents.js";
 import { reviewWorktree, type WorktreeRevision, createWorktree } from "../../sandbox/git-worktree.js";
 import { beginAttempt } from "../../system/task-settlement.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { CLI_IDLE_MS } from "../../workers/cli-runtime.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
@@ -108,6 +109,7 @@ export class CliTasks {
     if (params.groupId && params.botId) {
       this.host.groupTasks.set(taskId, { groupId: params.groupId, threadId: params.groupThreadId, botId: params.botId });
     }
+    bindTaskWorkspace(daemonDb.db, taskId, { worktree: worktree ?? undefined });
 
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, { prompt: spec, source: params.runId ? "run" : "user" });
     daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });

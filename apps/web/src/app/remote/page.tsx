@@ -233,15 +233,17 @@ export default function RemotePage() {
       setWorkspace(prev => projectList?.some(project => project.path === prev) ? prev : projectList?.[0]?.path ?? "");
       setWorktreeFolder(prev => projectList?.some(project => project.path === prev) ? prev : "");
       setRemoteAllowGitWrite(client.capabilities.includes("remote.git.write.v1"));
+      // 真实后端通过 remote.status 暴露当前宿主的实时 capabilities（settings.get 不在远端白名单内）。
+      // 当前后端尚未发布 remote.git.write.v1 时，远控端严格保持只读，不呈现假可执行写入口。
       void client
-        .request<{ remote?: { allowGitWrite?: boolean } }>("settings.get", {})
-        .then((cfg) => {
-          if (client === clientRef.current && typeof cfg?.remote?.allowGitWrite === "boolean") {
-            setRemoteAllowGitWrite(cfg.remote.allowGitWrite);
+        .request<{ enabled?: boolean; capabilities?: string[] }>("remote.status", {})
+        .then((status) => {
+          if (client === clientRef.current && Array.isArray(status?.capabilities)) {
+            setRemoteAllowGitWrite(status.capabilities.includes("remote.git.write.v1"));
           }
         })
         .catch(() => {
-          /* 若远端未暴露 settings.get，保持 capability / 默认只读判断 */
+          /* 若宿主未返回 capabilities，保持握手期能力位 / 默认只读判断 */
         });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -690,6 +692,7 @@ export default function RemotePage() {
               selectedProjectPath={workspace}
               onSelectProjectPath={setWorkspace}
               remoteAllowGitWrite={remoteAllowGitWrite}
+              onPermissionDowngraded={() => setRemoteAllowGitWrite(false)}
               adapter={gitAdapter}
               refreshSignal={gitRefreshSignal}
               onSummaryChange={setGitBadge}
@@ -707,12 +710,23 @@ export default function RemotePage() {
               {approvals.length === 0 && <p className="text-xs text-muted-foreground">暂无待审批</p>}
               {approvals.map((item) => {
                 const isGitApproval = item.actionType.startsWith("git.");
+                const gitDesktopOnly = isGitApproval && (item.approvalId.startsWith("git_") || !remoteAllowGitWrite);
+                const detailTargets = item.payload?.details ?? [];
                 const needsSecond = Boolean(
-                  isGitApproval && item.payload?.targets?.some((t) => t.requiresSecondConfirm || t.targetProtected)
+                  isGitApproval &&
+                    (item.payload?.targets?.some((t) => t.requiresSecondConfirm || t.targetProtected) ||
+                      detailTargets.some(
+                        (d) =>
+                          ("requiresSecondConfirm" in d && d.requiresSecondConfirm) ||
+                          ("targetProtected" in d && d.targetProtected)
+                      ))
                 );
-                const expired = Boolean(item.payload?.expiresAt && Date.now() > item.payload.expiresAt);
+                const expired = Boolean(item.payload?.expiresAt && Date.now() >= item.payload.expiresAt);
+                const stale = Boolean(item.payload?.stale);
                 const acked = Boolean(gitApprovalAck[item.approvalId]);
-                const remoteDiscardBlocked = item.actionType === "git.discard";
+                const remoteDiscardBlocked = item.actionType === "git.discard" || item.actionType === "git.discardPlan";
+                const approveDisabled =
+                  busy || remoteDiscardBlocked || gitDesktopOnly || expired || stale || (needsSecond && !acked);
                 return (
                   <div key={item.approvalId} className="rounded-lg border border-border p-3 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5 font-medium">
@@ -737,17 +751,35 @@ export default function RemotePage() {
                             {item.payload?.botName ? ` · 由 @${item.payload.botName} 请求` : ""}
                           </div>
                         )}
-                        {item.payload?.targets?.map((t, i) => (
-                          <div key={t.targetKey ?? i} className="font-mono">
-                            {t.sourceBranch && t.targetBranch
-                              ? `${t.sourceBranch} → ${t.targetBranch}`
-                              : t.remote && t.remoteBranch
-                                ? `${t.branch ?? ""} → ${t.remote}/${t.remoteBranch}`
-                                : t.branch ?? t.worktreePath ?? "目标"}
-                            {t.targetProtected ? "（受保护分支）" : ""}
+                        {detailTargets.length > 0
+                          ? detailTargets.map((d, i) => (
+                              <div key={d.targetKey ?? i} className="font-mono">
+                                {"sourceBranch" in d && "targetBranch" in d
+                                  ? `${d.sourceBranch} → ${d.targetBranch}`
+                                  : "remote" in d && "localBranch" in d
+                                    ? `${d.localBranch} → ${d.remote}/${d.remoteBranch}`
+                                    : d.branch}
+                                {"targetProtected" in d && d.targetProtected ? "（受保护分支）" : ""}
+                              </div>
+                            ))
+                          : item.payload?.targets?.map((t, i) => (
+                              <div key={t.targetKey ?? i} className="font-mono">
+                                {t.sourceBranch && t.targetBranch
+                                  ? `${t.sourceBranch} → ${t.targetBranch}`
+                                  : t.remote && t.remoteBranch
+                                    ? `${t.branch ?? ""} → ${t.remote}/${t.remoteBranch}`
+                                    : t.branch ?? t.worktreePath ?? t.targetKey ?? "目标"}
+                                {t.targetProtected ? "（受保护分支）" : ""}
+                              </div>
+                            ))}
+                        {item.payload?.message && <div>提交说明：{item.payload.message}</div>}
+                        {(item.payload?.excludesSummary || item.payload?.excludes?.length) && (
+                          <div>
+                            不会处理：
+                            {item.payload.excludesSummary ??
+                              item.payload.excludes?.map((e) => e.label).join("、")}
                           </div>
-                        ))}
-                        {item.payload?.excludesSummary && <div>不会处理：{item.payload.excludesSummary}</div>}
+                        )}
                         {item.payload?.planFingerprint && (
                           <div className="font-mono text-muted-foreground">
                             快照指纹：{item.payload.planFingerprint.slice(0, 12)}
@@ -763,12 +795,17 @@ export default function RemotePage() {
                         远程设备永久禁止批准「丢弃改动」，请在桌面端本机处理。
                       </p>
                     )}
-                    {expired && (
+                    {!remoteDiscardBlocked && gitDesktopOnly && (
                       <p role="alert" className="mt-1.5 text-[11px] text-[var(--warning-fg)]">
-                        该审批已过期，无法允许，请拒绝并在桌面端重新发起。
+                        Git 交付审批仅支持在本机桌面端人工批准，远端不可直接批准执行。
                       </p>
                     )}
-                    {needsSecond && !remoteDiscardBlocked && !expired && (
+                    {(expired || stale) && (
+                      <p role="alert" className="mt-1.5 text-[11px] text-[var(--warning-fg)]">
+                        {stale ? "目标快照已变化，该审批已作废，请在桌面端重新发起。" : "该审批已过期，无法允许，请拒绝并在桌面端重新发起。"}
+                      </p>
+                    )}
+                    {needsSecond && !remoteDiscardBlocked && !gitDesktopOnly && !expired && !stale && (
                       <label className="mt-2 flex min-h-10 cursor-pointer items-center gap-2 rounded bg-[var(--warning-bg)] px-2 py-1.5 text-[11px] text-[var(--warning-fg)]">
                         <input
                           type="checkbox"
@@ -786,7 +823,7 @@ export default function RemotePage() {
                         size="sm"
                         variant="success"
                         className="min-h-10 flex-1 sm:flex-none"
-                        disabled={busy || remoteDiscardBlocked || expired || (needsSecond && !acked)}
+                        disabled={approveDisabled}
                         onClick={() => void resolveApproval(item.approvalId, true)}
                       >
                         允许

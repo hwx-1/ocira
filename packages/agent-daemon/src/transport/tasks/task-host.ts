@@ -50,6 +50,7 @@ export interface BoardMessage {
 
 /** Daemon integrations used by tasks. Each module selects just the operations it needs. */
 export interface TaskHost {
+  readonly collab?: import("../../git/collab-intent.js").CollabTurns;
   readonly appendGroupBoardMessage: (row: BoardMessage) => void;
   readonly askFromTask: (taskId: string, question: string, subject?: string) => { messageId: number; delivered: boolean; hint: string };
   readonly boardTaskView: (row: GroupBoardTaskRow) => GroupBoardTaskView;

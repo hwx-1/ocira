@@ -6,14 +6,29 @@ import type { PauseReason } from "../../group-plan/state.js";
  * attempt in an older plan always gets the current file policy. */
 export function migrateGroupDeliveryVersion(db: Database.Database) {
   const fields = db.pragma("table_info(task_attempts)") as { name: string }[];
-  if (fields.some(field => field.name === "group_delivery_version")) return;
-  db.exec(`ALTER TABLE task_attempts ADD COLUMN group_delivery_version INTEGER NOT NULL DEFAULT 2;
+  if (!fields.some(field => field.name === "group_delivery_version")) {
+    db.exec(`ALTER TABLE task_attempts ADD COLUMN group_delivery_version INTEGER NOT NULL DEFAULT 2;
     UPDATE task_attempts SET group_delivery_version=1
     WHERE status='completed' AND id IN (
       SELECT b.delivery_attempt_id FROM group_board_tasks b
       JOIN task_attempts a ON a.id=b.delivery_attempt_id AND a.task_id=b.task_id
       WHERE b.plan_source IS NOT NULL AND b.status='completed' AND b.delivery_attempt_id IS NOT NULL
     );`);
+  }
+  if (!fields.some(field => field.name === "legacy_group_base")) {
+    // Before baseTree was recorded, a completed attempt used the task baseline.
+    // Pin it once, only for the original completed delivery. Never infer it for retries.
+    db.exec(`ALTER TABLE task_attempts ADD COLUMN legacy_group_base TEXT;
+      UPDATE task_attempts AS a SET legacy_group_base=t.base_ref
+      FROM tasks AS t JOIN group_board_tasks AS b ON b.task_id=t.id
+      WHERE a.id=b.delivery_attempt_id AND a.task_id=t.id AND a.status='completed'
+        AND b.status='completed' AND b.plan_source IS NOT NULL AND t.isolation='worktree'
+        AND CASE WHEN json_valid(a.receipt_json) THEN
+          json_extract(a.receipt_json,'$.delivery')='task_branch'
+          AND json_type(a.receipt_json,'$.baseTree') IS NULL
+          AND json_type(a.receipt_json,'$.baseRef') IS NULL
+          AND json_type(a.receipt_json,'$.revision.tree')='text' END;`);
+  }
 }
 
 /** One-time import for old installations. Only the latest plan in each thread can be resumed.

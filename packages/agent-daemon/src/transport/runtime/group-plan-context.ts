@@ -26,7 +26,8 @@ export function items(plan: GroupPlan) {
 }
 export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
   return rows.map(row => {
-    const receipt = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
+    const proof = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
+    const receipt = proof && { ...proof, snapshotJson: undefined };
     const history = row.failureHistory ?? [];
     const repeatedFailure = row.status === "failed" &&
       consecutiveFailures(history, receipt?.diagnostic, row.error) > 1;
@@ -34,7 +35,8 @@ export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
     return {
       id: row.id, kind: row.planKind, title: row.title, bot: members.find(b => b.id === row.assigneeBotId)?.name,
       instruction: row.instruction.slice(0, 1200), status: row.status, taskId: row.taskId, dependencies: row.dependencyIds,
-      receipt,
+      receipt: receipt?.diagnostic?.git ? { ...receipt, diagnostic: { ...receipt.diagnostic,
+        git: { ...receipt.diagnostic.git, worktreePath: undefined } } } : receipt,
       ...(history.length > 0 && {
         attemptCount,
         repeatedFailure,

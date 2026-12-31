@@ -82,7 +82,7 @@ export class DagTools {
 
   constructor(
     private readonly host: Pick<TaskHost,
-      | "appendGroupBoardMessage" | "askFromTask" | "broadcast" | "busyGroupBotIds"
+      | "collab" | "appendGroupBoardMessage" | "askFromTask" | "broadcast" | "busyGroupBotIds"
       | "cliRuntime" | "createMemoryTools" | "desktopBrowser" | "emit" | "emitBoardUpdated" | "isGroupBoardTask" | "jobManager"
       | "mailboxView" | "ptyRunner" | "sendMailbox" | "dispatchQuestion" | "waitForWorker" | "workerView"
     >,
@@ -165,6 +165,17 @@ export class DagTools {
           !task?.untrustedEvent && !round?.disableDocumentOutput && !taskToolRestrictions(round?.rawPrompt ?? "").noTerminal;
         const tools = {
           ...fsTools,
+          ...(this.host.collab && task && !options?.delegated && !request &&
+            this.tasks.approvals.isDesktopAttempt(task, abortSignal) && {
+            "git.collab": tool({
+              description: "只读扫描同仓库全部工作树、未提交文件或预览统一提交计划。不推断编辑器来源，不可批准或执行。",
+              parameters: z.object({ preview: z.boolean().optional() }).strict(),
+              execute: async ({ preview }) => {
+                if (!this.tasks.approvals.isDesktopAttempt(daemonDb.getTask(taskId), abortSignal)) throw new Error("UNSUPPORTED_BY_SOURCE");
+                return this.host.collab!.inspect(task.workspacePath, preview);
+              }
+            })
+          }),
           "pty.execCommand": this.host.ptyRunner.createExecTool(primary, taskId, this.host.jobManager, abortSignal, extra, !options?.delegated),
           ...(!options?.delegated && this.host.jobManager.createTools(primary, taskId)),
           // Only the built-in adapter can attest local origin. Remote control uses a separate RPC.

@@ -1,3 +1,4 @@
+import { parseCollabIntent } from "../../git/collab-intent.js";
 import { groupWorkerScope } from "../../system/group-handoff.js";
 import { restoreGroupDrafts } from "./group-drafts.js";
 import { assertReady, captureFiles } from "../../delivery/evidence.js";
@@ -44,7 +45,7 @@ interface TaskExecution {
 
 export class TaskPreparation {
   constructor(
-    private readonly host: Pick<TaskHost, "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady" | "appendGroupBoardMessage">,
+    private readonly host: Pick<TaskHost, "collab" | "broadcast" | "isGroupBoardTask" | "pluginRuntimeReady" | "appendGroupBoardMessage">,
     private readonly tasks: Pick<TaskRuntime, "dag" | "state" | "worktrees" | "approvals" | "tools" | "context">
   ) {}
 
@@ -126,6 +127,21 @@ export class TaskPreparation {
     // files, and preparing a worktree also opts it into automatic commit.
     const ordinary = taskRecord && !taskRecord.groupId && !taskRecord.workerId && !taskRecord.botId &&
       !taskRecord.parentTaskId && !taskRecord.untrustedEvent && !request && !expertId && !attachmentIds.length;
+    const git = ordinary && parseCollabIntent(rawPrompt);
+    if (git && taskRecord && this.host.collab) {
+      entry.contextOnly = true;
+      const current = () => this.tasks.approvals.isDesktopAttempt(daemonDb.getTask(taskId), controller.signal);
+      const content = !current() || execution?.disableDocumentOutput || taskRecord.worktreeState === "active"
+        ? "UNSUPPORTED_BY_SOURCE：请在本机项目对话中单独操作 Git。"
+        : await this.host.collab.handle({ cwd: taskRecord.workspacePath, conversation: taskId, taskId,
+            owner: namedAgentOwner(), messageId: String(round), current,
+            writable: () => !taskRecord.requirePlanApproval && execution?.turnMode !== "plan" &&
+              execution?.turnMode !== "clarify" && execution?.turnIntent !== "clarify" &&
+              !turnAnalysis?.constraints.noWrite && !turnAnalysis?.constraints.noTerminal &&
+              engineSettings.get().sandbox.mode !== "read-only" }, git);
+      entry.transcript = { content, publish: true };
+      return "completed";
+    }
     entry.contextOnly = !!ordinary && !!(turnAnalysis?.constraints.noTools && turnAnalysis.constraints.diagnosisOnly ||
       reportRequested(rawPrompt) || round > 1 && resumeSelection(rawPrompt, "failed") &&
       this.tasks.context.getPriorWorkflow(taskId, round, controller.signal)?.reportOnly);

@@ -1,3 +1,4 @@
+import { parseCollabIntent } from "../../git/collab-intent.js";
 import type { WebSocket } from "ws";
 import type { CoreMessage } from "ai";
 import type { AttachmentInfo, ChatMessageView, ChatTurnTarget } from "@myagent/protocol-sdk";
@@ -18,7 +19,7 @@ import { chatBrowser } from "./chat-browser.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
 export class ChatStream {
-  constructor(private readonly services: Pick<DaemonRuntime, "plugins" | "chat" | "chatMcp" | "chatComputer" | "connections" | "events" | "memory" | "terminal">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "collab" | "plugins" | "chat" | "chatMcp" | "chatComputer" | "connections" | "events" | "memory" | "terminal">) {}
 
   /**
    * 多轮对话流：会话历史由 daemon 持久化并按 sessionId 续接，
@@ -33,6 +34,7 @@ export class ChatStream {
       browserOwner?: string;
       mcpOwner?: string;
       committedUserId?: number;
+      gitTurn?: { owner: string; cwd?: string | null; id: number };
       replacement?: { target: ChatTurnTarget; owner?: string; user: {role: "user"; content: string; images: string[]; attachmentIds: string[]} };
       memoryCapture?: Omit<Parameters<typeof captureChatMemories>[0], "sessionId" | "assistantMessageId"> & { canSave(): boolean };
       memoryReadGuard?: () => boolean;
@@ -104,6 +106,24 @@ export class ChatStream {
       if (savedUser?.role === "user" && savedUser.id === options.committedUserId) {
         const { id, role, content, createdAt } = savedUser;
         committedUser = { id, role, content, createdAt, sessionId };
+      }
+      const turn = options.gitTurn;
+      const git = turn && savedUser?.role === "user" && savedUser.id === turn.id && parseCollabIntent(savedUser.content);
+      if (turn && git) {
+        const current = () => !controller.signal.aborted && this.services.connections.agentOwner(ws) === turn.owner &&
+          this.services.connections.isStdio(ws) && !this.services.connections.remotePairingIds.has(ws);
+        assistantText = turn.cwd ? await this.services.collab.handle({ cwd: turn.cwd, owner: turn.owner,
+          conversation: sessionId, messageId: String(turn.id), current,
+          writable: () => engineSettings.get().sandbox.mode !== "read-only" }, git)
+          : "请先选择一个已登记项目，未执行 Git 操作。";
+        if (!current()) assistantText = "";
+        if (assistantText) {
+          persistReply(assistantText, true);
+          this.services.connections.sendTo(ws, { type: "chat.delta", ...ids, delta: assistantText });
+        }
+        this.services.connections.sendTo(ws, { type: "chat.done", ...ids, messageId, committedTurn: committedTurn(),
+          cancelled: controller.signal.aborted, logicalModelId: "", endpointId: "", fellBack: false });
+        return;
       }
       await this.services.plugins.pluginRuntimeReady;
       const remote = this.services.connections.remotePairingIds.has(ws);

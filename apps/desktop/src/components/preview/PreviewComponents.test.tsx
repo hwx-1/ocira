@@ -5,6 +5,7 @@ import { Markdown } from "../thread/Markdown";
 import { DocumentCards } from "../thread/DocumentCards";
 import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
 import { MarkdownDocumentView } from "./MarkdownDocumentView";
+import { HighlightedSourceView } from "./HighlightedSourceView";
 import { PreviewPane } from "./PreviewPane";
 import { UnifiedPreviewBody } from "./UnifiedPreviewBody";
 import { usePreviewStore } from "../../store/preview";
@@ -16,6 +17,13 @@ describe("预览 UI 组件集成渲染", () => {
   afterEach(() => {
     usePreviewStore.setState(initialPreview, true);
     useShell.setState(initialShell, true);
+  });
+
+  it("源码预览的行号和正文随同一个代码字号缩放", () => {
+    const html = renderToStaticMarkup(<HighlightedSourceView source={"one\ntwo"} />);
+    expect(html).toContain('aria-hidden="true" data-code-text=""');
+    expect(html).not.toMatch(/text-\[\d+px\]/);
+    expect(html).toContain("<div>1</div><div>2</div>");
   });
 
   it("Markdown 支持图片、Callout 提示块、标题锚点以及 HTML/Mermaid 代码块预览切换", () => {

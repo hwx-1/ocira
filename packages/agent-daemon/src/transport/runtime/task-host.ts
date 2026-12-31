@@ -4,11 +4,12 @@ import { desktopBrowserClient } from "./chat-browser.js";
 
 /** Resolve live instances at call time, including services started after the RPC table is built. */
 export function createTaskHost(services: Pick<DaemonRuntime,
-    | "autoDispatch" | "board" | "bots" | "connections" | "dispatch" | "events"
+    | "collab" | "autoDispatch" | "board" | "bots" | "connections" | "dispatch" | "events"
     | "groupEvents" | "instructions" | "mailbox" | "memory" | "plugins"
     | "projects" | "skills" | "terminal" | "workers"
   >): TaskHost {
   return {
+    collab: services.collab,
     appendGroupBoardMessage: (...args) => services.board.appendGroupBoardMessage(...args),
     askFromTask: (...args) => services.mailbox.askFromTask(...args),
     boardTaskView: (...args) => services.board.boardTaskView(...args),

@@ -12,11 +12,12 @@ export function HighlightedSourceView({ source, language = "" }: HighlightedSour
   const tokens = useMemo(() => highlightCode(source, language), [source, language]);
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col overflow-auto bg-subtle/40 font-code text-[12px] leading-[1.68]">
+    <div className="flex h-full min-h-0 w-full flex-col overflow-auto bg-subtle/40 font-code leading-[1.68]">
       <div className="flex min-w-max py-3">
         <div
           aria-hidden="true"
-          className="select-none border-r border-line/60 px-3 text-right text-[11px] text-fg-faint tabular-nums"
+          data-code-text=""
+          className="select-none border-r border-line/60 px-3 text-right text-fg-faint tabular-nums"
         >
           {lines.map((_, idx) => (
             <div key={idx}>{idx + 1}</div>

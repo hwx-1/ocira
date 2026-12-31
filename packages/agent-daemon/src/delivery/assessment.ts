@@ -29,7 +29,10 @@ export function assessAttemptFiles(task: TaskRow, attemptId: string, baseline?: 
 
   function verifyTree(info: WorktreeInfo, tree: string): { files: FileDelivery; detail?: string } | undefined {
     if (!result || !baseline?.outputs.length) return;
-    const { missing, outside, ignored } = checkDeliveryTree(info, tree, baseline.outputs, versions);
+    // Direct group conversations declare required files. Only handoffs and
+    // planned steps restrict the complete set of paths in this commit.
+    const strict = !!versions || !!(task.groupId && db.findGroupBoardTaskByTaskId(task.id)?.planSourceId);
+    const { missing, outside, ignored } = checkDeliveryTree(info, tree, baseline.outputs, versions, strict);
     if (!missing && !outside) return;
     const files: FileDelivery = {
       ...result,

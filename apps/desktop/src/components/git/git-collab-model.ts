@@ -1,5 +1,6 @@
 import {
   DEFAULT_PROTECTED_BRANCHES,
+  GIT_COLLAB_ERROR_CODES,
   GIT_COLLAB_RPC_METHODS,
   canReconcileOpState,
   isTerminalOpState,
@@ -127,6 +128,8 @@ function unwrapResponse<T>(raw: GitCollabResponse<T> | T): T {
   return raw as T;
 }
 
+const KNOWN_ERROR_CODE_SET = new Set<string>(GIT_COLLAB_ERROR_CODES);
+
 export function extractGitCollabError(err: unknown): GitOperationError {
   if (err instanceof GitCollabRpcError) {
     return { code: err.code, message: err.message, detail: err.detail };
@@ -134,12 +137,29 @@ export function extractGitCollabError(err: unknown): GitOperationError {
   if (err && typeof err === "object") {
     const obj = err as { code?: string; message?: string; data?: { code?: string; detail?: GitOperationError["detail"] } };
     const code = (obj.data?.code ?? obj.code) as GitCollabErrorCode | undefined;
-    if (typeof code === "string" && code) {
+    if (typeof code === "string" && KNOWN_ERROR_CODE_SET.has(code)) {
       return {
         code,
         message: obj.message ?? String(err),
         detail: obj.data?.detail
       };
+    }
+    const rawMsg = typeof obj.message === "string" ? obj.message.trim() : "";
+    if (rawMsg) {
+      for (const known of GIT_COLLAB_ERROR_CODES) {
+        if (rawMsg === known || rawMsg.startsWith(`${known}：`) || rawMsg.startsWith(`${known}:`)) {
+          return { code: known, message: rawMsg, detail: obj.data?.detail };
+        }
+      }
+      if (rawMsg.includes("未开放远程 Git 写入") || rawMsg.includes("桌面端未开放远程")) {
+        return { code: "REMOTE_WRITE_DISABLED", message: rawMsg };
+      }
+      if (rawMsg.includes("不在远程开放范围") || rawMsg.includes("无法确认仓库范围")) {
+        return { code: "PROJECT_OUT_OF_SCOPE", message: rawMsg };
+      }
+      if (rawMsg.includes("不提供破坏性丢弃") || rawMsg.includes("只能在本机桌面端")) {
+        return { code: "UNSUPPORTED_BY_SOURCE", message: rawMsg };
+      }
     }
   }
   return {
@@ -645,6 +665,14 @@ export function formatFourPartError(error: GitOperationError): FourPartNotice {
         scope: error.message || "Bot 发起或远程写操作必须经人工确认",
         sideEffect: "尚未执行任何 Git 命令",
         nextStep: "请在审批队列中核对计划详情并决定是否批准",
+        tone: "warn"
+      };
+    case "UNSUPPORTED_BY_SOURCE":
+      return {
+        what: "当前来源不支持该操作",
+        scope: error.message || "此动作仅限本机桌面端或尚未对当前入口开放",
+        sideEffect: "已拒绝执行，仓库未发生任何变化",
+        nextStep: "请在本机桌面端使用受支持的提交、合并或推送入口",
         tone: "warn"
       };
     default:
