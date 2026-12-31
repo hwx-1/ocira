@@ -11,6 +11,7 @@ import { resolveTurnIntent } from "../../orchestrator/prompt-intent.js";
 import { createWorktree, type WorktreeInfo } from "../../sandbox/git-worktree.js";
 import { isImageAttachment, parseTaskAttachmentIds, requireAttachments } from "../../system/attachments.js";
 import { resolveTaskWorkspace } from "../../system/task-workspace.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { requireSummonedSkillsPrompt } from "../../skills/local-skills.js";
 import { loadBotPrompt } from "../../system/bot-store.js";
 import { memoryCaptureEnabled } from "../../system/memory-auto.js";
@@ -98,6 +99,10 @@ export class TaskCommands {
         daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
         admission?.accept({ taskId, status: "queued", round: 1 });
       });
+      // 任务创建即记录工作区绑定（独立工作树任务；延迟创建工作树时为 pending，物化后刷新）。
+      if (isolation === "worktree") {
+        bindTaskWorkspace(daemonDb.db, taskId, { worktree: worktree ?? undefined });
+      }
       if (worktree) {
         this.host.broadcast({
           type: "worktree.created",

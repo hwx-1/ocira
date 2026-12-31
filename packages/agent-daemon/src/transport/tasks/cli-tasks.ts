@@ -6,6 +6,7 @@ import { daemonDb, type WorkerRow, type WorkerInstructionRow } from "../../db/sq
 import { scanLocalAgents } from "../../model-pool/local-agents.js";
 import { reviewWorktree, type WorktreeRevision, createWorktree } from "../../sandbox/git-worktree.js";
 import { beginAttempt } from "../../system/task-settlement.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { CLI_IDLE_MS } from "../../workers/cli-runtime.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
@@ -106,6 +107,10 @@ export class CliTasks {
     if (params.groupId && params.botId) {
       this.host.groupTasks.set(taskId, { groupId: params.groupId, threadId: params.groupThreadId, botId: params.botId });
     }
+    // CLI 工作树任务：记录独立的仓库/成员/分支/工作树/基线绑定。
+    bindTaskWorkspace(daemonDb.db, taskId, {
+      worktree: { worktreePath: worktree.worktreePath, branch: worktree.branch, baseRef: worktree.baseRef }
+    });
 
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, { prompt: spec, source: params.runId ? "run" : "user" });
     daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
