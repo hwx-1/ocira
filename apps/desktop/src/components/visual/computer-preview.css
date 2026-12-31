@@ -50,11 +50,11 @@
   min-width: 0;
   color: var(--text-primary);
   overflow-wrap: anywhere;
-  font-size: 12px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
 }
 .oc-computer-request p { margin: 0; }
-.oc-computer-title { display: flex; align-items: flex-start; gap: 7px; font-size: 13px; }
+.oc-computer-title { display: flex; align-items: flex-start; gap: 7px; font-size: var(--fs-base); }
 .oc-computer-title > svg { flex: none; color: var(--amber); margin-top: 2px; }
 .oc-computer-title strong { font-weight: 580; }
 .oc-computer-request[data-remote=true] .oc-computer-title > svg { color: var(--red); }
@@ -64,7 +64,7 @@
   flex-wrap: wrap;
   gap: 0 10px;
   padding: 2px 0 0 23px;
-  font-size: 11.5px;
+  font-size: var(--fs-xs-plus);
   color: var(--text-secondary);
 }
 .oc-computer-target strong { font-weight: 550; }
@@ -88,7 +88,7 @@
 .oc-computer-request .oc-computer-note {
   margin-top: 7px;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--fs-xs-plus);
 }
 .oc-computer-request[data-remote=true] .oc-computer-note { color: var(--red); }
 .oc-computer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 13px; }
@@ -111,7 +111,7 @@
     grid-template-columns: minmax(0, 1fr) auto;
     column-gap: 12px;
   }
-  .oc-inline-computer .oc-computer-title { font-size: 14px; }
+  .oc-inline-computer .oc-computer-title { font-size: var(--fs-lg); }
   .oc-inline-computer .oc-computer-target { grid-column: 1; }
   .oc-inline-computer .oc-computer-actions { grid-column: 2; grid-row: 1 / span 2; margin: 0; }
   .oc-inline-computer .oc-computer-actions .oc-button { min-height: 34px; }

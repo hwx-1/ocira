@@ -28,7 +28,7 @@
   --flow-shadow: 0 2px 5px rgb(27 30 34 / 5%), 0 1px 2px rgb(27 30 34 / 3%);
   --flow-mono: var(--font-mono, "SFMono-Regular", Menlo, monospace);
   color: var(--flow-ink);
-  font-size: 13px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   text-align: left;
   -webkit-font-smoothing: antialiased;
@@ -71,12 +71,12 @@
   border-radius: 8px;
   white-space: nowrap;
   color: var(--flow-ink);
-  font-size: 13px;
+  font-size: var(--fs-base);
   font-weight: 500;
 }
 .oc-flow-btn { height: 34px; padding-inline: 14px; background: var(--flow-paper); border: 1px solid var(--flow-edge); }
 .oc-flow-icon { height: 32px; width: 32px; color: var(--flow-sec); }
-.oc-flow-link { color: var(--flow-blue); gap: 6px; line-height: 22px; }
+.oc-flow-link { color: var(--flow-blue); gap: 6px; line-height: 1.5; }
 .oc-flow-link.is-muted { color: var(--flow-muted); }
 .oc-flow-link:enabled:hover { text-decoration: underline; text-underline-offset: 3px; }
 .oc-flow-btn:enabled:hover, .oc-flow-btn[aria-pressed=true], .oc-flow-icon:enabled:hover { background: var(--bg-hover); }
@@ -99,7 +99,7 @@
   color: var(--flow-muted);
   text-align: center;
 }
-.oc-flow-empty strong { font-size: 15px; color: var(--flow-ink); }
+.oc-flow-empty strong { font-size: var(--fs-xl); color: var(--flow-ink); }
 .oc-flow-empty svg { color: var(--flow-blue); }
 .oc-flow-workspace {
   position: relative;
@@ -135,7 +135,7 @@
 .oc-flow-toolbar h2 {
   gap: 11px;
   white-space: nowrap;
-  font-size: 18px;
+  font-size: var(--fs-2xl-plus);
   letter-spacing: .01em;
   font-weight: 650;
 }
@@ -153,14 +153,14 @@
   padding: 0 16px;
   border-radius: 8px;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: var(--fs-base);
   color: var(--flow-sec);
 }
 .oc-flow-tabs button:hover { color: var(--flow-ink); }
 .oc-flow-tabs button[aria-pressed=true] { background: var(--flow-paper); color: var(--flow-ink); box-shadow: var(--flow-shadow); }
 .oc-flow-progress {
   gap: 14px;
-  font-size: 13px;
+  font-size: var(--fs-base);
   color: var(--flow-sec);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -193,7 +193,7 @@
   font: 12px var(--flow-mono);
 }
 .oc-flow-clock svg { color: var(--flow-muted); }
-.oc-flow-workspace[data-drawer=true] .oc-flow-progress { font-size: 12px; gap: 10px; }
+.oc-flow-workspace[data-drawer=true] .oc-flow-progress { font-size: var(--fs-sm); gap: 10px; }
 .oc-flow-workspace[data-drawer=true] .oc-flow-bars i { width: 9px; }
 .oc-flow-filters {
   padding: 10px 24px;
@@ -228,8 +228,8 @@
 .oc-flow-glyph[data-color=plum] { background: var(--flow-lilac); color: var(--flow-plum); }
 .oc-flow-glyph[data-color=teal] { background: var(--flow-aqua); color: var(--flow-teal); }
 .oc-flow-agents { padding: 26px 48px 40px; }
-.oc-flow-agents h3 { font-size: 17px; font-weight: 600; margin: 0 0 24px; }
-.oc-flow-agents h3 span { color: var(--flow-sec); font-size: 14px; font-weight: 400; margin-left: 12px; }
+.oc-flow-agents h3 { font-size: var(--fs-2xl); font-weight: 600; margin: 0 0 24px; }
+.oc-flow-agents h3 span { color: var(--flow-sec); font-size: var(--fs-lg); font-weight: 400; margin-left: 12px; }
 .oc-flow-agent-table { border: 1px solid var(--flow-border); border-radius: 16px; overflow: hidden; background: var(--flow-paper); }
 .oc-flow-agent-header, .oc-flow-agent-row {
   display: grid;
@@ -241,11 +241,11 @@
 .oc-flow-agent-header { height: 50px; color: var(--flow-muted); }
 .oc-flow-agent-row { min-height: 79px; border-top: 1px solid var(--flow-border); }
 .oc-flow-agent-row > div, .oc-flow-agent-row button { display: flex; align-items: center; gap: 10px; }
-.oc-flow-agent-row > div:first-child strong { font-size: 15px; font-weight: 600; }
+.oc-flow-agent-row > div:first-child strong { font-size: var(--fs-xl); font-weight: 600; }
 .oc-flow-agent-row .oc-flow-glyph { width: 40px; height: 40px; border-radius: 12px; }
 .oc-flow-agent-row > div:nth-child(2) { flex-wrap: wrap; }
 .oc-flow-agent-row button { background: var(--bg-subtle); border-radius: 8px; max-width: 100%; padding: 8px 10px; }
-.oc-flow-agent-row > button { background: transparent; justify-content: space-between; font-size: 14px; color: var(--flow-sec); }
+.oc-flow-agent-row > button { background: transparent; justify-content: space-between; font-size: var(--fs-lg); color: var(--flow-sec); }
 .oc-flow-agent-row button > span:last-child, .oc-flow-agent-row > button span, .oc-flow-agent-row strong {
   white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
 }
@@ -259,10 +259,10 @@
 }
 @container flow-main (max-width: 940px) {
   .oc-flow-toolbar { flex-wrap: wrap; gap: 8px 14px; padding: 10px 16px; }
-  .oc-flow-toolbar h2 { font-size: 16px; gap: 7px; }
+  .oc-flow-toolbar h2 { font-size: var(--fs-xl-plus); gap: 7px; }
   .oc-flow-toolbar-actions { flex-wrap: wrap; }
   .oc-flow-bars i { width: 8px; }
-  .oc-flow-tabs button { font-size: 12px; height: 29px; }
+  .oc-flow-tabs button { font-size: var(--fs-sm); height: 29px; }
   .oc-flow-agent-header { display: none; }
   .oc-flow-agent-row { grid-template-columns: 1fr auto; padding: 16px; gap: 10px; }
   .oc-flow-agent-row:first-of-type { border-top: 0; }
@@ -271,14 +271,14 @@
 }
 @container flow-main (max-width: 740px) {
   .oc-flow-toolbar-actions { width: 100%; margin: 0; }
-  .oc-flow-progress { font-size: 12px; margin-right: auto; }
+  .oc-flow-progress { font-size: var(--fs-sm); margin-right: auto; }
   .oc-flow-filters { gap: 6px; padding: 6px 12px; }
   .oc-flow-main .oc-flow-agents { padding: 12px; }
 }
 @container flow-main (max-width: 510px) {
   .oc-flow-toolbar h2, .oc-flow-bars { display: none; }
   .oc-flow-toolbar-actions { gap: 5px; }
-  .oc-flow-toolbar .oc-flow-btn { height: 30px; padding-inline: 8px; font-size: 12px; }
+  .oc-flow-toolbar .oc-flow-btn { height: 30px; padding-inline: 8px; font-size: var(--fs-sm); }
   .oc-flow-tabs { width: 100%; }
   .oc-flow-tabs button { flex: 1; }
 }

@@ -605,12 +605,12 @@ export function Sidebar(props: SidebarProps) {
           )}
           <button
             type="button"
-            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-fg hover:bg-hover"
+            className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-fg hover:bg-hover"
             title="个人主页与设置"
             onDoubleClick={() => onOpenSettings("account")}
             onClick={() => setAccountMenuOpen((v) => !v)}
           >
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-[13px] bg-active text-[11px] font-semibold text-fg-muted">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-[11px] bg-active text-[11px] font-semibold text-fg-muted">
               {(nickname || accountName || "M").slice(0, 1).toUpperCase()}
             </span>
             <span className="min-w-0 flex-1 truncate text-[13px]" title={nickname || accountName}>

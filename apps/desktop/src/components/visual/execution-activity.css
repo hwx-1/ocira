@@ -53,9 +53,9 @@
   margin-left: auto;
   flex-wrap: nowrap;
 }
-.oc-flow-titlebar .oc-flow-progress { font-size: 12px; gap: 8px; margin-right: 10px; }
+.oc-flow-titlebar .oc-flow-progress { font-size: var(--fs-sm); gap: 8px; margin-right: 10px; }
 .oc-flow-titlebar .oc-flow-bars { max-width: 98px; }
-.oc-flow-header-round { flex: none; color: var(--flow-muted); margin: 0 10px; white-space: nowrap; font-size: 12px; }
+.oc-flow-header-round { flex: none; color: var(--flow-muted); margin: 0 10px; white-space: nowrap; font-size: var(--fs-sm); }
 .oc-flow-header-round button { font-size: inherit; padding-inline: 6px; }
 .oc-execution-activity .oc-flow-bars i { height: 6px; width: 10px; }
 .oc-execution-activity .oc-flow-progress[data-tone=running] .oc-flow-bars i[data-tone=completed] {
@@ -129,25 +129,25 @@
   padding: 0 8px 0 16px;
   gap: 8px;
 }
-.oc-flow-mini-head h2 { flex: none; font-weight: 600; font-size: 14px; }
+.oc-flow-mini-head h2 { flex: none; font-weight: 600; font-size: var(--fs-lg); }
 .oc-flow-mini-head > span, .oc-flow-mini-caption > span, .oc-flow-mini-graph b, .oc-flow-mini-phase, .oc-flow-mini-stage li span {
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
-.oc-flow-mini-head > span { margin-left: 6px; margin-right: auto; color: var(--flow-muted); font-size: 12px; }
+.oc-flow-mini-head > span { margin-left: 6px; margin-right: auto; color: var(--flow-muted); font-size: var(--fs-sm); }
 .oc-flow-mini-head button + button { margin-left: -6px; }
 .oc-flow-mini-progress { height: 40px; padding: 0 16px 6px; gap: 10px; justify-content: space-between; flex: none; }
-.oc-flow-mini-progress .oc-flow-progress { min-width: 0; gap: 8px; font-size: 12px; }
-.oc-flow-mini-progress > span { flex: none; color: var(--flow-muted); font-size: 12px; gap: 6px; }
+.oc-flow-mini-progress .oc-flow-progress { min-width: 0; gap: 8px; font-size: var(--fs-sm); }
+.oc-flow-mini-progress > span { flex: none; color: var(--flow-muted); font-size: var(--fs-sm); gap: 6px; }
 .oc-execution-activity .oc-flow-mini-stage { padding: 0 12px; min-height: 0; overflow: auto; background: none; }
 .oc-flow-mini-plan {
   padding: 16px;
   border-radius: 12px;
   background: var(--flow-paper);
-  font-size: 13px;
+  font-size: var(--fs-base);
   color: var(--flow-sec);
 }
 .oc-flow-mini-plan strong, .oc-flow-mini-plan > span { display: flex; align-items: center; gap: 8px; }
-.oc-flow-mini-plan strong { font-size: 15px; font-weight: 600; color: var(--flow-ink); }
+.oc-flow-mini-plan strong { font-size: var(--fs-xl); font-weight: 600; color: var(--flow-ink); }
 .oc-flow-mini-plan p { margin: 8px 0 14px; }
 .oc-flow-mini-plan svg, .oc-flow-mini-plan > span { color: var(--flow-blue); }
 .oc-flow-mini-caption[data-tone="attention"] { color: var(--red); }
@@ -158,7 +158,7 @@
   padding: 13px 12px;
   justify-content: center;
   border-radius: 14px;
-  font-size: 13px;
+  font-size: var(--fs-base);
 }
 .oc-flow-mini-graph[data-parallel=true] { background: color-mix(in srgb, var(--flow-pool) 70%, var(--flow-paper)); }
 .oc-flow-mini-graph[data-parallel=false] { height: 86px; }
@@ -168,7 +168,7 @@
 .oc-flow-mini-graph g[data-state=pending] { stroke: var(--flow-wire); }
 .oc-flow-mini-graph g[data-state=failed] { stroke: var(--red); }
 .oc-flow-mini-step { position: relative; container-type: inline-size; }
-.oc-flow-mini-step .oc-flow-skip { bottom: 3px; right: 4px; height: 24px; padding-inline: 6px; font-size: 11px; }
+.oc-flow-mini-step .oc-flow-skip { bottom: 3px; right: 4px; height: 24px; padding-inline: 6px; font-size: var(--fs-xs); }
 @container (max-width: 134px) {
   .oc-flow-mini-step:has(.oc-flow-skip) .oc-flow-status svg { display: none; }
 }
@@ -187,27 +187,27 @@
   box-shadow: var(--flow-shadow);
   border-radius: 10px;
   background: var(--flow-paper);
-  line-height: 20px;
+  line-height: 1.5;
   text-align: left;
 }
 .oc-flow-mini-graph button:hover { border-color: var(--flow-on); }
 .oc-flow-mini-graph button[data-state=failed] { border-color: var(--red); }
 .oc-flow-mini-graph button > span:first-child { width: 100%; gap: 7px; }
 .oc-flow-mini-graph .oc-flow-glyph { width: 14px; height: 15px; background: transparent; color: inherit; }
-.oc-flow-mini-graph b { font-size: 12px; font-weight: 600; }
+.oc-flow-mini-graph b { font-size: var(--fs-sm); font-weight: 600; }
 .oc-flow-mini-graph button[data-state=completed] .oc-flow-glyph { color: var(--green); }
 .oc-flow-mini-graph button[data-state=running] .oc-flow-glyph { color: var(--flow-blue); }
-.oc-flow-mini-graph .oc-flow-status { font-size: 11px; gap: 5px; }
+.oc-flow-mini-graph .oc-flow-status { font-size: var(--fs-xs); gap: 5px; }
 .oc-flow-mini-graph .oc-flow-status svg { width: 13px; height: 13px; }
 .oc-flow-mini-graph .oc-flow-status[aria-label] { margin-left: auto; }
 .oc-flow-mini-phase .oc-flow-status { font-size: inherit; color: inherit; }
 .oc-flow-mini-phase .oc-flow-status svg { display: none; }
-.oc-flow-mini-phase { font-size: 12px; color: var(--flow-sec); max-width: 100%; }
+.oc-flow-mini-phase { font-size: var(--fs-sm); color: var(--flow-sec); max-width: 100%; }
 .oc-flow-mini-graph button[data-state=running] .oc-flow-mini-phase { color: var(--flow-blue); }
 .oc-flow-mini-stage ol { list-style: none; margin: 0; padding: 6px 14px; background: var(--flow-paper); border-radius: 12px; }
-.oc-flow-mini-stage li { justify-content: space-between; height: 42px; gap: 12px; font-size: 13px; }
+.oc-flow-mini-stage li { justify-content: space-between; height: 42px; gap: 12px; font-size: var(--fs-base); }
 .oc-flow-mini-stage li + li { border-top: 1px solid var(--flow-border); }
-.oc-flow-mini-stage li small { color: var(--flow-sec); flex: none; font-size: 12px; }
+.oc-flow-mini-stage li small { color: var(--flow-sec); flex: none; font-size: var(--fs-sm); }
 .oc-flow-mini-stage li[data-state=running] small { color: var(--flow-blue); }
 .oc-flow-mini-stage li[data-state=failed] small { color: var(--red); }
 .oc-flow-mini-caption {
@@ -216,7 +216,7 @@
   gap: 8px;
   margin: 0 16px;
   color: var(--flow-sec);
-  font-size: 12px;
+  font-size: var(--fs-sm);
 }
 .oc-flow-mini-caption[data-error=true] { color: var(--red); }
 .oc-flow-mini-caption svg { flex: none; }

@@ -5,6 +5,8 @@ import { Check, ChevronRight, Clipboard, Download, Monitor, Moon, Pipette, Rotat
 import { useI18n } from "../../../lib/i18n";
 import {
   DEFAULT_PREFS,
+  DEFAULT_UI_FONT_SIZE,
+  displayCodeFontSize,
   displayUiFontSize,
   fontSizeRange,
   parseBackgroundColor,
@@ -237,14 +239,17 @@ export function AppearanceSection() {
           placeholder={t("appearance.systemFont")} parse={parseFontFamily} error={t("appearance.invalidFont")}
           onChange={(uiFontFamily) => updatePalette({ uiFontFamily })} />
         <SizeSetting label={t("appearance.uiFontSize")} value={displayUiFontSize(prefs)}
-          custom={prefs.uiFontSize !== null || prefs.fontSize !== "m"}
-          onChange={(uiFontSize) => updatePrefs({ uiFontSize, fontSize: "m" })} />
+          custom={(prefs.uiFontSize !== null && prefs.uiFontSize !== DEFAULT_UI_FONT_SIZE) || prefs.fontSize !== "m"}
+          onChange={(uiFontSize) => updatePrefs({
+            uiFontSize: uiFontSize === DEFAULT_UI_FONT_SIZE ? null : uiFontSize,
+            fontSize: "m"
+          })} />
       </Row>
       <Row label={<span className="settings-font-label"><span aria-hidden>&lt;/&gt;</span>{t("appearance.codeFontFamily")}</span>}>
         <AppearanceInput label={t("appearance.codeFontFamily")} value={palette.codeFontFamily}
           placeholder={t("appearance.systemFont")} parse={parseFontFamily} error={t("appearance.invalidFont")}
           onChange={(codeFontFamily) => updatePalette({ codeFontFamily })} />
-        <SizeSetting label={t("appearance.codeFontSize")} value={prefs.codeFontSize ?? 13}
+        <SizeSetting label={t("appearance.codeFontSize")} value={displayCodeFontSize(prefs)}
           custom={prefs.codeFontSize !== null} onChange={(codeFontSize) => updatePrefs({ codeFontSize })} />
       </Row>
     </Card>

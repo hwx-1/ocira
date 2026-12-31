@@ -1,5 +1,21 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { codeTypography, DEFAULT_PREFS, displayUiFontSize, parseThemeFile, themePalette, themePreferences, normalizeDesktopPrefs, loadPrefs, savePrefs, ISOLATION_STORAGE_KEY } from "./prefs";
+import {
+  applyPrefs,
+  codeTypography,
+  DEFAULT_CODE_FONT_SIZE,
+  DEFAULT_PREFS,
+  DEFAULT_UI_FONT_SIZE,
+  displayCodeFontSize,
+  displayUiFontSize,
+  ISOLATION_STORAGE_KEY,
+  loadPrefs,
+  normalizeDesktopPrefs,
+  parseThemeFile,
+  savePrefs,
+  themePalette,
+  themePreferences,
+  uiZoom
+} from "./prefs";
 
 test("imports legacy appearance fields without changing unrelated preferences", () => {
   const patch = parseThemeFile({ theme: "light", background: "#abc", fontSize: "l", sendShortcut: "modEnter" });
@@ -18,10 +34,61 @@ test("round-trips each palette and allows dark mode to reset a legacy contrast",
   expect(themePalette({ ...DEFAULT_PREFS, ...patch }, "dark")).toMatchObject({ background: "#242424", themeContrast: null });
 });
 
-test("preserves the configured code size under interface zoom", () => {
+test("aligns default interface and code font sizes with the 15px/14px desktop baseline", () => {
+  expect(DEFAULT_UI_FONT_SIZE).toBe(15);
+  expect(DEFAULT_CODE_FONT_SIZE).toBe(14);
+  expect(uiZoom(DEFAULT_PREFS)).toBe(1);
+  expect(displayUiFontSize(DEFAULT_PREFS)).toBe(15);
+  expect(displayCodeFontSize(DEFAULT_PREFS)).toBe(14);
+  expect(codeTypography(DEFAULT_PREFS).fontSize).toBe(14);
+});
+
+test("preserves the configured code size under interface zoom and resets cleanly", () => {
   const prefs = { ...DEFAULT_PREFS, uiFontSize: 20, codeFontSize: 15 };
   expect(displayUiFontSize(prefs)).toBe(20);
-  expect(codeTypography(prefs).fontSize * (20 / 13)).toBeCloseTo(15);
+  expect(displayCodeFontSize(prefs)).toBe(15);
+  expect(uiZoom(prefs)).toBeCloseTo(20 / 15);
+  expect(codeTypography(prefs).fontSize * uiZoom(prefs)).toBeCloseTo(15);
+
+  const scaled = { ...DEFAULT_PREFS, uiFontSize: 18, codeFontSize: null };
+  expect(displayUiFontSize(scaled)).toBe(18);
+  expect(uiZoom(scaled)).toBeCloseTo(18 / 15);
+  expect(displayCodeFontSize(scaled)).toBe(14);
+  expect(codeTypography(scaled).fontSize).toBe(14);
+
+  const reset = { ...scaled, ...themePreferences(DEFAULT_PREFS) };
+  expect(reset.uiFontSize).toBeNull();
+  expect(reset.codeFontSize).toBeNull();
+  expect(displayUiFontSize(reset)).toBe(15);
+  expect(displayCodeFontSize(reset)).toBe(14);
+  expect(uiZoom(reset)).toBe(1);
+});
+
+test("applies and clears zoom and custom code size CSS properties consistently", () => {
+  const props = new Map<string, string>();
+  const dataset: Record<string, string> = {};
+  vi.stubGlobal("document", {
+    documentElement: {
+      dataset,
+      style: {
+        setProperty: (k: string, v: string) => props.set(k, v),
+        removeProperty: (k: string) => props.delete(k)
+      }
+    }
+  });
+  vi.stubGlobal("window", {
+    matchMedia: () => ({ matches: false })
+  });
+
+  applyPrefs({ ...DEFAULT_PREFS, uiFontSize: 18, codeFontSize: 16 });
+  expect(Number(props.get("--ui-zoom"))).toBeCloseTo(18 / 15);
+  expect(dataset.customCodeSize).toBe("true");
+  expect(Number.parseFloat(props.get("--code-font-size") ?? "0") * (18 / 15)).toBeCloseTo(16);
+
+  applyPrefs(DEFAULT_PREFS);
+  expect(props.get("--ui-zoom")).toBe("1");
+  expect(dataset.customCodeSize).toBe("false");
+  expect(props.has("--code-font-size")).toBe(false);
 });
 
 afterEach(() => vi.unstubAllGlobals());

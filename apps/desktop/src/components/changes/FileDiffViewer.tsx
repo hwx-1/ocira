@@ -74,7 +74,7 @@ function lineAt(data: GitFileDiffResult, side: "old" | "new", line: number): str
 /** Monaco 左右/行内 Diff + 行号/选区批注；同一文件只创建一次编辑器实例。 */
 export function FileDiffViewer(props: FileDiffViewerProps) {
   const { prefs } = usePrefs();
-  const { fontFamily, fontSize } = codeTypography(prefs, 12.5);
+  const { fontFamily, fontSize } = codeTypography(prefs);
   const {
     data,
     loading,

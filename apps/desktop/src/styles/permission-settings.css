@@ -1,6 +1,6 @@
 /* The rows are explicit actions. Arrow-key focus never changes global access. */
 .permission-block { margin: 0 0 34px; }
-.permission-block h3, .oc-settings .permission-extras h3 { margin: 0 0 16px; font-size: 16px; font-weight: 610; line-height: 24px; }
+.permission-block h3, .oc-settings .permission-extras h3 { margin: 0 0 16px; font-size: var(--fs-xl-plus); font-weight: 610; line-height: 1.45; }
 .permission-table, .permission-extras > .oc-pref-card > .settings-panel { padding: 0 19px;
   border: 1px solid var(--settings-edge); border-radius: 13px; }
 .permission-row { display: grid; text-align: left; width: 100%; align-items: center; padding: 15px 0;
@@ -8,15 +8,15 @@
 .permission-row + .permission-row, .permission-extras .oc-pref-row + .oc-pref-row { border-top: 1px solid var(--settings-edge); }
 .permission-row:enabled:hover { color: var(--settings-ink); background: color-mix(in srgb,var(--settings-subtle) 65%,transparent); }
 .permission-row:disabled { opacity: .65; }
-.permission-row b { display: block; font-weight: 550; color: var(--settings-ink); font-size: 14px; }
-.permission-row small { display: block; margin-top: 4px; line-height: 1.65; font-size: 13px; }
+.permission-row b { display: block; font-weight: 550; color: var(--settings-ink); font-size: var(--fs-lg); }
+.permission-row small { display: block; margin-top: 4px; line-height: 1.65; font-size: var(--fs-base); }
 .permission-row i { width: 18px; height: 18px; border: 1.5px solid var(--text-tertiary); border-radius: 50%; }
 .permission-row[aria-pressed=true] i { border: 6px solid var(--settings-action); background: var(--settings-on-action); }
 .permission-action, .permission-caption, .permission-notice, .permission-outline { display: flex; align-items: center; gap: 9px; }
-.permission-action { justify-content: flex-end; font-size: 13px; font-weight: 500; color: var(--settings-body); }
-.oc-settings .permission-outline { padding: 7px 11px; font-size: 12.5px; font-weight: 520; border: 1px solid var(--settings-field);
+.permission-action { justify-content: flex-end; font-size: var(--fs-base); font-weight: 500; color: var(--settings-body); }
+.oc-settings .permission-outline { padding: 7px 11px; font-size: var(--fs-sm-plus); font-weight: 520; border: 1px solid var(--settings-field);
   border-radius: 8px; background: var(--settings-canvas); box-shadow: 0 1px 2px #0c1b3010; }
-.permission-caption, .permission-notice { font-size: 13px; margin-top: 19px; line-height: 1.65; color: var(--settings-muted); }
+.permission-caption, .permission-notice { font-size: var(--fs-base); margin-top: 19px; line-height: 1.65; color: var(--settings-muted); }
 .permission-notice { padding: 13px 17px; background: var(--settings-subtle); border-radius: 10px; flex-wrap: wrap; }
 .permission-notice > span { flex: 1; min-width: min(180px, 100%); }
 .permission-caption svg { flex-shrink: 0; }
