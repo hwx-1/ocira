@@ -1,5 +1,6 @@
 import {
   DEFAULT_PROTECTED_BRANCHES,
+  GIT_COLLAB_ERROR_CODES,
   GIT_COLLAB_RPC_METHODS,
   canReconcileOpState,
   isTerminalOpState,
@@ -22,6 +23,12 @@ import {
   type WorktreeSource
 } from "@myagent/protocol-sdk";
 
+export const REMOTE_GIT_WRITE_CAPABILITY = "remote.git.write.v1" as const;
+
+export function isRemoteGitWriteCapable(capabilities: readonly string[]): boolean {
+  return capabilities.includes(REMOTE_GIT_WRITE_CAPABILITY);
+}
+
 export type RemoteWorktreeFilter = "all" | "dirty" | "unpushed" | "conflict" | "inaccessible";
 
 export interface RemoteDiffData {
@@ -40,7 +47,7 @@ export interface RemoteGitCollabAdapter {
     cwd: string;
     intent: {
       action: "commit" | "merge" | "push";
-      targets?: Array<{ worktreePath?: string; branch?: string }>;
+      targets?: Array<{ worktreePath?: string; branch?: string; message?: string }>;
       includeUntracked?: boolean;
       message?: string;
     };
@@ -110,6 +117,8 @@ function unwrap<T>(raw: GitCollabResponse<T> | T): T {
   return raw as T;
 }
 
+const KNOWN_REMOTE_ERROR_CODES = new Set<string>(GIT_COLLAB_ERROR_CODES);
+
 export function extractRemoteGitError(err: unknown): GitOperationError {
   if (err instanceof RemoteGitCollabError) {
     return { code: err.code, message: err.message, detail: err.detail };
@@ -117,11 +126,104 @@ export function extractRemoteGitError(err: unknown): GitOperationError {
   if (err && typeof err === "object") {
     const obj = err as { code?: string; message?: string; data?: { code?: string; detail?: GitOperationError["detail"] } };
     const code = (obj.data?.code ?? obj.code) as GitCollabErrorCode | undefined;
-    if (code) {
+    if (typeof code === "string" && KNOWN_REMOTE_ERROR_CODES.has(code)) {
       return { code, message: obj.message ?? String(err), detail: obj.data?.detail };
+    }
+    const rawMsg = typeof obj.message === "string" ? obj.message.trim() : "";
+    if (rawMsg) {
+      for (const known of GIT_COLLAB_ERROR_CODES) {
+        if (rawMsg === known || rawMsg.startsWith(`${known}：`) || rawMsg.startsWith(`${known}:`)) {
+          return { code: known, message: rawMsg, detail: obj.data?.detail };
+        }
+      }
+      if (rawMsg.includes("未开放远程 Git 写入") || rawMsg.includes("桌面端未开放远程")) {
+        return { code: "REMOTE_WRITE_DISABLED", message: rawMsg };
+      }
+      if (rawMsg.includes("不在远程开放范围") || rawMsg.includes("无法确认仓库范围")) {
+        return { code: "PROJECT_OUT_OF_SCOPE", message: rawMsg };
+      }
+      if (rawMsg.includes("只能在本机桌面端") || rawMsg.includes("不提供破坏性丢弃") || rawMsg.includes("未开放该能力")) {
+        return { code: "UNSUPPORTED_BY_SOURCE", message: rawMsg };
+      }
     }
   }
   return { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) };
+}
+
+/** 写请求已发出后发生断连/超时：不可视作明确失败，必须转入待核实态且不自动重放。 */
+export function remoteOutcomeUnknown(err: unknown): boolean {
+  if (err && typeof err === "object" && "acceptance" in err) {
+    const acc = (err as { acceptance?: unknown }).acceptance;
+    if (acc === "unknown" || acc === "accepted") return true;
+  }
+  const msg = err instanceof Error ? err.message : "";
+  return /连接已断开|请求超时|timeout|disconnected/i.test(msg);
+}
+
+export function remotePlanFingerprintOf(plan: GitOperationPlan): string {
+  if (plan.planFingerprint) return plan.planFingerprint;
+  if (plan.targets.length === 1 && plan.targets[0]?.fingerprint) return plan.targets[0].fingerprint;
+  throw new RemoteGitCollabError({ code: "PLAN_STALE", message: "缺少完整的计划校验指纹，请刷新状态后重新生成计划" });
+}
+
+/** 与后端 CollabService 契约对齐：提交说明必须经 collab.plan 绑定快照指纹后再提交，不允许未绑定说明直调 commitExecute。 */
+export async function executeRemotePreviewedCommit(
+  adapter: RemoteGitCollabAdapter,
+  cwd: string,
+  request: {
+    plan: GitOperationPlan;
+    targets: Array<{ targetKey: string; paths: string[] }>;
+    message: string;
+    confirmToken?: string;
+  }
+): Promise<GitOperationReceipt> {
+  const { plan, targets, message, confirmToken } = request;
+  const trimmed = message.trim();
+  if (!trimmed || trimmed.length > 8000 || trimmed.includes("\0")) {
+    throw new RemoteGitCollabError({ code: "COMMIT_MESSAGE_EMPTY", message: "请填写有效的提交说明" });
+  }
+  const stale = () => new RemoteGitCollabError({ code: "PLAN_STALE", message: "预览后文件或工作树已变化，请重新核对" });
+  if (plan.action !== "commit" || plan.expiresAt <= Date.now() || !targets.length) throw stale();
+  const selected = targets.map(({ targetKey, paths }) => {
+    const old = plan.targets.find((t) => t.targetKey === targetKey);
+    if (!old || !isRemoteCommitTarget(old) || old.blockReason || !paths.length) throw stale();
+    return old;
+  });
+  const bound = await adapter.createPlan({
+    cwd,
+    intent: {
+      action: "commit",
+      includeUntracked: true,
+      targets: selected.map(({ worktreePath, branch }) => ({ worktreePath, branch, message: trimmed }))
+    }
+  });
+  if (
+    plan.expiresAt <= Date.now() ||
+    bound.expiresAt <= Date.now() ||
+    bound.repo.repoId !== plan.repo.repoId ||
+    bound.action !== "commit" ||
+    bound.targets.length !== selected.length ||
+    selected.some((old) =>
+      !bound.targets.some(
+        (t) =>
+          isRemoteCommitTarget(t) &&
+          !t.blockReason &&
+          t.targetKey === old.targetKey &&
+          t.worktreePath === old.worktreePath &&
+          t.branch === old.branch &&
+          (!old.snapshotFingerprint || t.snapshotFingerprint === old.snapshotFingerprint)
+      )
+    )
+  ) {
+    throw stale();
+  }
+  return adapter.executeCommit({
+    planId: bound.planId,
+    planFingerprint: remotePlanFingerprintOf(bound),
+    targets,
+    confirmToken,
+    origin: "remote"
+  });
 }
 
 /** 经端到端加密通道调用桌面宿主冻结 RPC，远程永久不暴露 discardExecute。 */
@@ -148,8 +250,8 @@ export function createRemoteGitCollabAdapter(requester: RemoteRpcRequester): Rem
       return { files: res.files ?? [] };
     },
     async getFileDiff(cwd, path) {
-      const res = await requester.request<{ diff?: string; unifiedDiff?: string }>("git.diff", { cwd, path });
-      return res.diff ?? res.unifiedDiff ?? "";
+      const res = await requester.request<{ diff?: string; unifiedDiff?: string }>("git.fileDiff", { cwd, path });
+      return res.unifiedDiff ?? res.diff ?? "";
     },
     async createPlan(params) {
       return unwrap(
@@ -176,16 +278,36 @@ export function createRemoteGitCollabAdapter(requester: RemoteRpcRequester): Rem
       );
     },
     async executeCommit(params) {
-      return requester.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.commitExecute, params);
+      return unwrap(
+        await requester.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(
+          GIT_COLLAB_RPC_METHODS.commitExecute,
+          params
+        )
+      );
     },
     async executeMerge(params) {
-      return requester.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.mergeExecute, params);
+      return unwrap(
+        await requester.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(
+          GIT_COLLAB_RPC_METHODS.mergeExecute,
+          params
+        )
+      );
     },
     async executePush(params) {
-      return requester.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.pushExecute, params);
+      return unwrap(
+        await requester.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(
+          GIT_COLLAB_RPC_METHODS.pushExecute,
+          params
+        )
+      );
     },
     async reconcile(operationId) {
-      return requester.request<GitOperationReceipt>(GIT_COLLAB_RPC_METHODS.reconcile, { operationId });
+      return unwrap(
+        await requester.request<GitCollabResponse<GitOperationReceipt> | GitOperationReceipt>(
+          GIT_COLLAB_RPC_METHODS.reconcile,
+          { operationId }
+        )
+      );
     }
   };
 }
@@ -292,6 +414,34 @@ export function formatRemoteFourPartError(error: GitOperationError): RemoteFourP
         scope: error.message || "超出有效期",
         sideEffect: "未执行任何操作，无副作用",
         nextStep: "请刷新状态后重新发起确认"
+      };
+    case "APPROVAL_SCOPE_MISMATCH":
+      return {
+        what: "审批范围与当前执行计划不一致",
+        scope: error.message || "审批绑定的指纹或会话不匹配",
+        sideEffect: "已阻断执行，本地与远端均无变化",
+        nextStep: "请返回重新生成计划并在本机桌面端确认"
+      };
+    case "APPROVAL_REQUIRED":
+      return {
+        what: "该操作需在本机桌面端人工审批",
+        scope: error.message || "远端连接不支持直接跳过本机 Git 交付审批",
+        sideEffect: "尚未执行任何 Git 写入，仓库零变化",
+        nextStep: "请前往本机桌面端核对并确认后再操作"
+      };
+    case "ISOLATED_REPO":
+      return {
+        what: "隔离环境仓库，仅支持只读查看",
+        scope: error.message || "该仓库位于沙箱或未登记目录",
+        sideEffect: "已拒绝写入，仓库无任何改动",
+        nextStep: "仅可只读浏览差异与状态"
+      };
+    case "UNSUPPORTED_BY_SOURCE":
+      return {
+        what: "远端入口不支持该操作",
+        scope: error.message || "当前版本仅在本机桌面端开放该能力",
+        sideEffect: "已拒绝执行，仓库无任何改动",
+        nextStep: "请在本机桌面端完成此操作"
       };
     case "REMOTE_WRITE_DISABLED":
       return {

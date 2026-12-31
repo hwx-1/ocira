@@ -23,14 +23,22 @@ interface DecisionState {
 
 export const DecisionContext = createContext<DecisionState | null>(null);
 type ApprovalDraft = { selection?: "once" | "conversation" | "reject"; feedback: string };
-type Receipt = { taskId: string; message: string; rejected: boolean; target?: string };
+type Receipt = { taskId: string; message: string; rejected: boolean; target?: string; followUpCommand?: string };
 type ApprovalPager = { index: number; total: number; move: (to: number, draft: ApprovalDraft) => void };
 
 const secondary = "inline-flex min-h-7 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-45";
 const primary = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-full px-3.5 text-xs font-medium disabled:opacity-40";
 
 /** Mounted next to (never in place of) the composer. No document-level shortcut or focus trap. */
-export function DecisionCard({ tasks, approvalId }: { tasks: DecisionTask[]; approvalId?: string }) {
+export function DecisionCard({
+  tasks,
+  approvalId,
+  onFollowUpCommand
+}: {
+  tasks: DecisionTask[];
+  approvalId?: string;
+  onFollowUpCommand?: (command: string) => void;
+}) {
   const state = useContext(DecisionContext);
   const heading = useRef<HTMLHeadingElement>(null);
   const [current, setCurrent] = useState<string>();
@@ -55,16 +63,35 @@ export function DecisionCard({ tasks, approvalId }: { tasks: DecisionTask[]; app
   }, [active?.key]);
   useEffect(() => {
     if (!receipt) return;
-    const timeout = window.setTimeout(() => setReceipt(undefined), receipt.rejected ? 3600 : 2400);
+    const delay = receipt.followUpCommand ? 15_000 : receipt.rejected ? 3600 : 2400;
+    const timeout = window.setTimeout(() => setReceipt(undefined), delay);
     return () => window.clearTimeout(timeout);
   }, [receipt]);
   if (!state) return null;
-  if (!active) return receipt && tasks.some(t => t.id === receipt.taskId) ? <div role="status" data-decision-receipt
+  if (!active) return receipt && (tasks.some(t => t.id === receipt.taskId) || receipt.taskId.startsWith("git:")) ? <div role="status" data-decision-receipt
     className="mb-3 flex min-h-8 items-start gap-2 px-2 py-2 text-xs text-fg-muted">
     {receipt.rejected ? <CircleSlash aria-hidden size={15} className="shrink-0" /> : <Check aria-hidden size={14} className="shrink-0 text-green" />}
-    <div className="min-w-0">
+    <div className="min-w-0 flex-1">
       <span className={receipt.rejected ? "text-[13px] font-medium text-fg" : undefined}>{receipt.message}</span>
       {receipt.target && <code dir="ltr" className="mt-1.5 block truncate" title={receipt.target}>{receipt.target}</code>}
+      {receipt.followUpCommand && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          <code dir="ltr" className="rounded bg-subtle px-2 py-0.5 font-code text-[11px] text-fg">{receipt.followUpCommand}</code>
+          {onFollowUpCommand && (
+            <button
+              type="button"
+              className="oc-button oc-button--primary oc-button--compact h-6 px-2.5 text-[11px]"
+              onClick={() => {
+                const command = receipt.followUpCommand!;
+                setReceipt(undefined);
+                onFollowUpCommand(command);
+              }}
+            >
+              {en ? "Run approved plan" : "发送执行命令"}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   </div> : null;
   const batch = items.filter(item => item.task.id === active.task.id &&
@@ -80,7 +107,8 @@ export function DecisionCard({ tasks, approvalId }: { tasks: DecisionTask[]; app
   } : undefined;
   return <CardBody key={active.key} decision={active} embedded={!!approvalId} state={state} en={en}
     draft={drafts[active.key]} pager={pager} heading={heading} count={items.length}
-    onReceipt={(message, denied) => setReceipt({ taskId: active.task.id, message, rejected: !!denied,
+    onReceipt={(message, denied, followUpCommand) => setReceipt({ taskId: active.task.id, message, rejected: !!denied,
+      followUpCommand,
       target: denied?.actionType === "pty.execCommand" ? denied.payload.command :
         denied?.actionType === "fs.writeFile" ? denied.payload.filePath : undefined })} />;
 }
@@ -124,6 +152,12 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
             repoName: payload.repoName,
             repoPath: payload.repoPath,
             botName: payload.botName,
+            identity: payload.identity,
+            conversation: payload.conversation,
+            message: payload.message,
+            effects: payload.effects,
+            excludes: payload.excludes,
+            details: payload.details,
             plan: payload.gitPlan,
             targets: payload.targets,
             excludesSummary: payload.excludesSummary,
@@ -165,7 +199,8 @@ function ApprovalNote({ canAlwaysAllow, selection, singleAction, en, batch }: {
 }
 
 function CardBody({ decision, embedded, state, count, en, onReceipt, draft, pager, heading }: {
-  decision: Decision; embedded: boolean; state: DecisionState; count: number; en: boolean; onReceipt: (message: string, denied?: ApprovalItem) => void;
+  decision: Decision; embedded: boolean; state: DecisionState; count: number; en: boolean;
+  onReceipt: (message: string, denied?: ApprovalItem, followUpCommand?: string) => void;
   draft?: ApprovalDraft; pager?: ApprovalPager; heading: RefObject<HTMLHeadingElement | null>;
 }) {
   const title = useId();
@@ -194,6 +229,15 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
   }, [acknowledged, task.id]);
   const input = decision.kind === "question" ? decision.input : undefined;
   const approval = decision.kind === "approval" ? decision.approval : undefined;
+  const gitExpiresAt = approval?.actionType.startsWith("git.") ? (approval.payload.expiresAt ?? approval.payload.gitPlan?.expiresAt) : undefined;
+  const [, setExpiryTick] = useState(0);
+  useEffect(() => {
+    if (!gitExpiresAt) return;
+    const remaining = gitExpiresAt - Date.now();
+    if (remaining <= 0) return;
+    const id = window.setTimeout(() => setExpiryTick((n) => n + 1), remaining + 20);
+    return () => window.clearTimeout(id);
+  }, [gitExpiresAt]);
   const questions = input?.sections.flatMap(section =>
     section.questions.map(q => ({
       ...q,
@@ -270,8 +314,19 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
         const ok = await state.resolve(approval.approvalId, approved, !approved ? feedback.trim() : undefined, always ? "conversation" : undefined);
         if (!ok) throw new Error();
         if (approved) {
-          onReceipt(always ? (en ? "Always allowed in this conversation" : "已为此对话开启始终允许") :
-            (en ? "Allowed once" : "本次已允许"));
+          const nlqFollowUp =
+            approval.approvalId.startsWith("git_") && approval.payload.identity && approval.payload.planId
+              ? `执行已审批计划 ${approval.payload.planId}`
+              : undefined;
+          onReceipt(
+            nlqFollowUp
+              ? (en ? "Git plan approved. Send the command below to execute." : "已批准该 Git 计划，请发送下方命令执行（不会静默执行）：")
+              : always
+                ? (en ? "Always allowed in this conversation" : "已为此对话开启始终允许")
+                : (en ? "Allowed once" : "本次已允许"),
+            undefined,
+            nlqFollowUp
+          );
         } else {
           const denied = approval.actionType === "pty.execCommand" ? (en ? "Command rejected" : "已拒绝执行命令") :
             approval.actionType === "fs.writeFile" ? (en ? "File write rejected" : "已拒绝写入文件") : (en ? "Rejected" : "已拒绝");
@@ -279,11 +334,20 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
         }
       }
       setAcknowledged(true);
-    } catch {
+    } catch (err) {
       await state.refresh(task.id);
       lock.current = false;
       setBusy(false);
-      setError(en ? "No confirmation. Review and retry." : "未收到确认，请检查后重试。");
+      const rawMsg = err instanceof Error ? err.message : "";
+      if (rawMsg.includes("APPROVAL_EXPIRED")) {
+        setError(en ? "Approval expired. No changes were made; request a fresh plan." : "该审批已过期，未执行任何操作，请重新发起计划。");
+      } else if (rawMsg.includes("APPROVAL_SCOPE_MISMATCH")) {
+        setError(en ? "Approval identity or scope no longer matches this session." : "审批身份或会话范围不匹配，未执行任何操作。");
+      } else if (rawMsg.includes("本机桌面端")) {
+        setError(rawMsg);
+      } else {
+        setError(en ? "No confirmation. Review and retry." : "未收到确认，请检查后重试。");
+      }
     }
   };
   const choice = (value: number, label: string, checked: boolean, select: () => void, disabled = false) => (

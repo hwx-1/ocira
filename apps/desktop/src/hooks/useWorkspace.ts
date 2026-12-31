@@ -447,7 +447,9 @@ export function useWorkspace(enabled: boolean) {
       }
       if (type === "task.finished") {
         const status = turnEndStatus(ev.status);
-        setApprovals((prev) => prev.filter((a) => a.taskId !== taskId));
+        setApprovals((prev) =>
+          prev.filter((a) => a.taskId !== taskId || (a.approvalId.startsWith("git_") && a.actionType.startsWith("git.")))
+        );
         patchTaskById(taskId, (t) => ({ ...t, status, updatedAt: Date.now() }));
       }
       if (type === "task.model_selected") {

@@ -581,7 +581,13 @@ export function TaskThread(props: TaskThreadProps) {
               }}
             />
           )}
-          <DecisionCard key={task.id} tasks={[{ ...task, label: task.title || task.prompt }]} />
+          <DecisionCard
+            key={task.id}
+            tasks={[{ ...task, label: task.title || task.prompt }]}
+            onFollowUpCommand={(cmd) => {
+              void daemonRpc.request("task.followUp", { taskId: task.id, prompt: cmd });
+            }}
+          />
           {/* Keep the plan next to the composer, including while a decision is pending. */}
           {activePlan && (
             <PlanChecklist

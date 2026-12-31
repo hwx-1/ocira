@@ -69,7 +69,7 @@ export function useGitApproval(active: boolean, client: GitCollabClient) {
       setPending({ config, decide });
     });
     if (!accepted || !live.current || plan.expiresAt <= Date.now()) {
-      await client.cancelApproval({ approvalId });
+      await client.cancelApproval({ approvalId }).catch(() => undefined);
       return false;
     }
     const result = await daemonRpc.request<{ resolved: boolean }>("approval.resolve", { approvalId, approved: true });

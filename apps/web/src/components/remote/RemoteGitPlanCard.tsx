@@ -105,6 +105,7 @@ export function RemoteGitPlanCard({
     Boolean(plan?.targets.some((t) => isRemoteMergeTarget(t) && t.strategy === "temp-integration-branch"))
   );
   const [tryConflictMerge, setTryConflictMerge] = useState(false);
+  const [expiredAt, setExpiredAt] = useState<number>();
 
   useEffect(() => {
     if (!plan) return;
@@ -114,6 +115,13 @@ export function RemoteGitPlanCard({
     setSecondaryAck(false);
     setTryConflictMerge(false);
     setAllowTempInteg(plan.targets.some((t) => isRemoteMergeTarget(t) && t.strategy === "temp-integration-branch"));
+    const remaining = plan.expiresAt - Date.now();
+    if (remaining <= 0) {
+      setExpiredAt(plan.expiresAt);
+      return;
+    }
+    const timer = setTimeout(() => setExpiredAt(plan.expiresAt), remaining);
+    return () => clearTimeout(timer);
   }, [plan]);
 
   const activeTargets = useMemo(
@@ -177,7 +185,7 @@ export function RemoteGitPlanCard({
 
   const mergeTarget = plan.targets.length === 1 && isRemoteMergeTarget(plan.targets[0]) ? plan.targets[0] : null;
   const pushTarget = plan.targets.length === 1 && isRemotePushTarget(plan.targets[0]) ? plan.targets[0] : null;
-  const expired = Date.now() > plan.expiresAt;
+  const expired = expiredAt === plan.expiresAt || Date.now() >= plan.expiresAt;
   const invalidCard = Boolean(staleError) || expired;
   const blockedTargets = plan.targets.filter((t) => Boolean(t.blockReason));
   const hasBlockingError =

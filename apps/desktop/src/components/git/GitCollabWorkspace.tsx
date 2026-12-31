@@ -535,7 +535,11 @@ export function GitCollabWorkspace({
             worktreePath: "worktreePath" in t ? t.worktreePath : undefined,
             status: collabErr.code === "PUSH_UNCERTAIN" ? "uncertain" : "failed",
             error: collabErr,
-            retryable: collabErr.code !== "ISOLATED_REPO" && collabErr.code !== "REMOTE_WRITE_DISABLED"
+            retryable:
+              collabErr.code !== "ISOLATED_REPO" &&
+              collabErr.code !== "REMOTE_WRITE_DISABLED" &&
+              collabErr.code !== "PROJECT_OUT_OF_SCOPE" &&
+              collabErr.code !== "UNSUPPORTED_BY_SOURCE"
           })),
           startedAt: Date.now(),
           finishedAt: Date.now()
@@ -740,7 +744,11 @@ export function GitCollabWorkspace({
               ? branch => openMergePlan(branch) : undefined}
             reconciling={reconciling}
             onRetryFailed={(failed) => handleRetryFailed(failed, panelMode.receipt.action)}
-            onReconcile={() => void handleReconcile(panelMode.receipt.operationId)}
+            onReconcile={
+              panelMode.receipt.operationId && panelMode.receipt.action === "push"
+                ? () => void handleReconcile(panelMode.receipt.operationId)
+                : undefined
+            }
             onGoToPush={readOnly ? undefined : (branchesToPush) => void openPushPlan(branchesToPush[0])}
             onGoToCreatePr={readOnly ? undefined : branch => {
               fromReview.current = false;

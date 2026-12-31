@@ -88,9 +88,18 @@ export interface ApprovalItem {
     repoName?: string;
     repoPath?: string;
     botName?: string;
+    identity?: string;
+    conversation?: string;
+    taskId?: string;
+    key?: string;
+    message?: string;
+    effects?: import("@myagent/protocol-sdk").GitOperationPlan["effects"];
+    excludes?: import("@myagent/protocol-sdk").GitPlanExclusion[];
+    details?: import("@myagent/protocol-sdk").GitOperationTargetPlan[];
     gitPlan?: import("@myagent/protocol-sdk").GitOperationPlan;
     targets?: Array<{
       targetKey?: string;
+      paths?: string[];
       worktreePath?: string;
       branch?: string;
       sourceBranch?: string;
