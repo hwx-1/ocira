@@ -2,6 +2,7 @@ import { readOnlyGroupFiles } from "../../group-plan/state.js";
 import { RemotePolicy } from "../../system/remote-policy.js";
 import { randomUUID } from "node:crypto";
 import { stricterSandboxMode, type EngineSettings } from "@myagent/protocol-sdk";
+import { digest } from "../../git/collab-scan.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
@@ -521,7 +522,13 @@ export class ApprovalManager {
       const gitId = String(params.approvalId);
       if (gitId.startsWith("git_") && daemonDb.getApproval(gitId)?.actionType.startsWith("git.")) {
         if (!stdio || remote) throw new Error("Git 交付只能在本机桌面端人工批准");
-        const resolved = daemonDb.resolveApproval(gitId, params.approved, "client");
+        const row = daemonDb.db.prepare("SELECT payload FROM approvals WHERE id=?").get(gitId) as {payload:string};
+        const { identity, expiresAt } = JSON.parse(row.payload);
+        if (identity && (digest(localApprovalOwner(rpc)) !== identity || params.scope && params.scope !== "once")) {
+          throw new Error("APPROVAL_SCOPE_MISMATCH");
+        }
+        if (params.approved && expiresAt <= Date.now()) throw new Error("APPROVAL_EXPIRED");
+        const resolved = daemonDb.resolveApproval(gitId, params.approved, identity ? `client:${identity}` : "client");
         if (resolved) this.host.broadcast({ type: "approval.resolved", approvalId: gitId, approved: params.approved });
         reply({ resolved });
         return;

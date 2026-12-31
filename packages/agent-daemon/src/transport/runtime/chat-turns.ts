@@ -144,6 +144,10 @@ export class ChatTurns {
       browserOwner: !isFirstRunKickoff && last?.role === "user" ? desktopOwner : undefined,
       mcpOwner: !existing?.groupId && !isFirstRunKickoff && last?.role === "user" ? desktopOwner : undefined,
       committedUserId,
+      gitTurn: !edit && !pairingId && !bot && !summonedBot && !existing?.groupId && !isFirstRunKickoff &&
+        !input.skillIds?.length && input.messages.length === 1 && last?.role === "user" && !lastImages.length && !attached.length &&
+        this.services.connections.isStdio(ws) && desktopOwner && (rememberUserId || reusePreviousUser)
+        ? { owner: desktopOwner, cwd: sessionProject, id: rememberUserId ?? previous!.id } : undefined,
       replacement: edit ? { target: edit, owner: desktopOwner, user: {
         role: "user", content: lastText, images: lastImages, attachmentIds: docIds
       } } : undefined,

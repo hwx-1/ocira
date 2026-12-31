@@ -64,7 +64,7 @@ const compactGroups = {
   terminal: ["pty_execCommand", "job_status", "job_output"],
   browser: BROWSER_TOOL_NAMES.map(name => name.replace(".", "_")),
   agents: coordination,
-  git: ["git_status", "git_diff"],
+  git: ["git_status", "git_diff", "git_collab"],
   computer: COMPUTER_TOOL_NAMES.map(name => name.replace(".", "_")),
   memory: [...MEMORY_TOOL_NAMES],
   document: ["create_document"],

@@ -53,7 +53,10 @@ import { RemoteRpc } from "../rpc/remote.js";
 import { GitRpc } from "../rpc/git.js";
 
 /** One graph per daemon. Constructors wire dependencies, start() binds process services. */
+import { CollabTurns } from "../../git/collab-intent.js";
+
 export class DaemonRuntime {
+  readonly collab: CollabTurns;
   private readonly account: AccountRpc;
   private stopAccount?: () => void;
   readonly tasks: TaskRuntime;
@@ -86,6 +89,8 @@ export class DaemonRuntime {
 
   constructor(readonly connections: DaemonConnections) {
     this.events = new DaemonEvents(this);
+    const gitRpc = new GitCollabRpc(this.events);
+    this.collab = new CollabTurns(gitRpc.service);
     this.computer = new ComputerRpc(this);
     this.terminal = new TerminalRpc(this);
     this.settings = new SettingsRpc(this);
@@ -150,7 +155,7 @@ export class DaemonRuntime {
       new MigrationRpc().routes,
       new RemoteRpc().routes,
       new GitRpc(this).routes,
-      new GitCollabRpc(this.events).routes
+      gitRpc.routes
     ]);
   }
 
