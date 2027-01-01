@@ -10,6 +10,7 @@ import type { GroupPlanSnapshot, GroupPlanState, GroupReviewVerdict } from "./gr
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 import { ArtifactDeliveryModeSchema, SandboxModeSchema } from "./settings.js";
 import { GIT_COLLAB_READ_METHODS, GIT_COLLAB_RPC_METHODS, GIT_COLLAB_WRITE_METHODS } from "./git-collab.js";
+import type { GitTurnOutcome } from "./git-command.js";
 
 /** Safe host-side reason for a non-passed check; never includes raw stdout, arguments or paths. */
 export type TaskCheckReason =
@@ -935,6 +936,7 @@ export type DaemonEvent = (
     }
   | {
       type: "task.finished";
+      gitOutcome?: GitTurnOutcome;
       files?: FileDelivery;
       failure?: DagFailure;
       botReminder?: boolean;
@@ -1078,7 +1080,7 @@ export type DaemonEvent = (
       taskId: string;
       approvalId: string;
       actionType: string;
-      reason: "daemon-restart";
+      reason: "daemon-restart" | "turn-rewritten" | "plan-expired";
     }
   | {
       type: "approval.required";
@@ -1171,6 +1173,7 @@ export type DaemonEvent = (
     }
   | {
       type: "chat.done";
+      gitOutcome?: GitTurnOutcome;
       messageId?: number;
       committedTurn?: { user: ChatMessageView; assistant: ChatMessageView | null };
       timing?: Record<string, number>;

@@ -1,12 +1,13 @@
+import { isSafeReadOnlyCommand } from "../sandbox/command-policy.js";
 import { commandOutcome, commandToolStatus } from "../terminal/command-outcome.js";
 import { analyzeValidationCommand, validationKey } from "../terminal/validation-command.js";
 export { isValidationCommand, validationRunner } from "../terminal/validation-command.js";
-import type { DagExecutionPlan, TaskCheckReceipt } from "@myagent/protocol-sdk";
+import type { DagExecutionPlan } from "@myagent/protocol-sdk";
 import { isWorkspaceWriteTool, WORKSPACE_WRITE_PATH_DENIED } from "../sandbox/workspace-write-path.js";
 import { denialReason, type FileIssue } from "../delivery/decision.js";
-import { describeTerminalIssue, evaluateOperation, latestTerminals, observeTerminal, operationProblems, requestedCommandSettled,
-  type TerminalObservation } from "./operation-evidence.js";
-import { operationVerification } from "../intent/terminal-request.js";
+import { observeTerminal, type TerminalObservation } from "./operation-evidence.js";
+export { assessVerification, extractVerificationMarker } from "./verification-evidence.js";
+export { staticVerificationOnly } from "../intent/verification.js";
 
 export interface BrowserBarrierReceipt {
   kind: "captcha" | "anti_bot" | "login";
@@ -24,6 +25,10 @@ export interface ToolLedgerEntry {
   terminal?: TerminalObservation;
   browserBarrier?: BrowserBarrierReceipt;
   checkKey?: string;
+  /** A lookup miss is neither a permission denial nor a source observation. */
+  missingSource?: true;
+  /** Only literal read-only probes qualify, never an arbitrary successful shell. */
+  readOnlyProbe?: true;
   executionBlocked?: boolean;
   workspaceWritePathDenied?: boolean;
   workspaceWriteApplied?: boolean;
@@ -65,7 +70,6 @@ export function toolTargetFromArgs(args: unknown): string | undefined {
 }
 
 const clean = (value: string) => value.replace(/[\u0000-\u001F\u007F]/gu, " ").trim();
-const sourceReads = new Set(["fs.readFile", "git.fileDiff", "git.diff"]);
 const BAD_STATUS = new Set(["rejected", "denied", "conflict", "cancelled", "failed", "terminated", "killed", "interrupted"]);
 export function classifyToolReceipt(toolName: string, target: string | undefined, result: unknown, trackedJobCommand?: string): ToolLedgerEntry {
   const name = normalizeName(toolName);
@@ -89,9 +93,17 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
     : isJob ? trackedJobCommand : undefined;
   const validation = analyzeValidationCommand(command);
   const runner = validation?.runner;
+  // A repository diff has no filePath. New adapters return structured
+  // presence. Older ones return a Git patch or a localized status message.
+  const diff = obj?.diff ?? result;
+  const readDiff = (name === "git.diff" || name === "git.fileDiff") &&
+    typeof diff === "string" && !!diff.trim() && (obj?.hasChanges ?? /^diff --|^@@ /mu.test(diff));
+  const read = completeBatch || readDiff || name === "fs.readFile" && !!target && typeof (obj?.content ?? result) === "string";
+  const missingSource = name === "fs.readFile" && status === "error" && obj?.code === "ENOENT";
+  const readOnlyProbe = name === "pty.execCommand" && status === "ok" && command && !validation && isSafeReadOnlyCommand(command);
   const marker = runner && !validation?.rewriteOnly
     ? "validation-command"
-    : status === "ok" && target && (completeBatch || sourceReads.has(name) && typeof (obj?.content ?? obj?.diff ?? result) === "string")
+    : status === "ok" && read
       ? "source-read" : undefined;
   const executionBlocked = marker === "validation-command" && terminal?.status === "blocked" && status !== "pending";
   const checkKey = command && marker === "validation-command"
@@ -118,6 +130,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
     ? { kind: barrierKind, ...(barrierHost ? { host: barrierHost } : {}) } : undefined;
   return { toolName, ...(sanitized && !workspaceWritePathDenied && obj?.externalOutput !== true ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
     ...(command && terminal && { terminal: observeTerminal(command, terminal, obj, isJob ? target : undefined) }),
+    ...(missingSource && { missingSource: true }), ...(readOnlyProbe && { readOnlyProbe: true }),
     ...(browserBarrier ? { browserBarrier } : {}),
     ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}),
     ...(workspaceWritePathDenied ? { workspaceWritePathDenied: true } : {}),
@@ -375,142 +388,4 @@ export function formatDependencyHandoffs(
   options?: DependencyHandoffOptions
 ): string {
   return formatDependencyHandoffsDetailed(records, options).text;
-}
-
-const STATUS_LINE = /^(?:\s*(?:\*\*)?)\[(VERIFY_PASSED|VERIFY_FAILED)\](?:\*\*)?(?:$|[\s:：])/u;
-const STATIC_ONLY = /(?:仅|只做|只进行)(?:做|进行)?(?:静态|源码审查|代码审查)|(?:静态(?:核[查验]|审[核查计]|分析)|只读审查)(?:为主|即可|，不运行|，无需构建)|\bstatic[- ](?:only|review|analysis)\b|\bread[- ]only (?:audit|review)\b/iu;
-
-export function staticVerificationOnly(instruction: string) {
-  return STATIC_ONLY.test(instruction);
-}
-
-export function extractVerificationMarker(result: string): "VERIFY_PASSED" | "VERIFY_FAILED" | undefined {
-  let fenced = false;
-  let found: "VERIFY_PASSED" | "VERIFY_FAILED" | undefined;
-  for (const rawLine of result.replace(/\r\n?/gu, "\n").split("\n")) {
-    const trimmed = rawLine.trim();
-    if (/^```/u.test(trimmed)) {
-      fenced = !fenced;
-      continue;
-    }
-    if (fenced || !trimmed) continue;
-    const match = STATUS_LINE.exec(trimmed);
-    if (match) found = match[1] as "VERIFY_PASSED" | "VERIFY_FAILED";
-  }
-  return found;
-}
-
-/** Evidence gates command-based verification but never asserts the test suite is exhaustive. */
-export function assessVerification(
-  result: string,
-  instruction: string,
-  entries: readonly ToolLedgerEntry[],
-  options?: { checks?: readonly TaskCheckReceipt[]; upstreamChecks?: readonly ToolLedgerEntry[]; kind?: "operation" | "code"; requestedCommand?: string;
-    nativeReady?: TerminalObservation }
-): {
-  passed: boolean; evidence?: "command" | "static" | "operation"; recoverableFailure?: boolean; reason?: string;
-} {
-  const marker = extractVerificationMarker(result);
-  let lastDeniedWrite = -1;
-  let correctedWrite = -1;
-  let lastWrite = -1;
-  for (const [index, entry] of entries.entries()) {
-    if (entry.workspaceWriteApplied) lastWrite = index;
-    if (entry.workspaceWritePathDenied) {
-      lastDeniedWrite = index;
-      correctedWrite = -1;
-    } else if (lastDeniedWrite >= 0 && entry.workspaceWriteApplied) {
-      correctedWrite = index;
-    }
-  }
-  if (lastDeniedWrite >= 0 && correctedWrite < 0) {
-    return {
-      passed: false,
-      reason: "验证文件写入被工作区路径限制拒绝。若任务允许，改用本节点允许的工作区内相对路径并重新验证",
-      recoverableFailure: false
-    };
-  }
-  if (operationVerification(instruction, options?.kind)) {
-    const reason = evaluateOperation(entries.slice(correctedWrite + 1), instruction, marker, options?.requestedCommand, options?.nativeReady);
-    if (reason) return { passed: false, reason, recoverableFailure: false };
-    return { passed: true, evidence: "operation" };
-  }
-  // Respect the same final-revision projection at the node and task boundary.
-  // A pending dispatch remains outstanding until its own terminal observation.
-  const historical = new Set(options?.checks?.filter(c => c.superseded).map(c => c.key));
-  for (const c of options?.checks ?? []) if (!c.superseded) historical.delete(c.key);
-  const activeCheck = (entry: ToolLedgerEntry) => entry.evidence === "validation-command" &&
-    !(entry.checkKey && historical.has(entry.checkKey));
-  const checks = entries.filter(activeCheck);
-  // Each background dispatch has its own identity. A second launch of the
-  // same command cannot supply the missing exit status of the first.
-  if (latestTerminals(checks).some(entry => entry.status === "pending")) {
-    return { passed: false, reason: operationProblems.pending, recoverableFailure: false };
-  }
-  const checksAfterCorrection = lastWrite < 0 ? checks : entries.slice(lastWrite + 1)
-    .filter(activeCheck);
-  const checkedAfterCorrection = checksAfterCorrection.some((entry) => entry.status === "ok");
-  if (correctedWrite >= 0 && checksAfterCorrection.length === 0) {
-    return { passed: false, reason: "已改用工作区内路径写入验证文件，但未观察到写入后的验证命令", recoverableFailure: false };
-  }
-  const indexedChecks = checks.map((entry, idx) => ({ entry, idx }));
-  const latestChecks = new Map(indexedChecks.map((item) => [item.entry.checkKey ?? item.entry.target, item]));
-  const lastPassedIdx = indexedChecks.reduce((max, item) => (item.entry.status === "ok" ? Math.max(max, item.idx) : max), -1);
-  // A failed check must have the same meaning whether the model supplied the
-  // right marker or not. Include a real pending/blocked reason before asking
-  // for more evidence. Never rerun a check which may still be running.
-  const unresolved = [...latestChecks.values()].filter(({ entry, idx }) =>
-    entry.status === "pending" || entry.status === "error" && !entry.executionBlocked ||
-    (entry.status === "rejected" || entry.executionBlocked) && idx > lastPassedIdx);
-  if (unresolved.length) {
-    const hadFailures = unresolved.some(({ entry }) => entry.status === "error" && !entry.executionBlocked);
-    const outstanding = unresolved.some(({ entry }) => entry.status === "pending" || entry.status === "rejected" || entry.executionBlocked);
-    const failure = unresolved.find(({ entry }) => entry.status === "pending")?.entry ??
-      unresolved.find(({ entry }) => entry.terminal?.issue)?.entry ?? unresolved.at(-1)?.entry;
-    return {
-      passed: false,
-      reason: failure?.terminal?.issue || failure?.status === "pending" ? describeTerminalIssue(failure)
-        : hadFailures ? "验证命令失败" : operationProblems.rejected,
-      recoverableFailure: marker === "VERIFY_FAILED" && hadFailures && !outstanding && !failure?.terminal?.issue &&
-        checksAfterCorrection.some(entry => entry.status === "error" && !entry.executionBlocked)
-    };
-  }
-  if (options?.requestedCommand && !requestedCommandSettled(checksAfterCorrection.filter(entry => entry.status === "ok"), options.requestedCommand)) {
-    return { passed: false, reason: "尚无与目标匹配的检查命令回执", recoverableFailure: false };
-  }
-  if (marker === "VERIFY_FAILED") {
-    const observed = latestTerminals(entries).reverse().find(entry => describeTerminalIssue(entry));
-    return {
-      passed: false, reason: observed ? describeTerminalIssue(observed) : operationProblems.failed,
-      recoverableFailure: false
-    };
-  }
-  if (checkedAfterCorrection && (marker === "VERIFY_PASSED" ||
-      checksAfterCorrection.some(entry => entry.status === "ok" && entry.terminal?.exitCode === 0))) {
-    return { passed: true, evidence: "command" };
-  }
-  if (marker !== "VERIFY_PASSED") return { passed: false, reason: "缺少独立的验证结果标记" };
-  // 本节点未改写文件且无失败工具时，若直接上游节点在最后一次写入之后已观察到全部通过的验证命令，
-  // 且本节点完成了源码/差异核对并确认 [VERIFY_PASSED]，沿用真实已观测的命令证据。
-  if (
-    latestChecks.size === 0 &&
-    !entries.some((entry) => entry.status !== "ok" || /^(?:fs[_.](?:editFile|writeFile))$/u.test(entry.toolName)) &&
-    options?.upstreamChecks?.length
-  ) {
-    const upstreamLatest = new Map(
-      options.upstreamChecks
-        .filter(activeCheck)
-        .map((entry) => [entry.checkKey ?? entry.target, entry])
-    );
-    const upstreamPassed = upstreamLatest.size > 0 && [...upstreamLatest.values()].every((entry) => entry.status === "ok") &&
-      !latestTerminals(options.upstreamChecks).some(entry => entry.status === "pending");
-    if (upstreamPassed && entries.some((entry) => entry.evidence === "source-read")) {
-      return { passed: true, evidence: "command" };
-    }
-  }
-  if (latestChecks.size === 0 && STATIC_ONLY.test(instruction) && entries.some((entry) => entry.evidence === "source-read") &&
-    !entries.some((entry) => entry.status !== "ok" || /^(?:fs[_.](?:editFile|writeFile)|pty[_.]execCommand)$/u.test(entry.toolName))) {
-    return { passed: true, evidence: "static" };
-  }
-  return { passed: false, reason: "没有观察到通过的验证命令或符合要求的静态检查" };
 }

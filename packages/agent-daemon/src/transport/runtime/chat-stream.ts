@@ -112,17 +112,17 @@ export class ChatStream {
       if (turn && git) {
         const current = () => !controller.signal.aborted && this.services.connections.agentOwner(ws) === turn.owner &&
           this.services.connections.isStdio(ws) && !this.services.connections.remotePairingIds.has(ws);
-        assistantText = turn.cwd ? await this.services.collab.handle({ cwd: turn.cwd, owner: turn.owner,
+        const result = turn.cwd ? await this.services.collab.respond({ cwd: turn.cwd, owner: turn.owner,
           conversation: sessionId, messageId: String(turn.id), current,
           writable: () => engineSettings.get().sandbox.mode !== "read-only" }, git)
-          : "请先选择一个已登记项目，未执行 Git 操作。";
-        if (!current()) assistantText = "";
+          : { content: "请先选择一个已登记项目，未执行 Git 操作。", gitOutcome: "blocked" as const };
+        assistantText = current() ? result.content : "";
         if (assistantText) {
           persistReply(assistantText, true);
           this.services.connections.sendTo(ws, { type: "chat.delta", ...ids, delta: assistantText });
         }
-        this.services.connections.sendTo(ws, { type: "chat.done", ...ids, messageId, committedTurn: committedTurn(),
-          cancelled: controller.signal.aborted, logicalModelId: "", endpointId: "", fellBack: false });
+        this.services.connections.sendTo(ws, { type: "chat.done", ...ids, messageId, committedTurn: committedTurn(), timing: sample(),
+          gitOutcome: result.gitOutcome, cancelled: controller.signal.aborted, logicalModelId: "", endpointId: "", fellBack: false });
         return;
       }
       await this.services.plugins.pluginRuntimeReady;

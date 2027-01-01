@@ -22,7 +22,7 @@ export function issueCode(error: string): TaskIssueCode {
   }
   if (/ContextBudgetError|上下文预算|上下文窗口|context length/iu.test(error)) return "context";
   if (/后台命令|后台检查|检查尚未结束|缺少退出码/u.test(error)) return "background";
-  if (/报告验证失败|没有观察到通过|验证结果标记|未取得通过验证|尚无与目标匹配|验证步骤未确认|无法核对检查结果|没有可确认的检查结果|尚未确认是否满足|针对最新内容重新检查/u.test(error)) return "verification";
+  if (/静态核查(?:缺少|未通过)|实际检查结果未满足|本步仅读取|已运行终端命令|报告验证失败|没有观察到通过|验证结果标记|未取得通过验证|尚无与目标匹配|验证步骤未确认|无法核对检查结果|没有可确认的检查结果|尚未确认是否满足|针对最新内容重新检查/u.test(error)) return "verification";
   if (/模型连接失败|ECONN|ENOTFOUND|无法连接|连接中断|网络|ETIMEDOUT/iu.test(error)) return "connection";
   if (/认证|登录状态|401|403|unauthorized|forbidden/iu.test(error)) return "authorization";
   if (/^只读分析或复测产生了文件改动/u.test(error)) return "delivery";

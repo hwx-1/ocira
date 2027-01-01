@@ -1,6 +1,6 @@
 import { ChangeCounts, FileTypeIcon, gitTone, GIT_TEXT_CLASS } from "../lib/file-icons";
 import { useMemo, useState } from "react";
-import { TaskState } from "./TaskFeedback";
+import { taskFeedbackState, TaskState } from "./TaskFeedback";
 import { expertDisplayName } from "./visual/agent-visual-model";
 import { activeWorkflow } from "../lib/workflow-state";
 import {
@@ -165,7 +165,7 @@ export function TaskSummaryPane({
 
   if (!task) return null;
   const root = task.workspacePath || workspacePath;
-  const state = needsApproval ? "approval" : task.status;
+  const state = taskFeedbackState(task, needsApproval);
   const control = !needsApproval ? activeWorkflow(task, detail)?.control : undefined;
   const waiting = control?.retryable.length ? "有步骤需要处理" : control?.paused ? "工作流已暂停" : "";
   const fileRoot = detail?.worktree?.worktreePath || task.worktreePath || root;

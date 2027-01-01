@@ -28,10 +28,10 @@ export const PlannedDagNodeSchema = z.object({
   instruction: z.string().describe("发给该专家的具体执行指令与验收标准"),
   // Some structured-output adapters encode an omitted field as null.
   // An explicit [] has its own read-only meaning and must survive parsing.
-  writePaths: z.preprocess(omitted, z.array(z.string().min(1).max(512)).max(16).optional()).describe("仅并行写入拆分子任务时填写主项目内相对文件或目录。单步任务、需要运行终端命令的节点以及 isVerificationStep=true 的验证节点必须省略此字段。空数组表示只读，会禁用编辑和终端。"),
+  writePaths: z.preprocess(omitted, z.array(z.string().min(1).max(512)).max(16).optional()).describe("并行写入时填写主项目内相对文件或目录。需要运行终端命令时省略。静态审查使用空数组，表示只读并禁用编辑和终端。"),
   dependsOn: z.preprocess(omitted, z.array(z.string()).default([])).describe("前置依赖的节点ID列表，无依赖则为空数组实现并行"),
   isVerificationStep: z.preprocess(omitted, z.boolean().default(false)).describe("是否需要独立的验收证据"),
-  verificationKind: z.preprocess(omitted, z.enum(["code", "operation"]).optional()).describe("仅独立验收节点填写。代码测试、构建或静态审计为 code，环境、安装、命令结果核验为 operation")
+  verificationKind: z.preprocess(omitted, z.enum(["code", "static", "operation"]).optional()).describe("仅独立验收节点填写。测试和构建为 code，仅阅读源码或差异为 static，环境、安装、命令结果核验为 operation。普通问答和汇总不填写")
 });
 
 export const DagExecutionPlanSchema = z.object({

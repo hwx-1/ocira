@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useId, useRef, useState, type RefObject } from "react";
 import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, CircleSlash, Lightbulb, LoaderCircle, ShieldAlert } from "lucide-react";
+import { GIT_APPROVAL_TTL_MS } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { useI18n } from "../../lib/i18n";
 import { canGrantConversation, completeAnswer, decisionQueue, reviewable, type Answer, type Decision, type DecisionTask } from "../../lib/decision-queue";
@@ -23,7 +24,8 @@ interface DecisionState {
 
 export const DecisionContext = createContext<DecisionState | null>(null);
 type ApprovalDraft = { selection?: "once" | "conversation" | "reject"; feedback: string };
-type Receipt = { taskId: string; message: string; rejected: boolean; target?: string; followUpCommand?: string };
+type Receipt = { taskId: string; message: string; rejected: boolean; target?: string; followUpCommand?: string;
+  expiresAt?: number; sending?: boolean; sendFailed?: boolean };
 type ApprovalPager = { index: number; total: number; move: (to: number, draft: ApprovalDraft) => void };
 
 const secondary = "inline-flex min-h-7 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-45";
@@ -37,7 +39,7 @@ export function DecisionCard({
 }: {
   tasks: DecisionTask[];
   approvalId?: string;
-  onFollowUpCommand?: (command: string) => void;
+  onFollowUpCommand?: (command: string) => Promise<unknown> | void;
 }) {
   const state = useContext(DecisionContext);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -63,7 +65,7 @@ export function DecisionCard({
   }, [active?.key]);
   useEffect(() => {
     if (!receipt) return;
-    const delay = receipt.followUpCommand ? 15_000 : receipt.rejected ? 3600 : 2400;
+    const delay = receipt.expiresAt ? Math.max(0, receipt.expiresAt - Date.now()) : receipt.rejected ? 3600 : 2400;
     const timeout = window.setTimeout(() => setReceipt(undefined), delay);
     return () => window.clearTimeout(timeout);
   }, [receipt]);
@@ -76,20 +78,29 @@ export function DecisionCard({
       {receipt.target && <code dir="ltr" className="mt-1.5 block truncate" title={receipt.target}>{receipt.target}</code>}
       {receipt.followUpCommand && (
         <div className="mt-1.5 flex flex-wrap items-center gap-2">
-          <code dir="ltr" className="rounded bg-subtle px-2 py-0.5 font-code text-[11px] text-fg">{receipt.followUpCommand}</code>
+          <code dir="ltr" className="min-w-0 max-w-full break-all rounded bg-subtle px-2 py-0.5 font-code text-[11px] text-fg">{receipt.followUpCommand}</code>
           {onFollowUpCommand && (
             <button
-              type="button"
+              type="button" disabled={receipt.sending || !state.connected}
               className="oc-button oc-button--primary oc-button--compact h-6 px-2.5 text-[11px]"
-              onClick={() => {
+              onClick={async () => {
                 const command = receipt.followUpCommand!;
-                setReceipt(undefined);
-                onFollowUpCommand(command);
+                setReceipt({ ...receipt, sending: true, sendFailed: false });
+                try {
+                  const sent = await onFollowUpCommand(command);
+                  if (sent === false) throw new Error();
+                  setReceipt(prev => prev?.followUpCommand === command ? undefined : prev);
+                } catch {
+                  setReceipt(prev => prev?.followUpCommand === command ? { ...prev, sending: false, sendFailed: true } : prev);
+                }
               }}
             >
-              {en ? "Run approved plan" : "发送执行命令"}
+              {receipt.sending ? (en ? "Sending…" : "发送中…") : (en ? "Run approved plan" : "发送执行命令")}
             </button>
           )}
+          {receipt.sendFailed && <span role="alert" className="text-red">
+            {en ? "No confirmation. Check the conversation before retrying." : "未收到发送确认，请核对会话后再试。"}
+          </span>}
         </div>
       )}
     </div>
@@ -109,6 +120,8 @@ export function DecisionCard({
     draft={drafts[active.key]} pager={pager} heading={heading} count={items.length}
     onReceipt={(message, denied, followUpCommand) => setReceipt({ taskId: active.task.id, message, rejected: !!denied,
       followUpCommand,
+      expiresAt: followUpCommand && active.kind === "approval"
+        ? Math.min(active.approval.payload.expiresAt ?? Infinity, Date.now() + GIT_APPROVAL_TTL_MS) : undefined,
       target: denied?.actionType === "pty.execCommand" ? denied.payload.command :
         denied?.actionType === "fs.writeFile" ? denied.payload.filePath : undefined })} />;
 }
@@ -251,7 +264,8 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
   const custom = answer && "text" in answer;
   const plan = approval?.actionType === "plan.review";
   const cli = approval?.actionType === "terminal.complete";
-  const singleAction = approval?.actionType === "fs.writeFile" || approval?.actionType === "pty.execCommand";
+  const singleAction = approval?.actionType === "fs.writeFile" || approval?.actionType === "pty.execCommand" ||
+    Boolean(approval && isGitDecisionAction(approval.actionType));
   const canAlwaysAllow = !!approval && canGrantConversation(approval);
   const target = !embedded && canAlwaysAllow ? approval.approvalId : undefined;
   const { reviewTargets } = state;
@@ -320,7 +334,7 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
               : undefined;
           onReceipt(
             nlqFollowUp
-              ? (en ? "Git plan approved. Send the command below to execute." : "已批准该 Git 计划，请发送下方命令执行（不会静默执行）：")
+              ? (en ? "Git plan approved. Run it when ready." : "已批准 Git 计划，点击下方按钮执行。")
               : always
                 ? (en ? "Always allowed in this conversation" : "已为此对话开启始终允许")
                 : (en ? "Allowed once" : "本次已允许"),

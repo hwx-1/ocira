@@ -1,4 +1,5 @@
 import { applyWorkflowEvent, type EditableWorkflow, type WorkflowNotice } from "./workflow-state";
+import { isStandaloneGitApproval } from "./decision-queue";
 import { proposeRoundAnswer, settleRoundAnswer, type FinalAnswerView } from "./task-answer";
 export type { FinalAnswerView } from "./task-answer";
 /**
@@ -11,6 +12,7 @@ import type { AttachmentDisplay } from "./document-attachments";
 import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption, WorkflowRevision } from "@myagent/protocol-sdk";
 
 export interface TaskSummary {
+  gitOutcome?: import("@myagent/protocol-sdk").GitTurnOutcome;
   untrustedEvent?: boolean | number;
   parentTaskId?: string | null;
   id: string;
@@ -90,6 +92,7 @@ export interface ApprovalItem {
     botName?: string;
     identity?: string;
     conversation?: string;
+    chatSessionId?: string;
     taskId?: string;
     key?: string;
     message?: string;
@@ -1156,7 +1159,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         delete next.roundFollowUps[round];
       }
       // Older recordings may have a terminal event without individual expiry events.
-      next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired
+      // Git plans outlive the planning turn and have their own expiry and resolution.
+      next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired && !isStandaloneGitApproval(item.approval)
         ? { ...item, expired: true } : item);
       const parsed = status === "waiting_input" ? TaskInputSchema.safeParse(ev.input) : null;
       next.input = parsed?.success && (!next.computerRound || next.computerRound === parsed.data.round)

@@ -2,6 +2,7 @@ import { taskToolRestrictions, ToolPolicy } from "./tool-policy.js";
 import { isComputerRequest } from "./computer-guidance.js";
 import { browserToolOrder } from "./browser-guidance.js";
 import { browserRequest } from "../intent/browser.js";
+import { needsWorkspaceDiff } from "../intent/verification.js";
 import { hasExplicitWorkspaceFileTarget, WORKSPACE_WRITE_VERB } from "./delivery-contract.js";
 import {
   analyzeConstraints,
@@ -42,7 +43,7 @@ const DELEGATE = /(?:多智能体|子智能体|并发|并行|派发|分工|子\s
 /** Core built-in workbench tools have known bounded schemas and must never be
  * starved out by the conservative cap that protects against huge MCP definitions. */
 const CORE_WORKBENCH_TOOLS = new Set([
-  "create_document", "fs_searchCode", "fs_listDir", "fs_editFile", "fs_writeFile",
+  "create_document", "fs_searchCode", "fs_listDir", "fs_editFile", "fs_writeFile", "git_diff",
   "pty_execCommand", "job_status", "job_output", "user_ask"
 ]);
 const CORE_WORKBENCH_BUDGET = 3_600;
@@ -151,6 +152,10 @@ function compactProfile(options: ToolProfileOptions) {
       // Always expose structured workspace discovery ahead of terminal so the agent
       // inspects files via fs_listDir / fs_searchCode instead of shelling out ls/grep/find.
       if (!lookup) {
+        if (needsWorkspaceDiff(text)) workbench.push("git_diff");
+        // A read-only verifier must be able to inspect the actual change
+        // without discovering a deferred group first.
+        if (verify && !permitted("pty_execCommand")) workbench.push("git_diff", "fs_readFiles");
         workbench.push("fs_searchCode", "fs_listDir");
         if (needsTerminal) workbench.push("pty_execCommand");
         if (editing) workbench.push("fs_editFile", "fs_writeFile");
@@ -160,7 +165,7 @@ function compactProfile(options: ToolProfileOptions) {
       }
       if (isMemoryToolRequest(text)) initial.push(...compactGroups.memory);
       if (/(?:git\s+status|工作区状态|仓库状态)/iu.test(text)) initial.push("git_status");
-      if (/(?:git\s+diff|变更差异|改动内容)/iu.test(text)) initial.push("git_diff");
+      if (/(?:变更差异|改动内容)/iu.test(text)) initial.push("git_diff");
     }
     // Separate known bounded workbench tools from deferred/external schemas so
     // core discovery & edit tools are never starved out while oversized MCP/plugin

@@ -18,6 +18,12 @@ export class GitCollabRpc {
  constructor(private events:DaemonEvents){
    this.service=new CollabService({
      journal:new SqliteJournal(daemonDb.db),
+     onExecuted:(cwd,repoId,result)=>{
+       // Both desktop commands and NLQ finish here. Replays never publish a second change.
+       this.events.broadcast({type:'git.operation',operationId:result.operationId,repoId,action:result.action,state:result.state,at:Date.now()});
+       this.events.broadcast({type:'collab.changed',cwd,repoId,operationId:result.operationId,reason:'operation',at:Date.now()});
+       for(const t of result.targets)if(t.status==='done')this.events.broadcast({type:'git.changed',cwd:t.worktreePath??cwd,kind:result.action});
+     },
      scope:(actor,write)=>{
        const settings=engineSettings.get();
        const policy=new RemotePolicy(settings.remote,actor.pairing);
@@ -25,9 +31,19 @@ export class GitCollabRpc {
        return {...settings.git,registeredProjects:daemonDb.listProjects().map(p=>p.path),permits:path=>!actor.remote||!policy.workspaceDenial(path),tasks:daemonDb.db.prepare(`SELECT id,title,status,worktree_state worktreeState,worktree_path worktreePath,branch_name branchName,base_ref baseRef FROM tasks WHERE worktree_path IS NOT NULL ORDER BY created_at ASC`).all() as TaskBranchRow[]};
      },
      approval:id=>daemonDb.db.prepare('SELECT * FROM approvals WHERE id=?').get(id) as Approval|undefined,
+     expireApproval:(approvalId,reason)=>{
+       const expired=daemonDb.db.prepare(`UPDATE approvals SET status='expired',resolved_by=?,resolved_at=?
+         WHERE id=? AND status='pending' AND action_type LIKE 'git.%'
+         RETURNING task_id AS taskId,action_type AS actionType`).get(reason,Date.now(),approvalId) as
+         {taskId:string;actionType:string}|undefined;
+       if(expired)this.events.broadcast({type:'approval.expired',approvalId,reason,...expired});
+     },
      requestApproval:(taskId,plan,targets,planFingerprint,actor)=>{
        const approvalId=`git_${randomUUID()}`;
-       const payload={identity:actor.nlq?.identity,conversation:actor.nlq?.conversation,taskId,effects:plan.effects,excludes:plan.excludes,planId:plan.planId,planFingerprint,action:plan.action,repoId:plan.repo.repoId,targets,expiresAt:plan.expiresAt,details:plan.targets,message:plan.message};
+       const details=plan.targets.map(({secondConfirmToken,...target})=>target);
+       const payload={identity:actor.nlq?.identity,conversation:actor.nlq?.conversation,chatSessionId:actor.nlq?.chatSessionId,
+         taskId,effects:plan.effects,excludes:plan.excludes,planId:plan.planId,planFingerprint,action:plan.action,
+         repoId:plan.repo.repoId,targets,expiresAt:plan.expiresAt,details,message:plan.message};
        const key=digest(payload);
        const pending=daemonDb.db.prepare(`SELECT id FROM approvals WHERE action_type=? AND status='pending' AND json_extract(payload,'$.key')=?`).get(`git.${plan.action}`,key) as {id:string}|undefined;
        if(pending)return pending.id;
@@ -80,15 +96,7 @@ export class GitCollabRpc {
      case 'git.commitExecute':case 'git.mergeExecute':case 'git.pushExecute':{
        const q=method==='git.commitExecute'?sdk.GitCommitExecuteParamsSchema.strict().parse(p):sdk.GitTargetExecuteParamsSchema.strict().parse(p);
        if('targets' in q)for(const t of p.targets as object[])check(Object.keys(t).every(k=>k==='targetKey'||k==='paths'),'INVALID_PARAMS');
-       const result=await service.execute(method.slice(4,-7),q,user);
-       if(!result.replayed && result.operationId){
-         const record=daemonDb.db.prepare('SELECT repo_id repoId,request_json request FROM git_operations WHERE id=?').get(result.operationId) as {repoId:string;request:string};
-         const cwd=JSON.parse(record.request).cwd;
-         this.events.broadcast({type:'git.operation',operationId:result.operationId,repoId:record.repoId,action:result.action,state:result.state,at:Date.now()});
-         this.events.broadcast({type:'collab.changed',cwd,repoId:record.repoId,operationId:result.operationId,reason:'operation',at:Date.now()});
-         for(const t of result.targets)if(t.status==='done')this.events.broadcast({type:'git.changed',cwd:t.worktreePath??cwd,kind:result.action});
-       }
-       return result;
+       return service.execute(method.slice(4,-7),q,user);
      }
      case 'collab.operation':return service.operation(sdk.CollabOperationParamsSchema.strict().parse(p).operationId,user);
      case 'collab.reconcile':{

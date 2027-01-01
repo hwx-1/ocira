@@ -1,7 +1,7 @@
 import type { TaskInput, TaskInputReply } from "@myagent/protocol-sdk";
 import type { ApprovalItem, TaskDetail } from "./workspace-types";
 
-export type DecisionTask = { id: string; status: string; round?: number; label?: string };
+export type DecisionTask = { id: string; status: string; round?: number; label?: string; gitApprovalIds?: string[] };
 export type Decision = { key: string; task: DecisionTask; round: number } & (
   | { kind: "question"; input: TaskInput }
   | { kind: "approval"; approval: ApprovalItem }
@@ -27,34 +27,36 @@ export const isDockApproval = (approval: ApprovalItem) => supported.has(approval
 export const isStandaloneGitApproval = (approval: ApprovalItem) =>
   approval.approvalId.startsWith("git_") && approval.actionType.startsWith("git.");
 
-/** 提取 collab-intent.ts 输出的「执行已审批计划 <planId>」中的计划标识，用于把聊天级 git:* 审批挂载到对应会话。 */
+/** 兼容没有 chatSessionId 的旧版引擎。 */
 export function extractGitPlanIdsFromText(text: string): string[] {
   const matches = text.matchAll(/执行已审批计划\s+([\w-]{1,128})/g);
   return [...matches].map((m) => m[1]);
 }
 
-/** 为当前桌面会话中由自然语言触发的 git:<repoId> 审批合成 DecisionTask，避免非任务审批被过滤。 */
+/** 相同仓库的多个对话共用 git:<repoId>。只挂载本会话的审批，旧版引擎才从回复中提取计划号。 */
 export function chatGitDecisionTasks(
   approvals: ReadonlyArray<ApprovalItem>,
   messages: ReadonlyArray<{ role: string; content: string }>,
-  label = "Git 协同审批"
+  label = "Git 协同审批",
+  sessionId?: string | null
 ): DecisionTask[] {
-  const planIdsInChat = new Set<string>();
-  for (const msg of messages) {
-    if (msg.role !== "assistant" || !msg.content) continue;
-    for (const id of extractGitPlanIdsFromText(msg.content)) planIdsInChat.add(id);
-  }
-  if (planIdsInChat.size === 0) return [];
-  const seen = new Set<string>();
-  const tasks: DecisionTask[] = [];
+  let legacyPlans: Set<string> | undefined;
+  const byRepo = new Map<string, string[]>();
   for (const approval of approvals) {
     if (!isStandaloneGitApproval(approval) || !approval.taskId.startsWith("git:")) continue;
     if (!approval.payload?.identity || !approval.payload?.planId) continue;
-    if (!planIdsInChat.has(approval.payload.planId) || seen.has(approval.taskId)) continue;
-    seen.add(approval.taskId);
-    tasks.push({ id: approval.taskId, status: "waiting_approval", label });
+    if (approval.payload.chatSessionId) {
+      if (approval.payload.chatSessionId !== sessionId) continue;
+    } else {
+      legacyPlans ??= new Set(messages.flatMap(msg =>
+        msg.role === "assistant" && msg.content ? extractGitPlanIdsFromText(msg.content) : []));
+      if (!legacyPlans.has(approval.payload.planId)) continue;
+    }
+    const ids = byRepo.get(approval.taskId) ?? [];
+    ids.push(approval.approvalId);
+    byRepo.set(approval.taskId, ids);
   }
-  return tasks;
+  return [...byRepo].map(([id, gitApprovalIds]) => ({ id, status: "waiting_approval", label, gitApprovalIds }));
 }
 
 export const canGrantConversation = (approval: ApprovalItem) =>
@@ -80,6 +82,7 @@ export function decisionQueue(tasks: DecisionTask[], details: Record<string, Tas
       for (const approval of approvals) {
         if (approval.taskId !== task.id || !isDockApproval(approval) || !approval.approvalId ||
             !approval.payload || (approval.payload.round && task.round && approval.payload.round !== task.round)) continue;
+        if (task.gitApprovalIds && !task.gitApprovalIds.includes(approval.approvalId)) continue;
         // 自然语言触发的 git_* 审批在任务轮次完成后仍有效（task-preparation.ts 返回 completed 且由 daemon 独立校验有效期）
         if (!taskActive && !isStandaloneGitApproval(approval)) continue;
         const recorded = detail?.items.find(it => it.kind === "approval" && it.approval.approvalId === approval.approvalId);

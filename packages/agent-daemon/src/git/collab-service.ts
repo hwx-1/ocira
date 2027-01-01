@@ -1,5 +1,5 @@
 import { GIT_APPROVAL_TTL_MS, type GitCommitExecuteParams, type GitTargetExecuteParams, type GitOperationTargetReceipt, type GitPlanIntent, type GitOperationReceipt } from '@myagent/protocol-sdk';
-import { authorize, check, digest, scan, type Scope } from './collab-scan.js';
+import { authorize, bindCheckout, check, digest, scan, type Checkout, type Scope } from './collab-scan.js';
 import { makePlan, fingerprint, remoteHead, remoteIdentity, type Plan, type Target } from './collab-plan.js';
 import { commit, merge, push, configuredGate, type Gate } from './collab-execute.js';
 import { withGitLocks, repoLockKey, worktreeLockKey } from './lock.js';
@@ -8,17 +8,19 @@ import { GitCollabError } from './errors.js';
 import { identifyRepository } from './repository.js';
 
 export type Execute = GitCommitExecuteParams | GitTargetExecuteParams;
-export interface Principal {remote:boolean; local:boolean; pairing?:string; nlq?:{identity:string; conversation:string; current:()=>boolean}}
+export interface Principal {remote:boolean; local:boolean; pairing?:string; nlq?:{identity:string; conversation:string; chatSessionId?:string; current:()=>boolean; checkout?:Checkout}}
 export interface Approval {status:string;action_type:string;task_id:string;resolved_at:number;resolved_by:string;payload:string}
 interface Dependencies {
  journal:OperationJournal;
  scope:(actor:Principal,write:boolean)=>Scope;
  approval:(id:string)=>Approval|undefined;
  gate?:Gate;
+ onExecuted?:(cwd:string,repoId:string,receipt:GitOperationReceipt)=>void;
+ expireApproval?:(id:string,reason:'turn-rewritten'|'plan-expired')=>void;
  requestApproval?:(taskId:string|undefined,plan:Plan,targets:unknown,planFingerprint:string,actor:Principal)=>string | void;
 }
 interface Cached {cwd:string;intent:GitPlanIntent;plan:Plan;owner:string}
-const owner=(p:Principal)=>digest([p.remote,p.local,p.pairing,...(p.nlq?[p.nlq.identity,p.nlq.conversation]:[])]);
+const owner=(p:Principal)=>digest([p.remote,p.local,p.pairing,...(p.nlq?[p.nlq.identity,p.nlq.conversation]:[]),...(p.nlq?.checkout?[p.nlq.checkout]:[])]);
 const location=(t:Target)=>'worktreePath' in t?t.worktreePath:'targetWorktreePath' in t?t.targetWorktreePath:null;
 export function approvalCheck(row:Approval|undefined,p:Execute,plan:Plan,targets:unknown,identity?:string){
  check(row,'APPROVAL_REQUIRED');
@@ -54,9 +56,28 @@ export function selection(plan:Plan,p:Execute){
 export class CollabService {
  private plans=new Map<string,Cached>();
  constructor(private deps:Dependencies){}
- status(cwd:string,user:Principal){return scan(cwd,this.deps.scope(user,false));}
+ expireRequest(request:Execute,reason:'turn-rewritten'|'plan-expired'){
+   this.plans.delete(request.planId);
+   if(request.approvalId)this.deps.expireApproval?.(request.approvalId,reason);
+ }
+ private finish(id:string,cwd:string,repoId:string) {
+   const journal=this.deps.journal;
+   const receipt=buildReceipt(journal,finalizeOperation(journal,id));
+   // The journal is authoritative even when a desktop listener disconnects.
+   try { this.deps.onExecuted?.(cwd,repoId,receipt); }
+   catch { console.warn('[Git] 无法广播已记录的操作结果',id); }
+   return receipt;
+ }
+ private scope(user:Principal,write:boolean):Scope {
+   return {...this.deps.scope(user,write),checkout:user.nlq?.checkout};
+ }
+ bind(cwd:string,user:Principal,task?:{id:string;branch:string}){
+   check(user.local && !user.remote && user.nlq?.current(),'UNSUPPORTED_BY_SOURCE');
+   return bindCheckout(cwd,this.scope(user,false),task);
+ }
+ status(cwd:string,user:Principal){return scan(cwd,this.scope(user,false));}
  plan(cwd:string,intent:GitPlanIntent,user:Principal){
-   const plan=makePlan(cwd,intent,this.deps.scope(user,false));
+   const plan=makePlan(cwd,intent,this.scope(user,false));
    for(const [id,c] of this.plans)if(c.plan.expiresAt<=Date.now())this.plans.delete(id);
    if(this.plans.size>=256)this.plans.delete(this.plans.keys().next().value!);
    this.plans.set(plan.planId,{cwd,intent:structuredClone(intent),plan,owner:owner(user)});
@@ -90,7 +111,7 @@ export class CollabService {
      try {if(remoteHead(q.cwd,q.remote,q.branch)!==q.sha)return buildReceipt(j,record);}
      catch{return buildReceipt(j,record);}
      recordTargetResult(j,id,{targetKey:t.targetKey,branch:q.branch,beforeSha:t.beforeSha,afterSha:q.sha,status:'done',resultJson:JSON.stringify({pushedCommits:q.count})});
-     return buildReceipt(j,finalizeOperation(j,id));
+     return this.finish(id,q.cwd,r.repoId);
    });
  }
  async execute(action:string,p:Execute,user:Principal):Promise<GitOperationReceipt>{
@@ -109,7 +130,7 @@ export class CollabService {
    const targets=selected.map(({t,paths})=>({targetKey:t.targetKey,paths}));
    const verify=(afterSnapshot=false)=>{
      if(user.nlq)check(user.nlq.current() && p.origin==='nlq','APPROVAL_SCOPE_MISMATCH');
-     const scope=this.deps.scope(user,true);
+     const scope=this.scope(user,true);
      check(Date.now()<plan.expiresAt,'PLAN_EXPIRED');
      const approval=user.remote||!user.local||p.origin!=='desktop'||p.botId||p.taskId||action==='push'||plan.requiresSecondConfirm;
      if(approval||p.approvalId){
@@ -154,7 +175,7 @@ export class CollabService {
        }
        recordTargetResult(j,id,{...out,errorCode:out.error?.code,errorMessage:out.error?.message,resultJson:JSON.stringify(out)});
      }
-     return buildReceipt(j,finalizeOperation(j,id));
+     return this.finish(id,cwd,plan.repo.repoId);
    });
  }
 }

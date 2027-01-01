@@ -6,11 +6,40 @@ import { parseCollabIntent } from './collab-intent.js';
 import { runGit } from './exec.js';
 import type { RpcContext } from '../transport/rpc/context.js';
 
-it.each(['扫描全部工作区','查看未提交修改','现在有哪些工具改了代码'])('reads %s', text => {
+it.each(['扫描全部工作区','查看未提交修改','现在有哪些工具改了代码','现在有哪些工具改了代码？'])('reads %s', text => {
   expect(parseCollabIntent(text)).toEqual({ kind: 'status' });
 });
-it.each(['提交所有分支修改的代码','提交并推送','推送已批准结果','批准 Git 计划','合并选定分支'])('requires scope for %s', text => {
+it.each(['提交所有分支修改的代码','提交','推送已批准结果','批准 Git 计划','合并选定分支'])('requires scope for %s', text => {
   expect(parseCollabIntent(text)).toEqual({ kind: 'clarify' });
+});
+it.each([
+  '提交推送代码', '提交并推送', '请将所有修改提交并推送到远程仓库。', '提交推送到远端将所有修改',
+  '提交代码然后推送', '请帮我把当前分支的修改提交并推送到远端', '把所有改动提交、推送',
+  '将所有未提交的修改提交并推送', '把当前工作区的全部改动提交并推送到远端',
+  '提交并推送当前工作区的修改到远程', '提交所有代码到远端', 'git commit && git push', 'commit and push'
+])('only targets the current checkout for %s', text => {
+  expect(parseCollabIntent(text)).toEqual({ kind: 'current', action: 'commit-push', includeUntracked: false });
+});
+it('keeps single actions, explicit file inclusion, target and message separate', () => {
+  expect(parseCollabIntent('提交代码')).toEqual({kind:'current', action:'commit', includeUntracked:false});
+  expect(parseCollabIntent('提交当前工作区含未跟踪：修复说明')).toEqual({
+    kind:'current', action:'commit', includeUntracked:true, message:'修复说明'
+  });
+  expect(parseCollabIntent('请提交并推送到 origin 含未跟踪：fix: 保留 空格')).toEqual({
+    kind:'current', action:'commit-push', includeUntracked:true, remote:'origin', message:'fix: 保留 空格'
+  });
+  for (const text of ['推送代码', '推送到远端', 'git push']) {
+    expect(parseCollabIntent(text)).toEqual({kind:'current', action:'push', includeUntracked:false});
+  }
+});
+it.each([
+  '目前还存在无法在 orica 中发送指令进行提交推送代码', '为什么提交并推送失败', '提交推送代码？',
+  '提交代码，不要推送', '只分析提交推送的流程', '请不要提交并推送', '确认提交推送代码', '“提交并推送”',
+  '提交当前工作区：不要提交或推送', '提交并推送代码：不要推送', '提交当前工作区：测试？',
+  '提交并强制推送', 'git commit && git push --force', '推送到另外一个仓库', '提交全部分支并推送',
+  '请帮我解决提交推送问题', '执行已审批计划 abc?', '推送 main 到 origin？', '提交代码\n然后执行其它命令'
+])('never turns questions, exclusions or unrelated scopes into an approval for %s', text => {
+  expect(['current','integrate','execute','request']).not.toContain(parseCollabIntent(text)?.kind);
 });
 it('keeps actions separate', () => {
   expect(parseCollabIntent('生成统一提交计划')).toEqual({kind:'preview'});

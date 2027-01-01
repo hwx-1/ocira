@@ -163,7 +163,7 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     normalizeModelNames: false
   });
   const contract = host.hooks.getRunContract?.(taskId);
-  const analysis = roundRecord?.groupStepKind === "analysis";
+  const analysis = roundRecord?.groupStepKind === "analysis" || node.verificationKind === "static";
   const requestScope = roundRecord?.groupRequestId ? roundRecord.deliveryContract?.outputs ?? [] : undefined;
   const rechecks = node.recheckKeys?.flatMap(key => {
     const invocation = host.hooks.getCheckInvocation?.(taskId, key, abortSignal);

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { TaskSummary } from "../lib/workspace-types";
-import { priorityThread, TaskState, updateNotices } from "./TaskFeedback";
+import { priorityThread, taskFeedbackState, TaskState, updateNotices } from "./TaskFeedback";
 
 const on = { onTaskComplete: true, onApprovalNeeded: true };
 const approval = { type: "approval.required", taskId: "a", approvalId: "decision" };
@@ -35,6 +35,23 @@ describe("task feedback", () => {
     for (const type of ["approval.expired", "approval.resolved", "plan.review_resolved", "plan.review_expired"]) {
       expect(updateNotices(queue, { ...approval, type }, on)).toEqual([]);
     }
+  });
+
+  it("keeps a Git approval live and announces success only for a completed operation", () => {
+    const plan = { status: "completed", gitOutcome: "approval" } as const;
+    expect(taskFeedbackState(plan, true)).toBe("approval");
+    expect(taskFeedbackState(plan)).toBe("not_executed");
+    expect(taskFeedbackState({ ...plan, gitOutcome: "blocked" })).toBe("blocked");
+    expect(taskFeedbackState({ ...plan, gitOutcome: "reported" })).toBe("reported");
+    expect(taskFeedbackState({ ...plan, gitOutcome: "executed" })).toBe("completed");
+    expect(taskFeedbackState({ ...plan, status: "running" })).toBe("running");
+    const pending = updateNotices([], approval, on);
+    const git = (gitOutcome: string) => ({ ...finished("completed"), gitOutcome });
+    expect(updateNotices(pending, git("approval"), on)).toEqual(pending);
+    expect(updateNotices([], git("approval"), on)).toEqual([]);
+    expect(updateNotices([], git("reported"), on)).toEqual([]);
+    expect(updateNotices([], git("blocked"), on)).toEqual([]);
+    expect(updateNotices(pending, git("executed"), on)).toEqual([{ id: "a", status: "completed" }]);
   });
 
   it("replaces an approval with the actual result, then clears it on retry or cancellation", () => {

@@ -1,6 +1,6 @@
 import { useConfirmAction } from "./ConfirmAction";
 import { ChangeCounts, FileTypeIcon, gitTone, GIT_TEXT_CLASS } from "../lib/file-icons";
-import { TaskState } from "./TaskFeedback";
+import { taskFeedbackState, TaskState } from "./TaskFeedback";
 import { activeWorkflow } from "../lib/workflow-state";
 import { nodeRoundOf } from "./visual/agent-visual-model";
 import { canGrantConversation, isDockApproval } from "../lib/decision-queue";
@@ -711,7 +711,7 @@ export function TaskThread(props: TaskThreadProps) {
         {attention ? (
           <button type="button" className={`shrink-0 text-xs hover:underline ${failedStep ? "text-red" : "text-blue"}`}
             onClick={() => openVisualForNode(failedStep)}>{failedStep ? "等待处理" : "已暂停"}</button>
-        ) : <TaskState status={pendingApprovals.length ? "approval" : task.status} onInspect={inspectStatus} />}
+        ) : <TaskState status={taskFeedbackState(task, pendingApprovals.length > 0)} onInspect={inspectStatus} />}
         <button type="button" className="oc-button oc-button--icon oc-execution-trigger" data-execution-trigger={task.id}
           onClick={onToggleExecution} aria-label="执行视图" aria-expanded={executionOpen}
           title={executionOpen ? "收起执行视图" : activeWorkStats.nodeCount
@@ -834,9 +834,7 @@ export function TaskThread(props: TaskThreadProps) {
           <DecisionCard
             key={task.id}
             tasks={[{ ...task, label: task.title || task.prompt }]}
-            onFollowUpCommand={(cmd) => {
-              void daemonRpc.request("task.followUp", { taskId: task.id, prompt: cmd });
-            }}
+            onFollowUpCommand={(cmd) => daemonRpc.request("task.followUp", { taskId: task.id, prompt: cmd })}
           />
           {/* Keep the plan next to the composer, including while a decision is pending. */}
           {activePlan && (

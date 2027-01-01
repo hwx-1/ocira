@@ -26,12 +26,13 @@ import type { TaskHost } from "./task-host.js";
 import { commitTaskTurn, requireTaskTurn } from "./task-turn-target.js";
 import { registerTaskProjects } from "./task-projects.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
+import { deferredGitCheckout, gitTaskCommand } from "./git-turn.js";
 
 export class TaskCommands {
   constructor(
     private readonly host: Pick<TaskHost,
       | "broadcast" | "instructWorker" | "localSkillScanOptions"
-      | "parseSkillIds" | "requireBot"
+      | "parseSkillIds" | "requireBot" | "collab"
     >,
     private readonly tasks: Pick<TaskRuntime, "dag" | "followUps" | "lifecycle" | "state" | "workers">
   ) {}
@@ -50,9 +51,12 @@ export class TaskCommands {
       const attachmentIds = parseTaskAttachmentIds(params.attachmentIds, clientOwner());
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
       const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
+      const git = stdio && !remote && owner && gitTaskCommand(prompt, {
+        expertId, summonedBotId: summonedBot?.id, skillIds, attachmentIds
+      });
       const sandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
       const artifactDeliveryMode = params.artifactDeliveryMode === undefined ? undefined : ArtifactDeliveryModeSchema.parse(params.artifactDeliveryMode);
-      const modelSelection: TaskModelSelection | undefined =
+      const modelSelection: TaskModelSelection | undefined = git ? undefined :
         summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
           ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
           : modelChoice
@@ -75,7 +79,7 @@ export class TaskCommands {
       // Idempotent commands materialize worktrees in TaskPreparation, after durable admission.
       const requirePlanApproval = params.requirePlanApproval === true || turnMode === "plan" || summonedBot?.approval_mode === "manual";
       let worktree: WorktreeInfo | null = null;
-      if (isolation === "worktree" && !requirePlanApproval && !admission) {
+      if (isolation === "worktree" && !requirePlanApproval && !admission && !git) {
         worktree = createWorktree(workspace, taskId);
       }
       const initialTitle = simplifyTaskTitle(prompt) || undefined;
@@ -187,6 +191,10 @@ export class TaskCommands {
       const desktopOwner = task.parentTaskId || task.untrustedEvent || (!task.botId && !task.groupId && (summonedBot || task.workerId))
         ? undefined : guidanceOwner;
       const choice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
+      const requestedExpert = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
+      const git = !input && stdio && !remote && desktopOwner && gitTaskCommand(prompt, {
+        expertId: requestedExpert, summonedBotId: summonedBot?.id, skillIds, attachmentIds: followUpAttachmentIds
+      }, task);
       const requestedSandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
       const override: TaskModelSelection | undefined = !choice && params.preferredModelId
         ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
@@ -198,7 +206,7 @@ export class TaskCommands {
         if (followUpMode === "interrupt") {
           throw new Error("请等待本轮完成，或在设置中更改执行中的追问行为");
         }
-        const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
+        const expertId = requestedExpert;
         const attachmentIds = followUpAttachmentIds;
         const queued = daemonDb.transaction(() => {
           const queued = daemonDb.enqueueFollowUp(taskId, {
@@ -210,7 +218,7 @@ export class TaskCommands {
           return queued;
         });
         // A different model, Bot or desktop source needs a separate turn.
-        const steered = followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0
+        const steered = !git && followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0
           && (!taskEntry?.guidanceOwner || taskEntry.guidanceOwner === guidanceOwner)
           && (taskEntry?.localWorkspace ? taskEntry.delegationOwner : undefined) === desktopOwner
           && !override && choice?.mode !== "manual" && !summonedBotBlock;
@@ -229,14 +237,15 @@ export class TaskCommands {
         throw new Error("该任务的隔离工作树已丢弃，无法续跑，请新建任务");
       }
       const executionRoot = task.worktreePath ?? task.workspacePath;
-      if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
+      const previous = daemonDb.getTaskRound(taskId, task.round);
+      if (task.isolation === "worktree" && !deferredGitCheckout(task) &&
+          (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
         throw new Error("隔离工作树目录已不存在（可能被手动清理），请新建任务");
       }
-      const previous = daemonDb.getTaskRound(taskId, task.round);
-      const expertId = input ? previous?.expertId ?? task.expertId ?? undefined : params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
+      const expertId = input ? previous?.expertId ?? task.expertId ?? undefined : requestedExpert;
       const attachmentIds = followUpAttachmentIds;
       const { modelChoice, modelSelection } = await followUpRoute(
-        previous, attachmentIds, choice, override
+        previous, attachmentIds, choice, override, Boolean(git)
       );
       // A recall preserves round numbers. Never reuse its old task.prompt after an async route.
       if (!input && previous?.prompt !== daemonDb.getTaskRound(taskId, task.round)?.prompt) {
@@ -323,13 +332,16 @@ export class TaskCommands {
       if (task.isolation === "worktree" && task.worktreeState === "discarded") {
         throw new Error("该任务的隔离工作树已丢弃，无法重新执行");
       }
-      if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
+      if (task.isolation === "worktree" && !deferredGitCheckout(task) &&
+          (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
         throw new Error("隔离工作树目录已不存在（可能被手动清理），无法重新执行");
       }
       const guidanceOwner = clientOwner();
       const attachmentIds = parseTaskAttachmentIds(params.attachmentIds ?? previous.attachmentIds, clientOwner());
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
-      const { modelChoice, modelSelection } = await followUpRoute(previous, attachmentIds);
+      const git = stdio && !remote && guidanceOwner && previous.desktopOwner === guidanceOwner &&
+        !previous.disableDocumentOutput && gitTaskCommand(prompt, { ...previous, attachmentIds }, task);
+      const { modelChoice, modelSelection } = await followUpRoute(previous, attachmentIds, undefined, undefined, Boolean(git));
       assertIdle(requireTaskTurn(params).task);
       requireAttachments(attachmentIds);
       if (clientOwner() !== guidanceOwner) throw new Error("账号已切换，请重新打开项目");
@@ -364,6 +376,7 @@ export class TaskCommands {
           modelSelection
         });
       });
+      this.host.collab?.retireTaskPlans(taskId, round);
       this.tasks.dag.clearCollaborators(taskId);
       modelPool.clearContextSummaries();
       historySync.poke();

@@ -519,11 +519,12 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
   const gitDecisionTasks = React.useMemo(
     () =>
       !showingCloud && !bot && decisionState
-        ? chatGitDecisionTasks(decisionState.approvals, chat.messages, "Git 协同审批")
+        ? chatGitDecisionTasks(decisionState.approvals, chat.messages, "Git 协同审批", chat.activeId)
         : [],
-    [showingCloud, bot, decisionState, chat.messages]
+    [showingCloud, bot, decisionState, chat.messages, chat.activeId]
   );
-  const decisionScope = executionScope ?? (gitDecisionTasks.length > 0 ? reviewSession : null);
+  // Keep the approved plan's explicit run button mounted after the pending card disappears.
+  const decisionScope = executionScope ?? (!bot && visible ? reviewSession : null);
   const localTasks = React.useMemo(
     () => chatExecutionTasks(reviewSession, chat.messages, executionTasks),
     [reviewSession, chat.messages, executionTasks]
@@ -1429,7 +1430,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
               ]}
               onFollowUpCommand={(cmd) => {
                 const targetProject = chat.activeProjectPath ?? (newChatProject || undefined);
-                void chat.send(cmd, [], chosenModel, undefined, { projectPath: targetProject });
+                return chat.send(cmd, [], chosenModel, undefined, { projectPath: targetProject });
               }}
             />
           </div>

@@ -66,13 +66,16 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     const original = resumed?.originalRequest ?? roundRecord.rawPrompt ?? userPrompt;
     for (const node of normalizedPlan.nodes) {
       if (node.writePaths?.length || resumed && (node.writePaths !== undefined || resumed.uncertain.includes(node.id))) continue;
-      const standalone = !structured && !resumed && normalizedPlan.nodes.length === 1;
-      const command = standalone && node.isVerificationStep ? singleTerminalCommand(original)
-        : commandForStep(original, node.title, node.instruction);
-      if (standalone && command && isValidationCommand(command) && node.verificationKind === "code") {
-        requested.set(nid(node.id), command);
+      const singleVerifier = !resumed && normalizedPlan.nodes.length === 1 && node.isVerificationStep;
+      const exact = singleVerifier && singleTerminalCommand(original);
+      if (exact && isValidationCommand(exact)) {
+        // Bind the invocation even if the planner mislabeled the only
+        // verification step. Another suite cannot satisfy this request.
+        node.verificationKind = "code";
+        requested.set(nid(node.id), exact);
         continue;
       }
+      const command = singleVerifier && !structured ? exact : commandForStep(original, node.title, node.instruction);
       if (!command || node.verificationKind === "code" || isValidationCommand(command) ||
           !operationVerification(node.title + "\n" + node.instruction, "operation")) continue;
       node.isVerificationStep = true;
@@ -81,7 +84,7 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     }
   }
   // A previously approved scope may be narrowed but never re-inferred or widened.
-  const routeNotes = normalizePlanRoutes(host, normalizedPlan, userPrompt, {
+  const routeNotes = normalizePlanRoutes(host, normalizedPlan, roundRecord?.rawPrompt ?? userPrompt, {
     terminalAllowed, writeAllowed: !policy.limits.noWrite, forcedExpertId, resumed
   });
   const environmentSetup = terminalAllowed && roundRecord?.groupStepKind === "verify" &&

@@ -229,6 +229,16 @@ describe("worktree enumeration and read-only status", () => {
     expect(snapshot.mergeInProgress).toBe(false);
   });
 
+  it("locates a bound checkout beyond the display limit without probing neighbouring worktrees", () => {
+    const { repoId, commonDir } = identifyRepository(mainRepo, { allowTmpdir: true });
+    const onlyWorktree = real(sharedWorktree);
+    const result = discoverWorktrees(mainRepo, { repoId, commonDir, onlyWorktree, limit: 1,
+      permits: dir => dir === onlyWorktree });
+    expect(result.truncated).toBe(false);
+    expect(result.worktrees.map(w => w.worktreePath)).toEqual([onlyWorktree]);
+    expect(discoverWorktrees(mainRepo, { repoId, commonDir, limit: 1 }).truncated).toBe(true);
+  });
+
   it("aggregates worktree views with sources and keeps other worktrees intact when one path disappears", () => {
     const identity = identifyRepository(mainRepo, { allowTmpdir: true });
     const map = buildTaskBranchMap([
@@ -391,6 +401,9 @@ describe("error classification and forbidden git arguments", () => {
     expect(classifyGitError(stderrError("fatal: unable to auto-detect email address (got 'root@host.(none)')"), { args: ["commit", "-m", "x"] }).code).toBe("IDENTITY_MISSING");
     expect(classifyGitError(stderrError("! [rejected] main -> main (non-fast-forward)\nerror: failed to push"), { args: push }).code).toBe("PUSH_NOT_FAST_FORWARD");
     expect(classifyGitError(stderrError("remote: Permission to org/repo.git denied to user\nfatal: Authentication failed"), { args: push }).code).toBe("PUSH_NO_PERMISSION");
+    for (const error of ["Permission denied (publickey).", "fatal: could not read Username: terminal prompts disabled"]) {
+      expect(classifyGitError(stderrError(error), { args: ["ls-remote", "--refs", "origin"] }).code).toBe("PUSH_NO_PERMISSION");
+    }
     expect(classifyGitError(stderrError("remote: error: GH006: Protected branch update failed\n! [remote rejected] main -> main (protected branch hook declined)"), { args: push }).code).toBe("PUSH_REJECTED_OTHER");
     expect(classifyGitError(stderrError("fatal: unable to access 'https://x-access-token:secret@github.com/org/repo.git/': Failed to connect"), { args: push }).code).toBe("INTERNAL");
     expect(classifyGitError(Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }), { args: push }).code).toBe("PUSH_UNCERTAIN");

@@ -1,4 +1,6 @@
 import { RemotePolicy } from "../../system/remote-policy.js";
+import { gitTurnOutcome } from "@myagent/protocol-sdk";
+import { gitTaskCommand } from "./git-turn.js";
 import { commitTaskTurn, requireTaskTurn } from "./task-turn-target.js";
 import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -21,11 +23,16 @@ import type { TaskHost } from "./task-host.js";
  * Bot pin. Never turn an inherited pin into a user-selected manual route. */
 function taskSummary(row: TaskRow) {
   const execution = daemonDb.getTaskRound(row.id, row.round);
+  // Rehydrate only direct Git turns. A refreshed task list must not convert
+  // an unexecuted approval into a successful push.
+  const gitOutcome = row.status === "completed" && execution?.rawPrompt && gitTaskCommand(execution.rawPrompt, execution, row)
+    ? gitTurnOutcome(daemonDb.lastInputEvent(row.id)?.gitOutcome) : undefined;
   const pin = execution?.modelSelection;
   const worker = row.groupId && row.workerId ? daemonDb.getWorker(row.workerId) : undefined;
   const { attachmentIdsJson, extraRootsJson, ...rest } = row;
   return {
     ...rest,
+    ...(gitOutcome && { gitOutcome }),
     ...(worker?.released_at && { workerReleased: true }),
     title: row.prompt ? row.title : visibleTaskTitle(daemonDb.db, row.id, row.title),
     requirePlanApproval: Boolean(row.requirePlanApproval),
@@ -54,7 +61,7 @@ export class TaskQueries {
   constructor(
     private readonly host: Pick<TaskHost,
       | "broadcast" | "emit" | "scheduleRowsChanged"
-      | "taskSnapshots"
+      | "taskSnapshots" | "collab"
     >,
     private readonly tasks: Pick<TaskRuntime, "state" | "dag" | "lifecycle">
   ) {}
@@ -71,6 +78,7 @@ export class TaskQueries {
     if (this.tasks.state.isBusy(taskId)) throw new Error("任务尚未停止，请稍后重试");
     const { event, seq } = commitTaskTurn(params, boundary, current =>
       daemonDb.recallTaskTurn(taskId, round, current.task.round, boundary, current.last));
+    this.host.collab?.retireTaskPlans(taskId, round);
     this.tasks.dag.clearCollaborators(taskId);
     modelPool.clearContextSummaries();
     historySync.poke();

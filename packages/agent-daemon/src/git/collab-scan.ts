@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CollabStatusResult, GitBranchView, GitCollabErrorCode, GitPlanFile, GitWorktreeView } from '@myagent/protocol-sdk';
+import type { CollabStatusResult, GitBranchView, GitCollabErrorCode, GitPlanExclusion, GitPlanFile, GitWorktreeView } from '@myagent/protocol-sdk';
 import { RepoRelativePathSchema } from '@myagent/protocol-sdk';
-import { identifyRepository, resolveIsolation, sha256Hex, type RepoIdentityOptions } from './repository.js';
+import { identifyRepository, locateRepository, resolveIsolation, sha256Hex, type RepoIdentityOptions } from './repository.js';
 import { discoverWorktrees } from './worktrees.js';
 import { runGit } from './exec.js';
 import { GitCollabError } from './errors.js';
@@ -20,6 +20,27 @@ export interface Scope extends RepoIdentityOptions {
   registeredProjects: string[];
   tasks?: TaskBranchRow[];
   permits?: (path: string) => boolean;
+  checkout?: Checkout;
+}
+export interface Checkout { worktreePath: string; branch: string; taskId?: string }
+
+/** The checkout comes from the local project or a verified task binding, never from model output. */
+export function bindCheckout(cwd: string, scope: Scope, task?: { id: string; branch: string }): Checkout {
+  authorize(cwd, scope);
+  const { commonDir, toplevel } = locateRepository(cwd);
+  authorize(commonDir, scope);
+  if (task) {
+    // Linked task checkouts may live outside the project directory. Select only
+    // the persisted binding. scan() rechecks its membership and ownership.
+    const row = buildTaskBranchMap(scope.tasks ?? []).byTaskId.get(task.id);
+    check(row?.status === 'running' && row.worktreeState === 'active' && row.branch === task.branch, 'PLAN_STALE');
+    return { worktreePath: row.worktreePath, branch: row.branch, taskId: task.id };
+  }
+  check(toplevel, 'WORKTREE_INACCESSIBLE', '请在包含工作树的 Git 项目中操作。');
+  authorize(toplevel, scope);
+  const branch = runGit(toplevel, ['branch', '--show-current']);
+  check(branch, 'WORKTREE_INACCESSIBLE', '当前处于分离 HEAD 状态，请先切换到本地分支。');
+  return { worktreePath: toplevel, branch };
 }
 export function authorize(cwd: string, scope: Scope) {
   check(path.isAbsolute(cwd) && fs.existsSync(cwd),'PROJECT_OUT_OF_SCOPE');
@@ -36,7 +57,14 @@ export function scan(cwd: string, scope: Scope): CollabStatusResult {
   repo.protectedBranches=[...new Set([...repo.protectedBranches,'main','master'])];
   authorize(repo.commonDir,scope);
   const tasks = buildTaskBranchMap(scope.tasks ?? []);
-  const {worktrees,truncated} = discoverWorktrees(cwd,{...repo,permits:scope.permits,taskByWorktree:tasks.byWorktree});
+  const { checkout } = scope;
+  if (checkout?.taskId) {
+    const task = tasks.byTaskId.get(checkout.taskId);
+    check(task?.status === 'running' && task.worktreeState === 'active' &&
+      task.worktreePath === checkout.worktreePath && task.branch === checkout.branch, 'PLAN_STALE');
+  }
+  const {worktrees,truncated} = discoverWorktrees(cwd,{...repo,permits:scope.permits,taskByWorktree:tasks.byWorktree,
+    onlyWorktree: checkout?.worktreePath });
   const lines = raw(cwd,'for-each-ref','--format=%(refname)%09%(objectname)%09%(upstream)%09%(symref)','refs/heads','refs/remotes').split('\n');
   const refs = new Map<string,string>();
   const branches: GitBranchView[] = [];
@@ -44,6 +72,7 @@ export function scan(cwd: string, scope: Scope): CollabStatusResult {
     const [ref,sha,upstream,sym] = line.split('\t');
     if (sym || ref.startsWith('refs/heads/orica/integ/')) continue;
     refs.set(ref,sha);
+    if (checkout && ref !== head(checkout.branch)) continue;
     const name = ref.replace(/^refs\/heads\//,'');
     branches.push({name,sha,upstream:upstream || null,ahead:null,behind:null,protected:repo.protectedBranches.includes(name),worktrees:worktrees.filter(w=>w.branch===name).map(w=>w.worktreePath)});
   }
@@ -63,11 +92,18 @@ export function scan(cwd: string, scope: Scope): CollabStatusResult {
   for (const w of worktrees) {
 
     w.isolated=repo.isolated || !!resolveIsolation(w.worktreePath,{...scope,registeredProjects:undefined});
-    w.busy=tasks.entries.some(t=>t.worktreePath===w.worktreePath && t.blocksManualWrite);
+    // An explicit desktop Git turn owns only its own idle execution path.
+    // A second task using that worktree must still block manual changes.
+    w.busy=tasks.entries.some(t=>t.worktreePath===w.worktreePath && t.blocksManualWrite && t.taskId!==checkout?.taskId);
     conflicts+=w.counts.conflict;
     if(w.access==='ok' && !w.bare && !w.stale) {
       try {pendingTracked+=status(w.worktreePath).filter(s=>!s.startsWith('??')).length;} catch {w.stale=true;}
     }
+  }
+  if (checkout) {
+    const tree = worktrees[0];
+    check(worktrees.length === 1 && tree.branch === checkout.branch && tree.headSha === refs.get(head(checkout.branch)), 'PLAN_STALE');
+    writable(tree);
   }
   return {repo,worktrees,branches,checkedAt:Date.now(),truncated,summary:{worktrees:worktrees.length,branches:branches.length,pendingTracked,conflicts,unpushedBranches:branches.filter(b=>b.ahead).length,inaccessible:worktrees.filter(w=>w.access!=='ok'||w.stale).length}};
 }
@@ -88,7 +124,8 @@ export const status = (cwd:string) => raw(cwd,'status','--porcelain=v1','--no-re
 export const indexDigest = (cwd:string) => sha256Hex(raw(cwd,'ls-files','--stage','-z'));
 export function snapshot(cwd:string,include:boolean) {
   const files:GitPlanFile[]=[];
-  const excluded:string[]=[];
+  const excluded:GitPlanExclusion[]=[];
+  const exclude = (label: string) => excluded.push({kind:'worktree', label, reason:'敏感或不支持的路径'});
   // Cap the argv of each hash-object process. One process per file used to
   // block the daemon for several seconds even on a small generated directory.
   const content:string[]=[];
@@ -104,14 +141,15 @@ export function snapshot(cwd:string,include:boolean) {
   for(const row of rows) {
     const name=row.slice(3);
     check(!/^(?:DD|AU|UD|UA|DU|AA|UU)/.test(row),'CONFLICT_PRESENT');
-    if(dependencyPath(row)||sensitive(name)||!RepoRelativePathSchema.safeParse(name).success||name.includes('\ufffd')) {excluded.push(name);continue;}
+    if(dependencyPath(row)) {excluded.push({kind:'untracked', label:name, reason:'未跟踪的依赖'});continue;}
+    if(sensitive(name)||!RepoRelativePathSchema.safeParse(name).success||name.includes('\ufffd')) {exclude(name);continue;}
     const group=row.startsWith('??')?'untracked':row[0]===' '?'modified':'staged';
     const selected=include||group!=='untracked';
     if(selected) {
       assertPathsInsideWorktree(cwd,[name]);
       const file=path.join(cwd,name);
       const stat=fs.lstatSync(file,{throwIfNoEntry:false});
-      if(stat && !stat.isFile()){excluded.push(name);continue;}
+      if(stat && !stat.isFile()){exclude(name);continue;}
       if (stat) {
         const length=Buffer.byteLength(name)+1;
         if (names.length>=256 || bytes+length>48000) flush();

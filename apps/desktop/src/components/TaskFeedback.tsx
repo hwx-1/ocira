@@ -5,10 +5,19 @@ import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
 import type { TaskSummary } from "../lib/workspace-types";
 
-type State = TaskSummary["status"] | "approval";
+type State = TaskSummary["status"] | "approval" | "not_executed" | "blocked" | "reported";
+
+export function taskFeedbackState(task: Pick<TaskSummary, "status" | "gitOutcome">, needsApproval = false): State {
+  if (needsApproval) return "approval";
+  if (task.status !== "completed" || !task.gitOutcome || task.gitOutcome === "executed") return task.status;
+  return task.gitOutcome === "approval" ? "not_executed" : task.gitOutcome;
+}
 
 const states = {
   approval: ["待审批", "Approval required", "warning", ShieldAlert, "去审批", "Review"],
+  not_executed: ["计划未执行", "Plan not run", "neutral", CirclePause, "查看计划", "View plan"],
+  blocked: ["操作受阻", "Blocked", "warning", ShieldAlert, "查看原因", "View details"],
+  reported: ["已回复", "Replied", "neutral", CheckCircle2, "查看回复", "View reply"],
   waiting_input: ["待回复", "Needs input", "warning", CircleHelp, "去回复", "Respond"],
   queued: ["排队中", "Queued", "neutral", Clock3],
   running: ["执行中", "Running", "running", Loader2],
@@ -61,6 +70,10 @@ export function updateNotices(previous: Notice[], event: Record<string, unknown>
   if (type !== "task.finished" && type !== "task.queued" && type !== "task.started" && type !== "task.follow_up" && type !== "approval.required") return previous;
   const remaining = previous.filter(n => n.id !== id);
   if (event.botReminderSilent === true) return remaining;
+  if (type === "task.finished" && status === "completed" && event.gitOutcome && event.gitOutcome !== "executed") {
+    // A planning turn ends while the separate desktop approval is still live.
+    return event.gitOutcome === "approval" ? previous : remaining;
+  }
   if (type === "approval.required" && settings.onApprovalNeeded && typeof event.approvalId === "string") {
     remaining.push({ id, status: "approval", approvalId: event.approvalId });
   } else if (type === "task.finished" && ((status === "waiting_input" && settings.onApprovalNeeded)

@@ -159,7 +159,8 @@ describe("前端 SDK 引用与真实后端契约对齐核验", () => {
 
     // 桌面普通对话：通过助手消息里的 planId 精确挂载对应 git:<repoId> 审批
     const chatTasks = chatGitDecisionTasks([approval], [{ role: "assistant", content: assistantReply }], "项目对话");
-    expect(chatTasks).toEqual([{ id: approval.taskId, status: "waiting_approval", label: "项目对话" }]);
+    expect(chatTasks).toEqual([{ id: approval.taskId, status: "waiting_approval", label: "项目对话",
+      gitApprovalIds: [approval.approvalId] }]);
 
     // 面板前台弹窗产生的审批（无 identity）或无关会话的审批不泄露到聊天 DecisionCard
     const panelApproval = createRealBackendNlqApproval({
@@ -181,8 +182,30 @@ describe("前端 SDK 引用与真实后端契约对齐核验", () => {
     expect(html).toContain("明确不处理：deepseek/refactor、notes/draft.tmp、origin");
     expect(html).toContain("指纹 fp_nlq_agg");
     expect(html).toContain("执行已审批计划 plan_nlq_real_001");
+    const footer = html.split('class="oc-decision-footer')[1];
+    expect(footer).toMatch(/仅允许一次.*拒绝.*确认选择/);
+    expect(footer).not.toContain("始终允许");
     // 默认不预选任何单选按钮
     expect(html).not.toMatch(/<input[^>]* checked=/);
+  });
+
+  it("提交审批可核对第七个及以后的文件，推送审批列出提交号和说明", () => {
+    const ticket = createRealBackendNlqApproval();
+    const tasks = [{ id: ticket.taskId, status: "completed" }];
+    const files = Array.from({ length: 8 }, (_, i) => `src/file-${i + 1}.ts`);
+    ticket.payload.targets![0].paths = files;
+    const commit = renderDecisionWith([ticket], tasks);
+    expect(commit).toContain("查看其余 2 个文件");
+    for (const file of files) expect(commit).toContain(file);
+
+    const plan = createMockPushPlan();
+    const push = renderDecisionWith([{ ...ticket, actionType: "git.push",
+      payload: { ...ticket.payload, action: "push", targets: [{ targetKey: plan.targets[0].targetKey }],
+        details: plan.targets, effects: plan.effects } }], tasks);
+    expect(push).toContain("待推送提交");
+    expect(push).toContain("889900112233 → c3d4e5f6a1b2");
+    expect(push).toContain("c3d4e5f  style: 调整工作树状态行间距");
+    expect(push).toContain("99aa11b  feat: 补充键盘方向键筛选");
   });
 
   it("任务内自然语言 Git 审批在 task-preparation 返回 completed 后仍保留在决策队列", () => {

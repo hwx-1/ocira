@@ -4,6 +4,7 @@ import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
 import { Bot, FileOutput, Folder, FolderPlus, GitBranch, Plus, Loader2, Monitor, Sparkles, X } from "lucide-react";
+import { parseGitConversationCommand } from "@myagent/protocol-sdk";
 import type { ApprovalPolicy, ArtifactDeliveryMode, BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
@@ -260,7 +261,10 @@ export function Composer(props: ComposerProps) {
   const autoAvailable = taskModels?.some((model) =>
     ((model.source === "official" && model.priceTier !== "premium") || model.providerId) && !modelUnavailableReason(model, hasImages));
   const autoUnavailable = hasImages ? "暂无可自动选择的识图模型，请手动选择" : "暂无可自动选择的模型，请手动选择或添加模型";
-  const modelIssue = taskModels === null ? undefined
+  // A direct local Git instruction is resolved by the daemon before model selection.
+  const gitCommand = workspace.trim() && !expertId && !turnBotId && !turnSkillIds.length &&
+    !attachments.length && parseGitConversationCommand(value);
+  const modelIssue = taskModels === null || gitCommand ? undefined
     : !modelId ? (autoAvailable ? undefined : autoUnavailable)
     : selectedModel ? modelUnavailableReason(selectedModel, hasImages) : "所选模型已不可用，请重新选择";
 
@@ -918,7 +922,7 @@ export function Composer(props: ComposerProps) {
           <span className="break-all">{t("composer.extraRootRisk")} · {extraRoots.join(" · ")}</span>
         </label>
       )}
-      {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
+      {hasDraft && modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
       {voiceError && (
         <p className="oc-voice-error flex flex-wrap items-center gap-2 px-1" role="status" aria-live="polite">
           <span>{voiceError}</span>

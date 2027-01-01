@@ -11,11 +11,12 @@ export type Wire = { model: string; stream?: boolean; tools?: { function: { name
   response_format?: unknown; messages: { role: string; content: string; tool_call_id?: string }[] };
 export type Event = { type: string; taskId?: string; status?: string; actionType?: string; approvalId?: string; input?: unknown; canResumeWithFullAccess?: boolean };
 
-export function launch(home: string, mode = "auto", sidecar?: string, timeoutMs = 25_000) {
+export function launch(home: string, mode = "auto", sidecar?: string, timeoutMs = 25_000, tmpdir?: string) {
   const engine = spawn(sidecar ?? process.execPath, sidecar ? [] : ["--import", "tsx", "src/index.ts"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)), stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...windowsTestHome(home), PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+      ...(tmpdir && { TMPDIR: tmpdir, TEMP: tmpdir, TMP: tmpdir }),
       MYAGENT_HOME: home, HOME: home, DAEMON_DB_PATH: path.join(home, "test.db"),
       EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0",
       SANDBOX_MODE: "workspace-write", MYAGENT_TRANSPORT: "stdio", MYAGENT_ORCHESTRATOR_MODE: mode,
@@ -56,13 +57,13 @@ export function launch(home: string, mode = "auto", sidecar?: string, timeoutMs 
     const { sessionId, chatId } = await rpc(method, input);
     for (;;) {
       const done = events.slice(from).find(e => "chatId" in e && e.chatId === chatId &&
-        (e.type === "chat.done" || e.type === "chat.error")) as { type: string; message?: string; timing?: {
+        (e.type === "chat.done" || e.type === "chat.error")) as { type: string; message?: string; gitOutcome?: string; timing?: {
           summaries: number; contextEstimatedTokens: number; contextWindow: number; compactionMs: number;
         } } | undefined;
       if (done) {
         if (done.type === "chat.error") throw new Error(done.message);
         if (!done.timing) throw new Error("missing local metrics");
-        return { sessionId: String(sessionId), timing: done.timing };
+        return { sessionId: String(sessionId), timing: done.timing, gitOutcome: done.gitOutcome };
       }
       await read();
     }

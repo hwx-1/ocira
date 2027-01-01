@@ -1,5 +1,5 @@
 import { FileSetupRequired } from "../../delivery/authorization.js";
-import { parseCollabIntent } from "../../git/collab-intent.js";
+import { deferredGitCheckout, gitTaskCommand } from "./git-turn.js";
 import { groupWorkerScope } from "../../system/group-handoff.js";
 import { restoreGroupDrafts } from "./group-drafts.js";
 import { assertReady, captureFiles, inputGuidance } from "../../delivery/evidence.js";
@@ -134,19 +134,38 @@ export class TaskPreparation {
     // files, and preparing a worktree also opts it into automatic commit.
     const ordinary = taskRecord && !taskRecord.groupId && !taskRecord.workerId && !taskRecord.botId &&
       !taskRecord.parentTaskId && !taskRecord.untrustedEvent && !request && !expertId && !attachmentIds.length;
-    const git = ordinary && parseCollabIntent(rawPrompt);
+    const git = ordinary && gitTaskCommand(rawPrompt, { ...execution, expertId, attachmentIds }, taskRecord);
     if (git && taskRecord && this.host.collab) {
       entry.contextOnly = true;
-      const current = () => this.tasks.approvals.isDesktopAttempt(daemonDb.getTask(taskId), controller.signal);
-      const content = !current() || execution?.disableDocumentOutput || taskRecord.worktreeState === "active"
-        ? "UNSUPPORTED_BY_SOURCE：请在本机项目对话中单独操作 Git。"
-        : await this.host.collab.handle({ cwd: taskRecord.workspacePath, conversation: taskId, taskId,
-            owner: namedAgentOwner(), messageId: String(round), current,
-            writable: () => !taskRecord.requirePlanApproval && execution?.turnMode !== "plan" &&
-              execution?.turnMode !== "clarify" && execution?.turnIntent !== "clarify" &&
-              !turnAnalysis?.constraints.noWrite && !turnAnalysis?.constraints.noTerminal &&
-              engineSettings.get().sandbox.mode !== "read-only" }, git);
-      entry.transcript = { content, publish: true };
+      // A follow-up in an isolated task must stay on its bound branch. Never
+      // redirect a missing, switched or retired checkout to the parent project.
+      const isolated = taskRecord.worktreeState === "active";
+      const cwd = taskRecord.workspacePath;
+      const taskBranch = isolated ? taskRecord.branchName : undefined;
+      const current = () => {
+        const latest = daemonDb.getTask(taskId);
+        return this.tasks.approvals.isDesktopAttempt(latest, controller.signal) &&
+          latest?.round === round && latest.worktreeState === taskRecord.worktreeState &&
+          latest.worktreePath === taskRecord.worktreePath && latest.branchName === taskRecord.branchName;
+      };
+      if (!current() || execution?.disableDocumentOutput) {
+        entry.transcript = { publish: true, gitOutcome: "blocked",
+          content: "UNSUPPORTED_BY_SOURCE：请在本机项目对话中单独操作 Git。" };
+      } else if (!cwd || (isolated && (!taskRecord.worktreePath || !taskBranch || git.kind !== "current" && git.kind !== "execute")) ||
+          !isolated && (taskRecord.worktreePath || taskRecord.worktreeState ||
+            taskRecord.isolation === "worktree" && !deferredGitCheckout(taskRecord))) {
+        entry.transcript = { publish: true, gitOutcome: "blocked",
+          content: "UNSUPPORTED_BY_SOURCE：请核对任务工作树。活动任务可发送“提交并推送代码”操作自己的分支，跨分支操作请在项目主对话中发起。" };
+      } else {
+        const result = await this.host.collab.respond({ cwd, taskBranch: taskBranch ?? undefined, conversation: taskId, taskId,
+          owner: namedAgentOwner(), round, messageId: attemptId, current,
+          writable: () => !taskRecord.requirePlanApproval && execution?.turnMode !== "plan" &&
+            execution?.turnMode !== "clarify" && execution?.turnIntent !== "clarify" &&
+            !turnAnalysis?.constraints.noWrite && !turnAnalysis?.constraints.noTerminal && !turnAnalysis?.constraints.noTools &&
+            this.sandboxModeOf(taskId, round) !== "read-only" &&
+            engineSettings.get().sandbox.mode !== "read-only" }, git);
+        entry.transcript = { ...result, publish: true };
+      }
       return "completed";
     }
     entry.contextOnly = !!ordinary && !!(turnAnalysis?.constraints.noTools && turnAnalysis.constraints.diagnosisOnly ||

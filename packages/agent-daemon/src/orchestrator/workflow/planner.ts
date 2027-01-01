@@ -128,7 +128,7 @@ export async function planDag(
   onStructuredPlan?.();
   const plannerDirectives = [
     "节点 id 按 step_1、step_2 顺序编号，dependsOn 引用对应编号。",
-    "仅为互不重叠的并行写节点声明非空 writePaths（主项目相对路径）。需终端、浏览器的节点和验证节点必须省略 writePaths。",
+    "仅为互不重叠的并行写节点声明非空 writePaths（主项目相对路径）。需终端或浏览器的节点必须省略 writePaths。仅阅读源码或差异的静态审查填 writePaths: []。",
     "查证最新资料、阅读链接、预览本地页面时使用具备 browser 能力的角色。纯浏览请求由一个步骤完成，不创建或修改项目文件。",
     "若将多条文献/资料核验拆成并行分支，所有并行分支的 instruction 必须约定一致的核验与公开回退口径（如主站遇人机验证/登录拦截时立即改用 browser_search 检索公开期刊官网、镜像或学术索引，避免部分分支空手返回），并要求完整输出每条的编号、来源 URL、逐字段核对结论与风险项供最终汇总节点消费。",
     intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
@@ -179,7 +179,7 @@ expertId 必须匹配目录。写代码需要 code 能力，运行命令需要 t
     "为桌面执行视图生成可直接调度的工作流。单一目标优先用 1 步，完成操作并在同一步核对结果。仅有独立交付物或确需分阶段时拆为多步（最多 8 个）。",
     "每步用简短的动词和具体对象命名。instruction 写清本步要做的动作、输入、范围、交给下游的结果和完成条件。禁止用笼统的整轮标题、虚构路径、工具或执行结果。",
     "dependsOn 只填写缺少其结果就无法安全执行的直接前置步骤，不要仅因展示顺序添加依赖。独立分支并行，最后合并成一个交付节点，汇总各分支的实际结果。不得将同一次有副作用的操作分给多步。",
-    "仅查阅项目文件的步骤明确写只读并填 writePaths: []。调用 MCP、浏览器或终端的步骤省略 writePaths。独立验收才标记 isVerificationStep: true。代码测试、构建和静态审计标 verificationKind: code，命令执行或环境验收标 operation。禁止要求重复安装、写入或发送来证明上一步完成。",
+    "仅查阅项目文件的步骤明确写只读并填 writePaths: []。调用 MCP、浏览器或终端的步骤省略 writePaths。独立验收才标记 isVerificationStep: true。代码测试和构建标 verificationKind: code，静态审查标 static，命令执行或环境验收标 operation。禁止要求重复安装、写入或发送来证明上一步完成。",
     "内容核对、计算、写报告和汇总交付的 isVerificationStep 一律为 false。指令描述操作和验收标准，不能提前写出计算结果或代替执行者完成报告。",
     ...(textOnly ? ["本轮用户禁止调用任何工具。每个节点仅处理已提供的文本，省略 writePaths，isVerificationStep 必须为 false。"] : [])
   ] : [

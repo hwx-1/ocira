@@ -144,6 +144,11 @@ export function classifyGitError(error: unknown, context: GitErrorContext = {}):
   if (isGitLockMessage(detail)) return make("GIT_LOCKED", safe || "Git 锁被占用，请稍后重试");
   if (NOT_A_REPO_PATTERN.test(detail)) return make("NOT_A_REPO", "目录不是 Git 仓库或目录不存在");
 
+  if (subcommand === "ls-remote") {
+    if (GIT_PUSH_ERROR_PATTERNS.noPermission.test(detail)) return make("PUSH_NO_PERMISSION", "无法读取远端，请检查本机 Git 凭据与仓库权限");
+    if (TIMEOUT_PATTERN.test(detail) || errno === "ETIMEDOUT") return make("REMOTE_NOT_FOUND", "读取远端超时或连接中断，请核对网络连接");
+  }
+
   if (operation === "push" || /\[rejected\]|non-fast-forward|remote: /i.test(detail)) {
     if (GIT_PUSH_ERROR_PATTERNS.notFastForward.test(detail)) return make("PUSH_NOT_FAST_FORWARD", "远端拒绝非快进推送，请先同步或改推新分支（不会强制推送）");
     if (GIT_PUSH_ERROR_PATTERNS.noPermission.test(detail)) return make("PUSH_NO_PERMISSION", "远端鉴权或权限不足，请检查凭据与仓库权限");

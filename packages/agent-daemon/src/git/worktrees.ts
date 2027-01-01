@@ -233,6 +233,8 @@ export function checkWorktreeAccess(entry: WorktreeListEntry, expectedCommonDir?
 }
 
 export interface DiscoverWorktreesOptions {
+  /** Probe only the bound checkout for a single-worktree operation. */
+  onlyWorktree?: string;
   /** Refuse out-of-scope entries before probing their contents. */
   permits?: (realPath: string) => boolean;
   /** 仓库身份（commonDir 用于归属核对） */
@@ -262,11 +264,16 @@ export interface DiscoveredWorktrees {
  * - 每个工作树的 git 读取相互独立，单个异常不拖垮整个列表。
  */
 export function discoverWorktrees(repoRoot: string, options: DiscoverWorktreesOptions): DiscoveredWorktrees {
-  const { entries, truncated } = listWorktreesDetailed(repoRoot, { limit: options.limit });
+  // The display limit applies to the whole list. A bound checkout can occur
+  // anywhere in that list and only that checkout is probed below.
+  const { entries, truncated } = listWorktreesDetailed(repoRoot, {
+    limit: options.onlyWorktree ? Number.MAX_SAFE_INTEGER : options.limit
+  });
   const now = options.now ?? (() => Date.now());
   const checkedAt = now();
   const worktrees: GitWorktreeView[] = [];
   entries.forEach((entry, index) => {
+    if (options.onlyWorktree && entry.worktreePath !== options.onlyWorktree) return;
     if (options.permits?.(entry.worktreePath) === false) throw new GitCollabError("PROJECT_OUT_OF_SCOPE", "工作树不在允许范围内");
     const task = options.taskByWorktree?.get(entry.worktreePath);
     const manual = options.manualByWorktree?.get(entry.worktreePath);

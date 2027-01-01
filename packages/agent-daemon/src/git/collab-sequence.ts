@@ -1,31 +1,10 @@
-import type { CollabStatusResult, GitPlanIntent } from '@myagent/protocol-sdk';
+import type { CollabStatusResult, GitPlanIntent, GitIntegrationCommand } from '@myagent/protocol-sdk';
 import { check, dependencyPath, sensitive, status, writable } from './collab-scan.js';
 import { runGit } from './exec.js';
 
-export interface Integration {
-  kind: 'integrate';
-  commit: boolean;
-  includeUntracked: boolean;
-}
-
-export function parseIntegration(text: string): Integration | undefined {
-  // Only explicit whole commands can start a sequence. Never infer an extra commit
-  // from a merge-only request or treat a quoted instruction as a command.
-  const command = text.replace(/[ \t，、,]+/g, '');
-  const all = '(?:所有|全部)(?:本地)?分支(?:的?(?:修改|改动|变更))?';
-  const actions = '(?:提交(?:并|再)?合并|合并(?:并|再)?提交)';
-  const push = '(?:并|再|然后)?推送(?:到|至)?(?:远端|远程仓库|origin)?';
-  const withCommit = new RegExp('^(?:把|将)?(?:' + all + actions + '|' + actions + all + ')' + push + '(含未跟踪)?$');
-  const match = withCommit.exec(command);
-  if (match) return { kind: 'integrate', commit: true, includeUntracked: !!match[1] };
-  if (new RegExp('^(?:直接)?合并(?:所有|全部)(?:本地)?分支' + push + '$').test(command)) {
-    return { kind: 'integrate', commit: false, includeUntracked: false };
-  }
-}
-
 // Determine only the next approval. A merge changes the target SHA, so later
 // steps must be planned afresh after the previous operation has succeeded.
-export function nextIntegration(cwd: string, s: CollabStatusResult, command: Integration, expectedBranch?: string) {
+export function nextIntegration(cwd: string, s: CollabStatusResult, command: GitIntegrationCommand, expectedBranch?: string) {
   const branch = runGit(cwd, ['branch', '--show-current']);
   check(branch === 'main' || branch === 'master', 'INVALID_PARAMS', '请在目标主分支 main 或 master 的工作树发起合并。');
   check(!expectedBranch || branch === expectedBranch, 'PLAN_STALE');

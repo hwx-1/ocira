@@ -7,6 +7,7 @@ import type { TaskRpcContext, TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
+import { deferredGitCheckout, gitTaskCommand } from "./git-turn.js";
 
 export class TaskFollowUps {
   constructor(
@@ -55,14 +56,18 @@ export class TaskFollowUps {
       return head?.id === next.id && head.prompt === next.prompt;
     };
     try {
+      const previous = daemonDb.getTaskRound(taskId, task.round);
       if (task.isolation === "worktree" && (task.worktreeState === "discarded" ||
-          (task.worktreePath ? !fs.existsSync(task.worktreePath) : !task.requirePlanApproval))) {
+          (task.worktreePath ? !fs.existsSync(task.worktreePath) : !task.requirePlanApproval && !deferredGitCheckout(task)))) {
         throw new Error("隔离工作树已不可用，请复制追问到新任务");
       }
       const extraRoots = task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [];
       const { attachmentIds, expertId, prompt, context } = next;
-      const route = await followUpRoute(daemonDb.getTaskRound(taskId, task.round), attachmentIds,
-        retryChoice ?? next.modelChoice, retryChoice ? undefined : context?.modelSelection);
+      const git = context?.desktopOwner && !context.disableDocumentOutput && gitTaskCommand(prompt, {
+        expertId, attachmentIds, skillIds: context.skillIds, summonedBotId: context.summonedBotId
+      }, task);
+      const route = await followUpRoute(previous, attachmentIds,
+        retryChoice ?? next.modelChoice, retryChoice ? undefined : context?.modelSelection, Boolean(git));
       if (resuming.cancelled) return;
       const saved = daemonDb.transaction(() => {
         if (!sameHead()) return;

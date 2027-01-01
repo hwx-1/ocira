@@ -1,9 +1,9 @@
 import type { CoreTool } from "ai";
 import { freshSessionCondition, singleTerminalCommand, standaloneNodeProbe } from "../../intent/terminal-request.js";
+import { analyzeValidationCommand } from "../../terminal/validation-command.js";
 import { isReadOnlyTool } from "../agent/receipts.js";
-import {
-  isValidationCommand, staticVerificationOnly, type assessVerification
-} from "../dependency-handoff.js";
+import { staticVerificationOnly } from "../../intent/verification.js";
+import type { assessVerification } from "../verification-evidence.js";
 import {
   independentVersionQuery, latestTerminals, nodeSessionMode, observedNodeVersion, operationProblems, requestedCommandSettled,
   sessionVersionResult, sessionVersionTarget
@@ -92,9 +92,14 @@ export function verificationSupplement(node: RuntimeDagNode, criteria: string,
   const mode = operation && nodeSessionMode(criteria);
   const resolvedJob = node.recoveryActions?.includes("background");
   const successfulChecks = ledger.filter(entry => entry.evidence === "validation-command" && entry.status === "ok");
+  const staticReview = staticVerificationOnly(criteria, node.verificationKind);
+  const inspected = staticReview && ledger.some(e => e.evidence === "source-read");
+  // A reviewer who actually found a problem has finished the inspection.
+  // The extra turn only recovers missing evidence.
+  if (inspected && marker === "VERIFY_FAILED") return;
   const reportedSuccess = operation
     ? verdict.reason === operationProblems.unconfirmed || session === "match" || Boolean(nativeReady)
-    : successfulChecks.length > 0 || staticVerificationOnly(criteria) && ledger.some(e => e.evidence === "source-read");
+    : successfulChecks.length > 0 || inspected;
   if (reportedSuccess && (!marker || marker === "VERIFY_FAILED" && (resolvedJob || session === "match" || nativeReady)) &&
       (nativeReady || !terminals.some(entry => entry.status !== "ok" || entry.terminal.issue))) {
     const facts = nativeReady ? "本轮目标原生应用已启动并核对存活。" :
@@ -104,8 +109,8 @@ export function verificationSupplement(node: RuntimeDagNode, criteria: string,
     return { kind: "report", hint: facts + "仅依据已记录的结果和原验收条件重新核对结论，不能再执行操作。若仍有条件未满足，请明确指出。" };
   }
   if (node.executionStop) return;
-  const noAction = !node.mayHaveSideEffects || ledger.length > 0 && ledger.every(entry =>
-    isReadOnlyTool(entry.toolName) || entry.terminal?.issue === "scope");
+  const noAction = ledger.length === 0 ? !node.mayHaveSideEffects : ledger.every(entry =>
+    isReadOnlyTool(entry.toolName) || entry.terminal?.issue === "scope" || !operation && entry.readOnlyProbe);
   if (operation) {
     if (!available("pty_execCommand") || !noAction || terminals.some(entry => entry.terminal.issue !== "scope")) return;
     if (node.requestedCommand) {
@@ -125,10 +130,12 @@ export function verificationSupplement(node: RuntimeDagNode, criteria: string,
   }
   if (terminals.some(entry => entry.status !== "ok" || entry.terminal.issue) ||
       ledger.some(entry => entry.executionBlocked) || successfulChecks.length) return;
-  if (staticVerificationOnly(criteria)) {
+  if (staticReview) {
     if (!available("fs_readFile") && !available("fs_readFiles") && !available("git_diff")) return;
     return { kind: "static", hint: "仅通过读取相关源码或差异完成静态核查，说明证据和未验证范围。禁止运行命令。" };
   }
+  // A successful read-only shell lookup should not consume the one
+  // chance to obtain the actual project check. Never repeat an action.
   if (!available("pty_execCommand") || !noAction) return;
   return { kind: "check", hint: "尚无可确认的检查回执。只运行本步要求的项目检查命令，保留实际退出码。不要用无关检查代替验收，不要运行安装、写入、发布或提交。" };
 }
@@ -154,9 +161,10 @@ export function supplementTools(get: () => Catalog, kind: Supplement["kind"], cr
         }
         const execute = tool.execute;
         scoped[name] = { ...tool, async execute(args, options) {
-          if (typeof args.command !== "string" || (kind === "version"
-            ? dispatched || !independentVersionQuery(args.command, criteria)
-            : !isValidationCommand(args.command))) {
+          const check = kind === "check" && typeof args.command === "string" && analyzeValidationCommand(args.command);
+          if (dispatched || typeof args.command !== "string" || (kind === "version"
+            ? !independentVersionQuery(args.command, criteria)
+            : !check || check.rewrites)) {
             return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1, output: "本次未执行。请仅运行本步所需的独立核验命令。" };
           }
           dispatched = true;

@@ -1,5 +1,5 @@
 import type { TaskCheckReason, TaskCheckReceipt } from "@myagent/protocol-sdk";
-import { isSafeReadOnlyCommand } from "../sandbox/policy.js";
+import { isSafeReadOnlyCommand } from "../sandbox/command-policy.js";
 import { isReadOnlyTool } from "./agent/receipts.js";
 import { localCheck } from "./local-check.js";
 import { commandOutcome } from "../terminal/command-outcome.js";

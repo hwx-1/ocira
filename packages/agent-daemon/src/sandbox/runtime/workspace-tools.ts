@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { CoreTool } from "ai";
 import type { EngineSettings } from "@myagent/protocol-sdk";
 import { taskSandbox } from "../../context/task-sandbox.js";
-import { isSafeReadOnlyCommand } from "../policy.js";
+import { isSafeReadOnlyCommand } from "../command-policy.js";
 import { engineSettings } from "../../system/settings.js";
 import { resolveBatchTargets, resolveSafePathInRoots, type WorkspaceRoots } from "../fs-safe.js";
 import { sameTerminalProfile } from "../terminal-isolation.js";

@@ -81,6 +81,44 @@ it('pushes one pinned ref to a local bare repository and reconciles without re-p
  if(r.replayed)throw Error();recordTargetResult(journal,r.operationId,{targetKey:'t',status:'uncertain'});finalizeOperation(journal,r.operationId);
  expect((await service.reconcile(r.operationId,'x',user)).state).toBe('done');
 },60000);
+it('checks only unpublished history when creating a new remote task branch', async () => {
+  write(cwd, '.env.example', 'EXAMPLE=placeholder');
+  git('add', '.env.example'); git('commit', '-qm', 'published setup');
+  git('init', '--bare', bare); git('remote', 'add', 'origin', bare);
+  git('push', '-q', 'origin', 'main');
+  runGit(wt, ['merge', '--ff-only', 'main']);
+  topic();
+  const plan = service.plan(cwd, { action: 'push', sourceBranch: 'topic' }, user);
+  expect(plan.targets[0]).toMatchObject({ createsRemoteBranch: true, beforeRemoteSha: null,
+    commits: [{ sha: git('rev-parse', 'topic'), subject: 'topic' }] });
+  const result = await service.execute('push', params(plan), user);
+  expect(result.state).toBe('done');
+  expect(runGit(bare, ['rev-parse', 'topic'])).toBe(git('rev-parse', 'topic'));
+  expect(runGit(bare, ['rev-parse', 'main'])).toBe(git('rev-parse', 'main'));
+}, 30000);
+
+it('never trusts a local tracking ref to exclude unpublished sensitive commits', () => {
+  git('init', '--bare', bare); git('remote', 'add', 'origin', bare);
+  git('push', '-q', 'origin', 'main');
+  write(wt, '.env.local', 'EXAMPLE=placeholder');
+  runGit(wt, ['add', '.env.local']); runGit(wt, ['commit', '-qm', 'private']);
+  git('update-ref', 'refs/remotes/origin/stale', git('rev-parse', 'topic'));
+  runGit(wt, ['rm', '-q', '.env.local']); runGit(wt, ['commit', '-qm', 'removed']);
+  expect(() => service.plan(cwd, { action: 'push', sourceBranch: 'topic' }, user)).toThrow('敏感路径');
+  expect(runGit(bare, ['for-each-ref', '--format=%(refname)'])).toBe('refs/heads/main');
+}, 30000);
+
+it('invalidates the reviewed commit set if a published base disappears before branch creation', async () => {
+  topic();
+  git('init', '--bare', bare); git('remote', 'add', 'origin', bare);
+  git('push', '-q', 'origin', 'main');
+  const plan = service.plan(cwd, { action: 'push', sourceBranch: 'topic' }, user);
+  const approval = params(plan);
+  runGit(bare, ['update-ref', '-d', 'refs/heads/main']);
+  await expect(service.execute('push', approval, user)).rejects.toMatchObject({ code: 'PLAN_STALE' });
+  expect(runGit(bare, ['for-each-ref'])).toBe('');
+}, 30000);
+
 it('rejects expired or mismatched approval before a remote write',async()=>{
  topic();git('init','--bare',bare);git('remote','add','origin',bare);
  const plan=service.plan(cwd,{action:'push',sourceBranch:'topic'},user),q=params(plan);

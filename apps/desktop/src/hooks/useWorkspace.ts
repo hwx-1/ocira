@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { gitTurnOutcome } from "@myagent/protocol-sdk";
 import { simplifyTaskTitle, type AddPersonalModelInput, type ArtifactDeliveryMode, type CreateEndpointInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type UnimportLocalAgentInput, type WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { t } from "../lib/i18n";
 import type { MemoryCategory, MemoryPolicyView } from "@myagent/protocol-sdk";
@@ -6,6 +7,7 @@ import { clearManagedMemories, createManagedMemory, loadManagedMemories, preview
   removeManagedMemory, updateManagedMemory } from "../lib/memory-management-rpc";
 import type { ManagedMemory, MemoryPatch } from "../lib/memory-manager";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
+import { isStandaloneGitApproval } from "../lib/decision-queue";
 import {
   applyTaskEvent,
   emptyDetail,
@@ -432,7 +434,7 @@ export function useWorkspace(enabled: boolean) {
       }
 
       if (type === "task.queued") {
-        patchTaskById(taskId, (t) => ({ ...t, status: "queued" }));
+        patchTaskById(taskId, (t) => ({ ...t, status: "queued", gitOutcome: undefined }));
       }
       if (type === "task.started" || type === "task.follow_up") {
         patchTaskById(taskId, (t) => ({
@@ -440,6 +442,7 @@ export function useWorkspace(enabled: boolean) {
           ...(type === "task.follow_up" && !t.prompt && !t.title && typeof ev.prompt === "string"
             ? { title: simplifyTaskTitle(ev.prompt) || null } : {}),
           returnAttemptId: undefined,
+          gitOutcome: undefined,
           status: "running",
           updatedAt: Date.now(),
           round: type === "task.follow_up" ? Number(ev.round ?? t.round) : t.round
@@ -448,9 +451,9 @@ export function useWorkspace(enabled: boolean) {
       if (type === "task.finished") {
         const status = turnEndStatus(ev.status);
         setApprovals((prev) =>
-          prev.filter((a) => a.taskId !== taskId || (a.approvalId.startsWith("git_") && a.actionType.startsWith("git.")))
+          prev.filter((a) => a.taskId !== taskId || isStandaloneGitApproval(a))
         );
-        patchTaskById(taskId, (t) => ({ ...t, status, updatedAt: Date.now() }));
+        patchTaskById(taskId, (t) => ({ ...t, status, gitOutcome: gitTurnOutcome(ev.gitOutcome), updatedAt: Date.now() }));
       }
       if (type === "task.model_selected") {
         patchTaskById(taskId, (t) => ({

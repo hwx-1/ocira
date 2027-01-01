@@ -1,10 +1,10 @@
-import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
 import { requireScopedDelivery } from "../../sandbox/write-scope.js";
 import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
 import { ModelConnectionError } from "../../model-pool/model-retry.js";
 import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import { assessNodeOutput, describeNodeOutputProblem } from "../output-guards.js";
-import { assessVerification, classifyToolReceipt, extractVerificationMarker, type ToolLedgerEntry } from "../dependency-handoff.js";
+import { classifyToolReceipt, type ToolLedgerEntry } from "../dependency-handoff.js";
+import { assessVerification, extractVerificationMarker } from "../verification-evidence.js";
 import { nodeReporter } from "../agent/node-reporter.js";
 import { randomUUID } from "node:crypto";
 import { describeTerminalIssue, latestTerminals, nativeLaunchCommand, operationProblems, requestedCommandSettled, sessionVersionResult } from "../operation-evidence.js";
@@ -75,8 +75,10 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     // The surrounding group request can describe edits and build steps
     // assigned to other members. Evaluate only this setup's terminal proof.
     const environment = node.environmentSetup;
-    const criteria = environment ? "核验运行环境" : node.nodeProbe ?? (node.verificationKind === "operation" && !run.generated && nodeMap.size === 1
-      ? run.roundRecord?.rawPrompt ?? node.instruction : sessionProbeStep(target) ? target : node.instruction);
+    const operation = node.verificationKind === "operation";
+    const criteria = environment ? "核验运行环境" : node.nodeProbe ??
+      (operation && !run.generated && nodeMap.size === 1 ? run.roundRecord?.rawPrompt ?? node.instruction :
+        operation && !sessionProbeStep(target) ? node.instruction : target);
     const requestedCommand = node.requestedCommand ?? (node.verificationKind === "operation" && singleTerminalCommand(criteria));
     const targetCommand = environment?.command ?? (requestedCommand || undefined);
     const nativeCommand = targetCommand && nativeLaunchCommand(targetCommand);
@@ -195,11 +197,11 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     // the same revision. Re-read after any supplementary verification turn.
     const verifyCurrent = async (text: string, upstreamChecks?: ToolLedgerEntry[]) => {
       const kind = node.verificationKind ?? "code";
-      const checks = kind === "code" && node.toolLedger?.some(e => e.checkKey)
+      const checks = kind === "code" && (node.toolLedger?.some(e => e.checkKey) || upstreamChecks?.length)
         ? await host.hooks.verifyWorkspaceChecks?.(taskId, abortSignal) : undefined;
       throwIfAborted(abortSignal);
       return assessVerification(text, criteria, node.toolLedger ?? [], {
-        kind, upstreamChecks, requestedCommand: targetCommand, checks, nativeReady: launch?.ready
+        kind, upstreamChecks, terminalAvailable: controls.available("pty_execCommand"), requestedCommand: targetCommand, checks, nativeReady: launch?.ready
       });
     };
 
@@ -274,7 +276,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         const depLedger = dep?.toolLedger ?? [];
         let lastWriteIdx = -1;
         for (let i = depLedger.length - 1; i >= 0; i--) {
-          if (isWorkspaceWriteTool(depLedger[i].toolName)) {
+          if (depLedger[i].workspaceWriteApplied) {
             lastWriteIdx = i;
             break;
           }

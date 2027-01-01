@@ -314,9 +314,7 @@ export function GitDecisionCardBody({
           {targets.map((target) => {
             if (isCommitTarget(target)) {
               const approvedPaths = approvedPathsByKey.get(target.targetKey);
-              const activeFiles = approvedPaths
-                ? target.files.filter((f) => approvedPaths.includes(f.path))
-                : target.files.filter((f) => f.selected);
+              const activePaths = approvedPaths ?? target.files.filter(f => f.selected).map(f => f.path);
               const tracked = target.files.filter((f) => f.group !== "untracked").length;
               const untracked = target.files.filter((f) => f.group === "untracked").length;
               const targetMessage = target.message ?? commitMessage;
@@ -348,18 +346,21 @@ export function GitDecisionCardBody({
                       提交说明：<span className="text-fg">{targetMessage}</span>
                     </div>
                   )}
-                  {activeFiles.length > 0 && approvedPaths && (
+                  {activePaths.length > 0 && (
                     <div className="flex flex-wrap gap-1 pt-0.5">
-                      {activeFiles.slice(0, 6).map((f) => (
+                      {activePaths.slice(0, 6).map((file) => (
                         <code
-                          key={f.path}
-                          className="rounded bg-surface px-1.5 py-0.5 font-code text-[10.5px] text-fg-muted"
+                          key={file}
+                          className="max-w-full break-all rounded bg-surface px-1.5 py-0.5 font-code text-[10.5px] text-fg-muted"
                         >
-                          {f.path}
+                          {file}
                         </code>
                       ))}
-                      {activeFiles.length > 6 && (
-                        <span className="text-[10.5px] text-fg-faint">等 {activeFiles.length} 个文件</span>
+                      {activePaths.length > 6 && (
+                        <details className="w-full min-w-0 text-[11px] text-fg-muted">
+                          <summary className="cursor-pointer">查看其余 {activePaths.length - 6} 个文件</summary>
+                          <pre className="whitespace-pre-wrap break-all font-code">{activePaths.slice(6).join("\n")}</pre>
+                        </details>
                       )}
                     </div>
                   )}
@@ -384,7 +385,7 @@ export function GitDecisionCardBody({
             if (isPushTarget(target)) {
               return (
                 <li key={target.targetKey} className="space-y-0.5 px-2.5 py-1.5">
-                  <div className="font-code font-medium text-fg">
+                  <div className="break-all font-code font-medium text-fg">
                     {target.localBranch} → {target.remote}/{target.remoteBranch}
                   </div>
                   <div className="text-[11px] text-fg-muted">
@@ -394,6 +395,17 @@ export function GitDecisionCardBody({
                     {target.targetProtected ? " · 受保护分支" : ""}
                     {" · "}已禁用 --force
                   </div>
+                  <div className="break-all font-code text-[11px] text-fg-muted">
+                    {target.beforeRemoteSha?.slice(0, 12) ?? "新分支"} → {target.localSha.slice(0, 12)}
+                  </div>
+                  {target.commits.length > 0 && (
+                    <details open={target.commits.length <= 3} className="text-[11px] text-fg-muted">
+                      <summary className="cursor-pointer">待推送提交</summary>
+                      <pre className="whitespace-pre-wrap break-all font-code">{target.commits.map(
+                        item => item.sha.slice(0, 12) + "  " + item.subject
+                      ).join("\n")}</pre>
+                    </details>
+                  )}
                 </li>
               );
             }
@@ -493,8 +505,8 @@ export function GitDecisionCardBody({
       {/* 自然语言审批执行提示：批准不直接执行，需在当前会话发送执行命令 */}
       {payload.identity && payload.planId && !stale && !expired && !unsupportedDiscard && (
         <div className="rounded-lg border border-line bg-subtle/40 px-2.5 py-1.5 text-[11px] text-fg-muted">
-          批准后不会静默执行，请在当前会话发送{" "}
-          <code className="font-code text-fg">执行已审批计划 {payload.planId}</code> 完成本次操作。
+          批准后点击“发送执行命令”，也可在本会话发送{" "}
+          <code className="break-all font-code text-fg">执行已审批计划 {payload.planId}</code> 完成本次操作。
         </div>
       )}
 

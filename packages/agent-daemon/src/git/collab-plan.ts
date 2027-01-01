@@ -19,20 +19,46 @@ export function remoteIdentity(cwd:string,remote:string) {
   check(!mirror.ok || mirror.stdout==='false','REMOTE_FORCE_FORBIDDEN');
   return digest(urls);
 }
+function remoteHeads(cwd: string, remote: string, branch?: string) {
+  const output = runGit(cwd, ['ls-remote', '--refs', remote, branch ? head(branch) : 'refs/heads/*'],
+    { env: { GIT_TERMINAL_PROMPT: '0' } });
+  const tips = new Map<string, string>();
+  for (const row of output.split('\n').filter(Boolean)) {
+    const [sha, ref] = row.split('\t');
+    check(ref?.startsWith('refs/heads/') && !tips.has(ref) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha), 'PUSH_UNCERTAIN');
+    tips.set(ref, sha);
+  }
+  return tips;
+}
 export function remoteHead(cwd:string,remote:string,branch:string) {
-  const output=runGit(cwd,['ls-remote','--refs',remote,head(branch)],{env:{GIT_TERMINAL_PROMPT:'0'}});
-  if(!output) return null;
-  const [sha,ref]=output.split('\t');
-  check(ref===head(branch) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),'PUSH_UNCERTAIN');
-  return sha;
+  return remoteHeads(cwd, remote, branch).get(head(branch)) ?? null;
+}
+
+// A new branch does not resend the entire project. Exclude only history
+// reachable from live remote tips whose objects are verifiable locally.
+// Stale tracking refs, unknown tips and other remotes prove nothing.
+const historyEnv = { GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' };
+function unpublishedRange(cwd: string, sha: string, tips: Map<string, string>) {
+  const ids = [...new Set(tips.values())];
+  if (!ids.length) return sha;
+  const types = runGit(cwd, ['cat-file', '--batch-check=%(objecttype)'], {
+    input: ids.join('\n') + '\n', env: historyEnv
+  }).split('\n');
+  check(types.length === ids.length, 'PUSH_UNCERTAIN');
+  return [sha, ...ids.filter((_, index) => types[index] === 'commit').map(id => '^' + id)].join('\n');
+}
+function history(cwd: string, range: string, ...args: string[]) {
+  // Revision inputs consist only of checked object IDs. Keep large sets of
+  // exclusions off argv and use the same set for inspection and approval.
+  return runGit(cwd, ['log', ...args, '--stdin'], { raw: true, input: range + '\n', env: historyEnv });
 }
 function commits(cwd:string,range:string) {
-  return raw(cwd,'log','--format=%H%x09%s',range,'--').split('\n').filter(Boolean).map(line=>{
+  return history(cwd,range,'--format=%H%x09%s').split('\n').filter(Boolean).map(line=>{
     const i=line.indexOf('\t'); return {sha:line.slice(0,i),subject:line.slice(i+1)};
   });
 }
 function checkHistory(cwd:string, range:string) {
-  const files=raw(cwd,'log','--format=','--name-only','--no-renames','--diff-filter=AMT','-m','-z',range,'--').split('\0');
+  const files=history(cwd,range,'--format=','--name-only','--no-renames','--diff-filter=AMT','-m','-z').split('\0');
   check(!files.some(sensitive),'PATH_NOT_IN_PLAN','提交范围包含敏感路径，需人工核查');
 }
 function local(cwd:string,s:CollabStatusResult,name?:string) {
@@ -78,11 +104,12 @@ function merge(cwd:string,s:CollabStatusResult,i:GitPlanIntent):GitMergePlan {
 function push(cwd:string,s:CollabStatusResult,i:GitPlanIntent):GitPushPlan {
   const b=local(cwd,s,i.sourceBranch??runGit(cwd,['branch','--show-current']));
   const remote=i.remote??'origin', address=remoteIdentity(cwd,remote);
-  const before=remoteHead(cwd,remote,b.name);
+  const tips = remoteHeads(cwd, remote);
+  const before = tips.get(head(b.name)) ?? null;
   const t:GitPushPlan={targetKey:computeTargetKey(remote,b.name),repoId:s.repo.repoId,remote,localBranch:b.name,localSha:b.sha,remoteBranch:b.name,remoteExists:!!before,createsRemoteBranch:!before,setUpstream:i.setUpstream??true,beforeRemoteSha:before,commits:[],targetProtected:b.protected,requiresSecondConfirm:b.protected||!before,fingerprint:''};
   if(before && !runGitResult(cwd,['merge-base','--is-ancestor',before,b.sha]).ok) t.blockReason={code:'PUSH_NOT_FAST_FORWARD',message:'远端提交未知或非快进，请先同步'};
   else {
-    const range=before?`${before}..${b.sha}`:b.sha;
+    const range=before?`${before}..${b.sha}`:unpublishedRange(cwd,b.sha,tips);
     checkHistory(cwd,range);
     t.commits=commits(cwd,range);
   }
@@ -111,7 +138,7 @@ export function makePlan(cwd:string,i:GitPlanIntent,scope:Scope,createdAt=Date.n
       try {
         writable(w);check(branch && headSha,'WORKTREE_INACCESSIBLE');assertNotInternalBranch(branch);
         const snap=snapshot(worktreePath,!!i.includeUntracked);
-        for(const name of snap.excluded) excludes.push({kind:'worktree',label:name,reason:'敏感或不支持的路径'});
+        for(const item of snap.excluded) excludes.push(item);
         const t:GitCommitTargetPlan={targetKey:computeTargetKey(worktreePath,branch),worktreePath,branch,source:w.source,headSha,indexDigest:snap.indexDigest,files:snap.files,fingerprint:'',requiresSecondConfirm:false};
         if(!snap.files.some(f=>f.selected)) t.blockReason={code:'NOTHING_TO_COMMIT',message:'没有选中的修改'};
         t.snapshotFingerprint=digest([repo.repoId,t,snap.statusDigest,w.upstream,w.counts]);

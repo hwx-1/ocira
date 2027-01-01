@@ -5,7 +5,7 @@ import { Popover } from "radix-ui";
 import { SidebarProject } from "./SidebarProject";
 import { bindingOf, formatKeys, subscribeShortcuts } from "../lib/shortcuts";
 import { ProjectHistoryButton, SidebarHistory } from "./SidebarHistory";
-import { priorityThread, TaskState } from "./TaskFeedback";
+import { priorityThread, taskFeedbackState, TaskState } from "./TaskFeedback";
 import { OciraMark } from "./OciraMark";
 import { BotAvatar } from "./BotAvatar";
 import { BOT_AVATAR_MOTION_BUDGET } from "../lib/bot-avatar-state";
@@ -280,7 +280,7 @@ export function Sidebar(props: SidebarProps) {
   const needsAttention = (task: TaskSummary) => approvalTaskIds.has(task.id) || !!unreadTaskIds?.has(task.id)
     || task.status === "running" || task.status === "queued" || task.status === "waiting_input";
   const renderStatus = (task: TaskSummary) => <TaskState compact
-    status={approvalTaskIds.has(task.id) ? "approval" : task.status} unread={unreadTaskIds?.has(task.id)} />;
+    status={taskFeedbackState(task, approvalTaskIds.has(task.id))} unread={unreadTaskIds?.has(task.id)} />;
 
   const selectThread = (id: string) => {
     const task = tasks.find(item => item.id === id);
@@ -295,7 +295,7 @@ export function Sidebar(props: SidebarProps) {
     if (task.status === "waiting_input") return <span className="oc-thread-feedback" data-state="input">{isEn ? "Reply" : "待回复"}</span>;
     if (task.status === "running") return <span className="oc-thread-feedback" data-state="running">{isEn ? "Running" : "执行中"}</span>;
     if (task.status === "failed") return <span className="oc-thread-feedback" data-state="failed">{isEn ? "Failed" : "失败"}</span>;
-    if (task.status === "completed" && unreadTaskIds?.has(task.id)) return <span className="oc-thread-feedback" data-state="completed">{isEn ? "Done" : "已完成"}</span>;
+    if (taskFeedbackState(task) === "completed" && unreadTaskIds?.has(task.id)) return <span className="oc-thread-feedback" data-state="completed">{isEn ? "Done" : "已完成"}</span>;
     return null;
   };
   const hiddenStatus = (tasks: TaskSummary[]) => {

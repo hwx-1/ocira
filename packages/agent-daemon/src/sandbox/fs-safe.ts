@@ -410,18 +410,20 @@ export function createWorkspaceTools(
           resolved = { root: { path: externalRead.root, name: "external", role: "extra" }, fullPath: externalRead.target };
         }
         const { root: entry, fullPath } = resolved;
-        if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}` };
-        const stat = fs.statSync(fullPath);
-        if (stat.isDirectory()) return { error: `${filePath} 是目录，请改用 fs.listDir 查看目录内容` };
-        if (externalRead && (!stat.isFile() || stat.size > MAX_ASSET_BYTES)) return { error: "外部文件超过大小上限或不是普通文件" };
         try {
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) return { error: `${filePath} 是目录，请改用 fs.listDir 查看目录内容` };
+          if (externalRead && (!stat.isFile() || stat.size > MAX_ASSET_BYTES)) return { error: "外部文件超过大小上限或不是普通文件" };
           const range = { startLine, endLine, withLineNumbers };
-          const page = externalRead
-            ? fileExcerpt(externalContents(externalRead)?.toString("utf8") ?? "", range)
-            : await readTextPage(fullPath, range, cancellation());
-          return { filePath, root: entry.name, ...page };
+          if (externalRead) {
+            const contents = externalContents(externalRead);
+            if (!contents) return { error: "无法读取外部文件或文件已变化" };
+            return { filePath, root: entry.name, ...fileExcerpt(contents.toString("utf8"), range) };
+          }
+          return { filePath, root: entry.name, ...await readTextPage(fullPath, range, cancellation()) };
         } catch (error) {
           cancellation()?.throwIfAborted();
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { code: "ENOENT", error: `文件不存在: ${filePath}` };
           return { error: externalRead ? "无法读取外部文件或文件已变化" : error instanceof Error ? error.message : "文件读取失败" };
         }
       }
@@ -517,7 +519,7 @@ export function createWorkspaceTools(
     }),
 
     "git.diff": tool({
-      description: "查看当前工作区未提交的 Git Diff 代码变更",
+      description: "只读查看工作区未暂存的 Git 差异，比较修改前（-）和修改后（+）的内容。已暂存和未跟踪的文件变更不在范围内。",
       parameters: z.object({ root: rootParam }),
       execute: async ({ root }) => {
         const resolved = resolveFile(root, ".");
@@ -525,7 +527,8 @@ export function createWorkspaceTools(
         const { root: entry } = resolved;
         try {
           const diff = await gitRead(entry.path, ["diff", "--no-ext-diff", "--no-textconv", "--", "."], cancellation());
-          return { root: entry.name, diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
+          return { root: entry.name, diff: diff.slice(0, 30000), hasChanges: diff.length > 0,
+            ...(!diff && { message: "未发现未暂存的 Git 差异" }) };
         } catch (err) {
           cancellation()?.throwIfAborted();
           return { error: String(err) };

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatTaskInputReply, TaskInputSchema } from "@myagent/protocol-sdk";
 import { applyTaskEvent, emptyDetail, type ApprovalItem } from "./workspace-types";
-import { completeAnswer, decisionQueue, reviewable } from "./decision-queue";
+import { chatGitDecisionTasks, completeAnswer, decisionQueue, reviewable } from "./decision-queue";
 
 const task = { id: "alpha", status: "waiting_input", round: 1 };
 const key = { requestId: "c0bb98d4-98dd-4f55-bd2e-438804548f50", round: 1 };
@@ -15,6 +15,32 @@ const approval: ApprovalItem = { taskId: task.id, actionType: "fs.writeFile", ap
   payload: { filePath: "example.txt", unifiedDiff: "+Title" } };
 
 describe("conversation decision queue", () => {
+  it("keeps a live Git ticket through task completion until that ticket expires or resolves", () => {
+    const git = { ...approval, approvalId: "git_one", actionType: "git.commit", payload: { identity: "user", planId: "one" } };
+    const completed = { ...task, status: "completed" };
+    let detail = applyTaskEvent(emptyDetail(true), { type: "approval.required", ...git });
+    detail = applyTaskEvent(detail, { type: "approval.required", ...approval });
+    detail = applyTaskEvent(detail, { type: "task.finished", taskId: task.id, status: "completed" });
+    expect(decisionQueue([completed], { alpha: detail }, [git, approval])).toMatchObject([{ approval: git }]);
+    expect(decisionQueue([completed], { alpha: detail }, [])).toEqual([]);
+    for (const type of ["approval.expired", "approval.resolved"]) {
+      const ended = applyTaskEvent(detail, { type, taskId: task.id, approvalId: git.approvalId, approved: true });
+      expect(decisionQueue([completed], { alpha: ended }, [git])).toEqual([]);
+    }
+  });
+  it("only shows the originating chat's pending plans when several sessions and the Git panel share a repo", () => {
+    const git = { ...approval, taskId: "git:repo", actionType: "git.push", approvalId: "git_a",
+      payload: { identity: "owner", planId: "a", chatSessionId: "a" } };
+    const other = { ...git, approvalId: "git_b", payload: { ...git.payload, planId: "b", chatSessionId: "b" } };
+    const panel = { ...git, approvalId: "git_panel", payload: { planId: "panel" } };
+    const list = [other, panel, git];
+    const messages = [{ role: "assistant", content: "执行已审批计划 b" }];
+    const visible = chatGitDecisionTasks(list, messages, "session A", "a");
+    expect(decisionQueue(visible, {}, list)).toMatchObject([{ approval: git }]);
+    expect(chatGitDecisionTasks(list, messages, "unrelated", "c")).toEqual([]);
+    const legacy = [git, other].map(item => ({ ...item, payload: { ...item.payload, chatSessionId: undefined } }));
+    expect(decisionQueue(chatGitDecisionTasks(legacy, messages), {}, legacy)).toMatchObject([{ approval: legacy[1] }]);
+  });
   it("accepts a real wait only for the task and turn on screen; replay is idempotent", () => {
     expect(decisionQueue([task,task], { alpha: waiting }, [])).toHaveLength(1);
     expect(decisionQueue([{ ...task, id: "beta" }], { alpha: waiting }, [])).toHaveLength(0);

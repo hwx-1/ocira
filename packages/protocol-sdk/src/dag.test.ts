@@ -72,3 +72,9 @@ it("normalizes all nullish optional planner fields without erasing explicit fals
     .toMatchObject({ writePaths: [], isVerificationStep: true, verificationKind: "operation" });
   expect(DagExecutionPlanSchema.safeParse({ goalSummary: null, nodes: [node] }).success).toBe(false);
 });
+
+it("round-trips the read-only static verification contract", () => {
+  const review = { ...node, isVerificationStep: true, verificationKind: "static", dependsOn: [], writePaths: [] };
+  const plan = { goalSummary: "review", nodes: [review] };
+  expect(DagExecutionPlanSchema.parse(JSON.parse(JSON.stringify(plan)))).toEqual(plan);
+});

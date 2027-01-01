@@ -21,8 +21,9 @@ import type { TaskHost } from "./task-host.js";
  * contain route IDs and effort only, never credentials. */
 export async function followUpRoute(
   previous: TaskRoundExecution | undefined, attachmentIds: string[],
-  choice?: TaskModelChoice, override?: TaskModelSelection
+  choice?: TaskModelChoice, override?: TaskModelSelection, gitCommand = false
 ) {
+  if (gitCommand) return { modelChoice: choice ?? previous?.modelChoice, modelSelection: previous?.modelSelection };
   if (override) return { modelChoice: choice, modelSelection: override };
   const modelChoice = choice ?? previous?.modelChoice;
   if (!choice && previous?.modelSelection?.strict && modelChoice?.mode !== "manual") {

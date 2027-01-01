@@ -166,7 +166,9 @@ test("任务通过真实本地检查后进入桌面记忆审阅，不直接被�
       }
     }
     const review = await waitFor(e => e.type === "plan.review_required");
-    expect(review.plan).toEqual(plan);
+    expect(review.plan).toEqual({
+      ...plan, nodes: [plan.nodes[0], { ...plan.nodes[1], verificationKind: "static", writePaths: [] }]
+    });
     expect(bodies).toHaveLength(1);
     expect(bodies[0].stream).toBeFalsy();
     expect(bodies[0].messages.find(m => m.role === "system")?.content).toContain(sentinel);

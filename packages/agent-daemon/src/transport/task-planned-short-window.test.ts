@@ -163,7 +163,9 @@ test.each(["static", "corrected", "unresolved"] as const)("桌面 stdio：8192 �
       }
     }
     const review = await waitFor(e => e.type === "plan.review_required");
-    expect(review.plan).toEqual(plan);
+    expect(review.plan).toEqual(staticOnly ? {
+      ...plan, nodes: [plan.nodes[0], { ...plan.nodes[1], verificationKind: "static", writePaths: [] }]
+    } : plan);
     expect(bodies).toHaveLength(1);
     expect(bodies[0].stream).toBeFalsy();
     expect(fs.readFileSync(marker, "utf8")).toBe("SYNC_MAIN_FIXTURE_V1\n");
@@ -201,6 +203,10 @@ test.each(["static", "corrected", "unresolved"] as const)("桌面 stdio：8192 �
     expect(bodies[2].messages.some(m => m.role === "tool" && m.content.includes('"status":"applied"'))).toBe(true);
     expect(JSON.stringify(bodies[3].messages)).toContain("SYNC_HANDOFF_V2");
     if (staticOnly) {
+      const exposed = bodies[3].tools?.map(t => t.function.name);
+      expect(exposed).toContain("fs_readFile");
+      expect(exposed).not.toContain("pty_execCommand");
+      expect(exposed).not.toContain("fs_writeFile");
       expect(bodies[4].messages.some(m => m.role === "tool" && m.content.includes("SYNC_MAIN_FIXTURE_V2"))).toBe(true);
     } else {
       expect(bodies[4].messages.find(m => m.role === "tool")?.content).toContain("WORKSPACE_WRITE_PATH_DENIED");

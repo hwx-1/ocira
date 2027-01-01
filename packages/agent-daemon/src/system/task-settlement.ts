@@ -1,7 +1,7 @@
 import { readOnlyGroupFiles } from "../group-plan/state.js";
 import { validateRunCandidate } from "./run-candidates.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { DagFailure, FileDelivery, TaskInput, TaskCheckReceipt, TurnFollowUp } from "@myagent/protocol-sdk";
+import type { DagFailure, FileDelivery, GitTurnOutcome, TaskInput, TaskCheckReceipt, TurnFollowUp } from "@myagent/protocol-sdk";
 import { fileMessage } from "../delivery/decision.js";
 import { assessAttemptFiles } from "../delivery/assessment.js";
 import { evaluateFiles, type FileBaseline } from "../delivery/evidence.js";
@@ -31,6 +31,7 @@ interface Attempt {
 
 export interface TurnTranscript {
   content: string;
+  gitOutcome?: GitTurnOutcome;
   interventions?: TaskInterventions;
   /** Separate from the model answer. Only set by the host after an observed workflow failure. */
   failureReport?: string;
@@ -294,6 +295,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     if (committed) append({ type: "worktree.committed", branch: task.branchName, ...operation, ...committed });
     const receipt = {
       type: "task.finished", status, ...(evidence && { evidence }), ...(input && { input }),
+      ...(status === "completed" && intent.transcript?.gitOutcome && { gitOutcome: intent.transcript.gitOutcome }),
       ...(status === "failed" && intent.failure && { failure: intent.failure }),
       ...(status === "failed" && intent.diagnostic && { diagnostic: intent.diagnostic }),
       ...(error && { error }), ...(committed && { commitSha: committed.commitSha }),

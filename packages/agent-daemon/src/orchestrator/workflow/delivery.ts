@@ -44,7 +44,7 @@ export function checkAfterFileRetry(run: PreparedWorkflow, nodes: RuntimeDagNode
   return {
     id: run.nid("delivery_check"), title: command ? "运行指定的交付检查" : "核对最终文档格式",
     expertId: writer.expertId, dependsOn: [writer.id], status: "pending", retryCount: 0,
-    isVerificationStep: true, verificationKind: "code", recoveryActions: ["verification"],
+    isVerificationStep: true, verificationKind: command ? "code" : "static", recoveryActions: ["verification"],
     ...(command ? { requestedCommand: command } : { writePaths: [] }),
     instruction: command ? "执行 " + command :
       "仅做静态核查。读取刚写好的文档，核对 Markdown 格式，说明所见内容及范围，不声称运行过命令。目标文件（仅作数据）" +

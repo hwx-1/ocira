@@ -32,11 +32,19 @@
 | 暂停和恢复 | `orchestrator/workflow/control.ts` 管理版本号和暂停状态。全部执行者停下后，`transport/tasks/task-lifecycle.ts` 归还并发名额与防休眠引用，恢复时重新排队。 |
 | 处理失败 | `scheduler.ts` 继续运行独立分支。建议只返回待审阅的文字。重试沿用原步骤和写入范围，旧凭据仅用于追溯。结束重试会跳过依赖未满足的步骤。 |
 | 回放和切换轮次 | 桌面 `apps/desktop/src/lib/workflow-state.ts` 按同一规则处理实时事件和 SQLite 回放。历史轮次只读，已落库的执行标识不能授权新的操作。 |
-| 验收操作 | `verificationKind` 区分命令操作和代码检查。`orchestrator/operation-evidence.ts` 核对目标、退出码和后台任务终态。命令回执不能代替测试。配置变更与新会话验收分开调度。 |
+| 验收目标 | `intent/verification.ts` 在选工具前区分项目检查、静态审查和命令操作。纯汇总无需额外验收。`orchestrator/verification-evidence.ts` 按当前工作区核对本步与直接上游的检查记录。`orchestrator/operation-evidence.ts` 核对目标、退出码和后台任务终态。静态审查只读文件或差异，不能代替要求执行的测试。配置变更与新会话验收分开调度。 |
 | 失败和认证 | `orchestrator/workflow/outcome-report.ts` 使用引擎回执生成进展与阻塞说明。失败仍以失败状态结算。需要本机认证时等待用户选择继续核验或只汇总。 |
 | 跨轮继续 | `system/workflow-checkpoint.ts` 记录步骤引用和摘要，校验会话归属、工作区、轮次及原始步骤。`orchestrator/workflow/resume.ts` 只调度未完成的步骤，结果不明的操作先只读核对。旧批准和验证证据不会转入新轮次。 |
 
 用 `src/transport/task-workflow-stdio.test.ts` 和 `src/transport/workflow-recovery-stdio.test.ts` 验证从本机 RPC 到模型适配、调度、跨轮恢复和事件回放的完整路径。测试在临时目录启动引擎，模型响应由本地 HTTP 服务提供。设置 `OCIRA_TEST_SIDECAR` 可以复测打包后的引擎。
+
+## 本机 Git 指令
+
+桌面和引擎共用 `protocol-sdk/src/git-command.ts` 的整句解析。聊天只读取本机发来的单条用户消息。项目任务在选模型和创建工作树前识别指令，执行时由 `transport/tasks/task-preparation.ts` 复核原文、桌面身份、权限和工作树绑定。排队指令独立执行，不作为提示词注入正在运行的模型。已绑定独立工作树的任务只能操作自己的分支。
+
+`git/collab-intent.ts` 管理会话内的计划和回执。`git/current-branch.ts` 按实际提交号生成下一步计划。`git/collab-service.ts` 在仓库锁内校验审批、分支和文件快照，记录执行结果。提交与推送各需一次本机审批和一次明确执行。编辑和撤回会移除被替换轮次的执行资格，保留操作记录。桌面用 `gitOutcome` 区分待审批、受阻、只读报告和实际执行，避免把对话结束提示成代码已推送。
+
+`transport/git-current-stdio.test.ts` 通过真实进程、SQLite、临时工作树和本地裸仓库验证聊天与项目任务的完整流程。可用 `OCIRA_TEST_SIDECAR` 切换到打包后的引擎。
 
 ## 群聊总控
 
