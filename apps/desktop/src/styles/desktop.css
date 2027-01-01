@@ -58,8 +58,24 @@
 .oc-bot-list { padding: 10px 0; margin-bottom: 6px; }
 .oc-bot-shortcuts { max-height: clamp(40px, calc(48vh - 323px), 145px); }
 .oc-sidebar-footer { flex: none; margin-top: 8px; color: var(--text-secondary); }
-.oc-profile { margin-top: 8px; padding-top: 8px; }
-.oc-profile > button:first-of-type { min-width: 0; flex: 1; }
+/* 账号栏：单行 头像 + 名称 + 更新图标；不再有状态行/副标题/下拉箭头 */
+.oc-profile { gap: 10px; margin-top: 8px; padding-top: 8px; }
+.oc-profile-account { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; padding: 4px 6px; border-radius: 10px; text-align: left; }
+.oc-profile-account:hover { background: var(--bg-hover); }
+.oc-profile-avatar { display: flex; flex: none; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; background: #d97706; color: #fff; font-size: 12px; font-weight: 600; line-height: 1; }
+.oc-profile-name { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 400; color: var(--oc-placeholder); }
+.oc-profile-actions { display: flex; flex: none; align-items: center; gap: 12px; }
+.oc-profile-action { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; color: var(--text-secondary); }
+.oc-profile-action:hover { background: var(--bg-hover); }
+.oc-profile-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.oc-profile-action[data-state="error"] { color: var(--red); }
+.oc-update-ring { display: block; }
+.oc-update-ring circle { fill: none; stroke-width: 2; }
+.oc-update-ring-track { stroke: currentColor; opacity: .22; }
+.oc-update-ring-arc { stroke: currentColor; stroke-linecap: round; }
+.oc-update-ring.is-spinning { animation: oc-update-ring-spin 1s linear infinite; }
+@keyframes oc-update-ring-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .oc-update-ring.is-spinning { animation: none; } }
 .oc-toolbar { gap: 10px; padding: 0 16px 0 20px; height: var(--oc-bar); background: var(--bg-main); }
 .oc-crumb { gap: 8px; min-width: 0; flex: 1; height: 100%; color: var(--text-secondary); font-size: var(--fs-base); }
 .oc-crumb svg { flex: none; }
@@ -132,6 +148,9 @@
   padding: 14px 14px 11px;
   transition: box-shadow .16s var(--oc-ease), background-color .16s;
 }
+/* 输入卡：两行（上行文本域 + 下行工具条），圆角与内边距统一走变量 */
+.oc-composer { border-radius: var(--oc-composer-radius); padding: var(--oc-composer-pad); }
+.oc-composer-input::placeholder { color: var(--oc-placeholder); }
 :is(.oc-composer,.oc-message-box):has(.oc-field-inner:focus) {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 38%, transparent);
 }
@@ -139,8 +158,36 @@
   box-shadow: inset 0 0 0 2px var(--oc-running);
   background: var(--oc-running-bg);
 }
-.oc-composer-tools { gap: 7px; margin-top: 8px; min-height: 36px; }
-.oc-composer-tools > button:last-child { width: 34px; height: 34px; margin-left: auto; border-radius: 50%; }
+/* 底部工具条：左右两组（左 = 附件 + 执行权限；右 = 模型 + 用量 + 三合一操作键） */
+.oc-composer-tools {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: var(--oc-tools-gap); margin-top: 8px; min-height: 36px;
+}
+.oc-tools-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.oc-tools-group[data-side="end"] { margin-left: auto; }
+.oc-tool-btn { width: var(--oc-tool-btn); height: var(--oc-tool-btn); border-radius: 50%; }
+/* 三合一操作键：发送 / 停止生成 / 录音识别共用同一个 40×40 圆钮，三种 data-state */
+.oc-action-btn {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: var(--oc-action-size); height: var(--oc-action-size);
+  border: 0; border-radius: 50%;
+  background: var(--oc-action-idle-bg); color: var(--oc-action-idle-fg);
+  transition: background-color .16s var(--oc-ease), color .16s var(--oc-ease),
+    box-shadow .16s var(--oc-ease), opacity .16s var(--oc-ease);
+}
+.oc-action-btn > svg { width: var(--oc-action-icon); height: var(--oc-action-icon); }
+.oc-action-btn:hover:enabled { opacity: .9; }
+.oc-action-btn:active:enabled { scale: .96; }
+.oc-action-btn:disabled { opacity: var(--oc-action-idle-dim); cursor: not-allowed; }
+.oc-action-btn[data-state="streaming"] { background: var(--oc-action-stop-bg); color: var(--oc-action-stop-fg); }
+.oc-action-btn[data-state="recording"] {
+  background: var(--oc-action-live-bg); color: var(--oc-action-live-fg);
+  box-shadow: 0 0 0 4px var(--oc-action-live-ring);
+}
+.oc-action-btn[data-state="recording"]:disabled { opacity: 1; cursor: progress; }
+/* 语音失败提示：同一位置展示可读文案与重试，不开弹窗、不隐藏输入框 */
+.oc-voice-error { margin-top: 6px; font-size: var(--fs-3xs); color: var(--red); }
+.oc-voice-retry { background: var(--red-bg); color: var(--red); }
 .oc-model { max-width: 100%; }
 button[data-picker=model], button[data-execution-permissions] { background: transparent; box-shadow: none; border: 0; }
 button[data-picker=model] { border-radius: 8px; }
@@ -604,7 +651,8 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   box-shadow: var(--oc-card-shadow);
   transition: box-shadow .16s var(--oc-ease), border-color .16s, background-color .16s;
 }
-.oc-task-footer .oc-composer { border-radius: 18px; box-shadow: var(--oc-thread-shadow); }
+.oc-composer { border-radius: var(--oc-composer-radius); }
+.oc-task-footer .oc-composer { border-radius: var(--oc-composer-radius); box-shadow: var(--oc-thread-shadow); }
 :is(.oc-composer,.oc-message-box):has(.oc-field-inner:focus) {
   border-color: var(--border-strong);
   box-shadow: var(--oc-card-shadow), inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 32%, transparent);

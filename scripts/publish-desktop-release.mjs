@@ -85,4 +85,33 @@ export async function publishDesktopRelease(env, request = fetch, assets, run = 
   return "Published " + tag + " (make_latest=" + latest + ")";
 }
 
-if (import.meta.main) console.log(await publishDesktopRelease(process.env, fetch, "desktop-assets"));
+// 发布成功后通知云中继广播「有新版本」（可选：未配置 UPDATE_PUSH_URL / UPDATE_PUSH_TOKEN 则跳过）。
+// 推送只是“敲门”，桌面端仍以签名清单 latest.json 为唯一事实来源；中继按版本+元数据去重，重跑安全。
+export async function notifyUpdatePublished(env, request = fetch, clock = () => Date.now()) {
+  const { UPDATE_PUSH_URL: base, UPDATE_PUSH_TOKEN: token, GITHUB_REF_NAME: tag, GITHUB_REPOSITORY: repo } = env;
+  if (!base || !token) return null;
+  if (!tag || !repo || !stable.test(tag)) {
+    throw new Error("Expected a stable desktop tag and repository for update push");
+  }
+  const version = tag.slice(1);
+  const response = await request(base.replace(/\/+$/, "") + "/v1/updates/publish", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+    headers: { "Content-Type": "application/json", "x-update-push-token": token },
+    body: JSON.stringify({
+      version,
+      publishedAt: clock(),
+      manifestUrl: "https://github.com/" + repo + "/releases/latest/download/latest.json"
+    })
+  });
+  if (!response.ok) throw new Error("Cloud relay update push returned " + response.status);
+  const body = await response.json();
+  return "Update push: v" + version + " changed=" + Boolean(body?.changed) + " delivered=" + Number(body?.delivered ?? 0);
+}
+
+if (import.meta.main) {
+  console.log(await publishDesktopRelease(process.env, fetch, "desktop-assets"));
+  const pushed = await notifyUpdatePublished(process.env, fetch);
+  if (pushed) console.log(pushed);
+}

@@ -102,7 +102,8 @@ try {
     });
   });
   await page.goto(origin + "/mock.html?daemon=" + encodeURIComponent(bridge));
-  await page.getByText("本机引擎已连接", { exact: true }).first().waitFor({ state: "attached" });
+  // 侧栏底部已去掉「本机引擎已连接」状态行，改为等待账号栏出现（与具体账号文案无关）
+  await page.locator(".oc-sidebar .oc-profile-account").first().waitFor({ state: "attached" });
   const baseUrl = "http://127.0.0.1:" + relay.address().port + "/v1";
   await request("models.createLogicalModel", { id: model, displayName: model, capabilities: ["tool_use", "coding"] });
   const snapshot = await request("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",

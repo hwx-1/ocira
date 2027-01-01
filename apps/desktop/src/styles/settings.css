@@ -123,9 +123,9 @@
 }
 .settings-search input { font-size: var(--fs-base); }
 .settings-search kbd { padding: 2px 5px; background: var(--settings-subtle); border-radius: 5px; font: 500 var(--fs-xs)/1.38 var(--font-ui, system-ui); color: var(--settings-muted); }
-.settings-nav { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 13px 0 14px; }
+.settings-nav { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 0 13px 0 14px; }
 .settings-nav-group { margin-bottom: 7px; }
-.settings-group-toggle, .settings-route {
+.settings-route {
   display: flex;
   width: 100%;
   text-align: left;
@@ -133,11 +133,21 @@
   border-radius: 8px;
   gap: 11px;
   padding: 0 12px;
+  min-height: 36px;
+  font-size: var(--fs-md);
+  color: var(--settings-body);
 }
-.settings-group-toggle { height: 36px; justify-content: space-between; font-size: var(--fs-sm); font-weight: 500; color: var(--settings-muted); }
-.settings-route { min-height: 36px; font-size: var(--fs-md); color: var(--settings-body); }
+/* 分组标题只作标签展示：四组子项常驻全展开，已移除 chevron 与折叠交互 */
+.settings-group-label {
+  padding: 12px 12px 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--settings-muted);
+  cursor: default;
+  user-select: none;
+}
 .settings-route svg { color: var(--settings-muted); }
-.settings-group-toggle:hover, .settings-route:hover { background: var(--bg-hover); }
+.settings-route:hover { background: var(--bg-hover); }
 .settings-route[data-highlighted] { background: var(--settings-tint); font-weight: 600; color: var(--settings-link); }
 .settings-route[data-highlighted] > svg { color: inherit; }
 .settings-route small { color: var(--settings-muted); font-size: var(--fs-sm); font-weight: 400; }

@@ -36,6 +36,7 @@ import { NewThread } from "./NewThread";
 const FilesView = lazy(() => import("./FilesView").then((m) => ({ default: m.FilesView })));
 import type { SectionId } from "./settings/registry";
 import { dockLayout } from "../lib/dock-layout";
+import { handleAgentFileChange } from "../lib/dock-reveal";
 import { useShell, type PaneInit } from "../store/shell";
 import { usePreviewStore } from "../store/preview";
 import { Composer, type PendingAttachment } from "./Composer";
@@ -313,7 +314,6 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   const [shellMounted, setShellMounted] = useState(false);
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [nickname, setNickname] = useState(() => loadPrefs().nickname);
-  const accountChip = t(session ? "account.cloud" : "account.notLoggedIn");
   /**
    * 待发送图片按会话草稿隔离（与文本草稿共用 promptDraftKey）：
    * 新对话上传的图片不会出现在老对话的输入框；切回原会话能看到自己未发送的图片。
@@ -530,8 +530,9 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     };
   }, [selectedId]);
 
-  // 自动展露变更与预览（对齐 Codex 实时可见体验）：
-  // 1) Agent 写盘触发 fs.changed(source="agent") → 右侧栏尚未展开时平滑打开「变更」面板；
+  // 自动展露预览（对齐 Codex 实时可见体验）：
+  // 1) Agent 写盘触发 fs.changed(source="agent") → 仅由变更面板/文件树各自刷新内容，不自动展开右侧栏
+  //    （右侧栏展开/收起只由用户手动操作控制，见 lib/dock-reveal.ts）；
   // 2) Agent 生成可预览产物 → 自动推入右侧「预览」画布（若已落盘到项目则直连文件支持实时编辑与热更新）。
   const autoRevealRef = useRef(daemonSettings.settings.artifacts.autoReveal);
   autoRevealRef.current = daemonSettings.settings.artifacts.autoReveal;
@@ -540,10 +541,9 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     return daemonRpc.onEvent((ev) => {
       if (!autoRevealRef.current) return;
       const type = String(ev.type ?? "");
-      if (type === "fs.changed" && ev.source === "agent" && ev.taskId && ev.taskId === selectedIdRef.current) {
-        const shell = useShell.getState();
-        if (!shell.dockOpen) shell.openDockTab("changes");
-        return;
+      if (type === "fs.changed") {
+        // 文件/工作区改动不再自动展开右侧栏：未打开时保持收起，已打开时保持原标签与打开状态
+        if (handleAgentFileChange(ev, selectedIdRef.current)) return;
       }
       if (type === "task.artifact_created" && ev.taskId === selectedIdRef.current && ev.artifact) {
         const artifact = ev.artifact as AttachmentInfo;
@@ -1455,13 +1455,9 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         onOpenProjectArchive={(path) => setProjectArchive({ path })}
         chatActive={page === "chat"}
         groupsActive={page === "groups"}
-        settingsActive={settingsOpen}
         connState={ws.connState}
         accountName={session?.user.displayName || session?.user.email || session?.user.phone || "云端账户"}
         nickname={nickname}
-        accountChip={accountChip}
-        busy={busy}
-        onLogout={onLogout}
       />
       </div>
 

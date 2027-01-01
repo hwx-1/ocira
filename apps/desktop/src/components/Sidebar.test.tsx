@@ -19,8 +19,8 @@ function sidebar(props: Partial<React.ComponentProps<typeof Sidebar>> = {}) {
     bots={[]} activeBotId={null} onOpenBot={noop} onOpenPlugins={noop} onOpenMemory={noop}
     onOpenSettings={noop} onAddProject={async () => project} onRequestRemoveProject={noop}
     compact={false} onToggleCompact={noop} onSearch={noop} onWorkspace={noop} activePage="tasks"
-    pendingGroups={0} chatActive={false} groupsActive={false} settingsActive={false}
-    connState="open" accountName="Test" nickname="" accountChip="" busy={false} onLogout={noop}
+    pendingGroups={0} chatActive={false} groupsActive={false}
+    connState="open" accountName="Test" nickname=""
     {...props} />);
 }
 
@@ -103,6 +103,41 @@ describe("project sidebar", () => {
     expect(html).not.toMatch(/oc-approval-inbox|待人工审批|pnpm install/);
     expect(html).toMatch(/oc-project-select[^>]*>.*任务-1.*data-state="approval">待审批/);
     expect(html.match(/data-state="approval"/g)).toHaveLength(1);
+  });
+});
+
+describe("sidebar account bar", () => {
+  it("renders a single-line account with a circular initial avatar and no subtitle or chevron", () => {
+    const html = sidebar({ accountName: "nora", nickname: "" });
+    expect(html).toContain("oc-profile-avatar");
+    expect(html).toMatch(/oc-profile-avatar[^>]*>N</);
+    expect(html).toContain("oc-profile-name");
+    expect(html).toMatch(/oc-profile-name[^>]*>nora</);
+    expect(html).not.toContain("云端账号");
+    expect(html).not.toContain("chevron-up");
+    expect(html).not.toContain('role="menu"');
+  });
+
+  it("keeps the nickname as the visible account name", () => {
+    const html = sidebar({ accountName: "nora", nickname: "新速" });
+    expect(html).toMatch(/oc-profile-name[^>]*>新速</);
+  });
+
+  it("drops the engine status row entirely", () => {
+    const html = sidebar();
+    expect(html).not.toContain("本机引擎已连接");
+    expect(html).not.toContain("本机引擎连接断开");
+    expect(html).not.toContain("oc-sidebar-footer\"><div class=\"flex items-center justify-between");
+  });
+
+  it("exposes the update entry as one accessible icon button", () => {
+    const html = sidebar().split('class="oc-profile-actions"')[1] ?? "";
+    expect(html.match(/oc-profile-action/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="检查应用更新"');
+    expect(html).toContain('title="检查应用更新"');
+    expect(html).toContain('data-state="idle"');
+    expect(html).toContain("oc-update-ring");
+    expect(html).not.toContain("cloud");
   });
 });
 

@@ -102,6 +102,10 @@ export const relayConfig = {
   remotePairingTtlMs: Number(process.env.REMOTE_PAIRING_TTL_MS || 5 * 60_000),
   remotePairingMaxAttempts: Number(process.env.REMOTE_PAIRING_MAX_ATTEMPTS || 5),
 
+  /** 更新推送：发布接口令牌（空 = 回退用 ADMIN_API_KEY）与 SSE 心跳周期（毫秒） */
+  updatePushToken: process.env.UPDATE_PUSH_TOKEN || "",
+  updateHeartbeatMs: Number(process.env.UPDATE_HEARTBEAT_MS || 25_000),
+
   /** 附件对象存储：默认本地私有目录；生产用 OSS 私有 Bucket（OSS_* 环境变量） */
   objectStore: {
     driver: (process.env.OSS_DRIVER || "local") as "local" | "oss",

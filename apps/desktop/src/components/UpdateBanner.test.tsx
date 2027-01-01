@@ -38,10 +38,12 @@ describe("desktop update relaunch", () => {
     await expect(requestDesktopRelaunch(invoker)).rejects.toThrow("helper handshake failed");
   });
 
-  it("no longer depends on @tauri-apps/plugin-process anywhere in UpdateBanner", () => {
-    const source = fs.readFileSync(path.join(import.meta.dirname, "UpdateBanner.tsx"), "utf8");
-    expect(source).not.toContain("@tauri-apps/plugin-process");
-    expect(source).toContain("relaunch_desktop_app");
+  it("no longer depends on @tauri-apps/plugin-process anywhere in the update path", () => {
+    const lib = fs.readFileSync(path.join(import.meta.dirname, "../lib/desktop-update.ts"), "utf8");
+    const banner = fs.readFileSync(path.join(import.meta.dirname, "UpdateBanner.tsx"), "utf8");
+    expect(lib).not.toContain("@tauri-apps/plugin-process");
+    expect(banner).not.toContain("@tauri-apps/plugin-process");
+    expect(lib).toContain("relaunch_desktop_app");
     expect(zh["update.restarting"]).toBeTruthy();
     expect(en["update.restarting"]).toBeTruthy();
   });

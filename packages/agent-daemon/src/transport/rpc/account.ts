@@ -11,7 +11,7 @@ import { CloudRelay } from "../../system/cloud-relay.js";
 import { guardRoutes, type RpcRoutes } from "./context.js";
 
 export class AccountRpc {
-  constructor(private readonly services: Pick<DaemonRuntime, "bots" | "chat" | "events" | "memory" | "tasks">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "bots" | "chat" | "events" | "memory" | "tasks" | "updatePush">) {}
 
   start() {
     return cloudSession.onTransition(() => {
@@ -32,6 +32,8 @@ export class AccountRpc {
         modelPool.clearContextSummaries();
         this.services.bots.botSync.onSessionChanged();
         historySync.onCloudSessionChanged();
+        // 旧账号的更新推送通道作废：丢弃去重状态并按需重新建连
+        this.services.updatePush.onCloudSessionChanged();
         this.services.events.broadcast({ type: "cloud.changed" });
         // Local identity has changed. Network availability must not block login or sign-out.
         void modelPool.syncCloudModels().then(() => this.services.events.broadcast({ type: "models.updated" }))
@@ -64,7 +66,10 @@ export class AccountRpc {
         reply(cloudSession.status());
       },
       "cloud.history": async ({ params, reply }) => reply(await readDesktopHistory(new CloudRelay(cloudSession), params)),
-      "cloud.billing": async ({ params, reply }) => reply(await desktopBilling(new CloudRelay(cloudSession), params))
+      "cloud.billing": async ({ params, reply }) => reply(await desktopBilling(new CloudRelay(cloudSession), params)),
+      // 桌面端更新推送：订阅引用计数（首个监听者建连，最后一个离开即断开）
+      "update.watch": ({ reply }) => reply(this.services.updatePush.watch()),
+      "update.unwatch": ({ reply }) => reply(this.services.updatePush.unwatch())
     }),
     "history.syncStatus": ({ reply }) => {
       reply(historySync.getStatus());

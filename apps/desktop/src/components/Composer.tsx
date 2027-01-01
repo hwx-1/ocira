@@ -3,13 +3,13 @@ import { PromptTextarea } from "./PromptTextarea";
 import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, FileOutput, Folder, FolderPlus, GitBranch, Plus, Loader2, Mic, Monitor, Sparkles, Square, X } from "lucide-react";
+import { Bot, FileOutput, Folder, FolderPlus, GitBranch, Plus, Loader2, Monitor, Sparkles, X } from "lucide-react";
 import type { ApprovalPolicy, ArtifactDeliveryMode, BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { t } from "../lib/i18n";
-import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
+import { disposeVoice, getVoiceStatus, startRecording, stopRecording, subscribeVoiceStatus, type VoiceStatus } from "../lib/voice";
 import { uniqueFolders } from "../lib/project-folders";
 import { baseName } from "../lib/workspace-types";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
@@ -21,7 +21,8 @@ import {
   type SummonTriggerMatch
 } from "../lib/summon-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
-import { composerControl } from "../lib/composer-control";
+import { composerAction } from "../lib/composer-control";
+import { ComposerActionButton } from "./ComposerActionButton";
 import { chatColumnMax } from "../lib/layout-column";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
@@ -164,8 +165,10 @@ export function Composer(props: ComposerProps) {
   const [dragOver, setDragOver] = useState(false);
   /** 当前任务的用量明细（usage.stats，按 taskId 过滤）；null 表示不展示或尚未取到 */
   const [contextUsage, setContextUsage] = useState<UsageStats | null>(null);
-  const [voiceState, setVoiceState] = useState<VoiceState>(getVoiceState());
-  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>(getVoiceStatus);
+  const voiceState = voiceStatus.state;
+  const voiceError = voiceStatus.error;
+  const voiceRetryable = voiceStatus.retryable;
   /** 点击缩略图预览大图时的附件 id（Esc / 点击遮罩关闭） */
   const [previewId, setPreviewId] = useState<string | null>(null);
   /** 「选择项目目录」弹窗；确认期间禁用关闭，避免重复注册 */
@@ -177,14 +180,9 @@ export function Composer(props: ComposerProps) {
   // 语音输入：订阅录音状态；热键识别结果通过事件注入（别的输入框有焦点时不抢）
   const latest = useRef({ value, onChange });
   latest.current = { value, onChange };
-  useEffect(
-    () =>
-      subscribeVoice((state, message) => {
-        setVoiceState(state);
-        setVoiceError(state === "error" ? message ?? "语音输入失败" : null);
-      }),
-    []
-  );
+  useEffect(() => subscribeVoiceStatus(setVoiceStatus), []);
+  // 语音能力层清理：组件卸载时释放麦克风流与录音实例
+  useEffect(() => () => disposeVoice(), []);
   useEffect(() => {
     const onVoice = (event: Event) => {
       const text = (event as CustomEvent<{ text?: string }>).detail?.text;
@@ -205,7 +203,7 @@ export function Composer(props: ComposerProps) {
     if (voiceState === "recording") {
       const text = await stopRecording();
       if (text) onChange(value ? `${value} ${text}` : text);
-    } else if (voiceState !== "transcribing") {
+    } else if (voiceState !== "transcribing" && voiceState !== "starting") {
       await startRecording();
     }
   };
@@ -286,8 +284,42 @@ export function Composer(props: ComposerProps) {
     onSubmit(Boolean(rootSelection && confirmedRoots === rootSelection));
     setConfirmedRoots(null);
   };
-  /** 发送键与停止键合并为一个（Codex 风格）：空闲发送，执行中始终停止（回车只把内容加入等待队列） */
-  const control = composerControl({ busy: mode === "followUp" && Boolean(running) });
+  /**
+   * 三合一操作键：发送 / 停止生成 / 语音识别共用同一个按钮。
+   * 状态推导见 lib/composer-control.ts（idle 有内容=发送、空输入=语音入口；streaming=停止生成；recording=录音识别）。
+   */
+  const action = composerAction({
+    busy: mode === "followUp" && Boolean(running),
+    voice: voiceState,
+    canSend,
+    submitting,
+    hasDraft,
+    locked: Boolean(disabled)
+  });
+  const sendLabel = mode === "followUp" ? t("composer.action.followUp") : t("composer.action.dispatch");
+  const actionLabel =
+    voiceState === "recording"
+      ? t("voice.action.stop")
+      : voiceState === "starting"
+        ? t("voice.starting")
+        : voiceState === "transcribing"
+          ? t("voice.transcribing")
+          : action.state === "streaming"
+            ? t("composer.action.stop")
+            : action.icon === "mic"
+              ? t("voice.record")
+              : sendLabel;
+  const handleAction = () => {
+    if (action.voice) {
+      void toggleVoice();
+      return;
+    }
+    if (action.state === "streaming") {
+      onStop?.();
+      return;
+    }
+    submit();
+  };
 
   /** 弹窗确认：未选主目录时作为主目录，否则加入附加根；同时注册到侧栏项目 */
   const confirmProjectFolder = async ({ path, name, additional = [] }: { path: string; name: string; additional?: string[] }) => {
@@ -806,10 +838,10 @@ export function Composer(props: ComposerProps) {
         fieldRef={textareaRef}
         prediction={prefs.showSuggestedPrompts && !submitting && !running && !summonTrigger &&
           !turnBotId && !turnSkillIds.length && !attachments.length && !attaching &&
-          voiceState !== "recording" && voiceState !== "transcribing" ? props.prediction : null}
+          voiceState !== "recording" && voiceState !== "transcribing" && voiceState !== "starting" ? props.prediction : null}
         onAccept={onChange}
         rows={1}
-        className="max-h-[200px] min-h-[42px] w-full resize-none oc-field-inner px-1 py-0.5 text-[14px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
+        className="max-h-[200px] min-h-[40px] w-full resize-none oc-field-inner oc-composer-input px-1 py-0.5 text-[14px] leading-[1.5] text-fg disabled:opacity-50"
         value={value}
         placeholder={placeholder}
         disabled={disabled}
@@ -826,7 +858,7 @@ export function Composer(props: ComposerProps) {
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
       />
-      <div className="oc-composer-tools flex flex-wrap items-center gap-1">
+      <div className="oc-composer-tools">
         <input
           ref={imageInputRef}
           type="file"
@@ -838,76 +870,42 @@ export function Composer(props: ComposerProps) {
             e.target.value = "";
           }}
         />
-        <button
-          type="button"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-          title={attachments.length >= MAX_COMPOSER_ATTACHMENTS ? "每条消息最多 4 个附件" : COMPOSER_ATTACHMENT_HINT}
-          aria-label={COMPOSER_ATTACHMENT_LABEL}
-          disabled={disabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
-          onClick={() => imageInputRef.current?.click()}
-        >
-          {attaching ? <Loader2 size={13} className="animate-spin" /> : <Plus size={18} />}
-        </button>
-
-        <div className="oc-model"><TaskModelPicker title="选择任务模型" label={modelLabel} modelId={modelId} models={models}
-          taskModels={taskModels} hasImages={hasImages} onChange={onModelChange} onManage={onManageModels}
-          autoIssue={taskModels !== null && !autoAvailable ? autoUnavailable : undefined} /></div>
-        <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
-          conversation={mode === "followUp" && taskId ? { kind: "task", id: taskId } : undefined}
-          canResumeWithFullAccess={canResumeWithFullAccess}
-          ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
-          roots={workspace.trim() ? [...new Set(rootPaths)] : []}
-          followUp={mode === "followUp"}
-          onChange={onSandboxModeChange}
-          onPolicyChange={onApprovalPolicyChange}
-          onOpenApprovalSettings={onOpenApprovalSettings} />
-
-        <div className="flex-1" />
-
-        {contextUsage && <ContextUsageEntry usage={contextUsage} contextWindow={contextWindow} />}
-
-        <button
-          type="button"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-          title={
-            voiceState === "recording" ? t("voice.recording") : voiceState === "transcribing" ? t("voice.transcribing") : t("voice.record")
-          }
-          disabled={disabled || voiceState === "transcribing"}
-          onClick={() => void toggleVoice()}
-        >
-          {voiceState === "recording" ? (
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red" />
-          ) : voiceState === "transcribing" ? (
-            <Loader2 size={13} className="animate-spin" />
-          ) : (
-            <Mic size={16} />
-          )}
-        </button>
-
-        {control === "stop" ? (
+        {/* 左组：附件 + 执行权限（不放语音，整条工具栏只有一个语音入口） */}
+        <div className="oc-tools-group" data-side="start">
           <button
             type="button"
-            className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90"
-            onClick={onStop}
-            title="停止当前任务"
-            aria-label="停止当前任务"
+            className="oc-tool-btn flex shrink-0 items-center justify-center text-fg-muted hover:bg-hover disabled:opacity-50"
+            title={attachments.length >= MAX_COMPOSER_ATTACHMENTS ? "每条消息最多 4 个附件" : COMPOSER_ATTACHMENT_HINT}
+            aria-label={COMPOSER_ATTACHMENT_LABEL}
+            disabled={disabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
+            onClick={() => imageInputRef.current?.click()}
           >
-            <Square size={12} fill="currentColor" />
+            {attaching ? <Loader2 size={13} className="animate-spin" /> : <Plus size={18} />}
           </button>
-        ) : (
-          <button
-            type="button"
-            className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
-            disabled={!canSend}
-            onClick={submit}
-            title={mode === "followUp" ? "续跑任务" : "派发任务"}
-            aria-label={mode === "followUp" ? "续跑任务" : "派发任务"}
-          >
-            {submitting ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={18} />}
-          </button>
-        )}
+
+          <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
+            conversation={mode === "followUp" && taskId ? { kind: "task", id: taskId } : undefined}
+            canResumeWithFullAccess={canResumeWithFullAccess}
+            ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
+            roots={workspace.trim() ? [...new Set(rootPaths)] : []}
+            followUp={mode === "followUp"}
+            onChange={onSandboxModeChange}
+            onPolicyChange={onApprovalPolicyChange}
+            onOpenApprovalSettings={onOpenApprovalSettings} />
+        </div>
+
+        {/* 右组：模型选择 + 用量 + 三合一操作键（发送 / 停止生成 / 录音识别共用这一个按钮） */}
+        <div className="oc-tools-group" data-side="end">
+          <div className="oc-model"><TaskModelPicker title="选择任务模型" label={modelLabel} modelId={modelId} models={models}
+            taskModels={taskModels} hasImages={hasImages} onChange={onModelChange} onManage={onManageModels}
+            autoIssue={taskModels !== null && !autoAvailable ? autoUnavailable : undefined} /></div>
+
+          {contextUsage && <ContextUsageEntry usage={contextUsage} contextWindow={contextWindow} />}
+
+          <ComposerActionButton action={action} label={actionLabel} onClick={handleAction} />
+        </div>
       </div>
-      {control === "stop" && canSend && (
+      {action.state === "streaming" && canSend && (
         <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{t("general.followUp.queueHint")}</p>
       )}
       {mode === "new" && !workspace.trim() && (
@@ -921,7 +919,20 @@ export function Composer(props: ComposerProps) {
         </label>
       )}
       {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
-      {voiceError && <p className="mt-1 px-1 text-[11.5px] text-red" role="status">{voiceError}</p>}
+      {voiceError && (
+        <p className="oc-voice-error flex flex-wrap items-center gap-2 px-1" role="status" aria-live="polite">
+          <span>{voiceError}</span>
+          {voiceRetryable && !disabled && (
+            <button
+              type="button"
+              className="oc-voice-retry shrink-0 rounded-md px-1.5 py-0.5 font-medium"
+              onClick={() => void toggleVoice()}
+            >
+              {t("voice.retry")}
+            </button>
+          )}
+        </p>
+      )}
       </div>
       <ProjectPickerDialog
         open={projectDialogOpen}

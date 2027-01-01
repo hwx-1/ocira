@@ -51,6 +51,10 @@ import { AccountRpc } from "../rpc/account.js";
 import { MigrationRpc } from "../rpc/migration.js";
 import { RemoteRpc } from "../rpc/remote.js";
 import { GitRpc } from "../rpc/git.js";
+import { UpdatePushSubscriber } from "../../system/update-push.js";
+import { cloudSession } from "../../system/cloud-session.js";
+import { CloudRelay } from "../../system/cloud-relay.js";
+import { DESKTOP_UPDATE_STREAM_PATH } from "@myagent/protocol-sdk";
 
 /** One graph per daemon. Constructors wire dependencies, start() binds process services. */
 import { CollabTurns } from "../../git/collab-intent.js";
@@ -85,6 +89,7 @@ export class DaemonRuntime {
   readonly workers: WorkerRpc;
   readonly instructions: WorkerInstructions;
   readonly mailbox: MailboxRpc;
+  readonly updatePush: UpdatePushSubscriber;
   readonly routes: ReadonlyMap<string, RpcHandler>;
 
   constructor(readonly connections: DaemonConnections) {
@@ -118,6 +123,15 @@ export class DaemonRuntime {
     this.workers = new WorkerRpc(this);
     this.instructions = new WorkerInstructions(this);
     this.mailbox = new MailboxRpc(this);
+    // 云端更新推送的 SSE 订阅（凭证只在引擎里）：连接由桌面端通过 update.watch 按需拉起
+    this.updatePush = new UpdatePushSubscriber({
+      open: (signal) => new CloudRelay(cloudSession).request(DESKTOP_UPDATE_STREAM_PATH, {
+        method: "GET",
+        signal,
+        headers: { Accept: "text/event-stream" }
+      }),
+      broadcast: (event) => this.events.broadcast(event)
+    });
     this.tasks = new TaskRuntime(createTaskHost(this));
     this.account = new AccountRpc(this);
     this.routes = registerRoutes([
@@ -219,6 +233,7 @@ export class DaemonRuntime {
 
   private readonly shutdown = () => {
     this.stopAccount?.();
+    this.updatePush.shutdown();
     this.bots.botSync.stop();
     this.memory.summaries?.stop();
     this.tasks.receipts.shutdown();

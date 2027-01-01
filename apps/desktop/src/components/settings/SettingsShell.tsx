@@ -1,5 +1,5 @@
 import React, { Component, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Maximize2, Minimize2, ArrowLeft, ChevronDown, ChevronRight, Loader2, Menu, RefreshCw, Search, SearchX, X } from "lucide-react";
+import { Maximize2, Minimize2, ArrowLeft, ChevronRight, Loader2, Menu, RefreshCw, Search, SearchX, X } from "lucide-react";
 import type { DesktopCloudAccount } from "@myagent/protocol-sdk";
 import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
 import { usePrefs } from "../../hooks/usePrefs";
@@ -9,7 +9,7 @@ import type { AccountOverview } from "../../lib/workspace-types";
 import type { MemoryManagerProps } from "../MemoryManager";
 import { SettingsProvider } from "./context";
 import { useDialogFocus } from "../../lib/dialog-focus";
-import { GROUPS, SECTIONS, type GroupId, type SectionId } from "./registry";
+import { GROUPS, SECTIONS, type SectionId } from "./registry";
 import { findSettings, moveSetting, resolveSettingRoute } from "./settings-navigation";
 import "../../styles/settings.css";
 import { settingAliases, settingDestination, settingsText } from "./settings-shell-i18n";
@@ -36,12 +36,7 @@ export interface SettingsShellProps {
 const SECTION_IDS = SECTIONS.map(section => section.id);
 const sectionMap = new Map(SECTIONS.map(section => [section.id, section]));
 const SECTION_RAIL_BREAKPOINT = 720;
-function initialGroups(section: SectionId): GroupId[] {
-  const group = sectionMap.get(section)?.group;
-  if (group === "coding") return ["integrations", "coding"];
-  if (group === "archived") return ["personal", "archived"];
-  return ["personal", "integrations"];
-}
+// 侧栏分组常驻全部展开，不再有折叠状态（原先按当前分组计算展开集合的逻辑已删除）。
 
 const BUTTON = "oc-button oc-button--icon oc-button--compact";
 
@@ -63,7 +58,6 @@ export function SettingsShell(props: SettingsShellProps) {
   const mode = resolveTheme(prefs.theme);
   const palette = themePalette(prefs, mode);
   const [active, setActive] = useState<SectionId>(() => resolveSettingRoute(props.initialSection, SECTION_IDS, "account"));
-  const [expanded, setExpanded] = useState(() => initialGroups(active));
   const [tabRequest, setTabRequest] = useState<{ value: string; from?: string }>();
   const lastNonce = useRef(props.routeNonce);
   const [headingActions, setHeadingActions] = useState<HTMLSpanElement | null>(null);
@@ -86,8 +80,8 @@ export function SettingsShell(props: SettingsShellProps) {
   const isSearching = query.trim().length > 0;
   const visibleIds = useMemo(() => isSearching ? findSettings(
     SECTIONS.map(section => ({ id: section.id, label: t(`settings.section.${section.id}`), aliases: settingAliases(section.id) })), query
-  ) : SECTIONS.filter(section => section.id === "account" || expanded.includes(section.group)).map(section => section.id),
-  [isSearching, query, lang, t, expanded]);
+  ) : SECTION_IDS,
+  [isSearching, query, lang, t]);
   const pointer = cursor && visibleIds.includes(cursor) ? cursor : visibleIds[0];
 
   const clearSearch = () => { setQuery(""); setCursor(null); };
@@ -140,7 +134,6 @@ export function SettingsShell(props: SettingsShellProps) {
     const next = resolveSettingRoute(props.initialSection, SECTION_IDS, "account");
     setActive(next);
     setTabRequest(undefined);
-    setExpanded(initialGroups(next));
     setNavOpen(false);
     setQuery("");
     setCursor(null);
@@ -168,9 +161,6 @@ export function SettingsShell(props: SettingsShellProps) {
     setQuery("");
     setCursor(null);
     setNavOpen(false);
-    if (section.id !== "account") {
-      setExpanded(groups => groups.includes(section.group) ? groups : [...groups, section.group]);
-    }
     if (section.id === active) {
       if (tab) {
         setTabRequest({ value: tab });
@@ -319,15 +309,10 @@ export function SettingsShell(props: SettingsShellProps) {
               ) : GROUPS.map(group => {
                 const items = SECTIONS.filter(section => section.group === group.id && section.id !== "account");
                 if (!items.length) return null;
-                const open = expanded.includes(group.id);
-                const Toggle = open ? ChevronDown : ChevronRight;
+                // 分组标题仅作标签展示：不可点击、无 chevron、无折叠态，子项常驻渲染
                 return <div key={group.id} className="settings-nav-group">
-                  <button type="button" className="settings-group-toggle" aria-expanded={open}
-                    aria-controls={`${navId}-${group.id}`}
-                    onClick={() => setExpanded(groups => open ? groups.filter(id => id !== group.id) : [...groups, group.id])}>
-                    {t(group.labelKey)}<Toggle size={14} aria-hidden />
-                  </button>
-                  <div id={`${navId}-${group.id}`} hidden={!open}>
+                  <div className="settings-group-label">{t(group.labelKey)}</div>
+                  <div id={`${navId}-${group.id}`}>
                     {items.map(section => renderNavItem(section.id))}
                   </div>
                 </div>;

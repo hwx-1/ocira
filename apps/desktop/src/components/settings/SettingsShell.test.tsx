@@ -24,8 +24,10 @@ describe("settings shell", () => {
     const routes = Array.from(html.matchAll(/data-settings-route="([^"]+)"/g), match => match[1]);
     expect(routes).toHaveLength(22);
     expect(new Set(routes)).toEqual(new Set(SECTIONS.map(section => section.id)));
-    expect(html.match(/class="settings-group-toggle"/g)).toHaveLength(4);
-    expect(html.match(/class="settings-group-toggle" aria-expanded="true"/g)).toHaveLength(2);
+    // 侧栏分组全部展开：四个分组标题仅作标签，无折叠按钮/aria-expanded，子项常驻渲染
+    expect(html.match(/settings-group-toggle/g)).toBeNull();
+    expect(html.match(/class="settings-group-label"/g)).toHaveLength(4);
+    expect(routes).toHaveLength(SECTIONS.length);
     expect(html).toContain('data-settings-route="import" aria-current="page"');
     expect(html).toContain('data-settings-section="import"');
     expect(html).toContain('aria-keyshortcuts="Meta+F Control+F"');

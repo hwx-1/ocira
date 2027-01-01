@@ -264,3 +264,43 @@ export const CLOUD_ERRORS = {
 } as const;
 
 export type CloudErrorCode = (typeof CLOUD_ERRORS)[keyof typeof CLOUD_ERRORS];
+// ---------- 桌面端更新推送（服务端发布通知） ----------
+
+/**
+ * 服务端只广播「有新版本」这一提示（敲门），不替代签名校验：
+ * 桌面端收到后仍以 Tauri updater 拉取的签名清单 latest.json 为唯一事实来源。
+ * 契约：GET /v1/updates/stream（SSE，Authorization: Bearer accessToken）；
+ * 事件名 update.available，data 为 DesktopUpdateRelease；服务端每 25s 发一条注释心跳。
+ */
+export const DESKTOP_UPDATE_EVENT = "update.available";
+export const DESKTOP_UPDATE_STREAM_PATH = "/v1/updates/stream";
+export const DESKTOP_UPDATE_LATEST_PATH = "/v1/updates/latest";
+export const DESKTOP_UPDATE_PUBLISH_PATH = "/v1/updates/publish";
+/** SSE 注释心跳周期；客户端连续两个周期收不到任何字节即可判定连接已死并重连 */
+export const DESKTOP_UPDATE_HEARTBEAT_MS = 25_000;
+/** 服务端在流开头下发的重连等待间隔（SSE retry 字段） */
+export const DESKTOP_UPDATE_RETRY_MS = 5_000;
+
+export const DesktopUpdateReleaseSchema = z.object({
+  version: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/, "版本号格式非法"),
+  /** 发布时间（毫秒时间戳）；与 version 一起构成事件 id：<version>:<publishedAt> */
+  publishedAt: z.number().int().nonnegative(),
+  /** 发布说明（可选，仅用于展示） */
+  notes: z.string().max(8000).optional(),
+  /** 签名清单地址（可选；默认即 tauri.conf.json 的 updater 端点） */
+  manifestUrl: z.string().url().max(2048).optional(),
+  /** 清单/安装包签名信息（可选，存在时仅作展示与核对线索） */
+  signature: z.string().max(2048).optional()
+});
+export type DesktopUpdateRelease = z.infer<typeof DesktopUpdateReleaseSchema>;
+
+/** 发布端提交的载荷：publishedAt 缺省由服务端补当前时间 */
+export const DesktopUpdatePublishInputSchema = DesktopUpdateReleaseSchema.extend({
+  publishedAt: z.number().int().nonnegative().optional()
+});
+export type DesktopUpdatePublishInput = z.infer<typeof DesktopUpdatePublishInputSchema>;

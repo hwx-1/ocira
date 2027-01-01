@@ -15,18 +15,14 @@ import {
   Brain,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   Cpu,
-  CircleUserRound,
   FolderPlus,
   LayoutGrid,
-  LogOut,
   MessageSquare,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  RefreshCw,
   Settings,
   ShieldAlert,
   UsersRound,
@@ -41,6 +37,7 @@ import type { ApprovalItem, ProjectInfo, TaskSummary } from "../lib/workspace-ty
 import { sortTasksByActivity } from "../lib/task-activity";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import type { SectionId } from "./settings/registry";
+import { useDesktopUpdate, type UpdateStatus } from "../lib/desktop-update";
 
 interface SidebarProps {
   navigationRef?: React.Ref<HTMLDivElement>;
@@ -83,13 +80,9 @@ interface SidebarProps {
   pendingGroups: number;
   chatActive: boolean;
   groupsActive: boolean;
-  settingsActive: boolean;
   connState: ConnectionState;
   accountName: string;
   nickname: string;
-  accountChip: string;
-  busy: boolean;
-  onLogout: () => void;
 }
 
 /** 导航项：图标 + 文案 + 可选角标；激活态用 active 底色，其余 hover 才亮 */
@@ -132,13 +125,33 @@ function NavButton({
   );
 }
 
+/** 侧栏更新入口的环形进度图标：空闲浅灰环，检查/下载中按进度画深灰弧，就绪或已是最新时整环点亮 */
+function UpdateRing({ status, progress }: { status: UpdateStatus; progress: number }) {
+  const radius = 9;
+  const circumference = 2 * Math.PI * radius;
+  const fraction = status === "downloading" ? Math.max(0.02, Math.min(1, progress / 100))
+    : status === "checking" || status === "available" ? 0.66
+    : status === "ready" || status === "uptodate" ? 1 : 0;
+  const spinning = status === "checking" || status === "available";
+  return (
+    <svg viewBox="0 0 24 24" width={20} height={20} aria-hidden="true" data-status={status}
+      className={`oc-update-ring${spinning ? " is-spinning" : ""}`}>
+      <circle cx="12" cy="12" r={radius} className="oc-update-ring-track" />
+      {fraction > 0 && (
+        <circle cx="12" cy="12" r={radius} className="oc-update-ring-arc" transform="rotate(-90 12 12)"
+          strokeDasharray={`${(circumference * fraction).toFixed(2)} ${circumference.toFixed(2)}`} />
+      )}
+    </svg>
+  );
+}
+
 /** Codex 式左侧栏：新建任务 / 对话 / 智能体团队 / 模型 / 插件 / 记忆 + 多项目分组任务线程 + 底部账户 */
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, unreadTaskIds, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
     onOpenChat, onOpenGroups, onNewGroup, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
-    onOpenSettings, onAddProject, onRequestRemoveProject, onOpenProjectArchive, chatActive, groupsActive, settingsActive,
-    connState, accountName, nickname, accountChip, busy, onLogout
+    onOpenSettings, onAddProject, onRequestRemoveProject, onOpenProjectArchive, chatActive, groupsActive,
+    connState, accountName, nickname
   } = props;
   // 订阅语言切换（导航文案走 i18n）
   const { lang } = useI18n();
@@ -154,13 +167,13 @@ export function Sidebar(props: SidebarProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectSaving, setProjectSaving] = useState(false);
-  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [showBots, setShowBots] = useState(Boolean(activeBotId));
   useEffect(() => { if (activeBotId) setShowBots(true); }, [activeBotId]);
   const [botMenuOpen, setBotMenuOpen] = useState(false);
   const [botSubmenuOpen, setBotSubmenuOpen] = useState(true);
-  const accountWrapRef = useRef<HTMLDivElement | null>(null);
   const botMenuRef = useRef<HTMLDivElement | null>(null);
+  // 账号栏的检查更新入口与更新卡片共用同一份状态：空闲→浅灰环，检查/下载→进度弧，就绪→重启提示
+  const update = useDesktopUpdate();
   const botMenuCardRef = useRef<HTMLDivElement | null>(null);
   const [botSubmenuSide, setBotSubmenuSide] = useState<"right" | "left">("right");
 
@@ -179,16 +192,12 @@ export function Sidebar(props: SidebarProps) {
   }, [botMenuOpen, botSubmenuOpen]);
 
   useEffect(() => {
-    if (!accountMenuOpen && !botMenuOpen) return;
+    if (!botMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (accountWrapRef.current && !accountWrapRef.current.contains(e.target as Node)) setAccountMenuOpen(false);
       if (botMenuRef.current && !botMenuRef.current.contains(e.target as Node)) setBotMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setAccountMenuOpen(false);
-        setBotMenuOpen(false);
-      }
+      if (e.key === "Escape") setBotMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -196,7 +205,7 @@ export function Sidebar(props: SidebarProps) {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [accountMenuOpen, botMenuOpen]);
+  }, [botMenuOpen]);
 
   const { groups, folderTasks, independent, unregistered } = useMemo(() => {
     // Registration controls project visibility, not whether a thread belongs to a folder.
@@ -299,6 +308,18 @@ export function Sidebar(props: SidebarProps) {
     return task ? renderStatus(task) : null;
   };
   const threadProps = { onSelect: selectThread, onArchiveTask, renderStatus, feedback, needsAttention, onNewThread };
+  const updateLabel = update.status === "checking" ? t("update.checking")
+    : update.status === "available" ? t("update.available", { version: update.version ?? "" })
+    : update.status === "downloading" ? `${t("update.downloading", { version: update.version ?? "" })} ${update.progress}%`
+    : update.status === "ready" ? (update.pendingApply ? t("update.pendingApply")
+      : `${t("update.ready", { version: update.version ?? "" })} · ${t("update.readyHint")}`)
+    : update.status === "uptodate" ? t("update.uptodate")
+    : update.status === "error" ? (update.error ?? t("update.error"))
+    : t("nav.checkUpdate");
+  const onUpdateClick = () => {
+    if (update.status === "ready") void update.applyPending(false);
+    else void update.checkNow(true);
+  };
 
   const destinations = (
     <nav className="oc-destinations" aria-label={t("nav.menu")} onClick={event => {
@@ -568,87 +589,34 @@ export function Sidebar(props: SidebarProps) {
       </div>
 
       <div className="oc-sidebar-footer">
-        <div className="flex items-center justify-between">
-        <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-fg-muted">
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${connState === "open" ? "bg-green" : "bg-red"}`} />
-          <span className="min-w-0 truncate">{connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline")}</span>
-        </div>
-        {/* 检查更新：外置按钮（不再藏在账户菜单里），点击直接检查并推出更新卡片 */}
-        <button
-          type="button"
-          className="oc-button oc-button--icon"
-          title={t("nav.checkUpdateHint")}
-          onClick={() => window.dispatchEvent(new CustomEvent("myagent:check-update"))}
-        >
-          <RefreshCw size={13} className="shrink-0" />
-          <span className="sr-only">{t("nav.checkUpdate")}</span>
-        </button>
-        </div>
-        <div className="oc-profile relative" ref={accountWrapRef}>
-          {accountMenuOpen && (
-            <div
-              role="menu"
-              className="absolute right-2 bottom-[calc(100%+6px)] left-2 z-[60] oc-popover p-1.5"
-            >
-              <button
-                type="button"
-                role="menuitem"
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  onOpenSettings("account");
-                }}
-              >
-                <CircleUserRound size={14} className="shrink-0 text-fg-muted" />
-                <span>{t("nav.profile")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] ${
-                  settingsActive ? "bg-active text-fg" : "text-fg hover:bg-hover"
-                }`}
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  onOpenSettings("general");
-                }}
-              >
-                <Settings size={14} className="shrink-0 text-fg-muted" />
-                <span>{t("nav.settings")}</span>
-              </button>
-              <div className="my-1" />
-              <button
-                type="button"
-                role="menuitem"
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-red hover:bg-red-bg disabled:opacity-50"
-                disabled={busy}
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  onLogout();
-                }}
-              >
-                <LogOut size={14} className="shrink-0" />
-                <span>{t("nav.logout")}</span>
-              </button>
-            </div>
-          )}
+        <div className="oc-profile">
           <button
             type="button"
-            className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-fg hover:bg-hover"
-            title="个人主页与设置"
-            onDoubleClick={() => onOpenSettings("account")}
-            onClick={() => setAccountMenuOpen((v) => !v)}
+            className="oc-profile-account"
+            title={t("nav.profile")}
+            onClick={() => onOpenSettings("account")}
           >
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-[11px] bg-active text-[11px] font-semibold text-fg-muted">
+            <span className="oc-profile-avatar" aria-hidden="true">
               {(nickname || accountName || "M").slice(0, 1).toUpperCase()}
             </span>
-            <span className="min-w-0 flex-1 truncate text-[13px]" title={nickname || accountName}>
+            <span className="oc-profile-name" title={nickname || accountName}>
               {nickname || accountName || "云端账户"}
-              <span className="block truncate text-[11px] text-fg-muted" title={accountChip}>{accountChip}</span>
             </span>
-
-            <ChevronUp size={13} className={`shrink-0 text-fg-muted ${accountMenuOpen ? "" : "rotate-180"}`} />
           </button>
+          {/* 图 2 的第二个图标在代码中没有对应功能（step_1 裁定），本轮不添加占位按钮 */}
+          <div className="oc-profile-actions">
+            <button
+              type="button"
+              className="oc-profile-action"
+              data-state={update.status}
+              aria-busy={update.status === "checking" || update.status === "downloading"}
+              aria-label={updateLabel}
+              title={updateLabel}
+              onClick={onUpdateClick}
+            >
+              <UpdateRing status={update.status} progress={update.progress} />
+            </button>
+          </div>
         </div>
       </div>
 

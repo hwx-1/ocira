@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { publishDesktopRelease } from "../publish-desktop-release.mjs";
+import { notifyUpdatePublished, publishDesktopRelease } from "../publish-desktop-release.mjs";
 
 const env = { GITHUB_REPOSITORY: "fixture/desktop", GITHUB_REF_TYPE: "tag", GH_TOKEN: "fixture" };
 const url = "https://api.github.com/repos/fixture/desktop/releases";
@@ -119,4 +119,41 @@ test("does not claim success on an incomplete or mismatched publication response
       Response.json(options.method === "PATCH" ? result : [draft(1, tag)])
     ), /unexpected release response/i);
   }
+});
+
+test("update push is opt-in, authenticated and carries the manifest locator", async () => {
+  let calls = 0;
+  const request = async (target, options) => {
+    calls++;
+    assert.equal(target, "https://relay.example.invalid/v1/updates/publish");
+    assert.equal(options.headers["x-update-push-token"], "push-fixture");
+    const body = JSON.parse(options.body);
+    assert.deepEqual(body, {
+      version: "0.2.70",
+      publishedAt: 1234,
+      manifestUrl: "https://github.com/fixture/desktop/releases/latest/download/latest.json"
+    });
+    return Response.json({ update: body, changed: true, delivered: 2 });
+  };
+  const pushed = await notifyUpdatePublished({
+    GITHUB_REPOSITORY: "fixture/desktop", GITHUB_REF_NAME: "v0.2.70",
+    UPDATE_PUSH_URL: "https://relay.example.invalid/", UPDATE_PUSH_TOKEN: "push-fixture"
+  }, request, () => 1234);
+  assert.match(pushed, /v0\.2\.70 changed=true delivered=2/);
+  assert.equal(calls, 1);
+
+  // 未配置推送地址/令牌时完全跳过，不发出任何请求
+  assert.equal(await notifyUpdatePublished({ GITHUB_REPOSITORY: "fixture/desktop", GITHUB_REF_NAME: "v0.2.70" },
+    async () => { calls++; throw new Error("should not be called"); }), null);
+  assert.equal(calls, 1);
+
+  // 非稳定标签与中继拒绝都必须让发布任务失败可见
+  await assert.rejects(notifyUpdatePublished({
+    GITHUB_REPOSITORY: "fixture/desktop", GITHUB_REF_NAME: "main",
+    UPDATE_PUSH_URL: "https://relay.example.invalid", UPDATE_PUSH_TOKEN: "push-fixture"
+  }, request), /stable desktop tag/i);
+  await assert.rejects(notifyUpdatePublished({
+    GITHUB_REPOSITORY: "fixture/desktop", GITHUB_REF_NAME: "v0.2.70",
+    UPDATE_PUSH_URL: "https://relay.example.invalid", UPDATE_PUSH_TOKEN: "push-fixture"
+  }, async () => new Response("denied", { status: 403 })), /403/);
 });

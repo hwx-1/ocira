@@ -40,6 +40,22 @@
   --amber-bg: #fff3db;
   --amber-border: #f4ddaf;
   --blue: var(--oc-brand-ink);
+  /* 输入区工具条与三合一操作键（发送 / 停止生成 / 录音识别）：尺寸与色值只在这里定义 */
+  --oc-composer-radius: 16px;
+  --oc-composer-pad: 12px 16px;
+  --oc-placeholder: #9ca3af;
+  --oc-tools-gap: 12px;
+  --oc-tool-btn: 32px;
+  --oc-action-size: 40px;
+  --oc-action-icon: 18px;
+  --oc-action-idle-bg: #111827;
+  --oc-action-idle-fg: #ffffff;
+  --oc-action-idle-dim: .4;
+  --oc-action-stop-bg: #9f2020;
+  --oc-action-stop-fg: #ffffff;
+  --oc-action-live-bg: #00c853;
+  --oc-action-live-fg: #ffffff;
+  --oc-action-live-ring: rgba(0, 200, 83, .18);
   /* 代码与 Markdown 语法高亮变量（浅色模式） */
   --syn-keyword: #1d4ed8;
   --syn-string: #15803d;
@@ -1843,6 +1859,11 @@ button {
   --amber-bg: #352812;
   --amber-border: #594020;
   --blue: #1d6bf5;
+  /* 三合一操作键（暗色）：空闲态反白，其余沿用同色系 */
+  --oc-action-idle-bg: #f3f4f6;
+  --oc-action-idle-fg: #111827;
+  --oc-action-stop-bg: #b3261e;
+  --oc-action-stop-fg: #ffffff;
   /* 代码与 Markdown 语法高亮变量（深色模式） */
   --syn-keyword: #93c5fd;
   --syn-string: #86efac;

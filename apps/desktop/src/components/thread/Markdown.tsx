@@ -293,7 +293,7 @@ function renderInline(text: string, keyBase = "i"): React.ReactNode[] {
       out.push(
         <code
           key={key}
-          className="rounded-[5px] border border-[var(--syn-inline-border)] bg-[var(--syn-inline-bg)] px-[5px] py-[0.5px] font-code text-[0.87em] text-[var(--syn-inline-fg)]"
+          className="rounded-[5px] border border-[var(--syn-inline-border)] bg-[var(--syn-inline-bg)] px-[5px] py-[0.5px] font-code text-[0.87em] text-[var(--syn-inline-fg)] [overflow-wrap:anywhere]"
         >
           {token.slice(1, -1)}
         </code>
@@ -624,6 +624,39 @@ const CALLOUT_STYLE: Record<string, { label: string; border: string; bg: string;
   CAUTION: { label: "警告", border: "border-red/60", bg: "bg-red-bg/70", text: "text-red", Icon: ShieldAlert }
 };
 
+const WIDE_CHAR_RE = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/;
+
+/** 估算行内 Markdown 的显示宽度（半宽字符计 1，全角计 2），只用于分配表格列宽。 */
+function visualWidth(text: string): number {
+  const plain = text.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`~]/g, "");
+  let width = 0;
+  for (const ch of plain) width += WIDE_CHAR_RE.test(ch) ? 2 : 1;
+  return width;
+}
+
+/**
+ * 表格列宽：短列按内容给足最小宽度，最宽的一列占满剩余空间。
+ * 容器比 minWidth 窄时由外层 overflow-x-auto 横向滚动，避免「结论」这类短列被压成一字一行。
+ */
+function tableLayout(header: string[], rows: string[][]): { columns: Array<number | null>; minWidth: number } {
+  const natural = header.map((h, j) => {
+    const widths = [visualWidth(h), ...rows.map((row) => visualWidth(row[j] ?? ""))];
+    const px = Math.max(...widths) * 6.4 + 28; // 12.5px 正文字号：半宽字符约 6.4px，另加左右内边距
+    return Math.round(Math.min(300, Math.max(84, px)));
+  });
+  // 多列表格（4 列以上且都偏长）不至于把最小宽度撑得过宽，必要时整体按比例压缩。
+  const total = natural.reduce((a, b) => a + b, 0);
+  if (total > 1200) {
+    const scale = 1200 / total;
+    for (let j = 0; j < natural.length; j++) natural[j] = Math.max(72, Math.round(natural[j] * scale));
+  }
+  const widest = natural.reduce((best, w, j) => (w > natural[best] ? j : best), 0);
+  return {
+    columns: natural.map((w, j) => (j === widest ? null : w)),
+    minWidth: natural.reduce((a, b) => a + b, 0)
+  };
+}
+
 function renderBlocks(
   blocks: Block[],
   keyBase: string,
@@ -686,14 +719,20 @@ function renderBlocks(
           </blockquote>
         );
       }
-      case "table":
+      case "table": {
+        const layout = tableLayout(block.header, block.rows);
         return (
           <div key={key} className="overflow-x-auto">
-            <table className="w-full border-collapse text-[12.5px]">
+            <table className="w-full table-fixed border-collapse text-[12.5px] leading-[1.6]" style={{ minWidth: layout.minWidth }}>
+              <colgroup>
+                {layout.columns.map((w, j) => (
+                  <col key={j} style={w === null ? undefined : { width: w }} />
+                ))}
+              </colgroup>
               <thead>
                 <tr>
                   {block.header.map((h, j) => (
-                    <th key={j} className="border-b border-line px-3 py-1.5 font-semibold text-fg" style={{ textAlign: block.align[j] ?? "left" }}>
+                    <th key={j} className="border-b border-line px-3 py-2 align-top font-semibold text-fg" style={{ textAlign: block.align[j] ?? "left", overflowWrap: "anywhere" }}>
                       {renderInline(h, `${key}_h${j}`)}
                     </th>
                   ))}
@@ -703,7 +742,7 @@ function renderBlocks(
                 {block.rows.map((row, r) => (
                   <tr key={r} className="border-b border-line/60 last:border-0">
                     {block.header.map((_, j) => (
-                      <td key={j} className="px-3 py-1.5 align-top text-fg" style={{ textAlign: block.align[j] ?? "left" }}>
+                      <td key={j} className="px-3 py-2 align-top text-fg" style={{ textAlign: block.align[j] ?? "left", overflowWrap: "anywhere" }}>
                         {renderInline(row[j] ?? "", `${key}_${r}_${j}`)}
                       </td>
                     ))}
@@ -713,6 +752,7 @@ function renderBlocks(
             </table>
           </div>
         );
+      }
       case "list": {
         const ListTag = block.ordered ? "ol" : "ul";
         const isTaskList = block.items.some((it) => it.checked !== undefined);

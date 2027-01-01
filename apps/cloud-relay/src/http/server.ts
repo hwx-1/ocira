@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { BILLING_ERRORS, CLOUD_ERRORS, CloudLogoutInputSchema, CloudOAuthExchangeInputSchema, CloudRefreshInputSchema } from "@myagent/protocol-sdk";
+import { DESKTOP_UPDATE_RETRY_MS, type DesktopUpdateRelease } from "@myagent/protocol-sdk";
 import { AiGateway } from "../ai/gateway.js";
 import { AccountService, CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
@@ -18,6 +19,7 @@ import { applyCors } from "./cors.js";
 import { HistoryService } from "../history/service.js";
 import { AttachmentService } from "../attachments/service.js";
 import { ProfileService, ProfileValidationError } from "../auth/profile-service.js";
+import { formatUpdateFrame, type UpdatePushService } from "../updates/service.js";
 
 /**
  * 账号 REST 层（node:http 轻量路由，零 Web 框架依赖）。
@@ -132,6 +134,24 @@ function requireAdmin(ctx: RequestContext) {
   }
 }
 
+/**
+ * 更新发布鉴权：优先 UPDATE_PUSH_TOKEN（请求头 x-update-push-token），
+ * 未配置该令牌时回退到管理端密钥（x-admin-key）；两者都未配置则发布接口整体关闭。
+ */
+function requireUpdatePublisher(ctx: RequestContext) {
+  const dedicated = relayConfig.updatePushToken;
+  const expected = dedicated || relayConfig.adminApiKey;
+  const provided = String(ctx.req.headers[dedicated ? "x-update-push-token" : "x-admin-key"] ?? "");
+  if (!expected || !provided) {
+    throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 401, "更新发布接口未启用或令牌缺失");
+  }
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 401, "更新发布令牌错误");
+  }
+}
+
 export function createHttpServer(
   accounts: AccountService,
   billing: BillingService,
@@ -146,6 +166,7 @@ export function createHttpServer(
     offlineCommands?: OfflineCommandService;
     cloudExecutor?: CloudFallbackExecutor;
     distributedQueue?: DistributedQueueService;
+    updates?: UpdatePushService;
   }
 ): { server: Server; remoteHub: RemoteHub } {
   const accountBots = (ctx: RequestContext) => {
@@ -756,6 +777,66 @@ export function createHttpServer(
       if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
       const host = await requireHost(ctx);
       sendJson(ctx.res, 200, { task: await extras.distributedQueue.release(host.hostId, ctx.params.id, ctx.body) });
+    }),
+
+    // ---------- 桌面端更新推送（SSE 订阅 + 发布广播） ----------
+    route("GET", "/v1/updates/latest", async (ctx) => {
+      await requireUser(ctx);
+      if (!extras?.updates) throw new CloudApiError(-32601, 501, "更新推送未启用");
+      sendJson(ctx.res, 200, { update: await extras.updates.latest() });
+    }),
+    // SSE 订阅：Authorization: Bearer accessToken；连接即先收到当前最新版本快照，
+    // 之后每次发布/元数据变化广播 update.available，每 25s 发一条注释心跳。
+    route("GET", "/v1/updates/stream", async (ctx) => {
+      await requireUser(ctx);
+      if (!extras?.updates) throw new CloudApiError(-32601, 501, "更新推送未启用");
+      const updates = extras.updates;
+      const { req, res } = ctx;
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no"
+      });
+      // 建议客户端断线后 5s 重连
+      res.write(`retry: ${DESKTOP_UPDATE_RETRY_MS}\n\n`);
+      let lastId: string | null = null;
+      let lastPublishedAt = -1;
+      const send = (release: DesktopUpdateRelease) => {
+        const id = `${release.version}:${release.publishedAt}`;
+        // 去重并防止快照晚到覆盖已广播的更新版本
+        if (id === lastId || release.publishedAt < lastPublishedAt) return;
+        lastId = id;
+        lastPublishedAt = release.publishedAt;
+        res.write(formatUpdateFrame(release));
+      };
+      // 先订阅再取快照，避免两者之间发生的发布被漏掉
+      const unsubscribe = updates.subscribe({ send, close: () => res.end() });
+      try {
+        const latest = await updates.latest();
+        if (latest) send(latest);
+      } catch {
+        // 首帧快照读取失败不致命：后续广播仍可用，客户端重连会再取一次
+      }
+      const heartbeat = setInterval(() => {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      }, relayConfig.updateHeartbeatMs);
+      heartbeat.unref?.();
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+      };
+      req.on("close", cleanup);
+      res.on("close", cleanup);
+    }),
+    route("POST", "/v1/updates/publish", async (ctx) => {
+      requireUpdatePublisher(ctx);
+      if (!extras?.updates) throw new CloudApiError(-32601, 501, "更新推送未启用");
+      const result = await extras.updates.publish(ctx.body);
+      sendJson(ctx.res, 200, { update: result.release, changed: result.changed, delivered: result.delivered });
     }),
 
     // ---------- 管理端（ADMIN_API_KEY） ----------

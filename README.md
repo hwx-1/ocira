@@ -149,7 +149,7 @@ pnpm --filter @myagent/desktop build:sidecar
 pnpm desktop:dev
 ```
 
-看到「本机引擎已连接」后按首次使用流程登录。修改引擎源码后，重新构建 Sidecar 并重启桌面端。只运行 Vite 不会启动原生宿主。
+看到侧栏底部出现账号栏后按首次使用流程登录。修改引擎源码后，重新构建 Sidecar 并重启桌面端。只运行 Vite 不会启动原生宿主。
 
 - **开发运行**：桌面宿主通过标准输入输出连接随应用启动的引擎，不依赖 `9527` 端口。不要再对同一数据目录启动一个独立引擎。
 - **生成安装包**：`pnpm desktop:build` 会重新编译 Sidecar 并构建 Tauri 安装包。默认还生成更新产物，需要更新签名私钥；只验证安装包时参考[无发布构建流程](./.github/workflows/verify-desktop.yml)。普通开发不需要发布私钥。

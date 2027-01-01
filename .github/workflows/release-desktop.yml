@@ -174,4 +174,6 @@ jobs:
       - name: Publish release without regressing Latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATE_PUSH_URL: ${{ vars.UPDATE_PUSH_URL }}
+          UPDATE_PUSH_TOKEN: ${{ secrets.UPDATE_PUSH_TOKEN }}
         run: node scripts/publish-desktop-release.mjs

@@ -598,6 +598,8 @@ export const RpcRequestSchema = z.object({
     "cloud.status",
     "cloud.history",
     "cloud.billing",
+    "update.watch",
+    "update.unwatch",
     "auth.status",
     "auth.setup",
     "auth.login",
@@ -1442,6 +1444,18 @@ export type DaemonEvent = (
       type: "terminal.exit";
       terminalId: string;
       exitCode: number;
+    }
+  | {
+      /** 云端发布了新的桌面端版本（引擎代理 SSE 订阅后转发；只是敲门，签名清单仍由 Tauri updater 核对） */
+      type: "cloud.update.available";
+      version: string;
+      publishedAt: number;
+    }
+  | {
+      /** 桌面端更新推送连接状态；重连成功时 reconnect=true，桌面端据此补一次拉取 */
+      type: "cloud.update.stream";
+      state: "connected" | "disconnected";
+      reconnect: boolean;
     }
   | RemoteRowsChangedEvent
   | RemoteStreamGapEvent
