@@ -4877,20 +4877,25 @@ export class DaemonControlHub {
                 quoteBlock: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : ""
               });
               const activeDispatches = dispatches.filter((d) => Boolean(d.taskId));
-              for (const d of activeDispatches) {
-                try {
-                  const published = publishBoardTaskForDispatch({
-                    groupId,
-                    botId: d.botId,
-                    botName: d.botName,
-                    taskId: d.taskId,
-                    publisher: "user",
-                    title: content.replace(/\s+/g, " ").trim().slice(0, 120),
-                    instruction: content
-                  });
-                  if (published?.created) this.emitBoardUpdated(published.task);
-                } catch (err) {
-                  console.warn(`[Daemon] 手动派活写任务板失败：${d.taskId}`, err);
+              // board 模式的 worker 靠 group.claimTask 认领任务板上已有的 open 条目。
+              // 这里若替它先落一条 claimed 行，claimTask 会命中「你已经认领了任务」而永远认领不到
+              // 真正的那条 open 任务，还会在任务板上多出一张自造卡片。
+              if (mode === "task") {
+                for (const d of activeDispatches) {
+                  try {
+                    const published = publishBoardTaskForDispatch({
+                      groupId,
+                      botId: d.botId,
+                      botName: d.botName,
+                      taskId: d.taskId,
+                      publisher: "user",
+                      title: content.replace(/\s+/g, " ").trim().slice(0, 120),
+                      instruction: content
+                    });
+                    if (published?.created) this.emitBoardUpdated(published.task);
+                  } catch (err) {
+                    console.warn(`[Daemon] 手动派活写任务板失败：${d.taskId}`, err);
+                  }
                 }
               }
               if (dispatches.length > 0) {

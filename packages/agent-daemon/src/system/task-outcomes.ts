@@ -54,8 +54,10 @@ function persistWorker(task: TaskRow, instructionId: number | null, status: Task
 export function boardFor(task: TaskRow) {
   if (!task.groupId || !task.botId) return;
   const row = db.findGroupBoardTaskByTaskId(task.id);
+  // 派活落板的条目会因决策门/审批被改成 pending_approval / approved / revising，
+  // 它仍绑定着这条 task，worker 结束时必须还能找到它并回写终态。
   if (row?.groupId === task.groupId && row.claimedByBotId === task.botId &&
-      (row.status === "claimed" || row.status === "submitted" || row.status === "running")) return row;
+      ["claimed", "submitted", "running", "pending_approval", "approved", "revising"].includes(row.status)) return row;
 }
 
 export function groupDelivery(board: ReturnType<typeof boardFor>, text?: string) {

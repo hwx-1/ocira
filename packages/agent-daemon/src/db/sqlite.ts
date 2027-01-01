@@ -3794,6 +3794,7 @@ export class DaemonDatabase {
         `UPDATE group_board_tasks SET status = ?, output = ?, error = ?, updated_at = ?, completed_at = ?
          WHERE id = ? AND (status IN ('claimed', 'submitted', 'running')
            OR (status = 'queued' AND (? <> 'completed' OR task_id IS NOT NULL))
+           OR (status IN ('pending_approval','revising','approved') AND task_id IS NOT NULL)
            OR (status IN ('open','waiting_dependency','pending_approval','revising','approved') AND ? = 'cancelled'))`
       )
       .run(status, output ?? null, error ?? null, now, now, id, status, status).changes;

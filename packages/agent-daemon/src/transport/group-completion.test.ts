@@ -145,6 +145,16 @@ it("marks a dispatched board row failed with the worker error", async () => {
   expect(item.updates).not.toContain("completed");
 });
 
+it("settles a dispatched board row paused by a decision gate", async () => {
+  const item = await dispatchedTask("gate_paused", "none");
+  expect(db.setGroupBoardTaskPendingApproval(item.dispatched.id, "等待决策门拍板：选哪个目录")?.status)
+    .toBe("pending_approval");
+  expect(db.reviewGroupBoardTask(item.dispatched.id, "approved", "选项 A")?.status).toBe("approved");
+  item.finish("completed");
+  expect(item.board()).toMatchObject({ status: "completed" });
+  expect(item.updates).toContain("completed");
+});
+
 function hubFor(taskId: string) {
   const updates: string[] = [];
   const hub = Object.assign(Object.create(DaemonControlHub.prototype), {
