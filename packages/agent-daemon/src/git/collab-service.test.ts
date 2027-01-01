@@ -173,3 +173,72 @@ it('retains all literal path versions across batches without including credentia
   write(cwd,'draft 99.txt','other');
   expect(service.plan(cwd,opts,user).planFingerprint).not.toBe(a.planFingerprint);
 },15000);
+
+it('resumes the all-branch command through separate local approvals, skips clean trees and pushes only main', async () => {
+  const { CollabTurns, parseCollabIntent } = await import('./collab-intent.js');
+  git('init', '--bare', bare);
+  git('remote', 'add', 'origin', bare);
+  git('worktree', 'add', '-b', 'clean', path.join(dir, 'clean'));
+  write(cwd, 'file', 'main');
+  write(wt, 'feature.ts', 'topic');
+  fs.mkdirSync(path.join(wt, 'node_modules'));
+  write(wt, 'node_modules/dependency', 'local only');
+  const actions: string[] = [];
+  const turns = new CollabTurns(new CollabService({
+    journal, scope: () => ({ registeredProjects: [dir], allowTmpdir: true }), gate, approval: () => approval,
+    requestApproval: (_, plan, targets, planFingerprint, actor) => {
+      actions.push(plan.action);
+      const identity = actor.nlq!.identity;
+      approval = {
+        status: 'pending', resolved_by: 'client:' + identity, resolved_at: 0,
+        task_id: 'git:' + plan.repo.repoId, action_type: 'git.' + plan.action,
+        payload: JSON.stringify({ planId: plan.planId, repoId: plan.repo.repoId, identity, action: plan.action,
+          targets, expiresAt: plan.expiresAt, planFingerprint })
+      };
+      return 'ticket-' + actions.length;
+    }
+  }));
+  let id = 0;
+  const send = (text: string, writable = true) => turns.handle({
+    cwd, owner: 'owner', conversation: 'conversation', messageId: String(++id), current: () => true, writable: () => writable
+  }, parseCollabIntent(text)!);
+  const resume = (text: string) => {
+    const cmd = text.match(/执行已审批计划 [\w-]+/)?.[0];
+    expect(cmd, text).toBeTruthy();
+    Object.assign(approval!, { status: 'approved', resolved_at: Date.now() });
+    return send(cmd!);
+  };
+  const command = '将所有分支的修改合并提交推送到远端含未跟踪';
+  expect(await send(command, false)).toContain('UNSUPPORTED_BY_SOURCE');
+  expect(await send('合并所有分支推送到远端')).toContain('未提交文件');
+  expect(actions).toEqual([]);
+  const commit = await send(command);
+  expect(commit).toContain('提交 2 个工作树');
+  expect(commit).not.toMatch(/node_modules|clean|secondConfirmToken|ticket-/);
+  expect(git('rev-list', '--count', 'HEAD')).toBe('1');
+  const merge = await resume(commit);
+  expect(merge).toContain('合并 topic 到 main');
+  expect(fs.existsSync(path.join(cwd, 'feature.ts'))).toBe(false);
+  const push = await resume(merge);
+  expect(push).toContain('推送 main 到 origin');
+  expect(gate.mock.calls.map(call => call[1])).toEqual(['build', 'test']);
+  expect(git('ls-remote', '--heads', 'origin')).toBe('');
+  expect(await resume(push)).toContain('"state": "done"');
+  expect(git('ls-remote', '--heads', 'origin')).toBe(git('rev-parse', 'HEAD') + '\trefs/heads/main');
+  expect(git('ls-tree', '-r', '--name-only', 'HEAD')).toBe('feature.ts\nfile');
+  expect(await send(command)).toContain('无需推送');
+  expect(actions).toEqual(['commit', 'merge', 'push']);
+}, 60_000);
+
+it('stops on a predicted conflict and names the file without creating an approval', async () => {
+  const { CollabTurns, parseCollabIntent } = await import('./collab-intent.js');
+  topic();
+  write(cwd, 'file', 'main');
+  git('commit', '-am', 'main');
+  const turns = new CollabTurns(service);
+  const result = await turns.handle({
+    cwd, owner: 'owner', conversation: 'conversation', messageId: '1', current: () => true, writable: () => true
+  }, parseCollabIntent('将所有分支的修改合并提交推送到远端')!);
+  expect(result).toMatch(/topic 合入 main 会冲突.*未推送.*file/);
+  expect(gate).not.toHaveBeenCalled();
+}, 30_000);

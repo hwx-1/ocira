@@ -89,3 +89,13 @@ it('uses desktop-only approval RPC, binds identity and snapshot, and deduplicate
     daemonDb.db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs();fs.rmSync(home,{recursive:true,force:true});
   }
 },60000);
+
+it.each(['将所有分支的修改合并提交推送到远端', '请把全部分支提交、合并并推送至远端。', '提交并合并所有分支再推送到 origin'])('plans the full instruction %s', text => {
+  expect(parseCollabIntent(text)).toEqual({ kind: 'integrate', commit: true, includeUntracked: false });
+});
+it('does not infer a commit, approval or push from incomplete or negated text', () => {
+  expect(parseCollabIntent('直接合并所有分支推送到远端')).toEqual({ kind: 'integrate', commit: false, includeUntracked: false });
+  for (const text of ['将所有分支合并提交，不推送', '确认将所有分支合并提交推送到远端', '将所有分支合并提交推送到远端可以吗', '将所有分支合并提交推送到其它仓库']) {
+    expect(parseCollabIntent(text)?.kind).not.toBe('integrate');
+  }
+});

@@ -82,6 +82,8 @@ export function writable(w: GitWorktreeView) {
   check(runGit(w.worktreePath,['symbolic-ref','HEAD'])===head(w.branch) && runGit(w.worktreePath,['rev-parse','HEAD'])===w.headSha,'PLAN_STALE');
 }
 export const sensitive = (name:string) => /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.git-credentials|id_(?:rsa|ed25519|ecdsa).*|(?:credentials?|secrets?|service-account)(?:\..*)?|.*\.(?:pem|key|p12|pfx|jks))(?:\/|$)/i.test(name);
+// Linked worktrees may expose dependency symlinks as untracked files.
+export const dependencyPath = (row: string) => row.startsWith('?? ') && /(?:^|\/)node_modules(?:\/|$)/.test(row.slice(3));
 export const status = (cwd:string) => raw(cwd,'status','--porcelain=v1','--no-renames','-z','-uall','--ignore-submodules=none').split('\0').filter(Boolean);
 export const indexDigest = (cwd:string) => sha256Hex(raw(cwd,'ls-files','--stage','-z'));
 export function snapshot(cwd:string,include:boolean) {
@@ -102,7 +104,7 @@ export function snapshot(cwd:string,include:boolean) {
   for(const row of rows) {
     const name=row.slice(3);
     check(!/^(?:DD|AU|UD|UA|DU|AA|UU)/.test(row),'CONFLICT_PRESENT');
-    if(sensitive(name)||!RepoRelativePathSchema.safeParse(name).success||name.includes('\ufffd')) {excluded.push(name);continue;}
+    if(dependencyPath(row)||sensitive(name)||!RepoRelativePathSchema.safeParse(name).success||name.includes('\ufffd')) {excluded.push(name);continue;}
     const group=row.startsWith('??')?'untracked':row[0]===' '?'modified':'staged';
     const selected=include||group!=='untracked';
     if(selected) {
