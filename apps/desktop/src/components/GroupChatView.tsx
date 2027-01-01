@@ -1,4 +1,5 @@
-import { loadGroupListCollapsed, saveGroupListCollapsed, loadLastGroupId, saveLastGroupId, resolveInitialGroupId } from "../lib/group-view-prefs";
+import { loadGroupSelection, saveGroupSelection, resolveInitialGroupId } from "../lib/group-selection-memory";
+import { loadGroupListCollapsed, saveGroupListCollapsed } from "../lib/group-view-prefs";
 import { useConfirmAction } from "./ConfirmAction";
 import { useGroupModelName } from "./group/GroupModelNames";
 import "../styles/group-chat.css";
@@ -75,6 +76,7 @@ import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useGroupScroll } from "../hooks/useGroupScroll";
 import { useElementWidth } from "../hooks/useElementWidth";
+import { layoutGroupMessages, messageTimeLabel } from "../lib/group-message-layout";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { GroupDiscussionDetail } from "./group/GroupDiscussionDetail";
@@ -838,9 +840,9 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
 
   useEffect(() => {
     if (request || !collab.groups.length) return;
-    const ids = collab.groups.map(group => group.id);
-    if (activeId && ids.includes(activeId)) saveLastGroupId(activeId, accountKey);
-    else setActiveId(resolveInitialGroupId(ids, loadLastGroupId(accountKey)));
+    const group = collab.groups.find(g => g.id === activeId);
+    if (group) saveGroupSelection({ accountId: accountKey, groupId: group.id, workspace: group.projectPath });
+    else setActiveId(resolveInitialGroupId(collab.groups, loadGroupSelection(accountKey)) ?? collab.groups[0].id);
   }, [collab.groups, activeId, request, accountKey]);
 
   useEffect(() => {
@@ -1341,7 +1343,10 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
   const actions = useRef(messageActions);
   React.useLayoutEffect(() => { actions.current = messageActions; });
 
-  const renderMessage = (m: GroupMessageView) => {
+  const messageLayouts = useMemo(() => layoutGroupMessages(
+    visibleMessages.filter((item): item is GroupMessageView => !("streamId" in item))
+  ), [visibleMessages]);
+  const renderMessage = (m: GroupMessageView, afterStream: boolean) => {
     const bot = m.botId ? botOf.get(m.botId) : undefined;
 
     if (m.kind === "collab") {
@@ -1389,7 +1394,7 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
     }
 
     if (m.kind === "text" && (m.sender === "user" || m.sender === "bot")) {
-      return <GroupTextMessage key={m.id} message={m} bots={botOf} projectPath={active?.projectPath}
+      return <GroupTextMessage key={m.id} continued={!afterStream && !messageLayouts.get(m.id)?.groupStart} message={m} bots={botOf} projectPath={active?.projectPath}
         replying={discussion.replyingTo.has(m.id)} thread={discussion.threads.get(m.id)} store={collab.streams} actions={actions} />;
     }
 
@@ -2158,7 +2163,7 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
                       </p>
                     </div>
                   )}
-                  {visibleMessages.map((item) => "streamId" in item ? (
+                  {visibleMessages.map((item, index) => "streamId" in item ? (
                       <GroupStreamingMessageCard
                         key={item.streamId}
                         groupId={resolvedThreadId ?? active.id} store={collab.streams}
@@ -2166,7 +2171,14 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
                         bot={botOf.get(item.botId)}
                         onInspectBot={() => inspectBot(item.botId, { focus: { streamId: item.streamId, replyToId: item.replyToId } })}
                       />
-                    ) : renderMessage(item))}
+                    ) : (
+                    <React.Fragment key={item.id}>
+                      {messageLayouts.get(item.id)?.showTimeDivider && (
+                        <div role="separator" className="text-center text-[11px] text-fg-faint">{messageTimeLabel(item.createdAt)}</div>
+                      )}
+                      {renderMessage(item, index > 0 && "streamId" in visibleMessages[index - 1])}
+                    </React.Fragment>
+                  ))}
                   {runningBots.length > 0 && streamingList.length === 0 && !hasActiveBatch && (
                     <div className="flex w-full flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
                       <Loader2 size={12} className="shrink-0 animate-spin text-green" />

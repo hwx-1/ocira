@@ -46,9 +46,10 @@ export interface MessageActions {
 }
 
 export const GroupTextMessage = React.memo(function GroupTextMessage({
-  message: m, thread, replying, bots: botOf, projectPath, store, actions
+  message: m, thread, replying, bots: botOf, projectPath, store, actions, continued
 }: {
   message: GroupMessageView;
+  continued?: boolean;
   thread?: GroupDiscussionThread;
   replying: boolean;
   bots: Map<string, BotInfo>;
@@ -171,7 +172,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
       <div className="gc-bot-message group flex w-full items-start gap-3">
         <button
           type="button"
-          className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
+          className={continued ? "invisible shrink-0" : "mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"}
           title="查看本轮群聊讨论"
           onClick={openThisBot}
         >
@@ -181,7 +182,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
           <div className="mb-1.5 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="text-xs font-semibold text-fg hover:text-accent hover:underline"
+              className={continued ? "sr-only focus:not-sr-only" : "text-xs font-semibold text-fg hover:text-accent hover:underline"}
               title="查看本轮群聊讨论"
               onClick={openThisBot}
             >
