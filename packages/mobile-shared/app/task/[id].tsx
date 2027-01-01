@@ -539,8 +539,6 @@ export default function TaskDetailScreen() {
                 </View>
               ) : null}
             </View>
-
-            <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
           </View>
 
           {hasMore ? (
@@ -687,17 +685,19 @@ export default function TaskDetailScreen() {
           onStopVoice={voice.stop}
           onCancelVoice={voice.cancel}
           topSlot={
-            images.length > 0 ? (
-              <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
-            ) : undefined
+            <View style={styles.composerOptions}>
+              {images.length > 0 ? (
+                <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
+              ) : null}
+              <TaskModelPicker compact models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
+            </View>
           }
         />
       </KeyboardAvoidingView>
 
-      <Sheet art="files" visible={attachOpen} onClose={() => setAttachOpen(false)} title="添加附件与选项">
+      <Sheet art="files" visible={attachOpen} onClose={() => setAttachOpen(false)} title="添加附件">
         <ScrollView contentContainerStyle={styles.sheetContent}>
           <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
-          <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
         </ScrollView>
       </Sheet>
 
@@ -890,7 +890,8 @@ export default function TaskDetailScreen() {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   content: { paddingHorizontal: spacing.l, paddingTop: spacing.xs, paddingBottom: spacing.xl, gap: spacing.m },
-  metaHeader: { borderRadius: radius.l, paddingHorizontal: spacing.m, paddingTop: spacing.m, borderWidth: 1, gap: 2 },
+  metaHeader: { borderRadius: radius.l, paddingHorizontal: spacing.m, paddingVertical: spacing.m, borderWidth: 1, gap: 2 },
+  composerOptions: { gap: spacing.s },
   metaBar: { flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "nowrap" },
   metaStatus: { ...typeScale.callout, fontWeight: "600", flexShrink: 1 },
   branchChip: {
