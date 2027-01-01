@@ -199,15 +199,15 @@ export class TaskPreparation {
       controller.signal.throwIfAborted();
       const current = daemonDb.getTask(taskId);
       const board = current && boardFor(current);
-      // The desktop can address a group member directly without creating a
-      // board or a path contract. Use the same edit intent as the executor.
+      // A direct assignment now also has a board row for display. Only a worker
+      // launched to claim a board task should skip the direct edit preflight.
       // Only an active local owner can be asked to resolve a prerequisite.
       const localGroup = Boolean(current?.groupId && entry.localWorkspace &&
         execution?.desktopOwner === namedAgentOwner() && !turnAnalysis?.constraints.noWrite &&
         this.tasks.approvals.isTrustedLocalWorkspaceAttempt(current, controller.signal) &&
         daemonDb.groupAttemptCurrent(taskId, attemptId));
       const stepKind = board?.planKind ?? execution?.groupStepKind;
-      const directEdit = localGroup && !stepKind && !board && !execution?.groupBoardMode &&
+      const directEdit = localGroup && !stepKind && !this.host.isGroupBoardTask(taskId) &&
         (execution?.turnIntent === "edit" || execution?.turnIntent === "resume_edit");
       entry.fileBaseline = captureFiles(cwd, board?.deliveryContract ?? execution?.deliveryContract,
         stepKind === "edit" || directEdit,

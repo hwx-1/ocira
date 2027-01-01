@@ -547,11 +547,13 @@ it("auto-switches between discussion and immediate execution and supersedes stal
   settings.update({ execution: { groupChatAutoDispatch: true } });
 
   // Free the directly dispatched dev before reusing it in the coordinated phase.
-  db.updateTaskStatus(promoted.dispatches[0]!.taskId, "completed");
+  const direct = db.findGroupBoardTaskByTaskId(promoted.dispatches[0]!.taskId)!;
+  expect(direct).toMatchObject({ status: "claimed", claimedByBotId: "dev" });
+  finish(direct.id, "直接派发的任务已完成");
   // Coordinator group with a stale paused plan (has failed + waiting steps): "@all 开始进行实现" auto-resumes it without repeating completed work.
   db.db.prepare("UPDATE groups SET coordinator_id = 'lead' WHERE id = ?").run("auto-mode-switch");
   await send("@all 开始干活", "plan-1");
-  const firstStep = tasks()[0]!;
+  const firstStep = tasks().find(row => row.planSourceId === db.currentGroupPlan("auto-mode-switch")?.sourceId)!;
   expect(firstStep.status).toBe("claimed");
   db.updateTaskStatus(firstStep.taskId!, "failed");
   expect(db.finishGroupBoardTask(firstStep.id, "failed", null, "失败")?.status).toBe("failed");

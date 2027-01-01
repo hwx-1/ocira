@@ -483,7 +483,7 @@ it("parks a denied local handoff before setup and rechecks its exact grant and o
   expect(db.getGroupRequest(proposal.mailId)?.state).toBe("finished");
 });
 
-it("checks workspace access on a direct group edit even with no board or named outputs", async () => {
+it("checks workspace access on a direct group edit even with a tracking row and no named outputs", async () => {
   const groupId = "direct-edit-access";
   const target = "src/confirm-button.css";
   settings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "never", allowedWritePaths: [] } });
