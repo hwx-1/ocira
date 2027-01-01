@@ -150,14 +150,14 @@ pnpm service status | start | stop | restart | uninstall
 - 服务化与续传冒烟 12/12：单实例退出 ✅ / ping 携带沙箱档位 ✅ / 失败任务终态 ✅ / 事件带 seq ✅ / 重连补拉一致 ✅ / 无重复回放 ✅ / 中风险超时拒绝 ✅ / 高风险挂起可见可放行 ✅
 - launchd 实机往返：install → state running → uninstall ✅
 - fs 逃逸回归 3/3：软链文件 / 软链目录 / 路径穿越均拦截 ✅
-- 环境修复：node-pty prebuild `spawn-helper` 丢失执行位已 `chmod +x`（pnpm 解包问题，重装依赖后如复现同样处理）。
+- macOS 安装守护进程依赖时，[安装脚本](../packages/agent-daemon/scripts/prepare-pty.mjs) 会核对 node-pty 的 `spawn-helper`。缺少执行位时创建独立副本，仅为文件所有者增加执行权限。
 
 ## 四、第二批落地（2026-12-07）：长命令后台化 / 防休眠 / 通知 / Windows 服务化
 
 ### 1. 后台长命令 Job 系统（`sandbox/background-jobs.ts`）
 - `pty.execCommand` 新增参数：
   - `background: true`：detached 独立进程组启动，立即返回 `{ jobId, pid }`，不受前台超时限制；stdout/stderr 落盘 `~/.myagent/logs/jobs/<jobId>.log`
-  - `timeoutSec`：前台命令超时可调，默认 60s，上限 600s
+  - 前台命令的 `timeoutSec` 默认 180 秒，上限 600 秒。后台作业由宿主按作业编号、所属任务和实际命令核对。节点等待预算由 `TASK_JOB_WAIT_MS` 控制，默认 600 秒，可取消。
 - 新增系统工具（已加入 `SystemToolName`，内置构建验证专家已授权）：
   - `job.status`：查单个 job（含日志尾部）或列出任务全部 job
   - `job.output`：按字节 offset 增量拉取日志（用返回的 `nextOffset` 续读）

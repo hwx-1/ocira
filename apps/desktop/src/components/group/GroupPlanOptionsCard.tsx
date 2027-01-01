@@ -13,6 +13,7 @@ export interface GroupPlanOptionsCardProps {
   authorName: string;
   members: GroupDispatchCandidate[];
   selectedTargets: string[];
+  isolation?: "local" | "worktree";
   busy?: boolean;
   disabled?: boolean;
   onDispatchOption: (option: GroupPlanOption, targetBotIds: string[], note: string) => void;
@@ -24,13 +25,14 @@ export interface GroupPlanOptionsCardProps {
 /**
  * 群聊方案选择卡片（A / B / C / D）：
  * 当 Bot 讨论输出具体备选方案后，自动浮在输入区上方，风格与 DecisionCard 一致。
- * 点选 A/B/C/D 后可一键直接派活开工（支持多人并行 worktree），或仅回复选择继续讨论。
+ * 点选 A/B/C/D 后可一键直接派活开工（跟随群执行位置：直连同一分支或并行 worktree），或仅回复选择继续讨论。
  */
 export function GroupPlanOptionsCard({
   pending,
   authorName,
   members,
   selectedTargets,
+  isolation = "local",
   busy,
   disabled,
   onDispatchOption,
@@ -164,7 +166,7 @@ export function GroupPlanOptionsCard({
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           <span className="min-w-0 flex-1 truncate pl-1 text-[11px] text-fg-muted">
             {targetNames.length > 0
-              ? `派给：${targetNames.join("、")}${targetNames.length > 1 ? "（并行独立工作树）" : ""}`
+              ? `派给：${targetNames.join("、")}${targetNames.length > 1 ? (isolation === "worktree" ? "（并行独立工作树）" : "（并行直连当前分支）") : ""}`
               : "将派给默认成员执行"}
           </span>
           <button

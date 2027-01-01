@@ -2,7 +2,7 @@ import { EngineSettingsSchema } from "@myagent/protocol-sdk";
 import { expect, it } from "vitest";
 import { reviewLocalApproval } from "./approval-reviewer.js";
 
-const settings = EngineSettingsSchema.parse({ approval: { reviewer: "codex-guardian" } });
+const settings = EngineSettingsSchema.parse({ approval: { reviewer: "codex-guardian", policy: "by-risk" } });
 const request = { actionType: "fs.writeFile", trustedDesktop: true, requiresHuman: false, externalOutput: false,
   target: "docs/releases/notes.md", newTextBytes: 1024 };
 it("opts in only for a small new project text file under docs", () => {
@@ -43,7 +43,7 @@ it("does not overwrite a file created after the review decision", async () => {
 });
 
 it("requires a network-disabled, isolated, literal inspection request for terminal review", () => {
-  const config = EngineSettingsSchema.parse({ sandbox: { allowNetwork: false }, approval: { reviewer: "codex-guardian" } });
+  const config = EngineSettingsSchema.parse({ sandbox: { allowNetwork: false }, approval: { reviewer: "codex-guardian", policy: "by-risk" } });
   const command = { ...request, actionType: "pty.execCommand", confinedTerminal: true, command: "/usr/bin/wc -l -- src/main.ts" };
   expect(reviewLocalApproval(config, command)).toBe(true);
   for (const patch of [

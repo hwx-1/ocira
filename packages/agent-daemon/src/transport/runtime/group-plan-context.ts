@@ -1,6 +1,9 @@
 import type { GroupMessageMeta, GroupPlanContinuation, GroupSendResult } from "@myagent/protocol-sdk";
 import { daemonDb as db, type GroupBoardTaskRow, type BotRow } from "../../db/sqlite.js";
 import { continuation, type GroupPlan } from "../../group-plan/state.js";
+import { consecutiveFailures } from "../../group-plan/review.js";
+import { readOnlyAssignment } from "../../group-plan/step-scope.js";
+import { issueCode } from "../../system/task-reliability.js";
 import type { DaemonRuntime } from "./daemon-runtime.js";
 import type { GroupDiscussion } from "./group-discussion.js";
 import type { groupRoute } from "../../system/group-plan.js";
@@ -23,18 +26,17 @@ export function items(plan: GroupPlan) {
 }
 export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
   return rows.map(row => {
-    const receipt = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
+    const proof = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
+    const receipt = proof && { ...proof, snapshotJson: undefined };
     const history = row.failureHistory ?? [];
-    const currentCause = receipt?.diagnostic?.cause;
-    const repeatedFailure = row.status === "failed" && (
-      Boolean(currentCause && history.some(item => item.cause === currentCause)) ||
-      (!currentCause && history.length > 0 && history.at(-1)?.error === row.error)
-    );
-    const attemptCount = history.length + (row.taskId ? 1 : 0);
+    const repeatedFailure = row.status === "failed" &&
+      consecutiveFailures(history, receipt?.diagnostic, row.error) > 1;
+    const attemptCount = (history.at(-1)?.attempt ?? history.length) + (row.taskId ? 1 : 0);
     return {
       id: row.id, kind: row.planKind, title: row.title, bot: members.find(b => b.id === row.assigneeBotId)?.name,
       instruction: row.instruction.slice(0, 1200), status: row.status, taskId: row.taskId, dependencies: row.dependencyIds,
-      receipt,
+      receipt: receipt?.diagnostic?.git ? { ...receipt, diagnostic: { ...receipt.diagnostic,
+        git: { ...receipt.diagnostic.git, worktreePath: undefined } } } : receipt,
       ...(history.length > 0 && {
         attemptCount,
         repeatedFailure,
@@ -70,6 +72,24 @@ const nextLabel: Record<GroupPlanContinuation, string> = {
   verify: "验收未通过，待复测", repair: "验收未通过，待修复和复测", plan: "验收未通过，待重新分工", decide: "等待你的决定"
 };
 
+/** Only fixed labels leave the executor. Never echo raw errors, commands or worker notes to the group. */
+function incompleteReason(row: GroupBoardTaskRow) {
+  const proof = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
+  if (proof?.status === "interrupted" || /已中断|执行中断/u.test(row.error ?? "")) return "引擎中断，原工作区已保留";
+  if (row.planKind === "edit" && !row.deliveryContract?.outputs.length && /新提交|文件变更/u.test(row.error ?? "")) {
+    const correction = readOnlyAssignment(row.title, row.instruction);
+    if (correction?.recovery === "environment") return "环境核验被当成了代码修改，未取得提交。继续时将按环境任务核验";
+    if (correction) return "只读任务被当成了代码修改。继续时将按原要求核验，无需创建提交";
+  }
+  if (proof?.diagnostic?.cause === "governor_stopped") return "多次探索后仍未产生可交付的文件变更";
+  return ({
+    permission: "需要核对权限或审批", delivery: "没有取得所需文件或提交", verification: "验证缺少可核对的执行证据",
+    environment: "运行环境未就绪", connection: "连接服务失败", check: "实际检查未通过", authorization: "服务拒绝认证或访问",
+    background: "后台检查结果尚未确认", context: "模型上下文容量不足", model: "未取得可用的模型响应",
+    other: "没有足够的执行记录确认原因", restart: "执行已中断"
+  })[issueCode(row.error ?? proof?.summary ?? "")];
+}
+
 /** A short progress query needs one answer from the board, with no model or new dispatch. */
 export function progressSummary(plan: GroupPlan | undefined, rows: GroupBoardTaskRow[], members: BotRow[]): {
   content: string; progress?: GroupMessageMeta["planProgress"];
@@ -90,5 +110,21 @@ export function progressSummary(plan: GroupPlan | undefined, rows: GroupBoardTas
     const status = step.status === "failed" ? "失败" : step.status === "pending_approval" ? "待审批" : "执行中";
     return step.botName + "「" + step.title + "」" + status;
   });
-  return { content: [summary, ...details].join(" · "), progress: { summary, steps } };
+  const failed = rows.filter(row => row.status === "failed");
+  const blocked = new Set(failed.map(row => row.id));
+  for (let pass = 0; pass < rows.length; pass++) {
+    const before = blocked.size;
+    for (const row of rows) if (row.status === "waiting_dependency" && row.dependencyIds?.some(id => blocked.has(id))) blocked.add(row.id);
+    if (before === blocked.size) break;
+  }
+  const held = blocked.size - failed.length;
+  const detail = [
+    ...failed.slice(0, 3).map(row => "「" + row.title + "」" + incompleteReason(row) + "。"),
+    held ? held + " 项后续任务依赖上述步骤。" : "",
+    plan?.pauseReason === "manual" ? "计划已手动暂停。" :
+      plan?.pauseReason === "restart" ? "重启后尚未核对原执行授权。" : "",
+    next === "resume" || next === "retry" ? "核对后可在本机发送「继续」，已交付的步骤不会重做。" : ""
+  ].filter(Boolean).join("\n");
+  return { content: [[summary, ...details].join(" · "), failed.length ? detail : ""].filter(Boolean).join("\n"),
+    progress: { summary, steps, ...(detail && { detail }) } };
 }

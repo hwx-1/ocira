@@ -50,8 +50,8 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, members, c
         if (e.target === e.currentTarget && !saving) onClose();
       }}
     >
-      <div className="flex w-full max-w-[600px] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-xl">
-        <header className="flex items-center gap-2 border-b border-line/70 px-4 py-3">
+      <div className="oc-dialog-surface flex w-full max-w-[600px] flex-col overflow-hidden">
+        <header className="flex items-center gap-2 px-5 pt-4 pb-2">
           <BookText size={15} className="shrink-0 text-fg-muted" />
           <div className="min-w-0 flex-1">
             <h2 className="m-0 truncate text-[13.5px] font-semibold text-fg">群总控与共享规范</h2>
@@ -101,7 +101,7 @@ export function GroupSoulDialog({ groupId, groupName, initialContent, members, c
           {error && <p className="m-0 rounded-lg bg-red-bg px-2.5 py-1.5 text-[11.5px] text-red">{error}</p>}
         </div>
 
-        <footer className="flex items-center justify-end gap-2 border-t border-line/70 px-4 py-3">
+        <footer className="flex items-center justify-end gap-2 px-5 pt-2 pb-4">
           <button
             type="button"
             className="oc-button oc-button--compact oc-button--subtle px-3 py-1.5 text-[12px]"

@@ -336,6 +336,23 @@ describe("自动路由与依赖调度", () => {
     expect(String(state.stream.mock.calls[0][0].messages[0].content)).toContain("【最终答复】");
   });
 
+  it("验收前缀和负向限制不会把纯文本单步问题变成一次结构化规划", async () => {
+    const prompt = "项目验收 P095。这是纯文本算术题，只用一行中文告诉我 31 加 16 的结果，最后写 P095 完。不要查看或修改文件，不要运行命令或工具。";
+    state.turn.mockReturnValue({ rawPrompt: prompt, autoWorkflow: true });
+    const broadcast = vi.fn();
+    const engine = new MultiExpertDagOrchestrator({ broadcast, getAllSystemTools: noop });
+    state.stream.mockImplementation(() => answer("结果是 47，P095 完。"));
+    await engine.executeTask("text", prompt, "/tmp");
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({
+      type: "task.final_answer", status: "completed", finalAnswer: "结果是 47，P095 完。"
+    }));
+    expect(state.planStructured).not.toHaveBeenCalled();
+    expect(state.stream).toHaveBeenCalledTimes(1);
+    expect(Object.keys(state.stream.mock.calls[0][0].tools ?? {})).toEqual([]);
+    expect(JSON.stringify(state.stream.mock.calls[0][0].messages)).not.toContain("ocira:next");
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ type: "dag.plan_created", source: "direct" }));
+  });
+
   it("简单请求也不能跳过计划审批、工具门和不可信事件规划", async () => {
     const reviewPlan = vi.fn(async () => ({ approved: false, feedback: "范围待确认" }));
     const prepareExecution = vi.fn();

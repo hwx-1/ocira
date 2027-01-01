@@ -1,7 +1,7 @@
 import { isGroupSteering } from "@myagent/protocol-sdk";
 import { daemonDb as db } from "../../db/sqlite.js";
 import { decideContinuation } from "../../group-plan/continuation.js";
-import { revisionWork } from "../../group-plan/review.js";
+import { revisionAssignments } from "./group-review-assignments.js";
 import { isLiveStep, isPendingStep } from "../../group-plan/schedule.js";
 import { isTerminal, StaleGroupPlan } from "../../group-plan/state.js";
 import { directedPlan, GroupAssignmentError } from "../../system/group-plan.js";
@@ -76,7 +76,7 @@ export class GroupCoordinator {
     this.runner.control(groupId, action, threadId);
   }
 
-  recover(groupId: string) { this.runner.recover(groupId); }
+  recover(groupId: string, localDesktop = false) { this.runner.recover(groupId, localDesktop); }
   pump(groupId: string, threadId?: string) { return this.runner.pump(groupId, threadId); }
 
   async handle(turn: Turn, route: Route) {
@@ -126,15 +126,9 @@ export class GroupCoordinator {
               return;
             }
             revision = { plan, guidance: decision.guidance, verifyOnly: decision.verifyOnly };
-            const work = revisionWork(plan, rows, decision.verifyOnly);
-            const missing = work.filter(step => !route.candidateIds.includes(step.botId));
-            if (missing.length) {
-              const names = [...new Set(missing.map(step => members.find(b => b.id === step.botId)?.name ?? step.title))];
-              post(this.services, groupId, threadId, "缺少原负责人「" + names.join("、") + "」，请核对群成员和派发范围。");
-              return;
-            }
+            const { work, notice } = revisionAssignments(plan, rows, members, route.candidateIds, decision.verifyOnly);
             if (work.length) {
-              this.runner.publish(grant, groupId, lead, work, revision);
+              this.runner.publish(grant, groupId, lead, work, { ...revision, notice });
               return;
             }
             // A structured repair has fixed owners. A missing reference or restricted
@@ -176,7 +170,7 @@ export class GroupCoordinator {
           const targetIds = turn.targets.map(bot => bot.id);
           if (canSteer && isGroupSteering(route.command)) {
             const steered = this.services.dispatch.steerRunningGroupTasks({
-              groupId, threadId, content: userContent, botIds: targetIds, desktopOwner: localOwner
+              groupId, threadId, content: userContent, botIds: targetIds, addressedTo: turn.targets, desktopOwner: localOwner
             });
             const targetPending = items(state).filter(r => isPendingStep(r) && r.assigneeBotId && targetIds.includes(r.assigneeBotId));
             const pendingBotIds = [...new Set(targetPending.map(r => r.assigneeBotId!))];

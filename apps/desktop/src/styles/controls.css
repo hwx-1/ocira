@@ -1,4 +1,4 @@
-.settings-fold { font-size: 13px; color: var(--settings-muted, var(--text-secondary)); }
+.settings-fold { font-size: var(--fs-base); color: var(--settings-muted, var(--text-secondary)); }
 .settings-fold > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; color: var(--settings-body, var(--text-primary)); font-weight: 500; min-height: 36px; }
 details > summary { list-style: none; }
 details > summary::-webkit-details-marker { display: none; }
@@ -35,7 +35,7 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
 
 .oc-choice, .oc-choice-item {
   display: inline-flex; align-items: center; justify-content: space-between; text-align: left;
-  max-width: 100%; gap: 10px; font-size: 13px; line-height: 1.5; color: var(--text-primary);
+  max-width: 100%; gap: 10px; font-size: var(--fs-base); line-height: 1.5; color: var(--text-primary);
   border: 0; border-radius: 9px; padding: 6px 10px; min-height: 32px;
 }
 .oc-choice > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -51,9 +51,9 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
   overflow-y: auto; overscroll-behavior: contain;
 }
 .oc-choice-menu {
-  min-width: min(100%, max(180px, var(--radix-dropdown-menu-trigger-width)));
-  width: max-content; max-width: min(420px, var(--radix-dropdown-menu-content-available-width));
-  max-height: min(344px, var(--radix-dropdown-menu-content-available-height)); outline: none;
+  min-width: min(100%, max(180px, calc(var(--radix-dropdown-menu-trigger-width) / var(--ui-zoom, 1))));
+  width: max-content; max-width: min(420px, calc(var(--radix-dropdown-menu-content-available-width) / var(--ui-zoom, 1)));
+  max-height: min(344px, calc(var(--radix-dropdown-menu-content-available-height) / var(--ui-zoom, 1))); outline: none;
 }
 .oc-choice-item {
   display: flex; gap: 16px; border-radius: 8px; cursor: pointer; outline: 0; user-select: none;
@@ -93,13 +93,13 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
 .oc-color-trigger > span, .oc-color-swatch > span { width: 22px; height: 22px; border-radius: 7px; box-shadow: inset 0 0 0 1px #73768030; }
 .oc-color-swatch[aria-pressed=true] > span { outline: 1.5px solid var(--text-primary); outline-offset: 2px; }
 .oc-color-popover {
-  padding: 16px 21px 20px; width: min(316px, var(--radix-popover-content-available-width));
-  max-height: var(--radix-popover-content-available-height); border-radius: 17px;
+  padding: 16px 21px 20px; width: min(316px, calc(var(--radix-popover-content-available-width) / var(--ui-zoom, 1)));
+  max-height: calc(var(--radix-popover-content-available-height) / var(--ui-zoom, 1)); border-radius: 17px;
   transform-origin: var(--radix-popover-content-transform-origin);
 }
 .oc-color-swatches { margin: 12px -4px; display: flex; flex-wrap: wrap; justify-content: space-between; }
 .oc-color-swatch { width: 30px; }
-.oc-color-channel { display: grid; grid-template-columns: 20px 1fr 36px; align-items: center; gap: 10px; font-size: 13px; min-height: 38px; color: var(--text-secondary); }
+.oc-color-channel { display: grid; grid-template-columns: 20px 1fr 36px; align-items: center; gap: 10px; font-size: var(--fs-base); min-height: 38px; color: var(--text-secondary); }
 .oc-color-channel .oc-slider { width: 100%; }
 .oc-color-channel output { font-variant-numeric: tabular-nums; text-align: right; color: var(--text-primary); }
 .oc-color-value { display: flex; margin-top: 14px; gap: 15px; }
@@ -116,19 +116,19 @@ details[open] > summary:not(:has(svg)):not(.list-none)::before { transform: tran
 .oc-radio:disabled { opacity: .46; }
 .oc-date-field { font-variant-numeric: tabular-nums; }
 .oc-date-popover {
-  width: min(316px, var(--radix-popover-content-available-width)); border-radius: 17px; padding: 16px 21px 20px;
-  max-height: var(--radix-popover-content-available-height); transform-origin: var(--radix-popover-content-transform-origin);
+  width: min(316px, calc(var(--radix-popover-content-available-width) / var(--ui-zoom, 1))); border-radius: 17px; padding: 16px 21px 20px;
+  max-height: calc(var(--radix-popover-content-available-height) / var(--ui-zoom, 1)); transform-origin: var(--radix-popover-content-transform-origin);
 }
 .oc-date-arrow, .oc-date-grid button { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 11px; max-width: 100%; }
-.oc-date-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); justify-items: center; align-items: center; row-gap: 2px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.oc-date-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); justify-items: center; align-items: center; row-gap: 2px; font-size: var(--fs-base); font-variant-numeric: tabular-nums; }
 .oc-date-grid button { position: relative; }
-.oc-date-grid span { font-size: 12px; color: var(--text-secondary); padding: 6px 0; }
+.oc-date-grid span { font-size: var(--fs-sm); color: var(--text-secondary); padding: 6px 0; }
 .oc-date-grid [data-muted=true] { color: var(--text-tertiary); }
 .oc-date-arrow:hover, .oc-date-grid button:hover { background: var(--bg-subtle); }
 .oc-date-grid button[aria-pressed=true] { background: var(--accent); color: var(--accent-contrast); font-weight: 500; }
 .oc-date-grid button[aria-current=date]:not([aria-pressed=true])::after { content: ""; width: 4px; height: 4px; position: absolute; bottom: 3px; border-radius: 50%; background: var(--oc-brand-orange); }
 .oc-date-clock { background: var(--bg-subtle); border-radius: 9px; display: flex; align-items: center; gap: 4px; padding: 0 6px; }
-.oc-date-clock input { width: 36px; height: 34px; font-size: 14px; color: var(--text-primary); text-align: center; font-variant-numeric: tabular-nums; border-radius: 8px; }
+.oc-date-clock input { width: 36px; height: 34px; font-size: var(--fs-lg); color: var(--text-primary); text-align: center; font-variant-numeric: tabular-nums; border-radius: 8px; }
 .oc-date-clock input[aria-invalid=true] { color: var(--red); }
 
 

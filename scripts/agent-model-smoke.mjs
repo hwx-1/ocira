@@ -4,8 +4,6 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
-import { createServer as createTcpServer } from "node:net";
 import { createInterface } from "node:readline";
 import os from "node:os";
 import path from "node:path";
@@ -13,11 +11,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const daemonDir = fileURLToPath(new URL("../packages/agent-daemon/", import.meta.url));
-const require = createRequire(path.join(daemonDir, "package.json"));
-const WebSocket = require("ws");
 // Optional compiled engine, using the same stdio transport as the Tauri host.
 const sidecar = process.env.MYAGENT_SMOKE_SIDECAR ? path.resolve(process.env.MYAGENT_SMOKE_SIDECAR) : undefined;
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-task-model-"));
+const smokeRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "myagent-task-model-")));
+const home = path.join(smokeRoot, "workspace");
+const state = path.join(smokeRoot, "state");
+fs.mkdirSync(home);
+fs.mkdirSync(state);
 const fixture = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAAAAACPAi4CAAAAKUlEQVR4nO3MQREAAAwCIPuX1hD77SAA6VEEAoFAIBAIBAKBQCAQfA8Gpwvw4pr3blgAAAAASUVORK5CYII=";
 const cloudAccessToken = "smoke-cloud-access-token";
 const ownKey = "smoke-own-key";
@@ -275,13 +275,7 @@ const upstream = createServer(async (req, res) => {
 
 await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
 const baseUrl = "http://127.0.0.1:" + upstream.address().port;
-const portProbe = createTcpServer();
-await new Promise((resolve) => portProbe.listen(0, "127.0.0.1", resolve));
-const daemonPort = portProbe.address().port;
-await new Promise((resolve) => portProbe.close(resolve));
-
 let child;
-let socket;
 let daemonLog = "";
 let id = 0;
 const pending = new Map();
@@ -299,32 +293,21 @@ async function until(fn, label, timeoutMs = 10_000) {
 async function startDaemon() {
   child = spawn(sidecar ?? process.execPath, sidecar ? [] : ["--import", "tsx", "src/index.ts"], {
     cwd: daemonDir,
-    env: { ...process.env, MYAGENT_TRANSPORT: sidecar ? "stdio" : "ws", MYAGENT_HOME: home, DAEMON_DB_PATH: path.join(home, "agent.db"),
-      DAEMON_PORT: String(daemonPort), DAEMON_HOST: "127.0.0.1", EXPERTS_DIR: path.join(daemonDir, "experts"),
+    env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: state, USERPROFILE: state,
+      MYAGENT_TASK_KERNEL: process.env.MYAGENT_TASK_KERNEL, MYAGENT_TRANSPORT: "stdio",
+      MYAGENT_HOME: state, DAEMON_DB_PATH: path.join(state, "agent.db"),
+      EXPERTS_DIR: path.join(daemonDir, "experts"),
       TASK_QUEUE_AUTO: "1", MAX_CONCURRENT_TASKS: "1", BOT_WEBHOOK_PORT: "0",
-      OFFICIAL_MODELS_CONFIG: path.join(home, "absent.json"),
+      OFFICIAL_MODELS_CONFIG: path.join(state, "absent.json"),
       OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", DEEPSEEK_API_KEY: "", OLLAMA_BASE_URL: "" },
-    stdio: [sidecar ? "pipe" : "ignore", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"]
   });
   child.stderr.on("data", (data) => { daemonLog += data; });
-  if (sidecar) {
-    createInterface({ input: child.stdout }).on("line", onMessage);
-    await rpc("task.list");
-    return;
-  }
-  child.stdout.on("data", (data) => { daemonLog += data; });
-  await until(async () => {
-    const ws = new WebSocket("ws://127.0.0.1:" + daemonPort);
-    try {
-      await once(ws, "open");
-      socket = ws;
-      return true;
-    } catch {
-      if (child.exitCode !== null) throw new Error(daemonLog);
-      return false;
-    }
-  }, "Daemon 启动超时");
-  socket.on("message", onMessage);
+  // Both the source and packaged daemon receive the desktop-only settings
+  // requests through the same local transport used by the Tauri host.
+  createInterface({ input: child.stdout }).on("line", onMessage);
+  await rpc("task.list");
 }
 
 function onMessage(data) {
@@ -338,7 +321,6 @@ function onMessage(data) {
 }
 
 async function stopDaemon() {
-  socket?.terminate();
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, "exit");
   child.kill("SIGKILL");
@@ -354,8 +336,7 @@ function rpc(method, params = {}) {
     }, 10_000);
     pending.set(requestId, { resolve, reject, timer });
     const frame = JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params });
-    if (sidecar) child.stdin.write(frame + "\n");
-    else socket.send(frame);
+    child.stdin.write(frame + "\n");
   });
 }
 
@@ -513,14 +494,18 @@ async function exerciseNetworkFailure(modelId, fault) {
     await rpc("task.cancel", { taskId });
   }
   const final = await until(async () => (await events()).find((e) => e.type === "task.finished"),
-    "故障后任务未收敛", fault === "unavailable" ? 15_000 : 3_000);
+    "故障后任务未收敛", fault === "unavailable" ? 65_000 : 3_000);
   assert.equal(final.status, fault === "cancel" ? "cancelled" : "failed");
   const log = await events();
-  const expectedRetries = { cancel: 1, auth: 0, unavailable: 4 }[fault];
-  assert.equal(log.filter((e) => e.outputChunk?.includes("自动重试")).length, expectedRetries);
-  assert.equal(failureRequests[fault], fault === "unavailable" ? 5 : 1);
+  const expectedRetries = { cancel: 1, auth: 0, unavailable: 6 }[fault];
+  const retries = log.filter((e) => e.outputChunk?.includes("自动重试"));
+  assert.equal(retries.length, expectedRetries);
+  assert.equal(failureRequests[fault], fault === "unavailable" ? 7 : 1);
   if (fault === "unavailable") {
-    assert.ok(log.some((e) => e.title === "模型连接失败" && e.outputChunk?.includes("已重试 4 次")));
+    const waitMs = retries.reduce((sum, event) => sum + event.modelRetry.delayMs, 0);
+    assert.ok(waitMs >= 30_000 && waitMs <= 60_000, "重连退避总时长不符合预期 " + waitMs);
+    assert.deepEqual(retries.map(e => e.modelRetry.attempt), [1, 2, 3, 4, 5, 6]);
+    assert.ok(log.some((e) => e.title === "模型连接失败" && e.outputChunk?.includes("已重试 6 次")));
     assert.ok(!log.some((e) => e.title === "编排器异常"));
   }
 }
@@ -656,12 +641,12 @@ try {
   await exerciseInterview(own.id, true);
   console.log("网络恢复通过：503 退避、工具调用流中断、写入后断连、文本流提前结束，审批写入仅一次");
   for (const fault of ["cancel", "auth", "unavailable"]) await exerciseNetworkFailure(own.id, fault);
-  console.log("故障收敛通过：429 等待时可取消，401 立即停止，持续断连重试 4 次后结束");
+  console.log("故障收敛通过，429 等待时可取消，401 立即停止，持续断连重试 6 次后结束");
   console.log("交互任务通过，访谈等待回答、审批、真实读写和排队复核均正常");
   console.log("任务模型冒烟通过：14 款目录、三种协议的规划和工具回传、视觉校验、重启恢复、续跑继承与 Auto 路由");
 } finally {
   await stopDaemon();
   upstream.closeAllConnections();
   await new Promise((resolve) => upstream.close(resolve));
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(smokeRoot, { recursive: true, force: true });
 }

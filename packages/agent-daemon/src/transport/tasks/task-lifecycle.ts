@@ -1,4 +1,5 @@
 import { redactProviderText } from "../../model-provider-runtime/protocol.js";
+import { ReportedNodeFailure } from "../../orchestrator/dag-failure.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { TurnTiming } from "../../context/turn-timing.js";
@@ -10,6 +11,7 @@ import { captureTaskMemories } from "../../system/memory-auto.js";
 import { captureContribution, explicitMemoryRevision, canContributeTaskMemory } from "../../system/thread-memory.js";
 import { historySync } from "../../system/history-sync.js";
 import { checkForTask, validateCheckTask } from "../../system/github-check.js";
+import { refreshTaskWorkspaceBinding } from "../../system/task-workspace-lifecycle.js";
 import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
 import type { TaskHost } from "./task-host.js";
@@ -119,24 +121,32 @@ export class TaskLifecycle {
       const run = () => this.tasks.preparation.run({
         entry, trace, taskId, round, prompt, executionRoot, expertId, modelSelection, attachmentIds, extraRoots
       });
+      // Failure reports need the same revision history as successful deliveries.
+      // A diagnostic snapshot must neither initiate a commit nor replace the
+      // original failure if the workspace is already unavailable.
+      const captureChecks = async (delivering: boolean) => {
+        if (!entry.checks?.size || entry.verified || controller.signal.aborted) return;
+        if (!delivering && entry.checksForMemoryOnly) return;
+        if (delivering) {
+          if (entry.postFailed && !entry.checksForMemoryOnly) throw new Error("任务结束钩子失败，未通过验收");
+          const task = daemonDb.getTask(taskId)!;
+          if (task.worktreeState === "active") entry.checkedRevision = reviewWorktree(this.tasks.worktrees.worktreeInfoOf(task));
+        }
+        const checks = delivering && entry.postFailed ? [] : await entry.checks.verify().catch(error => {
+          if (delivering && !entry.checksForMemoryOnly) throw error;
+          return [];
+        });
+        // Optional memory observations cannot turn a successful task into a failure.
+        entry.verified = entry.checksForMemoryOnly && checks.some(check => !check.superseded && check.status !== "passed") ? [] : checks;
+      };
       return trace.run(run)
         .then(async (result) => {
           if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
           const reported = result ?? entry.reported;
           let status = controller.signal.aborted ? "cancelled" as const : reported === "waiting_input" ? "waiting_input" as const
             : reported === "completed" && entry.reported !== "failed" ? "completed" as const : "failed" as const;
-          if (status === "completed" && entry.checks?.size) {
-            const task = daemonDb.getTask(taskId)!;
-            if (entry.postFailed && !entry.checksForMemoryOnly) throw new Error("任务结束钩子失败，未通过验收");
-            if (task.worktreeState === "active") entry.checkedRevision = reviewWorktree(this.tasks.worktrees.worktreeInfoOf(task));
-            const checks = entry.postFailed ? [] : await entry.checks.verify().catch(error => {
-              if (!entry.checksForMemoryOnly) throw error;
-              return [];
-            });
-            // Optional observation must never change whether an otherwise
-            // successful task can finish. Skip proposals if any active check is not
-            // current and successful; normal edit/worktree gating is unchanged.
-            entry.verified = entry.checksForMemoryOnly && checks.some(check => !check.superseded && check.status !== "passed") ? [] : checks;
+          if ((status === "completed" || status === "failed") && entry.checks?.size) {
+            await captureChecks(status === "completed");
             if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
             if (controller.signal.aborted) status = "cancelled";
           }
@@ -154,14 +164,18 @@ export class TaskLifecycle {
           this.host.publishTiming("task", trace, settled === "completed" ? "done"
             : settled === "waiting_input" ? "waiting" : settled === "cancelled" ? "cancelled" : "error");
         })
-        .catch((err) => {
+        .catch(async (err) => {
+          if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
+          await captureChecks(false);
           if (this.tasks.state.activeTasks.get(taskId) !== entry) return;
           this.host.publishTiming("task", trace, controller.signal.aborted ? "cancelled" : "error");
           if (controller.signal.aborted) {
             this.finishTask(taskId, "cancelled");
           } else {
             console.error(`[Daemon] 任务 ${taskId} 异常: ${String(err)}`);
-            this.finishTask(taskId, "failed", redactProviderText(err instanceof Error ? err.message : String(err)).slice(0, 600));
+            const detail = err instanceof ReportedNodeFailure ? err.failure.summary
+              : err instanceof Error ? err.message : String(err);
+            this.finishTask(taskId, "failed", redactProviderText(detail).slice(0, 600));
           }
         })
         .finally(() => {
@@ -199,6 +213,12 @@ export class TaskLifecycle {
     });
     const instructionId = task.workerId ? this.host.workerCurrentInstruction.get(task.workerId) : undefined;
     const replaced = instructionId != null && daemonDb.getWorkerInstruction(instructionId)?.state === "overridden";
+    // 任务收尾：同步工作区绑定状态（终态/失败不删除工作树与分支）。
+    try {
+      refreshTaskWorkspaceBinding(daemonDb.db, taskId);
+    } catch (error) {
+      console.error(`[Daemon] 刷新任务工作区绑定失败 (${taskId}): ${String(error)}`);
+    }
     const receipt = this.tasks.receipts.recordOutcome(task, {
       status, attemptId: active?.attemptId, instructionId, commit: active?.preparationStarted,
       fileBaseline: active?.fileBaseline,

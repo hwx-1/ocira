@@ -8,24 +8,25 @@ import { GitCollabError } from './errors.js';
 import { identifyRepository } from './repository.js';
 
 export type Execute = GitCommitExecuteParams | GitTargetExecuteParams;
-export interface Principal {remote:boolean; local:boolean; pairing?:string}
+export interface Principal {remote:boolean; local:boolean; pairing?:string; nlq?:{identity:string; conversation:string; current:()=>boolean}}
 export interface Approval {status:string;action_type:string;task_id:string;resolved_at:number;resolved_by:string;payload:string}
 interface Dependencies {
  journal:OperationJournal;
  scope:(actor:Principal,write:boolean)=>Scope;
  approval:(id:string)=>Approval|undefined;
  gate?:Gate;
- requestApproval?:(taskId:string|undefined,plan:Plan,targets:unknown,planFingerprint:string)=>string | void;
+ requestApproval?:(taskId:string|undefined,plan:Plan,targets:unknown,planFingerprint:string,actor:Principal)=>string | void;
 }
 interface Cached {cwd:string;intent:GitPlanIntent;plan:Plan;owner:string}
-const owner=(p:Principal)=>digest([p.remote,p.local,p.pairing]);
+const owner=(p:Principal)=>digest([p.remote,p.local,p.pairing,...(p.nlq?[p.nlq.identity,p.nlq.conversation]:[])]);
 const location=(t:Target)=>'worktreePath' in t?t.worktreePath:'targetWorktreePath' in t?t.targetWorktreePath:null;
-export function approvalCheck(row:Approval|undefined,p:Execute,plan:Plan,targets:unknown){
+export function approvalCheck(row:Approval|undefined,p:Execute,plan:Plan,targets:unknown,identity?:string){
  check(row,'APPROVAL_REQUIRED');
  check(row.status!=='expired' && row.resolved_by!=='daemon-restart','APPROVAL_EXPIRED');
- check(row.status==='approved' && row.resolved_at && ['client','user'].includes(row.resolved_by),'APPROVAL_REQUIRED');
+ check(row.status==='approved' && row.resolved_at && (identity ? row.resolved_by===`client:${identity}` : ['client','user'].includes(row.resolved_by)),'APPROVAL_REQUIRED');
  check(row.resolved_at>=plan.createdAt && row.resolved_at<=Date.now() && row.resolved_at+GIT_APPROVAL_TTL_MS>Date.now(),'APPROVAL_EXPIRED');
  const a=JSON.parse(row.payload);
+ if(identity)check(a.identity===identity && p.origin==='nlq','APPROVAL_SCOPE_MISMATCH');
  check(row.action_type===`git.${plan.action}` && row.task_id===(p.taskId??`git:${plan.repo.repoId}`) && a.planId===plan.planId && a.planFingerprint===p.planFingerprint && a.repoId===plan.repo.repoId && a.action===plan.action && a.expiresAt===plan.expiresAt && digest(a.targets)===digest(targets),'APPROVAL_SCOPE_MISMATCH');
 }
 export function selection(plan:Plan,p:Execute){
@@ -107,17 +108,18 @@ export class CollabService {
    const selected=selection(plan,p);
    const targets=selected.map(({t,paths})=>({targetKey:t.targetKey,paths}));
    const verify=(afterSnapshot=false)=>{
+     if(user.nlq)check(user.nlq.current() && p.origin==='nlq','APPROVAL_SCOPE_MISMATCH');
      const scope=this.deps.scope(user,true);
      check(Date.now()<plan.expiresAt,'PLAN_EXPIRED');
      const approval=user.remote||!user.local||p.origin!=='desktop'||p.botId||p.taskId||action==='push'||plan.requiresSecondConfirm;
      if(approval||p.approvalId){
        if(!p.approvalId && !afterSnapshot)return scope;
        if(!p.approvalId) {
-         const ticket = this.deps.requestApproval?.(p.taskId,plan,targets,p.planFingerprint);
-         const approvalId = ticket && user.local && !user.remote && p.origin==='desktop' && !p.taskId && !p.botId ? ticket : undefined;
+         const ticket = this.deps.requestApproval?.(p.taskId,plan,targets,p.planFingerprint,user);
+         const approvalId = ticket && user.local && !user.remote && (user.nlq || p.origin==='desktop' && !p.taskId && !p.botId) ? ticket : undefined;
          throw new GitCollabError('APPROVAL_REQUIRED','请在本机确认后继续',{approvalId});
        }
-       approvalCheck(this.deps.approval(p.approvalId),p,plan,targets);
+       approvalCheck(this.deps.approval(p.approvalId),p,plan,targets,user.nlq?.identity);
      }
      return scope;
    };

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attachmentFormat, COMPOSER_ATTACHMENT_ACCEPT, isImageAttachment, MAX_DOCUMENT_BYTES,
+import { attachmentFormat, COMPOSER_ATTACHMENT_ACCEPT, extractClipboardUploadFiles, isImageAttachment, MAX_DOCUMENT_BYTES,
   MAX_IMAGE_BYTES, prepareComposerFiles, validateComposerFile } from "./document-attachments";
 import { applyTaskEvent, emptyDetail } from "./workspace-types";
 
@@ -50,5 +50,40 @@ describe("桌面文档附件", () => {
     expect(detail.items).toEqual([{ kind: "artifact", round: 2, artifact }]);
     expect(attachmentFormat(artifact)).toBe("PPTX");
     expect(applyTaskEvent(detail, { type: "task.artifact_created", artifact, seq: 8 })).toBe(detail);
+  });
+
+  it("支持常见纯文本/数据格式，且从富文本剪贴板粘贴时不误吞文字", () => {
+    expect(validateComposerFile({ name: "refs.bib", size: 100, type: "" })).toBe("application/x-bibtex");
+    expect(validateComposerFile({ name: "config.yaml", size: 100, type: "" })).toBe("application/yaml");
+    expect(validateComposerFile({ name: "records.json", size: 100, type: "" })).toBe("application/json");
+    expect(validateComposerFile({ name: "table.tsv", size: 100, type: "" })).toBe("text/tab-separated-values");
+    expect(validateComposerFile({ name: "server.log", size: 100, type: "" })).toBe("text/plain");
+
+    const image = new File(["png"], "image.png", { type: "image/png" });
+    const pdf = new File(["pdf"], "paper.pdf", { type: "application/pdf" });
+
+    // Rich text copy (macOS Word/WPS/Excel/WeChat): image.png + actual text -> keep text paste.
+    expect(extractClipboardUploadFiles({
+      files: [image],
+      getData: (type) => (type === "text/plain" ? "三维建模技术在虚拟试衣中的应用" : "")
+    })).toEqual([]);
+
+    // Screenshot paste (no text/plain) -> attach image.
+    expect(extractClipboardUploadFiles({
+      files: [image],
+      getData: () => ""
+    })).toEqual([image]);
+
+    // Finder image copy (text/plain equals filename) -> attach image.
+    expect(extractClipboardUploadFiles({
+      files: [image],
+      getData: (type) => (type === "text/plain" ? "image.png" : "")
+    })).toEqual([image]);
+
+    // Finder document copy -> attach document.
+    expect(extractClipboardUploadFiles({
+      files: [pdf],
+      getData: (type) => (type === "text/plain" ? "paper.pdf" : "")
+    })).toEqual([pdf]);
   });
 });

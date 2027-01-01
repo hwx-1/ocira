@@ -103,10 +103,16 @@ export class GroupReplyDraft {
     this.flush();
   }
 
+  reset() {
+    this.text = "";
+    this.flush();
+  }
+
   private flush(final = false) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    const { body: raw, summary } = splitAnswer(this.text, final);
+    const { body: raw, summary: outline } = splitAnswer(this.text, final);
+    const summary = this.present(outline);
     const body = this.present(raw);
     if (body === this.published && summary === this.summary) return;
     const replace = !body.startsWith(this.published);
@@ -130,8 +136,8 @@ export class GroupReplyDraft {
 
 /** The private control line is withheld even if a token or reconnect splits its prefix. */
 export function publicReviewText(raw: string) {
-  const body = raw.split(/(?:^|\n)[ \t]*REVIEW:/i, 1)[0] ?? "";
-  const last = body.slice(body.lastIndexOf("\n") + 1).trimStart();
+  const body = raw.split(/(?:^|\n)[ \t>*_~`#-]*REVIEW[ \t*_~`]*[:：]/iu, 1)[0] ?? "";
+  const last = body.slice(body.lastIndexOf("\n") + 1).replace(/^[\s>*_~`#-]+/u, "").trimEnd();
   const visible = last && "REVIEW:".startsWith(last.toUpperCase()) ? body.slice(0, body.lastIndexOf("\n") + 1) : body;
   // Wait for a printable character before publishing a trailing line break. A
   // terminal control line must not produce a replace frame for unchanged text.

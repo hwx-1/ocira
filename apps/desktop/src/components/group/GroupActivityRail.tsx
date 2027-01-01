@@ -37,7 +37,8 @@ export function GroupActivityRail({ rows, coordinatorId, projectPath, tasks, pla
   return <aside aria-label="团队动态" className="gc-rail">
     <section>
       <button type="button" className="gc-section-heading" onClick={onBoard}>
-        团队进度 <ChevronRight size={15} />
+        <span>团队进度</span>
+        <span className="inline-flex items-center gap-0.5 text-[11px] font-normal text-fg-faint">任务板<ChevronRight size={13} /></span>
       </button>
       {reviewBlocked ? <button type="button" className="text-xs text-fg-muted hover:text-fg" onClick={onBoard}>
         {decisionNeeded ? "待决定" : "验收未通过"}
@@ -63,24 +64,25 @@ export function GroupActivityRail({ rows, coordinatorId, projectPath, tasks, pla
     </section>
     <section>
       <button type="button" className="gc-section-heading" onClick={onMembers}>
-        <span>群成员 <small>{rows.length}</small></span><UserPlus size={16} />
+        <span>群成员 <small>{rows.length}</small></span>
+        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-fg-faint"><UserPlus size={13} />管理</span>
       </button>
       {rows.map(({bot, worker, active, status, replying, label, phase, steps, done}) => {
         const task = current.find(t => (t.claimedByBotId ?? t.assigneeBotId) === bot.id && t.taskId && t.taskId === worker?.taskId);
         const detail = phase || task?.title || bot.persona || (bot.preferredModelId && modelName(bot.preferredModelId)) || "查看工作区";
         return <button key={bot.id} className="gc-member" type="button" title={bot.name + " · " + detail}
           onClick={() => onInspect(bot.id, worker?.id)}>
-          <BotAvatar avatar={bot.avatar} size="md" state={botVisualStateFromRuntime(replying && !active ? "running" : status)} />
+          <BotAvatar avatar={bot.avatar} size="sm" state={botVisualStateFromRuntime(replying && !active ? "running" : status)} />
           <span className="min-w-0 flex-1">
             <span className="block truncate font-medium">{bot.name}{bot.id === coordinatorId && bot.name.trim() !== "总控" && <small>总控</small>}</span>
-            <span className="mt-1 block truncate text-xs text-fg-muted">{active && steps > 0 && done + "/" + steps + " · "}{detail}</span>
+            <span className="mt-0.5 block truncate text-[11.5px] text-fg-faint">{active && steps > 0 && done + "/" + steps + " · "}{detail}</span>
           </span>
           <small data-status={replying && !active ? "running" : status}>{label}</small>
         </button>;
       })}
     </section>
     <section>
-      <div className="gc-section-heading"><span>共享文件 <small>{assets.length}</small></span><FolderOpen size={16} /></div>
+      <div className="gc-section-heading"><span>产物与变更 <small>{assets.length}</small></span><FolderOpen size={14} /></div>
       {assets.length ? <>
         <GeneratedAssetCards assets={showAll ? assets : assets.slice(0, 3)} projectPath={projectPath} variant="compact" />
         {assets.length > 3 && <button type="button" className="mt-2 text-xs text-accent" onClick={() => setShowAll(!showAll)}>

@@ -243,4 +243,84 @@ describe("browser tools", () => {
     await expect(read("https://example.org")).rejects.toThrow("stopped");
     expect(openUrl).not.toHaveBeenCalled();
   });
+
+  it("detects HTTP 200 CAPTCHA redirects, short-circuits repeated fetches on the blocked host, and keeps other hosts working", async () => {
+    const { read, get } = setup();
+    get
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://kns.cnki.net/verify/home?captchaType=blockPuzzle" } }))
+      .mockResolvedValueOnce(new Response("<title>安全验证</title><p>请拖动滑块完成拼图</p>", { status: 200, headers: { "content-type": "text/html" } }))
+      .mockResolvedValueOnce(new Response("<title>纺织科技进展</title><h1>三维建模技术在虚拟试衣中的应用</h1>", { status: 200, headers: { "content-type": "text/html" } }));
+
+    const blocked = await read("https://kns.cnki.net/kns8s/defaultresult/index");
+    expect(blocked).toMatchObject({
+      ok: false,
+      status: 200,
+      accessBarrier: "captcha",
+      barrierHost: "kns.cnki.net",
+      redirectedFrom: "https://kns.cnki.net/kns8s/defaultresult/index",
+      links: []
+    });
+    expect(blocked.notice).toContain("browser_search");
+    expect(get).toHaveBeenCalledTimes(2);
+
+    // Second fetch to another path on the same blocked host is short-circuited without a network hit.
+    const shortCircuited = await read("https://kns.cnki.net/kns8s/AdvSearch");
+    expect(shortCircuited).toMatchObject({
+      ok: false,
+      accessBarrier: "captcha",
+      barrierHost: "kns.cnki.net",
+      shortCircuited: true
+    });
+    expect(get).toHaveBeenCalledTimes(2);
+
+    // A different host (journal portal) is NOT affected by the kns.cnki.net barrier.
+    const portal = await read("https://fzkj.cbpt.cnki.net/WKG/WebPublication/paperDigest.aspx");
+    expect(portal).toMatchObject({ ok: true, title: "纺织科技进展" });
+    expect(portal.content).toContain("三维建模技术在虚拟试衣中的应用");
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it("detects login redirects and search-engine CAPTCHAs without false-positiving on long articles or localhost", async () => {
+    const { read, run, get, settings } = setup();
+    const longArticle = "<title>Understanding CAPTCHA &amp; 安全验证</title><article>" + "这是一篇深度技术文章，详细分析人机验证与滑块验证原理。".repeat(200) + "</article>";
+    get
+      .mockResolvedValueOnce(new Response(longArticle, { status: 200, headers: { "content-type": "text/html" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://portal.example.org/login?next=/paper/1" } }))
+      .mockResolvedValueOnce(new Response("<title>Sign in</title><p>Please sign in</p>", { status: 200, headers: { "content-type": "text/html" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "http://localhost:3000/login" } }))
+      .mockResolvedValueOnce(new Response("<title>Local Login</title><p>Dev login form</p>", { status: 200, headers: { "content-type": "text/html" } }))
+      .mockResolvedValueOnce(new Response("<title>Just a moment...</title><p>Verify you are human</p>", { status: 200, headers: { "content-type": "text/html" } }));
+
+    expect(await read("https://blog.example.org/posts/captcha-design")).toMatchObject({ ok: true });
+    expect(await read("https://portal.example.org/paper/1")).toMatchObject({
+      ok: false, accessBarrier: "login", barrierHost: "portal.example.org"
+    });
+    expect(await read("http://localhost:3000/dashboard")).toMatchObject({ ok: true, title: "Local Login" });
+    settings.browser.searchEngine = "bing";
+    expect(await run("browser.search", { query: "虚拟试衣" })).toMatchObject({
+      ok: false, kind: "search_results", accessBarrier: "captcha", barrierHost: "www.bing.com"
+    });
+  });
+
+  it("unwraps DuckDuckGo and Google search redirect targets and enforces domain policy on decoded URLs", async () => {
+    const { settings, get, run } = setup();
+    settings.browser.blockedDomains = ["blocked.example"];
+    settings.browser.searchEngine = "duckduckgo";
+    get.mockResolvedValueOnce(new Response(
+      '<h2><a href="/l/?uddg=' + encodeURIComponent("https://fzkj.cbpt.cnki.net/paper/1") + '">期刊文章</a></h2>'
+      + '<h2><a href="/l/?uddg=' + encodeURIComponent("https://blocked.example/secret") + '">黑名单</a></h2>'
+      + '<h2><a href="/l/?uddg=' + encodeURIComponent("http://127.0.0.1/admin") + '">内网</a></h2>',
+      { headers: { "content-type": "text/html" } }
+    ));
+    const ddg = await run("browser.search", { query: "三维建模 虚拟试衣" });
+    expect(ddg.links).toEqual([{ url: "https://fzkj.cbpt.cnki.net/paper/1", title: "期刊文章" }]);
+
+    settings.browser.searchEngine = "google";
+    get.mockResolvedValueOnce(new Response(
+      '<h3><a href="/url?q=' + encodeURIComponent("https://www.cnki.com.cn/Article/123.htm") + '&sa=U">知网空间</a></h3>',
+      { headers: { "content-type": "text/html" } }
+    ));
+    const google = await run("browser.search", { query: "落肩袖版型结构解析" });
+    expect(google.links).toEqual([{ url: "https://www.cnki.com.cn/Article/123.htm", title: "知网空间" }]);
+  });
 });

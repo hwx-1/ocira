@@ -14,8 +14,13 @@ import type { WorkflowEdits } from "./revisions.js";
 import type { SuggestionSource } from "./suggestion.js";
 import type { planDag, PlanArguments } from "./planner.js";
 import type { ResumedWorkflow, WorkflowSnapshot } from "./resume.js";
+import type { InspectTerminalJob } from "./terminal-jobs.js";
+import type { TaskInterventions } from "../../system/task-reliability.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
+  recoveryActions?: TaskInterventions["actions"];
+  /** Only opaque keys travel with a recovery node. */
+  recheckKeys?: string[];
   status: DagNodeStatus;
   output?: string;
   deliverable?: string;
@@ -36,6 +41,7 @@ export interface RuntimeDagNode extends PlannedDagNode {
   clarification?: boolean;
   requestedUserInput?: boolean;
   waitingForSetup?: boolean;
+  setupIssue?: "permission" | "authorization";
   inspectOnly?: boolean;
   askedQuestionsText?: string;
   inputSections?: TaskInput["sections"];
@@ -44,8 +50,23 @@ export interface RuntimeDagNode extends PlannedDagNode {
   pendingEffects?: Set<string>;
   /** Bound from the current user request, not from prior tool output. */
   requestedCommand?: string;
+  /** A host-classified group setup needs the approved shell and reads, never a file writer. */
+  environmentSetup?: { command?: string };
+  /** Host-planned invocation only. The dependent probe owns version acceptance. */
+  sessionCheckId?: string;
+  /** Only for a dedicated Node version step bound to the original request. */
+  nodeProbe?: string;
+  /** A fresh-session check after a single explicit local setup script. */
+  sessionSetter?: string;
+  /** The user explicitly accepts diagnosing a concrete blocker as the deliverable. */
+  diagnoseAuth?: boolean;
+  diagnosisReportFor?: string;
+  diagnosedAuth?: boolean;
   steered?: boolean;
   canWriteWorkspace?: boolean;
+  canEditFiles?: boolean;
+  /** Host-created continuation. No shell, delegation, native CLI writes or external actions. */
+  deliveryOnly?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: ToolLedgerEntry[];
   executionStop?: ExecutionStopSummary;
@@ -70,6 +91,7 @@ export interface PlanReviewDecision {
 }
 
 export interface DagEngineHooks {
+  inspectTerminalJob?: InspectTerminalJob;
   /** Injected per node by the plugin kernel. Legacy and standalone callers use the same built-in loop. */
   runAgentLoop?: (input: AgentLoopInput) => Promise<AgentLoopResult>;
   onFailure?: (taskId: string, signal: AbortSignal | undefined, failure: DagFailure) => void;
@@ -83,8 +105,14 @@ export interface DagEngineHooks {
   registerWorkflow?: (taskId: string, signal: AbortSignal | undefined, round: number,
     nodes: ReadonlyMap<string, RuntimeDagNode>, options: { generated: boolean; suggest: SuggestionSource }) => WorkflowEdits | undefined;
   getRunContract?: (taskId: string) => ProtectedRun | undefined;
+  getRestoredDraft?: (taskId: string, signal?: AbortSignal) => {
+    before: import("../workspace-evidence.js").Snapshot;
+    needsRecheck: boolean;
+    count: number;
+  } | undefined;
   /** Verify recorded host-side validation checks before exiting the turn so the agent can self-heal in-loop. */
   verifyWorkspaceChecks?: (taskId: string, signal?: AbortSignal) => Promise<TaskCheckReceipt[] | undefined>;
+  getCheckInvocation?: (taskId: string, key: string, signal?: AbortSignal) => import("../workspace-checks.js").CheckInvocation | undefined;
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;
   /** Same host-only continuation as the executing root. Never used for routing or authorisation. */
   getResumeContext?: (taskId: string, round: number) => string | undefined;
@@ -108,6 +136,7 @@ export interface DagEngineHooks {
     assistantOutput: string;
     /** Host-authored receipt only. Never a fallback to the executor's proposal. */
     failureReport?: string;
+    interventions?: TaskInterventions;
     workflow?: WorkflowSnapshot;
     followUp?: TurnFollowUp;
     sourceNodeId?: string;

@@ -25,6 +25,7 @@ export interface ConnectionDetail {
   diagnostic?: EngineDiagnostic;
   exitCode?: number;
   memoryMigration?: boolean;
+  workspaceRecovery?: boolean;
 }
 
 function normalizeNativeState(raw?: string): ConnectionState {
@@ -44,12 +45,14 @@ function normalizeNativeState(raw?: string): ConnectionState {
 
 export function nativeConnectionDetail(status: {
   state?: string; alive?: boolean; attempt?: number; maxAttempts?: number; reason?: string | null;
-  diagnostic?: unknown; code?: unknown; memoryMigration?: unknown;
+  diagnostic?: unknown; code?: unknown; memoryMigration?: unknown; workspaceRecovery?: unknown;
 }): ConnectionDetail {
   const state = status.alive === true ? "open" : normalizeNativeState(status.state);
+  const starting = status.alive !== true && (status.state === "starting" || status.state === "restarting");
   return {
     state,
-    ...(status.memoryMigration === true && (state === "connecting" || state === "restarting") && { memoryMigration: true }),
+    ...(starting && status.memoryMigration === true && { memoryMigration: true }),
+    ...(starting && status.workspaceRecovery === true && { workspaceRecovery: true }),
     attempt: status.attempt, maxAttempts: status.maxAttempts, reason: status.reason ?? null,
     diagnostic: normalizeEngineDiagnostic(status.diagnostic),
     exitCode: typeof status.code === "number" && Number.isSafeInteger(status.code) ? status.code : undefined

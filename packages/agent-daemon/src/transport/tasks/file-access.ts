@@ -14,8 +14,15 @@ const revoked: FileDecision = { approved: false, blockedByPolicy: true, denialCo
   feedback: "任务归属或授权已变化，写入未执行" };
 
 /** The live authorization and the durable operation have separate lifetimes. */
-export function fileAuthority(tasks: Pick<TaskRuntime, "approvals" | "state">, boundId: string, entry: ActiveTask | undefined,
-  signal: AbortSignal | undefined, delegated: boolean, external: () => boolean): WorkspaceAuthority {
+export function fileAuthority(
+  tasks: Pick<TaskRuntime, "approvals" | "state">,
+  boundId: string,
+  entry: ActiveTask | undefined,
+  signal: AbortSignal | undefined,
+  delegated: boolean,
+  external: () => boolean,
+  onWritten?: WorkspaceAuthority["onWritten"]
+): WorkspaceAuthority {
   const approve: ApprovalRequester = async (req, newTextBytes) => {
     const { taskId, payload } = req;
     if (taskId !== boundId) return revoked;
@@ -82,6 +89,7 @@ export function fileAuthority(tasks: Pick<TaskRuntime, "approvals" | "state">, b
       const task = daemonDb.getTask(boundId);
       if (task?.isolation !== "worktree") return false;
       return findGitIgnoredPaths(root, [policyPath]).length > 0;
-    }
+    },
+    onWritten
   };
 }

@@ -14,7 +14,10 @@ export function GroupHistorySearch({ messages, bots, onReply }: {
   const [open, setOpen] = useState(false);
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Trigger asChild>
-      <button type="button" className="gc-icon" aria-label="搜索群消息" title="搜索群消息"><Search size={17} /></button>
+      <button type="button" className="gc-tool-btn" aria-label="搜索群消息" title="搜索群消息">
+        <Search size={15} aria-hidden />
+        <span>搜索</span>
+      </button>
     </Popover.Trigger>
     {open && <Popover.Portal>
       <Popover.Content align="end" sideOffset={12} collisionPadding={12} aria-label="搜索群消息"

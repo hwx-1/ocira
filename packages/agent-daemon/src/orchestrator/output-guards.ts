@@ -142,6 +142,9 @@ const SOURCE_INSPECTION_TOOL_NAMES = new Set([
   "group.readSource",
   "group.boardStatus",
   "history.readRound",
+  "agent.readHandoff",
+  "workflow.readHandoff",
+  "attachment.read",
   "web.fetch",
   "web.search",
   "browser.fetch",
@@ -186,6 +189,10 @@ const HOLLOW_COMPLETION_RE =
 const GROUNDED_NO_CHANGE_JUSTIFICATION_RE =
   /(?:无需修改|不需要修改|无需改动|已满足需求|已经满足|没有修改文件|只读核查|只读沙箱|权限不足|缺少权限|无法写入|被阻塞|blocked by|already (?:satisfied|implemented|fixed|up to date)|no (?:code )?changes? (?:needed|required)|\[VERIFY_PASSED\])/i;
 
+// A concrete file edit cannot be attested by a read, a plan, or a marker.
+// The only no-diff exception is an inspected, already-satisfied target.
+const ALREADY_SATISFIED = /(?:原本|本来|原先|修改前|此前|当前|现有|原文件|文件中).{0,48}(?:已(?:经)?(?:是|为|有|包含|实现|满足|符合)|就(?:是|有)|无需(?:再)?(?:修改|改动))|(?:无需(?:再)?(?:修改|改动)|不需要(?:再)?修改|已(?:经)?满足需求|already (?:satisfied|implemented|fixed|up to date|matches)|no (?:code )?changes? (?:needed|required))/iu;
+
 const UNEXECUTED_PLAN_RE =
   /(?:建议(?:按以下|通过以下|先)?(?:步骤)?(?:修改|修复|重构|改造|调整|处理)|(?:修复|修改|改造|实现)方案(?:如下|建议)|下一步(?:需要|建议)(?:修改|修复|实现|写入|生成)|可以(?:通过)?(?:修改|编辑|新增)以下文件|\b(?:recommended fix|proposed changes?|suggested next steps?|plan to modify)\b)/i;
 
@@ -197,16 +204,17 @@ const UNEXECUTED_PLAN_RE =
  *    无失败写入、未虚报修改、未以未执行的方案/停滞反问收尾；
  * 4) 仅运行终端命令却无改动，或输出未执行的修改方案时，交由调用方重试一次或显式拒收，绝不假完成。
  */
-export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChangeDeliveryVerdict {
+export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[], explicitEdit = false): NoChangeDeliveryVerdict {
   if (nodes.length === 0) return { decision: "reject", reason: "empty-nodes" };
   if (nodes.some((node) => node.status !== "completed")) {
     return { decision: "reject", reason: "incomplete-node" };
   }
-  if (nodes.every((node) => node.canWriteWorkspace === false)) {
+  if (!explicitEdit && nodes.every((node) => node.canWriteWorkspace === false)) {
     return { decision: "allow", reason: "read-only-scope" };
   }
 
   let hasObservedSourceInspection = false;
+  let hasContentRead = false;
   let hasObservedShellCommand = false;
   let hasCoordinationYield = false;
   let hasFailedWrite = false;
@@ -221,6 +229,7 @@ export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChange
       }
       if (isSourceInspectionToolName(normalized) && entry.status === "ok") {
         hasObservedSourceInspection = true;
+        if (/^(?:fs\.readFiles?|git\.(?:diff|fileDiff))$/u.test(normalized)) hasContentRead = true;
       }
       if (normalized === "pty.execCommand" && entry.status === "ok") {
         hasObservedShellCommand = true;
@@ -244,6 +253,9 @@ export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChange
     return { decision: "retry", reason: "hollow-completion" };
   }
   if (FALSE_EDIT_CLAIM_RE.test(combined)) {
+    return { decision: "retry", reason: "false-edit-claim" };
+  }
+  if (explicitEdit && (!hasContentRead || !ALREADY_SATISFIED.test(combined))) {
     return { decision: "retry", reason: "false-edit-claim" };
   }
   if (!hasObservedSourceInspection && !hasObservedShellCommand) {

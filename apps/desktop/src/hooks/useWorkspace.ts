@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { simplifyTaskTitle, type AddPersonalModelInput, type CreateEndpointInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type UnimportLocalAgentInput, type WorktreeDiffResult } from "@myagent/protocol-sdk";
+import { simplifyTaskTitle, type AddPersonalModelInput, type ArtifactDeliveryMode, type CreateEndpointInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type UnimportLocalAgentInput, type WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { t } from "../lib/i18n";
 import type { MemoryCategory, MemoryPolicyView } from "@myagent/protocol-sdk";
 import { clearManagedMemories, createManagedMemory, loadManagedMemories, previewManagedClear,
@@ -447,7 +447,9 @@ export function useWorkspace(enabled: boolean) {
       }
       if (type === "task.finished") {
         const status = turnEndStatus(ev.status);
-        setApprovals((prev) => prev.filter((a) => a.taskId !== taskId));
+        setApprovals((prev) =>
+          prev.filter((a) => a.taskId !== taskId || (a.approvalId.startsWith("git_") && a.actionType.startsWith("git.")))
+        );
         patchTaskById(taskId, (t) => ({ ...t, status, updatedAt: Date.now() }));
       }
       if (type === "task.model_selected") {
@@ -507,6 +509,7 @@ export function useWorkspace(enabled: boolean) {
       preferredModelId?: string;
       modelChoice?: TaskModelChoice;
       isolation?: "local" | "worktree";
+      artifactDeliveryMode?: ArtifactDeliveryMode;
       attachmentIds?: string[];
     }) => {
       const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource" | "isolation" | "extraRoots"> & {
@@ -524,6 +527,7 @@ export function useWorkspace(enabled: boolean) {
           preferredModelId: params.preferredModelId || undefined,
           modelChoice: params.modelChoice,
           isolation: params.isolation,
+          artifactDeliveryMode: params.artifactDeliveryMode,
           allowLocalExtraRoots: params.allowLocalExtraRoots || undefined,
           attachmentIds: params.attachmentIds && params.attachmentIds.length > 0 ? params.attachmentIds : undefined
         }
@@ -561,7 +565,15 @@ export function useWorkspace(enabled: boolean) {
     async (
       taskId: string,
       prompt: string,
-      options: { expertId?: string; botId?: string; skillIds?: string[]; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }
+      options: {
+        expertId?: string;
+        botId?: string;
+        skillIds?: string[];
+        preferredModelId?: string;
+        modelChoice?: TaskModelChoice;
+        artifactDeliveryMode?: ArtifactDeliveryMode;
+        attachmentIds: string[];
+      }
     ): Promise<{ queued: boolean; round?: number; position?: number; steered?: boolean }> => {
       const task = tasksRef.current.find(t => t.id === taskId) ?? externalTasksRef.current[taskId];
       const returnAttemptId = task?.status === "completed" ? task.returnAttemptId : undefined;
@@ -585,6 +597,7 @@ export function useWorkspace(enabled: boolean) {
         skillIds: options.skillIds && options.skillIds.length > 0 ? options.skillIds : undefined,
         preferredModelId: options.preferredModelId || undefined,
         modelChoice: options.modelChoice,
+        artifactDeliveryMode: options.artifactDeliveryMode,
         attachmentIds: options.attachmentIds
       });
       if (res.queued || res.forwarded) {

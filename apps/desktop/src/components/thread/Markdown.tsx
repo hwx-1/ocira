@@ -1,13 +1,29 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { stripTurnFollowUpBlock } from "@myagent/protocol-sdk";
-import { Check, Copy } from "lucide-react";
+import { AlertCircle, AlertTriangle, Check, Code2, Copy, Eye, Info, Lightbulb, PanelRightOpen, ShieldAlert } from "lucide-react";
+import { useAssetPreview } from "../../lib/asset-preview-cache";
 import { openSmartUrl } from "../../lib/browser";
 import { highlightCode, SYNTAX_TOKEN_CLASS, type SyntaxToken } from "../../lib/code-highlight";
+import {
+  detectCodeBlockPreviewKind,
+  isTsvSource,
+  previewKindLabel,
+  slugifyHeading,
+  type PreviewKind
+} from "../../lib/preview-types";
+import { resolveRelativeWorkspacePath } from "../../lib/prototype-sandbox";
+import { usePreviewStore } from "../../store/preview";
+import { HtmlSandboxFrame } from "../preview/HtmlSandboxFrame";
+import { MermaidView } from "../preview/MermaidView";
+import { SvgPreviewView } from "../preview/SvgPreviewView";
+import { TablePreviewView } from "../preview/TablePreviewView";
 
 /**
  * 轻量 Markdown 渲染（零依赖，流式安全）：
- * 围栏代码块（带语言标签与复制）、标题、引用、分隔线、表格、有序 / 无序 / 任务列表（支持缩进嵌套），
- * 行内代码、粗体、斜体、删除线、链接。未闭合的代码围栏（流式输出中途）按代码块渲染，避免闪烁。
+ * 围栏代码块（带语言标签、复制、HTML/SVG/Mermaid/CSV 一键预览与右侧画布联动）、
+ * 标题锚点、GitHub Callout 引用、分隔线、表格、有序 / 无序 / 任务列表（支持缩进嵌套）、
+ * 行内代码、粗体、斜体、删除线、图片（支持远程与工作区本地相对路径）与链接（支持锚点与相对文档跳转）。
+ * 未闭合的代码围栏（流式输出中途）按代码块渲染，避免闪烁。
  */
 
 type Block =
@@ -24,6 +40,19 @@ interface ListItem {
   checked?: boolean;
   children: Block[];
 }
+
+export interface MarkdownDocumentContextValue {
+  /** 当前 Markdown 文件的工作区绝对路径，用于解析相对图片与相对文档链接 */
+  basePath?: string;
+  /** 点击相对文件链接时的回调 */
+  onOpenRelativePath?: (absPath: string) => void;
+  /** 是否默认渲染闭合的 Mermaid 代码块（默认 true） */
+  autoPreviewMermaid?: boolean;
+  /** 当前主题（供 Mermaid / HTML 沙箱同步明暗外观） */
+  theme?: "light" | "dark";
+}
+
+export const MarkdownDocumentContext = React.createContext<MarkdownDocumentContextValue | null>(null);
 
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const FENCE_RE = /^\s*(`{3,}|~{3,})\s*([\w#+.-]*)\s*$/;
@@ -248,7 +277,8 @@ function parseList(lines: string[], start: number): { block: Block; next: number
   return { block: { kind: "list", items, ordered, start: startNum }, next: i };
 }
 
-const INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\)|(?<![\w*])\*[^*\n]+\*(?!\w)|https?:\/\/[^\s<>()，。）]+)/g;
+const INLINE_RE =
+  /(`[^`\n]+`|!\[[^\]\n]*\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\)|(?<![\w*])\*[^*\n]+\*(?!\w)|https?:\/\/[^\s<>()，。）]+)/g;
 
 function renderInline(text: string, keyBase = "i"): React.ReactNode[] {
   const out: React.ReactNode[] = [];
@@ -268,6 +298,10 @@ function renderInline(text: string, keyBase = "i"): React.ReactNode[] {
           {token.slice(1, -1)}
         </code>
       );
+    } else if (token.startsWith("![")) {
+      const im = token.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      if (im) out.push(<MdImage key={key} alt={im[1]} src={im[2]} />);
+      else out.push(token);
     } else if (token.startsWith("**") || token.startsWith("__")) {
       out.push(<strong key={key} className="font-semibold text-fg">{renderInline(token.slice(2, -2), key)}</strong>);
     } else if (token.startsWith("~~")) {
@@ -289,19 +323,91 @@ function renderInline(text: string, keyBase = "i"): React.ReactNode[] {
   return out;
 }
 
+function LocalWorkspaceImage({ absPath, alt }: { absPath: string; alt: string }) {
+  const { dataUrl, error, load } = useAssetPreview(absPath);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  if (dataUrl) {
+    return (
+      <figure className="my-2 inline-block max-w-full">
+        <img src={dataUrl} alt={alt} className="max-h-[420px] max-w-full rounded-xl border border-line/70 object-contain" />
+        {alt && <figcaption className="mt-1 text-center text-[11.5px] text-fg-muted">{alt}</figcaption>}
+      </figure>
+    );
+  }
+  if (error) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-md border border-line bg-subtle px-2 py-0.5 text-xs text-fg-muted">
+        图片无法加载：{alt || absPath}
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 text-xs text-fg-faint">
+      正在加载图片…
+    </span>
+  );
+}
+
+function MdImage({ alt, src }: { alt: string; src: string }) {
+  const docCtx = React.useContext(MarkdownDocumentContext);
+  const cleanSrc = src.trim();
+  if (/^(?:https?:\/\/|data:image\/)/i.test(cleanSrc)) {
+    return (
+      <figure className="my-2 inline-block max-w-full">
+        <img
+          src={cleanSrc}
+          alt={alt}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          className="max-h-[420px] max-w-full rounded-xl border border-line/70 object-contain"
+        />
+        {alt && <figcaption className="mt-1 text-center text-[11.5px] text-fg-muted">{alt}</figcaption>}
+      </figure>
+    );
+  }
+  if (docCtx?.basePath) {
+    const abs = resolveRelativeWorkspacePath(docCtx.basePath, cleanSrc);
+    if (abs) return <LocalWorkspaceImage absPath={abs} alt={alt} />;
+  }
+  return (
+    <span className="inline-flex items-center rounded-md border border-line/70 bg-subtle px-2 py-0.5 font-code text-xs text-fg-muted">
+      {alt || cleanSrc}
+    </span>
+  );
+}
+
 // Only an answer with verified, turn-local files provides a handler.
 export const ArtifactLinks = React.createContext<((id: string, label: React.ReactNode) => React.ReactNode) | null>(null);
 
 function MdLink({ href, children }: { href: string; children: React.ReactNode }) {
   const renderArtifact = React.useContext(ArtifactLinks);
+  const docCtx = React.useContext(MarkdownDocumentContext);
   if (href.startsWith("artifact:")) return <>{renderArtifact?.(href.slice("artifact:".length), children) ?? children}</>;
+  const isAnchor = href.startsWith("#");
+  const relativeAbs = !isAnchor && docCtx?.basePath ? resolveRelativeWorkspacePath(docCtx.basePath, href) : null;
   return (
     <a
       href={href}
       className="text-blue underline decoration-blue/30 underline-offset-2 hover:decoration-blue"
       onClick={(e) => {
         e.preventDefault();
-        if (/^https?:\/\//.test(href)) void openSmartUrl(href).catch(() => window.open(href, "_blank"));
+        if (isAnchor) {
+          const slug = decodeURIComponent(href.slice(1)).trim();
+          if (!slug) return;
+          const byId = document.getElementById(slug);
+          const target = byId ?? document.querySelector(`[data-heading-slug="${CSS.escape(slugifyHeading(slug))}"]`);
+          target?.scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
+        if (/^https?:\/\//.test(href)) {
+          void openSmartUrl(href).catch(() => window.open(href, "_blank"));
+          return;
+        }
+        if (relativeAbs && docCtx?.onOpenRelativePath) {
+          docCtx.onOpenRelativePath(relativeAbs);
+        }
       }}
     >
       {children}
@@ -397,33 +503,134 @@ function HighlightedCode({ tokens }: { tokens: SyntaxToken[] }) {
     : group.text)}</>;
 }
 
+function readAppTheme(override?: "light" | "dark"): "light" | "dark" {
+  if (override) return override;
+  if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") return "dark";
+  return "light";
+}
+
+function inferCodeTitle(kind: PreviewKind, content: string, lang: string): string {
+  if (kind === "html") {
+    const titleMatch = content.match(/<title[^>]*>([^<]{1,64})<\/title>/i);
+    if (titleMatch?.[1]?.trim()) return titleMatch[1].trim();
+  }
+  return `${previewKindLabel(kind)}${lang ? ` (${lang.toLowerCase()})` : ""}`;
+}
+
 const CodeBlock = React.memo(function CodeBlock({ lang, content, open, streaming }: {
   lang: string; content: string; open: boolean; streaming: boolean;
 }) {
+  const docCtx = React.useContext(MarkdownDocumentContext);
   // An unfinished fence grows every frame. Keep one text node until the fence
   // closes, then tokenize once. Even an unclosed final reply gets highlighting.
   const plain = open && streaming;
-  const tokens = useMemo(() => plain ? null : highlightCode(content, lang), [content, lang, plain]);
+  const previewKind = !plain ? detectCodeBlockPreviewKind(lang, content) : null;
+  const defaultPreview = previewKind === "mermaid" && (docCtx?.autoPreviewMermaid ?? true);
+  const [mode, setMode] = useState<"code" | "preview">(() => (defaultPreview ? "preview" : "code"));
+  const tokens = useMemo(() => (plain || mode === "preview") ? null : highlightCode(content, lang), [content, lang, plain, mode]);
+  const theme = readAppTheme(docCtx?.theme);
+
+  const openInRightPreview = () => {
+    if (!previewKind) return;
+    usePreviewStore.getState().openPreview({
+      title: inferCodeTitle(previewKind, content, lang),
+      kind: previewKind,
+      content,
+      language: lang || previewKind,
+      source: "codeblock",
+      initialMode: "preview"
+    });
+  };
+
   return (
     <div className="group/code overflow-hidden rounded-xl border border-line/70 bg-subtle/90">
-      <div className="flex h-8 items-center justify-between border-b border-line/50 bg-subtle px-3.5 pr-2 font-code text-[11px] text-fg-faint">
-        <span className="lowercase">{lang || "code"}</span>
-        {content.trim().length > 0 && (
-          <CopyButton
-            text={content}
-            className="h-6 px-2 text-fg-muted opacity-80 hover:opacity-100"
-            label={open ? "复制片段" : "复制代码"}
-          />
-        )}
+      <div className="flex h-8 items-center justify-between gap-2 border-b border-line/50 bg-subtle px-3 pr-2 font-code text-[11px] text-fg-faint">
+        <span className="truncate lowercase">{lang || "code"}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          {previewKind && (
+            <>
+              <div role="tablist" aria-label="代码块视图切换" className="inline-flex items-center rounded-md bg-surface/80 p-0.5 font-sans">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "code"}
+                  onClick={() => setMode("code")}
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+                    mode === "code" ? "bg-active font-medium text-fg" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  <Code2 size={11} />
+                  代码
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "preview"}
+                  onClick={() => setMode("preview")}
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+                    mode === "preview" ? "bg-active font-medium text-fg" : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  <Eye size={11} />
+                  预览
+                </button>
+              </div>
+              <button
+                type="button"
+                title="在右侧预览面板打开（支持分屏、视口切换与批注修改）"
+                onClick={openInRightPreview}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 font-sans text-[11px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              >
+                <PanelRightOpen size={12} />
+                <span className="hidden sm:inline">右侧预览</span>
+              </button>
+            </>
+          )}
+          {content.trim().length > 0 && (
+            <CopyButton
+              text={content}
+              className="h-6 px-2 font-sans text-fg-muted opacity-80 hover:opacity-100"
+              label={open ? "复制片段" : "复制代码"}
+            />
+          )}
+        </div>
       </div>
-      <pre className="m-0 overflow-x-auto px-3.5 py-2.5 font-code text-[12px] leading-[1.68] text-fg">
-        <code>{tokens === null ? content : <HighlightedCode tokens={tokens} />}</code>
-      </pre>
+
+      {mode === "preview" && previewKind ? (
+        <div className="bg-surface">
+          {previewKind === "html" && (
+            <HtmlSandboxFrame html={content} title={inferCodeTitle(previewKind, content, lang)} theme={theme} autoHeight />
+          )}
+          {previewKind === "svg" && <SvgPreviewView source={content} title={inferCodeTitle(previewKind, content, lang)} compact />}
+          {previewKind === "mermaid" && <MermaidView source={content} theme={theme} compact />}
+          {previewKind === "table" && (
+            <TablePreviewView source={content} delimiter={isTsvSource(undefined, lang, content) ? "\t" : ","} compact />
+          )}
+        </div>
+      ) : (
+        <pre className="m-0 overflow-x-auto px-3.5 py-2.5 font-code text-[12px] leading-[1.68] text-fg">
+          <code>{tokens === null ? content : <HighlightedCode tokens={tokens} />}</code>
+        </pre>
+      )}
     </div>
   );
 });
 
-function renderBlocks(blocks: Block[], keyBase: string, offset = 0, streaming = false): React.ReactNode[] {
+const CALLOUT_STYLE: Record<string, { label: string; border: string; bg: string; text: string; Icon: typeof Info }> = {
+  NOTE: { label: "备注", border: "border-blue/50", bg: "bg-blue/5", text: "text-blue", Icon: Info },
+  TIP: { label: "提示", border: "border-green/50", bg: "bg-green/5", text: "text-green", Icon: Lightbulb },
+  IMPORTANT: { label: "重要", border: "border-purple-500/50", bg: "bg-purple-500/5", text: "text-purple-500", Icon: AlertCircle },
+  WARNING: { label: "注意", border: "border-amber/60", bg: "bg-amber-bg/70", text: "text-amber", Icon: AlertTriangle },
+  CAUTION: { label: "警告", border: "border-red/60", bg: "bg-red-bg/70", text: "text-red", Icon: ShieldAlert }
+};
+
+function renderBlocks(
+  blocks: Block[],
+  keyBase: string,
+  offset = 0,
+  streaming = false,
+  headingCounts?: Map<string, number>
+): React.ReactNode[] {
   return blocks.map((block, idx) => {
     const key = `${keyBase}_${offset + idx}`;
     switch (block.kind) {
@@ -439,17 +646,46 @@ function renderBlocks(blocks: Block[], keyBase: string, offset = 0, streaming = 
               : block.level === 3
                 ? "mt-2 text-[14.5px] font-semibold"
                 : "mt-2 text-[13.5px] font-semibold";
-        return <div key={key} className={`${cls} leading-snug text-fg`}>{renderInline(block.text, key)}</div>;
+        const slug = slugifyHeading(block.text);
+        let headingId: string | undefined;
+        if (!streaming && headingCounts) {
+          const seen = (headingCounts.get(slug) ?? 0) + 1;
+          headingCounts.set(slug, seen);
+          headingId = seen === 1 ? slug : `${slug}-${seen}`;
+        }
+        return (
+          <div key={key} id={headingId} data-heading-slug={slug} className={`${cls} scroll-mt-4 leading-snug text-fg`}>
+            {renderInline(block.text, key)}
+          </div>
+        );
       }
       case "hr":
         return <hr key={key} className="my-1 border-0 border-t border-line" />;
-      case "quote":
+      case "quote": {
+        const quoteLines = block.text.split("\n");
+        const calloutMatch = quoteLines[0]?.trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+        if (calloutMatch) {
+          const kind = calloutMatch[1].toUpperCase();
+          const style = CALLOUT_STYLE[kind];
+          const Icon = style.Icon;
+          const rest = [calloutMatch[2], ...quoteLines.slice(1)].join("\n").trim();
+          return (
+            <div key={key} className={`rounded-r-xl border-l-[3px] px-3.5 py-2.5 ${style.border} ${style.bg}`}>
+              <div className={`mb-1 flex items-center gap-1.5 text-xs font-semibold ${style.text}`}>
+                <Icon size={13} aria-hidden />
+                <span>{style.label}</span>
+              </div>
+              {rest && <div className="flex flex-col gap-2 text-fg">{renderBlocks(parseBlocks(rest), key, 0, streaming)}</div>}
+            </div>
+          );
+        }
         // 左侧竖线式引用（Codex / GitHub 观感），不用色块包裹
         return (
           <blockquote key={key} className="m-0 border-l-2 border-line pl-3 text-fg-muted">
             <div className="flex flex-col gap-2">{renderBlocks(parseBlocks(block.text), key, 0, streaming)}</div>
           </blockquote>
         );
+      }
       case "table":
         return (
           <div key={key} className="overflow-x-auto">
@@ -571,7 +807,10 @@ function MarkdownView({ text, className = "", trailing, streaming = false }: Mar
   const last = useRef<StreamMarkdown | null>(null);
   const frame = useMemo(() => streaming ? streamMarkdown(visibleText, last.current) : null, [visibleText, streaming]);
   useLayoutEffect(() => { last.current = frame; }, [frame]);
-  const content = useMemo(() => frame?.content ?? renderBlocks(parseBlocks(visibleText), "md"), [frame, visibleText]);
+  const content = useMemo(
+    () => frame?.content ?? renderBlocks(parseBlocks(visibleText), "md", 0, false, new Map()),
+    [frame, visibleText]
+  );
   return (
     <div className={`flex min-w-0 flex-col gap-2.5 break-words ${className}`}>
       {content}

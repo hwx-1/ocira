@@ -34,15 +34,21 @@ async function enqueue(params: Record<string, unknown>) {
   return rows.find(task => task.id === taskId)!;
 }
 
-it("defaults Git projects to worktrees for both start and enqueue without touching local drafts", async () => {
-  const queued = await enqueue({ workspace: project });
+it("defaults Git projects to local for both start and enqueue, and supports explicit worktree isolation without touching local drafts", async () => {
+  const defaultQueued = await enqueue({ workspace: project });
+  expect(defaultQueued.isolation).toBe("local");
+  expect(defaultQueued.worktreePath).toBeFalsy();
+  const defaultStarted = await app.rpc<{ taskId: string }>("task.start", { workspace: project, prompt: "test" });
+  expect(defaultStarted).toMatchObject({ isolation: "local", workspacePath: project });
+
+  const queued = await enqueue({ workspace: project, isolation: "worktree" });
   expect(queued.isolation).toBe("worktree");
   expect(queued.worktreePath).toBeFalsy(); // created only on claim
   expect(await app.rpc("task.claim", { taskId: queued.id })).toMatchObject({ claimed: true });
   const claimed = (await app.rpc<Task[]>("task.list")).find(row => row.id === queued.id)!;
   expect(claimed.worktreePath).toBeTruthy();
   expect(fs.existsSync(path.join(claimed.worktreePath!, "draft.txt"))).toBe(false);
-  const started = await app.rpc<{ taskId: string }>("task.start", { workspace: project, prompt: "test" });
+  const started = await app.rpc<{ taskId: string }>("task.start", { workspace: project, isolation: "worktree", prompt: "test" });
   expect(started).toMatchObject({ isolation: "worktree", workspacePath: project });
   const task = (await app.rpc<Task[]>("task.list")).find(row => row.id === started.taskId)!;
   expect(task.worktreePath).toBeTruthy();
@@ -57,7 +63,8 @@ it("keeps explicit local and non-Git projects usable, rejects invalid choices", 
   expect((await enqueue({ workspace: other })).isolation).toBe("local");
   const nested = path.join(project, "nested");
   fs.mkdirSync(nested);
-  await expect(enqueue({ workspace: nested })).rejects.toThrow(/根目录/);
+  expect(await enqueue({ workspace: nested })).toMatchObject({ workspacePath: nested, isolation: "local" });
+  await expect(enqueue({ workspace: nested, isolation: "worktree" })).rejects.toThrow(/根目录/);
   expect(await enqueue({ workspace: nested, isolation: "local" })).toMatchObject({ workspacePath: nested, isolation: "local" });
   await expect(enqueue({ workspace: other, isolation: "worktree" })).rejects.toThrow(/Git/);
   await expect(enqueue({ workspace: project, isolation: "typo" })).rejects.toThrow(/isolation/);

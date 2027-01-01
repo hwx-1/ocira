@@ -1,4 +1,4 @@
-import { createEntry, deleteEntry, listDir, openExternal, readBatch, readFile, renameEntry, writeFile } from "../../system/fs-ops.js";
+import { createEntry, deleteEntry, listDir, listExternalOpeners, openExternal, readBatch, readFile, renameEntry, writeFile } from "../../system/fs-ops.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
@@ -39,9 +39,12 @@ export class FileRpc {
       reply(result);
     },
     "fs.openExternal": ({ params, reply }) => {
-      // 用户在编辑器里显式发起：用设置页配置的外部应用（或系统默认程序）打开文件
+      // 用户在编辑器或顶部工具栏显式发起：用 Cursor / VS Code / 系统默认程序打开目录或文件
       const result = openExternal(String(params.path || ""), typeof params.app === "string" ? params.app : undefined);
       reply(result);
+    },
+    "fs.listOpeners": ({ reply }) => {
+      reply({ openers: listExternalOpeners() });
     }
   };
 }

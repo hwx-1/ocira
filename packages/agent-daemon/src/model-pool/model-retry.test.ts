@@ -53,11 +53,17 @@ describe("model transport retries", () => {
     ]) expect(retryableFailure(error)).toBeUndefined();
   });
 
-  it("bounds Gemini signature recovery to the step budget, without retrying arbitrary 400 messages", async () => {
+  it("only resends once after a wire-confirmed context change, never for an identical signature or ordinary 400", async () => {
     const error = new GeminiSignatureRejectedError();
     const request = vi.fn().mockRejectedValue(error);
-    await expect(new ModelRetryBudget().run(request)).rejects.toThrow(/Gemini.*已重试 4 次/);
-    expect(request).toHaveBeenCalledTimes(5);
+    await expect(new ModelRetryBudget().run(request)).rejects.toBe(error);
+    expect(request).toHaveBeenCalledTimes(1);
+    const repaired = vi.fn().mockRejectedValue(new GeminiSignatureRejectedError(true));
+    const onRetry = vi.fn();
+    await expect(new ModelRetryBudget(undefined, onRetry).run(repaired)).rejects.toThrow(/Gemini/);
+    expect(repaired).toHaveBeenCalledTimes(2);
+    expect(onRetry).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ delayMs: 0, limit: 1 }));
+    expect(delay).not.toHaveBeenCalled();
     expect(retryableFailure({ statusCode: 400, message: "Corrupted thought signature." })).toBeUndefined();
     expect(retryableFailure({ name: "AI_ToolExecutionError", cause: error })).toBeUndefined();
   });
@@ -65,16 +71,37 @@ describe("model transport retries", () => {
   it("bounds retries without any UI observer, tracks jitter and honors server delay", async () => {
     const request = vi.fn().mockRejectedValueOnce({ statusCode: 429, responseHeaders: { "retry-after": "3" } })
       .mockRejectedValue(reset);
-    await expect(new ModelRetryBudget().run(request)).rejects.toThrow("已重试 4 次");
-    expect(request).toHaveBeenCalledTimes(5);
+    await expect(new ModelRetryBudget().run(request)).rejects.toThrow("已重试 6 次");
+    expect(request).toHaveBeenCalledTimes(7);
     expect(delay.mock.calls[0][0]).toBe(3000);
-    for (let i = 1; i < 4; i++) {
-      expect(delay.mock.calls[i][0]).toBeGreaterThanOrEqual(400 * 2 ** i);
-      expect(delay.mock.calls[i][0]).toBeLessThanOrEqual(600 * 2 ** i);
+    for (let i = 1; i < 6; i++) {
+      expect(delay.mock.calls[i][0]).toBeGreaterThanOrEqual(Math.min(15_000, 800 * 2 ** i) * 0.8);
+      expect(delay.mock.calls[i][0]).toBeLessThanOrEqual(Math.ceil(Math.min(15_000, 800 * 2 ** i) * 1.2));
     }
     await expect(new ModelRetryBudget().wait({ status: 503, headers: { "Retry-After": "600" } }, "request"))
       .rejects.toThrow("超过自动等待上限");
-    expect(delay).toHaveBeenCalledTimes(4);
+    expect(delay).toHaveBeenCalledTimes(6);
+  });
+
+  it.each([{ status: 503 }, { status: 429 }, { code: "ECONNRESET" }, { code: "ENOTFOUND" }])(
+    "covers 30 to 60 seconds of transient errors %j", async failure => {
+      const request = vi.fn().mockRejectedValue(failure);
+      await expect(new ModelRetryBudget().run(request)).rejects.toThrow(/已重试 6 次/);
+      const total = delay.mock.calls.reduce((sum, args) => sum + Number(args[0]), 0);
+      expect(total).toBeGreaterThanOrEqual(30_000);
+      expect(total).toBeLessThanOrEqual(60_000);
+    }
+  );
+
+  it("never cuts short Retry-After or lets cumulative backoffs exceed a minute", async () => {
+    const request = vi.fn().mockRejectedValue({ status: 429, headers: { "Retry-After": "35" } });
+    await expect(new ModelRetryBudget().run(request)).rejects.toThrow(/超过自动等待上限/);
+    expect(delay.mock.calls.map(args => args[0])).toEqual([35_000]);
+  });
+
+  it("retries DNS lookup failures (ENOTFOUND) as transient transport errors", () => {
+    expect(retryableFailure(new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } }))?.reason).toBe("ENOTFOUND");
+    expect(retryableFailure(new Error("getaddrinfo ENOTFOUND api.example.com"))?.reason).toBe("ENOTFOUND");
   });
 
   it("cancels before reconnecting and keeps secrets out of progress events", async () => {
@@ -112,9 +139,9 @@ describe("model transport retries", () => {
 
   it("shares one budget across mid-stream failures and failed reconnects", async () => {
     const send = vi.fn().mockResolvedValueOnce(stream()).mockRejectedValue(reset);
-    await expect(read(withModelRetries(modelWith(send)))).rejects.toThrow("已重试 5 次");
-    expect(send).toHaveBeenCalledTimes(6);
-    expect(delay).toHaveBeenCalledTimes(5);
+    await expect(read(withModelRetries(modelWith(send)))).rejects.toThrow("已重试 6 次");
+    expect(send).toHaveBeenCalledTimes(7);
+    expect(delay).toHaveBeenCalledTimes(6);
   });
 
   it("reconnects an idle stream and releases its reader without timing out live streams", async () => {

@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { TaskModelChoice, SandboxMode, TurnCollaborationMode } from "@myagent/protocol-sdk";
+import type { ArtifactDeliveryMode, TaskModelChoice, SandboxMode, TurnCollaborationMode } from "@myagent/protocol-sdk";
 import type { TaskTurnIntent } from "../../orchestrator/prompt-intent.js";
 import type { TaskModelSelection } from "../../orchestrator/dag-engine.js";
 
@@ -17,6 +17,7 @@ export interface TaskRoundExecution {
   groupBoardMode?: boolean;
   groupRequestId?: number;
   groupStepKind?: import("../groups/plans.js").GroupStepKind;
+  groupEnvironment?: { command?: string };
   /** Host-bound obligations only. No live execution authority is persisted. */
   deliveryContract?: import("../../delivery/contract.js").DeliveryContract;
   disableDocumentOutput?: boolean;
@@ -28,6 +29,8 @@ export interface TaskRoundExecution {
   autoWorkflow?: boolean;
   /** 单任务权限档位：只能在全局档位上收紧，运行时取两者中更严格的一档。 */
   sandboxMode?: SandboxMode;
+  /** 单任务产物交付方式（可选）：覆盖全局设置 */
+  artifactDeliveryMode?: ArtifactDeliveryMode;
   expertId?: string;
   attachmentIds: string[];
   modelChoice?: TaskModelChoice;

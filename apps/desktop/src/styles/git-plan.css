@@ -5,14 +5,14 @@
 .go-plan-modal {
   --plan-pad: clamp(16px, 4vw, 28px);
   display: flex; flex-direction: column; min-height: 0; width: min(568px, 100%);
-  max-height: min(calc(100dvh - 28px), 900px); border-radius: 18px; font-size: 13px;
+  max-height: min(calc(100dvh - 28px), 900px); border-radius: 18px; font-size: var(--fs-base);
   color: var(--text-primary); overflow-wrap: anywhere; user-select: text;
 }
 .go-plan-modal > :not(.go-plan, [role="presentation"]) { max-height: calc(100dvh - 32px); overflow: auto; }
 .go-plan { display: flex; flex-direction: column; min-height: 0; }
 .go-plan-head { display: flex; justify-content: space-between; gap: 10px; padding: 24px var(--plan-pad) 20px; }
-.go-plan-head h3 { margin: 0; font-size: 20px; line-height: 1.5; font-weight: 620; }
-.go-plan-head p { font-size: 14px; line-height: 1.65; margin: 5px 0 0; color: var(--text-secondary); }
+.go-plan-head h3 { margin: 0; font-size: var(--fs-3xl-plus); line-height: 1.5; font-weight: 620; }
+.go-plan-head p { font-size: var(--fs-lg); line-height: 1.65; margin: 5px 0 0; color: var(--text-secondary); }
 .go-plan-head button { flex: none; height: 32px; width: 32px; padding: 0; margin: -5px -8px 0 0; color: var(--text-secondary); }
 .go-plan-content { min-height: 0; padding: 2px var(--plan-pad); overflow: auto; overscroll-behavior: contain; }
 .go-plan-content > * + * { margin-top: 12px; }
@@ -24,29 +24,29 @@
 .go-commit-card > header:last-child { min-height: 39px; padding-top: 5px; }
 .go-commit-card label { cursor: pointer; color: var(--text-secondary); padding: 0 5px; margin: 0 -5px; border-radius: 6px; }
 .go-commit-card label:hover { background: var(--bg-subtle); }
-.go-commit-card p { margin: 8px 0 3px; font-size: 12px; color: var(--text-secondary); }
-.go-commit-card code { min-width: 0; font-family: var(--font-mono, monospace); font-size: 12.5px; overflow-wrap: anywhere; }
-.go-commit-card > header code { font-size: 13px; }
+.go-commit-card p { margin: 8px 0 3px; font-size: var(--fs-sm); color: var(--text-secondary); }
+.go-commit-card code { min-width: 0; font-family: var(--font-mono, monospace); font-size: var(--fs-sm-plus); overflow-wrap: anywhere; }
+.go-commit-card > header code { font-size: var(--fs-base); }
 .go-commit-card > header svg, .go-commit-card .oc-check { flex: none; }
-.go-commit-card > header > span, .go-commit-card label > span { flex: none; margin-left: auto; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.go-commit-card > header > span, .go-commit-card label > span { flex: none; margin-left: auto; font-size: var(--fs-sm); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .go-commit-card label > span > span { margin-left: 5px; font-family: var(--font-mono, monospace); }
 .go-commit-label { justify-content: space-between; margin: 9px 0 4px; font-weight: 510; }
-.go-commit-label button { margin-right: -6px; color: var(--text-secondary); font-size: 12.5px; }
+.go-commit-label button { margin-right: -6px; color: var(--text-secondary); font-size: var(--fs-sm-plus); }
 .go-commit-target textarea { display: block; width: 100%; background: var(--bg-main); padding: 9px 11px; line-height: 20px; border-radius: 8px; border: 1px solid var(--border); resize: vertical; min-height: 40px; max-height: 160px; }
-.go-plan-tip, .go-plan-more { margin-bottom: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
+.go-plan-tip, .go-plan-more { margin-bottom: 0; color: var(--text-secondary); font-size: var(--fs-sm); line-height: 1.65; }
 .go-plan-more summary { cursor: pointer; width: fit-content; }
 .go-plan-more[open] summary { margin-bottom: 8px; }
 .go-plan-more dl { display: grid; grid-template-columns: 1fr auto; margin: 8px 0; }
 .go-plan > footer { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; padding: 20px var(--plan-pad) 24px; gap: 10px; }
-.go-plan > footer .oc-button { min-height: 36px; min-width: 76px; border-radius: 8px; font-size: 13px; border: 1px solid var(--border); }
+.go-plan > footer .oc-button { min-height: 36px; min-width: 76px; border-radius: 8px; font-size: var(--fs-base); border: 1px solid var(--border); }
 .go-plan > footer .oc-button--primary { min-width: 132px; border-color: transparent; }
 .go-secondary-overlay { position: fixed; inset: 0; z-index: 170; display: grid; place-items: center; padding: 14px; grid-template-columns: minmax(0,1fr); }
-.go-secondary-overlay [role="alertdialog"] { overflow: auto; max-height: calc(100dvh - 28px); overflow-wrap: anywhere; padding: clamp(16px, 4vw, 24px); font-size: 13px; }
-.go-secondary-overlay [role="alertdialog"] h3 { line-height: 1.5; font-size: 17px; }
+.go-secondary-overlay [role="alertdialog"] { overflow: auto; max-height: calc(100dvh - 28px); overflow-wrap: anywhere; padding: clamp(16px, 4vw, 24px); font-size: var(--fs-base); }
+.go-secondary-overlay [role="alertdialog"] h3 { line-height: 1.5; font-size: var(--fs-2xl); }
 @media (width < 480px) {
   .go-plan-head { padding-block: 16px 12px; }
-  .go-plan-head h3 { font-size: 18px; }
-  .go-plan-head p { font-size: 13px; }
+  .go-plan-head h3 { font-size: var(--fs-2xl-plus); }
+  .go-plan-head p { font-size: var(--fs-base); }
   .go-commit-card { padding-inline: 9px; }
   .go-commit-card label, .go-commit-card header { gap: 7px; }
   .go-plan > footer { padding-block: 14px; }
@@ -59,36 +59,36 @@
   align-items: center; gap: 12px; min-height: 56px; color: var(--text-secondary);
 }
 .go-refs > div + div { border-top: 1px solid var(--border); }
-.go-refs .oc-choice, .go-refs code { font: 13px var(--font-mono, monospace); width: 100%; min-width: 0; color: var(--text-primary); }
+.go-refs .oc-choice, .go-refs code { font-family: var(--font-mono, monospace); font-size: var(--fs-base); width: 100%; min-width: 0; color: var(--text-primary); }
 .go-refs .oc-choice { background: transparent; padding-inline: 6px; margin-left: -6px; }
 .go-refs .oc-choice:hover { background: var(--bg-hover); }
 .go-ref-option, .go-outgoing header, .go-branch-warning { display: flex; align-items: center; gap: 9px; }
 .go-ref-option { color: var(--text-secondary); cursor: pointer; }
 .go-branch-warning svg { color: var(--amber); flex: none; }
 .go-plan .go-outgoing { margin-top: 20px; }
-.go-outgoing header { font-size: 14px; font-weight: 560; }
-.go-outgoing header > span { margin-left: auto; color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.go-outgoing header { font-size: var(--fs-lg); font-weight: 560; }
+.go-outgoing header > span { margin-left: auto; color: var(--text-secondary); font-size: var(--fs-sm); font-weight: 400; }
 .go-outgoing ul { list-style: none; margin: 5px 0 0; padding: 0; overflow-y: auto; max-height: min(200px, 30vh); }
 .go-outgoing li { display: flex; align-items: center; gap: 12px; justify-content: space-between; border-bottom: 1px solid var(--border); padding: 11px 2px; }
-.go-outgoing li code { flex: none; font-size: 12px; color: var(--text-tertiary); }
-.go-secondary-overlay [role="alertdialog"] h2 { margin: 1px 0 0; font-size: 17px; font-weight: 610; line-height: 1.48; }
-.go-secondary-overlay [role="alertdialog"] .oc-button { font-size: 13px; border-radius: 8px; min-height: 34px; }
+.go-outgoing li code { flex: none; font-size: var(--fs-sm); color: var(--text-tertiary); }
+.go-secondary-overlay [role="alertdialog"] h2 { margin: 1px 0 0; font-size: var(--fs-2xl); font-weight: 610; line-height: 1.48; }
+.go-secondary-overlay [role="alertdialog"] .oc-button { font-size: var(--fs-base); border-radius: 8px; min-height: 34px; }
 @media (width < 480px) {
   .go-refs > div { gap: 7px; grid-template-columns: 15px 55px minmax(0,1fr); }
   .go-refs { padding-inline: 10px; }
-  .go-refs .oc-choice, .go-refs code { font-size: 12px; }
+  .go-refs .oc-choice, .go-refs code { font-size: var(--fs-sm); }
 }
 
 .go-receipt { padding: 24px 14px 12px; text-align: center; }
 .go-receipt-mark { display: grid; place-items: center; margin: 0 auto; width: 46px; height: 46px; border-radius: 15px; background: var(--green-bg); color: var(--green); }
-.go-receipt h3 { font-size: 20px; font-weight: 620; margin: 18px 0 8px; }
-.go-receipt p { color: var(--text-secondary); margin: 0 0 22px; font-size: 13px; }
+.go-receipt h3 { font-size: var(--fs-3xl-plus); font-weight: 620; margin: 18px 0 8px; }
+.go-receipt p { color: var(--text-secondary); margin: 0 0 22px; font-size: var(--fs-base); }
 .go-receipt ul { padding: 0 15px; margin: 0; border: 1px solid var(--border); border-radius: 12px; list-style: none; text-align: left; }
 .go-receipt li { display: flex; align-items: center; gap: 13px; padding: 14px 0; }
 .go-receipt li + li { border-top: 1px solid var(--border); }
 .go-receipt li > div { flex: 1; min-width: 0; }
 .go-receipt li span { display: block; margin-top: 4px; color: var(--text-secondary); }
-.go-receipt li > code, .go-receipt li > svg { flex: none; color: var(--text-tertiary); font-size: 12px; }
+.go-receipt li > code, .go-receipt li > svg { flex: none; color: var(--text-tertiary); font-size: var(--fs-sm); }
 .go-receipt footer { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 24px; }
-.go-receipt footer .oc-button { min-height: 35px; border: 1px solid var(--border); font-size: 13px; gap: 7px; padding: 0 16px; border-radius: 8px; }
-.go-report-note { padding: 12px 20px 0; color: var(--amber); font-size: 13px; margin: 0; }
+.go-receipt footer .oc-button { min-height: 35px; border: 1px solid var(--border); font-size: var(--fs-base); gap: 7px; padding: 0 16px; border-radius: 8px; }
+.go-report-note { padding: 12px 20px 0; color: var(--amber); font-size: var(--fs-base); margin: 0; }

@@ -85,7 +85,7 @@ export interface StreamWithFallbackParams {
   cwd?: string;
   /** 任务节点允许本机 CLI 写入代码 */
   allowWrite?: boolean;
-  readOnlyGroupAnalysis?: boolean;
+  hostCliTools?: boolean;
   onRoute?: (info: { endpointId: string; logicalModelId: string; toolEventsObservable?: boolean }) => void;
   /** 内部：Provider 已产生文本或工具调用，禁止透明重试。 */
   onCandidateCommit?: () => void;

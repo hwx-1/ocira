@@ -81,7 +81,7 @@ export function parseBotPackageBundle(raw: unknown): BotPackageBundle {
         name: autoName.slice(0, 80),
         prompt: prompt.slice(0, 20_000),
         triggerType,
-        isolation: rec.isolation === "local" ? "local" : "worktree",
+        isolation: rec.isolation === "worktree" ? "worktree" : "local",
         schedule: typeof rec.schedule === "string" ? rec.schedule : null,
         timezone: typeof rec.timezone === "string" && rec.timezone.trim() ? rec.timezone.trim() : "Asia/Shanghai",
         webhookFilter,

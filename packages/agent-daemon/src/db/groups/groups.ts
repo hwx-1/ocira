@@ -84,6 +84,12 @@ export function createGroupsRepository(db: Database.Database) {
       .run(paths[0] ?? projectPath, JSON.stringify(paths), Date.now(), id).changes > 0;
   }
 
+  function updateGroupIsolation(id: string, isolation: "local" | "worktree"): boolean {
+    return db
+      .prepare("UPDATE groups SET isolation = ?, updated_at = ? WHERE id = ?")
+      .run(isolation, Date.now(), id).changes > 0;
+  }
+
   function updateGroupSoul(id: string, groupSoul: string): boolean {
     return db.prepare("UPDATE groups SET group_soul = ?, updated_at = ? WHERE id = ?").run(groupSoul, Date.now(), id).changes > 0;
   }
@@ -144,7 +150,7 @@ export function createGroupsRepository(db: Database.Database) {
   }
 
   return {
-    createGroup, getGroup, listGroups, renameGroup, updateGroupProjects, updateGroupSoul, deleteGroup, addGroupMember,
+    createGroup, getGroup, listGroups, renameGroup, updateGroupProjects, updateGroupIsolation, updateGroupSoul, deleteGroup, addGroupMember,
     removeGroupMember, listGroupMembers, groupMembership, groupAttemptCurrent, setGroupCoordinator
   };
 }

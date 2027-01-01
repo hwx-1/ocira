@@ -11,7 +11,7 @@ import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import {
   WorktreeCommitError, commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
 } from "../sandbox/git-worktree.js";
-import { extractGitErrorDetail, observeWorktreeDirty } from "../sandbox/worktree-transaction.js";
+import { deliverySnapshot, extractGitErrorDetail, observeWorktreeDirty } from "../sandbox/worktree-transaction.js";
 import type { ExecutionStopSummary, ExecutionTelemetry } from "../orchestrator/agent/governor.js";
 import { buildFailureDiagnostic, buildNoCommitDiagnostic, type DeliveryDiagnostic } from "./delivery-diagnostic.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
@@ -19,6 +19,7 @@ import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoin
 import { recordBotReminder } from "./bot-reminders.js";
 import { settleGroupRequests } from "./group-requests.js";
 import { recordBotReceipt, resumeReturnedRun } from "./bot-review.js";
+import { compactInterventions, type TaskInterventions } from "./task-reliability.js";
 
 interface Attempt {
   id: string;
@@ -30,6 +31,7 @@ interface Attempt {
 
 export interface TurnTranscript {
   content: string;
+  interventions?: TaskInterventions;
   /** Separate from the model answer. Only set by the host after an observed workflow failure. */
   failureReport?: string;
   followUp?: TurnFollowUp;
@@ -57,6 +59,9 @@ interface Intent {
   executionStop?: ExecutionStopSummary;
   executionTelemetry?: ExecutionTelemetry;
   diagnostic?: DeliveryDiagnostic;
+  baseRef?: string;
+  gitCode?: string;
+  gitStage?: string;
 }
 
 interface Settlement extends Intent {
@@ -65,6 +70,8 @@ interface Settlement extends Intent {
   instructionId?: number;
   commit?: boolean;
   reviewed?: WorktreeRevision;
+  localReview?: boolean;
+  cliResult?: import("../workers/cli-result.js").CliReceipt;
   checkedRevision?: WorktreeRevision;
   /** Cancelling or failing between two queued follow-ups has no active executor. */
   betweenRounds?: boolean;
@@ -148,7 +155,22 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
   const rawTranscript = intent.transcript?.content;
   // A text-only exit cannot satisfy a requested code delivery. Recheck here so
   // that normal completion and recovery apply the same gate before releasing dependants.
-  const stepKind = task.groupId && intent.status === "completed" ? boardFor(task)?.planKind : undefined;
+  const board = task.groupId ? boardFor(task) : undefined;
+  const stepKind = intent.status === "completed" ? board?.planKind : undefined;
+  // Local plans deliver workspace files, with no Git branch or commit to attest.
+  const worktreePlan = task.isolation === "worktree" && !!board?.planSourceId;
+  let snapshot: ReturnType<typeof deliverySnapshot> | undefined;
+  if (worktreePlan && task.worktreePath && task.baseRef) {
+    try { snapshot = deliverySnapshot(task.worktreePath, task.baseRef); }
+    catch { intent.gitCode ??= "VERIFICATION_FAILED"; }
+  }
+  const verifiedSnapshot = snapshot && !snapshot.dirty && snapshot.actualBranch === task.branchName &&
+    snapshot.treeSha === intent.revision?.tree && snapshot.headSha === committed?.commitSha &&
+    intent.baseRef === task.baseRef ? snapshot : undefined;
+  if (worktreePlan && intent.status === "completed" && stepKind !== "edit" && (!stepKind || !verifiedSnapshot)) {
+    intent = { ...intent, status: "failed", evidence: undefined, continueNext: false,
+      error: "无法核验任务类型、分支、基线或提交快照，已保留现场。" };
+  }
   if (readOnlyGroupFiles(stepKind) && committed && (committed.hasChanges || committed.commitSha !== task.baseRef)) {
     intent = rejectReadOnlyChanges(intent);
     intent.diagnostic = buildFailureDiagnostic({
@@ -164,8 +186,11 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       workerTranscript: rawTranscript
     });
   }
-  if (stepKind === "edit" &&
-      (!committed?.hasChanges || committed.commitSha === task.baseRef)) {
+  if (stepKind === "edit" && (task.isolation === "worktree"
+      ? !verifiedSnapshot || !committed?.hasChanges || committed.commitSha === task.baseRef ||
+        !intent.operationId || !intent.revision || intent.revision.parent === committed.commitSha ||
+        verifiedSnapshot.treeSha === verifiedSnapshot.baseTree
+      : (intent.files?.applied ?? 0) <= 0)) {
     const dirty = intent.files?.dirty ?? (task.worktreeState === "active" && task.worktreePath && task.branchName && task.baseRef
       ? observeWorktreeDirty(worktree(task)) : undefined);
     const { diagnostic, error } = buildNoCommitDiagnostic({
@@ -179,6 +204,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       executionTelemetry: intent.executionTelemetry,
       workerTranscript: rawTranscript
     });
+    if (!intent.operationId) committed = undefined;
     intent = {
       ...intent,
       status: "failed",
@@ -205,6 +231,14 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
         workerTranscript: rawTranscript
       })
     };
+  }
+  if (stepKind === "edit" && intent.status === "completed" && !intent.files && !board?.deliveryContract?.outputs.length) {
+    // A CLI edit can have a verified non-empty Git diff but no daemon file operations.
+    intent.files = { outcome: "satisfied", required: 0, missing: 0, applied: 0 };
+  }
+  if (intent.diagnostic) {
+    intent.diagnostic.git = { ...intent.diagnostic.git, ...snapshot, worktreePath: task.worktreePath ?? undefined,
+      stage: intent.gitStage ?? intent.failure?.stage ?? "verification", code: intent.gitCode ?? intent.diagnostic.cause };
   }
   const { status, error, input, evidence } = intent;
   // Never publish a model's completion claim after the actual delivery failed.
@@ -274,7 +308,18 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       ...(status === "interrupted" && { reason: "daemon-restart" })
     };
     // Retain compact evidence independently of editable conversation history. No prompts, tool output or questions.
-    const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks, files: intent.files,
+    const recovery = task.round === 1 && projections.board?.planSourceId ?
+      db.db.prepare("SELECT plan_recovery AS code FROM group_board_tasks WHERE id=? AND task_id=?")
+        .get(projections.board.id, taskId) as { code?: string } | undefined : undefined;
+    const actions = [...(intent.transcript?.interventions?.actions ?? [])];
+    if (intent.checks?.some(c => c.superseded && (c.status === "failed" || c.status === "stale"))) actions.push("check");
+    if (recovery?.code === "draft" || recovery?.code === "draft_check") actions.push("delivery");
+    if (recovery?.code === "environment" || recovery?.code === "delivery" ||
+        recovery?.code === "restart" || recovery?.code === "connection") actions.push(recovery.code);
+    const interventions = compactInterventions(status, { ...intent.transcript?.interventions, actions }, error);
+    const proof = { status, evidence, baseRef: task.baseRef, baseTree: snapshot?.baseTree,
+      ...(status === "interrupted" && { snapshot }), ...operation, revision: intent.revision, checks: intent.checks, files: intent.files,
+      ...(Object.keys(interventions).length && { interventions }),
       ...(status === "failed" && intent.diagnostic && { diagnostic: intent.diagnostic }),
       commitSha: committed?.commitSha, checkedCommit: !!(committed && intent.checkedCommit), delivery: receipt.delivery };
     db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")
@@ -336,7 +381,7 @@ function settleWorktreeCommit(
           : undefined;
         const checked = options.checkedRevision;
         const checkedCommit = !!checked && checked.branch === branch && checked.parent === parent && checked.tree === tree;
-        const prepared = { ...intent, revision, operationId, checkedCommit };
+        const prepared = { ...intent, baseRef: task.baseRef ?? undefined, revision, operationId, checkedCommit };
         prepare(attempt, prepared);
         intent = prepared;
         return operationId ?? attempt.id;
@@ -352,6 +397,8 @@ function settleWorktreeCommit(
       : new WorktreeCommitError("GIT_COMMIT_FAILED", "Git 提交失败", extractGitErrorDetail(err)).userMessage();
     return {
       intent: {
+        gitCode: err instanceof WorktreeCommitError ? err.code : "GIT_COMMIT_FAILED",
+        gitStage: intent.operationId ? "commit" : "snapshot",
         operationId: intent.operationId,
         files: intent.files,
         revision: intent.revision,
@@ -382,11 +429,22 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
     ? "没有本轮可交接的产出，未启动后续任务。" : undefined);
   const worker = task.workerId ? db.getWorker(task.workerId) : undefined;
   const hasContract = Boolean(worker?.run_task_id && db.getRunTask(worker.run_task_id)?.contract_json);
+  const resumedDraft = board?.planSourceId && db.db.prepare(
+    "SELECT 1 FROM group_board_tasks WHERE id=? AND task_id=? AND plan_recovery='draft_check'"
+  ).get(board.id, task.id);
+  const missingRecheck = resumedDraft && !options.reviewed &&
+    !options.checks?.some(check => !check.superseded && check.status === "passed" && check.exitCode === 0 && check.digest);
   const verdict = assessOutcome({
     status: options.status, round: task.round, error: options.error, input: options.input,
     cli: worker?.agent_kind === "cli",
-    reviewed: !!options.reviewed, unverifiable: options.unverifiable, reportError, checks: options.checks,
-    strictChecks: hasContract || board?.planKind === "verify"
+    cliResult: worker?.agent_kind === "cli" && options.cliResult?.workerId === worker.id &&
+      options.cliResult.round === task.round && options.cliResult.instructionId === instruction?.id &&
+      (task.isolation === "local" || options.checkedRevision) ? options.cliResult : undefined,
+    reviewed: task.isolation === "worktree" ? !!options.reviewed : !!options.localReview,
+    unverifiable: options.unverifiable,
+    reportError: reportError || (missingRecheck && !options.checks?.some(c => !c.superseded && c.status !== "passed")
+      ? "已恢复上次草稿，仍需在当前文件上重新执行验证命令。" : undefined), checks: options.checks,
+    strictChecks: !!resumedDraft || hasContract || board?.planKind === "verify"
   });
   let intent: Intent = {
     ...verdict, transcript: options.transcript,
@@ -399,6 +457,9 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
   let committed: VerifiedCommit | undefined;
   const expected = board?.deliveryContract ?? db.getTaskRound(task.id, task.round)?.deliveryContract;
   const { result: files, verifyTree } = assessAttemptFiles(task, attempt.id, options.fileBaseline, expected?.outputs);
+  if (intent.status === "waiting_input" && options.fileBaseline?.issue && files?.outcome === "blocked") {
+    intent.files = files;
+  }
   if (files && intent.status !== "waiting_input") {
     intent.files = files;
     if (files.outcome !== "satisfied" && intent.status !== "cancelled" &&
@@ -457,6 +518,13 @@ export function prepareRecovery(task: TaskRow, retryId?: string) {
   }
   return () => {
     if (saved && current(task.id)?.id !== saved.id) return;
+    if (committed && intent.revision && saved) {
+      try { committed = inspectWorktreeCommit(worktree(task), intent.revision, intent.operationId ?? saved.id); }
+      catch {
+        committed = undefined;
+        intent = { status: "interrupted", error: "恢复前工作树发生变化，已保留现场。" };
+      }
+    }
     return finalize(task, saved ?? attemptFor(task), intent, committed);
   };
 }

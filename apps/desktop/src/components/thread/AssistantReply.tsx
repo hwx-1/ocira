@@ -15,6 +15,7 @@ export const AssistantReply = memo(function AssistantReply({
   state,
   label,
   ariaLabel,
+  lastFailure,
   codeCursor = false,
   children,
   actions
@@ -28,6 +29,7 @@ export const AssistantReply = memo(function AssistantReply({
   label?: string;
   /** 不显示装饰标签时仍保留无障碍名称（Codex 式无标题答案区：视觉上只有正文） */
   ariaLabel?: string;
+  lastFailure?: boolean;
   codeCursor?: boolean;
   children?: React.ReactNode;
   actions?: React.ReactNode;
@@ -38,7 +40,8 @@ export const AssistantReply = memo(function AssistantReply({
     return file ? <DocumentLink file={file}>{label}</DocumentLink> : label;
   } : null;
   return (
-    <article aria-label={label ?? ariaLabel} data-assistant-reply={state} className="group/answer flex min-w-0 w-full flex-col gap-2">
+    <article aria-label={label ?? ariaLabel} data-assistant-reply={state} data-last-failure={lastFailure || undefined}
+      tabIndex={lastFailure ? -1 : undefined} className="group/answer flex min-w-0 w-full flex-col gap-2">
       {label && (
         <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-muted">
           {state === "final" ? <CheckCircle2 size={12} aria-hidden className="text-green" /> :

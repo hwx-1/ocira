@@ -11,11 +11,22 @@
 import { stripQuotedAndCode } from "../intent/sanitize.js";
 export { stripQuotedAndCode };
 
+/** Scope guidance by declared outputs only. A Markdown input or a report
+ * alongside a code change must never narrow the checks for that change. */
+export function markdownOutputs(outputs?: readonly string[]): boolean {
+  return !!outputs?.length && outputs.every(file => /\.(?:mdx?|markdown)$/iu.test(file));
+}
+
 /** Extensions that always represent workspace/code/data files rather than standalone document artifacts. */
 const WORKSPACE_NON_DOC_EXT = /(?<![\w./-])(?!tokens\.json\b)[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|jsonc|yaml|yml|toml|ini|env|csv|tsv|txt|html|htm|css|scss|less|sql|xml|sh|bash|zsh|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|vue|svelte|astro|graphql|gql|prisma|proto)\b/iu;
 
 /** Extensions of document formats that may live either in the workspace or as session artifacts. */
 const DOC_FILE_NAME = /(?<![\w./-])[\w./-]+\.(?:md|markdown|docx|pptx?|pdf)\b/iu;
+
+// An explicit relative output such as plans/investigation.md is a repository
+// file even outside the usual src/ or docs/ folders. Match the destination
+// next to the creation verb, never a URL or a path cited as source material.
+const CREATE_PROJECT_DOCUMENT = /(?:新增|新建|创建|生成|编写|撰写|\b(?:add|create|write|generate)\b)[ \t]*(?:(?:文件|文档|报告|file\b)[ \t]*[：:]?[ \t]*)?\x60?(?:\.\/)?(?:[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\/)+[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.(?:md|markdown|docx|pptx?|pdf)\b/iu;
 
 /** Explicit workspace path or location cue ("docs/...", "项目目录", "项目里", "仓库里", "当前目录"). */
 const WORKSPACE_LOCATION = /(?:(?:^|[\s，,。；;（(])(?:src|apps|packages|docs|scripts|tests?|config|public|assets)\/[\w./-]*|项目(?:目录|里|内|中)|工作区(?:里|内|中)?|仓库(?:里|内|中)?|当前目录|本地目录)/iu;
@@ -46,6 +57,7 @@ const NON_DOC_FORMAT_FILE = /(?:生成|创建|新建|写[一个份]?|保存到|�
 export function hasExplicitWorkspaceFileTarget(raw: string): boolean {
   const text = stripQuotedAndCode(raw);
   if (!text) return false;
+  if (CREATE_PROJECT_DOCUMENT.test(text)) return true;
   if (WORKSPACE_DOC_WRITE.test(text)) return true;
   if (EXPLICIT_NON_DOC_FILE_TARGET.test(text)) return true;
   if (!WORKSPACE_LOCATION.test(text) && STANDALONE_ARTIFACT_CUE.test(text)) return false;

@@ -28,6 +28,7 @@ function stripQuotedAndCode(raw: string): string {
 /** 只把查询进度的短句当作查询，避免把“实现进度查询功能”误判为查询。 */
 export function isGroupProgressQuery(content: string): boolean {
   const text = stripQuotedAndCode(content).replace(/[@＠][^\s，,。:：]+[，,。:：]*/g, "").trim().replace(/[？?！!。]+$/, "");
+  if (/^(?:(?:这个|这些|刚才的|上次的|这次|本轮|任务|计划|步骤|你们|又|还|都|怎么回事|，|\s)*)(?:为什么|为啥|怎么|为何)(?:又|还|总是|一直|直接|就|都|会|自动|突然|被|\s)*(?:(?:没能|没有|未能|没法|没办法|未|没|无法|不能)(?:全部)?(?:完成|执行|继续|跑完|做完|通过验收)|(?:暂停|失败|停下|停住|中断|卡住|被跳过))(?:了|的|呢|啊|呀|吗|\s)*$/u.test(text)) return true;
   return /^(?:(?:请|帮我|麻烦|看下|看看|查一下|查看|查询|汇报|同步|说下|告诉我|现在|目前|当前|一下|这个|那个|刚才的|群里|所有|各个|你们|的|任务板|任务|项目|工作|执行|开发|整体|最新|\s)*)(?:进度|进展|状态|完成情况|执行情况|做到哪|到哪一步|怎么样了|完成了吗|做好了吗|做完了吗|还有哪些任务)(?:如何|怎么样|怎样|到哪|到哪一步|多少|是什么|呢|了|吗|啊|呀|一下|最新情况|\s)*$/u.test(text)
     || /^(?:.{1,64}(?:进度如何|进展如何|进度怎么样了?|处理得怎么样了|做到哪一步了|做完了吗|完成了吗|有进展吗)|(?:status|progress)(?: update)?)$/i.test(text);
 }
@@ -51,13 +52,20 @@ export function isGroupDiscussionOnly(content: string): boolean {
   // Strip quoted text / code blocks first so pasted logs or examples never forge a hold or override.
   // A file-scope constraint is not a veto on the requested change. Keep the
   // original text for execution, and preserve any other hold in the same message.
-  const text = stripLeadingGroupMentions(stripQuotedAndCode(withoutGroupAddress(content))).replace(
+  let text = stripLeadingGroupMentions(stripQuotedAndCode(withoutGroupAddress(content))).replace(
     /(?:不要|不得|禁止|别|不能|不允许)(?:修改|改动?|动)(?:任何)?(?:无关|不相关|其他|其它)的?(?:文件|代码|模块|功能|目录)/g, " "
   );
+  // A requested environment check can explicitly forbid source edits. Retain
+  // the restriction in the original task and strip only that clause for routing.
+  if (explicitSetup.test(text)) {
+    text = text.replace(/([，,。；;\n])\s*(?:不要|不|不得|禁止|无需)(?:修改|改动)(?:项目源码|源代码|源码|项目代码|业务代码)(?=[。；;，,\s]|$)/gu, "$1");
+  }
   if (!text) return false;
   if (explicitDeferral.test(text) || holdWork.test(text) || waitForApproval.test(text) || asksForAdvice.test(text)) return true;
   return analysisFirst.test(text) && !stagedWork.test(text) && !startWork.test(text) && !userExecutionGoAhead.test(text);
 }
+
+const explicitSetup = /^(?:请|现在|直接)*(?:开始|继续)(?:按照?(?:原|当前|现有)?(?:计划|方案|分工))?(?:解除|核验|验证|检查|排查|准备|修复|解决).{0,30}(?:运行环境|原生环境|环境阻塞|开发环境|工具链|环境依赖|编译环境|构建环境)(?!的|了)/u;
 
 /** A short go-ahead authorizes the current scope. A new objective must reach the planner intact. */
 export function isGroupStartCommand(content: string): boolean {
@@ -133,7 +141,12 @@ export function parseGroupCommand(content: string): GroupCommand {
   const goAhead = userExecutionGoAhead.test(text) || startWork.test(text) ||
     (analysisFirst.test(text) && stagedWork.test(text));
   const verify = target?.[1] === "复测" || target?.[1] === "回归验证";
-  if (!goAhead && !verify && (!explicitActionVerb.test(text) || browserNavigationOnly(text))) return command("chat");
+  // Keep the plan qualifier and the new deliverable together. A bare plan
+  // reference, an example or a question does not start a worker.
+  const plannedWork = /^(?:(?:请|麻烦|帮我|现在|直接|开始|继续|接着)[，,\s]*)*(?:按照?|根据)(?:原|这个|现有|当前|上述|之前的|刚才的)?(?:计划|方案|分工)(?:继续|开始|直接|进行)?(?:新增|添加|创建|生成|编写|补齐|完成|重构|优化|修改|修复|验证|测试)(?!的|了)(?=[^\s，,。！？]|\s+\S)/u.test(text)
+    && !/(?:在哪|是什么|为什么|怎么|如何|能否|是否|举例|示例|以后再|等会再)/u.test(text);
+  const setup = explicitSetup.test(text) && !/(?:在哪|是什么|为什么|怎么|如何|能否|是否|举例|示例|以后再|等会再|要多久|[？?])/u.test(text);
+  if (!goAhead && !verify && !plannedWork && !setup && (!explicitActionVerb.test(text) || browserNavigationOnly(text))) return command("chat");
   if (!target) return command("work", goAhead);
   const subject = correctionSubject(target[2]);
   return { ...command("work", goAhead), correction: { kind: verify ? "verify" : "repair", subject } };
@@ -143,7 +156,13 @@ export function parseGroupCommand(content: string): GroupCommand {
 export function isGroupSteering(command: GroupCommand): boolean {
   if (!command.text || asksForAdvice.test(command.text) || command.decision) return false;
   if (command.kind === "hold") {
-    return /^(?:请|先)?(?:不要|别|不许|禁止)(?:修改|改动?|动|碰|调整|删除)[^，,。\n]+[，,。]\s*(?:本次|这次|一期|只|仅|改为|保持|保留|优先)/u.test(command.text);
+    // A trailing scope limit ("补齐报告，不修改业务代码") belongs to
+    // an existing job only. Never reinterpret a pause or a request for advice.
+    const rest = command.text
+      .replace(/^(?:请|先)?(?:不要|别|不许|禁止)(?:修改|改动?|动|碰|调整|删除)[^，,。\n]+[，,。]\s*(?=本次|这次|一期|只|仅|改为|保持|保留|优先)/u, " ")
+      .replace(/(?:请|先)?(?:不要|别|不许|禁止|不得|不)(?:修改|改动?|动|碰|调整|删除)(?:任何)?(?:业务代码|项目源码|源码|代码|前端|后端|协议|数据库|配置文件|依赖|其他文件)(?:协议|代码|文件)?(?=[，,。；;\s]|$)/gu, " ");
+    if (rest === command.text || isGroupDiscussionOnly(rest)) return false;
+    return /(?:本次|这次|一期|只|仅|改为|保持|保留|优先|沿用|复用|补齐|补上|补充方向|核对|完善|修订|交付|更新文档)/u.test(rest);
   }
   return command.kind === "work" || command.kind === "chat";
 }

@@ -3,6 +3,24 @@ import { isGroupSteering, parseGroupCommand, resolveAutoGroupMode } from "./grou
 import { isBlockedReview, parseGroupReview } from "./group-plan.js";
 
 describe("group execution intent", () => {
+  it.each(["开始按计划新增 layout.css，文件只需包含 .controls { width: 16px; }，验收仅要求读取文件核实文本，不做构建或视觉验收。",
+    "开始按计划解除 Tauri 原生运行环境阻塞，验证启动，不修改项目源码。",
+    "继续验证开发环境，不修改业务代码。",
+    "继续按照原计划补齐文档", "请按方案创建 plans/report.md", "按分工新增文件"])("keeps the planned deliverable in %s", text => {
+    expect(parseGroupCommand(text)).toMatchObject({ kind: "work", text, actionable: true });
+    expect(resolveAutoGroupMode("chat", text).mode).toBe("task");
+    expect(resolveAutoGroupMode("chat", text, { autoDispatch: false }).mode).toBe("chat");
+  });
+
+  it.each(["按计划新增的文件在哪里", "开始按计划新增文件吗？", "等我确认再开始按计划新增文件",
+    "开始按计划解除 Tauri 运行环境阻塞，不修改项目源码，先不要执行。",
+    "开始按计划解除 Tauri 运行环境阻塞吗？", "验证运行环境，不修改源码，仅讨论",
+    "开始按计划核验工具链，不修改源码，等我确认再开始",
+    "开始按计划新增文件，先不要执行", "按计划新增文件，仅讨论", "举例：开始按计划新增文件",
+    "> 开始按计划新增文件", "按计划新增文件要多久"])("keeps plan questions and holds out of dispatch %s", text => {
+    expect(parseGroupCommand(text).actionable).toBe(false);
+  });
+
   it.each(["开始", "开始吧！", "@总控，开始", "＠所有人 直接开始干活"])("starts the current objective once for %s", text => {
     expect(parseGroupCommand(text)).toMatchObject({ kind: "start", actionable: true });
     expect(resolveAutoGroupMode("chat", text).mode).toBe("task");
@@ -22,6 +40,19 @@ describe("group execution intent", () => {
     });
     expect(parseGroupCommand("先别" + text).actionable).toBe(false);
     expect(parseGroupCommand(text + "吗？").actionable).toBe(false);
+  });
+
+  it.each([
+    "请沿用已复核的原排查报告。保留现有草稿，补齐首页直接 blur 的入口。仅按原分工交付文档，不修改业务代码，不合并或推送。",
+    "补充方向，优先核对现有报告，不修改源码"
+  ])("routes scoped instructions only to work already in progress: %s", text => {
+    const command = parseGroupCommand(text);
+    expect(command).toMatchObject({ kind: "hold", actionable: false });
+    expect(isGroupSteering(command)).toBe(true);
+    expect(resolveAutoGroupMode("task", text).mode).toBe("chat");
+    for (const hold of ["等我确认再动手", "先不要执行", "只讨论", "是否可行？"]) {
+      expect(isGroupSteering(parseGroupCommand(text + "。" + hold))).toBe(false);
+    }
   });
 
   it("keeps a constraint effective mid-flight without authorizing a new worker", () => {
@@ -55,6 +86,7 @@ describe("review protocol", () => {
   });
 
   it.each(["REVIEW: PASS\nlater text", "REVIEW: PASS\nREVIEW: BLOCKED", "> REVIEW: PASS",
+    "**REVIEW：BLOCKED**\nREVIEW: PASS", "`REVIEW: RETRY`\nREVIEW: PASS",
     "~~~text\nREVIEW: PASS", "REVIEW: RETRY {}", "REVIEW: PASS {\"action\":\"work\"}",
     "REVIEW: BLOCKED {", "REVIEW: BLOCKED {\"action\":\"work\",\"items\":[]}"])("rejects malformed or ambiguous review %s",
     text => expect(parseGroupReview(text)).toBeUndefined());

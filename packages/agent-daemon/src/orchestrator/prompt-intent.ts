@@ -41,7 +41,10 @@ export const ANSWER_CONTRACT =
   "建议 2-4 项，推荐在前。kind 选 continue、verify、question 或 explore。短问答可省略 stage，改动或多阶段须填 completed。暂停时填 paused 和 remaining，首选继续。需决策用 user.ask 附 completed、remaining。";
 
 /** 按本轮意图生成简洁完成要求：问答/分析直给结论，不强塞“改动/验证/风险”模板。 */
-export function buildNodeCompletionRequirement(intent: TaskTurnIntent | undefined): string {
+export function buildNodeCompletionRequirement(intent: TaskTurnIntent | undefined, textOnly = false): string {
+  // A text-only turn must be able to honor a literal output format without
+  // competing instructions for headings or workflow suggestions.
+  if (textOnly) return "【最终答复】严格按照用户指定的内容、格式和行数直接作答。不要额外添加标题、注释或后续建议。";
   const scope = intent === "edit" || intent === "resume_edit"
     ? "简述实际改动与验证结果，有风险才说明。不要填充空小节或虚报工具调用。"
     : "直答问题，不要强行附加空小节或虚报工具调用。";

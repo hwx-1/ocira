@@ -5,6 +5,7 @@ interface Facts {
   status: TaskOutcome;
   round: number;
   cli?: boolean;
+  cliResult?: import("../workers/cli-result.js").CliResult;
   reviewed?: boolean;
   input?: TaskInput;
   error?: string;
@@ -33,7 +34,7 @@ const RECOVERABLE_BLOCK_REASONS = new Set<TaskCheckReason>([
 ]);
 
 export function describeCheckReason(check: TaskCheckReceipt): string {
-  const runner = check.runner || "检查命令";
+  const runner = check.checkLabel || check.runner || "检查命令";
   if (check.status === "stale") return `检查时的文件与交付版本不一致（${runner}），请重新检查`;
   if (check.status === "failed") {
     const code = typeof check.exitCode === "number" ? `，退出码 ${check.exitCode}` : "";
@@ -81,7 +82,8 @@ export function assessOutcome(facts: Facts): AssessedOutcome {
   }
   if (status !== "completed") return { status, error, unverifiable, checks };
   if (facts.reportError) return { status: "failed", error: facts.reportError, checks };
-  if (unverifiable || (facts.cli && !facts.reviewed)) {
+  const completedByCli = facts.cliResult?.exitCode === 0 && facts.cliResult.text.trim();
+  if (unverifiable || (facts.cli && !facts.reviewed && !completedByCli)) {
     return { status: "failed", unverifiable: true, error: error || "缺少本轮验收凭据，草稿已保留。" };
   }
   const problem = checks?.find(check => isBlockingCheck(check, !!facts.strictChecks));

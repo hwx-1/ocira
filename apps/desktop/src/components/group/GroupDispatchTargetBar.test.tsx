@@ -8,8 +8,13 @@ const members = [
   { id: "b", name: "Beta", enabled: true },
   { id: "c", name: "Paused", enabled: false }
 ];
-const render = (selected: string[], mode: "chat" | "task" = "task", disabled = false) => renderToStaticMarkup(
-  <GroupDispatchTargetBar members={members} selected={selected} mode={mode} disabled={disabled} onToggle={noop} onToggleAll={noop} />
+const render = (
+  selected: string[],
+  mode: "chat" | "task" = "task",
+  disabled = false,
+  isolation: "local" | "worktree" = "local"
+) => renderToStaticMarkup(
+  <GroupDispatchTargetBar members={members} selected={selected} mode={mode} isolation={isolation} disabled={disabled} onToggle={noop} onToggleAll={noop} />
 );
 
 describe("群聊成员多选条", () => {
@@ -20,14 +25,17 @@ describe("群聊成员多选条", () => {
     expect(html).not.toContain("首位成员");
   });
 
-  it("只列出启用成员，选中项带 aria-pressed 与勾选标记", () => {
+  it("只列出启用成员，选中项带 aria-pressed 与勾选标记，且按群执行位置提示共享分支或独立工作树", () => {
     const markup = render(["b"], "task");
     expect(markup).toContain("选择 Beta");
     expect(markup).toContain("✓ Beta");
     expect(markup).not.toContain("Paused");
     expect(markup).toContain('aria-label="选择 Alpha"');
     expect(markup).toMatch(/aria-label="选择 Beta"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*aria-label="选择 Beta"/);
-    expect(markup).toContain("已选 1 位：Beta（并行派发，每人独立工作树）");
+    expect(markup).toContain("已选 1 位：Beta（并行派发，直连当前分支）");
+
+    const wtMarkup = render(["b"], "task", false, "worktree");
+    expect(wtMarkup).toContain("已选 1 位：Beta（并行派发，每人独立工作树）");
   });
 
   it("全部选中时「全部成员」高亮；讨论态提示形成结论后自动派活", () => {

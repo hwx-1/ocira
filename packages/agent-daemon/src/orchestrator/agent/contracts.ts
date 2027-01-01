@@ -38,7 +38,7 @@ export interface AgentLoopInput {
   advisoryReasoningEffort?: Extract<ExplicitReasoningEffort, "low" | "medium" | "high">;
   expert: Pick<ExpertConfig, "id" | "modelPreference">;
   allowWrite: boolean;
-  readOnlyGroupAnalysis?: boolean;
+  hostCliTools?: boolean;
   tools: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
   expectation?: ExecutionExpectation;
@@ -46,6 +46,7 @@ export interface AgentLoopInput {
   onSteering?: (updates: string[]) => void;
   /** Host-only gate at a settled tool boundary. Never supplied by the model. */
   checkPrerequisite?: () => void;
+  onRecovery?: (category: "model" | "connection") => void;
   shouldSummarizeReceipt?: () => boolean;
   revision?: { pending(): boolean; take(): string | undefined };
   beforeStep?: (kind?: "tool") => Promise<void>;

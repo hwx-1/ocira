@@ -1,8 +1,9 @@
 import fs from "node:fs";
+import path from "node:path";
 import { fileKey, fingerprint } from "../sandbox/file-version.js";
 import type { FileDelivery } from "@myagent/protocol-sdk";
 import type { FileAccess } from "../sandbox/fs-safe.js";
-import { preflightWriteScope } from "../sandbox/write-scope.js";
+import { checkWriteTarget, preflightWriteScope, relativeName } from "../sandbox/write-scope.js";
 import type { DeliveryContract } from "./contract.js";
 import { decideFiles, fileMessage, isFileBlock, type FileIssue, type FileOperation } from "./decision.js";
 
@@ -12,6 +13,8 @@ export interface FileBaseline {
   before: Array<string | null>;
   exact: boolean;
   issue?: FileIssue;
+  /** Unresolved input hints, independent of output obligations and Git dependencies. */
+  advisoryMissingInputs?: string[];
 }
 
 /** Capture after dependency checkout, before project hooks or executor activity. No grants are stored. */
@@ -21,11 +24,16 @@ export function captureFiles(cwd: string, contract: DeliveryContract | undefined
   const baseline: FileBaseline = { root: cwd, outputs: contract?.outputs ?? [], before: [], exact };
   try {
     baseline.root = fs.realpathSync(cwd);
-    for (const input of contract?.inputs ?? []) {
-      if (!fingerprint(baseline.root, input)) return { ...baseline, issue: "missing_input" };
-    }
-  } catch { return { ...baseline, issue: "missing_input" }; }
-  try {
+    // Inputs describe where to look. They confer no read access and never
+    // assert a particular version. Pinned dependencies are verified at checkout.
+    const missing = contract?.inputs.filter(input => {
+      try {
+        const candidate = path.join(baseline.root, relativeName(input, true));
+        checkWriteTarget(baseline.root, candidate);
+        return !fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile();
+      } catch { return true; }
+    });
+    if (missing?.length) baseline.advisoryMissingInputs = missing;
     baseline.outputs = preflightWriteScope(baseline.root, baseline.outputs);
     const targets = baseline.outputs.length ? baseline.outputs : edit ? [undefined] : [];
     for (const name of targets) {
@@ -44,7 +52,15 @@ export function fileProblem(reason: FileIssue, required: number): FileDelivery {
 }
 
 export function assertReady(baseline?: FileBaseline) {
-  if (baseline?.issue) throw new Error(fileMessage(fileProblem(baseline.issue, baseline.outputs.length)));
+  if (!baseline?.issue) return;
+  throw new Error(fileMessage(fileProblem(baseline.issue, baseline.outputs.length)));
+}
+
+export function inputGuidance(baseline?: FileBaseline) {
+  const hints = baseline?.advisoryMissingInputs;
+  if (!hints?.length) return;
+  return "【输入路径提示】未在当前项目根目录确认这些候选文件 " + JSON.stringify(hints) +
+    "。请在授权范围内通过目录、搜索和上游交接定位真实资料。若关键信息确实缺失，请说明查找结果和缺少的内容。";
 }
 
 export function appliedVersions(operations: FileOperation[], baseline: FileBaseline) {

@@ -146,10 +146,10 @@ export function GroupNavigation({
   const toggleLabel = collapsed ? "展开群聊列表" : "收起群聊列表";
   return <nav id="group-list-panel" className="gc-nav" data-collapsed={collapsed} aria-label="群聊列表">
     <div className="gc-nav-heading">
-      {!collapsed && <><MessagesSquare size={20} className="text-accent" /><strong>群聊</strong></>}
+      {!collapsed && <strong className="text-fg">群聊</strong>}
       <button className="gc-icon" type="button" aria-label={toggleLabel} title={toggleLabel}
         aria-expanded={!collapsed} aria-controls="group-list-panel" onClick={() => { setSearch(""); onToggle(); }}>
-        {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+        {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
       </button>
     </div>
     {!collapsed && <label className="gc-find">
@@ -167,8 +167,16 @@ export function GroupNavigation({
         <Workflow size={15} />{!collapsed && "运行"}
       </button>
     </div>
-    <div className="gc-nav-label">{!collapsed && (search ? "搜索结果" : pins.length > 0 ? "群聊列表" : "最近")}
-      <button type="button" className="gc-icon" aria-label="新建群聊" title="新建群聊" onClick={onCreate}><Plus size={17} /></button>
+    <div className="gc-nav-label">{!collapsed && (search ? "搜索结果" : pins.length > 0 ? "群聊列表" : "最近群聊")}
+      <button
+        type="button"
+        className={collapsed ? "gc-icon" : "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg"}
+        aria-label="新建群聊"
+        title="新建群聊"
+        onClick={onCreate}
+      >
+        <Plus size={14} />{!collapsed && <span>新建</span>}
+      </button>
     </div>
     <div className="min-h-0 flex-1 overflow-y-auto">
       {[true, false].map(pinned => {
@@ -212,20 +220,20 @@ export function GroupNavigation({
                       {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     </span>
                   )}
-                  <span className="gc-mark" data-tone={icon}><Icon size={19} />
+                  <span className="gc-mark" data-tone={icon}><Icon size={16} />
                     {(waiting || running) && <i className={waiting ? "bg-amber" : "bg-green"} title={waiting ? "等待处理" : "工作中"} />}
                   </span>
                   {!collapsed && <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1">
                       <b className="min-w-0 flex-1 truncate">{group.name}</b>
                       {allThreadCount > 1 && (
-                        <span className="shrink-0 rounded bg-active px-1 text-[10px] font-normal text-fg-faint tabular-nums">
+                        <span className="shrink-0 text-[10.5px] font-normal text-fg-faint tabular-nums">
                           {allThreadCount}
                         </span>
                       )}
                       <time>{relativeTime(time)}</time>
                     </span>
-                    <span className="mt-0.5 block truncate text-xs opacity-75">{preview}</span>
+                    <span className="mt-0.5 block truncate text-[11.5px] text-fg-faint">{preview}</span>
                   </span>}
                 </button>
                 {!collapsed && (

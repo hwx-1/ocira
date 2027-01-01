@@ -53,7 +53,10 @@ import { RemoteRpc } from "../rpc/remote.js";
 import { GitRpc } from "../rpc/git.js";
 
 /** One graph per daemon. Constructors wire dependencies, start() binds process services. */
+import { CollabTurns } from "../../git/collab-intent.js";
+
 export class DaemonRuntime {
+  readonly collab: CollabTurns;
   private readonly account: AccountRpc;
   private stopAccount?: () => void;
   readonly tasks: TaskRuntime;
@@ -86,6 +89,8 @@ export class DaemonRuntime {
 
   constructor(readonly connections: DaemonConnections) {
     this.events = new DaemonEvents(this);
+    const gitRpc = new GitCollabRpc(this.events);
+    this.collab = new CollabTurns(gitRpc.service);
     this.computer = new ComputerRpc(this);
     this.terminal = new TerminalRpc(this);
     this.settings = new SettingsRpc(this);
@@ -150,7 +155,7 @@ export class DaemonRuntime {
       new MigrationRpc().routes,
       new RemoteRpc().routes,
       new GitRpc(this).routes,
-      new GitCollabRpc(this.events).routes
+      gitRpc.routes
     ]);
   }
 
@@ -175,10 +180,12 @@ export class DaemonRuntime {
     // 启动稍后恢复消化持久化积压队列（等 index.ts 的重启清理先完成）
     setTimeout(
       () =>
-        void modelPool.syncOfficialModels().then(() => {
+        void modelPool.syncOfficialModels().catch(() => {
+          console.warn("[Daemon] 模型目录同步失败，使用已有配置恢复本地队列。");
+        }).then(() => {
           this.tasks.recover();
           // 任务板仍有待认领任务（重启前发布、重启后无人认领）时补一次自动派发
-          this.autoDispatch.sweepGroupBoardAutoDispatch();
+          this.autoDispatch.sweepGroupBoardAutoDispatch(this.connections.transport === "stdio");
         }),
       500
     );

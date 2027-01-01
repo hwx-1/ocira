@@ -31,18 +31,34 @@ const ignored = new Set(["script", "style", "noscript", "template", "svg", "ifra
 const blocks = new Set(["p", "div", "li", "tr", "section", "article", "br", "h1", "h2", "h3", "h4", "h5", "h6"]);
 const clean = (value: string) => value.replace(/\s+/g, " ").trim();
 
-// A Bing result often puts the public destination in the u parameter of a
-// tracking link. Never fetch that link here. The destination must pass the
+function safeExternalTarget(raw: string | null, allowed: (url: string) => boolean): string | undefined {
+  if (!raw) return;
+  try {
+    const target = new URL(raw);
+    if (/^https?:$/.test(target.protocol) && target.href.length <= 2048 && allowed(target.href)) return target.href;
+  } catch { /* An invalid target is not a usable source. */ }
+}
+
+// Search engines often wrap public destinations in tracking redirect URLs.
+// Never fetch that link here. Every decoded destination must pass the exact
 // same domain, credential and local-network checks as the original href.
 function searchDestination(href: string, origin: URL, allowed: (url: string) => boolean) {
   const link = new URL(href);
-  if (link.origin !== origin.origin || !/^(?:www|cn)\.bing\.com$/i.test(link.hostname) || link.pathname !== "/ck/a") return href;
-  const value = link.searchParams.get("u");
-  if (!value?.startsWith("a1")) return;
-  try {
-    const target = new URL(Buffer.from(value.slice(2), "base64url").toString("utf8"));
-    if (/^https?:$/.test(target.protocol) && target.href.length <= 2048 && allowed(target.href)) return target.href;
-  } catch { /* An invalid target is not a usable source. */ }
+  if (link.origin !== origin.origin) return href;
+  if (/^(?:www|cn)\.bing\.com$/i.test(link.hostname) && link.pathname === "/ck/a") {
+    const value = link.searchParams.get("u");
+    if (!value?.startsWith("a1")) return;
+    try {
+      return safeExternalTarget(Buffer.from(value.slice(2), "base64url").toString("utf8"), allowed);
+    } catch { return; }
+  }
+  if (/^(?:(?:www|html|lite)\.)?duckduckgo\.com$/i.test(link.hostname) && link.pathname === "/l/") {
+    return safeExternalTarget(link.searchParams.get("uddg"), allowed);
+  }
+  if (/^(?:www\.)?google\.com$/i.test(link.hostname) && link.pathname === "/url") {
+    return safeExternalTarget(link.searchParams.get("q") ?? link.searchParams.get("url"), allowed);
+  }
+  return href;
 }
 
 /** No JavaScript, session cookies or subresource loads. Only expose HTTP links that pass policy. */
@@ -105,7 +121,7 @@ export function browserPage(html: string, origin: URL, allowed: (url: string) =>
       const url = searchDestination(item.url, origin, allowed);
       if (!url || sources.has(url) || !headings.has(item) && new URL(url).origin === origin.origin) continue;
       sources.set(url, { title: item.title, url });
-      if (sources.size === 8) break;
+      if (sources.size === 12) break;
     }
     candidates = [...sources.values()];
   } else {

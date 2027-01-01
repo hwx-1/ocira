@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { CLI_IDLE_MS } from "../../workers/cli-runtime.js";
 import { browserRequest, singleBrowserSource } from "../../intent/browser.js";
 import { fileAuthority } from "./file-access.js";
@@ -12,10 +13,15 @@ import type { SystemToolName } from "@myagent/protocol-sdk";
 import { groupSourceDetail, groupWorkerScope } from "../../system/group-handoff.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { createWorkspaceTools } from "../../sandbox/fs-safe.js";
+import { canReadUpload, isImageAttachment } from "../../system/attachments.js";
+import { createAttachmentReadTool } from "../../documents/document-tools.js";
+import { modelPool } from "../../model-pool/gateway.js";
 import { createTaskHistoryReader } from "../../system/task-history-reader.js";
 import { isReadOnlyTool } from "../../orchestrator/agent-loop.js";
 import { recordPossibleChanges } from "../../system/task-checkpoint.js";
 import { WorkspaceChecks } from "../../orchestrator/workspace-checks.js";
+import { singleTerminalCommand } from "../../intent/terminal-request.js";
+import { isValidationCommand } from "../../terminal/validation-command.js";
 import { createQueueTools } from "../../system/queue-tools.js";
 import { createGroupBoardTools } from "../../system/group-board.js";
 import { createGroupCollabTools } from "../../system/group-collab-tools.js";
@@ -34,7 +40,7 @@ import type { TaskHost } from "./task-host.js";
 import type { DagEngineHooks } from "../../orchestrator/dag-engine.js";
 
 /** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
-function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false, taskSignal?: AbortSignal) {
+export function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks, attemptId?: string, consultation = false, taskSignal?: AbortSignal) {
   if (!entry || typeof entry.execute !== "function") return entry;
   const execute = entry.execute.bind(entry);
   return {
@@ -78,7 +84,7 @@ export class DagTools {
 
   constructor(
     private readonly host: Pick<TaskHost,
-      | "appendGroupBoardMessage" | "askFromTask" | "broadcast" | "busyGroupBotIds"
+      | "collab" | "appendGroupBoardMessage" | "askFromTask" | "broadcast" | "busyGroupBotIds"
       | "cliRuntime" | "createMemoryTools" | "desktopBrowser" | "emit" | "emitBoardUpdated" | "isGroupBoardTask" | "jobManager"
       | "mailboxView" | "ptyRunner" | "sendMailbox" | "dispatchQuestion" | "waitForWorker" | "workerView"
     >,
@@ -108,7 +114,25 @@ export class DagTools {
           task.worktreePath === primary && this.tasks.approvals.isTrustedLocalWorkspaceAttempt(task, abortSignal)
           ? [task.workspacePath] : [];
         const fsTools = createWorkspaceTools({ primary, extra, reference }, taskId,
-          fileAuthority(this.tasks, taskId, entry, abortSignal, !!options?.delegated, canRequestExternalOutput),
+          fileAuthority(
+            this.tasks,
+            taskId,
+            entry,
+            abortSignal,
+            !!options?.delegated,
+            canRequestExternalOutput,
+            (info) => {
+              this.host.broadcast({
+                type: "fs.changed",
+                path: info.fullPath,
+                rootPath: info.rootPath,
+                relativePath: info.relativePath,
+                taskId,
+                kind: info.created ? "create" : "write",
+                source: "agent"
+              });
+            }
+          ),
           abortSignal, canRequestExternalOutput);
         const round = task && daemonDb.getTaskRound(taskId, task.round);
         const desktop = entry?.localWorkspace && entry.controller.signal === abortSignal && !options?.delegated &&
@@ -143,6 +167,17 @@ export class DagTools {
           !task?.untrustedEvent && !round?.disableDocumentOutput && !taskToolRestrictions(round?.rawPrompt ?? "").noTerminal;
         const tools = {
           ...fsTools,
+          ...(this.host.collab && task && !options?.delegated && !request &&
+            this.tasks.approvals.isDesktopAttempt(task, abortSignal) && {
+            "git.collab": tool({
+              description: "只读扫描同仓库全部工作树、未提交文件或预览统一提交计划。不推断编辑器来源，不可批准或执行。",
+              parameters: z.object({ preview: z.boolean().optional() }).strict(),
+              execute: async ({ preview }) => {
+                if (!this.tasks.approvals.isDesktopAttempt(daemonDb.getTask(taskId), abortSignal)) throw new Error("UNSUPPORTED_BY_SOURCE");
+                return this.host.collab!.inspect(task.workspacePath, preview);
+              }
+            })
+          }),
           "pty.execCommand": this.host.ptyRunner.createExecTool(primary, taskId, this.host.jobManager, abortSignal, extra, !options?.delegated),
           ...(!options?.delegated && this.host.jobManager.createTools(primary, taskId)),
           // Only the built-in adapter can attest local origin. Remote control uses a separate RPC.
@@ -265,11 +300,16 @@ export class DagTools {
         }
         // Bind host-side check results to this execution; no model-generated output can create a receipt.
         if (entry && entry.controller.signal === abortSignal && !entry.checks) {
-          const intent = task && daemonDb.getTaskRound(taskId, task.round)?.turnIntent;
-          const requireWorkspaceChecks = task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit";
+          const intent = round?.turnIntent;
+          const requestedCheck = isValidationCommand(singleTerminalCommand(prompt));
+          const requireWorkspaceChecks = requestedCheck || round?.groupStepKind === "verify" ||
+            task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit";
           if (entry.memoryCandidate || requireWorkspaceChecks) {
             entry.checks = new WorkspaceChecks([primary, ...extra], abortSignal, {
-              inspectJob: (jobId) => daemonDb.getJob(jobId)
+              inspectJob: jobId => {
+                const job = daemonDb.getJob(jobId);
+                return job?.taskId === taskId ? job : undefined;
+              }
             });
             entry.checksForMemoryOnly = !requireWorkspaceChecks;
           }
@@ -289,10 +329,39 @@ export class DagTools {
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
       getExtraTools: (taskId) => {
         const task = daemonDb.getTask(taskId);
+        const active = task && this.tasks.state.activeTasks.get(taskId);
         const document = this.tasks.state.taskDocuments.get(taskId)?.tool;
-        const localTools = document ? { create_document: document } : {};
+        const attachmentRead = (() => {
+          if (!task) return undefined;
+          const ids = new Set<string>();
+          if (task.attachmentIdsJson) {
+            try {
+              const parsed = JSON.parse(task.attachmentIdsJson);
+              if (Array.isArray(parsed)) for (const id of parsed) if (typeof id === "string") ids.add(id);
+            } catch { /* ignore malformed legacy json */ }
+          }
+          for (let r = 1; r <= Math.max(1, task.round); r++) {
+            const roundExec = daemonDb.getTaskRound(taskId, r);
+            for (const id of roundExec?.attachmentIds ?? []) ids.add(id);
+          }
+          for (const item of daemonDb.listTaskVision(taskId)) {
+            for (const id of item.attachmentIds) ids.add(id);
+          }
+          if (!ids.size) return undefined;
+          const roundExec = daemonDb.getTaskRound(taskId, task.round);
+          const owner = active?.delegationOwner ?? active?.guidanceOwner ?? roundExec?.desktopOwner;
+          const rows = [...ids].flatMap((id) => {
+            const row = daemonDb.getAttachment(id);
+            return row && fs.existsSync(row.filePath) && !isImageAttachment(row) && canReadUpload(row, owner) ? [row] : [];
+          });
+          const contextWindow = modelPool.resolveContextWindow(roundExec?.modelSelection);
+          return createAttachmentReadTool(rows, active?.controller.signal, contextWindow);
+        })();
+        const localTools = {
+          ...(document ? { create_document: document } : {}),
+          ...(attachmentRead ? { "attachment.read": attachmentRead } : {})
+        };
         if (!task?.groupId || !task.botId) {
-          const active = task && this.tasks.state.activeTasks.get(taskId);
           const history = task && active && createTaskHistoryReader(task, active.attemptId, active.controller.signal);
           const memoryBundle = task && active && !task.untrustedEvent && !task.archivedAt && this.host.createMemoryTools
             ? this.host.createMemoryTools({

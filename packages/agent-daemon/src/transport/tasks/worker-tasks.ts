@@ -1,4 +1,5 @@
 import type { GroupStepClaim } from "../../group-plan/state.js";
+import { environmentRequirement } from "../../group-plan/environment.js";
 import { randomUUID } from "node:crypto";
 import type { TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonDb, type WorkerInstructionRow, type WorkerRow } from "../../db/sqlite.js";
@@ -8,6 +9,7 @@ import type { DeliveryContract } from "../../delivery/contract.js";
 import { bindRequest } from "../../system/group-requests.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { createWorktree } from "../../sandbox/git-worktree.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { linkCheckTask } from "../../system/github-check.js";
 import { buildFollowUpContext, followUpRoute } from "./task-context.js";
 import type { TaskHost } from "./task-host.js";
@@ -44,7 +46,7 @@ interface WorkerLaunch {
   hasUntrustedEvent?: boolean;
   botRunId?: string;
   gitHubRunId?: string;
-  /** Bot 可显式选择 local；群聊/Run 缺省仍强制独立 worktree。 */
+  /** 默认 local（直连原项目，外部编辑器实时可见）；显式选择 worktree 或受契约约束时启用独立工作树。 */
   isolation?: "worktree" | "local";
 }
 
@@ -64,8 +66,8 @@ export class WorkerTasks {
     const desktopOwner = params.botRunId || params.runId || params.hasUntrustedEvent ? undefined : params.desktopOwner;
     const autoWorkflow = Boolean(params.autoWorkflow && desktopOwner && params.botId && !params.groupId &&
       !params.request && !params.groupStep && !params.requirePlanApproval && !params.runTaskId && !params.agentKind);
-    const isolation = params.isolation ?? "worktree";
-    // 默认每个 worker 独立 worktree；仅 Bot 明确选择 local 时直接在原项目执行。
+    const isolation = params.isolation ?? "local";
+    // 默认直接在原项目目录执行（外部编辑器实时可见）；显式指定 worktree 时创建独立工作树。
     const worktree = isolation === "worktree" && !params.groupId && !params.runId && !params.botRunId && params.requirePlanApproval !== true
       ? createWorktree(params.projectPath, workerId)
       : { worktreePath: null, branch: null, baseRef: null };
@@ -128,6 +130,7 @@ export class WorkerTasks {
           ...(params.groupId ? { groupBeforeMessageId: params.groupBeforeMessageId, groupBoardMode: params.groupBoardMode === true } : {}),
           // Restrictive policy is derived from the user message. Delivery evidence is per step.
           groupStepKind,
+          groupEnvironment: environmentRequirement(step),
           ...(request && { groupRequestId: request.mailId }),
           deliveryContract: files,
           turnIntent: userIntent === "clarify" ? userIntent : groupStepKind === "edit" || files?.outputs.length ? "edit"
@@ -161,6 +164,14 @@ export class WorkerTasks {
       return instruction;
     };
     const instruction = daemonDb.transaction(prepareWorker);
+    // 成员（worker/bot/group）派发的任务：记录仓库身份、成员、分支与工作树绑定。
+    if (isolation === "worktree") {
+      bindTaskWorkspace(daemonDb.db, taskId, {
+        worktree: worktree.worktreePath && worktree.branch && worktree.baseRef
+          ? { worktreePath: worktree.worktreePath, branch: worktree.branch, baseRef: worktree.baseRef }
+          : null
+      });
+    }
     this.host.workerCurrentInstruction.set(workerId, instruction.id);
     if (params.groupId && params.botId) {
       this.host.groupTasks.set(taskId, { groupId: params.groupId, threadId: params.groupThreadId, botId: params.botId });
@@ -193,14 +204,14 @@ export class WorkerTasks {
       daemonDb.getTaskRound(task.id, task.round), attachmentIds,
       instruction.model_choice ? JSON.parse(instruction.model_choice) as TaskModelChoice : undefined
     );
-    const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, instruction.prompt, task.round + 1);
+    const { prompt: effectivePrompt, turnIntent, step } = buildFollowUpContext(task, instruction.prompt, task.round + 1);
     const desktopOwner = instruction.source === "user" ? instruction.desktop_owner ?? undefined : undefined;
     const origin = desktopOwner && task.botId && !task.groupId && !worker.run_id && !task.untrustedEvent
       ? daemonDb.getTaskRound(task.id, 1) : undefined;
     const round = daemonDb.queueTaskFollowUp(task.id, task.round, {
       desktopOwner,
       autoWorkflow: origin?.autoWorkflow === true && origin.desktopOwner === desktopOwner,
-      prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent,
+      prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent, ...step,
       expertId: instruction.expert_id ?? undefined,
       attachmentIds,
       modelChoice,
@@ -251,6 +262,7 @@ export class WorkerTasks {
 
   releaseWorker(workerId: string, reason: string) {
     if (!daemonDb.releaseWorker(workerId)) return;
+    if (daemonDb.getWorker(workerId)?.agent_kind === "cli") this.tasks.cli.release(workerId);
     this.host.workerCurrentInstruction.delete(workerId);
     this.host.emit({ type: "worker.released", workerId, reason });
     this.host.emitWorkerStatus(workerId);

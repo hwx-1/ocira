@@ -21,20 +21,21 @@ interface StartupRecord {
   system?: SystemCategory;
   exitStatus?: number;
 }
-interface MemoryProgress {
-  stage: "startup.memory";
-  tool: "sqlite";
+type ProgressSource =
+  | { stage: "startup.memory"; tool: "sqlite" }
+  | { stage: "startup.recovery"; tool: "daemon" };
+type StartupProgress = ProgressSource & {
   phase: "progress";
   elapsedMs: number;
   checkpoint: number;
-}
+};
 
 let enabled = false;
 export function setStartupTracing(active: boolean) {
   enabled = active;
 }
 
-function emit(record: StartupRecord | MemoryProgress): void {
+function emit(record: StartupRecord | StartupProgress): void {
   if (!enabled) return;
   try {
     // Synchronous and separate from JSON-RPC: early startup may exit before
@@ -43,9 +44,8 @@ function emit(record: StartupRecord | MemoryProgress): void {
   } catch { /* unavailable stderr must not affect migration or cleanup */ }
 }
 
-/** Only completed database work may renew the host's startup deadline.
- * Never report record counts, identifiers, scope or SQL over stderr. */
-export function memoryMigrationProgress() {
+/** Called only after completed work. No heartbeat, paths, record counts or identifiers. */
+function startupProgress(source: ProgressSource) {
   if (!enabled) return;
   const started = performance.now();
   let sent = 0;
@@ -54,8 +54,16 @@ export function memoryMigrationProgress() {
     const elapsedMs = Math.round(performance.now() - started);
     if (elapsedMs - sent < 1000) return;
     sent = elapsedMs;
-    emit({ stage: "startup.memory", tool: "sqlite", phase: "progress", elapsedMs, checkpoint: ++checkpoint });
+    emit({ ...source, phase: "progress", elapsedMs, checkpoint: ++checkpoint });
   };
+}
+
+export function memoryMigrationProgress() {
+  return startupProgress({ stage: "startup.memory", tool: "sqlite" });
+}
+
+export function workspaceRecoveryProgress() {
+  return startupProgress({ stage: "startup.recovery", tool: "daemon" });
 }
 
 export class StartupFailure extends Error {

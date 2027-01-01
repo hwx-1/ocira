@@ -69,7 +69,7 @@ export function assertScopedPath(root: string, scope: readonly string[], raw: st
 
 const readTools = new Set([
   "fs.readFile", "fs.readFiles", "fs.listDir", "fs.searchCode", "fs.listRoots", "git.diff", "git.status",
-  "agent.reportProgress", "agent.readHandoff", "plan.update", "user.ask", "history.readRound",
+  "agent.reportProgress", "agent.readHandoff", "workflow.readHandoff", "group.readSource", "attachment.read", "plan.update", "user.ask", "history.readRound",
   // Isolated session document artifacts never touch the workspace filesystem.
   "create.document"
 ]);

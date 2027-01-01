@@ -9,6 +9,10 @@ import { resolveTurnIntent } from "./prompt-intent.js";
 
 describe("unified delivery contract across workspace files and session documents", () => {
   it.each([
+    "新增 plans/investigation.md 排查报告，仅改文档，检查格式并交付。",
+    "生成 plans/浮层定位.md 排查报告",
+    "创建文件 \x60rfc/RFC-001.md\x60",
+    "Create ./notes/decisions/menu.md for the investigation",
     "把分析结果写到 docs/report.md",
     "在项目里生成一个 report.md 文件",
     "帮我生成一个 scripts/check.ts 脚本",
@@ -20,6 +24,16 @@ describe("unified delivery contract across workspace files and session documents
     expect(hasExplicitWorkspaceFileTarget(prompt)).toBe(true);
     expect(resolveTurnIntent(prompt)).toBe("edit");
     expect(planDocuments(prompt)).toBeUndefined();
+  });
+
+  it.each([
+    "阅读 plans/investigation.md 并告诉我结论，不修改文件",
+    "基于 plans/investigation.md 生成一份可下载的 PDF",
+    "生成 https://example.invalid/plans/report.md 的摘要",
+    "以下是上次记录\n> 新增 plans/investigation.md",
+    "Create a downloadable report based on plans/notes.md"
+  ])("does not infer a destination from a source reference: %s", (prompt) => {
+    expect(hasExplicitWorkspaceFileTarget(prompt)).toBe(false);
   });
 
   it("supports mixed code-fix and standalone document deliverable in the same turn", () => {

@@ -26,12 +26,15 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { RemoteProject } from "@/lib/remote-client";
 import {
   compactPath,
+  executeRemotePreviewedCommit,
   extractRemoteGitError,
   formatRemoteFourPartError,
   remoteAccessReason,
   remoteFilterWorktrees,
   remoteIsProtected,
   remoteOrphanBranches,
+  remoteOutcomeUnknown,
+  remotePlanFingerprintOf,
   remoteSourceLabel,
   type RemoteGitCollabAdapter,
   type RemoteWorktreeFilter
@@ -46,8 +49,9 @@ interface RemoteGitCollabSectionProps {
   projects: RemoteProject[];
   selectedProjectPath: string;
   onSelectProjectPath: (path: string) => void;
-  /** 本机桌面端设置 remote.allowGitWrite（默认 false = 只读） */
+  /** 本机桌面端是否声明 remote.git.write.v1（默认 false = 只读） */
   remoteAllowGitWrite: boolean;
+  onPermissionDowngraded?: () => void;
   adapter: RemoteGitCollabAdapter | null;
   refreshSignal?: number;
   /** 可选测试初始状态 */
@@ -83,6 +87,7 @@ export function RemoteGitCollabSection({
   selectedProjectPath,
   onSelectProjectPath,
   remoteAllowGitWrite,
+  onPermissionDowngraded,
   adapter,
   refreshSignal = 0,
   initialStatus,
@@ -143,6 +148,27 @@ export function RemoteGitCollabSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [peerOnline, selectedProjectPath, adapter, refreshSignal]);
 
+  // 执行中主机离线：立刻转入 uncertain 待核实态，重连后不自动重放（AC-29）
+  useEffect(() => {
+    if (!peerOnline) {
+      setScreen((prev) =>
+        prev.kind === "result" && prev.executing
+          ? {
+              kind: "result",
+              executing: false,
+              receipt: {
+                ...prev.receipt,
+                state: "uncertain",
+                targets: prev.receipt.targets.map((t) =>
+                  t.status === "not_run" ? { ...t, status: "uncertain", retryable: false } : t
+                )
+              }
+            }
+          : prev
+      );
+    }
+  }, [peerOnline]);
+
   const openDiff = async (worktreePath: string, branch: string | null) => {
     setScreen({ kind: "diff", worktreePath, branch });
     setDiffFiles([]);
@@ -196,7 +222,8 @@ export function RemoteGitCollabSection({
           intent: {
             action: "commit",
             targets: list.map((wt) => ({ worktreePath: wt.worktreePath, branch: wt.branch ?? undefined })),
-            includeUntracked: false
+            // 绑定候选未跟踪路径到快照，UI 仍严格默认不勾选未跟踪文件
+            includeUntracked: true
           }
         });
         setScreen({ kind: "plan", plan, loading: false, error: null, staleError: null, reload: () => void run() });
@@ -260,8 +287,29 @@ export function RemoteGitCollabSection({
       setScreen({ kind: "result", executing: false, receipt });
       void loadStatus(false);
     } catch (err) {
+      if (remoteOutcomeUnknown(err)) {
+        setScreen({
+          kind: "result",
+          executing: false,
+          receipt: {
+            ...initial,
+            state: "uncertain",
+            targets: initial.targets.map((t) => ({ ...t, status: "uncertain", retryable: false })),
+            finishedAt: Date.now()
+          }
+        });
+        return;
+      }
       const gErr = extractRemoteGitError(err);
-      if (gErr.code === "PLAN_STALE" || gErr.code === "PLAN_EXPIRED" || gErr.code === "APPROVAL_EXPIRED") {
+      if (gErr.code === "REMOTE_WRITE_DISABLED") {
+        onPermissionDowngraded?.();
+      }
+      if (
+        gErr.code === "PLAN_STALE" ||
+        gErr.code === "PLAN_EXPIRED" ||
+        gErr.code === "APPROVAL_EXPIRED" ||
+        gErr.code === "APPROVAL_SCOPE_MISMATCH"
+      ) {
         setScreen({
           kind: "plan",
           plan,
@@ -276,6 +324,13 @@ export function RemoteGitCollabSection({
         });
         return;
       }
+      const nonRetryable =
+        gErr.code === "REMOTE_WRITE_DISABLED" ||
+        gErr.code === "APPROVAL_REQUIRED" ||
+        gErr.code === "ISOLATED_REPO" ||
+        gErr.code === "PROJECT_OUT_OF_SCOPE" ||
+        gErr.code === "UNSUPPORTED_BY_SOURCE" ||
+        gErr.code === "PUSH_UNCERTAIN";
       setScreen({
         kind: "result",
         executing: false,
@@ -286,7 +341,7 @@ export function RemoteGitCollabSection({
             ...t,
             status: gErr.code === "PUSH_UNCERTAIN" ? "uncertain" : "failed",
             error: gErr,
-            retryable: true
+            retryable: !nonRetryable
           })),
           finishedAt: Date.now()
         }
@@ -328,15 +383,13 @@ export function RemoteGitCollabSection({
         onReloadPlan={() => screen.reload?.()}
         onBack={() => setScreen({ kind: "overview" })}
         onConfirmCommit={({ plan, targets, message, confirmToken }) => {
-          if (!adapter) return;
+          if (!adapter || !selectedProjectPath) return;
           void runRemoteWrite(plan, () =>
-            adapter.executeCommit({
-              planId: plan.planId,
-              planFingerprint: plan.targets[0]?.fingerprint ?? plan.planId,
+            executeRemotePreviewedCommit(adapter, selectedProjectPath, {
+              plan,
               targets,
               message,
-              confirmToken,
-              origin: "remote"
+              confirmToken
             })
           );
         }}
@@ -345,7 +398,7 @@ export function RemoteGitCollabSection({
           void runRemoteWrite(plan, () =>
             adapter.executeMerge({
               planId: plan.planId,
-              planFingerprint: plan.targets[0]?.fingerprint ?? plan.planId,
+              planFingerprint: remotePlanFingerprintOf(plan),
               targetKey,
               confirmToken,
               origin: "remote"
@@ -357,7 +410,7 @@ export function RemoteGitCollabSection({
           void runRemoteWrite(plan, () =>
             adapter.executePush({
               planId: plan.planId,
-              planFingerprint: plan.targets[0]?.fingerprint ?? plan.planId,
+              planFingerprint: remotePlanFingerprintOf(plan),
               targetKey,
               confirmToken,
               origin: "remote"
@@ -376,17 +429,23 @@ export function RemoteGitCollabSection({
         receipt={screen.receipt}
         peerOnline={peerOnline}
         reconciling={reconciling}
-        onReconcile={async () => {
-          if (!adapter || !screen.receipt.operationId) return;
-          setReconciling(true);
-          try {
-            const next = await adapter.reconcile(screen.receipt.operationId);
-            setScreen({ kind: "result", executing: false, receipt: next });
-            void loadStatus(false);
-          } finally {
-            setReconciling(false);
-          }
-        }}
+        onReconcile={
+          screen.receipt.operationId && screen.receipt.action === "push"
+            ? async () => {
+                if (!adapter || !screen.receipt.operationId) return;
+                setReconciling(true);
+                try {
+                  const next = await adapter.reconcile(screen.receipt.operationId);
+                  setScreen({ kind: "result", executing: false, receipt: next });
+                  void loadStatus(false);
+                } catch (err) {
+                  setLoadError(extractRemoteGitError(err));
+                } finally {
+                  setReconciling(false);
+                }
+              }
+            : undefined
+        }
         onRetryFailed={(failed: GitOperationTargetReceipt[]) => {
           if (screen.receipt.action === "commit") {
             const set = new Set(failed.map((f) => f.worktreePath).filter(Boolean));
@@ -458,7 +517,7 @@ export function RemoteGitCollabSection({
 
           {peerOnline && !remoteAllowGitWrite && (
             <div role="status" className="rounded-lg border border-border bg-surface p-2.5 text-foreground-secondary">
-              当前为远程只读模式：本机桌面端未开启「允许远程 Git 写操作」，如需远程提交/合并/推送请前往桌面端「设置 → 连接 → 权限」开启（远程始终不允许丢弃改动）。
+              当前为远程只读模式：桌面宿主未开放远程 Git 写能力（<code className="font-mono">remote.git.write.v1</code>），仅支持巡检状态与差异；提交、合并、推送与审批请在本机桌面端完成（远程始终不允许丢弃改动）。
             </div>
           )}
 

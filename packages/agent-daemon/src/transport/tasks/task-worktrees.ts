@@ -10,8 +10,12 @@ import {
   WorktreeCommitError, commitWorktreeChanges, createWorktree, discardWorktree, listWorktrees,
   removeWorktreeDir, repoRootOf, worktreeDiff, worktreeRootOf, type WorktreeInfo
 } from "../../sandbox/git-worktree.js";
+import { currentWorktreeHead } from "../../sandbox/worktree-transaction.js";
 import { gitChanges, gitFileDiff } from "../../git/integration.js";
 import { engineSettings } from "../../system/settings.js";
+import {
+  bindTaskWorkspace, refreshTaskWorkspaceBinding, recognizeExternalWorktrees
+} from "../../system/task-workspace-lifecycle.js";
 import { checkForTask, validateCheckTask } from "../../system/github-check.js";
 import type { TaskRoutes } from "./rpc.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -28,11 +32,27 @@ export class TaskWorktrees {
     const request = executionRequest(task, namedAgentOwner());
     const commits = request && request.commitSha ? [request.commitSha] :
       task.groupId ? daemonDb.groupDependencyCommits(task.id) : undefined;
+    // Only reuse this task's active checkout. A retry dispatched as a new
+    // task must get its own baseline before restoring any approved drafts.
+    const attached = daemonDb.getTask(task.id);
+    if (attached?.worktreePath) {
+      if (attached.isolation !== "worktree" || attached.worktreeState !== "active" || !attached.branchName ||
+          !attached.baseRef || attached.workerId !== task.workerId || attached.workspacePath !== task.workspacePath ||
+          attached.round !== task.round) throw new Error("任务工作树绑定已变化，请重新核对。");
+      const existing = this.worktreeInfoOf(attached);
+      currentWorktreeHead(existing);
+      bindTaskWorkspace(daemonDb.db, task.id, { worktree: existing });
+      return existing;
+    }
+    const review = !!task.groupId && !task.untrustedEvent &&
+      daemonDb.getTaskRound(task.id, task.round)?.groupStepKind === "verify";
     const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id, checkForTask(task.id),
-      commits);
+      commits, review);
     daemonDb.attachTaskWorktree(task.id, worktree);
     if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
     if (task.workerId) initializeRunCandidate(task, worktree);
+    // 独立工作树物化后立即记录 任务↔成员↔仓库↔分支↔工作树↔基线 绑定。
+    bindTaskWorkspace(daemonDb.db, task.id, { worktree });
     this.host.broadcast({
       type: "worktree.created",
       taskId: task.id,
@@ -92,10 +112,10 @@ export class TaskWorktrees {
       related.push(task);
       byPath.set(key, related);
     }
-    const realRoot = real(root);
+    const roots = new Set([real(root), real(worktreeRootOf(repoRoot, undefined, true))]);
     const items = listWorktrees(repoRoot)
       .map((item) => ({ ...item, worktreePath: real(item.worktreePath) }))
-      .filter((item) => item.worktreePath.startsWith(realRoot + path.sep));
+      .filter((item) => roots.has(path.dirname(item.worktreePath)));
 
     const candidates = items.filter((item) => {
       const tasks = byPath.get(item.worktreePath);
@@ -167,6 +187,7 @@ export class TaskWorktrees {
       const info = this.worktreeInfoOf(task);
       const { result: res, receipt } = applyTaskWorktree(task, info, engineSettings.get().git.mergeStrategy);
       if (receipt) {
+        refreshTaskWorkspaceBinding(daemonDb.db, task.id, { worktreeState: "applied" });
         this.host.broadcast(receipt.event, receipt.seq);
         // 设置页「Worktrees → 自动清理」：应用完成后按保留数量清掉旧工作树目录（分支保留）
         if (engineSettings.get().worktrees.autoCleanup) {
@@ -210,6 +231,12 @@ export class TaskWorktrees {
     },
     "worktree.list": ({ params, remote, reply }) => {
       const repoRoot = repoRootOf(String(params.cwd || ""));
+      // 只读发现顺带登记外部工作区（external / orica_orphan），不创建/修改工作树。
+      try {
+        recognizeExternalWorktrees(daemonDb.db, repoRoot, { worktreeRoot: worktreeRootOf(repoRoot) });
+      } catch (err) {
+        console.error(`[Daemon] 外部工作区识别失败: ${String(err)}`);
+      }
       const tasks = daemonDb.listTaskWorktrees();
       const real = (target: string) => {
         try {
@@ -250,6 +277,7 @@ export class TaskWorktrees {
       } else {
         discardWorktree(this.worktreeInfoOf(task));
         daemonDb.setTaskWorktreeState(task.id, "discarded");
+        refreshTaskWorkspaceBinding(daemonDb.db, task.id, { worktreeState: "discarded" });
         this.host.broadcast({ type: "worktree.discarded", taskId: task.id, branch: task.branchName });
         reply({ discarded: true });
       }

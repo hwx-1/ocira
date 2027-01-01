@@ -41,7 +41,9 @@ export class BotAutomationRpc {
     const enabled = webhookFilter.gitHubCheck ? params.enabled === true : params.enabled !== false;
     const groupId = params.groupId ? requireBotAutomationGroup(String(params.groupId), bot.id).id : null;
     const projectPath = groupId ? null : this.services.bots.validateBotProject(params.projectPath);
-    const isolation = params.isolation === "local" ? "local" : "worktree";
+    const isolation = webhookFilter.gitHubCheck
+      ? (params.isolation === "local" ? "local" : "worktree")
+      : (params.isolation === "worktree" ? "worktree" : "local");
     const scheduleState = this.services.botRuns.botRuntime.validateSchedule(schedule, timezone, enabled, triggerType, runAt);
     if (webhookFilter.gitHubCheck) requireCheckPolicy({ trigger_type: triggerType, group_id: groupId, isolation,
       project_path: projectPath, require_signature: Number(params.requireSignature !== false) });
@@ -108,7 +110,7 @@ export class BotAutomationRpc {
     const groupId = patch.groupId === undefined ? current.group_id : patch.groupId;
     if (groupId) patch.projectPath = null;
     else if (params.projectPath !== undefined) patch.projectPath = this.services.bots.validateBotProject(params.projectPath);
-    if (params.isolation !== undefined) patch.isolation = params.isolation === "local" ? "local" : "worktree";
+    if (params.isolation !== undefined) patch.isolation = params.isolation === "worktree" ? "worktree" : "local";
     if (params.webhookFilter !== undefined) patch.webhookFilter = this.parseBotWebhookFilter(params.webhookFilter);
     if (params.requireSignature !== undefined) patch.requireSignature = params.requireSignature !== false;
     const oldFilter = automationView(current).webhookFilter;

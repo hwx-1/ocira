@@ -24,7 +24,7 @@ interface RemoteGitResultBannerProps {
   receipt: GitOperationReceipt | null;
   peerOnline: boolean;
   reconciling: boolean;
-  onReconcile: () => void;
+  onReconcile?: () => void;
   onRetryFailed: (failed: GitOperationTargetReceipt[]) => void;
   onGoToPush?: (branch: string) => void;
   onDone: () => void;
@@ -83,7 +83,11 @@ export function RemoteGitResultBanner({
         {uncertainMode && (
           <div role="alert" className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-[var(--warning-fg)]">
             <div className="font-semibold">连接中断或远端未返回终态，系统未重放本次写操作。</div>
-            <div className="mt-1">请等待桌面端在线后点击「核对状态」，确认真实引用后再决定是否发起新计划。</div>
+            <div className="mt-1">
+              {onReconcile
+                ? "请等待桌面端在线后点击「核对状态」，确认真实远端引用后再决定是否发起新计划。"
+                : "请等待桌面端在线后返回并刷新工作树与分支状态，确认操作是否已生效。"}
+            </div>
           </div>
         )}
 
@@ -136,7 +140,7 @@ export function RemoteGitResultBanner({
         </ul>
 
         <div className="flex flex-col gap-2 sm:flex-row">
-          {uncertainMode && (
+          {uncertainMode && onReconcile && (
             <Button
               type="button"
               className="min-h-10 flex-1 gap-1"
@@ -145,6 +149,11 @@ export function RemoteGitResultBanner({
             >
               <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? "animate-spin" : ""}`} aria-hidden="true" />
               {reconciling ? "核对中…" : "核对状态"}
+            </Button>
+          )}
+          {uncertainMode && !onReconcile && (
+            <Button type="button" variant="outline" className="min-h-10 flex-1" onClick={onDone}>
+              返回并刷新状态
             </Button>
           )}
           {!executing && summary.retryable.length > 0 && (

@@ -41,11 +41,17 @@ export interface PendingApproval {
     planId?: string;
     planFingerprint?: string;
     action?: "commit" | "merge" | "push" | "discard" | "integrate";
+    repoId?: string;
     repoName?: string;
     repoPath?: string;
     botName?: string;
+    message?: string;
+    effects?: import("@myagent/protocol-sdk").GitOperationPlan["effects"];
+    excludes?: import("@myagent/protocol-sdk").GitPlanExclusion[];
+    details?: import("@myagent/protocol-sdk").GitOperationTargetPlan[];
     targets?: Array<{
       targetKey?: string;
+      paths?: string[];
       worktreePath?: string;
       branch?: string;
       sourceBranch?: string;
@@ -57,6 +63,7 @@ export interface PendingApproval {
     }>;
     excludesSummary?: string;
     expiresAt?: number;
+    stale?: boolean;
   };
   createdAt: number;
 }

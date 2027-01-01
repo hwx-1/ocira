@@ -249,7 +249,7 @@ function normalizeProposal(raw: unknown): BotChatActionProposal | null {
         typeof obj.precheckTimeoutSec === "number" && Number.isFinite(obj.precheckTimeoutSec)
           ? Math.max(5, Math.min(300, Math.round(obj.precheckTimeoutSec)))
           : undefined,
-      isolation: obj.isolation === "local" ? "local" : "worktree",
+      isolation: obj.isolation === "worktree" ? "worktree" : "local",
       enabled: obj.enabled !== false
     };
   }

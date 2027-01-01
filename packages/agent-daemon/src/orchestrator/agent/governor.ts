@@ -28,9 +28,9 @@ export interface GovernorThresholds {
   exploreNudgeAfter?: number;
   /** Total non-mutating steps (including productive novel discovery) before first convergence nudge. */
   discoveryNudgeAfter?: number;
-  /** Additional non-mutating steps after first nudge before final warning. */
+  /** Additional consecutive idle steps after the first nudge. */
   secondNudgeGap?: number;
-  /** Additional non-mutating steps after second nudge before circuit-breaker stop. */
+  /** Additional consecutive idle steps after the second nudge before stopping. */
   stopAfterSecondNudge?: number;
   /** Consecutive steps where all tool calls failed/rejected/empty-search before targeted blocker nudge. */
   blockedNudgeAfter?: number;
@@ -84,6 +84,21 @@ const POLLING_TOOLS = new Set(["job.status", "job.output", "agent.waitTasks", "w
 const WRITE_TOOLS = new Set(["fs.editFile", "fs.writeFile", "fs.writeAsset"]);
 const DELEGATE_TOOLS = new Set(["agent.create", "agent.publishTask", "task.spawn", "group.publishTask", "group.createTask"]);
 const DISCOVERY_TOOLS = new Set(["fs.readFile", "fs.readFiles", "fs.listDir", "fs.listRoots", "fs.searchCode", "git.status", "git.diff", "git.log", "git.show"]);
+/** A new terminal result is useful even when a test found an error. Count
+ * changing evidence, not command verbs. The keys live only in this loop. */
+function terminalProgressKey(call: ObservedCall, result: unknown): string | undefined {
+  const name = normalizeTool(call.toolName);
+  if (name !== "pty.execCommand" && name !== "job.status" && name !== "job.output") return;
+  const obj = asRecord(result);
+  if (!obj || isRejectedToolResult(obj) || obj.isError || obj.error) return;
+  const args = asRecord(call.args);
+  const target = name === "pty.execCommand" ? args?.command : args?.jobId;
+  const text = obj.output ?? obj.content ?? obj.logTail;
+  if (obj.exitCode !== 0 && obj.status !== "running" && obj.status !== "completed" &&
+      !(typeof obj.exitCode === "number" && obj.exitCode > 0 && typeof text === "string" && text.trim())) return;
+  return fingerprint(name, { target, jobId: obj.jobId, exit: obj.exitCode, status: obj.status,
+    offset: obj.nextOffset, tail: typeof text === "string" ? text.slice(-500) : undefined });
+}
 
 function normalizeTool(name: string): string {
   return name.replaceAll("_", ".");
@@ -175,7 +190,7 @@ function discoveryTargets(call: ObservedCall, result: unknown): string[] {
 function isSuccessfulWriteResult(toolName: string, result: unknown): boolean {
   const name = normalizeTool(toolName);
   const obj = asRecord(result);
-  if (obj?.isError || typeof obj?.error === "string") return false;
+  if (!obj || obj.isError || typeof obj.error === "string") return false;
   if (name === "create.document") return obj?.ok === true;
   const status = typeof obj?.status === "string" ? obj.status : "";
   if (["rejected", "denied", "conflict", "cancelled", "failed"].includes(status)) return false;
@@ -228,6 +243,8 @@ export class AgentExecutionGovernor {
 
   private callCounts = new Map<string, number>();
   private seenDiscovery = new Set<string>();
+  private seenTerminalResults = new Set<string>();
+  private idleSteps = 0;
   private successfulWrites = 0;
   private successfulDocuments = 0;
   private shellStepsWithoutAction = 0;
@@ -239,6 +256,8 @@ export class AgentExecutionGovernor {
   private emptySearchSteps = 0;
   private consecutiveBlockedSteps = 0;
   private deniedShellSteps = 0;
+  private browserBarrierSpinSteps = 0;
+  private browserBarrierNudged = false;
   private stepsSinceLastNudge = 0;
   private consecutiveSelectOnlySteps = 0;
   private consecutiveDuplicateSteps = 0;
@@ -253,21 +272,23 @@ export class AgentExecutionGovernor {
     thresholds: GovernorThresholds = {},
     private readonly fallback?: FallbackRuntimeContext
   ) {
-    this.shellNudgeAfter = Math.max(2, thresholds.shellNudgeAfter ?? 6);
-    this.exploreNudgeAfter = Math.max(3, thresholds.exploreNudgeAfter ?? 10);
+    this.shellNudgeAfter = Math.max(2, thresholds.shellNudgeAfter ?? 16);
+    this.exploreNudgeAfter = Math.max(3, thresholds.exploreNudgeAfter ?? 16);
     this.discoveryNudgeAfter = Math.max(
       this.exploreNudgeAfter,
-      thresholds.discoveryNudgeAfter ?? Math.max(this.exploreNudgeAfter * 2, 22)
+      thresholds.discoveryNudgeAfter ?? Math.max(this.exploreNudgeAfter * 2, 40)
     );
-    this.secondNudgeGap = Math.max(2, thresholds.secondNudgeGap ?? 8);
-    this.stopAfterSecondNudge = Math.max(2, thresholds.stopAfterSecondNudge ?? 6);
+    this.secondNudgeGap = Math.max(2, thresholds.secondNudgeGap ?? 12);
+    this.stopAfterSecondNudge = Math.max(2, thresholds.stopAfterSecondNudge ?? 10);
     this.blockedNudgeAfter = Math.max(2, thresholds.blockedNudgeAfter ?? 4);
-    this.duplicateCallThreshold = Math.max(2, thresholds.duplicateCallThreshold ?? 3);
+    this.duplicateCallThreshold = Math.max(2, thresholds.duplicateCallThreshold ?? 4);
   }
 
   reset() {
     this.callCounts.clear();
     this.seenDiscovery.clear();
+    this.seenTerminalResults.clear();
+    this.idleSteps = 0;
     this.successfulWrites = 0;
     this.successfulDocuments = 0;
     this.shellStepsWithoutAction = 0;
@@ -279,6 +300,8 @@ export class AgentExecutionGovernor {
     this.emptySearchSteps = 0;
     this.consecutiveBlockedSteps = 0;
     this.deniedShellSteps = 0;
+    this.browserBarrierSpinSteps = 0;
+    this.browserBarrierNudged = false;
     this.stepsSinceLastNudge = 0;
     this.consecutiveSelectOnlySteps = 0;
     this.consecutiveDuplicateSteps = 0;
@@ -334,7 +357,12 @@ export class AgentExecutionGovernor {
     let sawDelegation = false;
     let sawAsk = false;
     let sawShell = false;
+    let sawTerminalProgress = false;
+    let waitingForJob = false;
     let deniedShell = false;
+    let sawBrowserBarrier = false;
+    let sawShortCircuitedBarrier = false;
+    let barrierHostLabel = "";
     let sawNovelDiscovery = false;
     let sawRejected = false;
     let sawFailed = false;
@@ -362,6 +390,12 @@ export class AgentExecutionGovernor {
       }
       const rejected = isRejectedToolResult(rawResult);
       if (rejected && normalized === "pty.execCommand") deniedShell = true;
+      const rawObj = asRecord(rawResult);
+      if ((normalized === "browser.fetch" || normalized === "browser.search") && typeof rawObj?.accessBarrier === "string") {
+        sawBrowserBarrier = true;
+        if (rawObj.shortCircuited === true) sawShortCircuitedBarrier = true;
+        if (!barrierHostLabel && typeof rawObj.barrierHost === "string") barrierHostLabel = rawObj.barrierHost;
+      }
       const failed = isFailedToolResult(rawResult);
       const emptySearch = isEmptySearchResult(call.toolName, rawResult);
       if (rejected) sawRejected = true;
@@ -376,10 +410,17 @@ export class AgentExecutionGovernor {
           sawNovelDiscovery = true;
         }
       }
+      const progress = terminalProgressKey(call, rawResult);
+      if (progress && !this.seenTerminalResults.has(progress)) {
+        this.seenTerminalResults.add(progress);
+        sawTerminalProgress = true;
+      }
+      if (POLLING_TOOLS.has(normalized) && !failed && (rawObj?.status === "running" ||
+          Array.isArray(rawObj?.jobs) && rawObj.jobs.some(job => job?.status === "running"))) waitingForJob = true;
       if (POLLING_TOOLS.has(normalized)) {
         allRepeated = false;
       } else {
-        const key = fingerprint(call.toolName, call.args);
+        const key = progress ?? fingerprint(call.toolName, call.args);
         const count = (this.callCounts.get(key) ?? 0) + 1;
         this.callCounts.set(key, count);
         if (count < 2) {
@@ -396,7 +437,11 @@ export class AgentExecutionGovernor {
 
     // Changing argv cannot resolve a denied authorization. Apply this limit to
     // verification and read-only tasks as well, independently of write progress.
-    if (!allUnproductive && !allSelect) this.deniedShellSteps = 0;
+    if (!allUnproductive && !allSelect) {
+      this.deniedShellSteps = 0;
+      this.browserBarrierSpinSteps = 0;
+      this.browserBarrierNudged = false;
+    }
     if (deniedShell && allUnproductive) {
       this.deniedShellSteps++;
       if (this.deniedShellSteps >= 4) return {
@@ -407,6 +452,34 @@ export class AgentExecutionGovernor {
         action: "nudge", reason: "blocked-tools",
         message: "终端执行连续被拒绝，请勿更换命令写法重复尝试。仅在已有权限内核对其他证据，无法继续时请明确汇报阻塞原因。"
       };
+    }
+
+    // Per-host CAPTCHA/login/anti-bot barriers cannot be passed by retrying paths on the
+    // same host with stateless browser_fetch. Nudge read-only research nodes to pivot early.
+    if (sawBrowserBarrier && allUnproductive) {
+      this.browserBarrierSpinSteps++;
+      if (this.browserBarrierSpinSteps >= 4) {
+        return {
+          action: "stop",
+          reason: "blocked-tools",
+          message: `网页读取持续在受限站点${barrierHostLabel ? `（${barrierHostLabel}）` : ""}触发人机验证或访问拦截。请停止继续请求该受限域名，基于已有证据汇总当前结果并明确说明受限条目与原因。`
+        };
+      }
+      if ((sawShortCircuitedBarrier || this.browserBarrierSpinSteps >= 2) && !this.browserBarrierNudged) {
+        this.browserBarrierNudged = true;
+        const canSearch = availableTools.includes("browser_search");
+        const canOpen = availableTools.includes("browser_open");
+        const canAsk = availableTools.includes("user_ask");
+        const pivot = [
+          canSearch ? "立即改用 browser_search 检索公开期刊官网、镜像、出版社或学术索引页逐条查证" : "",
+          canOpen && canAsk ? "若任务严格要求核验该主站交互页面，用 browser_open 打开并调用 user_ask 请用户协助" : ""
+        ].filter(Boolean).join("；");
+        return {
+          action: "nudge",
+          reason: "blocked-tools",
+          message: `【执行纠偏】站点${barrierHostLabel ? ` ${barrierHostLabel}` : ""} 触发人机验证/访问拦截，无状态 browser_fetch 无法通过，请立即停止尝试该域名的其他入口。${pivot || "请改用其他公开来源或如实汇报受限项"}。`
+        };
+      }
     }
 
     // 1. tools_select churn: selecting tools repeatedly without invoking any working tool.
@@ -433,38 +506,35 @@ export class AgentExecutionGovernor {
       this.selectNudged = false;
     }
 
-    // 2. Exact duplicate-call spin loop detection.
-    if (allRepeated) {
-      this.consecutiveDuplicateSteps++;
-    } else {
-      this.consecutiveDuplicateSteps = 0;
-    }
-    if (repeatedToolLabel || this.consecutiveDuplicateSteps >= 2) {
-      if (this.duplicateNudged && (this.consecutiveDuplicateSteps >= 2 || repeatedToolLabel)) {
-        return {
-          action: "stop",
-          reason: "duplicate-loop",
-          message: `检测到持续重复执行相同工具调用${repeatedToolLabel ? `（${repeatedToolLabel}）` : ""}且未推进任务。请停止调用工具，立即基于已有结果输出结论或说明阻塞点。`
-        };
-      }
-      this.duplicateNudged = true;
-      return {
-        action: "nudge",
-        reason: "duplicate-loop",
-        message: `【执行纠偏】检测到重复执行相同的工具调用${repeatedToolLabel ? `（${repeatedToolLabel}）` : ""}。请停止重复查询或重复运行相同命令；直接基于已有信息落实修改/生成文件，若遇到阻塞请直接说明或调用 user_ask。`
-      };
+    // Evaluate a whole parallel step before considering duplicates. A write
+    // may share a batch with the very status check that it makes useful again.
+    if (sawWrite || sawDocument || sawDelegation || sawAsk) {
+      this.callCounts.clear();
+      this.seenTerminalResults.clear();
+      this.seenDiscovery.clear();
+      this.nonMutatingSteps = 0;
+      this.resetStall();
+      return { action: "continue" };
     }
 
-    // 3. Actionable mutation / handoff immediately clears exploration counters.
-    if (sawWrite || sawDocument || sawDelegation || sawAsk) {
-      this.shellStepsWithoutAction = 0;
-      this.nonMutatingSteps = 0;
-      this.stalledSteps = 0;
-      this.consecutiveBlockedSteps = 0;
-      this.stepsSinceLastNudge = 0;
-      this.stallNudges = 0;
-      this.blockedNudged = false;
-      return { action: "continue" };
+    const productive = sawNovelDiscovery || sawTerminalProgress || waitingForJob;
+    if (productive || !allRepeated) {
+      this.consecutiveDuplicateSteps = 0;
+      this.duplicateNudged = false;
+    } else {
+      this.consecutiveDuplicateSteps++;
+      if (this.consecutiveDuplicateSteps >= Math.max(1, this.duplicateCallThreshold - 2)) {
+        const label = repeatedToolLabel ? "（" + repeatedToolLabel + "）" : "";
+        if (this.duplicateNudged) return {
+          action: "stop", reason: "duplicate-loop",
+          message: "相同的工具调用" + label + "持续返回相同结果。请停止重复调用，汇总已确认的进展和剩余阻塞。"
+        };
+        this.duplicateNudged = true;
+        return {
+          action: "nudge", reason: "duplicate-loop",
+          message: "工具调用" + label + "重复且没有新结果。请依据现有证据调整方法，必要时说明阻塞或调用 user_ask。"
+        };
+      }
     }
 
     if (this.expectation.verification) return { action: "continue" };
@@ -474,16 +544,20 @@ export class AgentExecutionGovernor {
     if (!needsWrite && !needsDocument) return { action: "continue" };
 
     this.nonMutatingSteps++;
-    if (sawShell && !sawNovelDiscovery) this.shellStepsWithoutAction++;
-    if (sawNovelDiscovery) {
+    if (productive) {
       this.productiveDiscoverySteps++;
-      this.consecutiveBlockedSteps = 0;
-      this.blockedNudged = false;
-    } else {
-      this.stalledSteps++;
-      if (allUnproductive) this.consecutiveBlockedSteps++;
-      else this.consecutiveBlockedSteps = 0;
+      this.resetStall();
+      // Discovery milestones are advisory. They never arm the idle breaker.
+      if (!waitingForJob && this.nonMutatingSteps % this.discoveryNudgeAfter === 0) {
+        return { action: "nudge", reason: "stalled-exploration",
+          message: "请简述已核实的进展和下一步，按任务需要继续探索、实施或验证。避免重复执行已经完成的操作。" };
+      }
+      return { action: "continue" };
     }
+    if (sawShell) this.shellStepsWithoutAction++;
+    this.stalledSteps++;
+    this.idleSteps++;
+    this.consecutiveBlockedSteps = allUnproductive ? this.consecutiveBlockedSteps + 1 : 0;
     if (this.stallNudges > 0) this.stepsSinceLastNudge++;
 
     const actionTools = this.describeActionTools(availableTools, needsWrite, needsDocument);
@@ -509,11 +583,10 @@ export class AgentExecutionGovernor {
       };
     }
 
-    // 3b. Convergence thresholds: shell-only / stalled steps converge quickly, while genuine novel file reading gets a wider discovery budget.
+    // Only consecutive idle work advances the stop window.
     const shouldFirstNudge =
       this.shellStepsWithoutAction >= this.shellNudgeAfter ||
-      this.stalledSteps >= this.exploreNudgeAfter ||
-      this.nonMutatingSteps >= this.discoveryNudgeAfter;
+      this.idleSteps >= this.exploreNudgeAfter;
 
     if (this.stallNudges === 0 && shouldFirstNudge) {
       this.stallNudges = 1;
@@ -548,6 +621,17 @@ export class AgentExecutionGovernor {
     }
 
     return { action: "continue" };
+  }
+
+  private resetStall() {
+    this.idleSteps = 0;
+    this.duplicateNudged = false;
+    this.consecutiveDuplicateSteps = 0;
+    this.shellStepsWithoutAction = 0;
+    this.consecutiveBlockedSteps = 0;
+    this.stepsSinceLastNudge = 0;
+    this.stallNudges = 0;
+    this.blockedNudged = false;
   }
 
   private describeActionTools(availableTools: readonly string[], needsWrite: boolean, needsDocument: boolean): string {

@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Check, Copy, ExternalLink, FileText, FileType2, ImageOff, Images, Loader2, X
+  Check, Copy, ExternalLink, Eye, FileText, FileType2, ImageOff, Images, Loader2, X
 } from "lucide-react";
 import { useDialogFocus } from "../../lib/dialog-focus";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { useAssetPreview } from "../../lib/asset-preview-cache";
 import { loadPrefs } from "../../lib/prefs";
-import { joinPath } from "../../lib/workspace-types";
+import { detectFilePreviewKind } from "../../lib/preview-types";
+import { joinPath, type FsReadResult } from "../../lib/workspace-types";
+import { usePreviewStore } from "../../store/preview";
 import {
   AUTO_PREVIEW_MAX_BYTES,
   assetKindLabel,
@@ -133,6 +135,9 @@ function AssetCard({
   }, []);
 
   const isImage = asset.kind === "image";
+  const docPreviewKind = detectFilePreviewKind(asset.path);
+  const canInlineDocPreview = Boolean(docPreviewKind && absPath && !isImage);
+  const [previewingDoc, setPreviewingDoc] = useState(false);
   const tooBigForAuto = asset.bytes !== undefined && asset.bytes > AUTO_PREVIEW_MAX_BYTES;
 
   // 预览读取走会话级缓存：同一张图在消息流 / 分栏 / 任务板多处渲染只发一次 fs.read
@@ -172,6 +177,29 @@ function AssetCard({
     setWantPreview(true);
     loadOrRetry();
   }, [isImage, dataUrl, absPath, loadOrRetry, onPreview, asset.name, asset.path]);
+
+  const openDocPreview = useCallback(async () => {
+    if (!absPath || !docPreviewKind || previewingDoc) return;
+    setPreviewingDoc(true);
+    setOpenError(null);
+    try {
+      const res = await daemonRpc.request<FsReadResult>("fs.read", { path: absPath });
+      if (res.binary) throw new Error("该文件为二进制内容，请使用外部程序打开");
+      usePreviewStore.getState().openPreview({
+        title: asset.name,
+        kind: docPreviewKind,
+        content: res.content,
+        source: "file",
+        filePath: absPath,
+        size: res.size,
+        initialMode: "preview"
+      });
+    } catch (err) {
+      if (aliveRef.current) setOpenError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (aliveRef.current) setPreviewingDoc(false);
+    }
+  }, [absPath, docPreviewKind, previewingDoc, asset.name]);
 
   const openExternal = useCallback(async () => {
     if (!absPath) return;
@@ -229,6 +257,18 @@ function AssetCard({
             {asset.bytes !== undefined && <span className="shrink-0">{formatBytes(asset.bytes)}</span>}
           </div>
         </div>
+        {canInlineDocPreview && (
+          <button
+            type="button"
+            disabled={previewingDoc}
+            title="在内置预览画布中直接浏览"
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-surface/80 px-1.5 text-[11px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-40"
+            onClick={() => void openDocPreview()}
+          >
+            {previewingDoc ? <Loader2 size={11} className="animate-spin" /> : <Eye size={11} />}
+            <span>预览</span>
+          </button>
+        )}
         <button
           type="button"
           disabled={!absPath || opening}
@@ -295,6 +335,18 @@ function AssetCard({
           {asset.bytes !== undefined && <span className="shrink-0">{formatBytes(asset.bytes)}</span>}
         </div>
         <div className="flex items-center gap-1">
+          {canInlineDocPreview && (
+            <button
+              type="button"
+              disabled={previewingDoc}
+              title="在内置预览画布中直接浏览"
+              className="inline-flex h-6 items-center gap-1 rounded-md bg-surface/80 px-1.5 text-[11.5px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-40"
+              onClick={() => void openDocPreview()}
+            >
+              {previewingDoc ? <Loader2 size={11} className="animate-spin" /> : <Eye size={11} />}
+              <span>预览</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={!absPath || opening}

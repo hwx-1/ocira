@@ -71,11 +71,17 @@ function terminalEnv(env: Record<string, string>, platform: NodeJS.Platform) {
   }
 }
 
-/** Expose only known shell names. Never inject a user-supplied path into a prompt. */
-export function terminalSessionHint() {
-  if (process.platform !== "darwin") return "";
+/** Only macOS launches the configured login shell in both confined and
+ * full-access sessions. Other backends may select sh or PowerShell. */
+export function supportedLoginShell() {
+  if (process.platform !== "darwin") return;
   const shell = configuredShell(process.platform).split("/").at(-1);
-  return shell === "zsh" || shell === "bash"
+  if (shell === "zsh" || shell === "bash") return shell;
+}
+
+export function terminalSessionHint() {
+  const shell = supportedLoginShell();
+  return shell
     ? `本机工具使用 ${shell} -lc。核验新交互终端时使用相同的 ${shell} -lic 运行一条只读查询，勿切换到其他 shell。`
     : "";
 }

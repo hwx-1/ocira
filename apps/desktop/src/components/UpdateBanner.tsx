@@ -5,6 +5,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { ArrowUpCircle, CheckCircle2, Loader2, RefreshCw, X } from "lucide-react";
 import { t, useI18n } from "../lib/i18n";
 import { loadPrefs } from "../lib/prefs";
+import { daemonRpc } from "../lib/daemon-rpc";
 import { computeTransferProgress, formatBytes, formatDuration } from "../lib/update-progress";
 
 /** Tauri 壳内才走真实更新器；mock.html 预览走演示后端；纯 web 部署隐藏 */
@@ -15,6 +16,26 @@ const isMockPreview = typeof window !== "undefined" && window.location.pathname.
 const UPTODATE_MS = 3600;
 
 type Phase = "idle" | "checking" | "uptodate" | "available" | "downloading" | "ready" | "error";
+type UpdateWarning = "update.workActive" | "update.stateUnknown";
+
+/** A failed or stale engine connection is not proof that work has stopped. */
+export async function checkUpdateActivity(
+  read = () => daemonRpc.request<{ updateBusy?: boolean }>("system.diagnostics", {})
+): Promise<UpdateWarning | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      read(),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 3_000); })
+    ]);
+    if (result?.updateBusy === false) return null;
+    return result?.updateBusy === true ? "update.workActive" : "update.stateUnknown";
+  } catch {
+    return "update.stateUnknown";
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface UpdateLike {
   version: string;
@@ -71,6 +92,8 @@ export function UpdateBanner() {
   const [error, setError] = useState<string | null>(null);
   const [restartError, setRestartError] = useState<string | null>(null);
   const [restarting, setRestarting] = useState(false);
+  const [warning, setWarning] = useState<UpdateWarning | null>(null);
+  const [checkingWork, setCheckingWork] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   /** 下载安装期间不允许重新触发检查，否则会丢掉正在进行的下载 */
   const installingRef = useRef(false);
@@ -84,6 +107,7 @@ export function UpdateBanner() {
     if (!isTauri && !isMockPreview) return;
     if (installingRef.current || restartingRef.current) return;
     setManual(manualCheck);
+    setWarning(null);
     setPhase("checking");
     setError(null);
     setRestartError(null);
@@ -147,9 +171,25 @@ export function UpdateBanner() {
     return () => clearTimeout(timer);
   }, [phase]);
 
-  const install = async () => {
+  const proceed = async (override: boolean) => {
+    if (isMockPreview || (override && warning)) {
+      setWarning(null);
+      return true;
+    }
+    setCheckingWork(true);
+    const next = await checkUpdateActivity();
+    setCheckingWork(false);
+    setWarning(next);
+    return !next;
+  };
+
+  const install = async (override = false) => {
     if (!update || installingRef.current) return;
     installingRef.current = true;
+    if (!await proceed(override)) {
+      installingRef.current = false;
+      return;
+    }
     setPhase("downloading");
     setPercent(0);
     setTransfer(null);
@@ -177,13 +217,18 @@ export function UpdateBanner() {
     }
   };
 
-  const restart = async () => {
+  const restart = async (override = false) => {
     if (restartingRef.current) return;
     if (isMockPreview) {
       window.location.reload();
       return;
     }
     restartingRef.current = true;
+    // Downloading can take minutes. Recheck even if installation was approved.
+    if (!await proceed(override)) {
+      restartingRef.current = false;
+      return;
+    }
     setRestarting(true);
     setRestartError(null);
     try {
@@ -238,10 +283,13 @@ export function UpdateBanner() {
                   {update.body}
                 </div>
               )}
-              <div className="mt-2.5 flex items-center gap-1.5">
-                <button type="button" className={primaryBtn} onClick={() => void install()}>
-                  {t("update.download")}
+              {warning && <p role="alert" className="mt-1.5 text-xs leading-5">{t(warning)}</p>}
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                <button type="button" className={primaryBtn} disabled={checkingWork} onClick={() => void install()}>
+                  {warning ? t("update.checkActivity") : t("update.download")}
                 </button>
+                {warning && <button type="button" className={ghostBtn} disabled={checkingWork}
+                  onClick={() => void install(true)}>{t("update.installAnyway")}</button>}
               </div>
             </>
           )}
@@ -280,16 +328,19 @@ export function UpdateBanner() {
               {restartError && (
                 <div className="mt-1 text-[12px] leading-[1.5] break-words text-red">{restartError}</div>
               )}
-              <div className="mt-2.5 flex items-center gap-1.5">
+              {warning && <p role="alert" className="mt-1.5 text-xs leading-5">{t(warning)}</p>}
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   className={`${primaryBtn} disabled:opacity-60`}
-                  disabled={restarting}
+                  disabled={restarting || checkingWork}
                   onClick={() => void restart()}
                 >
                   {restarting ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                  {restarting ? t("update.restarting") : t("update.restart")}
+                  {restarting ? t("update.restarting") : warning ? t("update.checkActivity") : t("update.restart")}
                 </button>
+                {warning && <button type="button" className={ghostBtn} disabled={checkingWork || restarting}
+                  onClick={() => void restart(true)}>{t("update.restartAnyway")}</button>}
               </div>
             </>
           )}
@@ -316,7 +367,7 @@ export function UpdateBanner() {
           )}
         </div>
 
-        {phase !== "downloading" && !restarting && (
+        {phase !== "downloading" && !restarting && !checkingWork && (
           <button
             type="button"
             className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md text-fg-faint hover:bg-hover hover:text-fg"

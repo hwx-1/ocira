@@ -38,8 +38,7 @@ export function NewTaskSheet({
   const { active, peerOnline, projects, taskModels, capabilities, startTask, uploadAttachment } = useRemote();
   const [workspace, setWorkspace] = useState(initialWorkspace ?? "");
   const [choosingWorkspace, setChoosingWorkspace] = useState(false);
-  const [confirmDirect, setConfirmDirect] = useState(false);
-  const [isolation, setIsolation] = useState<"local" | "worktree">("worktree");
+  const [isolation, setIsolation] = useState<"local" | "worktree">("local");
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [taskModelId, setTaskModelId] = useState<string | null>(null);
   const [sandboxMode, setSandboxMode] = useState<TaskSandboxMode | null>(null);
@@ -59,7 +58,6 @@ export function NewTaskSheet({
   useEffect(() => {
     if (!visible) return;
     setError(null);
-    setConfirmDirect(false);
     setAdvanced(false);
     setChoosingWorkspace(false);
     setChoosingSandbox(false);
@@ -73,7 +71,6 @@ export function NewTaskSheet({
 
   useEffect(() => {
     setWorkspace(initialWorkspace ?? "");
-    setConfirmDirect(false);
     setImages([]);
     setRequirePlanApproval(false);
   }, [active?.pairingId, initialWorkspace]);
@@ -90,9 +87,9 @@ export function NewTaskSheet({
     void prefs.set(LAST_TASK_SANDBOX_PREF, value ?? "");
   }, []);
 
-  // 直接修改原目录的选择仅适用于当前设备、当前项目和本次打开的任务。
+  // 切换设备或工作区后回到默认「直连本地」；需要隔离分支时可随时切到工作树。
   useEffect(() => {
-    setIsolation("worktree");
+    setIsolation("local");
   }, [active?.pairingId, peerOnline, visible, workspace]);
 
   useEffect(() => {
@@ -146,14 +143,7 @@ export function NewTaskSheet({
   };
 
   return (
-    <Sheet art={confirmDirect ? "warning" : "edit"} visible={visible} centered={confirmDirect}
-      onClose={confirmDirect ? () => setConfirmDirect(false) : onClose} onDismiss={exit.onDismiss}
-      dismissible={!busy} title={confirmDirect ? "直接修改原目录？" : "新建任务"}>
-      {confirmDirect ? <ScrollView contentContainerStyle={styles.body}>
-        <Text style={[typeScale.body, { color: theme.textSecondary }]}>这项任务会直接修改「{selected?.name}」中的文件。请先保存当前工作。</Text>
-        <Button label="确认派发" onPress={() => { setConfirmDirect(false); void handleDispatch(); }} loading={busy} disabled={!selected || !peerOnline} />
-        <Button label="取消" variant="ghost" onPress={() => setConfirmDirect(false)} />
-      </ScrollView> :
+    <Sheet art="edit" visible={visible} onClose={onClose} onDismiss={exit.onDismiss} dismissible={!busy} title="新建任务">
       <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
         {!active ? (
           <View style={styles.notReady}>
@@ -211,7 +201,7 @@ export function NewTaskSheet({
                 <Text style={[styles.name, { color: theme.text }]}>执行选项</Text>
                 <Text style={[styles.path, { color: theme.textSecondary }]}>{[
                   taskModels.find(model => model.id === taskModelId)?.displayName || "默认模型",
-                  isolation === "local" ? "直接修改项目目录" : "隔离工作树",
+                  isolation === "local" ? "直连本地" : "隔离工作树",
                   sandboxControl && SANDBOX_OPTIONS.find(option => option.value === sandboxMode)?.label,
                   requirePlanApproval && taskControl && "先审批计划"
                 ].filter(Boolean).join(" · ")}</Text>
@@ -252,14 +242,16 @@ export function NewTaskSheet({
             ) : null}
             <Text style={[styles.path, { color: theme.textSecondary }]}>执行位置</Text>
             <Segmented
-              options={[{ value: "worktree", label: "隔离工作树" }, { value: "local", label: "项目目录" }]}
+              options={[{ value: "local", label: "直连本地" }, { value: "worktree", label: "隔离工作树" }]}
               value={isolation}
               disabled={busy}
               onChange={setIsolation}
             />
             <Appear key={isolation} offset={4}>
-            <Text style={[styles.hint, { color: isolation === "local" ? theme.amber : theme.textSecondary }]}>
-              {isolation === "local" ? "直接修改所选目录。请先保存当前工作。" : "在独立分支执行，完成后可查看差异再应用。非 Git 文件夹请选择「项目目录」。"}
+            <Text style={[styles.hint, { color: theme.textSecondary }]}>
+              {isolation === "local"
+                ? "直接修改所选项目目录，电脑上的 Cursor / VS Code 实时可见。"
+                : "在独立 Git 分支执行，完成后可查看差异再应用到主目录。"}
             </Text>
             </Appear>
             {taskControl ? (
@@ -276,11 +268,11 @@ export function NewTaskSheet({
               icon={Send}
               loading={busy}
               disabled={!prompt.trim() || !selected || images.some((image) => Boolean(image.error) || !image.base64)}
-              onPress={() => { Keyboard.dismiss(); if (theme.monochrome && isolation === "local") setConfirmDirect(true); else void handleDispatch(); }}
+              onPress={() => { Keyboard.dismiss(); void handleDispatch(); }}
             />
           </>
         )}
-      </ScrollView>}
+      </ScrollView>
     </Sheet>
   );
 }

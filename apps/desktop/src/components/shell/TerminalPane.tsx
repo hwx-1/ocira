@@ -80,7 +80,7 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
 
     const term = new Terminal({
       cursorBlink: true,
-      ...codeTypography(loadPrefs(), 12.5),
+      ...codeTypography(loadPrefs()),
       lineHeight: 1.25,
       theme: readTheme(),
       scrollback: 8000,
@@ -292,7 +292,7 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
     observer.observe(host);
     const themeObserver = new MutationObserver(() => {
       term.options.theme = readTheme();
-      const { fontFamily, fontSize } = codeTypography(loadPrefs(), 12.5);
+      const { fontFamily, fontSize } = codeTypography(loadPrefs());
       if (term.options.fontFamily !== fontFamily || term.options.fontSize !== fontSize) {
         term.options = { fontFamily, fontSize };
         fitNow();

@@ -1,19 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createRequire } from "node:module";
+import { loadPty } from "../terminal/pty.js";
 import type { TerminalLaunch } from "./terminal-launch.js";
-
-const nodeRequire = createRequire(import.meta.url);
-type PtyModule = Pick<typeof import("node-pty"), "spawn">;
-let cachedPty: PtyModule | null | undefined;
-
-// Bun sidecars may not ship the native module. Only the transport changes.
-function loadPty(): PtyModule | null {
-  if (cachedPty === undefined) {
-    try { cachedPty = nodeRequire("node-pty"); }
-    catch { cachedPty = null; }
-  }
-  return cachedPty ?? null;
-}
 
 /** bwrap reads its filter from child fd 3. Keep every transport in sync. */
 export function terminalStdio(launch: Pick<TerminalLaunch, "extraFd">, log?: number): Array<"ignore" | "pipe" | number> {
@@ -49,8 +36,19 @@ function startProcess(
   if (pty) {
     try {
       const terminal = pty.spawn(file, args, { name: "xterm-color", cols: 120, rows: 30, cwd, env });
-      terminal.onData(data);
-      terminal.onExit(({ exitCode, signal }) => exit({ code: signal ? -1 : exitCode, signal }));
+      // Convert the PTY line discipline's ONLCR expansion back to the bytes
+      // a pipe would report. Preserve progress CRs, including split chunks.
+      let pendingCR = "";
+      terminal.onData(chunk => {
+        const value = pendingCR + chunk;
+        pendingCR = value.endsWith("\r") ? "\r" : "";
+        const output = value.slice(0, value.length - pendingCR.length).replace(/\r\n/gu, "\n");
+        if (output) data(output);
+      });
+      terminal.onExit(({ exitCode, signal }) => {
+        if (pendingCR) data(pendingCR);
+        exit({ code: signal ? -1 : exitCode, signal });
+      });
       return () => {
         if (process.platform !== "win32" && terminal.pid > 0) {
           try { process.kill(-terminal.pid, "SIGKILL"); return; } catch { /* no process group */ }

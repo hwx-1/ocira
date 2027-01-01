@@ -16,11 +16,25 @@ describe("engine connection screen", () => {
     expect(html).not.toContain("通常只需几秒钟");
     expect(html).not.toContain("重试连接");
   });
+  it.each(["connecting", "restarting"] as const)("shows workspace recovery while %s without suggesting a retry", state => {
+    const html = markup({ state, attempt: 1, maxAttempts: 5, workspaceRecovery: true }, false);
+    expect(html).toContain("正在恢复任务工作区");
+    expect(html).toContain("保持应用打开");
+    expect(html).not.toContain("通常只需几秒钟");
+    expect(html).not.toContain("自动重启");
+    expect(html).not.toContain("重试连接");
+    expect(html).not.toContain("引擎日志");
+  });
   it("shows why a permission failure is different from a stalled handshake", () => {
     const denied = markup({ state: "failed", diagnostic: "spawn_permission" });
     const timedOut = markup({ state: "failed", diagnostic: "handshake_timeout" });
     expect(denied).toContain("系统拒绝启动本机引擎");
     expect(timedOut).toContain("引擎已启动，但就绪握手超时");
+    expect(timedOut).toContain("就绪后会自动连接");
+    expect(timedOut).toContain("重试会重启引擎");
+    expect(timedOut).toContain("重试连接");
+    expect(timedOut).toContain("查看引擎日志");
+    expect(timedOut).toContain('aria-expanded="false"');
     expect(timedOut).not.toContain("管理员权限");
   });
   it("stops on a failed backup and shows only the fixed recovery hint", () => {

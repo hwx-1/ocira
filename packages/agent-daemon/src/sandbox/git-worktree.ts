@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
+import { linkIgnoredNodeModules } from "./worktree-dependencies.js";
 import { engineSettings } from "../system/settings.js";
 import { listWorktreesDetailed as listWorktreeEntries } from "../git/worktrees.js";
 import {
@@ -18,6 +19,7 @@ import {
   inspectWorktreeCommit,
   reviewWorktree,
   summarizeWorktreeDiff,
+  untrackedWorktreeFiles,
   WorktreeCommitError,
   type WorktreeCommitErrorCode,
   type WorktreeCommitResult,
@@ -80,59 +82,21 @@ function sanitizeBranch(raw: string): string {
   return cleaned;
 }
 
-/** 工作树根目录：设置页配置优先，否则落在 git 公共目录下的 myagent-worktrees */
-export function worktreeRootOf(repoRoot: string, commonDir?: string): string {
+/** Vite deliberately refuses to serve any path below .git. Keep the Git
+ * metadata and the server's deny rules intact. Only new desktop validation
+ * checkouts need a separate location. Never redirect a configured root. */
+export function worktreeRootOf(repoRoot: string, commonDir?: string, desktopReview = false): string {
   const configured = engineSettings.get().worktrees.root.trim();
   if (configured) return path.resolve(configured);
   const gitCommonDir = commonDir ?? path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]));
+  if (desktopReview && gitCommonDir.split(path.sep).includes(".git") &&
+      [repoRoot, path.join(repoRoot, "apps", "desktop")].some(dir =>
+        fs.existsSync(path.join(dir, "src-tauri", "tauri.conf.json")) &&
+        ["ts", "js", "mts", "mjs", "cts", "cjs"].some(ext => fs.existsSync(path.join(dir, "vite.config." + ext))))) {
+    const key = createHash("sha256").update(fs.realpathSync(gitCommonDir)).digest("hex").slice(0, 20);
+    return path.join(fs.realpathSync(os.homedir()), ".ocira-worktrees", key);
+  }
   return path.join(gitCommonDir, "myagent-worktrees");
-}
-
-/**
- * 为任务创建隔离 worktree：
- * - 分支名来自设置页「Git → 分支命名模板」（{taskId} 占位符），默认 myagent/<taskId>；
- * - worktree 落在设置页「Worktrees → 根目录」或 git 公共目录下的 myagent-worktrees/<taskId>。
- */
-/** 安全软链主仓库已忽略的 node_modules 到 worktree，避免隔离沙箱缺少依赖导致无法跑类型检查/单测 */
-function linkIgnoredNodeModules(repoRoot: string, worktreePath: string): void {
-  const candidates: string[] = ["node_modules"];
-  for (const container of ["apps", "packages"]) {
-    const dir = path.join(repoRoot, container);
-    if (!fs.existsSync(dir)) continue;
-    try {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        candidates.push(path.join(container, entry.name, "node_modules"));
-      }
-    } catch {
-      // 忽略不可读目录
-    }
-  }
-  const present = candidates.filter(rel => {
-    const dst = path.join(worktreePath, rel);
-    return fs.existsSync(path.join(repoRoot, rel)) && !fs.existsSync(dst) && fs.existsSync(path.dirname(dst));
-  }).map(rel => rel.split(path.sep).join("/"));
-  if (!present.length) return;
-
-  // NUL framing keeps spaces and newlines literal. Only link paths present in both lists.
-  let ignored: Set<string>;
-  try {
-    const matched = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
-      cwd: repoRoot, input: present.join("\0") + "\0", encoding: "utf8",
-      timeout: 5_000, stdio: ["pipe", "pipe", "ignore"]
-    });
-    ignored = new Set(matched.split("\0"));
-  } catch {
-    return; // Git also exits non-zero if none of the candidates are ignored.
-  }
-  for (const rel of present) {
-    if (!ignored.has(rel)) continue;
-    try {
-      fs.symlinkSync(path.join(repoRoot, rel), path.join(worktreePath, rel), "dir");
-    } catch {
-      // 非忽略目录或软链失败时静默跳过
-    }
-  }
 }
 
 type PinnedCommit = { repository: string; headSha: string };
@@ -196,7 +160,8 @@ export function combineGroupCommits(root: string, commits: string[]): string {
   }
 }
 
-export function createWorktree(workspacePath: string, taskId: string, pin?: PinnedCommit, dependencies?: string[]): WorktreeInfo {
+export function createWorktree(workspacePath: string, taskId: string, pin?: PinnedCommit, dependencies?: string[],
+  desktopReview = false): WorktreeInfo {
   if (!fs.existsSync(workspacePath)) {
     throw new Error(`项目目录不存在: ${workspacePath}`);
   }
@@ -231,10 +196,16 @@ export function createWorktree(workspacePath: string, taskId: string, pin?: Pinn
   }
 
   const commonDir = path.resolve(fs.realpathSync(workspacePath), common);
-  const worktreePath = path.join(worktreeRootOf(repoRoot, commonDir), taskId);
+  const root = worktreeRootOf(repoRoot, commonDir, desktopReview && !pin);
+  const worktreePath = path.join(root, taskId);
   const branch = sanitizeBranch(engineSettings.get().git.branchTemplate.replace(/\{taskId\}/g, taskId));
 
-  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+  if (desktopReview && !pin && root !== worktreeRootOf(repoRoot, commonDir)) {
+    for (const dir of [path.dirname(root), root]) {
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { mode: 0o700 });
+      if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync(dir) !== dir) throw new Error("验收工作树目录不可用");
+    }
+  } else fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
   // 仅在检测到失效的悬挂 worktree 元数据时预先安全 prune（正常路径零额外 git 开销，且避免 worktree add 失败时半创建分支）
   if (hasStaleWorktreeMetadata(commonDir)) {
     try {
@@ -254,15 +225,15 @@ export function worktreeDiff(info: WorktreeInfo): WorktreeCommitResult & { diff:
   if (!fs.existsSync(worktreePath)) {
     return { hasChanges: false, changedFiles: 0, diffStat: "", diff: "" };
   }
-  const summary = summarizeWorktreeDiff(worktreePath, baseRef);
+  const summary = summarizeWorktreeDiff(worktreePath, baseRef, info.repoRoot);
   let diff = "";
   try {
     // 先固化未提交变更到临时索引视图：diff baseRef 直接对比工作区（含未提交）
     diff = git(worktreePath, ["diff", baseRef]);
     // 新增未跟踪文件不在 git diff 内，补一份 no-index 视图
-    const untracked = git(worktreePath, ["ls-files", "--others", "--exclude-standard"]);
-    if (untracked) {
-      for (const file of untracked.split("\n").slice(0, 50)) {
+    const untracked = untrackedWorktreeFiles(worktreePath, info.repoRoot);
+    if (untracked.length) {
+      for (const file of untracked.slice(0, 50)) {
         try {
           const part = execFileSync(
             "git",

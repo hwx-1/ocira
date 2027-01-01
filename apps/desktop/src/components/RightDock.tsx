@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, Check, FolderOpen, GitCompareArrows,
+  ArrowLeft, Check, Eye, FolderOpen, GitCompareArrows,
   Globe, ListTodo, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, Search, Terminal, X
 } from "lucide-react";
 import { DOCK_DEFAULT_WIDTH, DOCK_MIN_WIDTH, dockLayout, TAB_STRIP_MIN_WIDTH, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
@@ -12,12 +12,14 @@ interface RightDockProps {
   hasTask: boolean;
   summaryPane: React.ReactNode;
   filesPane: React.ReactNode;
+  previewPane?: React.ReactNode;
   browserPane: React.ReactNode;
   changesPane: React.ReactNode;
   terminalPane: React.ReactNode;
   gitPane: React.ReactNode;
   worktreesPane: React.ReactNode;
   filesBadge?: number;
+  previewBadge?: number;
   changesBadge?: number;
   onQuickOpenFile?: () => void;
   /** 原生浏览器 webview 需要避让添加工具的浮层。 */
@@ -27,6 +29,7 @@ interface RightDockProps {
 const FEATURES = [
   { id: "changes", label: "变更", desc: "审阅改动、提交记录与分支", icon: GitCompareArrows },
   { id: "files", label: "文件", desc: "浏览、查找和编辑项目文件", icon: FolderOpen },
+  { id: "preview", label: "预览", desc: "浏览 Markdown 文档与交互原型", icon: Eye },
   { id: "terminal", label: "终端", desc: "保留当前命令行会话", icon: Terminal },
   { id: "browser", label: "浏览器", desc: "打开网页、验证本地预览", icon: Globe },
   { id: "summary", label: "任务详情", desc: "查看执行进度、待办和关联文件", icon: ListTodo }
@@ -40,7 +43,9 @@ function Badge({ count }: { count?: number }) {
   return <span className="min-w-4 shrink-0 rounded-full bg-active px-1 text-center text-[10px] leading-4 font-medium text-fg-muted">{count > 99 ? "99+" : count}</span>;
 }
 
-export function DesktopToolbar(props: { project?: string; title: string } | { children: React.ReactNode }) {
+export function DesktopToolbar(
+  props: ({ project?: string; title: string } | { children: React.ReactNode }) & { actions?: React.ReactNode }
+) {
   const task = "children" in props;
   const dockOpen = useShell(s => s.dockOpen);
   const en = useI18n().lang === "en";
@@ -56,6 +61,7 @@ export function DesktopToolbar(props: { project?: string; title: string } | { ch
         <span aria-hidden className="text-fg-faint">/</span></>}
       <strong title={props.title}>{props.title}</strong>
     </div>}
+    {props.actions}
     <button type="button" className="oc-button oc-button--icon" style={dockOpen ? { display: "none" } : undefined} title={details} aria-label={details}
       aria-controls="right-tools-dock" aria-expanded={dockOpen}
       onClick={(e) => {
@@ -220,9 +226,10 @@ export function RightDock(props: RightDockProps) {
     drag.current = null;
     if (current && current.startWidth !== current.liveWidth) setRenderedWidth(current.liveWidth, true);
   };
-  const badgeOf = (id: DockTab) => id === "files" ? props.filesBadge : id === "changes" ? props.changesBadge : undefined;
+  const badgeOf = (id: DockTab) =>
+    id === "files" ? props.filesBadge : id === "preview" ? props.previewBadge : id === "changes" ? props.changesBadge : undefined;
   const panes: Record<DockTab, React.ReactNode> = {
-    summary: props.summaryPane, files: props.filesPane, browser: props.browserPane,
+    summary: props.summaryPane, files: props.filesPane, preview: props.previewPane, browser: props.browserPane,
     changes: (["review", "git", "worktrees"] as const).map(page =>
       (visitedPages.has(page) || changesPage === page) && (
         <div key={page} data-changes-page={page} hidden={changesPage !== page}

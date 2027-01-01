@@ -1091,6 +1091,15 @@ export function useCollab(enabled: boolean) {
     return group;
   }, []);
 
+  const updateGroupIsolation = useCallback(async (groupId: string, isolation: "local" | "worktree") => {
+    const group = await daemonRpc.request<GroupInfo>("group.updateIsolation", {
+      groupId,
+      isolation
+    });
+    setGroups((prev) => prev.map((g) => (g.id === groupId ? group : g)));
+    return group;
+  }, []);
+
   const renameGroup = useCallback(async (groupId: string, name: string) => {
     await daemonRpc.request("group.rename", { groupId, name });
     setGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, name } : g)));
@@ -1328,6 +1337,7 @@ export function useCollab(enabled: boolean) {
     renameGroupThread,
     deleteGroupThread,
     updateGroupProjects,
+    updateGroupIsolation,
     renameGroup,
     deleteGroup,
     addMember,

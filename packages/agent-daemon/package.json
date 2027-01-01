@@ -5,10 +5,12 @@
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
+    "postinstall": "node scripts/prepare-pty.mjs",
     "experts:catalog": "node scripts/generate-expert-catalog.mjs",
     "rag:prepare": "node scripts/prepare-rag-model.mjs",
     "sandbox:bench": "node --import tsx scripts/benchmark-sandbox.mjs",
     "rag:bench": "node scripts/prepare-rag-model.mjs && node --import tsx scripts/benchmark-rag.mjs",
+    "execution:live": "node --import tsx scripts/live-execution.mjs",
     "rag:live": "node scripts/prepare-rag-model.mjs && node --import tsx scripts/live-rag.mjs",
     "predev": "node scripts/generate-expert-catalog.mjs && node scripts/prepare-rag-model.mjs",
     "prebuild": "node scripts/generate-expert-catalog.mjs && node scripts/prepare-rag-model.mjs",

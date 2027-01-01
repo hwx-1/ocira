@@ -161,7 +161,7 @@ fn rpc_error_survives_native_bridge() {
     assert_eq!(transport_error("not ready", false)["acceptance"], "not_sent");
 }
 
-// Native sign-in and readiness probes only use a human-readable diagnostic.
+// Native sign-in only uses a human-readable diagnostic.
 async fn call_engine_rpc(
     app: &AppHandle, method: &str, params: Value, timeout: Duration,
 ) -> Result<Value, String> {
@@ -169,11 +169,11 @@ async fn call_engine_rpc(
         error["message"].as_str().unwrap_or("引擎调用失败").to_owned())
 }
 
-async fn engine_request(
-    app: &AppHandle, method: &str, params: Value, timeout: Duration,
-) -> Result<Value, Value> {
-    let state = app.state::<EngineState>();
-    let generation = state.generation.load(Ordering::SeqCst);
+type EngineReply = oneshot::Receiver<Result<Value, Value>>;
+
+fn send_engine_request(
+    state: &EngineState, generation: u64, method: &str, params: Value,
+) -> Result<(u64, EngineReply), Value> {
     if method != "system.ping" && !*state.alive.lock().unwrap() {
         return Err(transport_error("本机引擎尚未就绪，本次请求未发送", false));
     }
@@ -203,6 +203,15 @@ async fn engine_request(
         }
     }
 
+    Ok((id, rx))
+}
+
+async fn engine_request(
+    app: &AppHandle, method: &str, params: Value, timeout: Duration,
+) -> Result<Value, Value> {
+    let state = app.state::<EngineState>();
+    let generation = state.generation.load(Ordering::SeqCst);
+    let (id, rx) = send_engine_request(&state, generation, method, params)?;
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(transport_error("本机引擎连接已断开", true)),
@@ -213,80 +222,90 @@ async fn engine_request(
     }
 }
 
-/// 启动后做一次 system.ping 握手作为真实就绪信号，替代前端盲等定时器。
+/// Keep exactly one ping in the pipe until the child answers or is stopped.
+/// The idle deadline controls the retry UI, not the lifetime of the receiver.
+async fn wait_for_ping(
+    mut reply: EngineReply,
+    mut check_idle: impl FnMut() -> Duration,
+) -> bool {
+    let result = loop {
+        let remaining = check_idle();
+        if remaining.is_zero() {
+            break reply.await;
+        }
+        if let Ok(result) = tokio::time::timeout(remaining, &mut reply).await {
+            break result;
+        }
+    };
+    matches!(result, Ok(Ok(value)) if value["status"].as_str() == Some("alive"))
+}
+
+// Called under lifecycle so a manual retry or child exit always wins over an old reply.
+fn current_probe(state: &EngineState, gen: u64) -> bool {
+    state.generation.load(Ordering::SeqCst) == gen
+        && !state.shutting_down.load(Ordering::SeqCst)
+        && state.child.lock().unwrap().is_some()
+        && !*state.alive.lock().unwrap()
+}
+
 fn spawn_ready_probe(app: AppHandle, gen: u64) {
     tauri::async_runtime::spawn(async move {
-        use engine_startup::{Probe, READY_IDLE};
         let started = Instant::now();
-        push_engine_log(&app, format!("[host] stage=host.ping phase=begin idleMs={}", READY_IDLE.as_millis()));
-        let mut invalid_reply = false;
-        loop {
-            let state = app.state::<EngineState>();
-            if state.generation.load(Ordering::SeqCst) != gen
-                || state.shutting_down.load(Ordering::SeqCst)
-                || state.child.lock().unwrap().is_none()
-            {
-                return;
-            }
-            let probe = state.readiness.lock().unwrap().probe(started, Instant::now());
-            let timeout = match probe {
-                Probe::Wait => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
-                }
-                Probe::Timeout => break,
-                Probe::Ping(timeout) => timeout,
-            };
-            match call_engine_rpc(&app, "system.ping", json!({}), timeout).await {
-                Ok(value) if value.get("status").and_then(Value::as_str) == Some("alive") => {
-                    let _guard = state.lifecycle.lock().unwrap();
-                    if state.generation.load(Ordering::SeqCst) != gen
-                        || state.shutting_down.load(Ordering::SeqCst)
-                        || state.child.lock().unwrap().is_none()
-                    {
-                        return;
-                    }
-                    set_alive(&app, true);
-                    push_engine_log(&app, format!("[host] stage=host.ping phase=ok elapsedMs={}", started.elapsed().as_millis()));
-                    set_engine_phase(&app, "open", None, None, None, None);
-
-                    // 稳定运行 15 秒后重置连续重启计数，避免数小时后偶发崩溃直接熔断
-                    let stable_app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(HEALTHY_RESET_SECS)).await;
-                        let s = stable_app.state::<EngineState>();
-                        let _guard = s.lifecycle.lock().unwrap();
-                        if s.generation.load(Ordering::SeqCst) == gen && *s.alive.lock().unwrap() {
-                            s.restart_attempts.store(0, Ordering::SeqCst);
-                        }
-                    });
-                    return;
-                }
-                Ok(_) => {
-                    invalid_reply = true;
-                    break;
-                }
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
-        }
-
         let state = app.state::<EngineState>();
-        let _guard = state.lifecycle.lock().unwrap();
-        if state.generation.load(Ordering::SeqCst) == gen
-            && !state.shutting_down.load(Ordering::SeqCst)
-            && state.child.lock().unwrap().is_some()
-            && !*state.alive.lock().unwrap()
-        {
-            let (msg, diagnostic) = if invalid_reply {
-                ("引擎就绪握手返回不兼容的响应", "handshake_invalid")
-            } else {
-                ("引擎连续 25 秒没有迁移进度或就绪响应", "handshake_timeout")
-            };
+        let fail = |diagnostic: &'static str, msg: &str| {
             push_engine_log(&app, format!("[host] stage=host.ping phase=failed category={diagnostic} elapsedMs={}", started.elapsed().as_millis()));
             set_engine_phase(&app, "failed", Some(msg.to_string()), None, None, Some(diagnostic));
+        };
+        let reply = {
+            let _guard = state.lifecycle.lock().unwrap();
+            if !current_probe(&state, gen) {
+                return;
+            }
+            push_engine_log(&app, format!("[host] stage=host.ping phase=begin idleMs={}", engine_startup::READY_IDLE.as_millis()));
+            match send_engine_request(&state, gen, "system.ping", json!({})) {
+                Ok((_, reply)) => reply,
+                Err(_) => {
+                    fail("startup_failed", "无法向本机引擎发送就绪握手");
+                    return;
+                }
+            }
+        };
+
+        let alive = wait_for_ping(reply, || {
+            let _guard = state.lifecycle.lock().unwrap();
+            if !current_probe(&state, gen) {
+                // stop_engine_locked / Terminated also settles the pending request.
+                return Duration::ZERO;
+            }
+            let remaining = state.readiness.lock().unwrap().remaining(started, Instant::now());
+            if remaining.is_zero() {
+                fail("handshake_timeout", "引擎连续 25 秒没有初始化进度或就绪响应");
+            }
+            remaining
+        }).await;
+
+        let _guard = state.lifecycle.lock().unwrap();
+        if !current_probe(&state, gen) {
+            return;
         }
+        if !alive {
+            fail("handshake_invalid", "引擎就绪握手返回不兼容的响应");
+            return;
+        }
+        set_alive(&app, true);
+        push_engine_log(&app, format!("[host] stage=host.ping phase=ok elapsedMs={}", started.elapsed().as_millis()));
+        set_engine_phase(&app, "open", None, None, None, None);
+
+        // 稳定运行 15 秒后重置连续重启计数，避免数小时后偶发崩溃直接熔断
+        let stable_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(HEALTHY_RESET_SECS)).await;
+            let s = stable_app.state::<EngineState>();
+            let _guard = s.lifecycle.lock().unwrap();
+            if s.generation.load(Ordering::SeqCst) == gen && *s.alive.lock().unwrap() {
+                s.restart_attempts.store(0, Ordering::SeqCst);
+            }
+        });
     });
 }
 
@@ -408,7 +427,7 @@ fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
                     for line in String::from_utf8_lossy(&bytes).lines() {
                         if let Some((safe, signal)) = engine_startup::startup_log(line) {
                             let starting = matches!(state.phase.lock().unwrap().as_str(), "starting" | "restarting");
-                            let progress = matches!(signal, engine_startup::Signal::MemoryProgress(_));
+                            let progress = matches!(signal, engine_startup::Signal::MemoryProgress(_) | engine_startup::Signal::RecoveryProgress(_));
                             let changed = starting && state.readiness.lock().unwrap().observe(signal, Instant::now());
                             if changed {
                                 let _ = handle.emit("daemon-state", engine_status(&state));
@@ -586,11 +605,12 @@ fn daemon_status(state: tauri::State<'_, EngineState>) -> Value {
 
 fn engine_status(state: &EngineState) -> Value {
     let phase = state.phase.lock().unwrap().clone();
-    let migrating = matches!(phase.as_str(), "starting" | "restarting")
-        && state.readiness.lock().unwrap().migrating();
+    let starting = matches!(phase.as_str(), "starting" | "restarting");
+    let readiness = state.readiness.lock().unwrap();
     json!({
         "state": phase,
-        "memoryMigration": migrating,
+        "memoryMigration": starting && readiness.migrating(),
+        "workspaceRecovery": starting && readiness.recovering(),
         "alive": *state.alive.lock().unwrap(),
         "attempt": state.restart_attempts.load(Ordering::SeqCst),
         "maxAttempts": MAX_AUTO_RESTARTS,
@@ -1316,6 +1336,50 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_alive_still_settles_the_original_ping_after_idle_timeout() {
+        tauri::async_runtime::block_on(async {
+            let (tx, rx) = oneshot::channel();
+            let (expired, deadline) = oneshot::channel();
+            let mut expired = Some(expired);
+            let child = tokio::spawn(async move {
+                deadline.await.unwrap();
+                tx.send(Ok(json!({ "status": "alive" }))).unwrap();
+            });
+            let mut checks = 0;
+            let alive = wait_for_ping(rx, || {
+                checks += 1;
+                if checks < 3 {
+                    // A progress update renews the budget on the first wake.
+                    return Duration::from_millis(1);
+                }
+                expired.take().unwrap().send(()).unwrap();
+                Duration::ZERO
+            }).await;
+            child.await.unwrap();
+            assert!(alive);
+            assert_eq!(checks, 3);
+        });
+    }
+
+    #[test]
+    fn a_rejected_cancelled_or_invalid_ping_never_opens_the_engine() {
+        tauri::async_runtime::block_on(async {
+            for reply in [
+                Ok(json!({ "status": "starting" })),
+                Ok(Value::Null),
+                Err(transport_error("stopped", true)),
+            ] {
+                let (tx, rx) = oneshot::channel();
+                tx.send(reply).unwrap();
+                assert!(!wait_for_ping(rx, || Duration::ZERO).await);
+            }
+            let (tx, rx) = oneshot::channel();
+            drop(tx);
+            assert!(!wait_for_ping(rx, || engine_startup::READY_IDLE).await);
+        });
+    }
 
     #[test]
     fn browser_options_accept_frontend_enable_javascript_casing() {

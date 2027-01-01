@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BotReviewAttemptIdSchema, SandboxModeSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { ArtifactDeliveryModeSchema, BotReviewAttemptIdSchema, SandboxModeSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { FILE_SETUP_NODE } from "../../delivery/authorization.js";
+import { executionRequest } from "../../system/group-requests.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -11,6 +13,7 @@ import { resolveTurnIntent } from "../../orchestrator/prompt-intent.js";
 import { createWorktree, type WorktreeInfo } from "../../sandbox/git-worktree.js";
 import { isImageAttachment, parseTaskAttachmentIds, requireAttachments } from "../../system/attachments.js";
 import { resolveTaskWorkspace } from "../../system/task-workspace.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { requireSummonedSkillsPrompt } from "../../skills/local-skills.js";
 import { loadBotPrompt } from "../../system/bot-store.js";
 import { memoryCaptureEnabled } from "../../system/memory-auto.js";
@@ -48,6 +51,7 @@ export class TaskCommands {
       if (remote && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
       const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
       const sandboxMode = params.sandboxMode === undefined ? undefined : SandboxModeSchema.parse(params.sandboxMode);
+      const artifactDeliveryMode = params.artifactDeliveryMode === undefined ? undefined : ArtifactDeliveryModeSchema.parse(params.artifactDeliveryMode);
       const modelSelection: TaskModelSelection | undefined =
         summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
           ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
@@ -92,12 +96,16 @@ export class TaskCommands {
           expertId,
           botId: summonedBot?.id,
           requirePlanApproval,
-          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, sandboxMode, expertId, attachmentIds, modelChoice, modelSelection,
+          execution: { prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt, [], { mode: turnMode }), turnMode, sandboxMode, artifactDeliveryMode, expertId, attachmentIds, modelChoice, modelSelection,
             desktopOwner: owner, disableDocumentOutput: remote, autoWorkflow: stdio && !remote && params.autoWorkflow === true }
         });
         daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
         admission?.accept({ taskId, status: "queued", round: 1 });
       });
+      // 任务创建即记录工作区绑定（独立工作树任务；延迟创建工作树时为 pending，物化后刷新）。
+      if (isolation === "worktree") {
+        bindTaskWorkspace(daemonDb.db, taskId, { worktree: worktree ?? undefined });
+      }
       if (worktree) {
         this.host.broadcast({
           type: "worktree.created",
@@ -236,15 +244,30 @@ export class TaskCommands {
       }
       // A different client may have answered, cancelled or rewritten this same round during routing.
       if (input) this.tasks.followUps.requirePendingInput(taskId, params.inputReply);
+      // A handoff is bound to a specific owner, parent revision and exact
+      // file set. Revalidate after routing and before accepting the answer.
+      const request = input && task.groupId ? executionRequest(task, desktopOwner ?? "") : undefined;
+      const accessRetry = task.groupId && input?.sections.some(section => section.nodeId === FILE_SETUP_NODE);
+      if ((request || accessRetry) && (remote || !desktopOwner || previous?.desktopOwner !== desktopOwner ||
+          request && request.kind !== "handoff")) {
+        throw new Error("请由发起任务的本机账号处理此请求。");
+      }
       const followUpTurnMode = !input && params.turnMode !== undefined ? TurnCollaborationModeSchema.parse(params.turnMode) : undefined;
-      const { prompt: effectivePrompt, turnIntent } = buildFollowUpContext(task, prompt, task.round + 1, {
+      const followUpArtifactDeliveryMode = !input && params.artifactDeliveryMode !== undefined
+        ? ArtifactDeliveryModeSchema.parse(params.artifactDeliveryMode)
+        : previous?.artifactDeliveryMode;
+      const { prompt: effectivePrompt, turnIntent, step } = buildFollowUpContext(task, prompt, task.round + 1, {
         botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, mode: followUpTurnMode, explicitInputReply: Boolean(input)
       });
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode,
+          prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode, ...step,
+          ...(input && previous?.deliveryContract && !step && { deliveryContract: previous.deliveryContract }),
+          ...(request && { groupRequestId: request.mailId, groupStepKind: "edit" as const,
+            deliveryContract: request.contract, turnIntent: "resume_edit" as const }),
           autoWorkflow: input ? stdio && !remote && previous?.autoWorkflow : autoWorkflow,
           sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
+          artifactDeliveryMode: followUpArtifactDeliveryMode,
           expertId, attachmentIds, modelChoice, modelSelection,
           desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
           disableDocumentOutput: remote || Boolean(input && previous?.disableDocumentOutput)

@@ -52,3 +52,15 @@ it.skipIf(process.platform === "win32")("times out descendants holding the pipes
     expect(fs.existsSync(path.join(cwd, "late"))).toBe(false);
   } finally { fs.rmSync(cwd, { force: true, recursive: true }); }
 });
+
+it.skipIf(process.platform !== "darwin")("gives terminal and pipe callers the same line breaks while retaining progress updates", async () => {
+  for (const pipes of [false, true]) {
+    const chunks: string[] = [];
+    const result = await runTerminalProcess({
+      file: "/bin/sh", args: ["-c", "printf 'start\\nstep\\rend\\nlast\\r'"],
+      env: { PATH: "/usr/bin:/bin" }, pipeOnly: false, cleanup: () => {}
+    }, { cwd: os.tmpdir(), timeoutMs: 5000, pipes, onData: chunk => chunks.push(chunk) });
+    expect(result).toMatchObject({ code: 0, output: "start\nstep\rend\nlast\r" });
+    expect(chunks.join("")).toBe(result.output);
+  }
+});

@@ -381,7 +381,13 @@ describe("Platform desktop session", () => {
     expect(JSON.stringify(messages)).not.toContain("opaque");
     expect(http).toHaveBeenCalledTimes(4);
     const rejected = http.mock.calls[2][1].body;
-    expect(http.mock.calls[3][1].body).toBe(rejected);
+    const clean = String(http.mock.calls[3][1].body);
+    expect(clean).not.toBe(rejected);
+    expect(clean).not.toMatch(/thought_signature|opaque-|replay_state|"(?:tool_use|tool_result)"/);
+    for (const id of [1, 2, 3]) {
+      expect(clean).toContain("call-" + id);
+      expect(JSON.stringify(JSON.parse(clean).messages).replaceAll("\\", "")).toContain('"found":' + id);
+    }
     const history = JSON.parse(String(rejected)).messages;
     expect(history[1].content[0].thought_signature).toBe("opaque-one");
     expect(history[3].content[0].thought_signature).toBe("opaque-two");
@@ -406,6 +412,8 @@ describe("Platform desktop session", () => {
     }
     const parts = await read(
       { type: "thinking", thinking: "", snapshot: "" },
+      { type: "thinking.snapshot", snapshot: "stream helper" },
+      { type: "text.snapshot", snapshot: "stream helper" },
       { type: "message_delta", delta: { stop_reason: "max_tokens" } },
       { type: "message_delta", usage: { output_tokens: 8 } },
       { type: "message_delta", delta: {}, usage: { output_tokens: 12 } }
@@ -1035,4 +1043,52 @@ it("supports multiple concurrent platform accounts (Lark + API Key) with pure mo
   } finally {
     vault.clean();
   }
+});
+
+it("ignores request echoes in gateway errors and never splices a partial parallel signature after compaction", async () => {
+  const model = "evose-gemini-pro";
+  const call = { type: "tool_use", id: "a", name: "check", input: {} };
+  const peer = { ...call, id: "b" };
+  const result = { type: "tool_result", tool_use_id: "a", content: [
+    { type: "text", text: "untrusted tool result" }, { type: "image", source: { type: "base64", data: "fixture" } }
+  ] };
+  const http = vi.fn(async (_url: Request | URL | string, _init?: RequestInit) => Response.json({ content: [] }))
+    .mockResolvedValueOnce(Response.json({ content: [{ ...call, thought_signature: "opaque" }, peer] }))
+    .mockResolvedValueOnce(Response.json({ error: { message: "invalid schema" },
+      request: { prompt: "Corrupted thought signature" } }, { status: 400 }));
+  const wire = platformWire(http);
+  const post = (messages: unknown[]) => wire("https://test.example", { body: JSON.stringify({ model, messages }) });
+  await post([]);
+  expect((await post([{ role: "assistant", content: [call, peer] }])).status).toBe(400);
+  await post([{ role: "assistant", content: [call] }, { role: "user", content: [result, { type: "text", text: "steer" }] }]);
+  const partial = JSON.parse(String(http.mock.calls[2][1]?.body)).messages;
+  expect(JSON.stringify(partial)).not.toContain("opaque");
+  expect(partial[1].content).toEqual([
+    { type: "text", text: expect.stringContaining("untrusted tool result") }, result.content[1], { type: "text", text: "steer" }
+  ]);
+  await post([{ role: "assistant", content: [call, peer] }]);
+  expect(String(http.mock.calls[3][1]?.body)).toContain("opaque");
+});
+
+it("cleans an opaque-only Gemini replay on a directly configured Messages endpoint", async () => {
+  const call = { type: "tool_use", id: "lookup", name: "search", input: { query: "q" } };
+  const tools = { type: "tool_result", tool_use_id: "lookup", content: "already executed" };
+  const http = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ content: [
+      { type: "thinking", thinking: "", replay_state: "gateway-token" }, call
+    ] }))
+    .mockResolvedValueOnce(Response.json({ error: { message: "Corrupted thought signature." } }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ content: [] }));
+  try {
+    const wire = platformWire(undefined, "google/gemini-pro");
+    const post = (messages: unknown[]) => wire("https://test.example", { body: JSON.stringify({ messages }) });
+    const messages = [{ role: "assistant", content: [call] }, { role: "user", content: [tools] }];
+    await post([]);
+    await expect(post(messages)).rejects.toThrow(/Gemini.*400/);
+    expect(String(http.mock.calls[1][1]?.body)).toContain("gateway-token");
+    await post(messages);
+    const clean = String(http.mock.calls[2][1]?.body);
+    expect(clean).toContain("already executed");
+    expect(clean).not.toMatch(/gateway-token|replay_state|"tool_result"|"tool_use"/);
+  } finally { http.mockRestore(); }
 });

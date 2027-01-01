@@ -74,7 +74,7 @@ export function GroupGateCard({
     const chosen = selectedFinal ? effectiveOptions.find((o) => o.key === selectedFinal) : undefined;
     const isRejected = status === "rejected" || status === "cancelled";
     return (
-      <div className="my-1 flex w-full items-center gap-2 rounded-xl border border-line/60 bg-subtle/40 px-3 py-2 text-[12px] text-fg-muted">
+      <div className="my-1 flex w-full items-center gap-2 rounded-xl bg-subtle/45 px-3 py-2 text-[12px] text-fg-muted">
         {isRejected ? (
           <XCircle size={13} className="shrink-0 text-red" />
         ) : (
@@ -102,7 +102,7 @@ export function GroupGateCard({
     <section
       id={"group-gate-" + gateId} tabIndex={-1}
       aria-label={`决策门：${question}`}
-      className="gc-gate my-1.5 w-full rounded-2xl border border-line bg-surface p-4 shadow-2xs"
+      className="gc-gate my-1.5 w-full rounded-2xl bg-subtle/55 p-4"
     >
       <div className="flex items-start gap-2">
         <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-bg text-amber">
@@ -134,10 +134,10 @@ export function GroupGateCard({
                 type="button"
                 disabled={busy || disabled}
                 onClick={() => setSelectedKey(opt.key)}
-                className={`flex w-full items-start gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+                className={`flex w-full items-start gap-2 rounded-xl px-3 py-2 text-left transition-colors ${
                   active
-                    ? "border-fg/40 bg-active/70 text-fg"
-                    : "border-line/65 bg-subtle/30 text-fg-muted hover:border-line-strong hover:bg-hover/60 hover:text-fg"
+                    ? "bg-surface text-fg"
+                    : "bg-surface/65 text-fg-muted hover:bg-surface hover:text-fg"
                 }`}
               >
                 <span

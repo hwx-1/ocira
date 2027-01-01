@@ -21,6 +21,7 @@ export const toolCallTables = `
       CREATE TABLE IF NOT EXISTS tool_calls (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id TEXT NOT NULL,
+        attempt_id TEXT,
         tool_name TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );

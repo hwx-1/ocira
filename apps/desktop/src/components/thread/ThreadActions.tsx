@@ -49,7 +49,7 @@ export function ThreadActions({ taskId, title, project, branch, metadata, change
       <Popover.Portal>
         <Popover.Content align="start" sideOffset={6} collisionPadding={8}
           aria-label={label} ref={contentRef}
-          className={`oc-dialog-surface z-[100] max-h-[var(--radix-popover-content-available-height)] max-w-[calc(100vw-16px)] overflow-y-auto ${view === "actions" ? "flex w-[294px] flex-col gap-0.5 p-[7px]" : "w-80 p-3"}`}>
+          className={`oc-dialog-surface z-[100] max-h-[calc(var(--radix-popover-content-available-height)/var(--ui-zoom,1))] max-w-[calc((100vw-16px)/var(--ui-zoom,1))] overflow-y-auto ${view === "actions" ? "flex w-[294px] flex-col gap-0.5 p-[7px]" : "w-80 p-3"}`}>
           {view !== "actions" && (
             <button type="button" className="oc-button oc-button--compact mb-2 gap-1 px-1 text-xs text-fg-muted"
               data-actions-back onClick={() => show("actions")}><ArrowLeft size={13} aria-hidden />{label}</button>

@@ -14,8 +14,9 @@ import type { TaskModelSelection } from "../agent/contracts.js";
 import type { DagEngineHooks } from "./contracts.js";
 import type { WorkflowServices } from "./services.js";
 import { describeRoots, GENERAL_ASSISTANT_EXPERT } from "./expert-prompts.js";
-import { freshSessionCondition, operationVerification, singleTerminalCommand } from "../../intent/terminal-request.js";
+import { freshSessionCondition, operationVerification, singleTerminalCommand, standaloneNodeProbe } from "../../intent/terminal-request.js";
 import { isValidationCommand } from "../dependency-handoff.js";
+import { sessionVersionTarget } from "../operation-evidence.js";
 
 export async function planDag(
   host: { services: WorkflowServices; hooks: DagEngineHooks },
@@ -93,18 +94,27 @@ export async function planDag(
     const expertId = forcedExpertId ?? (match && match.score > 0 ? match.expert.id : DEFAULT_GENERAL_EXPERT_ID);
     const title = simplifyTaskTitle(roundRecord?.rawPrompt ?? (round === 1 ? taskRecord?.prompt : "") ?? "", 36)
       || (intent === "edit" ? "完成修改并验证" : "分析任务要求");
-    const command = routing.autoWorkflow && !routing.groupId && !routing.workerId && !routing.parentTaskId &&
+    const terminalAllowed = routing.autoWorkflow && !routing.groupId && !routing.workerId && !routing.parentTaskId &&
       !routing.untrustedEvent && !forcedExpertId && intent === "default" && !analysis.constraints.noTools &&
-      !analysis.constraints.noTerminal && singleTerminalCommand(rawPrompt);
+      !analysis.constraints.noTerminal;
+    const command = terminalAllowed && singleTerminalCommand(rawPrompt);
     const code = !!command && isValidationCommand(command);
-    const operation = !!command && !code && operationVerification(rawPrompt, "operation");
-    const condition = operation && freshSessionCondition(rawPrompt);
+    const operation = !!command && !code && operationVerification(rawPrompt, "operation") ||
+      !!terminalAllowed && standaloneNodeProbe(rawPrompt);
+    const condition = command && operation && freshSessionCondition(rawPrompt);
     if (condition) {
+      const session = /非交互|non[- ]?interactive/iu.test(condition) ? "非交互登录" : "交互";
+      const target = sessionVersionTarget(condition);
       return { goalSummary: title, nodes: [
         { id: "step_1", title: "执行请求的设置", expertId, instruction: "执行 " + command,
           dependsOn: [], isVerificationStep: true, verificationKind: "operation" },
         { id: "step_2", title: "核对新会话中的实际结果", expertId, dependsOn: ["step_1"],
-          instruction: "在新会话中只读核验以下预期，用当前默认 shell 新开交互会话直接查询实际值。只需核验一次，不重复设置或追加无关检查。" + condition,
+          instruction: "在新会话中只读核验以下预期，用当前默认 shell 新开" + session + "会话直接查询实际值。只需核验一次，不重复设置或追加无关检查。" +
+            (/^nvm alias default\s/u.test(command) || target && /\bnode(?:\.js)?\b/iu.test(condition)
+              ? "验证 Node 默认版本，直接查询 node -v。"
+              : target && /^\.\/[\w./-]+$/u.test(command)
+                ? "先用 fs_readFile 读取已执行的脚本 " + command + "，仅用它识别被设置的目标程序。核对该程序的版本，不查询 shell 自身的版本或环境变量。若目标仍不明确，请向用户询问，不猜测。"
+                : "") + condition,
           isVerificationStep: true, verificationKind: "operation" }
       ] };
     }
@@ -120,6 +130,7 @@ export async function planDag(
     "节点 id 按 step_1、step_2 顺序编号，dependsOn 引用对应编号。",
     "仅为互不重叠的并行写节点声明非空 writePaths（主项目相对路径）。需终端、浏览器的节点和验证节点必须省略 writePaths。",
     "查证最新资料、阅读链接、预览本地页面时使用具备 browser 能力的角色。纯浏览请求由一个步骤完成，不创建或修改项目文件。",
+    "若将多条文献/资料核验拆成并行分支，所有并行分支的 instruction 必须约定一致的核验与公开回退口径（如主站遇人机验证/登录拦截时立即改用 browser_search 检索公开期刊官网、镜像或学术索引，避免部分分支空手返回），并要求完整输出每条的编号、来源 URL、逐字段核对结论与风险项供最终汇总节点消费。",
     intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
     host.services.directives()
   ].filter(Boolean).join("\n");
@@ -217,9 +228,19 @@ expertId 必须匹配目录。写代码需要 code 能力，运行命令需要 t
     return plan;
   } catch (error) {
     abortSignal?.throwIfAborted();
-    // Only the optional visual plan may degrade to the original single-agent
-    // path. Never downgrade plan review, protected scopes or invalid permissions.
-    if (decision.reason !== "desktop_workflow" || !(error instanceof InvalidStructure)) throw error;
+    const errName = error instanceof Error ? error.name : "";
+    const isSchemaError = error instanceof InvalidStructure
+      || errName === "AI_NoObjectGeneratedError"
+      || errName === "AI_TypeValidationError"
+      || errName === "ZodError";
+    // Degrade cleanly to single-agent loop whenever an optional structured plan fails
+    // schema validation, while never weakening explicit Plan Mode or security boundaries.
+    const canDegrade = !routing.requirePlanApproval
+      && !routing.untrustedEvent
+      && !routing.groupId
+      && decision.reason !== "explicit_plan_mode"
+      && decision.reason !== "scoped_boundary";
+    if (!isSchemaError || !canDegrade) throw error;
     onStructuredPlan?.(true);
     return direct();
   }

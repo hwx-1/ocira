@@ -274,7 +274,7 @@ export class GroupSendRpc {
         : directFollowUp ? [...runningIds] : [];
       const steered = desktopOwner && steerIds.length
         ? this.services.dispatch.steerRunningGroupTasks({
-            groupId, threadId, content: steering, botIds: steerIds, desktopOwner
+            groupId, threadId, content, attachmentContext: visionQuote, addressedTo: targets, botIds: steerIds, desktopOwner
           })
         : [];
       if (steered.length) {
@@ -344,6 +344,7 @@ export class GroupSendRpc {
               imageRecognition,
               mode,
               targets: dispatchTargets,
+              addressedTo: targets,
               sourceMessageId: userMsg.id,
               skillPrompt: summonedSkills.prompt,
               quoteBlock: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : ""

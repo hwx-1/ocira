@@ -66,6 +66,7 @@ import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { AssistantReply } from "./thread/AssistantReply";
+import { failureExplanation } from "../lib/task-answer";
 import { StageFollowUpCard } from "./thread/StageFollowUpCard";
 import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator, useEnterOnce } from "./thread/ThreadPrimitives";
 import { MessageControls } from "./thread/MessageControls";
@@ -830,7 +831,13 @@ export function TaskThread(props: TaskThreadProps) {
               }}
             />
           )}
-          <DecisionCard key={task.id} tasks={[{ ...task, label: task.title || task.prompt }]} />
+          <DecisionCard
+            key={task.id}
+            tasks={[{ ...task, label: task.title || task.prompt }]}
+            onFollowUpCommand={(cmd) => {
+              void daemonRpc.request("task.followUp", { taskId: task.id, prompt: cmd });
+            }}
+          />
           {/* Keep the plan next to the composer, including while a decision is pending. */}
           {activePlan && (
             <PlanChecklist
@@ -999,7 +1006,7 @@ const TurnSection = React.memo(function TurnSection({
   const multiStep = workNodes.length > 1;
   const hasSkippedFailure = workNodes.some(n => n.autoSkipped && !n.recoveredBy);
   const omitted = workNodes.filter(n => n.skippedByUser).length;
-  const errorSummary = useMemo(() => turnStatus === "failed" ? finishItem?.error || extractTurnError(allNodes) : "",
+  const errorSummary = useMemo(() => turnStatus === "failed" ? failureExplanation(finishItem?.error || extractTurnError(allNodes)) : "",
     [turnStatus, finishItem, allNodes]);
 
   // 每个业务节点拆出「过程步骤」与「最终回答」：最后一次工具调用之后的正文即回答
@@ -1068,6 +1075,8 @@ const TurnSection = React.memo(function TurnSection({
     () => parseGeneratedAssets(finalResult),
     [finalResult]
   );
+  const hasFailureReport = Boolean(finishItem?.failureReport && finalResultBody.trim() &&
+    !["blocked", "partial", "uncertain"].includes(finishItem.files?.outcome ?? ""));
 
   const runningNode = useMemo(
     () => allNodes.find((n) => n.status === "running" && n.contextCompacting) ??
@@ -1324,10 +1333,11 @@ const TurnSection = React.memo(function TurnSection({
 
       {(artifacts.length > 0 || (isFinished && finalResult)) && (
         <AssistantReply artifacts={artifacts} body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResultBody : undefined}
+          lastFailure={hasFailureReport && isLastTurn}
           shareProject={!task.groupId && !task.untrustedEvent ? task.workspacePath : undefined}
           state={turnStatus === "completed" ? "final" : "partial"}
-          ariaLabel={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}
-          label={turnStatus === "completed" ? undefined : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
+          ariaLabel={hasFailureReport ? "未完成原因和已执行结果" : turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}
+          label={turnStatus === "completed" || hasFailureReport ? undefined : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
           {finalResultAssets.length > 0 && (
             <GeneratedAssetCards assets={finalResultAssets} projectPath={task.workspacePath} />
           )}
@@ -1350,14 +1360,14 @@ const TurnSection = React.memo(function TurnSection({
         <WorktreeRow item={committedWorktreeItem} onOpenChanges={onOpenChanges} />
       )}
 
-      {turnStatus === "failed" && (
+      {turnStatus === "failed" && !hasFailureReport && (
         <div data-last-failure={isLastTurn || undefined} tabIndex={-1} className="oc-failure-info text-[13px] leading-[1.6] text-red">
           <div className="flex items-center gap-1.5 font-medium">
             <CircleX size={14} className="shrink-0" />
             <span>{finishItem?.files?.outcome === "blocked" ? "文件交付受阻" :
               finishItem?.files?.outcome === "partial" ? "文件交付未完成" :
               finishItem?.files?.outcome === "uncertain" ? "文件写入结果待核对" :
-              hasSkippedFailure ? "失败步骤已自动跳过，本轮未全部完成" : omitted ? "本轮有未执行的步骤" : "任务执行失败"}</span>
+              hasSkippedFailure ? "部分步骤未完成" : omitted ? "本轮有未执行的步骤" : "任务执行失败"}</span>
           </div>
           {errorSummary && <div className="mt-1 break-words text-xs opacity-90">{errorSummary}</div>}
         </div>

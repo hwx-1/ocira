@@ -11,7 +11,7 @@ export type Wire = { model: string; stream?: boolean; tools?: { function: { name
   response_format?: unknown; messages: { role: string; content: string; tool_call_id?: string }[] };
 export type Event = { type: string; taskId?: string; status?: string; actionType?: string; approvalId?: string; input?: unknown; canResumeWithFullAccess?: boolean };
 
-export function launch(home: string, mode = "auto", sidecar?: string) {
+export function launch(home: string, mode = "auto", sidecar?: string, timeoutMs = 25_000) {
   const engine = spawn(sidecar ?? process.execPath, sidecar ? [] : ["--import", "tsx", "src/index.ts"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)), stdio: ["pipe", "pipe", "pipe"],
     env: {
@@ -25,7 +25,7 @@ export function launch(home: string, mode = "auto", sidecar?: string) {
   const closed = once(engine, "close");
   let stderr = "", id = 0;
   engine.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-2000); });
-  const lines = createInterface({ input: engine.stdout, signal: AbortSignal.timeout(25_000) })[Symbol.asyncIterator]();
+  const lines = createInterface({ input: engine.stdout, signal: AbortSignal.timeout(timeoutMs) })[Symbol.asyncIterator]();
   const events: Event[] = [];
   async function read() {
     const line = await lines.next();

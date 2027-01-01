@@ -57,14 +57,14 @@ function exactMention(text: string, name: string): boolean {
 }
 
 const coordination = ["agent_create", "agent_publishTask", "agent_waitTasks"];
-const essentials = ["fs_readFile", "history_readRound", "agent_readHandoff", "group_readSource", "skill_host_read"];
+const essentials = ["fs_readFile", "history_readRound", "workflow_readHandoff", "attachment_read", "group_readSource", "skill_host_read"];
 const compactGroups = {
   read: ["fs_searchCode", "fs_listDir", "fs_listRoots", "fs_readFiles"],
   edit: ["fs_editFile", "fs_writeFile", "fs_writeAsset"],
   terminal: ["pty_execCommand", "job_status", "job_output"],
   browser: BROWSER_TOOL_NAMES.map(name => name.replace(".", "_")),
   agents: coordination,
-  git: ["git_status", "git_diff"],
+  git: ["git_status", "git_diff", "git_collab"],
   computer: COMPUTER_TOOL_NAMES.map(name => name.replace(".", "_")),
   memory: [...MEMORY_TOOL_NAMES],
   document: ["create_document"],
@@ -93,11 +93,13 @@ function compactProfile(options: ToolProfileOptions) {
   // Once every child has delivered, keep handoff readers and wait available
   // but release the two launch schemas. An explicit selection can reload them.
   let joined = false;
+  let waited = false;
   const wait = indexed.get("agent_waitTasks");
   if (wait?.execute) {
     const execute = wait.execute;
     indexed.set("agent_waitTasks", { ...wait, execute: async (args, options) => {
       const result = await execute(args, options);
+      waited = true;
       if (!args.taskIds?.length && result?.completed === true && !result.timedOut
         && Array.isArray(result.tasks) && result.tasks.length > 0
         && result.tasks.every((task: { status?: string }) => task?.status === "completed")) {
@@ -234,7 +236,11 @@ function compactProfile(options: ToolProfileOptions) {
   };
   return {
     snapshot: (): ToolCatalog => {
-      const pinned = [...essentials, ...(joined ? ["agent_waitTasks"] : delegated ? coordination : [])];
+      // Before the first wait there is no returned handoff to page through.
+      // Defer its schema so publishing a batch cannot crowd out the join.
+      // A caller with an existing handoff may still select the reader by name.
+      const childHandoff = indexed.has("agent_readHandoff") && (!indexed.has("agent_create") || waited);
+      const pinned = [...essentials, ...(childHandoff ? ["agent_readHandoff"] : []), ...(joined ? ["agent_waitTasks"] : delegated ? coordination : [])];
       const ordered = lookup ? [...ordinary, ...pinned, ...active] : [...pinned, ...ordinary, ...active];
       const names = new Set(ordered.filter(permitted));
       const tools = Object.fromEntries([...names].map(name => [name, indexed.get(name)!]));

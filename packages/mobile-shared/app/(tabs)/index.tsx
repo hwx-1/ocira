@@ -762,7 +762,7 @@ export default function HomeChatScreen() {
             const result = await startTask({
               prompt: promptWithFiles || "请查看附带的图片",
               workspace,
-              isolation: "worktree",
+              isolation: "local",
               attachmentIds
             });
             if (consumeDraft) {
@@ -1431,7 +1431,7 @@ export default function HomeChatScreen() {
           footnote={
             creatingTask ? "正在派发任务…"
               : target === "desktop" && (!active || !peerOnline) ? "电脑已离线，重新连接后可发送。"
-              : !keyboardOpen && target === "desktop" && desktopMode === "task" ? "使用 Git 工作树。直接修改原目录请选「新建电脑任务」。"
+              : !keyboardOpen && target === "desktop" && desktopMode === "task" ? "直连本地项目目录，外部编辑器实时可见。需隔离分支请选「新建电脑任务」。"
               : undefined
           }
           topSlot={

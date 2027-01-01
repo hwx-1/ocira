@@ -7,7 +7,7 @@ export const groupTables = `
         name TEXT NOT NULL,
         project_path TEXT NOT NULL,
         project_paths_json TEXT NOT NULL DEFAULT '[]',
-        isolation TEXT NOT NULL DEFAULT 'worktree',
+        isolation TEXT NOT NULL DEFAULT 'local',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -32,6 +32,7 @@ export const groupTables = `
         version INTEGER NOT NULL DEFAULT 1,
         last_message_id INTEGER,
         pause_reason TEXT,
+        restart_scope TEXT,
         review_json TEXT,
         guidance_json TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL
@@ -88,7 +89,8 @@ export function migrateGroups(db: Database.Database) {
   }
   const upgradePlans = !planCols.some(c => c.name === "version");
   for (const [name, type] of [
-    ["version", "INTEGER NOT NULL DEFAULT 1"], ["last_message_id", "INTEGER"], ["pause_reason", "TEXT"], ["review_json", "TEXT"]
+    ["version", "INTEGER NOT NULL DEFAULT 1"], ["last_message_id", "INTEGER"], ["pause_reason", "TEXT"], ["review_json", "TEXT"],
+    ["restart_scope", "TEXT"]
   ]) {
     if (!planCols.some(c => c.name === name)) db.exec("ALTER TABLE group_plans ADD COLUMN " + name + " " + type);
   }
@@ -104,7 +106,20 @@ export function migrateGroups(db: Database.Database) {
       SELECT 'gth_' || id, id, '主对话', 1, created_at, updated_at FROM groups;
     UPDATE group_messages SET thread_id = 'gth_' || group_id WHERE thread_id IS NULL;
     UPDATE group_plans SET thread_id = 'gth_' || group_id WHERE thread_id IS NULL;
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name TEXT PRIMARY KEY,
+      applied_at INTEGER NOT NULL
+    );
   `);
+  // 一次性迁移：历史默认按 worktree 创建的群聊统一切到直连本地（共享当前分支），
+  // 迁移完成后保留用户后续显式切回 worktree 的选择。
+  const migratedLocalGroups = db
+    .prepare("SELECT 1 FROM schema_migrations WHERE name = 'local_first_groups_v1'")
+    .get();
+  if (!migratedLocalGroups) {
+    db.prepare("UPDATE groups SET isolation = 'local', updated_at = ? WHERE isolation = 'worktree'").run(Date.now());
+    db.prepare("INSERT INTO schema_migrations (name, applied_at) VALUES ('local_first_groups_v1', ?)").run(Date.now());
+  }
   migrateGroupDeliveryVersion(db);
   if (upgradePlans) backfillGroupPlanHistory(db);
 }

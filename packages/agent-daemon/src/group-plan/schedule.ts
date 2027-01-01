@@ -11,18 +11,23 @@ export type Schedule =
   | { kind: "invalid"; row?: GroupBoardTaskRow }
   | { kind: "dispatch"; ready: GroupBoardTaskRow[] };
 
-/** A failed prerequisite stops the queue but leaves already running work alone. */
+/** A failed prerequisite blocks only its descendants. Review after independent work settles. */
 export function schedule(rows: readonly GroupBoardTaskRow[], valid: (row: GroupBoardTaskRow) => boolean): Schedule {
   if (!rows.length) return { kind: "invalid" };
   if (rows.some(row => row.status === "cancelled")) return { kind: "cancel" };
-  const invalid = rows.find(row => row.status === "completed" && !valid(row));
-  if (invalid) return { kind: "invalid", row: invalid };
+  const delivered = new Set<string>();
+  let invalid: GroupBoardTaskRow | undefined;
+  for (const row of rows) {
+    if (row.status !== "completed") continue;
+    if (valid(row)) delivered.add(row.id);
+    else invalid ??= row;
+  }
   const live = rows.some(isLiveStep);
-  if (rows.some(row => row.status === "failed")) return { kind: live ? "wait" : "review" };
-  if (rows.every(row => row.status === "completed")) return { kind: "review" };
-  const delivered = new Set(rows.filter(row => row.status === "completed").map(row => row.id));
+  if (delivered.size === rows.length) return { kind: "review" };
   const ready = rows.filter(row => isPendingStep(row) && (row.dependencyIds ?? []).every(id => delivered.has(id)));
   if (ready.length) return { kind: "dispatch", ready };
+  if (invalid) return live ? { kind: "wait" } : { kind: "invalid", row: invalid };
+  if (!live && rows.some(row => row.status === "failed")) return { kind: "review" };
   return live ? { kind: "wait" } : { kind: "invalid" };
 }
 

@@ -60,13 +60,16 @@ export function createGroupRequestsRepository(db: Database.Database) {
   function bindGroupRequest(mailId: number, taskId: string, workerId: string) {
     const claim = db.prepare(`UPDATE group_requests SET target_task_id=?,target_worker_id=?,state='running',updated_at=?
       WHERE mail_id=? AND target_task_id IS NULL AND
-        ((kind='question' AND state='ready') OR (kind='handoff' AND state='proposed' AND commit_sha IS NOT NULL
+        ((kind='question' AND state='ready') OR (kind='handoff' AND state='proposed'
+          AND (commit_sha IS NOT NULL OR EXISTS (
+            SELECT 1 FROM tasks t WHERE t.id=group_requests.source_task_id AND t.isolation='local'
+          ))
           AND EXISTS (SELECT 1 FROM decision_gates WHERE id=gate_id AND status='resolved' AND selected_option='start')))`)
       .run(taskId, workerId, Date.now(), mailId);
     if (claim.changes !== 1) throw new Error("协作请求已处理或尚未获准启动");
   }
 
-  function proposeGroupRequest(mailId: number, gateId: string, sha: string) {
+  function proposeGroupRequest(mailId: number, gateId: string, sha: string | null) {
     return db.prepare(`UPDATE group_requests SET gate_id=?,commit_sha=?,state='proposed',updated_at=?
       WHERE mail_id=? AND state='awaiting_delivery'`).run(gateId, sha, Date.now(), mailId).changes === 1;
   }
@@ -109,9 +112,20 @@ export function createGroupRequestsRepository(db: Database.Database) {
     if (row?.sha && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(row.sha)) return row.sha;
   }
 
+  function groupRequestWorkspaceDelivery(r: GroupRequest): boolean {
+    const row = db.prepare(`SELECT 1 AS ok FROM task_attempts a
+      JOIN tasks t ON t.id=a.task_id AND t.group_id=? AND t.bot_id=? AND t.worker_id=? AND t.workspace_path=? AND t.isolation='local'
+      WHERE a.id=? AND a.task_id=? AND a.status='completed' AND a.round=t.round AND t.status='completed'
+        AND json_extract(a.receipt_json,'$.delivery')='workspace'
+        AND json_extract(a.receipt_json,'$.evidence') IN ('executor','user_review')
+        AND COALESCE(json_extract(a.receipt_json,'$.files.outcome'),'satisfied')='satisfied'`)
+      .get(r.groupId, r.sourceBotId, r.sourceWorkerId, r.project, r.sourceAttemptId, r.sourceTaskId) as { ok?: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
   return {
     insertGroupRequest, pendingGroupRequests, bindGroupRequest, proposeGroupRequest, closeGroupRequest,
-    recordGroupReply, consumeGroupReplies, groupRequestCommit,
+    recordGroupReply, consumeGroupReplies, groupRequestCommit, groupRequestWorkspaceDelivery,
     getGroupRequest: (id: number) => one("mail_id", id),
     groupRequestForGate: (id: string) => one("gate_id", id),
     groupRequestForTask: (id: string) => one("target_task_id", id),

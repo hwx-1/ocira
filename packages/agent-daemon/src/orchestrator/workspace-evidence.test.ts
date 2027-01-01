@@ -19,6 +19,20 @@ async function linkDependency(dir: string) {
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => fs.rm(dir, { force: true, recursive: true }))); });
 const digest = async (dir: string) => { const snap = await snapshotWorkspace([dir]); expect(snap.ok).toBe(true); return snap.ok ? snap.digest : "error"; };
 describe("真实工作区交付证据", () => {
+  it("混合核验时只对普通目录累计遍历预算，不受 Git 根目录排序影响", async () => {
+    const parent = await temp(false);
+    const [repo, plain, other] = ["a", "b", "c"].map(name => path.join(parent, name));
+    execFileSync("git", ["init", "-q", repo]);
+    await fs.mkdir(plain);
+    await fs.mkdir(other);
+    for (const root of [repo, plain, other]) await fs.writeFile(path.join(root, "x"), "a");
+    await fs.writeFile(path.join(repo, "y"), "a");
+    expect(await snapshotWorkspace([plain, repo], undefined, { maxFiles: 1, maxBytes: 1 }))
+      .toMatchObject({ ok: true, fileCount: 3 });
+    expect(await snapshotWorkspace([repo, plain, other], undefined, { maxFiles: 1 }))
+      .toMatchObject({ ok: false, reasonCode: "limit_files" });
+  });
+
   it("既有删除只改变暂存状态时，工作区指纹保持不变", async () => {
     const dir = await temp();
     const file = path.join(dir, "removed.txt");
@@ -161,7 +175,7 @@ it("并发核验按固定顺序合并内容，等长同时间变更仍可识别�
   await expect(snapshotWorkspace([root], controller.signal)).rejects.toMatchObject({ name: "AbortError" });
 });
 
-it("大型 Git 仓库超出 Node 核验上限时自动走隔离 Git 树快照，且保持暂存/提交中性与子目录边界", async () => {
+it("大型 Git 仓库以真实文件内容核验，保持暂存/提交中性与子目录边界", async () => {
   const root = await temp();
   const sub = path.join(root, "pkg");
   await fs.mkdir(sub);
@@ -184,11 +198,19 @@ it("大型 Git 仓库超出 Node 核验上限时自动走隔离 Git 树快照，
   await fs.writeFile(path.join(root, "outside.txt"), "outside-changed");
   expect(await snapshotWorkspace([sub], undefined, opts)).toMatchObject({ ok: true, digest: snap1.digest });
 
-  // Real edits inside the subdirectory do change the digest.
+  // Neither Git's stat cache nor assume-unchanged may hide a same-size edit.
+  expect(await digest(sub)).toBe(snap1.digest);
+  execFileSync("git", ["-C", root, "update-index", "--assume-unchanged", "pkg/big.bin"]);
+  const index = await fs.readFile(path.join(root, ".git/index"));
   await fs.writeFile(path.join(sub, "big.bin"), "y".repeat(2048));
   const snapEdited = await snapshotWorkspace([sub], undefined, opts);
   expect(snapEdited.ok).toBe(true);
   if (snapEdited.ok) expect(snapEdited.digest).not.toBe(snap1.digest);
+
+  expect(await fs.readFile(path.join(root, ".git/index"))).toEqual(index);
+  expect(await snapshotWorkspace([sub], undefined, { maxFiles: 0 })).toMatchObject({
+    ok: true, strategy: "git-tree", digest: await digest(sub)
+  });
 
   // Non-Git directory exceeding the byte limit reports structured limit_bytes failure.
   const plain = await temp(false);

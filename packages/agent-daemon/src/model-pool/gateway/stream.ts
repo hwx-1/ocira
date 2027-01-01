@@ -7,6 +7,7 @@ import { resolveCandidateEndpoints, forEffort } from "./routing.js";
 import { endpointEfforts, resolveAdvisoryEffort } from "../reasoning-effort.js";
 import { fallbackStream } from "./stream-fallback.js";
 import { providerStream } from "./provider-stream.js";
+import { supportsHostTools } from "./cli-tool-model.js";
 import { localStream } from "./local-stream.js";
 import { sdkStream } from "./sdk-stream.js";
 
@@ -48,18 +49,16 @@ export function streamWithFallback(pool: ModelPoolState, params: StreamWithFallb
       ? "已锁定的模型没有可用的视觉通道，未发送图片。请改选支持视觉的模型。"
       : "当前没有可用的视觉模型，请在模型管理中配置支持图片识别的通道。");
   }
-  const candidates = forEffort(pool, visionCandidates.filter(
-    (ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli" || canLocalCliEdit ||
-      // Pinned local Codex has its own read-only sandbox. This path cannot execute
-      // host tools and is only for a managed, explicitly non-writing analysis step.
-      (params.readOnlyGroupAnalysis && !params.allowWrite && params.groupHandoff && params.cwd &&
-        params.strict && params.source === "local" && params.endpointId === ep.endpointId && ep.extraConfig?.cliKind === "codex")
+  const managed = params.hostCliTools && params.contextManagedSteps;
+  const candidates = forEffort(pool, visionCandidates.filter(ep =>
+    !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli" || canLocalCliEdit ||
+    managed && supportsHostTools(ep)
   ), params.reasoningEffort);
 
   if (candidates.length === 0) {
     const onlyLocalCli = hasTools && rawCandidates.some((ep) => !isProviderRoute(ep) && ep.providerType === "local-cli");
     if (onlyLocalCli) {
-      throw new Error("本机 CLI 可用于对话和规划。执行任务需要调用平台工具，请在 Bot 设置中选择支持工具调用的模型。");
+      throw new Error("当前 CLI 无法在本次授权范围内请求平台工具。请使用支持工具调用的通道或本机沙箱 CLI。");
     }
     if (params.source === "local") {
       throw new Error("所选本机模型通道已停用或暂时不可用，请检查本机应用登录状态和模型池设置。");
@@ -79,7 +78,9 @@ export function streamWithFallback(pool: ModelPoolState, params: StreamWithFallb
   }
 
   const ep = candidates[0];
-  if (!isProviderRoute(ep) && ep.providerType === "local-cli") return localStream(pool, ep, params);
+  if (!isProviderRoute(ep) && ep.providerType === "local-cli" && !(managed && supportsHostTools(ep))) {
+    return localStream(pool, ep, params);
+  }
   const effectiveEffort = params.reasoningEffort && params.reasoningEffort !== "default"
     ? params.reasoningEffort
     : (!isProviderRoute(ep)

@@ -117,7 +117,7 @@ const MESSAGES = {
     fieldConditions: "字段条件（JSON 数组，AND 组合）",
     filterExample: "示例：[{\"path\":\"action\",\"op\":\"equals\",\"value\":\"opened\"}]。支持 equals / contains / in，字段使用点路径。",
     requireSignature: "强制 HMAC-SHA256 签名（建议保持开启）", executionIsolation: "执行隔离",
-    worktreeRecommended: "独立 Git worktree（推荐）", localExecution: "直接在原项目目录执行",
+    worktreeRecommended: "独立 Git worktree", localExecution: "直连原项目目录（默认，共享当前分支）",
     enableAfterSave: "保存后立即启用", saveAutomation: "保存自动化",
     webhookSecretDescription: "签名密钥只在本次创建/轮换后完整显示。请复制到发送方；之后可通过受鉴权的桌面 RPC 再次查看。",
     hide: "隐藏", show: "显示", signingKey: "密钥", signatureRequirements: "查看签名请求要求",
@@ -198,7 +198,7 @@ const MESSAGES = {
     fieldConditions: "Field conditions (JSON array, combined with AND)",
     filterExample: "Example: [{\"path\":\"action\",\"op\":\"equals\",\"value\":\"opened\"}]. Supports equals / contains / in; fields use dot paths.",
     requireSignature: "Require HMAC-SHA256 signature (recommended)", executionIsolation: "Execution isolation",
-    worktreeRecommended: "Isolated Git worktree (recommended)", localExecution: "Run directly in the original project directory",
+    worktreeRecommended: "Isolated Git worktree", localExecution: "Run directly in project directory (default)",
     enableAfterSave: "Enable immediately after saving", saveAutomation: "Save automation",
     webhookSecretDescription: "The signing key is fully shown only after creation or rotation. Copy it to the sender; it can later be viewed again through authenticated desktop RPC.",
     hide: "Hide", show: "Show", signingKey: "Signing key", signatureRequirements: "View signing request requirements",
@@ -630,12 +630,15 @@ export function BotsPanel({
                           <p className="mt-2 text-xs text-fg-muted">{t("noAutomations")}</p>
                         </div>
                       )}
-                      {botAutomations.map((automation) => (
+                      {botAutomations.map((automation) => {
+                        const boundGroup = automation.groupId
+                          ? collab.groups.find((group) => group.id === automation.groupId && group.memberIds.includes(selected.id))
+                          : undefined;
+                        return (
                         <AutomationRow
                           key={automation.id} automation={automation}
-                          groupLabel={automation.groupId
-                            ? collab.groups.find((group) => group.id === automation.groupId && group.memberIds.includes(selected.id))?.name ?? t("missingGroup")
-                            : undefined}
+                          groupLabel={automation.groupId ? boundGroup?.name ?? t("missingGroup") : undefined}
+                          groupIsolation={boundGroup?.isolation}
                           onEdit={() => setEditingAutomation(automation)}
                           onWebhook={automation.triggerType === "webhook" ? async () => {
                             try {
@@ -670,7 +673,8 @@ export function BotsPanel({
                             catch (err) { setError(messageOf(err)); }
                           }}
                         />
-                      ))}
+                        );
+                      })}
                       {latest && <button type="button" className="team-row bg-subtle" onClick={() => setTab("runs")}>
                         <History size={16} />
                         <span className="min-w-0 flex-1">
@@ -1231,12 +1235,13 @@ export function BotHome({
   );
 }
 
-function AutomationRow({ automation, groupLabel, onEdit, onToggle, onRun, onDelete, onWebhook, onRotate }: {
-  automation: BotAutomation; groupLabel?: string; onEdit: () => void; onToggle: () => void; onRun: () => void; onDelete: () => void;
+function AutomationRow({ automation, groupLabel, groupIsolation, onEdit, onToggle, onRun, onDelete, onWebhook, onRotate }: {
+  automation: BotAutomation; groupLabel?: string; groupIsolation?: "local" | "worktree"; onEdit: () => void; onToggle: () => void; onRun: () => void; onDelete: () => void;
   onWebhook?: () => void; onRotate?: () => void;
 }) {
   const { lang, t } = useBotText();
   const Icon = automation.triggerType === "schedule" ? Clock3 : automation.triggerType === "webhook" ? Webhook : Play;
+  const effectiveIsolation = automation.groupId ? (groupIsolation ?? "local") : automation.isolation;
   return (
     <div className="border-b border-line-strong py-4">
       <div className="flex flex-wrap items-center gap-2.5">
@@ -1249,7 +1254,7 @@ function AutomationRow({ automation, groupLabel, onEdit, onToggle, onRun, onDele
           <div className="mt-1 text-xs text-fg-muted">
             {automation.triggerType === "schedule" ? `${automation.schedule} · ${automation.timezone} · ${t("nextRun", { time: formatTime(lang, automation.nextRunAt) })}` : automation.triggerType === "webhook" ? `POST Webhook · ${automation.requireSignature ? t("hmacSignature") : t("tokenOnly")}` : t("manualTrigger")}
             {automation.webhookFilter.gitHubCheck && ` · ${automation.webhookFilter.gitHubCheck.repository}#${automation.webhookFilter.gitHubCheck.pullNumber}`}
-            {" · "}{automation.groupId || automation.isolation === "worktree" ? t("isolatedWorktree") : t("localDirectory")}
+            {" · "}{effectiveIsolation === "worktree" ? t("isolatedWorktree") : t("localDirectory")}
             {" · "}{groupLabel ?? t("botChatDestination")}
           </div>
         </div>
@@ -1363,10 +1368,12 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
   const [timezone, setTimezone] = React.useState(automation?.timezone ?? "Asia/Shanghai");
   const [projectPath, setProjectPath] = React.useState(automation?.projectPath ?? "");
   const [groupId, setGroupId] = React.useState(automation?.groupId ?? "");
-  const [isolation, setIsolation] = React.useState<"worktree" | "local">(automation?.isolation ?? "worktree");
+  const target = automation?.webhookFilter.gitHubCheck;
+  const [isolation, setIsolation] = React.useState<"worktree" | "local">(
+    automation?.isolation ?? (target ? "worktree" : "local")
+  );
   const [enabled, setEnabled] = React.useState(automation?.enabled ?? true);
   const [requireSignature, setRequireSignature] = React.useState(automation?.requireSignature ?? true);
-  const target = automation?.webhookFilter.gitHubCheck;
   const [native, setNative] = React.useState(!!target);
   const [repository, setRepository] = React.useState(target?.repository ?? "");
   const [pullNumber, setPullNumber] = React.useState(target ? String(target.pullNumber) : "");
@@ -1401,7 +1408,7 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
       name: name.trim(), prompt: prompt.trim(), triggerType, enabled,
       projectPath: groupId ? null : projectPath || null,
       groupId: groupId || null,
-      isolation: groupId ? "worktree" : isolation,
+      isolation: useChecks ? "worktree" : groupId ? (group?.isolation ?? "local") : isolation,
       schedule: triggerType === "schedule" ? schedule.trim() : null,
       timezone,
       requireSignature: useChecks || requireSignature,
@@ -1527,9 +1534,9 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
         )}
 
         <div className="grid grid-cols-2 gap-3">
-          <label><span className={LABEL}>{t("executionIsolation")}</span><ChoiceField className={INPUT} value={groupId ? "worktree" : isolation}
+          <label><span className={LABEL}>{t("executionIsolation")}</span><ChoiceField className={INPUT} value={useChecks ? "worktree" : groupId ? (group?.isolation ?? "local") : isolation}
             disabled={Boolean(groupId) || useChecks}
-            options={[["worktree", t("worktreeRecommended")], ["local", t("localExecution")]]}
+            options={[["local", t("localExecution")], ["worktree", t("worktreeRecommended")]]}
             onChange={choiceValue => setIsolation(choiceValue as "worktree" | "local")} /></label>
           <label className="flex items-center gap-2 pt-5 text-xs text-fg-muted"><ChoiceCheck checked={enabled} onChange={setEnabled} /> {t("enableAfterSave")}</label>
         </div>

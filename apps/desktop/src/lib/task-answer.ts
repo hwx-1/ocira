@@ -1,5 +1,21 @@
 import type { TurnEndStatus } from "./workspace-types";
 
+/** Older daemons report the whole list of blocked dependents as the error.
+ * Keep the event intact for inspection and show the cause in the thread. */
+export function failureExplanation(raw: string) {
+  const cause = raw.replace(/^本轮存在未完成节点[（(]\d+ 个[）)][：:][\s\S]*?。原因[：:]\s*/u, "").trim();
+  if (/^报告验证失败，但未观察到对应的失败命令/u.test(cause)) {
+    return "验证结论缺少对应的命令记录。请先核对执行记录，再补查未确认的结果。";
+  }
+  if (/^没有观察到通过的验证命令或符合要求的静态检查/u.test(cause)) {
+    return "检查结果尚未核实。请核对本步使用的命令和运行环境。";
+  }
+  const unchanged = /^本步骤要求修改文件，(?:虽有本地文件写入记录)?但未取得相对于任务基线的新提交(?:（([\s\S]*)）)?。已停止后续派发。?$/u.exec(cause);
+  if (unchanged) return (unchanged[1] ? unchanged[1] + "。" : "") +
+    "本步还没有可交付的新提交，后续步骤已暂停。请核对任务分支和实际文件差异。";
+  return cause || raw;
+}
+
 /**
  * 一轮对话的唯一最终答案（对齐 Codex 呈现）：干净 Markdown，已剔除内部编排元信息。
  * 只在收口时下发一次，客户端「替换」而不是追加到节点正文。

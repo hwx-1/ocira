@@ -13,7 +13,7 @@ type Limits = { noWrite: boolean; noTerminal: boolean; noTools?: boolean; noBrow
 const restricted = new Set([
   ...expandExpertCapabilities(["read", "git", "browser"]).map(name => name.replaceAll(".", "_")),
   "history_readRound", "group_readSource", "collab_replyMail", "skill_host_read", "skill_host_readResource", "tools_select",
-  "user_ask", "task_query", "agent_readHandoff", "agent_boardStatus", "agent_reportProgress",
+  "user_ask", "task_query", "agent_readHandoff", "workflow_readHandoff", "attachment_read", "agent_boardStatus", "agent_reportProgress",
   "agent_waitTasks", "agent_destroy", "agent_create", "agent_publishTask"
 ]);
 const fileWrites = new Set(["fs_editFile", "fs_writeFile", "fs_writeAsset", "create_document"]);

@@ -2,7 +2,7 @@ import { ConfirmationHost } from "./ConfirmAction";
 import { GroupModelNames } from "./group/GroupModelNames";
 import { CopyButton } from "./thread/Markdown";
 import React, { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
-import type { DesktopCloudAccount, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
+import type { ApprovalPolicy, ArtifactDeliveryMode, AttachmentInfo, DesktopCloudAccount, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { executionTask, useExecutionActivity, type ActivityTask, type ExecutionFocus, type InspectWorkflow } from "./visual/execution-activity";
 import { savedFolders, uniqueFolders } from "../lib/project-folders";
 import { approvalLabelKey } from "../lib/permission-presets";
@@ -23,6 +23,7 @@ import { PlatformNotice } from "./PlatformAccount";
 import { DesktopSearch, type Destination } from "./DesktopSearch";
 import { displayTaskTitle } from "@myagent/protocol-sdk";
 import { DesktopToolbar, RightDock } from "./RightDock";
+import { OpenInEditorMenu } from "./OpenInEditorMenu";
 import { TaskSummaryPane } from "./TaskSummaryPane";
 import { FloatingExecutionPanel } from "./visual/FloatingExecutionPanel";
 import { DecisionContext } from "./visual/DecisionCard";
@@ -36,6 +37,7 @@ const FilesView = lazy(() => import("./FilesView").then((m) => ({ default: m.Fil
 import type { SectionId } from "./settings/registry";
 import { dockLayout } from "../lib/dock-layout";
 import { useShell, type PaneInit } from "../store/shell";
+import { usePreviewStore } from "../store/preview";
 import { Composer, type PendingAttachment } from "./Composer";
 import type { ConversationPermissions } from "./ExecutionPermissions";
 import { conversationResumeOptions, permissionPresetPatch, type ResumeOptions } from "../lib/permission-presets";
@@ -48,10 +50,11 @@ import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { taskRouteRequest } from "../lib/task-models";
 import { availableDefault, projectModelKey, taskPickerChoice, taskPickerDisplay, useModelPreferences, withChoice } from "../lib/model-preferences";
 import { resolveInlineSummons } from "../lib/summon-invocation";
-import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
+import { MAX_COMPOSER_ATTACHMENTS, artifactPreviewMode, attachmentFormat, prepareComposerFiles } from "../lib/document-attachments";
+import { isVisualPreviewKind, type PreviewKind } from "../lib/preview-types";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, draftMatchesReturn, loadDraft, saveDraft, taskDraftKey } from "../lib/draft-store";
-import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type ApprovalItem, type ProjectInfo, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
+import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type ApprovalItem, type ProjectInfo, type FileProposal, type ChatMessageView, type FsReadResult, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { buildGroupTaskSeed } from "../lib/group-task-open";
 import { DELEGATED_OVERLAY_EVENT, DelegatedOverlayAllowed } from "../lib/delegated-overlay";
@@ -74,6 +77,7 @@ const ChangesPanel = lazy(() => import("./ChangesPanel").then(m => ({ default: m
 const ShellWorkspace = lazy(() => import("./shell/ShellWorkspace").then(m => ({ default: m.ShellWorkspace })));
 const DockTerminalPane = lazy(() => import("./DockToolPanes").then(m => ({ default: m.DockTerminalPane })));
 const DockBrowserPane = lazy(() => import("./DockToolPanes").then(m => ({ default: m.DockBrowserPane })));
+const PreviewPane = lazy(() => import("./preview/PreviewPane").then(m => ({ default: m.PreviewPane })));
 const WorktreesView = lazy(() => import("./worktrees/WorktreesView").then(m => ({ default: m.WorktreesView })));
 const GitPanel = lazy(() => import("./git/GitPanel").then(m => ({ default: m.GitPanel })));
 const ProjectChangesView = lazy(() => import("./changes/ChangesWorkspace").then(m => ({ default: m.ProjectChangesView })));
@@ -150,9 +154,11 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   const [defaultWorkspace, setDefaultWorkspace] = useState(() => String(loadPrefs().defaultWorkspace ?? ""));
   const effectiveWorkspace = String(workspace ?? "").trim() || String(defaultWorkspace ?? "").trim();
   const extraRoots = folders.primary === effectiveWorkspace ? folders.extra : NO_EXTRA_ROOTS;
-  const [isolation, setIsolation] = useState<"local" | "worktree">(
-    () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
-  );
+  const [isolation, setIsolation] = useState<"local" | "worktree">(() => {
+    const stored = localStorage.getItem(ISOLATION_STORAGE_KEY);
+    if (stored === "local" || stored === "worktree") return stored;
+    return loadPrefs().defaultIsolation;
+  });
   const promptDraftKey = taskDraftKey(session?.user.id, effectiveWorkspace, selectedId);
   const activeDraftKey = useRef(promptDraftKey);
   activeDraftKey.current = promptDraftKey;
@@ -513,7 +519,8 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
       setNickname(next.nickname);
       setDefaultWorkspace(String(next.defaultWorkspace ?? ""));
       if (!selectedId) {
-        setIsolation(localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree");
+        const stored = localStorage.getItem(ISOLATION_STORAGE_KEY);
+        setIsolation(stored === "local" || stored === "worktree" ? stored : next.defaultIsolation);
       }
     };
     window.addEventListener("myagent:prefs-changed", onPrefs);
@@ -521,6 +528,74 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
       window.removeEventListener("myagent:prefs-changed", onPrefs);
     };
   }, [selectedId]);
+
+  // 自动展露变更与预览（对齐 Codex 实时可见体验）：
+  // 1) Agent 写盘触发 fs.changed(source="agent") → 右侧栏尚未展开时平滑打开「变更」面板；
+  // 2) Agent 生成可预览产物 → 自动推入右侧「预览」画布（若已落盘到项目则直连文件支持实时编辑与热更新）。
+  const autoRevealRef = useRef(daemonSettings.settings.artifacts.autoReveal);
+  autoRevealRef.current = daemonSettings.settings.artifacts.autoReveal;
+  useEffect(() => {
+    if (ws.connState !== "open") return;
+    return daemonRpc.onEvent((ev) => {
+      if (!autoRevealRef.current) return;
+      const type = String(ev.type ?? "");
+      if (type === "fs.changed" && ev.source === "agent" && ev.taskId && ev.taskId === selectedIdRef.current) {
+        const shell = useShell.getState();
+        if (!shell.dockOpen) shell.openDockTab("changes");
+        return;
+      }
+      if (type === "task.artifact_created" && ev.taskId === selectedIdRef.current && ev.artifact) {
+        const artifact = ev.artifact as AttachmentInfo;
+        const previewMode = artifactPreviewMode(artifact);
+        if (previewMode === "none") return;
+        const kind: PreviewKind = previewMode === "svg-image" ? "svg" : previewMode;
+        const language = attachmentFormat(artifact).toLowerCase();
+        void (async () => {
+          let text: string | null = null;
+          let boundPath: string | undefined;
+          let size = artifact.size;
+          if (artifact.workspacePath) {
+            try {
+              const disk = await daemonRpc.request<FsReadResult>("fs.read", { path: artifact.workspacePath });
+              if (!disk.binary) {
+                text = disk.content;
+                boundPath = artifact.workspacePath;
+                size = disk.size;
+              }
+            } catch {
+              /* 降级读取会话附件 */
+            }
+          }
+          if (text === null) {
+            try {
+              const records = await daemonRpc.request<Array<{ id: string; name: string; dataUrl: string }>>("attachment.get", { ids: [artifact.id] });
+              const record = records?.find((item) => item.id === artifact.id);
+              const b64 = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/.exec(record?.dataUrl ?? "")?.[1];
+              if (!b64) return;
+              const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+              text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            } catch {
+              return;
+            }
+          }
+          if (selectedIdRef.current !== ev.taskId) return;
+          usePreviewStore.getState().openPreview({
+            title: artifact.name,
+            kind,
+            content: text,
+            language,
+            source: boundPath ? "file" : "artifact",
+            filePath: boundPath,
+            artifactId: boundPath ? undefined : artifact.id,
+            mimeType: artifact.mimeType,
+            size,
+            readOnly: !boundPath,
+            initialMode: isVisualPreviewKind(kind) ? "preview" : "code"
+          });
+        })();
+      }
+    });
+  }, [ws.connState]);
 
   // 重连成功后强制按 seq 回放重建当前任务，补齐断线期间错过的事件
   useEffect(() => {
@@ -680,12 +755,21 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     };
   }, []);
 
-  // 内置浏览器「批注」发送到任务输入框：写入批注文案，如携带截图则自动登记为图片附件
+  const previewItemCount = usePreviewStore((s) => s.items.length);
+  useEffect(() => {
+    usePreviewStore.getState().setDockMounted(true);
+    return () => usePreviewStore.getState().setDockMounted(false);
+  }, []);
+
+  // 内置浏览器 / 预览画布「批注」发送到任务输入框：写入批注文案，如携带截图则自动登记为图片附件
   useEffect(() => {
     const onAnnotate = (event: Event) => {
       const payload = (event as CustomEvent<BrowserAnnotationPayload>).detail;
       if (!payload?.note) return;
-      const snippet = `[浏览器批注] ${payload.url}\n${payload.note}`;
+      const isPreviewNote = payload.url.startsWith("preview://");
+      const snippet = isPreviewNote
+        ? `[预览批注] ${payload.url.slice("preview://".length)}\n${payload.note}`
+        : `[浏览器批注] ${payload.url}\n${payload.note}`;
       setView("tasks");
       setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
       if (payload.screenshotDataUrl && ws.connState === "open") {
@@ -794,6 +878,18 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
       .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
   };
 
+  const changeApprovalPolicy = (policy: ApprovalPolicy) => {
+    if (!canEditPermissions) return;
+    void daemonSettings.update({ approval: { policy } })
+      .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
+  };
+
+  const changeArtifactDeliveryMode = (deliveryMode: ArtifactDeliveryMode) => {
+    if (!canEditPermissions) return;
+    void daemonSettings.update({ artifacts: { deliveryMode } })
+      .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
+  };
+
   const conversationPermissions: ConversationPermissions = (scope, taskIds) => {
     const resume = conversationResumeOptions(scope, taskIds, ws.approvals);
     return {
@@ -803,6 +899,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
       disabled: !canEditPermissions,
       canResumeWithFullAccess: Boolean(resume),
       onChange: mode => changePermission(mode, resume),
+      onPolicyChange: changeApprovalPolicy,
       onOpenApprovalSettings: () => showSettings("configuration")
     };
   };
@@ -845,7 +942,10 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     try {
       if (selectedTask) {
         // 同任务追问保留历史上下文与原工作目录，执行时机由引擎按当前设置选择。
-        const result = await ws.followUp(selectedTask.id, text, selection);
+        const result = await ws.followUp(selectedTask.id, text, {
+          ...selection,
+          artifactDeliveryMode: daemonSettings.settings.artifacts.deliveryMode
+        });
         if (modelChanged && !result.queued && ws.taskModels !== null) {
           // The acknowledged round now owns this choice. Preserve later picker edits.
           const key = "task:" + selectedTask.id;
@@ -863,6 +963,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
           workspace: effectiveWorkspace,
           ...selection,
           isolation: effectiveWorkspace ? isolation : undefined,
+          artifactDeliveryMode: effectiveWorkspace ? daemonSettings.settings.artifacts.deliveryMode : undefined,
           attachmentIds,
           extraRoots: effectiveWorkspace ? extraRoots : [],
           allowLocalExtraRoots
@@ -879,7 +980,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, promptDraftKey, selectedId, updateSummons, returnAttemptId, t, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelChanged, isolation, setAttachments]);
+  }, [prompt, promptDraftKey, selectedId, updateSummons, returnAttemptId, t, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelChanged, isolation, daemonSettings.settings.artifacts.deliveryMode, setAttachments]);
 
   const handleQuickFollowUp = useCallback(async (nextPrompt: string) => {
     const text = nextPrompt.trim();
@@ -1103,12 +1204,15 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
       taskId={selectedId}
       isolation={selectedTask ? selectedTask.isolation ?? "local" : isolation}
       onIsolationChange={handleIsolationChange}
+      artifactDeliveryMode={daemonSettings.settings.artifacts.deliveryMode}
+      onArtifactDeliveryModeChange={changeArtifactDeliveryMode}
       sandboxMode={daemonSettings.settings.sandbox.mode}
       approvalPolicy={daemonSettings.settings.approval.policy}
       permissionSettingsReady={permissionSettingsReady}
       canResumeWithFullAccess={Boolean(taskResume)}
       permissionSettingsBusy={Boolean(daemonSettings.loading || daemonSettings.saving)}
       onSandboxModeChange={mode => changePermission(mode, taskResume)}
+      onApprovalPolicyChange={changeApprovalPolicy}
       onOpenApprovalSettings={() => showSettings("configuration")}
       branchName={selectedTask?.branchName}
       running={Boolean(taskRunning)}
@@ -1362,9 +1466,16 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
 
       <div className="oc-panes flex min-h-0 min-w-0 flex-1" inert={drawerOpen}>
       <div className={focusedTools ? "hidden" : "oc-stage flex min-h-0 min-w-0 flex-1 flex-col"}>
-        {!dockTask && <DesktopToolbar project={page === "groups" && groupName ? t("nav.groups")
-          : page === "tasks" || page === "workspace" ? baseName(contextProjectPath) : undefined}
-          title={pageName} />}
+        {!dockTask && (
+          <DesktopToolbar
+            project={page === "groups" && groupName ? t("nav.groups")
+              : page === "tasks" || page === "workspace" ? baseName(contextProjectPath) : undefined}
+            title={pageName}
+            actions={contextProjectPath ? (
+              <OpenInEditorMenu path={contextProjectPath} connected={ws.connState === "open"} />
+            ) : undefined}
+          />
+        )}
       <div
         className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-0 flex-1 flex-col`}
         hidden={primaryHidden || botChatVisible}
@@ -1463,6 +1574,13 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
           onOpenFiles={() => {
             setDockTab("files");
           }}
+          toolbar={taskRoot ? (
+            <OpenInEditorMenu
+              path={taskRoot}
+              isWorktree={selectedTask.isolation === "worktree"}
+              connected={ws.connState === "open"}
+            />
+          ) : undefined}
           onDiscardWorktree={selectedTask.isolation === "worktree" ? () => void handleDiscardWorktree() : undefined}
           onEditPrompt={async (newPrompt: string, attachmentIds: string[], round: number) => {
             // 覆盖指定轮次：daemon 删除该轮及之后的事件后按同一轮重新执行。
@@ -1743,9 +1861,20 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         layout={toolsLayout}
         hasTask={Boolean(dockTask)}
         filesBadge={fileProposals.length}
+        previewBadge={previewItemCount || undefined}
         changesBadge={dockPendingApprovals.length}
         onQuickOpenFile={handleQuickOpenFile}
         onMenuOpenChange={setDockMenuOpen}
+        previewPane={
+          <DeferredWorkspaceView>
+            <PreviewPane
+              visible={dockVisible && dockTab === "preview"}
+              connected={ws.connState === "open"}
+              projectPath={dockTask && taskRoot ? taskRoot : contextProjectPath}
+              onOpenInFiles={openFileInDock}
+            />
+          </DeferredWorkspaceView>
+        }
         summaryPane={
           <TaskSummaryPane
             files={taskFiles}

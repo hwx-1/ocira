@@ -4,7 +4,8 @@ import { PromptTextarea } from "./PromptTextarea";
 import { chatPrediction } from "../lib/prompt-prediction";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
 import { useFileReviewScope, type SetFileReviewScope } from "../hooks/useFileReviewScope";
-import { DecisionCard } from "./visual/DecisionCard";
+import { DecisionCard, DecisionContext } from "./visual/DecisionCard";
+import { chatGitDecisionTasks } from "../lib/decision-queue";
 import { AgentActivity, AgentPicker, NamedAgentCard, type AgentProfiles } from "./NamedAgents";
 import { activeAgent, agentAvailable, appendAgentQuote, parseAgentAddress } from "../lib/named-agent";
 import { chatExecutionTasks, isLiveExecution, useExecutionActivity, type ActivityTask, type ExecutionFocus, type InspectWorkflow } from "./visual/execution-activity";
@@ -62,7 +63,7 @@ import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
 import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS,
-  isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
+  extractClipboardUploadFiles, isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentCards, DocumentDraftChip } from "./thread/DocumentCards";
 import { OpenProjectActivity } from "./ProjectActivity";
 import { ThreadMemoryControls } from "./ThreadMemoryControls";
@@ -514,6 +515,15 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
   }, [teamRequest]);
   const reviewSession = !showingCloud && (visible || onFileReviewScope) ? chat.activeId : null;
   const executionScope = visible && renderExecution ? reviewSession : null;
+  const decisionState = React.useContext(DecisionContext);
+  const gitDecisionTasks = React.useMemo(
+    () =>
+      !showingCloud && !bot && decisionState
+        ? chatGitDecisionTasks(decisionState.approvals, chat.messages, "Git 协同审批")
+        : [],
+    [showingCloud, bot, decisionState, chat.messages]
+  );
+  const decisionScope = executionScope ?? (gitDecisionTasks.length > 0 ? reviewSession : null);
   const localTasks = React.useMemo(
     () => chatExecutionTasks(reviewSession, chat.messages, executionTasks),
     [reviewSession, chat.messages, executionTasks]
@@ -724,8 +734,29 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
       id: file.id, name: file.name, mimeType: file.mimeType ?? "application/octet-stream",
       size: file.size ?? 0, createdAt: file.createdAt ?? Date.now(), kind: "document"
     }));
+    let dispatchAttachmentIds: string[] | undefined;
+    if (taskMode && attachments.length > 0) {
+      try {
+        dispatchAttachmentIds = [];
+        for (const file of attachments) {
+          if (isImageAttachment(file) && file.dataURL && !file.id.startsWith("att_")) {
+            const info = await daemonRpc.request<AttachmentInfo>("attachment.upload", {
+              name: file.name,
+              mimeType: file.mimeType || "image/png",
+              data: file.dataURL
+            });
+            dispatchAttachmentIds.push(info.id);
+          } else {
+            dispatchAttachmentIds.push(file.id);
+          }
+        }
+      } catch (err) {
+        setAttachmentErrors((prev) => ({ ...prev, [draftKey]: err instanceof Error ? err.message : String(err) }));
+        return;
+      }
+    }
     const accepted = taskMode
-      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds, attachments.map((file) => file.id))
+      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds, dispatchAttachmentIds)
       : await chat.send(
           textToSend,
           imageData,
@@ -1388,11 +1419,19 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
             />
           </div>
         )}
-        {executionScope && !chat.loadingHistory && !botScopeConflict && (
+        {decisionScope && !chat.loadingHistory && !botScopeConflict && (
           <div className={`mx-auto w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
-            <DecisionCard key={executionScope} tasks={localTasks.map(task => ({
-              ...task, label: bot?.name || activeSessionTitle
-            }))} />
+            <DecisionCard
+              key={decisionScope}
+              tasks={[
+                ...localTasks.map(task => ({ ...task, label: bot?.name || activeSessionTitle })),
+                ...gitDecisionTasks.map(task => ({ ...task, label: activeSessionTitle || task.label }))
+              ]}
+              onFollowUpCommand={(cmd) => {
+                const targetProject = chat.activeProjectPath ?? (newChatProject || undefined);
+                void chat.send(cmd, [], chosenModel, undefined, { projectPath: targetProject });
+              }}
+            />
           </div>
         )}
         {showingCloud ? (
@@ -1623,7 +1662,7 @@ export function ChatView({ chat, sessionRequest, onSessionHandled, teamRequest, 
               void submit();
             }}
             onPaste={(e) => {
-              const files = Array.from(e.clipboardData?.files ?? []);
+              const files = extractClipboardUploadFiles(e.clipboardData);
               if (files.length > 0) {
                 e.preventDefault();
                 void attachFiles(files);

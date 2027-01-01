@@ -177,6 +177,8 @@ it("a retried worker.override request never interrupts the replacement or revive
 it("ignores a late CLI idle signal after a replacement instruction starts", async () => {
   const taskId = "cli_stale";
   const { info, events, instructionId, hub, workerId } = fixture("cli", taskId);
+  const session = cliScreen(workerId, 0, 0);
+  hub.terminal.cliRuntime.info = () => session;
   let signalIdle!: () => void;
   hub.terminal.cliRuntime.waitForIdle = () => new Promise(resolve => { signalIdle = () => resolve("idle"); });
   const watching = hub.tasks.cli.watchCliTurn(workerId, instructionId, 1);
@@ -314,3 +316,98 @@ it.each(["builtin", "cli"] as const)("%s commits a successful task only to its w
   expect(git(info.repoRoot, "rev-parse", "HEAD")).toBe(info.baseRef);
   expect(events).toContainEqual(expect.objectContaining({ type: "worktree.committed", taskId, changedFiles: 1 }));
 }, 30_000);
+
+it.each(["native", "review-exit", "nonzero"] as const)(
+  "binds PTY completion to this invocation after repeated activity windows (%s)", async mode => {
+    const taskId = "exit_" + mode;
+    const { info, events, instructionId, hub, workerId } = fixture("cli", taskId);
+    const terminal = hub.terminal.cliRuntime = new WorkerCliRuntime(() => {});
+    const session = cliScreen(workerId, 1, 0);
+    session.cwd = info.worktreePath;
+    session.dispatch = { round: 1, instructionId };
+    session.command = ["codex", "exec", "--json", "--", "test"];
+    const approval = vi.fn(async () => ({ approved: true }));
+    hub.tasks.approvals.requestApproval = approval;
+    let windows = 0;
+    terminal.info = () => session.exited ? null : session;
+    terminal.waitForIdle = async () => {
+      if (++windows <= 13) { session.outputBytes++; return "timed_out"; }
+      session.exited = true;
+      session.exitCode = mode === "nonzero" ? 1 : 0;
+      if (mode === "native") session.result = { workerId, protocol: "codex", exitCode: 0, text: "真实回执" };
+      return "exit";
+    };
+    await hub.tasks.cli.watchCliTurn(workerId, instructionId, 1);
+    await vi.waitFor(() => expect(db.getTask(taskId)?.status).not.toBe("running"));
+    expect(windows).toBe(14);
+    expect(approval).toHaveBeenCalledTimes(mode === "review-exit" ? 1 : 0);
+    expect(db.getTask(taskId)?.status).toBe(mode === "nonzero" ? "failed" : "completed");
+    expect(git(info.worktreePath, "rev-parse", "HEAD") !== info.baseRef).toBe(mode !== "nonzero");
+    if (mode !== "nonzero") expect(events).toContainEqual(expect.objectContaining({
+      type: "task.finished", evidence: mode === "native" ? "executor" : "user_review"
+    }));
+  }, 30_000
+);
+
+it("accepts explicit review without inventing a Git revision for a non-Git local worker", async () => {
+  const taskId = "local_review";
+  const workerId = "worker_" + taskId;
+  const cwd = fs.mkdtempSync(path.join(home, "local-"));
+  db.createWorker({ id: workerId, agentKind: "cli", projectPath: cwd, taskId });
+  db.createTask({ id: taskId, workerId, prompt: "test", workspacePath: cwd, isolation: "local" });
+  const { instruction } = db.enqueueWorkerInstruction(workerId, { prompt: "test" });
+  db.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
+  const hub = createTestRuntime();
+  hub.workers.workerCurrentInstruction.set(workerId, instruction.id);
+  hub.tasks.workers.continueWorkerInstructions = vi.fn();
+  const terminal = hub.terminal.cliRuntime = new WorkerCliRuntime(() => {});
+  const screen = { ...cliScreen(workerId, 10, 3000), cwd };
+  Object.assign(terminal, { sessions: new Map([[workerId, { info: screen, buffer: "done" }]]) });
+  hub.tasks.approvals.requestApproval = async () => ({ approved: true });
+  await hub.tasks.cli.watchCliTurn(workerId, instruction.id, 1);
+  await vi.waitFor(() => expect(db.getTask(taskId)?.status).toBe("completed"));
+  expect(db.getWorkerInstruction(instruction.id)?.state).toBe("done");
+  expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+});
+
+it.skipIf(process.platform === "win32")("restarts an approved one-shot CLI for a queued instruction, binding each receipt to its own round", async () => {
+  const cwd = fs.mkdtempSync(path.join(home, "cli-queue-"));
+  const bin = path.join(cwd, "codex");
+  fs.writeFileSync(bin, [
+    "#!/bin/sh",
+    'test "$3" = "--" || exit 9',
+    'echo "$4" >> calls',
+    'printf \'{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\\n\' "$4"',
+    'echo \'{"type":"turn.completed"}\''
+  ].join("\n"), { mode: 0o700 });
+  const hub = createTestRuntime();
+  const received: Record<string, unknown>[] = [];
+  hub.events.broadcast = (event: Record<string, unknown>) => { received.push(event); };
+  const approve = vi.fn(async () => ({ approved: true })).mockResolvedValueOnce({ approved: false });
+  hub.tasks.approvals.requestApproval = approve;
+  const { workerId, taskId } = await hub.tasks.cli.startCliWorker({
+    projectPath: cwd, command: [bin, "exec", "--json"], spec: "first"
+  });
+  const refused = db.enqueueWorkerInstruction(workerId, { prompt: "declined" }).instruction;
+  const { instruction } = db.enqueueWorkerInstruction(workerId, { prompt: "second" });
+  await vi.waitFor(() => expect(db.getWorkerInstruction(instruction.id)?.state).toBe("done"), { timeout: 8000 });
+  expect(db.getWorkerInstruction(refused.id)).toMatchObject({ state: "cancelled", round: null });
+  expect(approve).toHaveBeenCalledTimes(2);
+  expect(approve).toHaveBeenCalledWith(expect.objectContaining({ actionType: "terminal.input", payload: { command: "second" } }));
+  expect(fs.readFileSync(path.join(cwd, "calls"), "utf8")).toBe("first\nsecond\n");
+  expect(received.filter(e => e.type === "task.finished" && e.taskId === taskId).map(e => [e.round, e.status, e.finalAnswer]))
+    .toEqual([[1, "completed", "first"], [2, "completed", "second"]]);
+  expect(db.getWorker(workerId)?.released_at).toBeTruthy();
+  expect(hub.terminal.cliRuntime.info(workerId)).toBeNull();
+}, 15_000);
+
+it("reports undelivered prompts when an interactive terminal has exited", async () => {
+  const { hub, workerId, instructionId } = fixture("cli", "exited_interactive");
+  hub.terminal.cliRuntime = new WorkerCliRuntime(() => {});
+  hub.workers.workerCurrentInstruction.delete(workerId);
+  db.markWorkerInstruction(instructionId, { state: "done", finishedAt: Date.now() });
+  const { instruction } = db.enqueueWorkerInstruction(workerId, { prompt: "not sent" });
+  await hub.tasks.cli.pumpCliWorker(db.getWorker(workerId)!);
+  expect(db.getWorkerInstruction(instruction.id)).toMatchObject({ state: "failed", prompt: "not sent", round: null });
+  expect(db.getWorker(workerId)?.released_at).toBeTruthy();
+}, 15_000);

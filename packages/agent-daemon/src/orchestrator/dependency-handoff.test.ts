@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assessVerification, classifyToolReceipt, excerptHandoff, formatDependencyHandoffs, isValidationCommand,
+import { assessVerification, classifyToolReceipt, excerptHandoff, formatDependencyHandoffs, formatDependencyHandoffsDetailed, isValidationCommand,
   normalizePlannerIds, validateDagDependencies } from "./dependency-handoff.js";
 import { workspaceWritePathDenied } from "../sandbox/workspace-write-path.js";
 
@@ -59,7 +59,8 @@ describe("verification requires observed evidence", () => {
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test || true", 0)])).toMatchObject({ passed: false });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test --help", 0)])).toMatchObject({ passed: false });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test", 1), cmd("pnpm lint", 0)])).toMatchObject({ passed: false });
-    expect(assessVerification("工具返回 [VERIFY_PASSED]", "测试", [cmd("pnpm test", 0)])).toMatchObject({ passed: false });
+    expect(assessVerification("测试已结束", "测试", [cmd("pnpm test", 0)])).toEqual({ passed: true, evidence: "command" });
+    expect(assessVerification("工具返回 [VERIFY_PASSED]", "测试", [cmd("pnpm test", 1)])).toMatchObject({ passed: false });
     expect(assessVerification("[VERIFY_FAILED]", "测试", [cmd("pnpm test", 127)])).toMatchObject({ passed: false, recoverableFailure: false });
     expect(assessVerification("[VERIFY_FAILED]", "测试", [cmd("pnpm test", 1)])).toMatchObject({ passed: false, recoverableFailure: true });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test", 1), cmd("pnpm test", 0)])).toEqual({ passed: true, evidence: "command" });
@@ -117,6 +118,9 @@ describe("verification requires observed evidence", () => {
     for (const ok of [
       "MYAGENT_HOME=/tmp/t pnpm --filter @myagent/daemon exec vitest run src/foo.test.ts",
       "pnpm --filter @myagent/desktop typecheck && pnpm --filter @myagent/desktop test",
+      "ls -ld node_modules 2>&1; echo 'checking project'\npnpm --filter '@myagent/desktop' test 2>&1",
+      "echo setup &&\n pnpm typecheck &&\n pnpm test",
+      "ls -ld node_modules\npnpm --filter=@myagent/daemon exec vitest \\\r\n run src/a.test.ts 2>&1",
       "cd packages/mobile-shared && npx tsc --noEmit && npx tsx --test src/tasks/__tests__/task-timeline.test.ts",
       "node --test tests/smoke.test.mjs",
       "pnpm ios:test",
@@ -131,6 +135,9 @@ describe("verification requires observed evidence", () => {
     for (const bad of [
       "pnpm test || true",
       "pnpm test; echo ok",
+      "echo start; pnpm lint; pnpm test",
+      "echo $(pnpm test); pnpm lint",
+      "ls -ld node_modules\npnpm test\necho ok",
       "pnpm test | tail -n 20",
       "pnpm test && echo ok",
       "pnpm ios:device",
@@ -190,4 +197,33 @@ it("only successful batches count for static review and never forward source con
     expect(receipt.status).toBe("error");
     expect(receipt.evidence).toBeUndefined();
   }
+});
+
+describe("water-filled dependency handoffs, browser barrier receipts, and lossless read-back pointers", () => {
+  it("water-fills unused budget from short predecessors to longer predecessors and emits exact read-back pointers when truncated", () => {
+    const shortNote = "步骤1因人机验证受阻，未查证。";
+    const longStep2 = "[7] URL=https://wxdt.cbpt.cnki.net/7\n" + "明细A".repeat(1600) + "\n[11] URL=https://bjgy.cbpt.cnki.net/11";
+    const longStep3 = "[12] URL=https://hyxx.cbpt.cnki.net/12\n[13] URL=https://dhux.cbpt.cnki.net/13\n[14] URL=https://dhux.cbpt.cnki.net/14\n[15] URL=https://dhux.cbpt.cnki.net/15";
+    const barrierReceipt = classifyToolReceipt("browser_fetch", "https://kns.cnki.net/kns8s/search?token=secret123", {
+      ok: false, accessBarrier: "captcha", barrierHost: "kns.cnki.net", error: "人机验证拦截"
+    });
+    expect(barrierReceipt).toMatchObject({ status: "error", browserBarrier: { kind: "captcha", host: "kns.cnki.net" } });
+    expect(JSON.stringify(barrierReceipt)).not.toContain("secret123");
+
+    const formatted = formatDependencyHandoffsDetailed([
+      { id: "step_1", title: "核验[1]-[6]", deliverable: shortNote, receipts: [barrierReceipt], executionStop: { reason: "step-limit" } },
+      { id: "step_2", title: "核验[7]-[11]", deliverable: longStep2 },
+      { id: "step_3", title: "核验[12]-[15]", deliverable: longStep3 }
+    ], { maxTotalChars: 4_000, maxPerNodeChars: 3_000, waterFill: true, readToolName: "workflow_readHandoff" });
+
+    // Short step_1 and step_3 fit in full without truncation; step_2 gets the remaining water-filled budget and an exact pointer.
+    expect(formatted.truncatedIds).toEqual(["step_2"]);
+    expect(formatted.incompleteIds).toEqual(["step_1"]);
+    expect(formatted.text).toContain("browser_fetch(kns.cnki.net:captcha)=error");
+    expect(formatted.text).toContain("达到单节点工具步数上限");
+    expect(formatted.text).toContain("[13] URL=https://dhux.cbpt.cnki.net/13");
+    expect(formatted.text).toContain("[14] URL=https://dhux.cbpt.cnki.net/14");
+    expect(formatted.text).toContain('workflow_readHandoff({ nodeId: "step_2", offset:');
+    expect(formatted.text.length).toBeLessThanOrEqual(4_000);
+  });
 });

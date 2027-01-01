@@ -128,7 +128,7 @@ export class BotRpc {
                 prompt: sched.prompt,
                 triggerType: "schedule",
                 schedule: sched.schedule,
-                isolation: sched.isolation ?? "worktree",
+                isolation: sched.isolation ?? "local",
                 enabled: false
               });
               this.services.events.emit({ type: "bot.automation.updated", botId, automationId: row.id });
@@ -146,7 +146,7 @@ export class BotRpc {
                 prompt: ev.prompt,
                 triggerType: "webhook",
                 webhookFilter: ev.webhookFilter,
-                isolation: "worktree",
+                isolation: ev.webhookFilter?.gitHubCheck ? "worktree" : "local",
                 enabled: false
               });
               this.services.events.emit({ type: "bot.automation.updated", botId, automationId: row.id });

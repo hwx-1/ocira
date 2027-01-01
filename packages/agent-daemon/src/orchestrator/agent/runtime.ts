@@ -23,7 +23,7 @@ export interface AgentModels {
 type Tools = Record<string, CoreTool>;
 type Request = Pick<StreamWithFallbackParams,
   "traceId" | "expertId" | "tier" | "temperature" | "cwd" | "system" | "contextSources" |
-  "groupHandoff" | "readOnlyGroupAnalysis" | "abortSignal" | "takeSteering" | "beforeStep" | "advisoryReasoningEffort">;
+  "groupHandoff" | "hostCliTools" | "abortSignal" | "takeSteering" | "beforeStep" | "advisoryReasoningEffort">;
 
 export interface AgentRun {
   request: Request;
@@ -71,7 +71,7 @@ function stepCatalog(run: AgentRun) {
   return guarded;
 }
 export function nodeLimits(maxSteps: number) {
-  const summarizeAfter = Math.max(maxSteps * 2, 32);
+  const summarizeAfter = Math.max(maxSteps * 2, 64);
   const maxSegments = summarizeAfter + MAX_EXTENSIONS + MAX_TOOL_ARG_TOTAL_SELF_REPAIRS + 1;
   return { maxSteps, summarizeAfter, maxSegments, retryIntro: true };
 }

@@ -88,8 +88,11 @@ export function ApprovalOptions({ onChange, disabled }: { onChange: (value: Appr
   const full = sandbox.mode === "full-access";
   const en = lang === "en";
   const descriptions = usePolicyCopy();
-  const choices: [ApprovalPolicy, LucideIcon][] = [["always", MessageSquare],
-    full ? ["local-auto", ShieldAlert] : ["by-risk", ShieldCheck], ["never", Ban]];
+  const choices: [ApprovalPolicy, LucideIcon][] = full
+    ? [["always", MessageSquare], ["local-auto", ShieldAlert], ["never", Ban]]
+    : sandbox.mode === "workspace-write"
+      ? [["workspace-auto", Folder], ["by-risk", ShieldCheck], ["always", MessageSquare], ["never", Ban]]
+      : [["always", MessageSquare], ["by-risk", ShieldCheck], ["never", Ban]];
   const fromMcp = tabRequest?.from === "plugins";
   const fromComputer = tabRequest?.from === "computerUse";
   const neverMcpNotice = mcpApproval === "auto"

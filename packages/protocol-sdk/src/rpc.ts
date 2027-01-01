@@ -8,7 +8,7 @@ import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync
 import type { GroupCommandKind } from "./group-command.js";
 import type { GroupPlanSnapshot, GroupPlanState, GroupReviewVerdict } from "./group-plan.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
-import { SandboxModeSchema } from "./settings.js";
+import { ArtifactDeliveryModeSchema, SandboxModeSchema } from "./settings.js";
 import { GIT_COLLAB_READ_METHODS, GIT_COLLAB_RPC_METHODS, GIT_COLLAB_WRITE_METHODS } from "./git-collab.js";
 
 /** Safe host-side reason for a non-passed check; never includes raw stdout, arguments or paths. */
@@ -32,9 +32,11 @@ export type TaskCheckReason =
 export interface TaskCheckReceipt {
   key: string;
   runner: string;
+  /** Only recognized local tool or package script names. Omits paths, flags and shell data. */
+  checkLabel?: string;
   status: "passed" | "failed" | "pending" | "blocked" | "stale";
   reason?: TaskCheckReason;
-  /** Earlier exploratory/blocked check superseded by a later passing check on the final state. */
+  /** Historical only. A current pass retired a prior revision, a retry or an earlier execution block. Never counts as a pass. */
   superseded?: boolean;
   /** Check exited 0 with no subsequent workspace mutation, while host snapshot could not hash the directory. */
   unhashedPass?: boolean;
@@ -492,6 +494,7 @@ export const RpcRequestSchema = z.object({
     "group.create",
     "group.rename",
     "group.updateProjects",
+    "group.updateIsolation",
     "group.delete",
     "group.list",
     "group.thread.list",
@@ -548,6 +551,7 @@ export const RpcRequestSchema = z.object({
     "fs.rename",
     "fs.delete",
     "fs.openExternal",
+    "fs.listOpeners",
     "account.overview",
     "usage.stats",
     "system.ping",
@@ -607,7 +611,7 @@ export type RpcRequest = z.infer<typeof RpcRequestSchema>;
 
 /**
  * task.start 入参。task.enqueue 复用工作目录相关字段。
- * 未选项目时使用独立任务目录。Git 项目默认 worktree，普通文件夹默认 local。
+ * 未选项目时使用独立任务目录。所有项目默认 local（直连原目录，外部编辑器实时可见），显式传 worktree 时使用 Git 工作树隔离。
  * extraRoots 总是直接访问原目录，不能与隔离的主项目重叠。
  */
 export const TaskStartParamsSchema = z
@@ -627,6 +631,8 @@ export const TaskStartParamsSchema = z
     strict: z.boolean().optional(),
     modelChoice: TaskModelChoiceSchema.optional(),
     isolation: z.enum(["local", "worktree"]).optional(),
+    /** 单任务产物交付方式（可选）：覆盖全局设置，workspace = 写入项目目录，session = 仅会话暂存 */
+    artifactDeliveryMode: ArtifactDeliveryModeSchema.optional(),
     attachmentIds: z.array(z.string()).optional(),
     /** 仅对显式开启的任务生效：DAG 生成后等待人工批准计划再执行 */
     requirePlanApproval: z.boolean().optional(),
@@ -1416,10 +1422,14 @@ export type DaemonEvent = (
       note?: string | null;
     }
   | {
-      /** 用户级文件操作落盘通知（多窗口刷新用） */
+      /** 文件落盘通知（多窗口、编辑器、变更面板与预览画布实时刷新用） */
       type: "fs.changed";
       path: string;
       kind: "write" | "create" | "rename" | "delete";
+      rootPath?: string;
+      relativePath?: string;
+      taskId?: string;
+      source?: "user" | "agent" | "artifact";
     }
   | {
       /** 交互式终端输出（不持久化，仅广播给在线客户端） */
@@ -1662,6 +1672,18 @@ export interface AttachmentInfo {
   mimeType: string;
   size: number;
   createdAt: number;
+  /** 当产物直接写入项目目录时，提供真实落盘绝对路径与相对路径（供外部编辑器 / 预览面板直连） */
+  workspacePath?: string;
+  relativePath?: string;
+  savedToWorkspace?: boolean;
+}
+
+/** 本机可用的外部编辑器 / 打开方式（fs.listOpeners） */
+export interface ExternalOpenerInfo {
+  id: string;
+  name: string;
+  app: string;
+  kind: "editor" | "file-manager" | "terminal";
 }
 
 /** 已安装的专家技能包插件（plugin.list） */
@@ -1968,9 +1990,12 @@ export interface GroupMessageMeta {
   /** 查询当时的任务板快照。展示名、标题和状态无需从回复正文反推。 */
   planProgress?: {
     summary: string;
+    detail?: string;
     steps: Array<{ id: string; botId?: string; botName: string; title: string; status: GroupBoardTaskStatus }>;
   };
   reviewVerdict?: GroupReviewVerdict;
+  /** One read-only correction within the same review, without model text. */
+  reviewCorrection?: { issue: "empty" | "format" | "references" | "retry"; result: "PASS" | "BLOCKED" | "invalid" };
   status?: string;
   result?: string;
   runId?: string;
@@ -2000,6 +2025,8 @@ export interface GroupMessageMeta {
   };
   /** 任务板卡片：关联条目、动作类型与本条汇报的阶段信息 */
   boardTaskId?: string;
+  /** Files carried forward from the same step on an explicitly requested retry. */
+  restoredFiles?: number;
   boardAction?: "published" | "claimed" | "progress" | "proposed" | "revising" | "revised" | "approved" | "dispatched" | "completed" | "failed" | "cancelled";
   boardTitle?: string;
   phase?: string;

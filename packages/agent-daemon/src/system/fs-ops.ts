@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { FsReadBatchParamsSchema, type FsReadBatchResult, type FsEntry, type FsReadResult } from "@myagent/protocol-sdk";
+import { FsReadBatchParamsSchema, type ExternalOpenerInfo, type FsReadBatchResult, type FsEntry, type FsReadResult } from "@myagent/protocol-sdk";
 import { looksBinary, readBoundedFile, READ_LIMIT } from "./file-reader.js";
 import { resolveAssetMime } from "./generated-assets.js";
 
@@ -206,8 +206,98 @@ export function deleteEntry(target: string, recursive = false): { deleted: boole
   return { deleted: true, path: full };
 }
 
+function hasMacApp(appName: string): boolean {
+  const bundle = appName.endsWith(".app") ? appName : `${appName}.app`;
+  return (
+    fs.existsSync(path.join("/Applications", bundle)) ||
+    fs.existsSync(path.join(os.homedir(), "Applications", bundle)) ||
+    fs.existsSync(path.join("/System/Applications", bundle)) ||
+    fs.existsSync(path.join("/System/Applications/Utilities", bundle))
+  );
+}
+
+function findExecutableOnPath(cmd: string): string | null {
+  const envPath = process.env.PATH ?? "";
+  const sep = process.platform === "win32" ? ";" : ":";
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of envPath.split(sep)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const full = path.join(dir, cmd + ext);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
 /**
- * 用外部应用打开本机文件（设置页「文件默认打开方式」）：
+ * 探测本机已安装的外部编辑器 / 文件管理器 / 终端（对齐 Codex 顶部「在 Cursor / VS Code 打开」体验）。
+ * 纯只读探测，不触发系统权限弹窗。
+ */
+export function listExternalOpeners(): ExternalOpenerInfo[] {
+  const platform = os.platform();
+  const openers: ExternalOpenerInfo[] = [];
+
+  if (platform === "darwin") {
+    const editors: Array<{ id: string; name: string; app: string }> = [
+      { id: "cursor", name: "Cursor", app: "Cursor" },
+      { id: "vscode", name: "VS Code", app: "Visual Studio Code" },
+      { id: "windsurf", name: "Windsurf", app: "Windsurf" },
+      { id: "antigravity", name: "Antigravity", app: "Antigravity" },
+      { id: "zed", name: "Zed", app: "Zed" },
+      { id: "trae", name: "Trae", app: "Trae" },
+      { id: "webstorm", name: "WebStorm", app: "WebStorm" },
+      { id: "xcode", name: "Xcode", app: "Xcode" }
+    ];
+    for (const ed of editors) {
+      if (hasMacApp(ed.app)) openers.push({ ...ed, kind: "editor" });
+    }
+    openers.push({ id: "finder", name: "访达 (Finder)", app: "Finder", kind: "file-manager" });
+    const terminals: Array<{ id: string; name: string; app: string }> = [
+      { id: "ghostty", name: "Ghostty", app: "Ghostty" },
+      { id: "iterm", name: "iTerm", app: "iTerm" },
+      { id: "warp", name: "Warp", app: "Warp" },
+      { id: "terminal", name: "终端", app: "Terminal" }
+    ];
+    for (const term of terminals) {
+      if (hasMacApp(term.app)) openers.push({ ...term, kind: "terminal" });
+    }
+    return openers;
+  }
+
+  if (platform === "win32") {
+    const localApp = process.env.LOCALAPPDATA ?? "";
+    const candidates: Array<{ id: string; name: string; bin: string; paths: string[] }> = [
+      { id: "cursor", name: "Cursor", bin: "cursor", paths: [path.join(localApp, "Programs", "cursor", "Cursor.exe")] },
+      { id: "vscode", name: "VS Code", bin: "code", paths: [path.join(localApp, "Programs", "Microsoft VS Code", "Code.exe")] },
+      { id: "windsurf", name: "Windsurf", bin: "windsurf", paths: [path.join(localApp, "Programs", "Windsurf", "Windsurf.exe")] },
+      { id: "zed", name: "Zed", bin: "zed", paths: [path.join(localApp, "Programs", "Zed", "Zed.exe")] }
+    ];
+    for (const c of candidates) {
+      const hit = c.paths.find((p) => p && fs.existsSync(p)) ?? findExecutableOnPath(c.bin);
+      if (hit) openers.push({ id: c.id, name: c.name, app: hit, kind: "editor" });
+    }
+    openers.push({ id: "explorer", name: "文件资源管理器", app: "explorer.exe", kind: "file-manager" });
+    if (findExecutableOnPath("wt")) openers.push({ id: "wt", name: "Windows Terminal", app: "wt", kind: "terminal" });
+    return openers;
+  }
+
+  // Linux
+  for (const [id, name, bin] of [
+    ["cursor", "Cursor", "cursor"],
+    ["vscode", "VS Code", "code"],
+    ["windsurf", "Windsurf", "windsurf"],
+    ["zed", "Zed", "zed"]
+  ] as const) {
+    const hit = findExecutableOnPath(bin);
+    if (hit) openers.push({ id, name, app: hit, kind: "editor" });
+  }
+  openers.push({ id: "files", name: "系统文件管理器", app: "", kind: "file-manager" });
+  return openers;
+}
+
+/**
+ * 用外部应用打开本机文件或项目目录（设置页「文件默认打开方式」或顶部「在 Cursor / VS Code 打开」）：
  * 由用户在 UI 显式发起，不给模型当工具用；app 留空则交给系统默认程序。
  */
 export function openExternal(target: string, app?: string): { opened: boolean; path: string; app: string } {
@@ -215,13 +305,29 @@ export function openExternal(target: string, app?: string): { opened: boolean; p
   if (!fs.existsSync(full)) throw new Error(`不存在: ${full}`);
   const wanted = String(app ?? "").trim();
   const platform = os.platform();
-  const [cmd, args] =
-    platform === "darwin"
-      ? ["open", wanted ? ["-a", wanted, full] : [full]]
-      : platform === "win32"
-        ? ["cmd", ["/c", "start", "", full]]
-        : ["xdg-open", [full]];
-  const res = spawnSync(cmd, args as string[], { stdio: "ignore" });
+  let cmd: string;
+  let args: string[];
+  if (platform === "darwin") {
+    cmd = "open";
+    args = wanted ? ["-a", wanted, full] : [full];
+  } else if (platform === "win32") {
+    if (wanted) {
+      if (wanted.toLowerCase() === "wt") {
+        cmd = "wt";
+        args = ["-d", fs.statSync(full).isDirectory() ? full : path.dirname(full)];
+      } else {
+        cmd = wanted;
+        args = [full];
+      }
+    } else {
+      cmd = "cmd";
+      args = ["/c", "start", "", full];
+    }
+  } else {
+    cmd = wanted || "xdg-open";
+    args = [full];
+  }
+  const res = spawnSync(cmd, args, { stdio: "ignore" });
   if (res.error) throw new Error(`拉起外部应用失败: ${String(res.error.message ?? res.error)}`);
   if (res.status !== 0) throw new Error(`外部应用退出码 ${res.status}（${wanted || "系统默认程序"}）`);
   return { opened: true, path: full, app: wanted || "system" };

@@ -35,6 +35,7 @@ test("worker 计划任务延迟 worktree，批准后回写 task/worker", async (
     projectPath: project,
     prompt: "实现并验证",
     effectivePrompt: "实现并验证",
+    isolation: "worktree",
     requirePlanApproval: true
   });
 

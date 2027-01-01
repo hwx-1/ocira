@@ -150,10 +150,10 @@ export class GroupAutoDispatch {
   }
 
   /** daemon 启动恢复：任务板上仍有待认领任务时补一次自动派发（覆盖重启前已发布、重启后无人认领的情况） */
-  sweepGroupBoardAutoDispatch() {
+  sweepGroupBoardAutoDispatch(localDesktop = false) {
     for (const group of daemonDb.listGroups()) {
       for (const task of daemonDb.recoverGroupBoardClaims(group.id)) this.services.board.emitBoardUpdated(task);
-      this.coordinator.recover(group.id);
+      this.coordinator.recover(group.id, localDesktop);
       const hasOpen = daemonDb.listGroupBoardTasks(group.id).some((task) => task.status === "open");
       if (hasOpen) this.scheduleBoardAutoDispatch(group.id, "startup", 300);
     }

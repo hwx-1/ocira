@@ -1,5 +1,5 @@
 import { groupMentions } from "@myagent/protocol-sdk";
-import type { BotRow } from "../../db/sqlite.js";
+import { daemonDb as db, type BotRow } from "../../db/sqlite.js";
 import type { GroupPlan, PlannedWork } from "../../group-plan/state.js";
 import { awaitsGroupConfirmation, directedPlan, GroupAssignmentError, NO_DISPATCH, planningDirection, readGroupPlan } from "../../system/group-plan.js";
 import { engineSettings } from "../../system/settings.js";
@@ -35,7 +35,8 @@ export async function requestAssignments(services: Services, scopedTurn: Turn & 
       ? "\n当前存在已暂停的历史计划（仅供避免重复已完成工作，若你输出新的 dispatch 将自动替代该暂停计划）：" +
         JSON.stringify(describe(items(state), members))
       : "";
-  const direction = () => planningDirection(lead, candidates(), services.dispatch.busyGroupBotIds(groupId), execute) + context;
+  const groupIsolation = () => db.getGroup(groupId)?.isolation ?? "local";
+  const direction = () => planningDirection(lead, candidates(), services.dispatch.busyGroupBotIds(groupId), execute, groupIsolation()) + context;
   const replies = await services.discussion.runGroupChatDiscussion({
     ...scopedTurn, signal, direction: route.coord ? direction() : NO_DISPATCH
   });
@@ -65,7 +66,7 @@ export async function requestAssignments(services: Services, scopedTurn: Turn & 
     }
     let reason: string;
     try {
-      const steps = readGroupPlan(answer.content, candidates(), lead, projectPath);
+      const steps = readGroupPlan(answer.content, candidates(), lead, projectPath, groupIsolation());
       if (revision?.verifyOnly && steps.some(step => step.kind !== "verify")) {
         throw new GroupAssignmentError("本轮仅可派发复测步骤。");
       }

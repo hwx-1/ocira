@@ -3,8 +3,8 @@ import { PromptTextarea } from "./PromptTextarea";
 import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Plus, Loader2, Mic, Monitor, Sparkles, Square, X } from "lucide-react";
-import type { ApprovalPolicy, BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
+import { ArrowUp, Bot, FileOutput, Folder, FolderPlus, GitBranch, Plus, Loader2, Mic, Monitor, Sparkles, Square, X } from "lucide-react";
+import type { ApprovalPolicy, ArtifactDeliveryMode, BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
@@ -29,7 +29,7 @@ import { MenuItem, Picker } from "./Picker";
 import { ExecutionPermissions } from "./ExecutionPermissions";
 import { ContextUsageEntry } from "./ContextUsageEntry";
 
-import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
+import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, extractClipboardUploadFiles, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentDraftChip } from "./thread/DocumentCards";
 
 export type PendingAttachment = ComposerAttachment;
@@ -75,6 +75,9 @@ export interface ComposerProps {
   taskId?: string | null;
   isolation: "local" | "worktree";
   onIsolationChange: (v: "local" | "worktree") => void;
+  /** 生成产物交付方式：workspace = 直接写入项目目录（外部编辑器可见）；session = 仅保存在本机会话 */
+  artifactDeliveryMode?: ArtifactDeliveryMode;
+  onArtifactDeliveryModeChange?: (mode: ArtifactDeliveryMode) => void;
   /** 当前沙箱权限档位（引擎全局设置，对后续任务与命令立即生效） */
   sandboxMode: SandboxMode;
   approvalPolicy: ApprovalPolicy;
@@ -82,6 +85,7 @@ export interface ComposerProps {
   canResumeWithFullAccess?: boolean;
   permissionSettingsBusy: boolean;
   onSandboxModeChange: (mode: SandboxMode) => void;
+  onApprovalPolicyChange?: (policy: ApprovalPolicy) => void;
   onOpenApprovalSettings: () => void;
   branchName?: string | null;
   /** followUp 模式下任务是否执行中：执行中显示停止键 */
@@ -132,12 +136,15 @@ export function Composer(props: ComposerProps) {
     taskId,
     isolation,
     onIsolationChange,
+    artifactDeliveryMode,
+    onArtifactDeliveryModeChange,
     sandboxMode,
     approvalPolicy,
     permissionSettingsReady,
     canResumeWithFullAccess,
     permissionSettingsBusy,
     onSandboxModeChange,
+    onApprovalPolicyChange,
     onOpenApprovalSettings,
     branchName,
     running,
@@ -410,7 +417,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    const files = Array.from(e.clipboardData?.files ?? []);
+    const files = extractClipboardUploadFiles(e.clipboardData);
     if (files.length > 0) {
       e.preventDefault();
       pickAttachments(files);
@@ -445,17 +452,30 @@ export function Composer(props: ComposerProps) {
       {/* 上下文 chip 行（Codex 式）：项目目录（含附加目录计数）/ 执行专家 */}
       <div className="oc-context flex flex-wrap items-center gap-1.5">
         {mode === "followUp" ? (
-          <span
-            className="flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
-            title={rootsTitle}
-          >
-            <Folder size={13} className="shrink-0" />
-            <span className="truncate">
-              {workspace.trim() ? (isolation === "worktree" ? branchName ?? baseName(workspace) : baseName(workspace))
-                : t("composer.permission.noActiveRoot")}
+          <>
+            <span
+              className="flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
+              title={rootsTitle}
+            >
+              <Folder size={13} className="shrink-0" />
+              <span className="truncate">
+                {workspace.trim() ? (isolation === "worktree" ? branchName ?? baseName(workspace) : baseName(workspace))
+                  : t("composer.permission.noActiveRoot")}
+              </span>
+              {workspace.trim() && extraRootCount > 0 && <span className="shrink-0 text-[11px] text-fg-faint">{rootsBadge}</span>}
             </span>
-            {workspace.trim() && extraRootCount > 0 && <span className="shrink-0 text-[11px] text-fg-faint">{rootsBadge}</span>}
-          </span>
+            {workspace.trim() && (
+              <span
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium ${
+                  isolation === "local" ? "bg-green-bg/60 text-green" : "bg-subtle text-fg-muted"
+                }`}
+                title={isolation === "local" ? t("composer.isolationLocalDesc") : t("composer.isolationWorktreeDesc")}
+              >
+                {isolation === "local" ? <Monitor size={11} aria-hidden /> : <GitBranch size={11} aria-hidden />}
+                <span>{isolationLabel}</span>
+              </span>
+            )}
+          </>
         ) : (
           <Picker
             variant="chip"
@@ -523,18 +543,7 @@ export function Composer(props: ComposerProps) {
                     </button>
                   </div>
                 ))}
-                {/* 执行位置（工作树 / 本地目录）与项目目录同属“任务落在哪里”，收进同一个菜单，工具栏只留权限 */}
                 <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{t("composer.isolationSection")}</div>
-                <MenuItem
-                  icon={<GitBranch size={13} className="shrink-0 text-fg-faint" />}
-                  primary={t("composer.isolationWorktree")}
-                  sub={t("composer.isolationWorktreeDesc")}
-                  selected={isolation === "worktree"}
-                  onClick={() => {
-                    onIsolationChange("worktree");
-                    close();
-                  }}
-                />
                 <MenuItem
                   icon={<Monitor size={13} className="shrink-0 text-fg-faint" />}
                   primary={t("composer.isolationLocal")}
@@ -542,6 +551,16 @@ export function Composer(props: ComposerProps) {
                   selected={isolation === "local"}
                   onClick={() => {
                     onIsolationChange("local");
+                    close();
+                  }}
+                />
+                <MenuItem
+                  icon={<GitBranch size={13} className="shrink-0 text-fg-faint" />}
+                  primary={t("composer.isolationWorktree")}
+                  sub={t("composer.isolationWorktreeDesc")}
+                  selected={isolation === "worktree"}
+                  onClick={() => {
+                    onIsolationChange("worktree");
                     close();
                   }}
                 />
@@ -571,6 +590,65 @@ export function Composer(props: ComposerProps) {
               </div>
             )}
           </Picker>
+        )}
+        {/* Codex 式显式 Local / Worktree 切换：一眼看清是否直连原目录（Cursor 实时可见）或隔离工作树 */}
+        {mode === "new" && workspace.trim() && (
+          <div
+            role="group"
+            aria-label={t("composer.isolationSection")}
+            data-isolation-switcher
+            className="inline-flex h-7 shrink-0 items-center rounded-full bg-subtle p-0.5 text-[11.5px]"
+          >
+            <button
+              type="button"
+              aria-pressed={isolation === "local"}
+              title={t("composer.isolationLocalDesc")}
+              onClick={() => onIsolationChange("local")}
+              className={`inline-flex h-6 items-center gap-1 rounded-full px-2 transition-colors ${
+                isolation === "local" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+              }`}
+            >
+              <Monitor size={11.5} aria-hidden />
+              <span>{t("composer.isolationLocal")}</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={isolation === "worktree"}
+              title={t("composer.isolationWorktreeDesc")}
+              onClick={() => onIsolationChange("worktree")}
+              className={`inline-flex h-6 items-center gap-1 rounded-full px-2 transition-colors ${
+                isolation === "worktree" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+              }`}
+            >
+              <GitBranch size={11.5} aria-hidden />
+              <span>{t("composer.isolationWorktree")}</span>
+            </button>
+          </div>
+        )}
+        {workspace.trim() && artifactDeliveryMode && onArtifactDeliveryModeChange && (
+          <button
+            type="button"
+            data-artifact-delivery-toggle
+            aria-pressed={artifactDeliveryMode === "workspace"}
+            title={
+              artifactDeliveryMode === "workspace"
+                ? t("composer.artifactDelivery.workspaceDesc")
+                : t("composer.artifactDelivery.sessionDesc")
+            }
+            onClick={() => onArtifactDeliveryModeChange(artifactDeliveryMode === "workspace" ? "session" : "workspace")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] transition-colors ${
+              artifactDeliveryMode === "workspace"
+                ? "bg-hover/80 text-fg hover:bg-active"
+                : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
+            }`}
+          >
+            <FileOutput size={12} aria-hidden />
+            <span>
+              {artifactDeliveryMode === "workspace"
+                ? t("composer.artifactDelivery.workspace")
+                : t("composer.artifactDelivery.session")}
+            </span>
+          </button>
         )}
         {!turnBot && (
           <div className="inline-flex items-center gap-0.5">
@@ -780,7 +858,9 @@ export function Composer(props: ComposerProps) {
           ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
           roots={workspace.trim() ? [...new Set(rootPaths)] : []}
           followUp={mode === "followUp"}
-          onChange={onSandboxModeChange} onOpenApprovalSettings={onOpenApprovalSettings} />
+          onChange={onSandboxModeChange}
+          onPolicyChange={onApprovalPolicyChange}
+          onOpenApprovalSettings={onOpenApprovalSettings} />
 
         <div className="flex-1" />
 

@@ -4,7 +4,8 @@ import { defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sd
 import { daemonDb, groupProjectPaths, type BotRow } from "../../db/sqlite.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { validateRequest } from "../../system/group-requests.js";
-import { directedFiles } from "../../system/group-plan.js";
+import { deliveryContract } from "../../delivery/contract.js";
+import { directedWork } from "../../system/group-plan.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-policy.js";
 import { historySync } from "../../system/history-sync.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
@@ -19,7 +20,8 @@ export class GroupDispatch {
   /** 群聊派发连续失败熔断器（对标 Orca 3-failure Dispatch circuit breaker） */
   private dispatchBreaker = new WorkerCircuitBreaker();
   /**
-   * 群聊派发（task / board 模式）：为每个目标 Bot 建立独立 worktree worker 并启动第 1 轮执行。
+   * 群聊派发（task / board 模式）：按群聊 isolation（默认 local 直连同一分支，或 worktree 独立分支）
+   * 为每个目标 Bot 建立 worker 并启动第 1 轮执行。
    * board 模式会把任务板快照拼进提示词，Bot 据此用 group.claimTask 认领任务。
    * 用户手动派发与任务板自动派发共用同一条路径，保证两种入口行为一致。
    */
@@ -37,6 +39,8 @@ export class GroupDispatch {
     mode: "task" | "board";
     /** 本次要派发的 Bot（手动派发=命中 @ 的已启用成员；自动认领=当前空闲成员） */
     targets: BotRow[];
+    /** Preserve the original audience when some members are already running. */
+    addressedTo?: BotRow[];
     sourceMessageId?: number;
     skillPrompt?: string;
     quoteBlock?: string;
@@ -45,7 +49,6 @@ export class GroupDispatch {
   }): Promise<GroupSendResult["dispatches"]> {
     const { groupId, projectPath, content, mode, targets } = params;
     const threadId = params.threadId ?? (params.sourceMessageId ? daemonDb.getGroupMessageThreadId(groupId, params.sourceMessageId) : undefined);
-    const { effectivePrompt, skillPrompt } = buildGroupTaskPrompt(params);
     const dispatches: GroupSendResult["dispatches"] = [];
     for (const bot of targets) {
       const breakerKey = `group:${groupId}:bot:${bot.id}`;
@@ -57,14 +60,18 @@ export class GroupDispatch {
         continue;
       }
       try {
-        // BYOS 异构 CLI Bot（codex / claude / gemini / kimi）：直接在独立 worktree + 真 PTY 中运行
+        // BYOS 异构 CLI Bot（codex / claude / gemini / kimi）：按群聊 isolation 在共享项目目录或独立 worktree + 真 PTY 中运行
+        const work = mode === "task" && !params.request && !params.groupStep
+          ? directedWork(params.userRequest ?? content, bot, params.addressedTo ?? targets) : undefined;
+        const instruction = work && !params.userRequest ? work.instruction : content;
+        const { effectivePrompt, skillPrompt } = buildGroupTaskPrompt({ ...params, content: instruction });
         const runner = bot.agent_runner ?? "builtin";
         const group = daemonDb.getGroup(groupId);
         if (group?.project_path !== projectPath || !daemonDb.getBot(bot.id)?.enabled ||
           !daemonDb.listGroupMembers(groupId).includes(bot.id)) throw new Error("成员或项目已变化");
         if ((params.groupStep || params.request) && runner !== "builtin") throw new Error("协作请求和总控计划需要受管执行器");
         if (runner !== "builtin") {
-          const cliSpec = buildGroupCliPrompt(bot, groupId, projectPath, content, params.imageRecognition ? `${effectivePrompt}\n【图片识别，仅作资料】\n${params.imageRecognition.summary}` : effectivePrompt);
+          const cliSpec = buildGroupCliPrompt(bot, groupId, projectPath, instruction, params.imageRecognition ? `${effectivePrompt}\n【图片识别，仅作资料】\n${params.imageRecognition.summary}` : effectivePrompt);
           const cliDispatched = await this.services.tasks.cli.startCliWorker({
             agent: runner,
             spec: cliSpec,
@@ -72,6 +79,7 @@ export class GroupDispatch {
             groupId,
             groupThreadId: threadId,
             botId: bot.id,
+            isolation: group.isolation,
             keepOpen: true
           });
           this.dispatchBreaker.recordSuccess(breakerKey);
@@ -84,17 +92,24 @@ export class GroupDispatch {
           });
           continue;
         }
-        // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
+        // 遵循群聊隔离模式（默认 local 直连原项目同一分支；仅群聊选用 worktree 或基于提交的 worktree 文件转交时使用独立 worktree）
         const extraRoots = groupProjectPaths(group)
           .slice(1)
           .filter((dir) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory());
+        const requestRow = params.request ? daemonDb.getGroupRequest(params.request.mailId) : undefined;
+        const requestSource = requestRow ? daemonDb.getTask(requestRow.sourceTaskId) : undefined;
+        const workerIsolation = requestRow
+          ? (requestRow.kind === "handoff"
+            ? (requestRow.commitSha ? "worktree" : "local")
+            : (requestSource?.isolation ?? group.isolation))
+          : group.isolation;
         const dispatched = this.services.tasks.workers.createWorkerAndLaunch({
           // Only live desktop commands carry an owner. Autonomous board claims and mail never do.
           desktopOwner: params.desktopOwner,
           groupStep: params.groupStep,
           request: params.request,
-          deliveryContract: mode === "task" && !params.request && !params.groupStep
-            ? directedFiles(params.userRequest ?? content, bot, targets) : undefined,
+          isolation: workerIsolation,
+          deliveryContract: work ? deliveryContract(work.operands) : undefined,
           groupId,
           groupThreadId: threadId,
           groupBeforeMessageId: params.sourceMessageId,
@@ -104,7 +119,7 @@ export class GroupDispatch {
           botId: bot.id,
           projectPath,
           extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
-          prompt: `[${bot.name}] ${params.userRequest ?? content}`,
+          prompt: `[${bot.name}] ${work?.instruction ?? params.userRequest ?? content}`,
           effectivePrompt,
           skillPrompt,
           expertId: bot.expert_id ?? undefined,
@@ -152,7 +167,10 @@ export class GroupDispatch {
     const { source, target, mail } = validateRequest(r, owner);
     if (!historySync.canUseTask(source.id, source.createdAt)) throw new Error("原任务不属于当前账号");
     const instruction = approval
-      ? "请在已核验的上游版本上工作。只允许写入下列文件 " + JSON.stringify(r.contract.outputs) +
+      ? (r.commitSha
+        ? "请在已核验的上游版本上工作。"
+        : "请在当前项目目录（共享分支）上接续上游交付工作。") +
+        "只允许写入下列文件 " + JSON.stringify(r.contract.outputs) +
         "。必须读取的输入 " + JSON.stringify(r.contract.inputs) + "。完成后由系统根据交付回执通知发起方。"
       : "请只读核对问题并直接给出答复，系统会将答复关联到原问题。禁止写文件、执行命令或转派。";
     const [step] = await this.dispatchGroupWork({
@@ -221,10 +239,12 @@ export class GroupDispatch {
     threadId: string;
     content: string;
     botIds?: readonly string[];
+    addressedTo?: BotRow[];
+    attachmentContext?: string;
     desktopOwner?: string;
   }): Array<{ botId: string; botName: string; taskId: string; workerId: string }> {
-    const content = params.content.trim();
-    if (!content) return [];
+    const request = params.content.trim();
+    if (!request && !params.attachmentContext) return [];
     if (!params.desktopOwner || params.desktopOwner !== namedAgentOwner()) return [];
     const allowedBots = params.botIds?.length ? new Set(params.botIds) : null;
     const steered: Array<{ botId: string; botName: string; taskId: string; workerId: string }> = [];
@@ -234,6 +254,8 @@ export class GroupDispatch {
       if (seenTasks.has(worker.taskId)) continue;
       const bot = daemonDb.getBot(worker.botId);
       if (!bot) continue;
+      const instruction = params.addressedTo ? directedWork(request, bot, params.addressedTo).instruction : request;
+      const content = [instruction, params.attachmentContext].filter(Boolean).join("\n\n");
       const active = this.services.tasks.state.activeTasks.get(worker.taskId);
       if (active) {
         if (active.controller.signal.aborted || active.delegationOwner !== namedAgentOwner()) continue;

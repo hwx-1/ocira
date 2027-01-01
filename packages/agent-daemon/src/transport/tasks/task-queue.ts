@@ -4,6 +4,7 @@ import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb, type TaskRow } from "../../db/sqlite.js";
 import { distributedQueueWorker } from "../../system/distributed-queue.js";
 import { resolveTaskWorkspace } from "../../system/task-workspace.js";
+import { bindTaskWorkspace } from "../../system/task-workspace-lifecycle.js";
 import { registerTaskProjects } from "./task-projects.js";
 import { engineSettings } from "../../system/settings.js";
 import { remoteManager } from "../../system/remote.js";
@@ -194,6 +195,10 @@ export class TaskQueue {
         });
         admissions.get(connection)?.accept({ taskId, status: "queued", priority, claimMode });
       });
+      // 入队时记录仓库身份与成员绑定；工作树在认领/开跑物化后由 materializeTaskWorktree 补齐。
+      if (isolation === "worktree") {
+        bindTaskWorkspace(daemonDb.db, taskId);
+      }
       this.host.broadcast({ type: "task.enqueued", taskId, prompt, priority, claimMode });
       this.pumpQueue();
       reply({ taskId, status: "queued", priority, claimMode, workspacePath: workspace, isolation, extraRoots });

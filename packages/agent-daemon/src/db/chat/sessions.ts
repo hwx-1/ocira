@@ -2,7 +2,7 @@ import { listVisible } from "../visible-rows.js";
 import { recordChange } from "../history-journal.js";
 import type Database from "better-sqlite3";
 import path from "node:path";
-import { simplifyTaskTitle, type ChatTurnTarget, type ChatSessionInfo } from "@myagent/protocol-sdk";
+import { deriveConversationTitle, type ChatTurnTarget, type ChatSessionInfo } from "@myagent/protocol-sdk";
 import { botCloudOwner } from "../../system/bot-identity.js";
 import { VISIBLE_BOT } from "../bots/records.js";
 import type { NewChatMessage, createMessagesRepository } from "./messages.js";
@@ -139,8 +139,9 @@ export function createChatsRepository(
       const { first, session, text } = checkChatTarget(target, !!replacement);
       const initial = !db.prepare("SELECT 1 FROM chat_messages WHERE session_id=? AND id<? LIMIT 1").get(session.id, first);
       const deleted = recallChatMessagesFrom(session.id, first);
-      if (initial && !session.groupId && (session.title === simplifyTaskTitle(text) || session.title === text.slice(0, 40))) {
-        renameChatSession(session.id, replacement ? simplifyTaskTitle(replacement.user.content) || "新对话" : "新对话");
+      const derivedText = deriveConversationTitle(text);
+      if (initial && !session.groupId && (session.title === derivedText || session.title === text.slice(0, 40))) {
+        renameChatSession(session.id, replacement ? deriveConversationTitle(replacement.user.content) : "新对话");
       }
       const ids = replacement ? appendChatTurn({ sessionId: session.id, messages: [replacement.user, replacement.assistant] }) : [];
       return { deleted, ids };
@@ -165,7 +166,7 @@ export function createChatsRepository(
       if (throughId && throughId >= fromId) {
         const resetTitle = !!first && first.id >= fromId && !!db.prepare(
           "UPDATE chat_sessions SET title='新对话' WHERE id=? AND group_id IS NULL AND title IN (?,?)"
-        ).run(sessionId, simplifyTaskTitle(first.content), first.content.slice(0, 40)).changes;
+        ).run(sessionId, deriveConversationTitle(first.content), first.content.slice(0, 40)).changes;
         recordChange(db, { kind: "messages", localId: sessionId, fromId: Math.max(1, fromId), throughId, resetTitle });
       }
       if (deleted > 0) {

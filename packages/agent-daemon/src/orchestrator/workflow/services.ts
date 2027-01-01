@@ -16,7 +16,9 @@ import type { RetrievalQuery } from "../../rag/hybrid.js";
 /** The only workflow adapter that binds process singletons. Callers can replace any port. */
 export interface WorkflowServices {
   tasks: Pick<typeof daemonDb, "getTask" | "getTaskRound" | "getBot" | "upsertDagNode">;
-  models: Pick<typeof modelPool, "generateStructuredWithFallback" | "streamWithFallback">;
+  models: Pick<typeof modelPool, "generateStructuredWithFallback" | "streamWithFallback"> & {
+    resolveContextWindow?: typeof modelPool.resolveContextWindow;
+  };
   experts: Pick<typeof expertRegistry, "listExperts" | "listAutoRoutableExperts" | "getExpert">;
   settings: Pick<typeof engineSettings, "get">;
   skills: { skillSources(projectPath: string, query: RetrievalQuery): readonly ContextSource[] };

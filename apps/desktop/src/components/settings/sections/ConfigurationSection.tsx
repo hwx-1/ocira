@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, RefreshCw } from "lucide-react";
-import { effectiveApprovalPolicy, type ApprovalPolicy, type McpApprovalMode, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type ApprovalPolicy, type McpApprovalMode, type ModelPoolSnapshot, type TaskReliabilityReport } from "@myagent/protocol-sdk";
+import { TaskReliability } from "./TaskReliability";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
@@ -13,6 +14,7 @@ import { Button, Card, DangerConfirm, Loading, Note, Row, Segmented, Select, Swi
 import { updateVisibility, useRuntimeSettingsWrite, visibilityRows, visibilityState } from "./runtime-settings";
 
 interface Diagnostics {
+  reliability?: TaskReliabilityReport;
   daemonVersion: string;
   appVersion: string;
   platform: string;
@@ -310,6 +312,7 @@ export function ConfigurationSection() {
           }>
             {diagnosticError && <div role="alert"><Note tone="err">{diagnosticError}</Note></div>}
             {connected && diagnostics ? <>
+              {diagnostics.reliability && <TaskReliability report={diagnostics.reliability} isEn={isEn} />}
               {[
                 ["configuration.diag.version", `${diagnostics.daemonVersion} · ${diagnostics.appVersion}`],
                 ["configuration.diag.platform", `${diagnostics.platform} · Node ${diagnostics.node}`],

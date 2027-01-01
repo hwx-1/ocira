@@ -39,16 +39,23 @@ export function GroupComposerActions({ task, effectiveTask, autoSwitched, coordi
           disabled={disabled || locked || imageFull}
           onClick={onAttachImages}
         >
-          {uploadingImages ? <Loader2 size={16} className="animate-spin" aria-hidden /> : <ImagePlus size={17} aria-hidden />}
+          {uploadingImages ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <ImagePlus size={15} aria-hidden />}
+          <span className="gc-tool-label">图片</span>
           {imageCount > 0 && (
-            <span className="gc-attach-badge" aria-hidden>{imageCount}</span>
+            <span className="text-[11px] font-medium tabular-nums text-fg" aria-hidden>{imageCount}</span>
           )}
         </button>
       )}
       <button type="button" className="gc-icon" title="提及成员" aria-label="提及成员"
-        disabled={disabled || locked || !canMention} onClick={() => onInsert("@")}><AtSign size={17} /></button>
+        disabled={disabled || locked || !canMention} onClick={() => onInsert("@")}>
+        <AtSign size={15} aria-hidden />
+        <span className="gc-tool-label">提及</span>
+      </button>
       <button type="button" className="gc-icon" title="调用技能" aria-label="调用技能"
-        disabled={disabled || locked} onClick={() => onInsert("/")}><Slash size={16} /></button>
+        disabled={disabled || locked} onClick={() => onInsert("/")}>
+        <Slash size={14} aria-hidden />
+        <span className="gc-tool-label">技能</span>
+      </button>
       <button type="button" className="gc-send-mode" aria-label="立即开工" aria-pressed={activeTask}
         title={modeTitle} disabled={disabled || locked}
         onClick={onMode}>{activeTask ? <Zap size={14} /> : <MessagesSquare size={14} />}
@@ -56,7 +63,7 @@ export function GroupComposerActions({ task, effectiveTask, autoSwitched, coordi
       </button>
       {canPick && <button type="button" className="gc-pick" aria-expanded={picking} disabled={disabled || locked}
         title={picking ? "清空并关闭成员选择" : "选择参与讨论或执行任务的成员"} onClick={onPick}>
-        <Users size={15} />{selected ? "成员 " + selected : "成员"}
+        <Users size={14} />{selected ? "成员 " + selected : "成员"}
       </button>}
       {(!activeTask || coordinator) && <button type="button" disabled={saving || disabled || locked} aria-pressed={automatic}
         title={automatic ? "暂停所有群的自动派活与自动开工切换" : "允许所有群在讨论形成结论或发出开工指令时自动派活"}

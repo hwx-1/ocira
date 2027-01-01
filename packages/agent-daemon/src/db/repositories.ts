@@ -41,6 +41,7 @@ import { createMailboxRepository } from "./workers/mailbox.js";
 import { createWorkerAuditRepository } from "./workers/audit.js";
 import { createRunsRepository } from "./runs/runs.js";
 import { createRunTasksRepository } from "./runs/tasks.js";
+import { createGitWorkspaceRepository } from "./git-workspace.js";
 
 /** Every repository closes over the same connection. Only pass the operations needed by another domain. */
 export function createRepositories(db: Database.Database, memory: MemoryStore) {
@@ -50,6 +51,7 @@ export function createRepositories(db: Database.Database, memory: MemoryStore) {
   const approvals = createApprovalsRepository(db);
   const rounds = createRoundsRepository(db);
   const tasks = createTasksRepository(db);
+  const gitWorkspace = createGitWorkspaceRepository(db);
   const transcript = createTranscriptRepository(db);
   const leases = createLeasesRepository(db, tasks);
   const events = createEventsRepository(db, tasks);
@@ -90,7 +92,8 @@ export function createRepositories(db: Database.Database, memory: MemoryStore) {
     memory, models, usage, dag, approvals, rounds, tasks, transcript, leases, events, followUps,
     auth, jobs, projects, projectConversations, attachments, plugins, messages, chats, botOwnership,
     bots, automations, botChats, botRuns, webhooks, groups, groupThreads, groupPlans, groupRequests, groupMessages, groupChanges, board, boardRecovery,
-    proposals, decisions, taskEdits, workers, instructions, mailbox, workerAudit, runs, runTasks
+    proposals, decisions, taskEdits, workers, instructions, mailbox, workerAudit, runs, runTasks,
+    gitWorkspace
   };
 }
 

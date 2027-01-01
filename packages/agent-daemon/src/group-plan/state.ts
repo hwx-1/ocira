@@ -19,6 +19,7 @@ export function readOnlyGroupFiles(kind?: GroupStepKind) {
 }
 
 export interface PlannedWork {
+  recovery?: "environment" | "delivery";
   deliveryContract?: DeliveryContract;
   kind?: GroupStepKind;
   key: string;
@@ -59,6 +60,7 @@ export type PlanEvent =
   | { type: "pause"; reason: Exclude<PauseReason, "blocked"> }
   | { type: "cancel" }
   | { type: "resume" }
+  | { type: "recover"; scope: string; interrupted: string[] }
   | { type: "begin_review" }
   | { type: "interrupt_review" }
   | { type: "retry"; stepId: string; review: ReviewRecord }
@@ -70,7 +72,7 @@ export function isTerminal(plan: GroupPlan) {
   return plan.state === "completed" || plan.state === "cancelled";
 }
 
-/** A restart discards grants, never evidence. Only the current review round may prescribe work. */
+/** Only the current review round may prescribe work. */
 export function continuation(plan: GroupPlan): GroupPlanContinuation | undefined {
   if (plan.state !== "paused") return;
   switch (plan.pauseReason) {
@@ -104,6 +106,9 @@ export function transition(plan: GroupPlan, event: PlanEvent): GroupPlan {
   const next: GroupPlan = { ...plan, version: plan.version + 1, pauseReason: undefined, lastReview: review ?? plan.lastReview };
   switch (event.type) {
     case "cancel": return { ...next, state: "cancelled" };
+    case "recover":
+      if (plan.state === "executing" || plan.state === "reviewing") return { ...next, state: "executing" };
+      break;
     case "pause":
       if (plan.state !== "paused") return { ...next, state: "paused", pauseReason: event.reason };
       break;

@@ -36,6 +36,9 @@ describe("dispatch contracts", () => {
     expect(deliveryContract("请读取 docs/brief.md，修改项目并新增 docs/dialog.svg。")).toEqual(goal);
     expect(deliveryContract("请制作设计稿，交付 docs/dialog.svg。")?.outputs).toEqual([svg]);
     expect(deliveryContract("查看 app.ts 的实现方式，不要修改 app.ts")).toBeUndefined();
+    expect(deliveryContract("只读检查，不修改 app.ts，勿新增 test.ts。")).toBeUndefined();
+    expect(deliveryContract("读取 app.ts 后不修改 app.ts 但新增 review.md"))
+      .toEqual({ inputs: ["app.ts"], outputs: ["review.md"] });
     expect(deliveryContract("若有必要，按需修复 app.ts")).toBeUndefined();
     expect(deliveryContract("读取 docs/brief.md 并交付 “设计/群聊 弹窗.svg”。"))
       .toEqual({ inputs: goal.inputs, outputs: ["设计/群聊 弹窗.svg"] });

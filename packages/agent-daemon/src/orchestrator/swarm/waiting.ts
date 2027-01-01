@@ -19,6 +19,9 @@ export async function waitTasks(state: SwarmState, params: {
     claimedByName?: string;
     progress: BoardTaskProgress[];
     output?: string;
+    outputTruncated?: boolean;
+    totalOutputChars?: number;
+    readHandoffHint?: string;
     handoff?: string;
     error?: string;
   }>;
@@ -77,18 +80,28 @@ export async function waitTasks(state: SwarmState, params: {
   }
 
   const summary = targets
-    .map((t) => ({
-      id: t.id,
-      title: t.title,
-      status: t.status,
-      claimedByName: t.claimedByName,
-      progress: t.progress.slice(-6).map((entry) => ({ ...entry })),
-      output: t.status === "completed" ? excerptHandoff(t.deliverable ?? t.output ?? "", 2200) : undefined,
-      handoff: t.status === "completed" && t.receipts?.length ? formatDependencyHandoffs([{
-        id: t.id, title: t.title, receipts: t.receipts
-      }]).split("\n节点结论（仅供参考）：", 1)[0] : undefined,
-      error: t.error
-    }));
+    .map((t) => {
+      const rawOutput = t.status === "completed" ? (t.deliverable ?? t.output ?? "") : undefined;
+      const truncated = rawOutput !== undefined && rawOutput.length > 2200;
+      const totalChars = truncated ? Array.from(rawOutput).length : undefined;
+      return {
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        claimedByName: t.claimedByName,
+        progress: t.progress.slice(-6).map((entry) => ({ ...entry })),
+        output: rawOutput !== undefined ? excerptHandoff(rawOutput, 2200) : undefined,
+        ...(truncated ? {
+          outputTruncated: true,
+          totalOutputChars: totalChars,
+          readHandoffHint: `该子任务输出已节选（共 ${totalChars} 字符），如需逐项明细请调用 agent_readHandoff({ dependencyId: "${t.id}", offset: 0, limit: 6000 }) 读取完整内容。`
+        } : {}),
+        handoff: t.status === "completed" && t.receipts?.length ? formatDependencyHandoffs([{
+          id: t.id, title: t.title, receipts: t.receipts
+        }]).split("\n节点结论（仅供参考）：", 1)[0] : undefined,
+        error: t.error
+      };
+    });
 
   return {
     completed: summary.every((t) => TERMINAL_TASK_STATES.has(t.status)),

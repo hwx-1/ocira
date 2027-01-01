@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { commitWorktreeChanges, createWorktree, inspectWorktreeCommit, reviewWorktree } from "./git-worktree.js";
+import { commitWorktreeChanges, createWorktree, inspectWorktreeCommit, reviewWorktree, worktreeDiff } from "./git-worktree.js";
 import { checkDeliveryTree, findGitIgnoredPaths } from "./worktree-transaction.js";
 import { GroupAssignmentError, readGroupPlan } from "../system/group-plan.js";
 import type { BotRow } from "../db/sqlite.js";
@@ -69,6 +69,28 @@ it("resolves a nested project and the shared Git directory in one probe", () => 
   const linked = createWorktree(path.join(info.worktreePath, "sub"), "linked");
   expect(path.dirname(linked.worktreePath)).toBe(path.dirname(info.worktreePath));
   expect(linked.baseRef).toBe(head(info.worktreePath));
+}, 30_000);
+
+it("keeps Tauri verification out of Vite's denied Git metadata without moving other tasks", () => {
+  const native = path.join(root, "desktop project");
+  const app = path.join(native, "apps", "desktop");
+  fs.mkdirSync(path.join(app, "src-tauri"), { recursive: true });
+  fs.writeFileSync(path.join(app, "src-tauri", "tauri.conf.json"), "{}");
+  fs.writeFileSync(path.join(app, "vite.config.ts"), "export default {};");
+  git(native, "init", "-q");
+  git(native, "add", ".");
+  git(native, "commit", "-qm", "base");
+  const review = (id: string) => createWorktree(native, id, undefined, undefined, true);
+  const first = review("native-review");
+  const second = review("native-review-next");
+  expect(first.worktreePath.split(path.sep)).not.toContain(".git");
+  expect(path.dirname(first.worktreePath)).toBe(path.dirname(second.worktreePath));
+  expect(head(first.worktreePath)).toBe(head(native));
+  expect(createWorktree(native, "ordinary").worktreePath).toBe(path.join(native, ".git", "myagent-worktrees", "ordinary"));
+  settings.worktrees.root = path.join(root, "explicit-review");
+  try {
+    expect(review("explicit").worktreePath).toBe(path.join(settings.worktrees.root, "explicit"));
+  } finally { settings.worktrees.root = ""; }
 }, 30_000);
 
 it("preserves non-repo and unborn HEAD errors and honors the configured root", () => {
@@ -230,6 +252,7 @@ it("commits cleanly when ignored node_modules symlinks exist in the worktree (no
   git(project, "commit", "-qm", "init");
 
   const info = createWorktree(project, "with-nm-symlink");
+  expect(git(project, "config", "--local", "--bool", "--default", "false", "extensions.worktreeConfig")).toBe("false");
   // Real worktree now contains symlinked ignored `node_modules`
   expect(fs.lstatSync(path.join(info.worktreePath, "node_modules")).isSymbolicLink()).toBe(true);
 
@@ -247,6 +270,90 @@ it("commits cleanly when ignored node_modules symlinks exist in the worktree (no
   expect(committed.commitSha).toMatch(/^[a-f0-9]{40}$/);
   const committedFiles = git(info.worktreePath, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split("\n");
   expect(committedFiles.sort()).toEqual(["src/extra.ts", "src/index.ts"]);
+}, 30_000);
+
+it("settles read-only work with directory-only ignore rules without concealing other files or links", () => {
+  const project = path.join(root, "directory rule");
+  for (const dir of ["node_modules", "apps/测试 app/node_modules"]) {
+    fs.mkdirSync(path.join(project, dir), { recursive: true });
+  }
+  fs.writeFileSync(path.join(project, ".gitignore"), "node_modules/\n");
+  fs.writeFileSync(path.join(project, "apps/测试 app/app.ts"), "initial\n");
+  git(project, "init", "-q");
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "base");
+  const info = createWorktree(project, "read-only-deps");
+  const wt = info.worktreePath;
+  expect(git(wt, "ls-files", "--others", "--exclude-standard")).toBe("");
+  expect(git(wt, "status", "--porcelain")).toBe("");
+  const gitDir = git(wt, "rev-parse", "--absolute-git-dir");
+  const localExclude = path.join(gitDir, "info", "exclude");
+  expect(git(wt, "config", "--path", "--get", "core.excludesFile")).toBe(localExclude);
+  expect(fs.readFileSync(localExclude, "utf8")).toContain("/apps/测试 app/node_modules");
+  expect(fs.readFileSync(path.join(project, ".git", "info", "exclude"), "utf8")).not.toContain("node_modules");
+  expect(fs.readFileSync(path.join(project, ".gitignore"), "utf8")).toBe("node_modules/\n");
+  expect(worktreeDiff(info)).toMatchObject({ hasChanges: false, changedFiles: 0, diff: "" });
+  expect(commitWorktreeChanges(info, "analysis", {
+    id: "read-only", prepare: (_, willCommit) => { expect(willCommit).toBe(false); return "analysis"; }
+  })).toMatchObject({ commitSha: info.baseRef, hasChanges: false, changedFiles: 0 });
+  fs.unlinkSync(path.join(wt, "node_modules"));
+  fs.symlinkSync(root, path.join(wt, "node_modules"), "dir");
+  expect(worktreeDiff(info)).toMatchObject({ hasChanges: true, changedFiles: 1 });
+  expect(() => reviewWorktree(info)).toThrow(/软链/);
+  fs.unlinkSync(path.join(wt, "node_modules"));
+  fs.writeFileSync(path.join(wt, "node_modules"), "user data");
+  fs.writeFileSync(path.join(wt, "draft.md"), "draft");
+  fs.writeFileSync(path.join(wt, "apps/测试 app/app.ts"), "modified");
+  expect(worktreeDiff(info).changedFiles).toBe(3);
+  expect(head(wt)).toBe(info.baseRef);
+}, 30_000);
+
+it("binds literal excludes to one checkout, preserving inherited rules and sibling visibility", () => {
+  const project = path.join(root, "private-excludes");
+  const name = "apps/a[b]/node_modules";
+  const custom = path.join(root, "ignore project");
+  fs.mkdirSync(path.join(project, name), { recursive: true });
+  fs.writeFileSync(path.join(project, ".gitignore"), "node_modules/\n");
+  fs.writeFileSync(path.join(project, "apps/a[b]/source.ts"), "initial\n");
+  fs.writeFileSync(custom, "*.cache");
+  git(project, "init", "-q");
+  git(project, "config", "--local", "core.excludesFile", custom);
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "base");
+  const sibling = path.join(root, "sibling");
+  git(project, "worktree", "add", "-q", "--detach", sibling, "HEAD");
+  const { worktreePath: wt } = createWorktree(project, "literal-private");
+  expect(fs.lstatSync(path.join(wt, name)).isSymbolicLink()).toBe(true);
+  fs.writeFileSync(path.join(wt, "test.cache"), "ignored");
+  expect(git(wt, "status", "--porcelain")).toBe("");
+  fs.mkdirSync(path.join(wt, "apps/ab"), { recursive: true });
+  fs.writeFileSync(path.join(wt, "apps/ab/node_modules"), "unrelated");
+  expect(git(wt, "ls-files", "--others", "--exclude-standard")).toBe("apps/ab/node_modules");
+  fs.symlinkSync(path.join(project, name), path.join(sibling, name), "dir");
+  expect(git(sibling, "ls-files", "--others", "--exclude-standard")).toBe(name);
+  for (const dir of [project, sibling]) expect(git(dir, "config", "--get", "core.excludesFile")).toBe(custom);
+  expect(fs.readFileSync(custom, "utf8")).toBe("*.cache");
+}, 30_000);
+
+it("leaves no phantom link ownership when dormant worktree overrides prevent a private exclude", () => {
+  const project = path.join(root, "dormant");
+  fs.mkdirSync(path.join(project, "node_modules"), { recursive: true });
+  fs.writeFileSync(path.join(project, ".gitignore"), "node_modules/\n");
+  git(project, "init", "-q");
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "base");
+  const dormant = path.join(project, ".git", "config.worktree");
+  fs.writeFileSync(dormant, "[core]\n\tignorecase = true\n");
+  const configPath = path.join(project, ".git", "config");
+  const before = fs.readFileSync(configPath);
+  const { worktreePath: wt } = createWorktree(project, "dormant");
+  const metadata = path.join(git(wt, "rev-parse", "--absolute-git-dir"), "info");
+  expect(fs.existsSync(path.join(wt, "node_modules"))).toBe(false);
+  expect(fs.existsSync(path.join(metadata, "ocira-dependency-links.json"))).toBe(false);
+  expect(fs.existsSync(path.join(metadata, "exclude"))).toBe(false);
+  expect(fs.readFileSync(configPath)).toEqual(before);
+  fs.writeFileSync(path.join(wt, "node_modules"), "user data");
+  expect(git(wt, "status", "--porcelain")).toBe("?? node_modules");
 }, 30_000);
 
 it("excludes unignored node_modules directories without failing staging", () => {

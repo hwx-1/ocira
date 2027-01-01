@@ -91,7 +91,7 @@ export const DEFAULT_PREFS: DesktopPrefs = {
   sidebarTranslucent: false,
   pointerCursors: true,
   nickname: "",
-  defaultIsolation: "worktree",
+  defaultIsolation: "local",
   autoCheckUpdate: true,
   cloudRelayUrl: "https://relay.hwxzi.top",
   language: "system",
@@ -214,6 +214,8 @@ export function parseThemeFile(value: unknown): Partial<ThemePreferences> {
   return patch;
 }
 
+export const DEFAULT_UI_FONT_SIZE = 15;
+export const DEFAULT_CODE_FONT_SIZE = 14;
 export const fontSizeRange = [10, 26] as const;
 
 export function themePalette(prefs: DesktopPrefs, mode = resolveTheme(prefs.theme)): ThemePalette {
@@ -228,20 +230,33 @@ export function themePalette(prefs: DesktopPrefs, mode = resolveTheme(prefs.them
   };
 }
 
-function uiZoom(prefs: DesktopPrefs) {
-  return prefs.uiFontSize ? prefs.uiFontSize / 13 : LEGACY_ZOOM[prefs.fontSize] ?? 1;
+export function uiZoom(prefs: DesktopPrefs): number {
+  return prefs.uiFontSize ? prefs.uiFontSize / DEFAULT_UI_FONT_SIZE : LEGACY_ZOOM[prefs.fontSize] ?? 1;
 }
 
 export function displayUiFontSize(prefs: DesktopPrefs): number {
-  return Math.round(13 * uiZoom(prefs));
+  return prefs.uiFontSize ?? Math.round(DEFAULT_UI_FONT_SIZE * (LEGACY_ZOOM[prefs.fontSize] ?? 1));
 }
 
-export function codeTypography(prefs: DesktopPrefs, defaultSize = 13) {
+export function displayCodeFontSize(prefs: DesktopPrefs): number {
+  return prefs.codeFontSize ?? DEFAULT_CODE_FONT_SIZE;
+}
+
+export function codeTypography(prefs: DesktopPrefs, defaultSize = DEFAULT_CODE_FONT_SIZE) {
   const family = parseFontFamily(themePalette(prefs).codeFontFamily);
   return {
     fontFamily: family ? `${family}, ${DEFAULT_CODE_FONT}` : DEFAULT_CODE_FONT,
-    fontSize: prefs.codeFontSize ? prefs.codeFontSize / uiZoom(prefs) : defaultSize
+    // Both default and explicit code sizes are screen pixels. The body applies zoom once.
+    fontSize: (prefs.codeFontSize ?? defaultSize) / uiZoom(prefs)
   };
+}
+
+export function monacoTypography(prefs: DesktopPrefs) {
+  const { fontFamily, fontSize: logicalSize } = codeTypography(prefs);
+  // Monaco clamps fontSize to at least 6 CSS px. At large interface zoom the
+  // smallest code sizes need the remaining scale applied to the host.
+  const fontSize = Math.max(6, logicalSize);
+  return { fontFamily, fontSize, hostZoom: logicalSize / fontSize };
 }
 
 function readableAccentText(hex: string): string {
@@ -359,7 +374,6 @@ export function applyPrefs(prefs: DesktopPrefs) {
   root.dataset.accent = palette.accent;
   root.dataset.pointerCursors = String(prefs.pointerCursors);
   root.dataset.translucentSidebar = String(palette.sidebarTranslucent);
-  root.dataset.customCodeSize = String(prefs.codeFontSize != null);
   setLanguage(resolveLanguage(prefs.language));
   const accentColor = parseHexColor(palette.accentColor);
   const uiFont = parseFontFamily(palette.uiFontFamily);
@@ -370,7 +384,7 @@ export function applyPrefs(prefs: DesktopPrefs) {
     "--ui-zoom": String(uiZoom(prefs)),
     "--font-ui": uiFont ? `${uiFont}, ${DEFAULT_UI_FONT}` : undefined,
     "--font-mono": code.fontFamily,
-    "--code-font-size": prefs.codeFontSize ? `${code.fontSize}px` : undefined,
+    "--code-font-size": `${code.fontSize}px`,
     "--bg-main": palette.background,
     "--sidebar-base": palette.sidebarBackground,
     "--text-primary": foreground,
