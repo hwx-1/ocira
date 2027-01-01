@@ -5,17 +5,19 @@ import { ModelIcon } from "@/components/ModelIcon";
 import { Appear, PressableScale } from "@/components/ui";
 import type { TaskModelOption } from "@/lib/types";
 import { useTheme } from "@/theme/ThemeProvider";
-import { pressScale, spacing, typeScale } from "@/theme/tokens";
+import { pressScale, radius, spacing, typeScale } from "@/theme/tokens";
 
 /** Inline disclosure works both on a page and inside NewTaskSheet, without modal stacking. */
 export function TaskModelPicker({
-  models, value, onChange, title = "任务模型", disabled = false
+  models, value, onChange, title = "任务模型", disabled = false, compact = false
 }: {
   models: TaskModelOption[];
   value: string | null;
   onChange: (modelId: string | null) => void;
   title?: string;
   disabled?: boolean;
+  /** 紧凑样式：用于输入框内，触发器收成一行小 chip，把宽度和高度让给输入区。 */
+  compact?: boolean;
 }) {
   const { theme } = useTheme();
   const [open, setOpen] = useState(false);
@@ -26,13 +28,16 @@ export function TaskModelPicker({
     setOpen(false);
   };
   return (
-    <View>
+    <View style={compact ? styles.compactWrap : undefined}>
       <PressableScale
         accessibilityLabel={`${title}：${buttonText}`}
         accessibilityState={{ expanded: open, disabled }}
         disabled={disabled}
         onPress={() => setOpen(!open)}
-        style={styles.row}
+        containerStyle={compact ? styles.compactContainer : undefined}
+        style={compact
+          ? [styles.compactRow, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]
+          : styles.row}
       >
         {selected ? (
           <ModelIcon
@@ -40,17 +45,28 @@ export function TaskModelPicker({
             actualModelName={selected.actualModelName}
             displayName={selected.displayName}
             source={selected.source}
-            size={18}
+            size={compact ? 14 : 18}
           />
         ) : (
-          <Monitor size={18} color={theme.textSecondary} strokeWidth={1.8} />
+          <Monitor size={compact ? 14 : 18} color={theme.textSecondary} strokeWidth={1.8} />
         )}
-        <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>{buttonText}</Text>
-        {open ? <ChevronUp size={16} color={theme.textSecondary} /> : <ChevronDown size={16} color={theme.textSecondary} />}
+        <Text
+          style={compact ? [styles.compactName, { color: theme.text }] : [styles.name, { color: theme.text }]}
+          numberOfLines={1}
+        >
+          {buttonText}
+        </Text>
+        {open
+          ? <ChevronUp size={compact ? 13 : 16} color={theme.textSecondary} />
+          : <ChevronDown size={compact ? 13 : 16} color={theme.textSecondary} />}
       </PressableScale>
       {open ? (
         <Appear offset={4}>
-          <ScrollView style={[styles.list, { backgroundColor: theme.bgSubtle }]} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+          <ScrollView
+            style={[styles.list, { backgroundColor: theme.bgSubtle }, compact && styles.compactList]}
+            nestedScrollEnabled
+            keyboardShouldPersistTaps="handled"
+          >
             {[null, ...models].map((model) => {
               const id = model?.id ?? null;
               const label = model?.displayName || model?.id || "跟随桌面端默认";
@@ -96,6 +112,21 @@ export function TaskModelPicker({
 
 const styles = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center", gap: spacing.m, minHeight: 48, paddingVertical: spacing.s },
+  compactWrap: { alignSelf: "flex-start", maxWidth: "100%" },
+  compactContainer: { maxWidth: "100%" },
+  compactRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 32,
+    maxWidth: "100%",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  compactName: { ...typeScale.footnote, fontWeight: "500", flexShrink: 1 },
+  compactList: { maxHeight: 196, marginTop: spacing.s, minWidth: 200, maxWidth: 280 },
   list: { maxHeight: 228, borderRadius: 16, padding: 4 },
   option: { paddingHorizontal: 8, borderRadius: 12 },
   name: { ...typeScale.callout, fontWeight: "500", flex: 1 },
