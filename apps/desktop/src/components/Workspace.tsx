@@ -153,6 +153,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   /** 设置页「项目外任务目录」：未选项目时任务落到这里（留空则由引擎分配独立任务目录） */
   const [defaultWorkspace, setDefaultWorkspace] = useState(() => String(loadPrefs().defaultWorkspace ?? ""));
   const effectiveWorkspace = String(workspace ?? "").trim() || String(defaultWorkspace ?? "").trim();
+  const groupViewScope = JSON.stringify([session?.user.id ?? session?.user.email, effectiveWorkspace]);
   const extraRoots = folders.primary === effectiveWorkspace ? folders.extra : NO_EXTRA_ROOTS;
   const [isolation, setIsolation] = useState<"local" | "worktree">(() => {
     const stored = localStorage.getItem(ISOLATION_STORAGE_KEY);
@@ -1488,8 +1489,8 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         <DeferredWorkspaceView>
           <GroupModelNames models={ws.taskModels}>
             <GroupChatView
-              key={session?.user.id}
-              accountKey={session?.user.id ?? session?.user.email}
+              key={groupViewScope}
+              accountKey={groupViewScope}
               initialGroupId={returnGroupId}
               request={groupRequest}
               onRequestHandled={() => setGroupRequest(undefined)}
