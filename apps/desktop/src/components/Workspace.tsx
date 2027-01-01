@@ -1080,6 +1080,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             onOpenTask={handleSelect}
             disabled={ws.connState !== "open"}
             dockOpen={dockSplit}
+            accountScope={session?.user.id ?? null}
             toolbar={<DockToolsButton />}
             onProjectPathChange={setGroupProjectPath}
             permissions={{

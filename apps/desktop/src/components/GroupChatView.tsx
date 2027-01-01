@@ -47,6 +47,8 @@ import {
 } from "../lib/group-dispatch";
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
+import { buildGroupMessageFlow, formatGroupTimeDivider } from "../lib/group-message-flow";
+import { loadGroupSelection, resolveInitialGroupId, saveGroupSelection, scopedStorageKey } from "../lib/group-selection-memory";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useScrollAnchor } from "../lib/scroll-anchor";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
@@ -145,18 +147,18 @@ const GROUP_USER_BUBBLE_MAX = "max-w-[85%]";
 /** 气泡本体不设百分比宽度：百分比相对收窄后的外层才生效（见下方 wrapper） */
 const GROUP_USER_BUBBLE = "max-w-full";
 
-function loadGroupListCollapsed(): boolean | null {
+function loadGroupListCollapsed(accountScope?: string | null): boolean | null {
   try {
-    const raw = localStorage.getItem(GROUP_LIST_COLLAPSED_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(GROUP_LIST_COLLAPSED_KEY, accountScope));
     return raw === null ? null : raw === "1";
   } catch {
     return null;
   }
 }
 
-function saveGroupListCollapsed(collapsed: boolean) {
+function saveGroupListCollapsed(collapsed: boolean, accountScope?: string | null) {
   try {
-    localStorage.setItem(GROUP_LIST_COLLAPSED_KEY, collapsed ? "1" : "0");
+    localStorage.setItem(scopedStorageKey(GROUP_LIST_COLLAPSED_KEY, accountScope), collapsed ? "1" : "0");
   } catch {
     /* noop */
   }
@@ -176,6 +178,8 @@ interface GroupChatViewProps {
   disabled: boolean;
   /** 右侧工具/变更面板展开时收窄，与对话、任务详情保持同一栏宽 */
   dockOpen?: boolean;
+  /** 当前云账号标识：群聊选中记忆按账号隔离（缺省 = 本机默认档） */
+  accountScope?: string | null;
   toolbar?: React.ReactNode;
   onProjectPathChange?: (path: string | null) => void;
   permissions?: {
@@ -205,6 +209,18 @@ function GroupFaces({ memberIds, botOf }: { memberIds: string[]; botOf: Map<stri
         <BotAvatar key={idx} avatar={avatar} size="sm" className="rounded-full ring-1 ring-surface" />
       ))}
     </span>
+  );
+}
+
+/** 弱化时间分隔：超过 5 分钟的消息间隔插入一条 */
+function GroupTimeDivider({ at }: { at: number }) {
+  const label = formatGroupTimeDivider(at);
+  return (
+    <div className="my-0.5 flex w-full items-center gap-2" role="separator" aria-label={`时间分隔 ${label}`}>
+      <span className="h-px flex-1 bg-line/50" aria-hidden />
+      <span className="shrink-0 text-[11px] text-fg-faint">{label}</span>
+      <span className="h-px flex-1 bg-line/50" aria-hidden />
+    </div>
   );
 }
 
@@ -283,7 +299,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, accountScope, toolbar, onProjectPathChange, permissions }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -293,7 +309,19 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       setSendError(err instanceof Error ? err.message : String(err));
     });
   };
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [selectedGroupId, setActiveId] = useState<string | null>(null);
+  // 上次打开的群聊记忆：命中则直接选中它，群已删除/工作区已变则回退到列表第一项。
+  // 用派生值而不是副作用写入，避免「先渲染第一项再跳回上次群聊」的闪烁。
+  const rememberedSelection = useMemo(() => loadGroupSelection(accountScope), [accountScope]);
+  const activeId = useMemo(() => {
+    if (selectedGroupId && collab.groups.some((g) => g.id === selectedGroupId)) return selectedGroupId;
+    if (collab.groups.length === 0) return null;
+    return resolveInitialGroupId(collab.groups, rememberedSelection) ?? collab.groups[0].id;
+  }, [selectedGroupId, collab.groups, rememberedSelection]);
+  useEffect(() => {
+    const group = collab.groups.find((g) => g.id === activeId);
+    if (group) saveGroupSelection({ accountId: accountScope, groupId: group.id, workspace: group.projectPath });
+  }, [activeId, collab.groups, accountScope]);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [groupView, setGroupView] = useState<"messages" | "visual" | "board">("messages");
   // 统一输入区：默认讨论，讨论结论由 daemon 自动派活；「立即开工」开关可跳过讨论直接并行派活。
@@ -317,10 +345,16 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [renameDraft, setRenameDraft] = useState("");
   const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
   const [listCollapsed, setListCollapsed] = useState<boolean>(() => {
-    const saved = loadGroupListCollapsed();
+    const saved = loadGroupListCollapsed(accountScope);
     if (typeof window !== "undefined" && window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) return true;
     return saved ?? false;
   });
+  // 切换账号后重新读取该账号自己的展开/收起态（未记录时回到默认展开）
+  useEffect(() => {
+    const saved = loadGroupListCollapsed(accountScope);
+    if (typeof window !== "undefined" && window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) return;
+    setListCollapsed(saved ?? false);
+  }, [accountScope]);
 
   const groupDraftKey = activeId ? `group:${activeId}` : "group:none";
   const shownGroupRef = useRef(activeId);
@@ -489,10 +523,6 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   }, [skillTrigger?.query]);
 
   useEffect(() => {
-    if (!activeId && collab.groups.length > 0) setActiveId(collab.groups[0].id);
-  }, [collab.groups, activeId]);
-
-  useEffect(() => {
     setHandoff(undefined);
     setReplyTo(null);
     setRenaming(false);
@@ -583,7 +613,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const toggleGroupList = () => {
     setListCollapsed((prev) => {
       const next = !prev;
-      saveGroupListCollapsed(next);
+      saveGroupListCollapsed(next, accountScope);
       return next;
     });
   };
@@ -769,7 +799,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     [messages, showProgress, batchedTaskIds, discussion]
   );
 
-  const renderMessage = (m: GroupMessageView) => {
+  /** 时间分隔 + 连续同发送者合并（头像/名称只首条展示） */
+  const flow = useMemo(() => buildGroupMessageFlow(visibleMessages), [visibleMessages]);
+
+  const renderMessage = (m: GroupMessageView, groupStart = true) => {
     const bot = m.botId ? botOf.get(m.botId) : undefined;
     const authorName = m.sender === "user" ? "我" : bot?.name ?? "系统";
     const metaReply = m.meta?.replyTo as { id?: number; author?: string; snippet?: string } | undefined;
@@ -838,9 +871,80 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const thinkingText = typeof m.meta?.thinking === "string" ? m.meta.thinking : "";
       const thinkingDurationMs = typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined;
       const openThisBot = () => bot && inspectBot(bot.id, { messageId: m.id });
+      const actions = (
+        <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          {bot && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+              onClick={openThisBot}
+            >
+              <Terminal size={11} /> 过程
+            </button>
+          )}
+          <button
+            type="button"
+            className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+            onClick={() => setReplyTo({ id: m.id, author: bot?.name ?? "机器人", snippet: m.content.slice(0, 120) })}
+          >
+            <Reply size={11} /> 回复
+          </button>
+          {bot && m.meta?.mode === "chat" && m.content.trim() && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent/10"
+              title="无需切模式或 @，直接按此方案派活开工"
+              onClick={() => void dispatchFromReply({
+                botId: bot.id,
+                botName: bot.name,
+                messageId: m.id,
+                content: m.content
+              })}
+            >
+              <Zap size={11} /> 派活
+            </button>
+          )}
+          {bot && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+              onClick={() => appendMention(bot.name)}
+            >
+              <AtSign size={11} /> 追问
+            </button>
+          )}
+        </div>
+      );
       // 群聊发言里「已生成素材」清单同样渲染成可打开 / 可预览的卡片（素材落在群项目目录）
       const summary = cleanGroupSummary(m.content) || m.content;
       const { body: bodyText, assets: assetViews } = parseGeneratedAssets(summary);
+      const body = (
+        <>
+          {(thinkingText || thinkingDurationMs !== undefined) && (
+            <ReplyProgressRow streaming={false} hasReply reasoning durationMs={thinkingDurationMs} />
+          )}
+          <div className="pt-0.5">
+            <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
+            {assetViews.length > 0 && (
+              <div className="mt-2">
+                <GeneratedAssetCards assets={assetViews} projectPath={active?.projectPath} />
+              </div>
+            )}
+          </div>
+        </>
+      );
+      // 同一 Bot 5 分钟内的连续发言：不重复头像与名称，正文对齐到同一列
+      if (!groupStart) {
+        return (
+          <div className="group flex w-full items-start gap-2.5" key={m.id}>
+            <span className="mt-0.5 w-8 shrink-0" aria-hidden />
+            <div className="relative min-w-0 flex-1">
+              <div className="absolute -top-0.5 right-0">{actions}</div>
+              {body}
+            </div>
+          </div>
+        );
+      }
       return (
         <div className="group flex w-full items-start gap-2.5" key={m.id}>
           <button
@@ -867,60 +971,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 </span>
               )}
               <span className="text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
-              <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                {bot && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                    onClick={openThisBot}
-                  >
-                    <Terminal size={11} /> 过程
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                  onClick={() => setReplyTo({ id: m.id, author: bot?.name ?? "机器人", snippet: m.content.slice(0, 120) })}
-                >
-                  <Reply size={11} /> 回复
-                </button>
-                {bot && m.meta?.mode === "chat" && m.content.trim() && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent/10"
-                    title="无需切模式或 @，直接按此方案派活开工"
-                    onClick={() => void dispatchFromReply({
-                      botId: bot.id,
-                      botName: bot.name,
-                      messageId: m.id,
-                      content: m.content
-                    })}
-                  >
-                    <Zap size={11} /> 派活
-                  </button>
-                )}
-                {bot && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-                    onClick={() => appendMention(bot.name)}
-                  >
-                    <AtSign size={11} /> 追问
-                  </button>
-                )}
-              </div>
+              {actions}
             </div>
-            {(thinkingText || thinkingDurationMs !== undefined) && (
-              <ReplyProgressRow streaming={false} hasReply reasoning durationMs={thinkingDurationMs} />
-            )}
-            <div className="pt-0.5">
-              <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
-              {assetViews.length > 0 && (
-                <div className="mt-2">
-                  <GeneratedAssetCards assets={assetViews} projectPath={active?.projectPath} />
-                </div>
-              )}
-            </div>
+            {body}
           </div>
         </div>
       );
@@ -1479,7 +1532,12 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       </p>
                     </div>
                   )}
-                  {visibleMessages.map(renderMessage)}
+                  {flow.map(({ message, showTime, groupStart }) => (
+                    <div key={message.id} className={`flex w-full flex-col ${groupStart ? "" : "-mt-2"}`}>
+                      {showTime && <GroupTimeDivider at={message.createdAt} />}
+                      {renderMessage(message, groupStart)}
+                    </div>
+                  ))}
                   {streamingList
                     .filter((item) => !discussion.hiddenStreamIds.has(item.streamId))
                     .map((item) => (
