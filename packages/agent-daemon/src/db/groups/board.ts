@@ -43,6 +43,26 @@ export function createBoardRepository(
     })();
   }
 
+  /** 派活桥接：task/worker 已创建后直接落一条已认领的任务板记录（同 taskId 幂等）。 */
+  function createDispatchedBoardTask(row: {
+    id: string; groupId: string; title: string; instruction: string;
+    publisher: string; botId: string; taskId: string;
+  }): GroupBoardTaskRow {
+    return db.transaction(() => {
+      const existing = findGroupBoardTaskByTaskId(row.taskId);
+      if (existing) return existing;
+      if (!groups.listGroupMembers(row.groupId).includes(row.botId) || !bots.getBot(row.botId)?.enabled) {
+        throw new Error("指定成员不在本群或已停用");
+      }
+      const now = Date.now();
+      db.prepare(`INSERT INTO group_board_tasks
+        (id, group_id, title, instruction, publisher, status, claimed_by_bot_id, task_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?)`)
+        .run(row.id, row.groupId, row.title, row.instruction, row.publisher, row.botId, row.taskId, now, now);
+      return getGroupBoardTask(row.id)!;
+    })();
+  }
+
   /** Publish a model's proposed output without treating it as a worker receipt.
    * Worktree commit, cancellation, approval or validation can still fail. */
   function submitGroupBoardOutput(id: string, taskId: string, output: string, error: string | null = null) {
@@ -190,6 +210,7 @@ export function createBoardRepository(
       .prepare(
         `UPDATE group_board_tasks SET status = ?, output = ?, error = ?, updated_at = ?, completed_at = ?
          WHERE id = ? AND (status IN ('claimed', 'submitted', 'running')
+           OR (plan_source IS NULL AND status IN ('pending_approval','revising','approved') AND task_id IS NOT NULL)
            OR (status = 'queued' AND (? <> 'completed' OR task_id IS NOT NULL))
            OR (status IN ('open','waiting_dependency','pending_approval','revising','approved') AND ? = 'cancelled'))`
       )
@@ -207,7 +228,7 @@ export function createBoardRepository(
   }
 
   return {
-    createGroupBoardTask, submitGroupBoardOutput, resetGroupBoardSubmission,
+    createGroupBoardTask, createDispatchedBoardTask, submitGroupBoardOutput, resetGroupBoardSubmission,
     resolveGroupBoardDependencies, getGroupBoardTask, listGroupBoardTasks, findGroupBoardTaskByTaskId,
     claimGroupBoardTask, claimNextGroupBoardTask, appendGroupBoardTaskProgress,
     setGroupBoardTaskPendingApproval, reviewGroupBoardTask, finishGroupBoardTask, deleteGroupBoardTask

@@ -117,20 +117,7 @@ async function reportedTask(key: string, report: "completed" | "failed" | "none"
   db.createGroupBoardTask({ id: childId, groupId, title: "Check", instruction: "Check delivery", prerequisiteId: boardTaskId });
 
   // Keep the actual tool, task settlement, broadcast and group projection. No server or dispatcher.
-  const updates: string[] = [];
-  const hub = createTestRuntime();
-  hub.terminal.keepAwake.release = vi.fn();
-  hub.autoDispatch.scheduleBoardAutoDispatch = vi.fn();
-  hub.workers.relayWorkerEvent = vi.fn();
-  Object.assign(hub.events, {
-    scheduleRowsChanged: vi.fn(),
-    emit(event: { type: string; task?: { status: string } }) {
-      if (event.type === "group.board.updated" && event.task) updates.push(event.task.status);
-    }
-  });
-  Object.assign(hub.tasks.state, { activeTasks: new Map([[taskId, { started: true, preparationStarted: false }]]) });
-  hub.tasks.state.activeTasks.get(taskId)!.input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
-      sections: [{ nodeId: "node", questions: [{question: "选择哪一个目录？"}] }] };
+  const { hub, updates } = hubFor(taskId);
   const tools = createGroupBoardTools({
     taskId, groupId, botId, botName: "Reporter",
     appendMessage: row => hub.board.appendGroupBoardMessage({ groupId, ...row }),
@@ -225,3 +212,81 @@ it("replays a newer discussion independently of a failed worktree and preserves 
   expect(JSON.stringify(read("group.messages"))).not.toContain("private-fixture");
   expect(db.getGroupMessages(groupId, 50, undefined, topicThread).at(-1)?.content).toBe(error);
 });
+
+it("settles a dispatched board row: 派活落板的条目在 worker 终态回写 completed 并广播", async () => {
+  const item = await dispatchedTask("auto");
+  expect(item.dispatched).toMatchObject({ status: "claimed", taskId: item.taskId, claimedByBotId: botId });
+  expect(item.updates).not.toContain("completed");
+  item.finish("completed");
+  expect(item.board()).toMatchObject({ status: "completed" });
+  expect(item.updates.filter((status) => status === "completed")).toHaveLength(1);
+});
+
+it("marks a dispatched board row failed with the worker error", async () => {
+  const item = await dispatchedTask("auto_fail");
+  item.finish("failed");
+  expect(item.board()).toMatchObject({ status: "failed" });
+  expect(item.updates).toContain("failed");
+  expect(item.updates).not.toContain("completed");
+});
+
+it("settles a dispatched board row paused by a decision gate", async () => {
+  const item = await dispatchedTask("gate_paused", "none");
+  expect(db.setGroupBoardTaskPendingApproval(item.dispatched.id, "等待决策门拍板：选哪个目录")?.status)
+    .toBe("pending_approval");
+  expect(db.reviewGroupBoardTask(item.dispatched.id, "approved", "选项 A")?.status).toBe("approved");
+  item.hub.tasks.state.activeTasks.get(item.taskId)!.transcript = { content: output, publish: true };
+  item.finish("completed");
+  expect(item.board()).toMatchObject({ status: "completed" });
+  expect(item.updates).toContain("completed");
+});
+
+function hubFor(taskId: string) {
+  const updates: string[] = [];
+  const hub = createTestRuntime();
+  hub.terminal.keepAwake.release = vi.fn();
+  hub.autoDispatch.scheduleBoardAutoDispatch = vi.fn();
+  hub.workers.relayWorkerEvent = vi.fn();
+  Object.assign(hub.events, {
+    scheduleRowsChanged: vi.fn(),
+    emit(event: { type: string; task?: { status: string } }) {
+      if (event.type === "group.board.updated" && event.task) updates.push(event.task.status);
+    }
+  });
+  Object.assign(hub.tasks.state, { activeTasks: new Map([[taskId, { started: true, preparationStarted: false }]]) });
+  hub.tasks.state.activeTasks.get(taskId)!.input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
+      sections: [{ nodeId: "node", questions: [{question: "选择哪一个目录？"}] }] };
+  return { hub, updates };
+}
+
+/** 派活已创建 task+worker，再由 publishBoardTaskForDispatch 落一条 claimed 任务板记录。 */
+async function dispatchedTask(key: string, report: "completed" | "failed" | "none" = "completed") {
+  const groupId = "group_" + key, taskId = "task_" + key;
+  db.createGroup({ id: groupId, name: "Group", projectPath: home, isolation: "local" });
+  db.addGroupMember(groupId, botId);
+  db.createTask({ id: taskId, prompt: "执行自动派发任务", workspacePath: home, isolation: "local", status: "running", groupId, botId });
+  const { publishBoardTaskForDispatch } = await import("../system/group-board.js");
+  const published = publishBoardTaskForDispatch({
+    groupId, botId, botName: "Reporter", taskId, publisher: botId,
+    title: "自动派发任务", instruction: "执行自动派发任务"
+  });
+  expect(published?.created).toBe(true);
+  const initial = published!.task;
+  const { hub, updates } = hubFor(taskId);
+  const tools = createGroupBoardTools({
+    taskId, groupId, botId, botName: "Reporter",
+    appendMessage: row => hub.board.appendGroupBoardMessage({ groupId, ...row }),
+    boardUpdated: task => hub.board.emitBoardUpdated(task)
+  });
+  const call = (name: string, args: Record<string, unknown>) =>
+    tools[name].execute!(args, { toolCallId: "call_" + name, messages: [] });
+  if (report !== "none") await call("group.completeTask", { output, status: report,
+    ...(report === "failed" && { error: "检查不通过" }) });
+  return {
+    finish: (status: "completed" | "failed" | "cancelled" | "waiting_input") => hub.tasks.lifecycle.finishTask(taskId, status),
+    board: () => db.getGroupBoardTask(published!.task.id),
+    dispatched: initial,
+    messages: () => db.getGroupMessages(groupId),
+    updates, taskId, hub
+  };
+}

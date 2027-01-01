@@ -1488,6 +1488,8 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
         <DeferredWorkspaceView>
           <GroupModelNames models={ws.taskModels}>
             <GroupChatView
+              key={session?.user.id}
+              accountKey={session?.user.id ?? session?.user.email}
               initialGroupId={returnGroupId}
               request={groupRequest}
               onRequestHandled={() => setGroupRequest(undefined)}

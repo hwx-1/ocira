@@ -102,6 +102,29 @@ describe("群任务板", () => {
     expect(html).not.toContain(">running<");
   });
 
+  it("已有任务时仍保留手动新建入口，终态后待认领角标递减且任务留在板上", () => {
+    const open = render([task("open", { id: "a" }), task("open", { id: "b" })]);
+    expect(open).toContain('aria-label="新建任务"');
+    expect(open).toContain('title="新建任务"');
+    expect(open).toContain('title="让 Bot 认领并开工（2 条待认领）"');
+    const settled = render([task("open", { id: "a" }), task("failed", { id: "b", error: "执行中断" })]);
+    expect(settled).toContain('title="让 Bot 认领并开工（1 条待认领）"');
+    expect(settled).toContain("执行中断");
+    expect(settled).toContain("已完成 0 项，共 2 项");
+  });
+
+  it("任务标题与执行指令按纯文本渲染，不解析为 HTML", () => {
+    const html = render([task("open", {
+      title: '<img src=x onerror="alert(1)">',
+      instruction: "<script>alert(1)</script>\n复核 <b>加粗</b>"
+    })]);
+    expect(html).not.toMatch(/<img src=x/);
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<b>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=");
+  });
+
   it("保留认领人、执行入口、最近五条汇报、结果与错误", () => {
     const html = render([task("completed", {
       claimedByBotId: bot.id, taskId: "task",

@@ -1,3 +1,4 @@
+import { publishBoardTaskForDispatch } from "../../system/group-board.js";
 import type { GroupStepClaim } from "../../group-plan/state.js";
 import fs from "node:fs";
 import { defaultGroupThreadId, type GroupSendResult } from "@myagent/protocol-sdk";
@@ -15,7 +16,7 @@ import { buildGroupTaskPrompt, buildGroupCliPrompt } from "../context/bot-task-c
 import type { DaemonRuntime } from "./daemon-runtime.js";
 
 export class GroupDispatch {
-  constructor(private readonly services: Pick<DaemonRuntime, "events" | "instructions" | "tasks">) {}
+  constructor(private readonly services: Pick<DaemonRuntime, "events" | "instructions" | "tasks" | "board">) {}
 
   /** 群聊派发连续失败熔断器（对标 Orca 3-failure Dispatch circuit breaker） */
   private dispatchBreaker = new WorkerCircuitBreaker();
@@ -65,6 +66,19 @@ export class GroupDispatch {
           ? directedWork(params.userRequest ?? content, bot, params.addressedTo ?? targets) : undefined;
         const instruction = work && !params.userRequest ? work.instruction : content;
         const { effectivePrompt, skillPrompt } = buildGroupTaskPrompt({ ...params, content: instruction });
+        // Board workers claim existing rows. Plans and handoffs manage their own associations.
+        const publishDispatch = (taskId: string) => {
+          if (mode !== "task" || params.groupStep || params.request || !taskId) return;
+          try {
+            const published = publishBoardTaskForDispatch({
+              groupId, taskId, botId: bot.id, botName: bot.name, publisher: params.auto ? bot.id : "user",
+              title: instruction, instruction
+            });
+            if (published?.created) this.services.board.emitBoardUpdated(published.task);
+          } catch {
+            console.warn(`[Daemon] 派活成功，任务板记录写入失败：${taskId}`);
+          }
+        };
         const runner = bot.agent_runner ?? "builtin";
         const group = daemonDb.getGroup(groupId);
         if (group?.project_path !== projectPath || !daemonDb.getBot(bot.id)?.enabled ||
@@ -82,6 +96,7 @@ export class GroupDispatch {
             isolation: group.isolation,
             keepOpen: true
           });
+          publishDispatch(cliDispatched.taskId);
           this.dispatchBreaker.recordSuccess(breakerKey);
           dispatches.push({
             botId: bot.id,
@@ -129,6 +144,7 @@ export class GroupDispatch {
           requirePlanApproval: false
         });
         this.dispatchBreaker.recordSuccess(breakerKey);
+        publishDispatch(dispatched.taskId);
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
       } catch (err) {
         // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群，并计入 3 次失败熔断器

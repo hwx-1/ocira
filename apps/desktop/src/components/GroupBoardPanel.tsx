@@ -6,6 +6,7 @@ import { formatKeys } from "../lib/shortcuts";
 import { relativeTime, type BotInfo, type GroupBoardTaskView } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
 import { groupBoardColumns } from "../lib/group-presentation";
+import { countOpenBoardTasks } from "../lib/group-board-state";
 
 import { boardClosed, boardDependencies, boardOwner, reportedPercent, reportPhase, workIndex, workTone, type WorkSignals } from "../lib/group-work";
 import { GroupWorkStatus } from "./group/GroupWorkStatus";
@@ -78,7 +79,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   const stale = confirm && (!target || target.taskId !== confirm.taskId || target.status !== confirm.status ||
     target.title !== confirm.title || (boardClosed(target) && blockedDeletion.has(target.id)));
   const empty = tasks.length === 0;
-  const openCount = tasks.filter((task) => task.status === "open").length;
+  const openCount = countOpenBoardTasks(tasks);
   const completed = tasks.filter((task) => task.status === "completed").length;
   const columns = groupBoardColumns(tasks);
   // Execution approval can pause a running board item without changing its persisted status.

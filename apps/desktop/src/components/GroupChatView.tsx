@@ -1,3 +1,4 @@
+import { loadGroupListCollapsed, saveGroupListCollapsed, loadLastGroupId, saveLastGroupId, resolveInitialGroupId } from "../lib/group-view-prefs";
 import { useConfirmAction } from "./ConfirmAction";
 import { useGroupModelName } from "./group/GroupModelNames";
 import "../styles/group-chat.css";
@@ -182,26 +183,8 @@ const SECONDARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50";
 
 /** 群聊列表折叠状态：手动选择持久化；窗口变窄时自动收起，保证右侧分屏有足够宽度 */
-const GROUP_LIST_COLLAPSED_KEY = "myagent.desktop.groupListCollapsed";
 const GROUP_LIST_AUTO_COLLAPSE_PX = 1120;
 const GROUP_LAYOUT_KEY = "myagent.desktop.groupLayout";
-
-function loadGroupListCollapsed(): boolean | null {
-  try {
-    const raw = localStorage.getItem(GROUP_LIST_COLLAPSED_KEY);
-    return raw === null ? null : raw === "1";
-  } catch {
-    return null;
-  }
-}
-
-function saveGroupListCollapsed(collapsed: boolean) {
-  try {
-    localStorage.setItem(GROUP_LIST_COLLAPSED_KEY, collapsed ? "1" : "0");
-  } catch {
-    /* noop */
-  }
-}
 
 interface GroupChatViewProps {
   collab: CollabApi;
@@ -216,6 +199,7 @@ interface GroupChatViewProps {
   approvals: ApprovalItem[];
   approvalBusy: Record<string, "approve" | "reject">;
   onResolve: (approvalId: string, approved: boolean) => void;
+  accountKey?: string | null;
   initialGroupId?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenGitCenter?: () => void;
@@ -314,7 +298,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, onAddProject, approvals, approvalBusy, onResolve, onOpenTask, onOpenGitCenter, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, onFileReviewScope, permissions: permissionsFor }: GroupChatViewProps) {
+export function GroupChatView({ collab, accountKey, initialGroupId, request, onRequestHandled, skills = [], onRefreshSkills, creation, setCreation, projects, onAddProject, approvals, approvalBusy, onResolve, onOpenTask, onOpenGitCenter, disabled, dockOpen, toolbar, onGroupNameChange, onProjectPathChange, onFileReviewScope, permissions: permissionsFor }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -363,7 +347,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const [renameDraft, setRenameDraft] = useState("");
   const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
   const [listCollapsedPreference, setListCollapsed] = useState<boolean>(() => {
-    const saved = loadGroupListCollapsed();
+    const saved = loadGroupListCollapsed(accountKey);
     if (typeof window !== "undefined" && window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) return true;
     return saved ?? false;
   });
@@ -374,7 +358,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   const groupWidth = useElementWidth(groupRoot);
   const dockOverlay = !!dockOpen && groupWidth <= 700;
   const [overlayListOpen, setOverlayListOpen] = useState(false);
-  const [workListPreference, setWorkListPreference] = useState<boolean | null>(loadGroupListCollapsed);
+  const [workListPreference, setWorkListPreference] = useState<boolean | null>(() => loadGroupListCollapsed(accountKey));
   const readingWork = mode === "chat" && groupView !== "messages";
   const listCollapsed = dockOverlay ? !overlayListOpen :
     listCollapsedPreference || (readingWork && workListPreference == null);
@@ -787,7 +771,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const query = window.matchMedia(`(max-width: ${GROUP_LIST_AUTO_COLLAPSE_PX - 1}px)`);
-    const onChange = (event: MediaQueryListEvent) => setListCollapsed(event.matches || Boolean(loadGroupListCollapsed()));
+    const onChange = (event: MediaQueryListEvent) => setListCollapsed(event.matches || Boolean(loadGroupListCollapsed(accountKey)));
     query.addEventListener("change", onChange);
     return () => query.removeEventListener("change", onChange);
   }, []);
@@ -853,8 +837,15 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
   }, [request, onRequestHandled]);
 
   useEffect(() => {
-    if (!activeId && !request && collab.groups.length > 0) setActiveId(collab.groups[0].id);
-  }, [collab.groups, activeId, request]);
+    if (request || !collab.groups.length) return;
+    const ids = collab.groups.map(group => group.id);
+    if (activeId && ids.includes(activeId)) saveLastGroupId(activeId, accountKey);
+    else setActiveId(resolveInitialGroupId(ids, loadLastGroupId(accountKey)));
+  }, [collab.groups, activeId, request, accountKey]);
+
+  useEffect(() => {
+    if (activeId && groupView === "board") void collab.refreshBoard(activeId).catch(() => undefined);
+  }, [activeId, groupView, collab.refreshBoard]);
 
   useEffect(() => {
     setHandoff(undefined);
@@ -1028,7 +1019,7 @@ export function GroupChatView({ collab, initialGroupId, request, onRequestHandle
     const next = !listCollapsed;
     setListCollapsed(next);
     setWorkListPreference(next);
-    saveGroupListCollapsed(next);
+    saveGroupListCollapsed(next, accountKey);
   };
 
   const commitRename = async () => {
