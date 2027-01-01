@@ -3,7 +3,7 @@
  * Skill 规则完整性静态审计（离线、零依赖）。
  *
  * 判据：仓库内每一条 Skill 规则都必须同时有
- *   1) 实现锚点：规则实现所在的源码文件 + 关键语句（正则）
+ *   1) 实现锚点：规则实现所在的源码文件 + 关键语句（正则 pattern，或去注释与空白后的结构匹配 structure）
  *   2) 测试锚点：断言该规则的测试文件 + 关键语句（正则）
  * 逐条输出 pass / fail 明细；存在 fail 时退出码 1，全部通过时退出码 0。
  *
@@ -34,7 +34,7 @@ const BOT_SKILLS_TEST = `${DAEMON}/system/bot-skills.test.ts`;
 const DEPLOYMENT_TEST = `${DAEMON}/testing/plugin-deployment.test.ts`;
 const CLOUD_BOTS_TEST = `${SDK}/cloud-bots.test.ts`;
 
-/** @type {Array<{id:string,title:string,impl:Array<{file:string,pattern:RegExp}>,tests:Array<{file:string,pattern:RegExp}>}>} */
+/** @type {Array<{id:string,title:string,impl:Array<{file:string,pattern?:RegExp,structure?:RegExp}>,tests:Array<{file:string,pattern:RegExp}>}>} */
 const RULES = [
   {
     id: "R01",
@@ -66,7 +66,14 @@ const RULES = [
   {
     id: "R04",
     title: "已定位 SKILL.md 的目录视为一个包，其子目录不作为独立 Skill 来源",
-    impl: [{ file: SCANNER_SKILLS, pattern: /其 references\/scripts 等内部目录不属于独立 Skill 来源/ }],
+    // 结构锚点：去掉注释与空白后按代码结构匹配 `if (skillFile) { … return; }`，
+    // 注释文案改写或换行调整不会误判；仅当分支结构本身被删改时才 FAIL。
+    impl: [
+      {
+        file: SCANNER_SKILLS,
+        structure: /if\(skillFile\)\{(?:[^{}]|\{[^{}]*\})*?return;\}/
+      }
+    ],
     tests: [{ file: SCANNER_TEST, pattern: /not\.toContain\("inner-skill"\)/ }]
   },
   {
@@ -310,9 +317,27 @@ function readText(relativePath) {
   return cache.get(relativePath);
 }
 
+/**
+ * 结构匹配前的归一化：去掉块注释、行注释与全部空白，
+ * 使判据只取决于代码结构而不受注释文案与排版影响。
+ */
+function normalizeStructure(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, "$1")
+    .replace(/\s+/g, "");
+}
+
 function checkAnchor(anchor) {
   const text = readText(anchor.file);
   if (text === null) return { ok: false, detail: `${anchor.file} 不存在` };
+  if (anchor.structure) {
+    const normalized = normalizeStructure(text);
+    if (!anchor.structure.test(normalized)) {
+      return { ok: false, detail: `${anchor.file} 未匹配结构 ${anchor.structure}（已去注释与空白）` };
+    }
+    return { ok: true, detail: `${anchor.file} ✓ 结构匹配 ${anchor.structure}（已去注释与空白）` };
+  }
   if (!anchor.pattern.test(text)) return { ok: false, detail: `${anchor.file} 未匹配 ${anchor.pattern}` };
   return { ok: true, detail: `${anchor.file} ✓ ${anchor.pattern}` };
 }
