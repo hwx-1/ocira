@@ -41,6 +41,7 @@ export class McpToolInvoker {
       } else if (this.approve) {
         const decision = await this.approve({
           ...eventBase,
+          phase: "call",
           abortSignal: context.abortSignal,
           args,
           readOnly,
@@ -51,10 +52,11 @@ export class McpToolInvoker {
         if (!isCurrent()) throw new Error("MCP 服务在审批期间已变化");
         const approved = typeof decision === "boolean" ? decision : decision.approved;
         const scope = typeof decision === "boolean" ? "once" : decision.scope ?? "once";
+        const reason = typeof decision === "boolean" ? undefined : decision.reason;
         if (!approved) {
           this.audit?.({ pluginId: tool.pluginId, action: "tool_called", decision: "denied", summary: `拒绝 ${tool.name}` });
           denied = true;
-          throw new Error(`用户拒绝 MCP 工具调用: ${tool.name}`);
+          throw new Error(reason || `用户拒绝 MCP 工具调用: ${tool.name}`);
         }
         this.grants.remember(grant, scope, version, taskId);
       } else {

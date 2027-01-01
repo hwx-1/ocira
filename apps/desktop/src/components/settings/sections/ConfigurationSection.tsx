@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, RefreshCw } from "lucide-react";
-import { effectiveApprovalPolicy, type ApprovalPolicy, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type ApprovalPolicy, type McpApprovalMode, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
 import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
 import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
-import { ApprovalOptions } from "./PermissionOptions";
+import { ApprovalOptions, McpApprovalOptions } from "./PermissionOptions";
 import { SettingsTab, SettingsTabs } from "../SettingsTabs";
 import { useSettings } from "../context";
 import { Button, Card, DangerConfirm, Loading, Note, Row, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
@@ -26,6 +26,7 @@ interface Diagnostics {
   sandboxPool?: { total: number; perTask: number; active: number; waiting: number; approving: number; peak: number };
   distributedQueue?: { enabled: boolean; running: boolean; activeLeases: unknown[] };
   approvalPolicy: string;
+  mcpApproval?: string;
   counts: { tasks: number; archivedTasks: number; memories: number; plugins: number; projects: number };
   endpoints: Array<{ endpointId: string; logicalModelId: string; providerType: string; enabled: boolean; status: string }>;
 }
@@ -116,6 +117,11 @@ export function ConfigurationSection() {
     void write.run(() => daemon.update({ approval: { policy } }));
   };
 
+  const changeMcpApproval = (mcpApproval: McpApprovalMode) => {
+    if (write.blocked || mcpApproval === approval.mcpApproval) return;
+    void write.run(() => daemon.update({ approval: { mcpApproval } }));
+  };
+
   const knownModels = catalog.snapshot
     ? visibilityRows(catalog.snapshot, hiddenIds).sort((a, b) => a.name.localeCompare(b.name, lang))
     : [];
@@ -161,6 +167,7 @@ export function ConfigurationSection() {
       <SettingsTabs label={t("configuration.title")}>
         <SettingsTab value="approval" label={t("configuration.approval")}>
           <ApprovalOptions disabled={write.blocked} onChange={changePolicy} />
+          <McpApprovalOptions disabled={write.blocked || armedNever} onChange={changeMcpApproval} />
           <div className="permission-extras">
           <Card title={isEn ? "Related settings" : "相关设置"}>
             {fullAccess && !activePermissionPreset(sandbox.mode, approval.policy) && (
@@ -306,7 +313,7 @@ export function ConfigurationSection() {
               {[
                 ["configuration.diag.version", `${diagnostics.daemonVersion} · ${diagnostics.appVersion}`],
                 ["configuration.diag.platform", `${diagnostics.platform} · Node ${diagnostics.node}`],
-                ["configuration.diag.sandbox", `${diagnostics.sandbox.mode} · ${diagnostics.approvalPolicy}${diagnostics.sandboxCapabilities ? ` · ${diagnostics.sandboxCapabilities.backend} (${diagnostics.sandboxCapabilities.detail})` : ""}`],
+                ["configuration.diag.sandbox", `${diagnostics.sandbox.mode} · ${diagnostics.approvalPolicy}${diagnostics.mcpApproval ? ` · MCP ${diagnostics.mcpApproval}` : ""}${diagnostics.sandboxCapabilities ? ` · ${diagnostics.sandboxCapabilities.backend} (${diagnostics.sandboxCapabilities.detail})` : ""}`],
                 ...(diagnostics.sandboxPool ? [["configuration.diag.instances", t("configuration.diag.instanceStats", diagnostics.sandboxPool)]] : []),
                 ["configuration.diag.home", diagnostics.homeDir],
                 ["configuration.diag.db", diagnostics.dbPath],

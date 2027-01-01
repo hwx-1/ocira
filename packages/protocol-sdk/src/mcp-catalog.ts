@@ -13,6 +13,12 @@ export type McpCatalogCategory = (typeof MCP_CATALOG_CATEGORIES)[number];
 
 export type McpCatalogAuthMode = "oauth" | "none" | "local" | "credentials";
 
+/** Sandbox or network restrictions that block MCP connections at the engine level. */
+export type McpBlocker = "read-only" | "offline";
+
+/** Effective MCP blocker reported for a Bot, including role and model limits. */
+export type BotMcpBlocker = McpBlocker | "expert" | "model";
+
 export interface McpCredentialField {
   readonly key: string;
   readonly label: string;

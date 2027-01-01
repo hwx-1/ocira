@@ -33,15 +33,17 @@ export class PluginApprovals {
       if (!registered()) return false;
       const decision = await this.tasks.approvals.requestApproval({
         taskId: request.taskId,
-        // A server's readOnlyHint is descriptive and cannot waive review.
-        riskLevel: "high", actionType: "mcp.tool", requireHuman: true, desktopOnly: true,
+        // readOnlyMcp is gated explicitly by approval.mcpApproval ("read-only" / "auto") in policy.ts.
+        riskLevel: "high", actionType: "mcp.tool", desktopOnly: true,
+        readOnlyMcp: request.readOnly, mcpOperation: "tool",
         summary: `MCP 工具请求：${request.serverName}/${request.toolName}`,
         payload: {
           filePath: `mcp://${request.serverName}/${request.toolName}`, args: request.args, pluginId: request.pluginId,
           nodeId: request.nodeId, toolCallId: request.toolCallId, round: request.round, attemptId: request.attemptId
         }
       }, request.abortSignal);
-      return decision.approved && registered();
+      if (decision.approved && registered()) return true;
+      return { approved: false, ...(decision.blockedByPolicy && decision.feedback ? { reason: decision.feedback } : {}) };
     };
     pluginRuntime.mcpToolEventHandler = (event) => {
       this.host.broadcast({ type: "plugin.tool", ...event });
@@ -78,7 +80,7 @@ export class PluginApprovals {
       const task = daemonDb.getTask(request.taskId);
       if (!task || task.status !== "running" || task.archivedAt || task.untrustedEvent) return false;
       const decision = await this.tasks.approvals.requestApproval({
-        taskId: task.id, riskLevel: "high", actionType: "mcp.tool", requireHuman: true,
+        taskId: task.id, riskLevel: "high", actionType: "mcp.tool", mcpOperation: "grant",
         summary: `插件能力请求：${request.pluginId}/${request.permission}`,
         payload: { pluginId: request.pluginId, permission: request.permission, args: request.params }
       }, request.signal);

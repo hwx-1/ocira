@@ -14,10 +14,16 @@ export const approvalLabelKey: Record<ApprovalPolicy, string> = {
   never: "configuration.policy.never"
 };
 
+/** File access, local commands and allowed apps skip per-action prompts under
+ * full-access with either local-auto or explicit never-ask (mirrors daemon policy). */
+export function isFullAccessAutoApproval(mode: SandboxMode, policy: ApprovalPolicy): boolean {
+  return mode === "full-access" && (policy === "local-auto" || policy === "never");
+}
+
 /** Use the effective policy reported by the engine. Older engines that still
  * report by-risk need an explicit preset write before they stop prompting. */
 export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy): SandboxMode | "" {
-  if (mode === "full-access") return policy === "local-auto" || policy === "never" ? mode : "";
+  if (mode === "full-access") return policy === "local-auto" ? mode : "";
   if (mode === "workspace-write") return policy === "workspace-auto" ? mode : "";
   return policy === "local-auto" || policy === "workspace-auto" ? "" : mode;
 }

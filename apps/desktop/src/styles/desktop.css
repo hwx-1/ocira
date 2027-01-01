@@ -94,6 +94,12 @@
   .oc-bot-list > div:first-child > div.absolute { flex-direction: column; }
 }
 
+/* 整页固定后，页面内滚动容器不再把滚动链传给文档（也不产生弹性回弹）。
+   .oc-home 内容居中，用 both-edges 的 gutter 保证滚动条出现/消失时不会横向挤动。 */
+.oc-home, .oc-task, .oc-thread-scroll, .oc-login-scroll {
+  overscroll-behavior: contain;
+}
+.oc-home { scrollbar-gutter: stable both-edges; }
 .oc-home > div { padding-bottom: 24px; }
 @media (min-height: 691px) {
   .oc-home > div { padding-bottom: min(16vh, 152px); }
@@ -441,62 +447,17 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
   .oc-desktop *, .oc-login *, .oc-dialog-backdrop * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 
-.oc-handoff {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
-  margin-block: 6px clamp(0px, 6vh - 40px, 16px);
-  color: var(--text-secondary); font-size: 13px; text-align: left; min-width: 0;
-}
-.oc-handoff strong { max-width: 46%; color: var(--text-primary); font-size: 14px; }
-.oc-handoff:hover strong { text-decoration: underline; }
-.oc-handoff time { font-variant-numeric: tabular-nums; }
-.oc-handoff span:last-child {
-  flex-basis: 100%; font-size: 14px; line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere;
-}
 .oc-running-operation {
   display: flex; gap: 12px; align-items: flex-start;
   padding-block: clamp(6px, 7vh - 20px, 42px) 8px; font-size: 14px; text-align: left;
 }
 .oc-running-operation > svg { margin-top: 2px; flex: none; color: var(--oc-running); }
-.oc-running-operation > button { align-self: flex-end; min-width: 88px; min-height: 36px; border-radius: 10px; }
 .oc-running-operation code {
   display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   margin-block: 9px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text;
 }
-.oc-execution { padding: 10px 0; min-width: 0; }
 @container stage (min-width: 920px) {
-  .oc-execution, .oc-running-operation { padding-inline-end: 22px; }
-}
-.oc-execution header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 14px; }
-.oc-execution header > button { font-size: 13px; gap: 7px; }
-.oc-execution > div { max-height: 310px; overflow-y: auto; }
-.oc-interval {
-  --bar: #80abf6;
-  display: grid; grid-template-columns: minmax(0, .57fr) 1fr 98px;
-  gap: 16px; border-radius: 8px;
-  align-items: center; text-align: left; width: 100%; min-height: 62px; padding: 7px 0;
-}
-.oc-interval:hover { background: var(--bg-subtle); }
-.oc-interval:nth-child(even) { --bar: #af97ea; }
-.oc-interval svg { flex: none; }
-.oc-track {
-  background: repeating-linear-gradient(90deg, var(--border) 0 1px, transparent 1px 25%);
-  border-inline-end: 1px solid var(--border); padding-block: 10px; overflow: hidden;
-}
-.oc-track i {
-  display: block; min-width: 2px; height: 18px; border-radius: 5px;
-  background: color-mix(in srgb, var(--bar) 17%, transparent); padding: 3px;
-}
-.oc-track i::before {
-  content: ""; display: block; height: 100%;
-  background: var(--bar);
-  mask: repeating-linear-gradient(to right, black 0 2px, transparent 2px 5px) center / 100% 6px no-repeat,
-    repeating-linear-gradient(to right, black 0 2px, transparent 2px 20px),
-    repeating-linear-gradient(to right, transparent 0 5px, black 5px 7px, transparent 7px 20px) center / 100% 10px no-repeat,
-    repeating-linear-gradient(to right, transparent 0 10px, black 10px 12px, transparent 12px 20px) center / 100% 8px no-repeat;
-}
-@container thread (width < 530px) {
-  .oc-interval { grid-template-columns: minmax(0,1fr) auto; gap: 6px; }
-  .oc-track { grid-area: 2 / 1 / auto / -1; padding: 0; }
+  .oc-running-operation { padding-inline-end: 22px; }
 }
 
 /* A single right-hand column holds both group navigation and activity. */

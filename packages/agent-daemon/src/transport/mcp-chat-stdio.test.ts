@@ -16,7 +16,7 @@ type Wire = {
 };
 
 // Only the model is scripted. Exercise desktop RPC, the real SDK multi-step
-// stream, role loading, two approvals and an actual MCP child process.
+// stream, role loading, tool-call approval and an actual MCP child process.
 test("desktop chats and tasks discover dedicated stdio and trusted project HTTP tools", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-mcp-e2e-"));
   const project = path.join(home, "project");
@@ -132,7 +132,7 @@ test("desktop chats and tasks discover dedicated stdio and trusted project HTTP 
         await read();
       }
       const approvals = events.filter(e => e.type === "mcp.review" || e.type === "approval.required");
-      expect(approvals, method + JSON.stringify(events.slice(-2))).toHaveLength(2);
+      expect(approvals, method + JSON.stringify(events.slice(-2))).toHaveLength(1);
       expect(requests[0].messages[0].content).toContain("使用设计系统 MCP 完成设计稿");
       expect(requests[0].tools?.find(t => t.function.name === "bot_mcp_connect")?.function.description).toContain(serverId);
       expect(JSON.stringify(requests[0].tools)).not.toContain(fixture);
@@ -174,8 +174,12 @@ test("desktop chats and tasks discover dedicated stdio and trusted project HTTP 
     grant = false;
     await expect(rpc("bot.mcp.inspect", { botId, id: serverId })).rejects.toThrow(/未获准/);
     await rpc("settings.update", { patch: { approval: { policy: "never" } } });
-    expect(await rpc("bot.mcp.list", { botId })).toMatchObject({ blocker: "never" });
-    await expect(rpc("bot.mcp.inspect", { botId, id: serverId })).rejects.toThrow(/审批/);
+    const neverList = await rpc("bot.mcp.list", { botId }) as { blocker?: string };
+    expect(neverList.blocker).toBeUndefined();
+    await expect(rpc("bot.mcp.inspect", { botId, id: serverId })).rejects.toThrow(/未获准/);
+    await rpc("settings.update", { patch: { sandbox: { mode: "read-only" } } });
+    expect(await rpc("bot.mcp.list", { botId })).toMatchObject({ blocker: "read-only" });
+    await expect(rpc("bot.mcp.inspect", { botId, id: serverId })).rejects.toThrow(/只读/);
   } finally {
     engine.stdin.end();
     await closed;

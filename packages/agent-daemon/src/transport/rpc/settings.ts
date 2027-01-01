@@ -25,10 +25,10 @@ export class SettingsRpc {
     let remoteScope = JSON.stringify(initialSettings.remote);
     let memory = initialSettings.personalization;
     let projection = engineSettings.memoryProjection();
-    let permissionMode = [initialSettings.sandbox.mode, initialSettings.approval.policy].join("/");
+    let permissionMode = [initialSettings.sandbox.mode, initialSettings.approval.policy, initialSettings.approval.mcpApproval].join("/");
     engineSettings.onChange((settings) => {
       this.services.tasks.approvals.onSettingsChanged(settings);
-      const nextMode = [settings.sandbox.mode, settings.approval.policy].join("/");
+      const nextMode = [settings.sandbox.mode, settings.approval.policy, settings.approval.mcpApproval].join("/");
       if (permissionMode !== nextMode) {
         permissionMode = nextMode;
         for (const client of this.services.connections.clients) {

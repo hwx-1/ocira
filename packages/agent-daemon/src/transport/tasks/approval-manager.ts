@@ -138,6 +138,7 @@ export class ApprovalManager {
     summary: string;
     payload: { command?: string; filePath?: string; policyPath?: string; unifiedDiff?: string; [key: string]: unknown };
     readOnlyMcp?: boolean;
+    mcpOperation?: "connect" | "tool" | "grant";
     requireHuman?: boolean;
     desktopOnly?: boolean;
   }, signal?: AbortSignal, localOrigin?: "shell" | "file" | "computer", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
@@ -164,6 +165,7 @@ export class ApprovalManager {
       command: params.payload.command,
       filePath: params.payload.policyPath,
       readOnlyMcp: params.readOnlyMcp,
+      mcpOperation: params.mcpOperation,
       localOrigin: trustedLocalWorkspace && (localOrigin !== "computer" || computerPayload) ? localOrigin : undefined,
       shellConfined: localOrigin === "shell" && shellConfined,
       externalOutput: localOnly,

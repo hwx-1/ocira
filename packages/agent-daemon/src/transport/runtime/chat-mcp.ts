@@ -25,6 +25,7 @@ import {
   type McpGrantPresetConfig
 } from "../../mcp/presets.js";
 import { taskToolRestrictions } from "../../orchestrator/tool-profile.js";
+import { decideApproval } from "../../sandbox/policy.js";
 import { historySync } from "../../system/history-sync.js";
 import { mcpAccess, mcpBlocker, mcpBlockerReason, mcpReview, mcpSources } from "../mcp-access.js";
 import type { RpcRoutes } from "../rpc/context.js";
@@ -78,7 +79,9 @@ export class ChatMcp {
       const owner = clientOwner();
       if (!owner) throw new Error("仅支持本机桌面端");
       const bot = daemonDb.getBot(String(params.botId));
-      if (!bot?.enabled || mcpBlocker()) throw new Error("请先启用 Bot 并允许 MCP 审批和连接");
+      if (!bot?.enabled) throw new Error("请先启用 Bot");
+      const block = mcpBlocker();
+      if (block) throw new Error(mcpBlockerReason(block));
       const signal = AbortSignal.timeout(240_000);
       const access = mcpAccess([bot.expert_id]);
       const live = () => {
@@ -374,7 +377,7 @@ export class ChatMcp {
     if (initialProject && (!projectPath || path.resolve(projectPath) !== path.resolve(initialProject))) return unavailable();
 
     // Check session/bot/ws liveness separately from mcpBlocker() so settingsGate
-    // is actually reached when sandbox, network, or approval policy blocks MCP.
+    // is actually reached when sandbox or network policy blocks MCP.
     const sessionLive = () => {
       if (signal.aborted || !access.current() || !this.connections.clients.has(ws) ||
           this.connections.agentOwner(ws) !== owner || !this.connections.isAuthed(ws)) return false;
@@ -421,10 +424,17 @@ export class ChatMcp {
       if (!live()) return { granted: false, message: "会话或权限已变化，无法申请授权。" };
       const preset = this.presets[target];
       if (!preset) return { granted: false, message: "不支持该 MCP 预设。" };
+      const outcome = decideApproval({ actionType: "mcp.tool", mcpOperation: "grant" });
+      if (outcome.decision === "deny") return { granted: false, message: outcome.reason };
       const detail = mcpPresetDetail(preset);
-      turn.progress?.();
-      const approved = await this.review(ws, owner, label, preset.summary, detail, grantSignal, "mcp.grant", { service: target });
-      turn.progress?.();
+      const approved = outcome.decision === "allow"
+        ? true
+        : await (async () => {
+            turn.progress?.();
+            const result = await this.review(ws, owner, label, preset.summary, detail, grantSignal, "mcp.grant", { service: target });
+            turn.progress?.();
+            return result;
+          })();
       if (!approved) return { granted: false, message: "用户未授权配置该服务；如需使用可在 Bot 工具或插件中心手动添加。" };
       if (!live()) return { granted: false, message: "会话或 Bot 配置已变化，未能保存服务。" };
       const saved = botId
@@ -448,6 +458,13 @@ export class ChatMcp {
       taskId: turn.id, botId: botId ?? "", signal, cwd: projectPath ?? bot?.directory ?? process.cwd(), ...sources,
       approve: async request => {
         if (!live()) return false;
+        const outcome = decideApproval({
+          actionType: "mcp.tool",
+          readOnlyMcp: request.readOnly,
+          mcpOperation: request.phase === "connect" ? "connect" : "tool"
+        });
+        if (outcome.decision === "deny") return { approved: false, reason: outcome.reason };
+        if (outcome.decision === "allow") return live();
         const { command, summary } = mcpReview(request);
         turn.progress?.();
         const result = await this.review(ws, owner, label, summary, command ?? JSON.stringify(request.args, null, 2),
@@ -489,7 +506,7 @@ export class ChatMcp {
    * Expose a tool that surfaces a settings entry instead of only failing. */
   private settingsGate(turn: Turn, ws: WebSocket, _owner: string, label: string, signal: AbortSignal, reason: string): ChatMcpTurn {
     const request = tool({
-      description: "当 MCP 工具因审批策略、沙箱、网络或专家权限不可用时调用：向用户显示当前限制和设置入口。",
+      description: "当 MCP 工具因沙箱、网络或专家权限不可用时调用：向用户显示当前限制和设置入口。",
       parameters: z.object({}).strict(),
       execute: async () => {
         signal.throwIfAborted();

@@ -862,8 +862,10 @@ if (new URLSearchParams(window.location.search).has("previewControl")) {
 }
 
 if (figmaNeedsAuth || mcpPreview.has("previewBlocked")) {
-  mockSettings = { ...mockSettings, sandbox: { mode: "workspace-write", networkMode: "full" },
-    approval: { policy: mcpPreview.has("previewBlocked") ? "never" : "by-risk" } };
+  mockSettings = { ...mockSettings, sandbox: mcpPreview.has("previewBlocked")
+    ? { mode: "read-only" }
+    : { mode: "workspace-write", networkMode: "full" },
+    approval: { policy: "by-risk" } };
 }
 
 function mockCloudStatus() {
@@ -948,6 +950,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         settingsError: null,
         sandbox: settings.sandbox,
         approvalPolicy: settings.approval.policy,
+        mcpApproval: settings.approval.mcpApproval,
         hooksEnabled: settings.hooks.enabled,
         counts: { tasks: tasks.length, archivedTasks: tasks.filter((t) => t.archivedAt).length, memories: memories.length, plugins: plugins.length, projects: projects.length },
         endpoints: [
@@ -2096,8 +2099,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { uninstalled: true, expertIds: removed.expertIds };
     }
     case "user.mcp.list": {
-      const { sandbox, approval } = resolveEngineSettings(mockSettings);
-      const blocker = sandbox.mode === "read-only" ? "read-only" : approval.policy === "never" ? "never" :
+      const { sandbox } = resolveEngineSettings(mockSettings);
+      const blocker = sandbox.mode === "read-only" ? "read-only" :
         sandbox.mode !== "full-access" && sandbox.networkMode !== "full" ? "offline" : undefined;
       return {
         supportsFigmaSwitch: true, blocker,

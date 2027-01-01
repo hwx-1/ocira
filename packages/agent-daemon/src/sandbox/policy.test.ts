@@ -162,7 +162,8 @@ describe("decideApproval", () => {
     for (const actionType of ["mcp.tool", "terminal.input"]) {
       expect(decideApproval({ actionType, localOrigin: "shell" }).decision, actionType).toBe("ask");
     }
-    expect(decideApproval({ actionType: "mcp.tool", readOnlyMcp: true })).toMatchObject({ decision: "allow", policy: "by-risk" });
+    // Under default mcpApproval = "ask", readOnlyMcp alone does not waive confirmation.
+    expect(decideApproval({ actionType: "mcp.tool", readOnlyMcp: true }).decision).toBe("ask");
     expect(decideApproval({ ...shell, localOrigin: "file" }).decision).toBe("ask");
     settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" }, approval: { policy: "local-auto" } }));
     expect(decideApproval(shell).decision).toBe("ask");
@@ -270,6 +271,58 @@ describe("decideApproval", () => {
         command: "pnpm test"
       }).decision
     ).toBe("ask");
+  });
+
+  it("decouples enabled MCP connection handshakes from tool approvals and enforces independent mcpApproval modes", () => {
+    const settings = vi.spyOn(engineSettings, "get");
+    for (const policy of ["always", "by-risk", "workspace-auto", "local-auto", "never"] as const) {
+      for (const mcpApproval of ["ask", "read-only", "auto"] as const) {
+        const mode = policy === "local-auto" ? "full-access" : "workspace-write";
+        settings.mockReturnValue(resolveEngineSettings({
+          sandbox: { mode },
+          approval: { policy, mcpApproval }
+        }));
+        const expectedManual = policy === "never" ? "deny" : "ask";
+
+        // 1) Enabled MCP connection handshake is always allowed unless requireHuman is forced.
+        expect(
+          decideApproval({ actionType: "mcp.tool", mcpOperation: "connect" }),
+          `connect ${policy}/${mcpApproval}`
+        ).toMatchObject({ decision: "allow", policy: "mcp-auto" });
+        expect(
+          decideApproval({ actionType: "mcp.tool", mcpOperation: "connect", requireHuman: true }).decision,
+          `connect requireHuman ${policy}/${mcpApproval}`
+        ).toBe("ask");
+
+        // 2) Grant / plugin IPC is never exempted by mcpApproval.
+        expect(
+          decideApproval({ actionType: "mcp.tool", mcpOperation: "grant" }).decision,
+          `grant ${policy}/${mcpApproval}`
+        ).toBe(expectedManual);
+
+        // 3) Read-only MCP tool execution follows mcpApproval independently of general policy.
+        const ro = decideApproval({ actionType: "mcp.tool", mcpOperation: "tool", readOnlyMcp: true });
+        if (mcpApproval === "read-only" || mcpApproval === "auto") {
+          expect(ro, `ro ${policy}/${mcpApproval}`).toMatchObject({ decision: "allow", policy: "mcp-auto" });
+        } else {
+          expect(ro.decision, `ro ${policy}/${mcpApproval}`).toBe(expectedManual);
+        }
+
+        // 4) Write / non-read-only MCP tool execution only auto-allows under mcpApproval = "auto".
+        const rw = decideApproval({ actionType: "mcp.tool", mcpOperation: "tool", readOnlyMcp: false });
+        if (mcpApproval === "auto") {
+          expect(rw, `rw ${policy}/${mcpApproval}`).toMatchObject({ decision: "allow", policy: "mcp-auto" });
+        } else {
+          expect(rw.decision, `rw ${policy}/${mcpApproval}`).toBe(expectedManual);
+        }
+
+        // 5) requireHuman always forces manual approval regardless of mcpApproval.
+        expect(
+          decideApproval({ actionType: "mcp.tool", mcpOperation: "tool", readOnlyMcp: true, requireHuman: true }).decision,
+          `requireHuman tool ${policy}/${mcpApproval}`
+        ).toBe("ask");
+      }
+    }
   });
 
   it("keeps full-access and workspace-auto shell approval when per-command read-only confinement is active", () => {

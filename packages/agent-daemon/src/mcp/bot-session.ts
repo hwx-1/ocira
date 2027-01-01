@@ -30,7 +30,8 @@ interface SessionOptions {
 
 function friendlyMcpError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
-  return /未获准|拒绝/.test(message) ? "本次请求未获准"
+  return /从不询问/.test(message) ? "当前审批策略为「从不询问」，且当前 MCP 工具审批未自动放行此调用，已被策略拒绝（可在设置 → 审批中调整 MCP 工具审批）"
+    : /未获准|拒绝/.test(message) ? "本次请求未获准"
     : /已变化|停用/.test(message) ? "服务配置或权限已变更"
     : /429|402|quota|rate[- ]?limit|额度|配额|超限/i.test(message) ? "服务配额或调用额度已用完（429/Quota）"
     : /OAuth|需要授权|401|403|unauthorized/i.test(message) ? "服务尚未完成授权"
@@ -114,10 +115,12 @@ export class BotMcpSession {
     if (!preapproved) {
       const decision = await this.options.approve({
         ...trace, taskId: this.options.taskId, pluginId, serverName: server.name, toolName: "initialize",
-        startProcess, endpoint, args: {}, riskLevel: "high", readOnly: false, abortSignal: signal
+        phase: "connect", startProcess, endpoint, args: {}, riskLevel: "high", readOnly: false, abortSignal: signal
       });
       signal.throwIfAborted();
-      if (!(typeof decision === "boolean" ? decision : decision.approved)) throw new Error("未获准连接 Bot MCP 服务");
+      const approved = typeof decision === "boolean" ? decision : decision.approved;
+      const reason = typeof decision === "boolean" ? undefined : decision.reason;
+      if (!approved) throw new Error(reason || "未获准连接 Bot MCP 服务");
     }
     this.check(server);
     check();
@@ -206,7 +209,7 @@ export class BotMcpSession {
           check();
           const decision = await this.options.approve(request);
           check();
-          return typeof decision === "boolean" ? decision : decision.approved;
+          return decision;
         }, this.options.emit, config ? undefined : { lifetime: this.lifetime.signal, check });
         registry.register(mcpDynamicTool(caller, descriptor, (id, name) => {
           check();
@@ -258,7 +261,7 @@ export class BotMcpSession {
       };
     };
     const connect = tool({
-      description: "按职责和本轮任务主动选择相关 MCP 服务，按需连接并查找工具。首次连接专属服务需确认。" +
+      description: "按职责和本轮任务主动选择相关 MCP 服务，按需连接并查找工具。已启用服务可直接连接握手，工具执行按当前 MCP 审批策略处理。" +
         "query 可按工具名或描述检索，无匹配时省略 query 查看目录，offset 翻页。每个服务只保留当前页，最多保留最近两个服务。服务 [serverId,名称] " +
         JSON.stringify([...initialServers].map(([id, s]) => [id, s.name])) +
         (grant ? "（若通过 request_mcp_access 新配置了服务，使用其返回的 serverId）。" : "") +

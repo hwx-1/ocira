@@ -13,6 +13,8 @@ export const SandboxNetworkModeSchema = z.enum(["full", "restricted", "off"]);
 export const WindowsSandboxBackendSchema = z.enum(["auto", "restricted-token", "wsl2"]);
 /** Automatic presets apply only to trusted built-in local tools at their matching boundary. */
 export const ApprovalPolicySchema = z.enum(["always", "by-risk", "workspace-auto", "local-auto", "never"]);
+/** Independent MCP tool execution approval mode; enabled MCP server connection handshakes always connect without prompting. */
+export const McpApprovalModeSchema = z.enum(["ask", "read-only", "auto"]);
 /** 执行节奏预设：只决定并发与节点上限，与模型选择/推理强度无关 */
 export const SpeedSchema = z.enum(["slow", "standard", "fast"]);
 export const OutputVerbositySchema = z.enum(["concise", "default", "detailed"]);
@@ -64,6 +66,8 @@ export const EngineSettingsSchema = z.object({
 
   approval: z.object({
     policy: ApprovalPolicySchema.default("by-risk"),
+    /** 已启用 MCP 服务的工具调用审批模式（独立于通用审批策略；连接握手默认自动放行） */
+    mcpApproval: McpApprovalModeSchema.default("ask"),
     reviewer: z.enum(["human", "local-rules", "codex-guardian"]).default("human"),
     /** 中风险审批挂起超时（0 = 不超时）；高风险始终等待人工 */
     timeoutMs: z.number().int().min(0).max(2_147_483_647).default(30 * 60_000),
@@ -248,6 +252,7 @@ export function stricterSandboxMode(base: SandboxMode, requested?: SandboxMode):
 export type SandboxNetworkMode = z.infer<typeof SandboxNetworkModeSchema>;
 export type WindowsSandboxBackend = z.infer<typeof WindowsSandboxBackendSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+export type McpApprovalMode = z.infer<typeof McpApprovalModeSchema>;
 
 /** Full access is the trusted-local preset, not a blanket approval of guarded
  * capabilities. Keep persisted legacy values intact; resolve once per use. */

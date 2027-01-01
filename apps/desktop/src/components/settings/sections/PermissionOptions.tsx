@@ -1,7 +1,7 @@
 import React from "react";
 import { ArrowLeft, Ban, ChevronRight, Eye, Folder, Info, MessageSquare, Monitor, ShieldAlert, ShieldCheck,
   SlidersHorizontal, type LucideIcon } from "lucide-react";
-import { type ApprovalPolicy, type SandboxMode } from "@myagent/protocol-sdk";
+import { type ApprovalPolicy, type McpApprovalMode, type SandboxMode } from "@myagent/protocol-sdk";
 import { useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey, permissionPresets } from "../../../lib/permission-presets";
 import { useSettings } from "../context";
@@ -83,7 +83,7 @@ export function ReturnToMcp() {
 
 export function ApprovalOptions({ onChange, disabled }: { onChange: (value: ApprovalPolicy) => void; disabled: boolean }) {
   const { daemon, tabRequest, onNavigate } = useSettings();
-  const { approval: { policy }, sandbox } = daemon.settings;
+  const { approval: { policy, mcpApproval }, sandbox } = daemon.settings;
   const { t, lang } = useI18n();
   const full = sandbox.mode === "full-access";
   const en = lang === "en";
@@ -92,6 +92,17 @@ export function ApprovalOptions({ onChange, disabled }: { onChange: (value: Appr
     full ? ["local-auto", ShieldAlert] : ["by-risk", ShieldCheck], ["never", Ban]];
   const fromMcp = tabRequest?.from === "plugins";
   const fromComputer = tabRequest?.from === "computerUse";
+  const neverMcpNotice = mcpApproval === "auto"
+    ? (en
+      ? "Never ask does not pause MCP connections. Enabled MCP servers connect and run tool calls automatically under Auto-allow all (adding unconfigured servers is still denied)."
+      : "「从不询问」不会暂停 MCP 连接；已启用 MCP 服务可正常连接并按「全部自动允许」自动执行工具调用（新增未配置服务仍会被拒绝）。")
+    : mcpApproval === "read-only"
+      ? (en
+        ? "Never ask does not pause MCP connections. Enabled MCP servers connect automatically; read-only MCP tools run automatically, while non-read-only calls are denied without prompting."
+        : "「从不询问」不会暂停 MCP 连接；已启用 MCP 服务可正常连接，只读 MCP 工具自动执行，非只读工具调用会被直接拒绝。")
+      : (en
+        ? "Never ask does not pause MCP connections. Enabled MCP servers still connect and list tools, while MCP tool calls are denied without prompting under Ask every time."
+        : "「从不询问」不会暂停 MCP 连接；已启用 MCP 服务仍可正常连接握手，但工具调用在「每次询问」下会被直接拒绝，不弹出确认框。");
   return <section className="permission-block">
     <h3>{t("configuration.policy")}</h3>
     <div className="permission-table" role="group" aria-label={t("configuration.policy")}>
@@ -102,12 +113,30 @@ export function ApprovalOptions({ onChange, disabled }: { onChange: (value: Appr
       {en ? "Current policy" : "当前策略"} · {t(approvalLabelKey[policy])} · {policy === "local-auto" ?
         t("configuration.policy.localAutoInactive") : descriptions[policy]}</p>}
     {(policy === "never" || fromMcp || fromComputer) && <div className="permission-notice">
-      {policy === "never" ? <><ShieldAlert size={17} className="text-amber" />
-        <span>{en ? "Never ask pauses MCP connections." : "「从不询问」会暂停 MCP 连接。"}</span></> :
+      {policy === "never" ? <><Info size={16} /><span>{neverMcpNotice}</span></> :
         <><Info size={16} /><span>{t(approvalLabelKey[policy])} · {descriptions[policy]}</span></>}
       {fromComputer ? <button className="oc-button permission-outline" onClick={() => onNavigate("computerUse")}>
         <ArrowLeft size={15} />{en ? "Back to computer use" : "返回电脑操控"}</button> :
-        (fromMcp || policy === "never") && <ReturnToMcp />}
+        fromMcp && <ReturnToMcp />}
     </div>}
+  </section>;
+}
+
+export function McpApprovalOptions({ onChange, disabled }: { onChange: (value: McpApprovalMode) => void; disabled: boolean }) {
+  const { daemon } = useSettings();
+  const { approval: { mcpApproval } } = daemon.settings;
+  const { t } = useI18n();
+  const choices: [McpApprovalMode, LucideIcon, string, string, boolean][] = [
+    ["ask", MessageSquare, t("configuration.mcpApproval.ask"), t("configuration.mcpApproval.askDesc"), false],
+    ["read-only", ShieldCheck, t("configuration.mcpApproval.readOnly"), t("configuration.mcpApproval.readOnlyDesc"), false],
+    ["auto", ShieldAlert, t("configuration.mcpApproval.auto"), t("configuration.mcpApproval.autoDesc"), true]
+  ];
+  return <section className="permission-block">
+    <h3>{t("configuration.mcpApproval")}</h3>
+    <div className="permission-table" role="group" aria-label={t("configuration.mcpApproval")}>
+      {choices.map(([id, icon, label, detail, warn]) => <PermissionRow key={id} icon={icon} label={label}
+        detail={detail} warn={warn} disabled={disabled} selected={mcpApproval === id} onClick={() => onChange(id)} />)}
+    </div>
+    <p className="permission-caption"><Info size={15} />{t("configuration.mcpApprovalDesc")}</p>
   </section>;
 }

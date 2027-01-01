@@ -27,7 +27,7 @@ import {
   type ToolStep
 } from "./activity-model";
 import { Markdown } from "./Markdown";
-import { ThinkingRow } from "./ThreadPrimitives";
+import { ThinkingRow, useEnterOnce } from "./ThreadPrimitives";
 
 const CATEGORY_ICON: Record<ToolCategory, React.ComponentType<{ size?: number; className?: string }>> = {
   read: FileText,
@@ -69,15 +69,19 @@ function matchFileStat(target: string | undefined, stats?: FileChangeStat[]): Fi
 }
 
 /** 单个工具调用行：图标 + 动词 + 对象（修改文件高亮并带 +N -M，点击直达右侧代码变更） */
-function ToolRow({
+const ToolRow = React.memo(function ToolRow({
   step,
+  enterKey,
   fileStats,
   onOpenChanges
 }: {
   step: ToolStep;
+  /** 步骤的稳定标识：fadeIn 只在首次出现时播放 */
+  enterKey?: string;
   fileStats?: FileChangeStat[];
   onOpenChanges?: (filePath?: string) => void;
 }) {
+  const enter = useEnterOnce(enterKey);
   const info = classifyToolLabel(step.label);
   const Icon = CATEGORY_ICON[info.category];
   const running = step.status === "running";
@@ -103,7 +107,7 @@ function ToolRow({
       <button
         type="button"
         onClick={() => onOpenChanges(stat?.path ?? info.target)}
-        className="thread-enter group/edit flex w-fit max-w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-[3px] -mx-1.5 text-left text-[12.5px] transition-colors hover:bg-blue/8"
+        className={`${enter} group/edit flex w-fit max-w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-[3px] -mx-1.5 text-left text-[12.5px] transition-colors hover:bg-blue/8`}
         title={`点击在右侧代码变更中查看 ${stat?.path ?? info.target}`}
       >
         <Icon size={13} className="shrink-0 text-blue" />
@@ -124,7 +128,7 @@ function ToolRow({
   }
 
   return (
-    <div className="thread-enter flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={step.label}>
+    <div className={`${enter} flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted`} title={step.label}>
       <Icon size={13} className={`shrink-0 ${isEdit ? "text-blue" : "text-fg-faint"}`} />
       <span className={`shrink-0 ${running ? "thread-shimmer font-medium" : ""}`}>{verb}</span>
       {info.target &&
@@ -145,10 +149,11 @@ function ToolRow({
       {duration && <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{duration}</span>}
     </div>
   );
-}
+});
 
 /** Codex 式探索分组：连续读文件 / 浏览目录 / 检索合并为一行，可展开查看明细 */
-function ExploreRow({ tools, live }: { tools: ToolStep[]; live: boolean }) {
+const ExploreRow = React.memo(function ExploreRow({ tools, live, enterKey }: { tools: ToolStep[]; live: boolean; enterKey?: string }) {
+  const enter = useEnterOnce(enterKey);
   const running = tools.some((t) => t.status === "running");
   const [manual, setManual] = useState<boolean | null>(null);
   const open = manual ?? (live && running);
@@ -158,7 +163,7 @@ function ExploreRow({ tools, live }: { tools: ToolStep[]; live: boolean }) {
   const lastInfo = lastRunning ? classifyToolLabel(lastRunning.label) : null;
 
   return (
-    <div className="thread-enter flex min-w-0 flex-col">
+    <div className={`${enter} flex min-w-0 flex-col`}>
       <button
         type="button"
         className="group flex w-fit max-w-full min-w-0 items-center gap-2 py-[3px] text-left text-[12.5px] text-fg-muted hover:text-fg"
@@ -176,16 +181,21 @@ function ExploreRow({ tools, live }: { tools: ToolStep[]; live: boolean }) {
       {open && (
         <div className="mt-1 flex flex-col pl-4">
           {tools.map((tool, idx) => (
-            <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} />
+            <ToolRow
+              key={`${tool.callId ?? tool.label}_${idx}`}
+              step={tool}
+              enterKey={enterKey ? `${enterKey}:tool:${tool.callId ?? tool.startedAt}` : undefined}
+            />
           ))}
         </div>
       )}
     </div>
   );
-}
+});
 
 function EntryView({
   entry,
+  enterKey,
   live,
   isLast,
   textVariant,
@@ -193,12 +203,15 @@ function EntryView({
   onOpenChanges
 }: {
   entry: ActivityEntry;
+  /** 条目的稳定标识（来自步骤自身，不用下标）：fadeIn 只在首次出现时播放 */
+  enterKey?: string;
   live: boolean;
   isLast: boolean;
   textVariant: "answer" | "narration";
   fileStats?: FileChangeStat[];
   onOpenChanges?: (filePath?: string) => void;
 }) {
+  const enter = useEnterOnce(enterKey);
   switch (entry.kind) {
     case "thinking": {
       const stepLive = live && entry.step.endedAt === undefined;
@@ -207,33 +220,60 @@ function EntryView({
     }
     case "text":
       return textVariant === "answer" ? (
-        <div className="thread-enter py-1 text-[15px] leading-[1.78] text-fg">
+        <div className={`${enter} py-1 text-[15px] leading-[1.78] text-fg`}>
           <Markdown text={entry.step.text} streaming={live && isLast} />
         </div>
       ) : (
-        <div className="thread-enter py-0.5 text-[12.5px] leading-[1.68] text-fg-muted">
+        <div className={`${enter} py-0.5 text-[12.5px] leading-[1.68] text-fg-muted`}>
           <Markdown text={entry.step.text} streaming={live && isLast} />
         </div>
       );
     case "explore":
-      return <ExploreRow tools={entry.tools} live={live && isLast} />;
+      return <ExploreRow tools={entry.tools} live={live && isLast} enterKey={enterKey} />;
     case "tool":
-      return <ToolRow step={entry.step} fileStats={fileStats} onOpenChanges={onOpenChanges} />;
+      return <ToolRow step={entry.step} enterKey={enterKey} fileStats={fileStats} onOpenChanges={onOpenChanges} />;
   }
 }
 
+/** Codex 风格的过程文本行（单独成组件，以便按稳定 key 去重入场动画） */
+const CodexTextRow = React.memo(function CodexTextRow({
+  enterKey,
+  text,
+  streaming,
+  textVariant
+}: {
+  enterKey?: string;
+  text: string;
+  streaming: boolean;
+  textVariant: "answer" | "narration";
+}) {
+  const enter = useEnterOnce(enterKey);
+  return (
+    <div
+      className={`${enter} ${
+        textVariant === "answer" ? "text-[15px] leading-[1.78] text-fg" : "text-[13px] leading-[1.68] text-fg-muted"
+      }`}
+    >
+      <Markdown text={text} streaming={streaming} />
+    </div>
+  );
+});
+
 /** Codex 风格紧凑动作摘要行：「✎ 编辑了文件运行了命令」「🔍 已读取文件运行了命令」「>_ 运行了命令」 */
-function ActionGroupRow({
+const ActionGroupRow = React.memo(function ActionGroupRow({
   entry,
   live,
+  enterKey,
   fileStats,
   onOpenChanges
 }: {
   entry: Extract<CodexActivityEntry, { kind: "action-group" }>;
   live: boolean;
+  enterKey?: string;
   fileStats?: FileChangeStat[];
   onOpenChanges?: (filePath?: string) => void;
 }) {
+  const enter = useEnterOnce(enterKey);
   const running = entry.tools.some((t) => t.status === "running");
   const failed = entry.tools.filter((t) => t.status === "failed").length;
   const [manual, setManual] = useState<boolean | null>(null);
@@ -261,7 +301,7 @@ function ActionGroupRow({
   }, [entry.tools, fileStats]);
 
   return (
-    <div className="thread-enter flex min-w-0 flex-col gap-1">
+    <div className={`${enter} flex min-w-0 flex-col gap-1`}>
       <button
         type="button"
         className="group inline-flex w-fit max-w-full min-w-0 items-center gap-1.5 py-[3px] text-left text-[12.5px] text-fg-faint transition-colors hover:text-fg-muted"
@@ -306,19 +346,25 @@ function ActionGroupRow({
       {open && (
         <div className="mt-1 flex flex-col pl-4 pb-1">
           {entry.tools.map((tool, idx) => (
-            <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} fileStats={fileStats} onOpenChanges={onOpenChanges} />
+            <ToolRow
+              key={`${tool.callId ?? tool.label}_${idx}`}
+              step={tool}
+              enterKey={enterKey ? `${enterKey}:tool:${tool.callId ?? tool.startedAt}` : undefined}
+              fileStats={fileStats}
+              onOpenChanges={onOpenChanges}
+            />
           ))}
         </div>
       )}
     </div>
   );
-}
+});
 
 /**
  * 时间顺序过程流：思考 / 工具 / 正文交错平铺。
  * mode="codex" 时对齐 Codex 风格：工具组收敛为「编辑了文件运行了命令」极简摘要行，阶段性说明以正常正文清晰穿插。
  */
-export function ActivityLog({
+export const ActivityLog = React.memo(function ActivityLog({
   steps,
   live,
   textVariant = "narration",
@@ -355,6 +401,7 @@ export function ActivityLog({
               <ActionGroupRow
                 key={entry.key}
                 entry={entry}
+                enterKey={entry.key}
                 live={live && isLast}
                 fileStats={fileStats}
                 onOpenChanges={onOpenChanges}
@@ -373,16 +420,13 @@ export function ActivityLog({
             );
           }
           return (
-            <div
+            <CodexTextRow
               key={entry.key}
-              className={`thread-enter ${
-                textVariant === "answer"
-                  ? "text-[15px] leading-[1.78] text-fg"
-                  : "text-[13px] leading-[1.68] text-fg-muted"
-              }`}
-            >
-              <Markdown text={entry.step.text} streaming={live && isLast} />
-            </div>
+              enterKey={entry.key}
+              text={entry.step.text}
+              streaming={live && isLast}
+              textVariant={textVariant}
+            />
           );
         })}
       </div>
@@ -396,6 +440,7 @@ export function ActivityLog({
         <EntryView
           key={entry.key}
           entry={entry}
+          enterKey={entry.key}
           live={live}
           isLast={idx === defaultEntries.length - 1}
           textVariant={textVariant}
@@ -405,4 +450,4 @@ export function ActivityLog({
       ))}
     </div>
   );
-}
+});

@@ -10,7 +10,7 @@ import { OciraMark } from "./OciraMark";
 import { BotAvatar } from "./BotAvatar";
 import { BOT_AVATAR_MOTION_BUDGET } from "../lib/bot-avatar-state";
 import {
-  Search, PanelsTopLeft, Settings2,
+  Search, PanelsTopLeft,
   Bot,
   Brain,
   ChevronDown,
@@ -161,6 +161,22 @@ export function Sidebar(props: SidebarProps) {
   const [botSubmenuOpen, setBotSubmenuOpen] = useState(true);
   const accountWrapRef = useRef<HTMLDivElement | null>(null);
   const botMenuRef = useRef<HTMLDivElement | null>(null);
+  const botMenuCardRef = useRef<HTMLDivElement | null>(null);
+  const [botSubmenuSide, setBotSubmenuSide] = useState<"right" | "left">("right");
+
+  // 二级卡片默认向一级卡片右侧弹出；右侧剩余空间不足时翻转到左侧，避免横向溢出窗口。
+  useLayoutEffect(() => {
+    if (!botMenuOpen || !botSubmenuOpen) return;
+    const SUBMENU_TOTAL = 164 + 8 + 12; // 二级卡片宽 + 卡片间距 + 视口安全边距
+    const measure = () => {
+      const rect = botMenuCardRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setBotSubmenuSide(window.innerWidth - rect.right < SUBMENU_TOTAL ? "left" : "right");
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [botMenuOpen, botSubmenuOpen]);
 
   useEffect(() => {
     if (!accountMenuOpen && !botMenuOpen) return;
@@ -386,6 +402,8 @@ export function Sidebar(props: SidebarProps) {
             className="flex h-[24px] w-[24px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
             title={isEn ? "New Bot" : "新建 Bot"}
             aria-label={isEn ? "New Bot" : "新建 Bot"}
+            aria-haspopup="menu"
+            aria-expanded={botMenuOpen}
             onClick={() => {
               setBotMenuOpen((v) => !v);
               setBotSubmenuOpen(true);
@@ -395,8 +413,14 @@ export function Sidebar(props: SidebarProps) {
           </button>
 
           {botMenuOpen && (
-            <div className="absolute top-[calc(100%+4px)] left-2 z-[90] flex items-start gap-1">
-              <div className="w-[152px] oc-popover p-1.5 text-fg">
+            /* 以「+」按钮为锚点：right-2 与行内 px-2 对齐，即卡片右边缘贴合「+」按钮右边缘
+               （与账户菜单等浮层一致使用右对齐锚定）；top 为行底（= 按钮底）+ 6px，与账户菜单 6px 偏移一致 */
+            <div
+              className={`absolute top-[calc(100%+6px)] right-2 z-[90] flex items-start gap-2 ${
+                botSubmenuSide === "left" ? "flex-row-reverse" : ""
+              }`}
+            >
+              <div ref={botMenuCardRef} className="w-[152px] oc-popover p-1.5 text-fg">
                 <button
                   type="button"
                   onMouseEnter={() => setBotSubmenuOpen(true)}
@@ -409,7 +433,10 @@ export function Sidebar(props: SidebarProps) {
                     <Bot size={13} className="text-fg-muted" />
                     <span>{isEn ? "New bot" : "新建 bot"}</span>
                   </span>
-                  <ChevronRight size={12} className="text-fg-faint" />
+                  <ChevronRight
+                    size={12}
+                    className={`text-fg-faint ${botSubmenuSide === "left" ? "rotate-180" : ""}`}
+                  />
                 </button>
                 <button
                   type="button"
@@ -425,6 +452,8 @@ export function Sidebar(props: SidebarProps) {
                 </button>
               </div>
 
+              {/* 二级卡片相对一级卡片定位：默认其在卡片行右侧（gap-2 = 8px），顶部与一级卡片顶部对齐；
+                  空间不足时容器 flex-row-reverse，二级卡片翻转到一级卡片左侧 */}
               {botSubmenuOpen && (
                 <div className="w-[164px] oc-popover p-1.5 text-fg">
                   <button
@@ -620,8 +649,6 @@ export function Sidebar(props: SidebarProps) {
 
             <ChevronUp size={13} className={`shrink-0 text-fg-muted ${accountMenuOpen ? "" : "rotate-180"}`} />
           </button>
-          <button type="button" className="oc-button oc-button--icon" title={t("nav.settings")} aria-label={t("nav.settings")}
-            onClick={() => { setAccountMenuOpen(false); onOpenSettings("general"); }}><Settings2 size={16} /></button>
         </div>
       </div>
 

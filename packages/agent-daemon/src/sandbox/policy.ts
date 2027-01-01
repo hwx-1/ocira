@@ -90,7 +90,7 @@ export function isAllowedWritePath(filePath: string, allowed: readonly string[])
 }
 
 export type ApprovalOutcome =
-  | { decision: "allow"; reason: string; policy: "local-auto" | "workspace-auto" | "by-risk" }
+  | { decision: "allow"; reason: string; policy: "local-auto" | "workspace-auto" | "by-risk" | "mcp-auto" }
   | { decision: "deny" | "ask"; reason: string };
 
 /** The action name alone is never proof of a local desktop caller. */
@@ -119,6 +119,8 @@ export function decideApproval(params: {
   filePath?: string;
   /** Server metadata is not authorization unless passed through the MCP adapter. */
   readOnlyMcp?: boolean;
+  /** Distinguishes enabled MCP handshake ("connect"), tool execution ("tool", default), and preset install / plugin IPC ("grant"). */
+  mcpOperation?: "connect" | "tool" | "grant";
   requireHuman?: boolean;
   /** Out-of-band trusted host provenance; never inferred from a plugin action name. */
   localOrigin?: "shell" | "file" | "computer";
@@ -156,6 +158,24 @@ export function decideApproval(params: {
       params.localOrigin === "file" && params.actionType === "fs.writeFile")) {
     return ask("工作区之外的新建文件需本机单次授权");
   }
+  if (params.actionType === "mcp.tool") {
+    if (params.mcpOperation === "connect") {
+      return { decision: "allow", reason: "已启用 MCP 服务连接握手免重复审批", policy: "mcp-auto" };
+    }
+    if (params.mcpOperation === "grant") {
+      return ask("新增 MCP 服务或插件宿主能力需要确认");
+    }
+    if (approval.mcpApproval === "auto") {
+      return { decision: "allow", reason: "MCP 工具审批策略：全部自动允许", policy: "mcp-auto" };
+    }
+    if (approval.mcpApproval === "read-only" && params.readOnlyMcp) {
+      return { decision: "allow", reason: "MCP 工具审批策略：只读工具自动允许", policy: "mcp-auto" };
+    }
+    if (policy === "always") {
+      return { decision: "ask", reason: "审批策略：全部询问" };
+    }
+    return ask("MCP 工具调用可能产生外部副作用");
+  }
   if (policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
 
   const localShell = params.localOrigin === "shell" && params.actionType === "pty.execCommand";
@@ -183,9 +203,6 @@ export function decideApproval(params: {
     }
     case "fs.writeFile": return params.filePath && isAllowedWritePath(params.filePath, approval.allowedWritePaths)
       ? { decision: "allow", reason: "命中工作区相对路径免审规则", policy: "by-risk" } : ask("文件写入");
-    case "mcp.tool": return params.readOnlyMcp
-      ? { decision: "allow", reason: "MCP 工具声明只读且未声明破坏性", policy: "by-risk" }
-      : ask("MCP/插件工具可能产生外部副作用");
     case "terminal.input": return ask("向 worker 终端注入指令");
     default: return ask("未知动作，未授权自动运行");
   }

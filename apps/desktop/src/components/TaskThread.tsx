@@ -8,7 +8,7 @@ import { DecisionCard, DecisionContext } from "./visual/DecisionCard";
 import { ApprovalBoundary, ApprovalOnceNote } from "./visual/ApprovalBoundary";
 import { useI18n } from "../lib/i18n";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -34,7 +34,7 @@ import {
 import { DEFAULT_GENERAL_EXPERT_ID, displayTaskTitle, MAX_TASK_ATTACHMENTS, type TaskModelChoice, type ExpertConfig } from "@myagent/protocol-sdk";
 import { DocumentCards } from "./thread/DocumentCards";
 import { isImageAttachment, type AttachmentDisplay } from "../lib/document-attachments";
-import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
+import { EMPTY_ATTACHMENT_PREVIEWS, useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { chatScrollColumn } from "../lib/layout-column";
@@ -58,7 +58,7 @@ import { DiffView } from "./DiffView";
 import { DesktopToolbar } from "./RightDock";
 import { ThreadActions } from "./thread/ThreadActions";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
-import { ExecutionTimeline, RunningOperation } from "./thread/ExecutionTimeline";
+import { RunningOperation } from "./thread/RunningOperation";
 import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { Markdown } from "./thread/Markdown";
@@ -67,7 +67,7 @@ import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { AssistantReply } from "./thread/AssistantReply";
 import { StageFollowUpCard } from "./thread/StageFollowUpCard";
-import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator, useEnterOnce } from "./thread/ThreadPrimitives";
 import { MessageControls } from "./thread/MessageControls";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import {
@@ -114,7 +114,6 @@ interface TaskThreadProps {
   executionPanel?: React.ReactNode;
   /** 切换执行视图的展开/收起 */
   onToggleExecution: () => void;
-  onStop?: () => void;
   /** 展开悬浮执行视图，并可选聚焦到某个任务节点 */
   onOpenExecution?: (nodeId?: string) => void;
   /** 群聊任务跳转查看时提供返回群聊入口与来源标识 */
@@ -138,10 +137,23 @@ const CHIP_GRAY = `${CHIP} bg-active text-fg-muted`;
 const CHIP_GREEN = `${CHIP} bg-green-bg text-green`;
 const CHIP_RED = `${CHIP} bg-red-bg text-red`;
 const META_ROW = "flex items-center gap-1.5 py-0.5 text-xs text-fg-faint";
+/** 本轮无附件产物时的空数组常量：行内 `?? []` 会每次渲染产生新引用，打断 TurnSection 的 memo */
+const EMPTY_ARTIFACTS: AttachmentDisplay[] = [];
+
+/** 轮次 key：只用轮次序号（重复轮次补序号），不再拼 turns.length，分组重算时保持稳定 */
+function makeRoundKeyFactory(): (round: number) => string {
+  const seen = new Map<number, number>();
+  return (round: number) => {
+    const n = seen.get(round) ?? 0;
+    seen.set(round, n + 1);
+    return n === 0 ? `round_${round}` : `round_${round}#${n}`;
+  };
+}
 
 /** 按首轮 + 每次 follow_up 将时间线切分为多轮对话回合（并聚合每轮关联的图片附件 ID） */
 function groupTimelineTurns(initialPrompt: string, initialAttachmentIds: string[], items: TimelineItem[]): TurnGroup[] {
-  const turns: TurnGroup[] = [{ key: "round_1", round: 1, prompt: initialPrompt, attachmentIds: [...initialAttachmentIds], items: [] }];
+  const roundKey = makeRoundKeyFactory();
+  const turns: TurnGroup[] = [{ key: roundKey(1), round: 1, prompt: initialPrompt, attachmentIds: [...initialAttachmentIds], items: [] }];
   let current = turns[0];
   let roundIdx = 1;
   for (const item of items) {
@@ -149,7 +161,8 @@ function groupTimelineTurns(initialPrompt: string, initialAttachmentIds: string[
       roundIdx += 1;
       const round = item.round || roundIdx;
       current = {
-        key: `round_${round}_${turns.length}`,
+        // 只用轮次单调递增：不再拼 turns.length，分组重算时 key 不会变
+        key: roundKey(round),
         round,
         prompt: item.prompt,
         attachmentIds: [...(item.attachmentIds ?? [])],
@@ -183,6 +196,199 @@ function collectTurnNodes(items: TimelineItem[], detail: TaskDetail | undefined)
     }
   }
   return result;
+}
+
+/** 逐项引用相等（流式增量追加时，已存在的条目/字段引用不变） */
+function sameShallowList<T>(a: readonly T[] | undefined, b: readonly T[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((entry, i) => entry === b[i]);
+}
+
+function sameEntryMap<T>(a: Record<string, T>, b: Record<string, T>): boolean {
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => a[key] === b[key]);
+}
+
+/** 用 ref 转发最新实现得到引用稳定的回调：父组件每次渲染传新闭包时，memo 子组件仍能跳过 */
+function useStableCallback<A extends unknown[], R>(fn: ((...args: A) => R) | undefined): (...args: A) => R | undefined {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args: A) => ref.current?.(...args), []);
+}
+
+/** 按本轮附件 ID 切片预览映射：跨轮新增/加载图片时，其它轮次的 attachmentPreviews 引用保持不变 */
+export function sliceTurnPreviews(
+  prev: Record<string, AttachmentPreview> | undefined,
+  previews: Record<string, AttachmentPreview>,
+  attachmentIds: readonly string[]
+): Record<string, AttachmentPreview> {
+  if (attachmentIds.length === 0) return EMPTY_ATTACHMENT_PREVIEWS;
+  let next: Record<string, AttachmentPreview> | null = null;
+  for (const id of attachmentIds) {
+    const hit = previews[id];
+    if (hit) {
+      if (!next) next = {};
+      next[id] = hit;
+    }
+  }
+  const resolved = next ?? EMPTY_ATTACHMENT_PREVIEWS;
+  return prev && sameEntryMap(prev, resolved) ? prev : resolved;
+}
+
+/** 比较按轮裁剪后的临时多 Agent 协同视图：跨轮 swarm 更新时复用历史轮次的旧对象 */
+function sameSwarmView(a: EphemeralSwarmView | undefined, b: EphemeralSwarmView | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.destroyed === b.destroyed
+    && a.destroyedCount === b.destroyedCount
+    && a.destroyReason === b.destroyReason
+    && a.destroyedRound === b.destroyedRound
+    && sameShallowList(a.agents, b.agents)
+    && sameShallowList(a.tasks, b.tasks)
+    && sameShallowList(a.actions, b.actions)
+  );
+}
+
+/**
+ * TurnSection 只需要本轮相关的 detail 切片：本轮引用的节点 + 本轮的收口答案 / 追问 / 工作流 / 电脑操作等。
+ * 流式期间 detail 每 32ms 重建一次，切片内字段全部与上一版引用相同时直接复用上一版对象，
+ * 让 React.memo 的 TurnSection 只有内容真正变化的那一轮才重渲染。
+ */
+export function sliceTurnDetail(
+  prev: TaskDetail | undefined,
+  detail: TaskDetail,
+  round: number,
+  items: TimelineItem[],
+  extraNodeIds: string[] = [],
+  isLastTurn = true
+): TaskDetail {
+  const nodeIds = new Set<string>(extraNodeIds);
+  for (const item of items) if (item.kind === "node") nodeIds.add(item.nodeId);
+  const nodes: Record<string, NodeState> = {};
+  for (const id of nodeIds) {
+    const node = detail.nodes[id];
+    if (node) nodes[id] = node;
+  }
+  const sliceItems = prev && sameShallowList(prev.items, items) ? prev.items : items;
+  const finalAnswer = detail.finalAnswers?.[round];
+  const roundFollowUp = detail.roundFollowUps?.[round];
+  const finalAnswers = finalAnswer ? { [round]: finalAnswer } : undefined;
+  const roundFollowUps = roundFollowUp ? { [round]: roundFollowUp } : undefined;
+  const editableWorkflow = detail.editableWorkflow?.round === round ? detail.editableWorkflow : undefined;
+  const workflowRound = detail.workflowRound === round ? detail.workflowRound : undefined;
+  const input = isLastTurn ? detail.input : undefined;
+  const rawComputerActions = detail.computerActions?.filter((a) => a.round === round);
+  const computerActions = rawComputerActions && rawComputerActions.length > 0
+    ? (prev?.computerActions && sameShallowList(prev.computerActions, rawComputerActions)
+      ? prev.computerActions : rawComputerActions)
+    : undefined;
+  const computerRound = computerActions
+    ? (detail.computerRound === round || (round === 1 && detail.computerRound === undefined)
+      ? detail.computerRound : 0)
+    : undefined;
+  if (
+    prev
+    && sliceItems === prev.items
+    && sameEntryMap(prev.nodes, nodes)
+    && prev.finalAnswers?.[round] === finalAnswer
+    && prev.roundFollowUps?.[round] === roundFollowUp
+    && prev.loaded === detail.loaded
+    && prev.historyPruned === detail.historyPruned
+    && prev.syncError === detail.syncError
+    && prev.finished === detail.finished
+    && prev.activeAttemptId === detail.activeAttemptId
+    && prev.editableWorkflow === editableWorkflow
+    && prev.workflowRound === workflowRound
+    && prev.workflowLog === undefined
+    && prev.input === input
+    && prev.worktree === detail.worktree
+    && prev.swarm === undefined
+    && prev.computerActions === computerActions
+    && prev.computerRound === computerRound
+  ) return prev;
+  return {
+    items: sliceItems,
+    nodes,
+    lastSeq: detail.lastSeq,
+    loaded: detail.loaded,
+    historyPruned: detail.historyPruned,
+    syncError: detail.syncError,
+    finished: detail.finished,
+    activeAttemptId: detail.activeAttemptId,
+    editableWorkflow,
+    workflowRound,
+    workflowLog: undefined,
+    input,
+    worktree: detail.worktree,
+    swarm: undefined,
+    computerActions,
+    computerRound,
+    finalAnswers,
+    roundFollowUps
+  };
+}
+
+/** TurnSection 的一整份稳定视图：本轮分组 + detail 切片 + 协同视图 + 本轮产物 + 本轮附件预览 */
+interface TurnView {
+  turn: TurnGroup;
+  detail: TaskDetail;
+  swarm?: EphemeralSwarmView;
+  swarmSource?: EphemeralSwarmView;
+  swarmRound: number;
+  artifacts: AttachmentDisplay[];
+  attachmentPreviews: Record<string, AttachmentPreview>;
+}
+
+type RoundArtifact = AttachmentDisplay & { round?: number };
+
+function stabilizeTurnView(
+  prev: TurnView | undefined,
+  turn: TurnGroup,
+  detail: TaskDetail,
+  rounds: Set<number>,
+  isLastTurn: boolean,
+  fallbackArtifacts: RoundArtifact[],
+  attachmentPreviews: Record<string, AttachmentPreview>
+): TurnView {
+  const turnChanged = !prev
+    || prev.turn.key !== turn.key
+    || prev.turn.round !== turn.round
+    || prev.turn.prompt !== turn.prompt
+    || !sameShallowList(prev.turn.attachmentIds, turn.attachmentIds)
+    || !sameShallowList(prev.turn.items, turn.items);
+  const stableTurn = turnChanged ? turn : prev!.turn;
+  const candidateSwarm = prev && prev.swarmSource === detail.swarm && prev.swarmRound === turn.round
+    ? prev.swarm : swarmForRound(detail.swarm, turn.round);
+  const swarm = prev && sameSwarmView(prev.swarm, candidateSwarm) ? prev.swarm : candidateSwarm;
+  const extraNodeIds: string[] = [];
+  if (swarm) {
+    for (const agent of swarm.agents) extraNodeIds.push(agent.id);
+    for (const task of swarm.tasks) {
+      if (task.publisherAgentId) extraNodeIds.push(task.publisherAgentId);
+      if (task.claimedByAgentId) extraNodeIds.push(task.claimedByAgentId);
+      if (task.assigneeAgentId) extraNodeIds.push(task.assigneeAgentId);
+    }
+  }
+  const slice = sliceTurnDetail(prev?.detail, detail, turn.round, stableTurn.items, extraNodeIds, isLastTurn);
+  const artifacts = fallbackArtifacts.filter((file) =>
+    file.round == null || !rounds.has(file.round) ? isLastTurn : file.round === turn.round);
+  const stableArtifacts = prev && sameShallowList(prev.artifacts, artifacts) ? prev.artifacts : artifacts;
+  const stablePreviews = sliceTurnPreviews(prev?.attachmentPreviews, attachmentPreviews, stableTurn.attachmentIds);
+  if (prev && prev.turn === stableTurn && prev.detail === slice && prev.swarm === swarm
+    && prev.swarmSource === detail.swarm && prev.swarmRound === turn.round
+    && prev.artifacts === stableArtifacts && prev.attachmentPreviews === stablePreviews) return prev;
+  return {
+    turn: stableTurn,
+    detail: slice,
+    swarm,
+    swarmSource: detail.swarm,
+    swarmRound: turn.round,
+    artifacts: stableArtifacts,
+    attachmentPreviews: stablePreviews
+  };
 }
 
 /** 提取失败节点中的错误摘要，避免失败原因被折叠隐藏 */
@@ -320,9 +526,16 @@ export function TaskThread(props: TaskThreadProps) {
     setRecallError(null);
   }, [task.id]);
 
-  const pendingIds = useMemo(() => new Set(pendingApprovals.map((a) => a.approvalId)), [pendingApprovals]);
-  const expertName = (id: string) =>
-    id === DEFAULT_GENERAL_EXPERT_ID ? "通用助手" : (experts.find((e) => e.id === id)?.name ?? id);
+  // 上游每次渲染都可能给出新的 pendingApprovals 数组（filter 结果）：
+  // 审批 ID 集合未变时沿用上一份 Set，避免流式渲染期间打断 TurnSection 的 memo
+  const pendingSignature = JSON.stringify(pendingApprovals.map((a) => a.approvalId));
+  const pendingIdsRef = useRef<{ signature: string; ids: Set<string> }>({ signature: "", ids: new Set<string>() });
+  if (pendingIdsRef.current.signature !== pendingSignature) {
+    pendingIdsRef.current = { signature: pendingSignature, ids: new Set(pendingApprovals.map((a) => a.approvalId)) };
+  }
+  const pendingIds = pendingIdsRef.current.ids;
+  const expertName = useCallback((id: string) =>
+    id === DEFAULT_GENERAL_EXPERT_ID ? "通用助手" : (experts.find((e) => e.id === id)?.name ?? id), [experts]);
   const turns = useMemo(
     () => groupTimelineTurns(task.prompt, task.attachmentIds ?? [], detail?.items ?? []),
     [task.prompt, task.attachmentIds, detail?.items]
@@ -334,7 +547,11 @@ export function TaskThread(props: TaskThreadProps) {
   const visibleTurns = useMemo(() => turns.filter(turn => turn.round !== 1 || turn.prompt || turn.attachmentIds.length), [turns]);
   const mutable = detail?.loaded && !task.workerId && !task.groupId && !task.parentTaskId && !task.untrustedEvent
     && !recalling && !queuedFollowUps.length && !pendingApprovals.length;
-  const recallTurn = async (round: number) => {
+  // 撤回动作读取最新状态（含每 32ms 变化的 lastSeq），但回调本身保持引用稳定，避免打断 TurnSection 的 memo
+  const recallStateRef = useRef({ recalling, visibleTurns, task, detail, confirmAction });
+  recallStateRef.current = { recalling, visibleTurns, task, detail, confirmAction };
+  const recallTurn = useCallback(async (round: number) => {
+    const { recalling, visibleTurns, task, detail, confirmAction } = recallStateRef.current;
     if (recalling) return;
     const later = visibleTurns.some(turn => turn.round > round);
     const count = visibleTurns.filter(turn => turn.round >= round).length;
@@ -355,7 +572,7 @@ export function TaskThread(props: TaskThreadProps) {
     } finally {
       setRecalling(false);
     }
-  };
+  }, []);
   const activePlan = useMemo(() => {
     const latestTurn = visibleTurns[visibleTurns.length - 1];
     if (!latestTurn || !detail) return null;
@@ -403,8 +620,34 @@ export function TaskThread(props: TaskThreadProps) {
       }).catch(() => undefined);
     return () => { active = false; };
   }, [task.id, task.round, task.status, task.updatedAt, detail?.loaded]);
-  const liveArtifactIds = new Set((detail?.items ?? []).flatMap((item) => item.kind === "artifact" ? [item.artifact.id] : []));
-  const fallbackArtifacts = artifactSnapshot?.taskId === task.id ? artifactSnapshot.files.filter((file) => !liveArtifactIds.has(file.id)) : [];
+  // 只在产物条目真正变化时重算：字符串 key 是原始值，流式期间保持不变，下游 memo 才不会被新数组打断
+  const liveArtifactKey = useMemo(
+    () => (detail?.items ?? []).flatMap((item) => item.kind === "artifact" ? [item.artifact.id] : []).join("|"),
+    [detail?.items]
+  );
+  const fallbackArtifacts = useMemo(() => {
+    if (artifactSnapshot?.taskId !== task.id) return [];
+    const live = new Set(liveArtifactKey ? liveArtifactKey.split("|") : []);
+    return artifactSnapshot.files.filter((file) => !live.has(file.id));
+  }, [artifactSnapshot, task.id, liveArtifactKey]);
+
+  // 每轮只把本轮相关的 detail 切片与稳定视图交给 TurnSection：流式期间未变化的轮次拿到同一个对象引用
+  const turnViewCacheRef = useRef(new Map<string, TurnView>());
+  const turnViews = useMemo(() => {
+    const cache = turnViewCacheRef.current;
+    const next = new Map<string, TurnView>();
+    if (detail) {
+      const rounds = new Set(visibleTurns.map((turn) => turn.round));
+      const lastKey = visibleTurns[visibleTurns.length - 1]?.key;
+      for (const turn of visibleTurns) {
+        next.set(turn.key, stabilizeTurnView(
+          cache.get(turn.key), turn, detail, rounds, turn.key === lastKey, fallbackArtifacts, attachmentPreviews
+        ));
+      }
+    }
+    turnViewCacheRef.current = next;
+    return next;
+  }, [visibleTurns, detail, fallbackArtifacts, attachmentPreviews]);
 
   const activeWorkStats = useMemo(() => {
     const nodes = Object.values(detail?.nodes ?? {}).filter((n) => !isSystemNodeId(n.nodeId));
@@ -414,9 +657,14 @@ export function TaskThread(props: TaskThreadProps) {
     return { nodeCount: workNodes.length, agentCount: agents.size };
   }, [detail?.nodes, task.round]);
 
-  const openVisualForNode = (nodeId?: string) => {
-    onOpenExecution?.(nodeId);
-  };
+  const stableOpenExecution = useStableCallback(onOpenExecution);
+  const openVisualForNode = useCallback((nodeId?: string) => stableOpenExecution(nodeId), [stableOpenExecution]);
+  // 传给 TurnSection 的回调统一用稳定的包装函数，父组件每次渲染的新闭包不会打断子组件 memo
+  const stableResolve = useStableCallback(onResolve);
+  const stableOpenChanges = useStableCallback(onOpenChanges);
+  const stableEditPrompt = useStableCallback(onEditPrompt);
+  const stableSendFollowUp = useStableCallback(onSendFollowUp);
+  const stableFillFollowUp = useStableCallback(onFillFollowUp);
   const workflow = activeWorkflow(task, detail)?.control;
   const failedStep = workflow?.retryable[0];
   const attention = !pendingApprovals.length && onOpenExecution && (failedStep || workflow?.paused);
@@ -484,33 +732,35 @@ export function TaskThread(props: TaskThreadProps) {
               {detail?.historyPruned && (
                 <div className="text-center text-xs text-fg-faint">早期执行记录已清理，以下为保留的记录。</div>
               )}
-              {visibleTurns.map((turn, idx) => (
-                <TurnSection
-                  key={`${task.id}_${turn.key}`}
-                  turn={turn}
-                  isFirstTurn={idx === 0}
-                  isLastTurn={idx === visibleTurns.length - 1}
-                  task={task}
-                  detail={detail}
-                  swarm={swarmForRound(detail?.swarm, turn.round)}
-                  expertName={expertName}
-                  pendingIds={pendingIds}
-                  approvalBusy={approvalBusy}
-                  fileStats={fileStats}
-                  attachmentPreviews={attachmentPreviews}
-                  fallbackArtifacts={fallbackArtifacts.filter((file) => file.round == null || !turns.some((entry) => entry.round === file.round) ? idx === visibleTurns.length - 1 : file.round === turn.round)}
-                  onPreviewImage={setLightboxImage}
-                  onEditPrompt={mutable && task.status !== "queued" && task.status !== "running" ? onEditPrompt : undefined}
-                  onRecallTurn={mutable ? () => recallTurn(turn.round) : undefined}
-                  onResolve={onResolve}
-                  onOpenChanges={onOpenChanges}
-                  onOpenVisual={openVisualForNode}
-                  onStop={props.onStop}
-                  onSendFollowUp={onSendFollowUp}
-                  onFillFollowUp={onFillFollowUp}
-                  followUpDisabled={followUpDisabled}
-                />
-              ))}
+              {visibleTurns.map((turn, idx) => {
+                const view = turnViews.get(turn.key);
+                return (
+                  <TurnSection
+                    key={`${task.id}_${turn.key}`}
+                    turn={view?.turn ?? turn}
+                    isFirstTurn={idx === 0}
+                    isLastTurn={idx === visibleTurns.length - 1}
+                    task={task}
+                    detail={view?.detail ?? detail}
+                    swarm={view?.swarm}
+                    expertName={expertName}
+                    pendingIds={pendingIds}
+                    approvalBusy={approvalBusy}
+                    fileStats={fileStats}
+                    attachmentPreviews={view?.attachmentPreviews ?? attachmentPreviews}
+                    fallbackArtifacts={view?.artifacts ?? EMPTY_ARTIFACTS}
+                    onPreviewImage={setLightboxImage}
+                    onEditPrompt={mutable && task.status !== "queued" && task.status !== "running" && onEditPrompt ? stableEditPrompt : undefined}
+                    onRecallTurn={mutable ? recallTurn : undefined}
+                    onResolve={stableResolve}
+                    onOpenChanges={stableOpenChanges}
+                    onOpenVisual={openVisualForNode}
+                    onSendFollowUp={onSendFollowUp ? stableSendFollowUp : undefined}
+                    onFillFollowUp={onFillFollowUp ? stableFillFollowUp : undefined}
+                    followUpDisabled={followUpDisabled}
+                  />
+                );
+              })}
               {/* 仅在对话完成后，在对话流末尾自然展示本次对话的修改文件汇总（去边框轻色块） */}
               {isTaskFinished && fileStats.length > 0 && (
                 <EditedFilesSummaryCard
@@ -638,7 +888,52 @@ export function TaskThread(props: TaskThreadProps) {
  * - 完成后：过程收起为「已处理 2m 13s · 读取 5 个文件 · 运行 2 条命令 ›」，最终回答以 Markdown 直接呈现；
  * - 待人工审批卡片始终暴露在主对话流中，不被折叠。
  */
-function TurnSection({
+/**
+ * 过程条目的稳定 key：优先用条目自带 id（nodeId / approvalId / jobId / terminal id 等），
+ * 不再用数组下标——过滤、重排后 React 复用错位会使整行重建，入场动画随之重播。
+ */
+function timelineItemBaseKey(item: TimelineItem): string {
+  switch (item.kind) {
+    case "plan":
+      return "plan";
+    case "node":
+      return `node:${item.nodeId}`;
+    case "terminal":
+      return `terminal:${item.id}`;
+    case "guardian-review":
+      return `guardian:${item.approvalId}`;
+    case "approval":
+      return `approval:${item.approval.approvalId}`;
+    case "job":
+      return `job:${item.jobId}`;
+    case "follow_up":
+      return `follow_up:${item.round}`;
+    case "vision":
+      // 图片分析没有下发 id，用附件 id 列表作为内容不变特征
+      return `vision:${item.attachmentIds.join(",")}`;
+    case "artifact":
+      return `artifact:${item.artifact.id}`;
+    case "worktree":
+      return `worktree:${item.action}:${item.branch}`;
+    case "finished":
+      return "finished";
+  }
+  // 未知类型（引擎新增）退化为 kind + 序号，避免崩溃
+  return String((item as { kind?: string }).kind ?? "unknown");
+}
+
+/** 同一标识重复出现时（如同一节点多次插入）补出现序号，顺序在流式追加下保持不变 */
+function timelineItemKeys(items: TimelineItem[]): string[] {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = timelineItemBaseKey(item);
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return n === 0 ? base : `${base}#${n}`;
+  });
+}
+
+const TurnSection = React.memo(function TurnSection({
   turn,
   isFirstTurn,
   isLastTurn,
@@ -657,7 +952,6 @@ function TurnSection({
   onResolve,
   onOpenChanges,
   onOpenVisual,
-  onStop,
   onSendFollowUp,
   onFillFollowUp,
   followUpDisabled
@@ -677,17 +971,18 @@ function TurnSection({
   fallbackArtifacts: AttachmentDisplay[];
   onPreviewImage: (img: AttachmentPreview) => void;
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
-  onRecallTurn?: () => void;
+  onRecallTurn?: (round: number) => void;
   onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
-  onStop?: () => void;
   onSendFollowUp?: (prompt: string) => Promise<void> | void;
   onFillFollowUp?: (prompt: string) => void;
   followUpDisabled?: boolean;
 }) {
   const confirmAction = useConfirmAction(JSON.stringify([task.id, turn.round, task.round, detail?.lastSeq]));
   const [manualProcessOpen, setManualProcessOpen] = useState<boolean | null>(null);
+  // 过程区容器的 fadeIn 只在本轮首次出现时播一次，折叠/展开或状态切换重挂时不再重播
+  const processEnter = useEnterOnce(`process:${task.id}:${turn.round}`);
 
 
   const finishItem = useMemo(
@@ -708,7 +1003,13 @@ function TurnSection({
     [turnStatus, finishItem, allNodes]);
 
   // 每个业务节点拆出「过程步骤」与「最终回答」：最后一次工具调用之后的正文即回答
+  // 流式期间每 32ms 会重建 detail，但已结算节点的步骤数组不变：复用上一次的 split 对象，
+  // 让下游 memo 组件（NodeActivity / ActivityLog）能真正跳过重渲染。
+  const splitCacheRef = useRef(new Map<string, { processSteps: NodeStep[]; finalText: string }>());
+  // map 本身也复用：值全部相同时沿用上一份 Map，ProcessItemView / NodeActivity 的 prop 才保持稳定
+  const splitMapRef = useRef<Map<string, { processSteps: NodeStep[]; finalText: string }>>(new Map());
   const nodeSplits = useMemo(() => {
+    const prevCache = splitCacheRef.current;
     const map = new Map<string, { processSteps: NodeStep[]; finalText: string }>();
     const daemonAnswer = getFinalAnswer(detail, turn.round);
     // 有了收口答案后，只把产出该答案的节点正文从过程里挑走；
@@ -731,9 +1032,18 @@ function TurnSection({
       const fallback = getNodeResultText(node);
       const resolved = split.finalText ? split : { processSteps: steps, finalText: fallback };
       const keepInProcess = turnStatus === "failed" || Boolean(daemonAnswer) && node.nodeId !== answerSource;
-      map.set(node.nodeId, keepInProcess ? { processSteps: steps, finalText: resolved.finalText } : resolved);
+      const candidate = keepInProcess ? { processSteps: steps, finalText: resolved.finalText } : resolved;
+      const cached = prevCache.get(node.nodeId);
+      const reusable = cached && cached.finalText === candidate.finalText &&
+        cached.processSteps.length === candidate.processSteps.length &&
+        cached.processSteps.every((step, i) => step === candidate.processSteps[i]);
+      map.set(node.nodeId, reusable ? cached : candidate);
     }
-    return map;
+    splitCacheRef.current = map;
+    const prevMap = splitMapRef.current;
+    const stable = prevMap.size === map.size && [...map].every(([id, value]) => prevMap.get(id) === value) ? prevMap : map;
+    splitMapRef.current = stable;
+    return stable;
   }, [workNodes, detail, turn.round, turnStatus]);
 
   const finalResult = useMemo(() => {
@@ -870,16 +1180,17 @@ function TurnSection({
     return parts.join(" · ");
   }, [multiStep, workNodes, allSteps, allNodes, omitted]);
 
+  const flowKeys = timelineItemKeys(processItems);
   const flow = detail ? (
     <div className="flex min-w-0 flex-col gap-1.5">
       {processItems.map((item, i) => (
         <ProcessItemView
-          key={item.kind === "guardian-review" ? `guardian-${item.approvalId}` : i}
+          key={flowKeys[i]}
           item={item}
-          detail={detail}
+          node={item.kind === "node" ? detail.nodes[item.nodeId] : undefined}
           multiStep={multiStep}
           turnFinished={isFinished}
-          nodeSplits={nodeSplits}
+          split={item.kind === "node" ? nodeSplits.get(item.nodeId) : undefined}
           expertName={expertName}
           fileStats={fileStats}
           onOpenChanges={onOpenChanges}
@@ -889,10 +1200,12 @@ function TurnSection({
     </div>
   ) : null;
 
+  // 图片分析条目的稳定 key（与 visionFlow 一致，不用下标）
+  const visionKeys = timelineItemKeys(visionItems);
   const visionFlow = detail && visionItems.length > 0 ? (
     <div className="flex min-w-0 flex-col gap-1.5">
       {visionItems.map((item, i) => (
-        <VisionActivity key={i} item={item} />
+        <VisionActivity key={visionKeys[i]} item={item} />
       ))}
     </div>
   ) : null;
@@ -947,7 +1260,7 @@ function TurnSection({
               description: "后续对话将被移除，已修改的文件会保留。", confirmLabel: "重新执行", tone: "warn" })) return false;
             await onEditPrompt(value, turn.attachmentIds, turn.round);
           } : undefined}
-          onRecall={onRecallTurn}>
+          onRecall={onRecallTurn ? () => onRecallTurn(turn.round) : undefined}>
           <div className="max-w-[85%] rounded-[18px] bg-bubble px-5 py-3.5 text-[14px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
             {turn.prompt}
           </div>
@@ -959,7 +1272,8 @@ function TurnSection({
 
       {isRunning && !compactProcess && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          <WorkingIndicator label={liveLabel} held={Boolean(workflow?.paused || (workflow?.retryable.length && !runningNode))}
+          <WorkingIndicator label={liveLabel} enterKey={`working:${task.id}:${turn.round}`}
+            held={Boolean(workflow?.paused || (workflow?.retryable.length && !runningNode))}
             startedAt={compacting ? undefined : timing.start}
             className="min-w-[min(240px,100%)] flex-1"
             retryAt={!compacting && !pendingApprovalItems.length && runningNode?.modelRetry && runningNode.updatedAt
@@ -982,14 +1296,10 @@ function TurnSection({
           tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
         />
       )}
-      {multiStep && (isRunning || processOpen) && (
-        <ExecutionTimeline nodes={workNodes} live={isRunning && !workflow?.paused} expertName={expertName} inspect={onOpenVisual}
-          steps={compactProcess ? { open: processOpen, toggle: () => setManualProcessOpen(!processOpen) } : undefined} />
-      )}
       {operation && <RunningOperation {...operation} workspace={detail?.worktree?.worktreePath || task.worktreePath || task.workspacePath}
-        inspect={onOpenVisual} stop={onStop} />}
+        inspect={onOpenVisual} />}
       {hasVisibleProcess && processOpen && flow && (
-        <div aria-label="执行过程" className="thread-enter min-w-0 border-l border-line pl-3">
+        <div aria-label="执行过程" className={`${processEnter} min-w-0 border-l border-line pl-3`}>
           {flow}
         </div>
       )}
@@ -1073,7 +1383,7 @@ function TurnSection({
       )}
     </div>
   );
-}
+});
 
 /** 图片分析属于任务结论，完整展示（只做 Markdown 排版），不参与执行步骤折叠 */
 function VisionActivity({ item }: { item: Extract<TimelineItem, { kind: "vision" }> }) {
@@ -1094,22 +1404,24 @@ function VisionActivity({ item }: { item: Extract<TimelineItem, { kind: "vision"
 }
 
 /** 过程流中的单个时间线项 */
-function ProcessItemView({
+const ProcessItemView = React.memo(function ProcessItemView({
   item,
-  detail,
+  node,
   multiStep,
   turnFinished,
-  nodeSplits,
+  split,
   expertName,
   fileStats,
   onOpenChanges,
   onOpenVisual
 }: {
   item: TimelineItem;
-  detail: TaskDetail;
+  /** 本项对应的业务节点（仅 kind=node 有值）；不再传整份 detail，避免流式刷新打断 memo */
+  node?: NodeState;
   multiStep: boolean;
   turnFinished: boolean;
-  nodeSplits: Map<string, { processSteps: NodeStep[]; finalText: string }>;
+  /** 本节点对应的步骤拆分结果（不再传整份 nodeSplits Map，其它节点更新不打断本项 memo） */
+  split?: { processSteps: NodeStep[]; finalText: string };
   expertName: (id: string) => string;
   fileStats: FileChangeStat[];
   onOpenChanges: (filePath?: string) => void;
@@ -1121,7 +1433,6 @@ function ProcessItemView({
       // 多步骤计划由顶部计划清单承载；单步骤直出不渲染“已制定计划”样板行（对齐 Codex 简洁呈现）
       return null;
     case "node": {
-      const node = detail.nodes[item.nodeId];
       if (!node) return null;
       if (isSystemNodeId(node.nodeId)) {
         // 规划 / 汇总节点只展示其思考，不展示内部 JSON 等中间产物
@@ -1139,7 +1450,7 @@ function ProcessItemView({
       return (
         <NodeActivity
           node={node}
-          split={nodeSplits.get(node.nodeId)}
+          split={split}
           multiStep={multiStep}
           turnFinished={turnFinished}
           expertName={expertName}
@@ -1194,10 +1505,10 @@ function ProcessItemView({
     default:
       return null;
   }
-}
+});
 
 /** 业务节点的过程：单步骤任务直接平铺；多步骤任务每个节点一个可折叠分组 */
-function NodeActivity({
+const NodeActivity = React.memo(function NodeActivity({
   node,
   split,
   multiStep,
@@ -1283,7 +1594,7 @@ function NodeActivity({
       {open && hasBody && <div className="mt-1 pl-4">{body}</div>}
     </div>
   );
-}
+});
 
 function WorktreeRow({
   item,

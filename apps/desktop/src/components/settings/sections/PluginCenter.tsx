@@ -102,18 +102,17 @@ interface LibraryProps {
   children?: React.ReactNode;
   headingActions?: HTMLElement | null;
   onNavigate?: (section: string, tab?: string) => void;
-  fullAccess?: boolean;
   tabRequest?: { value: string };
   legacy?: Omit<PluginsHarnessModalProps, "onClose" | "connected">;
 }
 
 export function PluginCenter({ children }: React.PropsWithChildren = {}) {
-  const { connected, headingActions, onNavigate, tabRequest, daemon } = useSettings();
+  const { connected, headingActions, onNavigate, tabRequest } = useSettings();
   return <PluginLibrary connected={connected} headingActions={headingActions} onNavigate={onNavigate}
-    tabRequest={tabRequest} fullAccess={daemon?.settings.sandbox.mode === "full-access"}>{children}</PluginLibrary>;
+    tabRequest={tabRequest}>{children}</PluginLibrary>;
 }
 
-export function PluginLibrary({ connected, onClose, legacy, headingActions, onNavigate, tabRequest, fullAccess, children }: LibraryProps) {
+export function PluginLibrary({ connected, onClose, legacy, headingActions, onNavigate, tabRequest, children }: LibraryProps) {
   const { ask, confirmation } = usePluginConfirmation();
   const { lang, t: translate } = useI18n();
   const en = lang === "en";
@@ -545,7 +544,7 @@ export function PluginLibrary({ connected, onClose, legacy, headingActions, onNa
     <PluginCategories rows={results} selected={filter} onSelect={setFilter} />
     <PluginConflictNote conflicts={data.conflicts} />
     {(showMcpMarket || visible.some(item => item.categories.includes("mcp"))) && mcpBlocker &&
-      <McpPolicyNotice blocker={mcpBlocker} fullAccess={fullAccess} navigate={onNavigate}/>}
+      <McpPolicyNotice blocker={mcpBlocker} navigate={onNavigate}/>}
     {repair && <FigmaConnection item={repair} configured={configuredMcpIds} request={requestRpc}
       onClose={() => setRepair(undefined)} refresh={load} blocked={!!mcpBlocker || !mcpAvailable}/>}
     {filter === "mcp" && (!connected || mcpAvailable === false) && <div role="alert"><Note tone="err">

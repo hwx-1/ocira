@@ -64,7 +64,7 @@ describe("统一开关卡片式 MCP 市场与自动连接", () => {
       <McpPresetSetup
         entry={figma}
         busy={false}
-        blocker="never"
+        blocker="read-only"
         run={vi.fn()}
         request={vi.fn()}
         onSaved={vi.fn()}
@@ -72,7 +72,7 @@ describe("统一开关卡片式 MCP 市场与自动连接", () => {
       />
     );
     expect(html).toContain("一键浏览器授权并连接");
-    expect(html).toContain("从不询问");
+    expect(html).toContain("只读模式");
     expect(html).toContain("打开设置");
     expect(html).toContain("高级配置");
     expect(html).toContain("oc-mcp-segments");

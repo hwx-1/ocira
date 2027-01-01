@@ -2,7 +2,6 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DesktopSearch, searchDestinations } from "./DesktopSearch";
-import { executionIntervals } from "./thread/ExecutionTimeline";
 import { bindingOf, findConflicts } from "../lib/shortcuts";
 import { normalizeDesktopPrefs } from "../lib/prefs";
 import { useShell } from "../store/shell";
@@ -89,31 +88,5 @@ describe("manual task details", () => {
     initial.setDockOpen(false);
     initial.hideTaskSummary();
     expect(useShell.getState()).toMatchObject({ dockOpen: false, dockTab: "terminal", dockWidth: 534 });
-  });
-});
-
-describe("measured execution intervals", () => {
-  const a = { nodeId: "a", status: "completed" as const, startedAt: 10, completedAt: 20 };
-  const b = { nodeId: "b", status: "running" as const, startedAt: 15 };
-
-  it("positions concurrent work relative to the start of the turn", () => {
-    const span = executionIntervals([b, a], 30, true);
-    expect(span?.parallel).toBe(true);
-    expect(span?.rows).toMatchObject([{ offset: 0, width: .5, duration: 10 }, { offset: .25, width: .75, duration: 15 }]);
-  });
-
-  it("does not label back-to-back work parallel or synthesize missing end times", () => {
-    expect(executionIntervals([a, { ...b, startedAt: 20 }], 30, true)?.parallel).toBe(false);
-    expect(executionIntervals([a, b], 30, false)).toBeNull();
-    expect(executionIntervals([a, { ...b, startedAt: 31 }], 30, true)).toBeNull();
-  });
-
-  it("measures only concurrent branches, including nested intervals, between serial steps", () => {
-    const step = (nodeId: string, startedAt: number, completedAt: number) => ({ ...a, nodeId, startedAt, completedAt });
-    const span = executionIntervals([step("prep", 1, 10), step("build", 10, 90), step("test", 30, 50),
-      step("read", 55, 65), step("verify", 90, 100)], 110, false);
-    expect(span?.rows.map(row => [row.node.nodeId, row.offset, row.width])).toEqual([
-      ["build", 0, 1], ["test", .25, .25], ["read", .5625, .125]
-    ]);
   });
 });

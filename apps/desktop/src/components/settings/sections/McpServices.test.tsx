@@ -1,9 +1,12 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { figmaConnectionKind, MAINSTREAM_MCP_BY_ID } from "@myagent/protocol-sdk";
+import { figmaConnectionKind, MAINSTREAM_MCP_BY_ID, resolveEngineSettings } from "@myagent/protocol-sdk";
 import { setLanguage } from "../../../lib/i18n";
+import { SettingsProvider, type SettingsContextValue } from "../context";
 import { McpServices, McpPolicyNotice } from "./McpServices";
+import { ApprovalOptions, McpApprovalOptions } from "./PermissionOptions";
+import { ConfigurationSection } from "./ConfigurationSection";
 import { mcpIssue, mcpTargetLabel } from "./mcp-present";
 import { buildCatalog, emptyCatalog } from "./plugin-catalog";
 
@@ -41,13 +44,94 @@ describe("MCP presentation", () => {
     }
   });
 
-  it("keeps revocation available while paused without recommending an unavailable approval policy", () => {
+  it("keeps revocation available while paused and only shows sandbox/network blockers", () => {
     expect(view(true)).not.toContain("修复连接");
     expect(view(true)).toMatch(/role="switch" aria-checked="true" aria-label="Figma" class=/);
-    const policy = renderToStaticMarkup(<McpPolicyNotice blocker="never" fullAccess/>);
-    expect(policy).toContain("全部询问");
-    expect(policy).not.toContain("按风险");
+    const readOnlyNotice = renderToStaticMarkup(<McpPolicyNotice blocker="read-only"/>);
+    expect(readOnlyNotice).toContain("只读模式");
+    expect(readOnlyNotice).toContain("查看权限设置");
+    expect(readOnlyNotice).not.toContain("从不询问");
     setLanguage("en");
     expect(renderToStaticMarkup(<McpPolicyNotice blocker="offline"/>)).toContain("Network settings");
+  });
+
+  it("clarifies in ApprovalOptions that Never ask does not pause MCP connections and renders independent McpApprovalOptions", () => {
+    const makeContext = (overrides: Parameters<typeof resolveEngineSettings>[0]) => {
+      const settings = resolveEngineSettings(overrides);
+      return {
+        daemon: {
+          settings,
+          overrides: {},
+          defaults: settings,
+          path: "",
+          connected: true,
+          loading: false,
+          saving: false,
+          ready: true,
+          error: null,
+          refresh: async () => {},
+          update: async () => {},
+          reset: async () => {}
+        },
+        prefs: {} as SettingsContextValue["prefs"],
+        updatePrefs: () => {},
+        connected: true,
+        overview: null,
+        session: null,
+        onRefreshLocal: () => {},
+        onManageModels: () => {},
+        onLogout: () => {},
+        onOpenWeb: () => {},
+        onNavigate: () => {}
+      } satisfies SettingsContextValue;
+    };
+
+    const askCtx = makeContext({ sandbox: { mode: "full-access" }, approval: { policy: "never", mcpApproval: "ask" } });
+    const zhHtml = renderToStaticMarkup(
+      <SettingsProvider value={askCtx}>
+        <ApprovalOptions disabled={false} onChange={() => {}} />
+        <McpApprovalOptions disabled={false} onChange={() => {}} />
+      </SettingsProvider>
+    );
+    expect(zhHtml).toContain("不会暂停 MCP 连接");
+    expect(zhHtml).toContain("直接拒绝");
+    expect(zhHtml).not.toContain("」会暂停 MCP 连接");
+    expect(zhHtml).not.toContain("返回插件");
+    expect(zhHtml).toContain("MCP 工具审批");
+    expect(zhHtml).toContain("每次询问");
+    expect(zhHtml).toContain("只读工具自动允许");
+    expect(zhHtml).toContain("全部自动允许");
+    expect(zhHtml).toContain("连接握手与工具列表拉取独立于审批");
+
+    const roCtx = makeContext({ sandbox: { mode: "full-access" }, approval: { policy: "never", mcpApproval: "read-only" } });
+    const roHtml = renderToStaticMarkup(
+      <SettingsProvider value={roCtx}>
+        <ApprovalOptions disabled={false} onChange={() => {}} />
+      </SettingsProvider>
+    );
+    expect(roHtml).toContain("只读 MCP 工具自动执行");
+
+    const autoCtx = makeContext({ sandbox: { mode: "full-access" }, approval: { policy: "never", mcpApproval: "auto" } });
+    const configHtml = renderToStaticMarkup(
+      <SettingsProvider value={autoCtx}>
+        <ConfigurationSection />
+      </SettingsProvider>
+    );
+    expect(configHtml).toContain("全部自动允许");
+    expect(configHtml).toContain('aria-pressed="true"');
+
+    setLanguage("en");
+    const enHtml = renderToStaticMarkup(
+      <SettingsProvider value={askCtx}>
+        <ApprovalOptions disabled={false} onChange={() => {}} />
+        <McpApprovalOptions disabled={false} onChange={() => {}} />
+      </SettingsProvider>
+    );
+    expect(enHtml).toContain("does not pause MCP connections");
+    expect(enHtml).toContain("denied without prompting");
+    expect(enHtml).not.toContain("Never ask pauses MCP connections");
+    expect(enHtml).toContain("MCP tool approval");
+    expect(enHtml).toContain("Auto-allow read-only tools");
+    expect(enHtml).toContain("Auto-allow all tools");
   });
 });

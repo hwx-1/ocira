@@ -36,7 +36,6 @@ export const MCP_CATEGORY_LABELS: Record<McpMarketFilter, [string, string]> = {
 
 const MCP_BLOCKER_NOTES: Record<string, [string, string]> = {
   "read-only": ["当前沙箱为只读模式，无法连接 MCP。", "Read-only mode blocks MCP connections."],
-  never: ["「从不询问」审批策略会禁用 MCP。请在设置中选择「全部询问」或「按风险」。", "Never ask blocks MCP. Choose Always ask or By risk in Settings."],
   offline: ["当前网络策略禁止连接 MCP。", "The current network policy blocks MCP."]
 };
 
@@ -731,7 +730,7 @@ export function McpPresetSetup({
       {blockerMessage && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-bg px-3 py-2 text-xs text-fg" role="alert">
           <span>{blockerMessage}</span>
-          <Button onClick={() => openSettings("configuration")}>{en ? "Open settings" : "打开设置"}</Button>
+          <Button onClick={() => openSettings("general")}>{en ? "Open settings" : "打开设置"}</Button>
         </div>
       )}
 

@@ -65,6 +65,7 @@ export type McpApprovalHandler = (request: ToolTrace & {
   abortSignal?: AbortSignal;
   endpoint?: string;
   startProcess?: { command: string; args: string[]; cwd: string };
+  phase?: "connect" | "call";
   pluginId: string;
   serverName: string;
   toolName: string;
@@ -72,7 +73,7 @@ export type McpApprovalHandler = (request: ToolTrace & {
   readOnly: boolean;
   taskId?: string;
   riskLevel?: "medium" | "high";
-}) => Promise<boolean | { approved: boolean; scope?: "once" | "session" | "plugin-version" }>;
+}) => Promise<boolean | { approved: boolean; scope?: "once" | "session" | "plugin-version"; reason?: string }>;
 
 export interface McpAuditSink {
   (entry: { pluginId: string; action: "process_started" | "process_exited" | "tool_called"; decision: "allowed" | "denied" | "recorded"; summary: string }): void;

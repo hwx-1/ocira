@@ -7,7 +7,7 @@ import type { RemoteComputerSessionInfo, RemoteScreenshotResult } from "@myagent
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { openExternal } from "../../../lib/cloud-client";
 import { useI18n } from "../../../lib/i18n";
-import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
+import { approvalLabelKey, isFullAccessAutoApproval } from "../../../lib/permission-presets";
 import { useSettings } from "../context";
 import { SettingsConfirmDialog } from "../SettingsConfirmDialog";
 import { Button, Card, Note, Row, SectionDescription, Segmented, Select, Switch } from "../primitives";
@@ -100,7 +100,7 @@ export function ComputerUseSection() {
   </>;
 
   const readOnly = sandbox.mode === "read-only";
-  const automatic = activePermissionPreset(sandbox.mode, approval.policy) === "full-access";
+  const automatic = isFullAccessAutoApproval(sandbox.mode, approval.policy);
   const denied = !automatic && approval.policy === "never";
   const warn = enabled && !readOnly && (automatic || allowAnyApp);
   const Icon = !enabled || readOnly ? ShieldOff : warn ? ShieldAlert : ShieldCheck;

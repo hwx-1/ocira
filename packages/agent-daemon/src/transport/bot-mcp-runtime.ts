@@ -29,8 +29,9 @@ interface BotApproval {
   actionType: "mcp.tool";
   taskId: string;
   riskLevel: "high";
-  requireHuman: true;
   desktopOnly: true;
+  readOnlyMcp?: boolean;
+  mcpOperation?: "connect" | "tool" | "grant";
   summary: string;
   payload: { command?: string; [key: string]: unknown };
 }
@@ -46,7 +47,7 @@ interface BotMcpAttemptOptions {
  * ownership and the current round before and after every approval. */
 export function botMcpForAttempt(
   taskId: string, signal: AbortSignal, active: () => BotAttempt | undefined,
-  approve: (params: BotApproval, signal?: AbortSignal) => Promise<{ approved: boolean }>,
+  approve: (params: BotApproval, signal?: AbortSignal) => Promise<{ approved: boolean; blockedByPolicy?: boolean; feedback?: string }>,
   emit: McpToolEventSink, expertId?: string, options?: BotMcpAttemptOptions
 ): NodeToolSession | undefined {
   const entry = active();
@@ -85,12 +86,19 @@ export function botMcpForAttempt(
     if (!preset) return { granted: false, message: "不支持该 MCP 预设。" };
     const detail = mcpPresetDetail(preset);
     const decision = await approve({
-      taskId, actionType: "mcp.tool", riskLevel: "high", requireHuman: true, desktopOnly: true,
+      taskId, actionType: "mcp.tool", riskLevel: "high", desktopOnly: true, mcpOperation: "grant",
       summary: preset.summary,
       payload: { command: detail, service: target, attemptId: entry.attemptId, round: task.round }
     }, grantSignal);
     grantSignal.throwIfAborted();
-    if (!decision.approved) return { granted: false, message: "用户未授权配置该服务；如需使用可在 Bot 工具或插件中心手动添加。" };
+    if (!decision.approved) {
+      return {
+        granted: false,
+        message: decision.blockedByPolicy && decision.feedback
+          ? decision.feedback
+          : "用户未授权配置该服务；如需使用可在 Bot 工具或插件中心手动添加。"
+      };
+    }
     if (!live()) return { granted: false, message: "任务状态或权限已变更，未能保存服务。" };
     const saved = botId
       ? (() => {
@@ -116,12 +124,16 @@ export function botMcpForAttempt(
     approve: async request => {
       const { command, summary } = mcpReview(request);
       const decision = await approve({
-        taskId, actionType: "mcp.tool", riskLevel: "high", requireHuman: true, desktopOnly: true,
+        taskId, actionType: "mcp.tool", riskLevel: "high", desktopOnly: true,
+        readOnlyMcp: request.readOnly,
+        mcpOperation: request.phase === "connect" ? "connect" : "tool",
         summary,
         payload: { command, pluginId: request.pluginId, args: request.args, attemptId: entry.attemptId,
           round: task.round, nodeId: request.nodeId, toolCallId: request.toolCallId }
       }, request.abortSignal);
-      return decision.approved;
+      return decision.approved
+        ? true
+        : { approved: false, ...(decision.blockedByPolicy && decision.feedback ? { reason: decision.feedback } : {}) };
     }
   });
   return {

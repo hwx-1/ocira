@@ -17,7 +17,6 @@ import { filterMainstreamMcp, MCP_CATEGORY_LABELS, mcpAuthBadge, type McpMarketF
 
 const warnings: Record<string, [string, string]> = {
   "read-only": ["当前为只读模式，无法连接 MCP。", "Read-only mode blocks MCP connections."],
-  never: ["「从不询问」会拒绝 MCP 请求。请在设置中选择「全部询问」或「按风险」。", "Never ask blocks MCP. Choose Always ask or By risk in Settings."],
   offline: ["当前网络策略禁止连接 MCP。", "The current network policy blocks MCP."],
   expert: ["当前专家的工具权限不包含 MCP。", "This expert does not have MCP access."],
   model: ["对话模型不支持平台工具，请选择支持工具调用的模型。", "Choose a chat model that supports tool calls."]
@@ -167,8 +166,8 @@ export function BotMcpSettings({ bot }: { bot: { id: string; updatedAt: number }
       )}
       {block && <div className="rounded-lg bg-amber-bg p-2 text-fg">
         {warnings[block]?.[en ? 1 : 0]}
-        {["never", "read-only", "offline"].includes(block) &&
-          <button type="button" className={action} onClick={() => openSettings("configuration")}>{en ? "Open settings" : "打开设置"}</button>}
+        {["read-only", "offline"].includes(block) &&
+          <button type="button" className={action} onClick={() => openSettings("general")}>{en ? "Open settings" : "打开设置"}</button>}
       </div>}
       {adding && <TeamDialog title={en ? "Add MCP server" : "添加 MCP 服务"} onClose={() => { if (!busy) setAdding(false); }}>
         <div className="grid gap-3.5 text-[13px]">

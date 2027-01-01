@@ -76,7 +76,7 @@ function Request({ item, clear }: { item: Review; clear: () => void }) {
         </button>
         {item.kind === "settings"
           ? <button className="oc-button oc-button--primary" disabled={busy}
-              onClick={() => { clear(); openSettings("configuration"); }}>{en ? "Open settings" : "打开设置"}</button>
+              onClick={() => { clear(); openSettings("general"); }}>{en ? "Open settings" : "打开设置"}</button>
           : <button className="oc-button oc-button--primary" disabled={busy} onClick={() => void decide(true)}>
               {item.kind === "grant" ? (en ? "Grant and continue" : "授权并继续") : en ? "Allow once" : "允许一次"}
             </button>}

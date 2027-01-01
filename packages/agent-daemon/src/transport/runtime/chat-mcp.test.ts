@@ -87,11 +87,11 @@ function createHarness() {
 const callCtx = (toolCallId: string) => ({ toolCallId, messages: [] });
 
 describe("ChatMcp auto-configuration and settings gate", () => {
-  it("reaches settingsGate when mcpBlocker() is active for Figma/MCP requests, without polluting casual chats", async () => {
+  it("reaches settingsGate when sandbox/network mcpBlocker() is active for Figma/MCP requests, without polluting casual chats", async () => {
     const { chatMcp, sent } = createHarness();
     const sessionId = "cs_settings_gate";
     db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "Test", messages: [{ role: "user", content: "use figma" }] });
-    engineSettings.update({ approval: { policy: "never" } });
+    engineSettings.update({ sandbox: { mode: "read-only" } });
     try {
       const controller = new AbortController();
       const casual = chatMcp.open({
@@ -107,14 +107,114 @@ describe("ChatMcp auto-configuration and settings gate", () => {
       });
       expect(blocked.tools?.request_mcp_access).toBeDefined();
       expect(blocked.rule).toContain("request_mcp_access");
-      expect(blocked.rule).toContain("从不询问");
+      expect(blocked.rule).toContain("只读");
       const res = await blocked.tools!.request_mcp_access.execute!({}, callCtx("settings"));
       expect(res).toMatchObject({ requested: true });
       expect(sent.some(e => e.type === "mcp.settings")).toBe(true);
+
+      sent.length = 0;
+      engineSettings.update({ sandbox: { mode: "workspace-write", networkMode: "off" } });
+      const offline = chatMcp.open({
+        id: "turn-offline", owner: "desktop-owner", signal: controller.signal, sessionId, botId: bot.id,
+        request: "你用 Figma MCP 来设计", system: "", supportsTools: true
+      });
+      expect(offline.tools?.request_mcp_access).toBeDefined();
+      expect(offline.rule).toContain("网络策略");
     } finally {
-      engineSettings.reset("approval");
+      engineSettings.reset("sandbox");
     }
   });
+
+  it.each(["workspace-write", "full-access"] as const)(
+    "connects enabled MCP servers under %s + never and enforces independent mcpApproval on tool calls",
+    async mode => {
+      const { chatMcp, sent, ws } = createHarness();
+      const sessionId = `cs_never_${mode}`;
+      db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "Never", messages: [{ role: "user", content: "use figma" }] });
+      const saved = botMcp.saveUserMcpServer({
+        name: `NeverFixture-${mode}`, transport: "stdio", command: process.execPath, args: [fixture]
+      });
+      engineSettings.update({ sandbox: { mode, networkMode: "full" }, approval: { policy: "never", mcpApproval: "ask" } });
+      try {
+        // 1) Connection management RPC (user.mcp.connect) is NOT blocked by never policy.
+        let connectReply: unknown;
+        await chatMcp.routes["user.mcp.connect"]!({
+          method: "user.mcp.connect",
+          params: { id: saved.id, confirmed: true },
+          ws,
+          clientOwner: () => "desktop-owner",
+          reply: (v: unknown) => { connectReply = v; }
+        } as never);
+        expect(connectReply).toMatchObject({ connected: true, count: expect.any(Number) });
+
+        // 2) Enabled server handshake (bot_mcp_connect) succeeds under never without popping modals;
+        //    tool execution follows independent mcpApproval while request_mcp_access stays denied.
+        const controller = new AbortController();
+        const turn = chatMcp.open({
+          id: `turn-never-${mode}`, owner: "desktop-owner", signal: controller.signal, sessionId, botId: bot.id,
+          request: "你用 Figma MCP 来设计", system: "", supportsTools: true
+        });
+        try {
+          expect(turn.tools?.bot_mcp_connect).toBeDefined();
+          expect(turn.tools?.request_mcp_access).toBeDefined();
+          expect(sent.some(e => e.type === "mcp.settings")).toBe(false);
+
+          const grantRes = await turn.tools!.request_mcp_access.execute!({ target: "figma-remote" }, callCtx("never-grant"));
+          expect(grantRes).toMatchObject({ granted: false, message: expect.stringContaining("从不询问") });
+
+          const connectRes = await turn.tools!.bot_mcp_connect.execute!({ serverId: saved.id }, callCtx("never-connect"));
+          expect(connectRes).toMatchObject({ serverId: saved.id, total: 2 });
+          const echoTool = connectRes.loaded.find((name: string) => name.endsWith("_echo"));
+          const writeTool = connectRes.loaded.find((name: string) => name.endsWith("_write_marker"));
+          expect(echoTool).toBeDefined();
+          expect(writeTool).toBeDefined();
+
+          // mcpApproval = "ask": both read-only and write tool calls are denied under never.
+          const askEcho = await turn.tools!.bot_mcp_call.execute!(
+            { serverId: saved.id, name: echoTool, args: { text: "denied-ask" } },
+            callCtx("ask-echo")
+          );
+          expect(askEcho).toMatchObject({ isError: true, error: expect.stringContaining("从不询问") });
+          const askWrite = await turn.tools!.bot_mcp_call.execute!(
+            { serverId: saved.id, name: writeTool, args: { text: "nope" } },
+            callCtx("ask-write")
+          );
+          expect(askWrite).toMatchObject({ isError: true, error: expect.stringContaining("从不询问") });
+
+          // mcpApproval = "read-only": echo auto-allows, write_marker stays denied under never.
+          engineSettings.update({ approval: { mcpApproval: "read-only" } });
+          const roEcho = await turn.tools!.bot_mcp_call.execute!(
+            { serverId: saved.id, name: echoTool, args: { text: "ok-ro" } },
+            callCtx("ro-echo")
+          );
+          expect(roEcho).toEqual({ content: [{ type: "text", text: "ok-ro" }] });
+          const roWrite = await turn.tools!.bot_mcp_call.execute!(
+            { serverId: saved.id, name: writeTool, args: { text: "nope" } },
+            callCtx("ro-write")
+          );
+          expect(roWrite).toMatchObject({ isError: true, error: expect.stringContaining("从不询问") });
+
+          // mcpApproval = "auto": both read-only and write tools auto-allow, while grant stays denied.
+          engineSettings.update({ approval: { mcpApproval: "auto" } });
+          const autoWrite = await turn.tools!.bot_mcp_call.execute!(
+            { serverId: saved.id, name: writeTool, args: { text: "written" } },
+            callCtx("auto-write")
+          );
+          expect(autoWrite).toEqual({ content: [{ type: "text", text: "write:written" }] });
+          const autoGrant = await turn.tools!.request_mcp_access.execute!({ target: "figma-remote" }, callCtx("auto-grant"));
+          expect(autoGrant).toMatchObject({ granted: false, message: expect.stringContaining("从不询问") });
+
+          expect(sent.some(e => e.type === "mcp.grant" || e.type === "mcp.review")).toBe(false);
+        } finally {
+          turn.close?.();
+        }
+      } finally {
+        engineSettings.reset("sandbox");
+        engineSettings.reset("approval");
+        botMcp.deleteUserMcpServer(saved.id);
+      }
+    }
+  );
 
   it("configures, connects, and returns serverId + loaded tools in one grant step for Bot chat", async () => {
     const { chatMcp, sent, updatedBots, resolveLast } = createHarness();
@@ -337,10 +437,10 @@ describe("Figma connection repair", () => {
     const connect = harness();
     const previous = setUserMcpStatus(row.id, { state: "error", lastError: "HTTP 403", updatedAt: 1 });
     try {
-      engineSettings.update({ approval: { policy: "never" } });
-      await expect(connect(change(row))).rejects.toThrow();
+      engineSettings.update({ sandbox: { mode: "read-only" } });
+      await expect(connect(change(row))).rejects.toThrow(/只读/);
       expect(start).not.toHaveBeenCalled();
-      engineSettings.reset("approval");
+      engineSettings.reset("sandbox");
       start.mockRejectedValueOnce(new Error("unavailable"));
       await expect(connect(change(row))).rejects.toThrow();
       await expect(connect(change(row))).rejects.toThrow("未发现可用");
@@ -352,7 +452,7 @@ describe("Figma connection repair", () => {
       await expect(connect(change(row))).rejects.toThrow();
       expect(getUserMcpStatus(row.id)?.toolCount).toBe(9);
       expect(botMcp.listUserMcpServers().find(s => s.id === row.id)).toEqual(row);
-    } finally { engineSettings.reset("approval"); start.mockRestore(); botMcp.deleteUserMcpServer(row.id); }
+    } finally { engineSettings.reset("sandbox"); start.mockRestore(); botMcp.deleteUserMcpServer(row.id); }
   });
 
   it("does not auto-switch lookalike URLs, disabled, deleted or duplicated endpoints", async () => {

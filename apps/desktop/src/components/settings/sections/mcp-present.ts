@@ -37,14 +37,7 @@ export function mcpTargetLabel(server: Pick<BotMcpServerConfig, "transport" | "u
   } catch { return "HTTP"; }
 }
 
-export function mcpBlockerAction(reason: string, fullAccess: boolean, en: boolean) {
-  if (reason === "never") return {
-    route: "configuration", tab: "approval",
-    action: en ? "Change approvals" : "调整审批策略",
-    description: fullAccess
-      ? en ? "Never ask blocks MCP. Choose Always ask to resume." : "「从不询问」会禁用 MCP。请改为「全部询问」后再连接。"
-      : en ? "Never ask blocks MCP. Choose Always ask or By risk." : "「从不询问」会禁用 MCP。请改为「按风险」或「全部询问」。"
-  } as const;
+export function mcpBlockerAction(reason: string, en: boolean) {
   if (reason === "offline") return {
     route: "general", tab: "execution",
     action: en ? "Network settings" : "查看网络设置",

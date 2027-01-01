@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveEngineSettings } from "@myagent/protocol-sdk";
-import { activePermissionPreset, conversationResumeOptions, permissionPresetPatch } from "./permission-presets";
+import { activePermissionPreset, conversationResumeOptions, isFullAccessAutoApproval, permissionPresetPatch } from "./permission-presets";
 
 describe("desktop permission presets", () => {
   it.each(["chat", "group"] as const)("only resumes eligible visible tasks in the active %s", kind => {
@@ -22,11 +22,24 @@ describe("desktop permission presets", () => {
     expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toBeUndefined();
   });
 
-  it.each(["by-risk", "never", "workspace-auto"] as const)("treats full access with a reported %s policy as the active preset", policy => {
+  it.each(["by-risk", "workspace-auto"] as const)("treats full access with a migrated %s policy as the active preset", policy => {
     const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy } });
-    expect(approval.policy).toBe(policy === "never" ? "never" : "local-auto");
+    expect(approval.policy).toBe("local-auto");
     expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("full-access");
     expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toBeUndefined();
+  });
+
+  it("treats full-access + never as custom so users can distinguish it from Full access and restore local-auto", () => {
+    const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy: "never" } });
+    expect(approval.policy).toBe("never");
+    expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("");
+    expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toEqual({
+      sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+    });
+    expect(isFullAccessAutoApproval("full-access", "never")).toBe(true);
+    expect(isFullAccessAutoApproval("full-access", "local-auto")).toBe(true);
+    expect(isFullAccessAutoApproval("full-access", "always")).toBe(false);
+    expect(isFullAccessAutoApproval("workspace-write", "never")).toBe(false);
   });
 
   it("can reapply full access for a live approval without changing other presets", () => {

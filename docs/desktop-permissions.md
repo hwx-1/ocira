@@ -11,7 +11,7 @@ Ocira 的权限设计参考 [Codex 的权限分层](https://learn.chatgpt.com/do
 
 在对话输入框或设置页选择「完全访问」并确认一次，会同时保存 `sandbox.mode = full-access` 和 `approval.policy = local-auto`。这是本机引擎的全局设置。命令可以使用当前系统账户的文件和网络权限。
 
-旧版只保存沙箱档位、或同时保存「按风险」「工作区内自动」时，引擎通过 `packages/protocol-sdk/src/settings.ts` 的 `effectiveApprovalPolicy` 统一解析成「本地操作免逐项确认」，保留配置文件中的原始值。显式选择「全部询问」会显示为自定义权限。「从不询问」保留单独的策略语义。桌面显示引擎报告的生效值，连接仍执行「按风险」的旧引擎时可重新选择「完全访问」。
+旧版只保存沙箱档位、或同时保存「按风险」「工作区内自动」时，引擎通过 `packages/protocol-sdk/src/settings.ts` 的 `effectiveApprovalPolicy` 统一解析成「本地操作免逐项确认」，保留配置文件中的原始值。显式选择「全部询问」或「从不询问」都会显示为自定义权限，避免与「完全访问」预设混淆；点击「完全访问」可一键切回 `local-auto`。桌面显示引擎报告的生效值，连接仍执行「按风险」的旧引擎时可重新选择「完全访问」。
 
 ### 切换权限时已有操作在等待
 
@@ -33,7 +33,9 @@ Ocira 的权限设计参考 [Codex 的权限分层](https://learn.chatgpt.com/do
 
 按风险模式下，复杂或不明确的 shell 语法会询问，多个简单命令须逐段达到免审条件。可写路径例外针对实际项目相对路径，不以模型输入的路径别名为准。MCP 服务的只读标记只是其声明，不能替代 OS 隔离；同时声明破坏性的工具不按只读处理。
 
-「从不询问」不授予额外权限：已授权的操作照常执行，原本需要工具审批的操作直接拒绝，不弹出审批卡，也不会交给 Guardian。计划、电脑操控、外部会话的强制确认仍是独立的产品边界。旧设置里的 `never` 现在按此语义执行；不改写设置文件。「完全访问」中的可信本机操作仍按该预设免审。参考 [Codex 审批与沙箱](https://learn.chatgpt.com/docs/agent-approvals-security) 与 [Craft Anything 的 Codex 适配说明](https://github.com/storytold/craft-anything/blob/main/docs/codex.md)。
+已启用 MCP 服务的连接握手与工具列表拉取独立于通用审批策略，在允许联网且非只读沙箱下均自动完成（含「完全访问」与「从不询问」）；工具执行阶段由独立的 `approval.mcpApproval` 控制（默认 `ask` 每次询问；可选 `read-only` 仅只读非破坏性工具自动允许、`auto` 全部工具自动允许；新增未配置服务、插件进程宿主能力与强制人工审批任务仍受审批约束）。
+
+「从不询问」不授予额外权限，也不再阻断已启用 MCP 服务的连接握手或管理（插件中心和 Bot MCP 仍可正常配置、授权、握手与拉取工具列表）：已授权的操作及满足 `approval.mcpApproval` 自动放行条件的 MCP 工具调用照常执行，其余需要审批的操作由审批层直接拒绝，不弹出审批卡、不挂起等待，也不会交给 Guardian。计划、电脑操控、外部会话的强制确认仍是独立的产品边界。旧设置里的 `never` 与缺省 `mcpApproval`（默认 `ask`）均原样兼容，不改写设置文件。「完全访问」中的可信本机操作仍按该预设免审。参考 [Codex 审批与沙箱](https://learn.chatgpt.com/docs/agent-approvals-security) 与 [Craft Anything 的 Codex 适配说明](https://github.com/storytold/craft-anything/blob/main/docs/codex.md)。
 
 ## 处理一个越界的临时验证文件
 

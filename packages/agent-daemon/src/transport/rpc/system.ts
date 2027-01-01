@@ -45,6 +45,7 @@ export class SystemRpc {
         sandboxPool: this.services.tasks.tools.sandboxes.snapshot(),
         distributedQueue: distributedQueueWorker.status(),
         approvalPolicy: settings.approval.policy,
+        mcpApproval: settings.approval.mcpApproval,
         hooksEnabled: settings.hooks.enabled,
         counts: {
           tasks: daemonDb.listTasks(1000).length,

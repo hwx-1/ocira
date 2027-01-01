@@ -51,7 +51,7 @@ import { resolveInlineSummons } from "../lib/summon-invocation";
 import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, draftMatchesReturn, loadDraft, saveDraft, taskDraftKey } from "../lib/draft-store";
-import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type ProjectInfo, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
+import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type ApprovalItem, type ProjectInfo, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { buildGroupTaskSeed } from "../lib/group-task-open";
 import { DELEGATED_OVERLAY_EVENT, DelegatedOverlayAllowed } from "../lib/delegated-overlay";
@@ -95,6 +95,11 @@ const WEB_WORKBENCH_URL = "https://app.hwxzi.top";
 
 /** 空附件常量：保证「没有待发送图片」时引用稳定，避免多余重渲染 */
 const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
+const EMPTY_APPROVALS: ApprovalItem[] = [];
+/** 逐项引用相等：数组虽被重建但元素引用未换时，复用上一份数组，避免打断子组件 memo */
+function sameItemRefs<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a === b || (a.length === b.length && a.every((item, i) => item === b[i]));
+}
 
 const NO_EXTRA_ROOTS: string[] = [];
 
@@ -1194,7 +1199,16 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   useLayoutEffect(() => {
     if (!dockTask && ws.tasksReady) useShell.getState().hideTaskSummary();
   }, [dockTask?.id, ws.tasksReady]);
-  const dockPendingApprovals = dockTask ? ws.approvals.filter((approval) => approval.taskId === dockTask.id) : [];
+  const dockTaskId = dockTask?.id;
+  const dockApprovalMatches = useMemo(
+    () => (dockTaskId ? ws.approvals.filter((approval) => approval.taskId === dockTaskId) : EMPTY_APPROVALS),
+    [dockTaskId, ws.approvals]
+  );
+  // 流式期间 ws.approvals 可能被整体替换：筛选结果逐项引用相同时沿用上一份，
+  // 保证传给 TaskThread / TurnSection 的 pendingApprovals 引用稳定
+  const dockApprovalsRef = useRef<ApprovalItem[]>(EMPTY_APPROVALS);
+  if (!sameItemRefs(dockApprovalsRef.current, dockApprovalMatches)) dockApprovalsRef.current = dockApprovalMatches;
+  const dockPendingApprovals = dockApprovalsRef.current;
   const previewOpen = execution.mode === "activity" &&
     (execution.minimized || (!dockPendingApprovals.length && dockTask?.status !== "waiting_input"));
   const openConversationView = (next: "chat" | "groups") => {
@@ -1476,7 +1490,6 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
             previewOpen ? (id, target) => execution.inspect(selectedTask.id, id, target) : undefined, execution.minimize)}
           onToggleExecution={() => execution.toggle(selectedTask.id)}
           onOpenExecution={(nodeId) => execution.inspect(selectedTask.id, nodeId)}
-          onStop={handleStop}
           composer={closedGroupTask && taskGroupId ? (
             <div className="flex flex-wrap items-center gap-2 rounded-xl bg-subtle px-3 py-2 text-xs">
               <span className="mr-auto text-fg-muted">本次群任务已结束。回群后可引用公开结果继续讨论。</span>

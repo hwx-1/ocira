@@ -14,6 +14,27 @@ export function useNow(active: boolean, intervalMs = 1000): number {
   return now;
 }
 
+/**
+ * 入场动画去重：同一个稳定 key 只播一次 fadeIn。
+ * 过程区的行会因折叠、列表重排、分组重算而卸载重挂，重挂时若再挂上 `thread-enter`，
+ * 已渲染内容会从 opacity:0 重新淡入一次，肉眼看就是页面闪烁；这里用模块级记忆把重播挡掉。
+ */
+const enteredOnceKeys = new Map<string, true>();
+const ENTER_ONCE_LIMIT = 4000;
+
+export function useEnterOnce(key: string | undefined): string {
+  const [first] = useState(() => Boolean(key) && !enteredOnceKeys.has(key as string));
+  useEffect(() => {
+    if (!key) return;
+    enteredOnceKeys.set(key, true);
+    if (enteredOnceKeys.size > ENTER_ONCE_LIMIT) {
+      const oldest = enteredOnceKeys.keys().next().value;
+      if (oldest !== undefined) enteredOnceKeys.delete(oldest);
+    }
+  }, [key]);
+  return first && key ? "thread-enter" : "";
+}
+
 const SPARK_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 export const COMPACTING_LABEL = "正在压缩，请稍等";
 
@@ -42,6 +63,7 @@ export function WorkingIndicator({
   retryAt,
   meta,
   steps,
+  enterKey,
   className = ""
 }: {
   label: string;
@@ -51,12 +73,16 @@ export function WorkingIndicator({
   meta?: React.ReactNode;
   /** 执行步骤的展开 / 收起入口：默认只保留一行实时状态 */
   steps?: { open: boolean; onToggle: () => void };
+  /** 稳定标识：传入后 fadeIn 只在该 key 首次出现时播放，重挂不再重播 */
+  enterKey?: string;
   className?: string;
 }) {
   const now = useNow(true, retryAt ? 250 : 1000);
   const elapsed = startedAt ? now - startedAt : undefined;
+  const enterOnce = useEnterOnce(enterKey);
+  const enter = enterKey === undefined ? "thread-enter" : enterOnce;
   return (
-    <div className={`thread-enter flex min-w-0 items-center gap-2 py-0.5 text-[12.5px] ${className}`} role="status" aria-live="polite">
+    <div className={`${enter} flex min-w-0 items-center gap-2 py-0.5 text-[12.5px] ${className}`} role="status" aria-live="polite">
       {!held && <SparkSpinner />}
       <span className={`min-w-0 truncate font-medium ${held ? "text-fg-muted" : "thinking-shimmer"}`}>{label}{!held && "…"}</span>
       {retryAt !== undefined && (

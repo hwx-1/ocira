@@ -102,9 +102,27 @@ export function describeActionGroup(tools: ToolStep[]): { primaryCategory: ToolC
   };
 }
 
+/** 步骤自身的稳定标识：优先引擎下发的 toolCallId，否则用开始时间（流式追加时不变，下标会变） */
+function stepIdentity(step: NodeStep): string {
+  if (step.kind === "tool" && step.callId) return `tool:${step.callId}`;
+  return `${step.kind}:${step.startedAt}`;
+}
+
+/** 生成条目的稳定 key 工厂：同一步骤的重复标识补序号，保证唯一 */
+function createStepKeyFactory(keyPrefix: string): (step: NodeStep) => string {
+  const seen = new Map<string, number>();
+  return (step: NodeStep) => {
+    const base = `${keyPrefix}_${stepIdentity(step)}`;
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return n === 0 ? base : `${base}#${n}`;
+  };
+}
+
 /** Codex 风格过程流：相邻所有工具调用折叠为一条清爽动作行，与阶段性文字说明自然交错 */
 export function buildCodexEntries(steps: NodeStep[], keyPrefix = "c"): CodexActivityEntry[] {
   const entries: CodexActivityEntry[] = [];
+  const keyOf = createStepKeyFactory(keyPrefix);
   let pendingTools: ToolStep[] = [];
   let pendingKey = "";
 
@@ -122,8 +140,8 @@ export function buildCodexEntries(steps: NodeStep[], keyPrefix = "c"): CodexActi
     pendingKey = "";
   };
 
-  steps.forEach((step, idx) => {
-    const key = `${keyPrefix}_${idx}`;
+  steps.forEach((step) => {
+    const key = keyOf(step);
     if (step.kind === "tool") {
       if (pendingTools.length === 0) pendingKey = key;
       pendingTools.push(step);
@@ -161,8 +179,9 @@ export function extractThinkingHeadline(text: string, max = 52): string {
 /** 步骤 → 展示条目：合并连续探索类工具调用，过滤空白思考 / 正文 */
 export function buildActivityEntries(steps: NodeStep[], keyPrefix = "s"): ActivityEntry[] {
   const entries: ActivityEntry[] = [];
-  steps.forEach((step, idx) => {
-    const key = `${keyPrefix}_${idx}`;
+  const keyOf = createStepKeyFactory(keyPrefix);
+  steps.forEach((step) => {
+    const key = keyOf(step);
     if (step.kind === "thinking") {
       if (step.text.trim()) entries.push({ kind: "thinking", key, step });
       return;

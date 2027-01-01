@@ -20,11 +20,11 @@ const priority = Object.keys(curated);
 const rank = (entry: MainstreamMcpEntry) => priority.includes(entry.id) ? priority.indexOf(entry.id) : priority.length;
 const pageSize = 8;
 
-export function McpPolicyNotice({ blocker, fullAccess, navigate }: {
-  blocker: string; fullAccess?: boolean; navigate?: (section: string, tab: string) => void;
+export function McpPolicyNotice({ blocker, navigate }: {
+  blocker: string; navigate?: (section: string, tab: string) => void;
 }) {
   const en = useI18n().lang === "en";
-  const info = mcpBlockerAction(blocker, !!fullAccess, en);
+  const info = mcpBlockerAction(blocker, en);
   return <div role="status" className="mcp-policy">
     <span><ShieldAlert size={19}/></span>
     <div><strong>{en ? "MCP connections paused" : "MCP 连接已暂停"}</strong><p>{info.description}</p></div>

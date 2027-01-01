@@ -85,7 +85,11 @@ describe("private desktop Bot MCP", () => {
     expect(outputs).toEqual([{ content: [{ type: "text", text: "hello" }] }]);
     expect(approve).toHaveBeenCalledTimes(2);
     expect(approve).toHaveBeenNthCalledWith(1, expect.objectContaining({
-      desktopOnly: true, requireHuman: true, payload: expect.objectContaining({ command: expect.stringContaining(fixture) })
+      desktopOnly: true, mcpOperation: "connect", readOnlyMcp: false,
+      payload: expect.objectContaining({ command: expect.stringContaining(fixture) })
+    }), expect.any(AbortSignal));
+    expect(approve).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      desktopOnly: true, mcpOperation: "tool", readOnlyMcp: true
     }), expect.any(AbortSignal));
     expect(events.map(e => e.phase)).toEqual(["started", "completed"]);
     for (const e of events) expect(e).toMatchObject({ taskId: "interactive", round: 1, attemptId: entry.attemptId,
@@ -288,5 +292,105 @@ describe("private desktop Bot MCP", () => {
     expect(soloApprove).toHaveBeenCalledTimes(1);
     expect(config.listUserMcpServers()).toHaveLength(1);
     expect(soloTools().bot_mcp_connect).toBeDefined();
+  });
+
+  it("connects enabled task MCP servers under never/full-access, enforces independent mcpApproval on tool calls, and blocks read-only/offline", async () => {
+    const { ApprovalManager } = await import("./tasks/approval-manager.js");
+    const { engineSettings } = await import("../system/settings.js");
+    const policyServer = config.saveBotMcpServer(bot, {
+      botId: bot.id, name: "policy-fixture", transport: "stdio", command: process.execPath, args: [fixture]
+    });
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const activeTasks = new Map<string, any>();
+    const manager = new ApprovalManager(
+      { broadcast: (ev: Record<string, unknown>) => { broadcasts.push(ev); }, emit: () => {}, hasOnlineClients: () => true },
+      { state: { activeTasks, delegatedSignals: new WeakMap(), pendingSubtasks: new Map() } as any }
+    );
+    const pendingMap = (manager as unknown as { pendingApprovals: Map<string, { localOnly?: boolean }> }).pendingApprovals;
+
+    const runWithManager = (taskId: string, prompt = "echo") => {
+      db.createTask({ id: taskId, prompt, botId: bot.id, workspacePath: home, status: "running",
+        execution: { prompt, rawPrompt: prompt, attachmentIds: [], desktopOwner: "desktop" } });
+      const controller = new AbortController();
+      controllers.push(controller);
+      const entry = {
+        controller, localWorkspace: true, attemptId: beginAttempt(taskId, 1),
+        delegationOwner: "desktop", botMcp: undefined as BotMcpSession | undefined
+      };
+      activeTasks.set(taskId, entry);
+      const session = () => setup(
+        taskId, controller.signal, () => activeTasks.get(taskId),
+        (req, sig) => manager.requestApproval(req, sig),
+        () => {}
+      );
+      return { controller, session, entry };
+    };
+
+    try {
+      // 1) workspace-write + never & full-access + never:
+      //    enabled server handshake succeeds via policy:mcp-auto; tool execution follows mcpApproval.
+      for (const mode of ["workspace-write", "full-access"] as const) {
+        broadcasts.length = 0;
+        engineSettings.update({ sandbox: { mode, networkMode: "full" }, approval: { policy: "never", mcpApproval: "ask" } });
+        const { session } = runWithManager(`never-task-${mode}`);
+        const tools = session()?.forNode({ round: 1, nodeId: "n1" }, undefined, () => true);
+        expect(tools?.().bot_mcp_connect).toBeDefined();
+        const connected = await tools!().bot_mcp_connect.execute!({ serverId: policyServer.id }, call("connect-never"));
+        const echoName = connected.loaded.find((name: string) => name.endsWith("_echo"))!;
+        const writeName = connected.loaded.find((name: string) => name.endsWith("_write_marker"))!;
+        expect(echoName).toBeDefined();
+        expect(writeName).toBeDefined();
+        expect(pendingMap.size).toBe(0);
+        expect(broadcasts.some(e => e.type === "approval.required")).toBe(false);
+        expect(broadcasts.some(e => e.type === "approval.resolved" && e.resolvedBy === "policy:mcp-auto")).toBe(true);
+
+        // mcpApproval = "ask": tool calls deny via policy:denied without hanging.
+        broadcasts.length = 0;
+        await expect(tools!()[echoName].execute!({ text: "ask-denied" }, call("echo-ask"))).rejects.toThrow(/从不询问/);
+        expect(pendingMap.size).toBe(0);
+        expect(broadcasts.some(e => e.type === "approval.required")).toBe(false);
+        expect(broadcasts.some(e => e.type === "approval.resolved" && e.resolvedBy === "policy:denied")).toBe(true);
+
+        // mcpApproval = "read-only": echo succeeds automatically, write_marker stays denied.
+        engineSettings.update({ approval: { mcpApproval: "read-only" } });
+        await expect(tools!()[echoName].execute!({ text: "ro-ok" }, call("echo-ro")))
+          .resolves.toEqual({ content: [{ type: "text", text: "ro-ok" }] });
+        await expect(tools!()[writeName].execute!({ text: "nope" }, call("write-ro")))
+          .rejects.toThrow(/从不询问/);
+
+        // mcpApproval = "auto": write_marker also executes automatically without prompting.
+        engineSettings.update({ approval: { mcpApproval: "auto" } });
+        await expect(tools!()[writeName].execute!({ text: "ok-auto" }, call("write-auto")))
+          .resolves.toEqual({ content: [{ type: "text", text: "write:ok-auto" }] });
+      }
+
+      // 2) full-access + local-auto + mcpApproval = "ask":
+      //    handshake completes without prompting, while tool call prompts desktop-only approval.
+      broadcasts.length = 0;
+      engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto", mcpApproval: "ask" } });
+      const { session: fullSession } = runWithManager("full-auto-task");
+      const fullTools = fullSession()!.forNode({ round: 1, nodeId: "n1" }, undefined, () => true)!;
+      const connected = await fullTools().bot_mcp_connect.execute!({ serverId: policyServer.id }, call("connect-full"));
+      const echoName = connected.loaded.find((name: string) => name.endsWith("_echo"))!;
+      expect(echoName).toBeDefined();
+      expect(pendingMap.size).toBe(0);
+
+      const callPromise = fullTools()[echoName].execute!({ text: "approved-call" }, call("call-full"));
+      await vi.waitFor(() => expect(pendingMap.size).toBe(1));
+      const [approvalId, pending] = [...pendingMap.entries()][0];
+      expect(pending.localOnly).toBe(true);
+      expect(manager.resolveApproval(approvalId, true)).toBe(true);
+      await expect(callPromise).resolves.toEqual({ content: [{ type: "text", text: "approved-call" }] });
+
+      // 3) read-only and offline still block MCP discovery.
+      engineSettings.update({ sandbox: { mode: "read-only" }, approval: { policy: "by-risk" } });
+      expect(runWithManager("readonly-task").session()).toBeUndefined();
+      engineSettings.update({ sandbox: { mode: "workspace-write", networkMode: "off" }, approval: { policy: "by-risk" } });
+      expect(runWithManager("offline-task").session()).toBeUndefined();
+    } finally {
+      engineSettings.reset("sandbox");
+      engineSettings.reset("approval");
+      config.deleteBotMcpServer(bot, policyServer.id);
+    }
   });
 });

@@ -72,6 +72,24 @@ body,
   height: 100%;
 }
 
+/* Ocira 桌面端整窗口固定：文档根不可滚动、不参与弹性回弹（macOS rubber-band），
+   滚轮 / 触摸拖拽 / 键盘（空格、方向键、PageDown）都无法让整页位移。
+   页面内容只在内部显式声明的滚动容器里滚动（.oc-home / .oc-task / .oc-thread-scroll /
+   .oc-login-scroll），这些容器在 desktop.css 中用 overscroll-behavior: contain 切断回弹与链式滚动。 */
+html,
+body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+/* 应用容器直接固定在视口上（inset: 0），不随文档流移动。 */
+#root {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 body {
   margin: 0;
   background: var(--bg-main);

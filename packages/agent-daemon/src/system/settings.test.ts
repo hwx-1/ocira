@@ -163,3 +163,22 @@ it("persists optional sandbox networkMode, validates the value and supports rese
   expect(() => store.update({ sandbox: { networkmode: "off" } })).toThrow();
   expect(store.update({ sandbox: { networkMode: null } }).sandbox.networkMode).toBeUndefined();
 });
+
+it("defaults legacy configs without approval.mcpApproval to ask without rewriting disk, persists valid modes, and resets null", () => {
+  const file = path.join(home, "mcp-approval-legacy.json");
+  const legacyRaw = JSON.stringify({ sandbox: { mode: "full-access" }, approval: { policy: "never" } });
+  fs.writeFileSync(file, legacyRaw);
+  const store = new Store(file);
+  expect(store.get().approval).toMatchObject({ policy: "never", mcpApproval: "ask" });
+  expect(store.getOverrides().approval).toEqual({ policy: "never" });
+  expect(fs.readFileSync(file, "utf8")).toBe(legacyRaw);
+
+  for (const mode of ["read-only", "auto", "ask"] as const) {
+    store.update({ approval: { mcpApproval: mode } });
+    expect(new Store(file).get().approval.mcpApproval).toBe(mode);
+    expect(new Store(file).getOverrides().approval?.mcpApproval).toBe(mode);
+  }
+  expect(() => store.update({ approval: { mcpApproval: "invalid" } })).toThrow();
+  expect(store.update({ approval: { mcpApproval: null } }).approval.mcpApproval).toBe("ask");
+  expect(store.getOverrides().approval).not.toHaveProperty("mcpApproval");
+});

@@ -1,4 +1,4 @@
-import { DEFAULT_GENERAL_EXPERT_ID } from "@myagent/protocol-sdk";
+import { DEFAULT_GENERAL_EXPERT_ID, type McpBlocker } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
 import { expertRegistry } from "../experts/loader.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
@@ -6,10 +6,9 @@ import { engineSettings } from "../system/settings.js";
 import { listRunnableBotMcpServers, listRunnableUserMcpServers } from "../system/bot-mcp.js";
 import type { McpApprovalHandler } from "../mcp/types.js";
 
-export function mcpBlocker() {
-  const { sandbox, approval } = engineSettings.get();
+export function mcpBlocker(): McpBlocker | undefined {
+  const { sandbox } = engineSettings.get();
   if (sandbox.mode === "read-only") return "read-only";
-  if (approval.policy === "never") return "never";
   const network = sandbox.networkMode ?? (sandbox.allowNetwork ? "full" : "off");
   if (network !== "full" && sandbox.mode !== "full-access") return "offline";
 }
@@ -21,9 +20,8 @@ export function mcpAccess(ids: (string | null | undefined)[]) {
   return { ...policy, current: () => JSON.stringify(expertRegistry.mcpPolicy(roles)) === snapshot };
 }
 
-export function mcpBlockerReason(block: ReturnType<typeof mcpBlocker>): string {
-  return block === "never" ? "审批策略为「从不询问」，需要审批的 MCP 服务已禁用；用户需在设置的审批策略中改为「按风险」或「全部询问」。"
-    : block === "read-only" ? "当前沙箱为只读模式，无法连接 MCP；用户需在设置中允许写入。"
+export function mcpBlockerReason(block: McpBlocker | undefined): string {
+  return block === "read-only" ? "当前沙箱为只读模式，无法连接 MCP；用户需在设置中允许写入。"
     : block === "offline" ? "当前网络策略禁止 MCP 连接；用户需在设置中放行网络。"
     : "当前沙箱或本轮操作限制不允许调用 MCP。";
 }
