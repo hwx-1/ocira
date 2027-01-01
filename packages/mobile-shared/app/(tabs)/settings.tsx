@@ -275,13 +275,13 @@ export default function ProfileScreen() {
           </>}
           {panel === "usage" && (usage ? (
             <View>
-              <View style={[styles.balance, { backgroundColor: theme.monochrome ? theme.bgSubtle : theme.mode === "dark" ? "#373581" : "#514BDB" }]}>
+              <View style={[styles.balance, { backgroundColor: theme.monochrome ? theme.bgSubtle : theme.mode === "dark" ? "#1A1A1A" : "#111111" }]}>
                 <View style={styles.profileCopy}>
-                  <Text style={[typeScale.footnote, { color: theme.monochrome ? theme.textSecondary : "#EEEDFF" }]}>剩余积分</Text>
+                  <Text style={[typeScale.footnote, { color: theme.monochrome ? theme.textSecondary : "#D4D4D8" }]}>剩余积分</Text>
                   <Text style={[typeScale.largeTitle, { color: theme.monochrome ? theme.text : "#FFF" }]}>{usage.balance.toLocaleString()}</Text>
                 </View>
                 <View style={styles.planName}>
-                  <Text style={[typeScale.footnote, { color: theme.monochrome ? theme.textSecondary : "#EEEDFF" }]}>当前套餐</Text>
+                  <Text style={[typeScale.footnote, { color: theme.monochrome ? theme.textSecondary : "#D4D4D8" }]}>当前套餐</Text>
                   <Text style={[typeScale.headline, { color: theme.monochrome ? theme.text : "#FFDC78" }]}>{usage.plan.name}</Text>
                 </View>
               </View>

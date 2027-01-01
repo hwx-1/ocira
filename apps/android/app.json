@@ -9,7 +9,7 @@
     "userInterfaceStyle": "automatic",
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E5E5FF",
+        "backgroundColor": "#FFFFFF",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -36,9 +36,9 @@
         {
           "image": "./assets/splash-icon.png",
           "imageWidth": 156,
-          "backgroundColor": "#FCFCFF",
+          "backgroundColor": "#FFFFFF",
           "dark": {
-            "backgroundColor": "#131421"
+            "backgroundColor": "#000000"
           }
         }
       ],
@@ -60,7 +60,7 @@
         {
           "defaultChannel": "ocira-tasks",
           "icon": "./assets/android-icon-monochrome.png",
-          "color": "#4D48D9"
+          "color": "#111111"
         }
       ],
       [

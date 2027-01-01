@@ -41,7 +41,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const theme = useMemo(() => {
     const mode = preference === "system" ? (systemScheme === "dark" ? "dark" : "light") : preference;
-    return mode === "dark" ? night : day;
+    return mode === "dark" ? darkTheme : lightTheme;
   }, [preference, systemScheme]);
 
   const value = useMemo(() => ({ theme, preference, setPreference }), [theme, preference, setPreference]);
