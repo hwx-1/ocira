@@ -5,6 +5,7 @@ interface Facts {
   status: TaskOutcome;
   round: number;
   cli?: boolean;
+  cliResult?: import("../workers/cli-result.js").CliResult;
   reviewed?: boolean;
   input?: TaskInput;
   error?: string;
@@ -81,7 +82,8 @@ export function assessOutcome(facts: Facts): AssessedOutcome {
   }
   if (status !== "completed") return { status, error, unverifiable, checks };
   if (facts.reportError) return { status: "failed", error: facts.reportError, checks };
-  if (unverifiable || (facts.cli && !facts.reviewed)) {
+  const completedByCli = facts.cliResult?.exitCode === 0 && facts.cliResult.text.trim();
+  if (unverifiable || (facts.cli && !facts.reviewed && !completedByCli)) {
     return { status: "failed", unverifiable: true, error: error || "缺少本轮验收凭据，草稿已保留。" };
   }
   const problem = checks?.find(check => isBlockingCheck(check, !!facts.strictChecks));

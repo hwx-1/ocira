@@ -38,7 +38,14 @@ export class TerminalRpc {
     // 后台长命令 job：与任务共用防休眠引用计数
     this.jobManager = new BackgroundJobManager(
       (event) => this.services.events.broadcast(event),
-      (delta) => (delta > 0 ? this.keepAwake.acquire() : this.keepAwake.release())
+      (delta) => (delta > 0 ? this.keepAwake.acquire() : this.keepAwake.release()),
+      (taskId, jobId) => {
+        const active = this.services.tasks.state.activeTasks.get(taskId);
+        if (!active?.checks || active.controller.signal.aborted) return;
+        void active.checks.jobFinished(jobId).catch(() => {
+          if (!active.controller.signal.aborted) console.warn("[Jobs] 后台退出取证中断，将在交付时重新核对");
+        });
+      }
     );
   }
 

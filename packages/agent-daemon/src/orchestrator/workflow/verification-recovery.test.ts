@@ -136,7 +136,7 @@ it("supplements a missing probe, then re-evaluates only the observed result", ()
   expect(supplement(verify([]))?.kind).toBe("version");
   expect(supplement(verify([run(cmd, "v24.14.0")]))?.kind).toBe("report");
   expect(supplement(verify([run(cmd, "v22.2.0")]))).toBeUndefined();
-  expect(supplement(verify([run("pnpm test")], { verificationKind: "code" }, "运行项目测试"), "通过")?.kind).toBe("report");
+  expect(supplement(verify([run("pnpm test")], { verificationKind: "code" }, "运行项目测试"), "通过")).toBeUndefined();
   expect(supplement(verify([], { verificationKind: "code" }, "运行项目测试"))?.kind).toBe("check");
   expect(supplement(verify([], { requestedCommand: "./apply" }, "执行 ./apply"))?.kind).toBe("invocation");
   expect(supplement(verify([run("pnpm test", "", 1)], { verificationKind: "code" }, "运行项目测试"))).toBeUndefined();
@@ -201,6 +201,9 @@ it("recognizes registry authentication even if another probe finished later, wit
   const fixed = verify([failure, run("pnpm install")]);
   requestLocalSetup(fixed);
   expect(fixed.requestedUserInput).toBeUndefined();
+  const retry = verify([failure, run("pnpm install 2>&1")], { requestedCommand: "pnpm install" });
+  requestLocalSetup(retry);
+  expect(retry.requestedUserInput).toBeUndefined();
 });
 
 it("does not substitute a different passing command or an upstream check for an explicit request", () => {

@@ -1,7 +1,8 @@
+import { assignmentText } from "./instruction.js";
 /** Scope of an environment handoff. Inputs (e.g. package.json) are not outputs.
  * Never infer an exemption for a mixed implementation or a requested artifact. */
 export function environmentStep(title: string, instruction: string) {
-  const body = instruction.split(/\n必需输入文件：/u)[0];
+  const body = assignmentText(instruction);
   const text = title + "\n" + body;
   const setup = /(?:解除|修复|排除|解决|搭建|恢复|准备|配置|补齐|安装|检查|验证|核验|排查).{0,32}(?:工具链|运行环境|开发环境|编译环境|构建环境|原生环境|环境阻塞|环境依赖|(?:Rust|Cargo|Bun|Node(?:\.js)?|nvm|Tauri|Python|JDK|Xcode)(?:\s|版本|缺失|环境|$))|\b(?:set up|install|unblock|prepare|verify|restore)\b.{0,32}\b(?:toolchain|environment|rust|cargo|bun|node|python|xcode)\b/iu;
   if (!setup.test(title)) return false;
@@ -15,7 +16,7 @@ export function environmentStep(title: string, instruction: string) {
  * not a command for the host to execute. */
 export function environmentRequirement(step?: { planKind?: string; title: string; instruction: string }) {
   if (step?.planKind !== "verify" || !environmentStep(step.title, step.instruction)) return;
-  const body = step.instruction.split(/\n必需输入文件：/u)[0];
+  const body = assignmentText(step.instruction);
   const launches = Array.from(body.matchAll(/(?:实际|直接|必须|随后|并|再|^|[，。；\n ])(?:执行|运行|启动)\s*[\x60“"]?((?:pnpm|npm|yarn|bun)(?:\s+run)?\s+(?:desktop:dev|tauri\s+dev|dev))(?=[^\w:.-]|$)/giu))
     .filter(match => !/(?:禁止|不|不要|无需|不得|避免)[^。\n，；]{0,20}$/u.test(body.slice(0, match.index)));
   return { command: launches.length === 1 ? launches[0]![1] : undefined };

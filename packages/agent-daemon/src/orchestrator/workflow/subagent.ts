@@ -4,7 +4,7 @@ import type { EphemeralAgentSwarm } from "../ephemeral-swarm.js";
 import { assessNodeOutput } from "../output-guards.js";
 import type { ToolLedgerEntry } from "../dependency-handoff.js";
 import { retryStatus } from "../agent/progress.js";
-import { runAgent, type AgentModels } from "../agent/runtime.js";
+import { nodeLimits, runAgent, type AgentModels } from "../agent/runtime.js";
 import type { SubagentContext } from "./subagent-context.js";
 
 /** Board ownership, steering acknowledgements and child settlement stay outside the model loop. */
@@ -29,7 +29,7 @@ export async function executeSubagent(models: AgentModels, swarm: EphemeralAgent
     tools: controls.getStepTools,
     allowWrite: controls.cliWritable,
     expectation: { workspaceWrite: Boolean(boardTask.writePaths?.length) },
-    limits: { maxSteps, maxSegments: Math.max(maxSteps * 2, 32) },
+    limits: nodeLimits(maxSteps),
     followUp: {
       kind: "append",
       pending: () => swarm.hasSteerInput(boardTask.id),

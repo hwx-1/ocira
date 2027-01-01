@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ArtifactDeliveryModeSchema, BotReviewAttemptIdSchema, SandboxModeSchema, TaskModelChoiceSchema, TurnCollaborationModeSchema, formatTaskInputReply, simplifyTaskTitle } from "@myagent/protocol-sdk";
+import { FILE_SETUP_NODE } from "../../delivery/authorization.js";
+import { executionRequest } from "../../system/group-requests.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { admissions } from "../../db/offline-inbox.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -242,6 +244,14 @@ export class TaskCommands {
       }
       // A different client may have answered, cancelled or rewritten this same round during routing.
       if (input) this.tasks.followUps.requirePendingInput(taskId, params.inputReply);
+      // A handoff is bound to a specific owner, parent revision and exact
+      // file set. Revalidate after routing and before accepting the answer.
+      const request = input && task.groupId ? executionRequest(task, desktopOwner ?? "") : undefined;
+      const accessRetry = task.groupId && input?.sections.some(section => section.nodeId === FILE_SETUP_NODE);
+      if ((request || accessRetry) && (remote || !desktopOwner || previous?.desktopOwner !== desktopOwner ||
+          request && request.kind !== "handoff")) {
+        throw new Error("请由发起任务的本机账号处理此请求。");
+      }
       const followUpTurnMode = !input && params.turnMode !== undefined ? TurnCollaborationModeSchema.parse(params.turnMode) : undefined;
       const followUpArtifactDeliveryMode = !input && params.artifactDeliveryMode !== undefined
         ? ArtifactDeliveryModeSchema.parse(params.artifactDeliveryMode)
@@ -252,6 +262,9 @@ export class TaskCommands {
       const round = daemonDb.transaction(() => {
         const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
           prompt: effectivePrompt, rawPrompt: prompt, skillIds, summonedBotId: summonedBot?.id, turnIntent, turnMode: followUpTurnMode, ...step,
+          ...(input && previous?.deliveryContract && !step && { deliveryContract: previous.deliveryContract }),
+          ...(request && { groupRequestId: request.mailId, groupStepKind: "edit" as const,
+            deliveryContract: request.contract, turnIntent: "resume_edit" as const }),
           autoWorkflow: input ? stdio && !remote && previous?.autoWorkflow : autoWorkflow,
           sandboxMode: requestedSandboxMode ?? previous?.sandboxMode,
           artifactDeliveryMode: followUpArtifactDeliveryMode,

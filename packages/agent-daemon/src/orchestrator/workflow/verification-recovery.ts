@@ -79,12 +79,12 @@ export type Supplement = {
  * side effect or an actual failed check never authorizes another dispatch. */
 export function verificationSupplement(node: RuntimeDagNode, criteria: string,
   verdict: ReturnType<typeof assessVerification>, marker: string | undefined,
-  available: (name: string) => boolean, edited: boolean): Supplement | undefined {
+  available: (name: string) => boolean, edited: boolean, nativeReady?: boolean): Supplement | undefined {
   if (verdict.passed || verdict.recoverableFailure || node.toolEventsObservable !== true ||
       node.inspectOnly || node.steered || edited || node.requestedUserInput || node.pendingEffects?.size) return;
   const ledger = node.toolLedger ?? [];
   const terminals = latestTerminals(ledger);
-  if (terminals.some(t => t.status === "pending") || ledger.some(entry => entry.fileIssue ||
+  if ((!nativeReady && terminals.some(t => t.status === "pending")) || ledger.some(entry => entry.fileIssue ||
     entry.workspaceWritePathDenied || entry.status === "rejected" && entry.terminal?.issue !== "scope")) return;
 
   const operation = node.verificationKind === "operation";
@@ -93,11 +93,12 @@ export function verificationSupplement(node: RuntimeDagNode, criteria: string,
   const resolvedJob = node.recoveryActions?.includes("background");
   const successfulChecks = ledger.filter(entry => entry.evidence === "validation-command" && entry.status === "ok");
   const reportedSuccess = operation
-    ? verdict.reason === operationProblems.unconfirmed || session === "match"
+    ? verdict.reason === operationProblems.unconfirmed || session === "match" || Boolean(nativeReady)
     : successfulChecks.length > 0 || staticVerificationOnly(criteria) && ledger.some(e => e.evidence === "source-read");
-  if (reportedSuccess && (!marker || marker === "VERIFY_FAILED" && (resolvedJob || session === "match")) &&
-      !terminals.some(entry => entry.status !== "ok" || entry.terminal.issue)) {
-    const facts = session === "match" ? "目标版本与独立会话的实测版本一致。" :
+  if (reportedSuccess && (!marker || marker === "VERIFY_FAILED" && (resolvedJob || session === "match" || nativeReady)) &&
+      (nativeReady || !terminals.some(entry => entry.status !== "ok" || entry.terminal.issue))) {
+    const facts = nativeReady ? "本轮目标原生应用已启动并核对存活。" :
+      session === "match" ? "目标版本与独立会话的实测版本一致。" :
       operation ? "指定操作已返回退出码 0。" : successfulChecks.length
         ? "已记录 " + successfulChecks.length + " 条成功的检查回执，退出码均为 0。" : "已记录源码读取，仅能报告静态核查。";
     return { kind: "report", hint: facts + "仅依据已记录的结果和原验收条件重新核对结论，不能再执行操作。若仍有条件未满足，请明确指出。" };

@@ -1,5 +1,7 @@
+import { commandToolStatus, type CommandOutcome } from "../terminal/command-outcome.js";
 import { createHash } from "node:crypto";
 import type { ToolLedgerEntry } from "./dependency-handoff.js";
+import { hasLiteralBoundaries, normalizeShellLineContinuations, unwrapVerifiedPipeline } from "../terminal/validation-command.js";
 import { FRESH_SESSION, singleTerminalCommand } from "../intent/terminal-request.js";
 
 /** Command execution is separate from code acceptance. Never store argv, the
@@ -23,7 +25,9 @@ const digest = (value: string) => createHash("sha256").update(value.trim()).dige
 // Host-only join key. Do not add job IDs, argv or log text to serialized handoffs.
 const jobs = new WeakMap<TerminalObservation, { id: string; commandDigest: string }>();
 const nativeLaunches = new WeakMap<TerminalObservation, string>();
-const setupLookups = new WeakSet<TerminalObservation>();
+// Used only to select evidence for an unspecified target, never to grant tools.
+const diagnostics = new WeakSet<TerminalObservation>();
+const targets = new WeakMap<TerminalObservation, readonly string[]>();
 // Only a plain numeric Node result, never arbitrary stdout or a path. Keep it
 // local to this observation so a persisted or replayed marker cannot supply it.
 const nodeVersions = new WeakMap<TerminalObservation, string>();
@@ -52,20 +56,12 @@ export function nativeLaunchCommand(proposal: string) {
   return launch?.[1].replace(/[ \t]+/gu, " ");
 }
 
-// An absent file, an unmatched zsh glob or an empty grep is a common initial
-// observation when preparing a toolchain. Only recognize lookup-only batches.
-// These can never prove readiness. Never discard a build, test or auth error.
-function setupLookup(command: string) {
-  if (command.length > 8192 || /[\r\n\x60\\()]|\$\{|&&|\|\||-(?:exec|ok|delete|fprint|fprintf|fls)\b/u.test(command)) return false;
-  const plain = command.replace(/'[^']*'|"[^"]*"/gu, "arg").replace(/2>(?:&1|\/dev\/null)/gu, "");
-  if (/['"<>&]/u.test(plain)) return false;
-  return plain.split(/[;|]/u).every(raw => {
-    const part = raw.trim();
-    return /^(?:ls|which|whereis|type|command -v|grep|head|tail|wc|echo|uname|sw_vers|find|ps)(?:\s|$)/u.test(part) ||
-      /^sleep \d+$/u.test(part) ||
-      /^(?:node|pnpm|bun|rustc|cargo) (?:-v|-V|--version)$/u.test(part);
-  });
+// A bound invocation is matched by identity regardless of what other commands
+// ran. For open-ended setup tasks, a lookup cannot replace the actual action.
+function isDiagnostic(command: string) {
+  return /^(?:(?:ls|which|whereis|type|grep|egrep|fgrep|rg|head|tail|wc|echo|printf|uname|find|ps|pgrep|lsof|cat|stat|pwd|printenv|diff|sleep|true|test|osascript|lsappinfo)\b|git\s+(?:status|diff|log|show|rev-parse)\b|\S+\s+(?:list|get|help)\b)/u.test(command.trim());
 }
+
 const versions = (text: string) => [...new Set(Array.from(text.matchAll(/\bv?(\d{1,4}\.\d{1,4}\.\d{1,5})\b/gu),
   match => digest(match[1])))].slice(0, 12);
 const wrapper = /^(?:\/[\w./-]+\/)?(?:zsh|bash|sh|ksh|fish)\s+-[a-z]*c[a-z]*\s+(['"])([^\r\n]*)\1$/u;
@@ -83,9 +79,21 @@ export function interactiveRetry(command: string, result: { exitCode?: number; o
   return failure[1] + " -lic '" + command + "'";
 }
 
-function observedCommands(command: string, outputVersions: string[]) {
-  const nested = wrapper.exec(command.trim());
-  const body = (nested?.[2] ?? command).trim().replace(/\s+2>&1$/u, "");
+function observedInvocations(command: string, outputVersions: string[], evidenceOnly = false) {
+  const raw = evidenceOnly ? normalizeShellLineContinuations(command) : command.trim();
+  const nested = wrapper.exec(raw);
+  const line = (nested?.[2] ?? raw).trim();
+  if (!hasLiteralBoundaries(line)) return [];
+  let body = line.replace(/\s+2>&1$/u, "");
+  if (evidenceOnly) {
+    // Plain redirection preserves the command's exit status. A pipeline
+    // requires explicit pipefail and a passive output consumer. This grammar
+    // is never used to authorize a user-bound single invocation.
+    body = unwrapVerifiedPipeline(body);
+    body = body.replace(/(?:[ \t]+(?:2>&1|[12]?>{1,2}[ \t]*[\w./-]+))+(?=\s*&&|$)/gu, "");
+    // Literal setup statements may precede the action. Never drop a suffix.
+    body = body.replace(/^(?:(?:(?:export\s+)?[A-Za-z_]\w*=["'~$\w./:+-]+|(?:source|\.|cd)\s+["'~$\w./+-]+|(?:ls|echo|pwd)(?:\s+[\w./-]+)*)[ \t]*(?:&&|;|\r?\n)\s*)+/u, "");
+  }
   if (/[\r\n|<>\\\x60]|\$\(|(?<!&)&(?!&)/u.test(body)) return [];
   // A list separated by ';' normally only reports its final exit. A login-shell
   // version probe may also print paths/aliases. Require actual version output.
@@ -96,13 +104,15 @@ function observedCommands(command: string, outputVersions: string[]) {
     if (/^(?:cd|source|\.)\s+[^;&]+$/u.test(part) && !body.includes(";")) continue;
     if (!part || trivial.test(part) || /(?:^|\s)(?:--help|--dry-run|-h)(?:\s|$)/u.test(part)) return [];
     if (body.includes(";") && !/(?:^|\s)(?:-v|--version)(?:\s|$)/u.test(part)) continue;
-    commands.push(commandKey(part));
+    commands.push(part);
   }
   return commands.slice(0, 12);
 }
 
-export function observeTerminal(command: string, status: ToolLedgerEntry["status"], exitCode: number | undefined,
+export function observeTerminal(command: string, outcome: CommandOutcome,
     result: Record<string, unknown> | undefined, trackedJobId?: string): TerminalObservation {
+  const status = commandToolStatus(outcome);
+  const { exitCode, reason } = outcome;
   const raw = result?.output ?? (trackedJobId ? result?.logTail ?? result?.content : undefined);
   const output = typeof raw === "string" ? raw.slice(-16_384) : "";
   // Paths and aliases can mention the requested version even if the runtime
@@ -111,13 +121,16 @@ export function observeTerminal(command: string, status: ToolLedgerEntry["status
     /^\s*(?:[a-z][\w.-]*[ :]+){0,5}v?\d{1,4}\.\d{1,4}\.\d{1,5}\b/iu.test(line));
   const seen = versionLine ? versions(versionLine).slice(0, 1) : [];
   const launch = nativeLaunchCommand(command);
-  const commands = status === "ok" && exitCode === 0 ? observedCommands(command, seen) : [];
-  const attempted = status === "error" || status === "rejected" ? observedCommands(command, []) : [];
+  const invocations = observedInvocations(command, seen, true);
+  const actions = invocations.map(commandKey);
+  const commands = status === "ok" && exitCode === 0 ? actions : [];
+  const attempted = status === "error" || status === "rejected" ? actions : [];
   const code = /(?:\bHTTP(?:\/\d+(?:\.\d+)?)?\s+|\bstatus(?: code)?[ =:]+|\bERR_[A-Z_]+_|\bE)(40[13])(?:[_\s:]|$)/imu.exec(output)?.[1];
   const missingAuthorization = /no authorization header|missing authorization header/iu.test(output);
   const issue = status === "rejected" ? result?.code === "COMMAND_SCOPE" ? "scope" : "rejected" :
     status === "pending" || status === "ok" && (commands.length > 0 || !/[;|<>\n]/u.test(command)) ? undefined :
-    exitCode === 127 ? "unavailable" : exitCode === 126 || result?.sandboxDenied ? "permission" :
+    reason === "command_not_found" ? "unavailable" : reason === "permission_denied" ? "permission" :
+    reason === "timeout" ? "timeout" : reason === "cancelled" || reason === "killed" ? "interrupted" :
     code || missingAuthorization || /(?:\b(?:Unauthorized|Forbidden)\b|authentication (?:failed|required)|credentials? (?:missing|required)|not logged in)/iu.test(output) ? "authorization" :
     /timed? ?out|超时|ETIMEDOUT/iu.test(output) ? "timeout" :
     /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH)\b/u.test(output) ? "network" :
@@ -132,9 +145,9 @@ export function observeTerminal(command: string, status: ToolLedgerEntry["status
     ...(issue === "authorization" && code && { httpStatus: code === "401" ? 401 : 403 }),
     ...(issue === "authorization" && missingAuthorization && { missingAuthorization: true }) };
   if (job) jobs.set(observation, { id: job, commandDigest: digest(command) });
-  if (launch && (job && status === "pending" || status === "ok" && exitCode === 0 ||
-      status === "error" && !issue && exitCode !== undefined && exitCode > 0)) nativeLaunches.set(observation, launch);
-  if (status === "error" && !issue && (exitCode === 1 || exitCode === 2) && setupLookup(command)) setupLookups.add(observation);
+  if (launch) nativeLaunches.set(observation, launch);
+  targets.set(observation, actions);
+  if (invocations.length ? invocations.every(isDiagnostic) : isDiagnostic(command)) diagnostics.add(observation);
   if (nodeVersionProbe && !job && !issue && commands.length === 1 && typeof raw === "string" && raw.length < 128) {
     const value = raw.replace(/\x1b\[[0-9;]*m/gu, "").trim();
     if (/^v\d{1,4}\.\d{1,4}\.\d{1,5}$/u.test(value)) nodeVersions.set(observation, value);
@@ -184,21 +197,40 @@ export function describeTerminalIssue(entry: ToolLedgerEntry) {
   if (result?.exitCode !== undefined && result.exitCode !== 0) return "命令执行失败（退出码 " + result.exitCode + "）";
 }
 
-/** Only a request for one exact command can close on its receipt. A missing
- * executable can still be resolved by an initialized shell. */
-export function requestedCommandSettled(entries: readonly ToolLedgerEntry[], command: string) {
+/** Select the target before inspecting status. A successful command cannot
+ * stand in for a different target and unrelated failures cannot veto it. */
+export function matchesOperationTarget(terminal: TerminalObservation, command: string) {
+  const native = nativeLaunchCommand(command);
+  return native ? nativeLaunches.get(terminal) === native :
+    terminal.key === digest(command) || jobs.get(terminal)?.commandDigest === digest(command) ||
+    (targets.get(terminal) ?? terminal.commands).includes(commandKey(command));
+}
+
+export function operationReceipts(entries: readonly ToolLedgerEntry[], command?: string) {
   const terminals = latestTerminals(entries);
-  if (terminals.some(t => t.status === "pending")) return false;
-  const key = commandKey(command);
-  return terminals.some(({ terminal }) => !terminal.shellRetry && terminal.issue !== "scope" &&
-    (terminal.key === digest(command) || terminal.commands.includes(key) || terminal.attempted === key));
+  if (command) {
+    // A login shell, redirection or background job can change the transport
+    // key without changing the goal. Completed predecessors are history for
+    // both verdicts and follow-up questions. Live jobs still own their exits.
+    const matches = terminals.filter(({ terminal }) => matchesOperationTarget(terminal, command));
+    return matches.filter((entry, index) => entry.status === "pending" || index === matches.length - 1);
+  }
+  const actions = terminals.filter(({ terminal }) => !diagnostics.has(terminal));
+  return actions.length ? actions : terminals;
+}
+
+export function requestedCommandSettled(entries: readonly ToolLedgerEntry[], command: string) {
+  const targets = operationReceipts(entries, command);
+  const last = targets.at(-1);
+  return !!last && !targets.some(t => t.status === "pending") && !last.terminal.shellRetry &&
+    last.terminal.issue !== "scope";
 }
 
 /** Compare a simple user command to a proposal. Initialization and a shell
  * wrapper are supported, but the actual action must have its own exit code. */
 export function matchesRequestedCommand(proposal: string, command: string) {
   if (proposal.trim() === command) return true;
-  const actions = observedCommands(proposal, []);
+  const actions = observedInvocations(proposal, []).map(commandKey);
   return actions.length === 1 && actions[0] === commandKey(command);
 }
 
@@ -266,53 +298,42 @@ export function sessionVersionResult(entries: readonly ToolLedgerEntry[], instru
   return probe.terminal.versions.includes(required) ? "match" : "mismatch";
 }
 
-/** Evaluates only the requested operation, never promotes probes to tests.
- * Failures may be superseded by repeating the same command. Unrelated later
- * successes do not cover failed commands or an unfinished background job. */
+/** Evidence for the latest matching attempt decides the outcome. A native
+ * readiness observation proves launch only. It never attests a test exit. */
 export function evaluateOperation(entries: readonly ToolLedgerEntry[], instruction: string,
   marker?: "VERIFY_PASSED" | "VERIFY_FAILED", command = singleTerminalCommand(instruction), nativeReady?: TerminalObservation) {
-  const terminals = latestTerminals(entries);
-  const last = terminals.at(-1);
-  // Readiness proves a launch, never a successful exit or a completed test.
-  const native = command && nativeLaunchCommand(command);
-  const launched = (t: typeof terminals[number]) => !!native && t.status === "pending" &&
-    t.terminal === nativeReady && nativeLaunches.get(t.terminal) === native;
-  const readyAt = native && nativeReady ? terminals.findIndex(launched) : -1;
-  for (let i = terminals.length - 1; i >= 0; i--) {
-    const entry = terminals[i];
-    const { issue } = entry.terminal;
-    if (entry.status === "error" && i < readyAt && native &&
-        (setupLookups.has(entry.terminal) || nativeLaunches.get(entry.terminal) === native)) continue;
-    if (entry.status === "pending" && !launched(entry) || issue === "authorization" ||
-        entry.status === "error" && issue !== "unavailable" && issue !== "permission") {
-      return describeTerminalIssue(entry) ?? operationProblems.failed;
-    }
+  const all = latestTerminals(entries);
+  const mode = nodeSessionMode(instruction);
+  const required = versions(instruction);
+  const needsVersion = /(?:版本|\bversion\b| -v\b)/iu.test(instruction) || required.length > 0 && FRESH_SESSION.test(instruction);
+  let candidates = operationReceipts(entries, command);
+  if (!command && needsVersion) {
+    candidates = all.filter(t => t.terminal.versionProbe &&
+      (!mode || t.terminal.nodeVersionProbe && (mode === "either" || mode === t.terminal.nodeVersionProbe)));
+    // An optional probe denied before execution cannot contradict a measurement.
+    if (candidates.some(t => t.status !== "rejected")) candidates = candidates.filter(t => t.status !== "rejected");
   }
-  if (!last) return operationProblems.unknown;
-  const session = sessionVersionResult(entries, instruction);
-  if (session === "mismatch") return operationProblems.mismatch;
-  if ((last.status !== "ok" || last.terminal.issue) && !launched(last) &&
-      !(marker === "VERIFY_PASSED" && last.status === "rejected" && session === "match")) {
-    return describeTerminalIssue(last) ?? operationProblems.failed;
+  const last = candidates.at(-1);
+  if (!last) {
+    // Unrelated failures cannot explain why a requested command is absent.
+    const issue = [...all].reverse().find(e => e.terminal.issue && (!command || e.terminal.issue === "scope"));
+    return issue ? describeTerminalIssue(issue) : operationProblems.unknown;
+  }
+  const launched = !!command && !!nativeLaunchCommand(command) && last.terminal === nativeReady &&
+    last.status === "pending" && !!trackedTerminalJob(last.terminal);
+  if (candidates.some(t => t.status === "pending" && !(launched && t === last))) return operationProblems.pending;
+  if (!launched) {
+    const problem = describeTerminalIssue(last);
+    if (problem) return problem;
+    if (last.status !== "ok" || last.terminal.exitCode !== 0) return operationProblems.failed;
+    if (!command && (!last.terminal.commands.length || diagnostics.has(last.terminal))) return operationProblems.unknown;
+  }
+  if (needsVersion) {
+    const probe = [...all].reverse().find(t => t.status === "ok" && t.terminal.versionProbe && t.terminal.commands.length &&
+      (!command || matchesOperationTarget(t.terminal, command)) &&
+      (!mode || t.terminal.nodeVersionProbe && (mode === "either" || mode === t.terminal.nodeVersionProbe)));
+    if (!probe || mode && !probe.terminal.versions.length) return operationProblems.unknown;
+    if (required.length === 1 && !probe.terminal.versions.includes(required[0])) return operationProblems.mismatch;
   }
   if (marker === "VERIFY_FAILED") return operationProblems.failed;
-  const matches = (t: typeof last) => native ? nativeLaunches.get(t.terminal) === native : !!command &&
-    (t.terminal.commands.includes(commandKey(command)) || t.terminal.key === digest(command));
-  const useful = terminals.filter(t => launched(t) || t.status === "ok" && (t.terminal.commands.length || matches(t)));
-  if (!useful.length || command && !useful.some(matches)) {
-    const blocked = [...terminals].reverse().find(t => t.terminal.issue);
-    return blocked ? describeTerminalIssue(blocked) : operationProblems.unknown;
-  }
-  if (!marker) return operationProblems.unconfirmed;
-  const required = versions(instruction);
-  if (/(?:版本|\bversion\b| -v\b)/iu.test(instruction) || required.length && FRESH_SESSION.test(instruction)) {
-    const mode = nodeSessionMode(instruction);
-    const probes = useful.filter(t => t.terminal.versionProbe &&
-      (!mode || t.terminal.nodeVersionProbe && (mode === "either" || mode === t.terminal.nodeVersionProbe)));
-    if (mode && !probes.at(-1)?.terminal.versions.length) return operationProblems.unknown;
-    if (required.length === 1 && !probes.at(-1)?.terminal.versions.includes(required[0])) {
-      return operationProblems.mismatch;
-    }
-    if (!probes.length && !command) return operationProblems.unknown;
-  }
 }

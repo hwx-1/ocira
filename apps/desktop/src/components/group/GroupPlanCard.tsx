@@ -249,7 +249,7 @@ export function GroupPlanCard({
   return (
     <section
       aria-label={`总控计划，共 ${steps.length} 项步骤`}
-      className="my-1.5 w-full overflow-hidden rounded-2xl border border-line/65 bg-subtle/30"
+      className="my-1.5 w-full overflow-hidden rounded-2xl bg-subtle/45"
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3.5 py-2.5">
         <span className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] font-semibold text-fg">
@@ -270,7 +270,7 @@ export function GroupPlanCard({
           {onOpenBoard && (
             <button
               type="button"
-              className="rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted ring-1 ring-line transition-colors hover:text-fg"
+              className="rounded-lg bg-surface/80 px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-surface hover:text-fg"
               onClick={onOpenBoard}
             >
               任务板
@@ -280,7 +280,7 @@ export function GroupPlanCard({
             <button
               type="button"
               aria-expanded={expanded}
-              className="inline-flex items-center gap-0.5 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted ring-1 ring-line transition-colors hover:text-fg"
+              className="inline-flex items-center gap-0.5 rounded-lg bg-surface/80 px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-surface hover:text-fg"
               onClick={() => setFold({ blocked, expanded: !expanded })}
             >
               {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
@@ -335,7 +335,7 @@ export function GroupPlanCard({
                   {step.title}
                 </span>
                 <span
-                  className="inline-flex max-w-[168px] shrink-0 items-center gap-1 rounded-full bg-surface/90 px-2 py-0.5 text-[11px] text-fg-muted ring-1 ring-line/60"
+                  className="inline-flex max-w-[168px] shrink-0 items-center gap-1.5 text-[11.5px] text-fg-muted"
                   title={step.botName}
                 >
                   {bot && <BotAvatar avatar={bot.avatar} size="xs" />}
@@ -355,7 +355,7 @@ export function GroupPlanCard({
       {!blocked && collapsible && !expanded && hiddenCount > 0 && (
         <button
           type="button"
-          className="flex w-full items-center justify-center gap-1 border-t border-line/50 bg-surface/40 py-1.5 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-surface/80 hover:text-fg"
+          className="flex w-full items-center justify-center gap-1 py-2 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-surface/60 hover:text-fg"
           onClick={() => setFold({ blocked, expanded: true })}
         >
           <ChevronDown size={12} />
@@ -392,7 +392,7 @@ export function GroupProgressCard({
   return (
     <section
       aria-label={`任务进度，共 ${steps.length} 项`}
-      className="my-1.5 w-full overflow-hidden rounded-2xl border border-line/60 bg-subtle/25"
+      className="my-1.5 w-full overflow-hidden rounded-2xl bg-subtle/40"
     >
       <div className="flex items-center gap-2 px-3.5 py-2">
         <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-fg">
@@ -406,7 +406,7 @@ export function GroupProgressCard({
         {collapsible && (
           <button
             type="button"
-            className="inline-flex items-center gap-0.5 rounded-full bg-surface px-2 py-0.5 text-[11px] text-fg-muted ring-1 ring-line hover:text-fg"
+            className="inline-flex items-center gap-0.5 rounded-lg bg-surface/80 px-2 py-0.5 text-[11px] text-fg-muted hover:bg-surface hover:text-fg"
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
@@ -426,7 +426,7 @@ export function GroupProgressCard({
                 <StepIcon status={step.status} index={step.index} />
               </span>
               <span className="min-w-0 flex-1 truncate text-fg" title={step.title}>{step.title}</span>
-              <span className="inline-flex max-w-[160px] shrink-0 items-center gap-1 rounded-full bg-surface/85 px-2 py-0.5 text-[11px] text-fg-muted ring-1 ring-line/50">
+              <span className="inline-flex max-w-[160px] shrink-0 items-center gap-1.5 text-[11.5px] text-fg-muted">
                 {bot && <BotAvatar avatar={bot.avatar} size="xs" />}
                 <span className="truncate">{step.botName}</span>
               </span>
@@ -443,7 +443,7 @@ export function GroupSteerNotice({ message }: { message: GroupMessageView }) {
   return (
     <div
       role="status"
-      className="my-1 flex w-full items-center gap-2 rounded-xl border border-accent/25 bg-accent/5 px-3.5 py-2 text-[12px] leading-5 text-fg-muted"
+      className="my-1 flex w-full items-center gap-2 rounded-xl bg-accent/[0.06] px-3.5 py-2 text-[12px] leading-5 text-fg-muted"
     >
       <Compass size={14} className="shrink-0 text-accent" />
       <span className="min-w-0 flex-1">{message.content}</span>

@@ -3,9 +3,15 @@ import { stripQuotedAndCode } from "./sanitize.js";
 /** Only route a short, explicit shell action directly. Quoted logs, extra goals,
  * approvals, role selection and execution constraints are handled by the caller. */
 export function singleTerminalCommand(raw: string): string | undefined {
-  const text = raw.trim();
-  if (text.length > 200 || /[\n\r;&|]|\b(?:then|and|afterwards)\b/iu.test(text)) return;
-  const match = /^(?:(?:请|帮我|直接|只需|只要|只|麻烦)\s*)*(?:执行|运行|跑一下|run\b|execute\b)\s*(?:下|一下)?\s*(?:命令|command\b)?\s*[：:]?\s*\x60?([a-zA-Z_./][\w./+-]*(?:\s+[\w./:@=+-]+)*)\x60?(?:[，,]\s*(?:让|使|并确认|并查看|并报告|并返回|并给出|并告诉我)[^。！？?，,]{1,72})?[。.!！]?$/iu.exec(text);
+  const request = raw.trim();
+  if (request.length > 200 || /[\n\r;&|]/u.test(request)) return;
+  // A reporting clause describes how to present the receipt. It neither
+  // introduces a new action nor becomes part of the command itself.
+  const report = /(?:[，,]\s*(?:并)?(?:报告|返回|给出|告诉我|展示|输出)|(?:,?\s+and\s+|,\s*)(?:report|return|show|tell me)\b)([^。！？?，,]{1,72})[。.!！]?$/iu.exec(request);
+  if (report && /(?:修改|写入|新建|创建|保存|安装|删除|上传|发布|发送|然后|随后|再(?:执行|运行)|\b(?:edit|create|save|write|delete|install|run|then)\b)/iu.test(report[1])) return;
+  const text = report ? request.slice(0, report.index).trimEnd() : request;
+  if (/\b(?:then|and|afterwards)\b/iu.test(text)) return;
+  const match = /^(?:(?:请|帮我|直接|只需|只要|只|麻烦)\s*)*(?:执行|运行|跑一下|run\b|execute\b)\s*(?:下|一下)?\s*(?:命令|command\b)?\s*[：:]?\s*\x60?([a-zA-Z_./][\w./+-]*(?:\s+[\w./:@=+-]+)*)\x60?(?:[，,]\s*(?:让|使|并确认|并查看)[^。！？?，,]{1,72})?[。.!！]?$/iu.exec(text);
   if (!match || /^(?:mcp|workflow|test suite|tests|command|script|the|all|a|an)\b/iu.test(match[1])) return;
   return match[1].trim();
 }

@@ -1,7 +1,8 @@
+import { FileSetupRequired } from "../../delivery/authorization.js";
 import { parseCollabIntent } from "../../git/collab-intent.js";
 import { groupWorkerScope } from "../../system/group-handoff.js";
 import { restoreGroupDrafts } from "./group-drafts.js";
-import { assertReady, captureFiles } from "../../delivery/evidence.js";
+import { assertReady, captureFiles, inputGuidance } from "../../delivery/evidence.js";
 import { findGitIgnoredPaths } from "../../sandbox/worktree-transaction.js";
 import { boardFor } from "../../system/task-outcomes.js";
 import { executionRequest } from "../../system/group-requests.js";
@@ -78,6 +79,12 @@ export class TaskPreparation {
       const signal = entry.controller.signal;
       try {
         return await this.execute(input);
+      } catch (error) {
+        if (!(error instanceof FileSetupRequired) || signal.aborted || entry.preparationStarted ||
+            this.tasks.state.activeTasks.get(taskId) !== entry) throw error;
+        entry.input = error.input;
+        entry.transcript = { content: error.message, publish: true };
+        return "waiting_input";
       } finally {
         // A model stream can end before its executors. Revoke queued and
         // in-flight calls before post hooks, verification or worktree release.
@@ -192,9 +199,23 @@ export class TaskPreparation {
       controller.signal.throwIfAborted();
       const current = daemonDb.getTask(taskId);
       const board = current && boardFor(current);
+      // The desktop can address a group member directly without creating a
+      // board or a path contract. Use the same edit intent as the executor.
+      // Only an active local owner can be asked to resolve a prerequisite.
+      const localGroup = Boolean(current?.groupId && entry.localWorkspace &&
+        execution?.desktopOwner === namedAgentOwner() && !turnAnalysis?.constraints.noWrite &&
+        this.tasks.approvals.isTrustedLocalWorkspaceAttempt(current, controller.signal) &&
+        daemonDb.groupAttemptCurrent(taskId, attemptId));
+      const stepKind = board?.planKind ?? execution?.groupStepKind;
+      const directEdit = localGroup && !stepKind && !board && !execution?.groupBoardMode &&
+        (execution?.turnIntent === "edit" || execution?.turnIntent === "resume_edit");
       entry.fileBaseline = captureFiles(cwd, board?.deliveryContract ?? execution?.deliveryContract,
-        (board?.planKind ?? execution?.groupStepKind) === "edit",
+        stepKind === "edit" || directEdit,
         target => this.tasks.approvals.fileAccess(current, controller.signal, target), request?.kind === "handoff");
+      const issue = entry.fileBaseline?.issue;
+      if (localGroup && (issue === "policy_denied" || issue === "read_only")) {
+        throw new FileSetupRequired(round, issue);
+      }
       assertReady(entry.fileBaseline);
       if (current?.isolation === "worktree" && entry.fileBaseline?.outputs.length) {
         const ignored = findGitIgnoredPaths(cwd, entry.fileBaseline.outputs);
@@ -257,6 +278,7 @@ export class TaskPreparation {
       defer: deferPreparation,
       executionRoot,
       prepareEnvironment,
+      inputGuidance: () => inputGuidance(entry.fileBaseline),
       analyzeImages: analyzeTaskImages,
       syncPlugins: async () => {
         await this.host.pluginRuntimeReady;

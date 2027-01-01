@@ -20,6 +20,8 @@ import { createTaskHistoryReader } from "../../system/task-history-reader.js";
 import { isReadOnlyTool } from "../../orchestrator/agent-loop.js";
 import { recordPossibleChanges } from "../../system/task-checkpoint.js";
 import { WorkspaceChecks } from "../../orchestrator/workspace-checks.js";
+import { singleTerminalCommand } from "../../intent/terminal-request.js";
+import { isValidationCommand } from "../../terminal/validation-command.js";
 import { createQueueTools } from "../../system/queue-tools.js";
 import { createGroupBoardTools } from "../../system/group-board.js";
 import { createGroupCollabTools } from "../../system/group-collab-tools.js";
@@ -298,11 +300,16 @@ export class DagTools {
         }
         // Bind host-side check results to this execution; no model-generated output can create a receipt.
         if (entry && entry.controller.signal === abortSignal && !entry.checks) {
-          const intent = task && daemonDb.getTaskRound(taskId, task.round)?.turnIntent;
-          const requireWorkspaceChecks = task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit";
+          const intent = round?.turnIntent;
+          const requestedCheck = isValidationCommand(singleTerminalCommand(prompt));
+          const requireWorkspaceChecks = requestedCheck || round?.groupStepKind === "verify" ||
+            task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit";
           if (entry.memoryCandidate || requireWorkspaceChecks) {
             entry.checks = new WorkspaceChecks([primary, ...extra], abortSignal, {
-              inspectJob: (jobId) => daemonDb.getJob(jobId)
+              inspectJob: jobId => {
+                const job = daemonDb.getJob(jobId);
+                return job?.taskId === taskId ? job : undefined;
+              }
             });
             entry.checksForMemoryOnly = !requireWorkspaceChecks;
           }

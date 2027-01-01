@@ -22,7 +22,7 @@ import { captureInterviewQuestion } from "./questions.js";
 import { prepareNodeTools } from "./node-tools.js";
 import { confirmedAuthReport, requestLocalSetup, requestWriteSetup } from "./outcome-report.js";
 import { measuredNodeVersion, observedSessionSetup, pendingNvmSetup, supplementTools, verificationSupplement, type Supplement } from "./verification-recovery.js";
-import { reconcileTerminalJobs, type NativeLaunchCheck } from "./terminal-jobs.js";
+import type { NativeLaunchCheck } from "./terminal-jobs.js";
 
 export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkflow,
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
@@ -75,11 +75,12 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     // The surrounding group request can describe edits and build steps
     // assigned to other members. Evaluate only this setup's terminal proof.
     const environment = node.environmentSetup;
-    const nativeCommand = environment?.command && nativeLaunchCommand(environment.command);
-    const launch: NativeLaunchCheck | undefined = nativeCommand ? { command: nativeCommand } : undefined;
     const criteria = environment ? "核验运行环境" : node.nodeProbe ?? (node.verificationKind === "operation" && !run.generated && nodeMap.size === 1
       ? run.roundRecord?.rawPrompt ?? node.instruction : sessionProbeStep(target) ? target : node.instruction);
     const requestedCommand = node.requestedCommand ?? (node.verificationKind === "operation" && singleTerminalCommand(criteria));
+    const targetCommand = environment?.command ?? (requestedCommand || undefined);
+    const nativeCommand = targetCommand && nativeLaunchCommand(targetCommand);
+    const launch: NativeLaunchCheck | undefined = nativeCommand ? { command: nativeCommand } : undefined;
     const canPauseForSetup = run.roundRecord?.autoWorkflow && !run.coordinatedStep &&
       !taskRecord?.groupId && !taskRecord?.botId && !taskRecord?.workerId && !taskRecord?.parentTaskId &&
       !taskRecord?.untrustedEvent && !host.hooks.getRunContract?.(taskId) && !run.turn.analysis.constraints.questionOnly &&
@@ -106,7 +107,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         beforeStep: control && (kind => control.boundary(abortSignal, kind === "tool" ? undefined : node.id)),
         advisoryReasoningEffort: run.turn.analysis?.recommendedEffort,
         get allowWrite() { return !supplement && !node.deliveryOnly && controls.cliWritable(); },
-        readOnlyGroupAnalysis: run.roundRecord?.groupStepKind === "analysis" && !!run.roundRecord.desktopOwner && !!taskRecord?.groupId,
+        hostCliTools: !!run.roundRecord?.desktopOwner && !taskRecord?.untrustedEvent && !taskRecord?.parentTaskId,
         systemPrompt, contextSources, structuredHistory: history, groupHandoff, tools: getStepTools(),
         checkPrerequisite: canPauseForSetup && !node.diagnoseAuth && node.verificationKind === "operation"
           ? () => requestLocalSetup(node) : undefined,
@@ -129,9 +130,12 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           }
         },
         expectation: {
-          workspaceWrite: controls.canWriteWorkspace && (run.explicitEdit || run.turn.intent === "edit" || run.turn.intent === "resume_edit")
-            && !node.isVerificationStep && !node.clarification,
-          documentOutput: controls.available("create_document") && !node.clarification,
+          workspaceWrite: controls.canWriteWorkspace
+            && (run.explicitEdit || run.turn.intent === "edit" || run.turn.intent === "resume_edit")
+            && !node.isVerificationStep && !node.clarification && !node.environmentSetup
+            && run.roundRecord?.groupStepKind !== "analysis" && run.roundRecord?.groupStepKind !== "verify",
+          documentOutput: Boolean(run.turn.analysis.deliverables.documentPlan)
+            && controls.available("create_document") && !node.clarification && !node.isVerificationStep,
           verification: node.isVerificationStep
         },
         fallback: supplement ? undefined : {
@@ -151,8 +155,9 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       });
     };
     const reconcile = async () => {
-      if (!node.isVerificationStep || node.requestedUserInput || !host.hooks.inspectTerminalJob) return;
-      const count = await reconcileTerminalJobs(taskId, node.toolLedger ?? [], host.hooks.inspectTerminalJob, abortSignal, 15_000, launch);
+      if (node.requestedUserInput || !host.hooks.inspectTerminalJob) return;
+      const count = await catalog.jobs.reconcile(node.toolLedger ?? [], launch,
+        { target: targetCommand, checksOnly: node.verificationKind !== "operation" });
       if (count || launch?.ready) {
         (node.recoveryActions ??= []).push("background");
         if (count) emitNodeStatus(host, taskId, node, "已核对 " + count + " 个后台任务的最终退出状态。\n");
@@ -163,7 +168,13 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
       ? "\n\n【当前工具状态】本轮已核对文件工具可用。先读取目标内容，再通过 " +
         (controls.available("fs_editFile") ? "fs_editFile（filePath、oldText、newText）" : "fs_writeFile") +
         " 发起实际修改，由宿主按当前策略审批。历史中的权限信息和结果不能代替本轮回执。" : "";
-    const attemptResult = await runAttempt(promptWithContext + availability, structuredHistory);
+    // Resolve for the executing attempt only. Avoid leaking argv via plan events,
+    // failure summaries, instructions, or persisted task receipts.
+    const { rechecks, scopedRecheck } = catalog;
+    const originalChecks = rechecks?.length
+      ? "\n\n【原始检查命令，仅作复核参考，仍需遵守当前权限及写入范围】\n" + JSON.stringify(rechecks) +
+        (scopedRecheck ? "\n本步仅可原样重跑其中不改写文件的检查一次，保留原有只读限制。" : "") : "";
+    const attemptResult = await runAttempt(promptWithContext + availability + originalChecks, structuredHistory);
     await reconcile();
     let { fullOutput, finalText, continuedBody, finishReason } = attemptResult;
     node.executionStop = attemptResult.executionStop;
@@ -180,8 +191,35 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     };
     if (deliverDiagnosis()) return;
 
+    // An exhausted model and an ordinary final answer are judged on exactly
+    // the same revision. Re-read after any supplementary verification turn.
+    const verifyCurrent = async (text: string, upstreamChecks?: ToolLedgerEntry[]) => {
+      const kind = node.verificationKind ?? "code";
+      const checks = kind === "code" && node.toolLedger?.some(e => e.checkKey)
+        ? await host.hooks.verifyWorkspaceChecks?.(taskId, abortSignal) : undefined;
+      throwIfAborted(abortSignal);
+      return assessVerification(text, criteria, node.toolLedger ?? [], {
+        kind, upstreamChecks, requestedCommand: targetCommand, checks, nativeReady: launch?.ready
+      });
+    };
+
     // A generated summary is not proof that an implementation or verification happened.
     const assessment = assessNodeOutput(finalText, { finishReason: finishReason ?? "interrupted" });
+    if (!assessment.ok && node.isVerificationStep && !node.requestedUserInput &&
+        node.recoveryActions?.includes("background") && !node.pendingEffects?.size &&
+        (assessment.problem === "step-limit" || assessment.problem === "empty")) {
+      // Finishing the owned job does not consume a model step. Report only
+      // what the host can prove and still pass it through normal verification.
+      const proof = await verifyCurrent("");
+      if (proof.passed) {
+        continuedBody = "";
+        finalText = launch?.ready ? "本轮已核对启动日志及原生应用子进程，应用正在运行。"
+          : "本轮后台命令已执行结束，宿主核对到退出码 0。";
+        fullOutput = finalText;
+        finishReason = "stop";
+        assessment.ok = true;
+      }
+    }
     if (!assessment.ok) {
       node.status = "failed";
       node.output = fullOutput;
@@ -245,10 +283,8 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           if (entry.evidence === "validation-command") upstreamChecks.push(entry);
         }
       }
-      const verification = { upstreamChecks, kind: node.verificationKind ?? "code" as const,
-        requestedCommand: node.requestedCommand ?? environment?.command };
-      const assess = (): ReturnType<typeof assessVerification> => {
-        const result = assessVerification(finalText, criteria, node.toolLedger ?? [], { ...verification, nativeReady: launch?.ready });
+      const assess = async (): Promise<ReturnType<typeof assessVerification>> => {
+        const result = await verifyCurrent(finalText, upstreamChecks);
         if (launch && result.reason === operationProblems.pending) {
           result.reason = "后台命令尚未结束，未确认本轮原生应用已启动。请查看本轮作业的启动日志和应用子进程，避免重复启动。验收后只关闭自己启动的实例";
         }
@@ -273,8 +309,8 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         fullOutput = finalText = "指定设置命令执行完毕，退出码 0。新会话的实际版本尚待独立核验。";
         return { passed: true, evidence: "operation" };
       };
-      let verdict = assess();
-      const supplement = verificationSupplement(node, criteria, verdict, marker, controls.available, !!run.edits?.hasChanges);
+      let verdict = await assess();
+      const supplement = verificationSupplement(node, criteria, verdict, marker, controls.available, !!run.edits?.hasChanges, Boolean(launch?.ready));
       if (supplement) {
         (node.recoveryActions ??= []).push("verification");
         emitNodeStatus(host, taskId, node, supplement.kind === "report"
@@ -295,7 +331,7 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
           node.executionStop = retryResult.executionStop ?? node.executionStop;
           node.executionTelemetry = retryResult.executionTelemetry ?? node.executionTelemetry;
           if (canPauseForSetup && node.verificationKind === "operation") requestLocalSetup(node);
-          verdict = assess();
+          verdict = await assess();
         }
       }
       if (!verdict.passed && !node.requestedUserInput) {

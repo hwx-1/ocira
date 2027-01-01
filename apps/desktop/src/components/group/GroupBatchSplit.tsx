@@ -71,6 +71,7 @@ export interface GroupBatchSplitProps {
   bots: Map<string, BotInfo>;
   /** 群项目目录：结论里落盘的素材按它解析成可打开 / 可预览的卡片 */
   projectPath?: string;
+  isolation?: "local" | "worktree";
   streams: Record<string, GroupTaskStreamItem>;
   taskMessages: Map<string, GroupMessageView[]>;
   workers: ReadonlyMap<string, WorkerInfo>;
@@ -153,42 +154,42 @@ export function GroupBatchSplit({
 
   return (
     <section
-      className="my-2 w-full rounded-2xl border border-line/65 bg-subtle/25 p-2.5 sm:p-3"
+      className="my-2 w-full rounded-2xl bg-subtle/40 p-3"
       aria-label={prompt ? `多 Bot 并行协作：${prompt}` : "多 Bot 并行协作"}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-0.5">
-        <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-semibold text-fg">
-          <LayoutGrid size={12} className="text-accent" />
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-0.5">
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-semibold text-fg">
+          <LayoutGrid size={13} className="text-accent" />
           并行协作
         </span>
         <span className="shrink-0 text-[11px] text-fg-faint">{total} 个 Bot</span>
 
         {runningCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line/60 bg-surface px-1.5 py-px text-[10px] font-medium text-fg-muted">
-            <Loader2 size={9} className="animate-spin text-blue" />
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg-muted">
+            <Loader2 size={10} className="animate-spin text-blue" />
             {runningCount} 进行中
           </span>
         )}
         {waitingCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber/30 bg-amber-bg/50 px-1.5 py-px text-[10px] font-medium text-amber">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-amber">
             <span className="h-1.5 w-1.5 rounded-full bg-amber" />
             {waitingCount} 待处理
           </span>
         )}
         {doneCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line/60 bg-surface px-1.5 py-px text-[10px] font-medium text-fg-muted">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg-muted">
             <span className="h-1.5 w-1.5 rounded-full bg-green" />
             {doneCount} 已完成
           </span>
         )}
         {failedCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-red/25 bg-red-bg/50 px-1.5 py-px text-[10px] font-medium text-red">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-red">
             <span className="h-1.5 w-1.5 rounded-full bg-red" />
             {failedCount} 失败
           </span>
         )}
         {stoppedCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-active px-1.5 py-px text-[10px] font-medium text-fg-muted">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg-faint">
             {stoppedCount} 已停止
           </span>
         )}
@@ -197,7 +198,7 @@ export function GroupBatchSplit({
         <span className="ml-auto shrink-0 text-[10.5px] text-fg-faint">{relativeTime(createdAt)}</span>
         <button
           type="button"
-          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted ring-1 ring-line transition-colors hover:text-fg hover:ring-line-strong"
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-surface/80 px-2.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-surface hover:text-fg"
           aria-expanded={open}
           aria-controls={panelId}
           title={open ? "收起为结果速览" : "展开每个 Bot 的独立对话区与完整进度"}
@@ -304,10 +305,10 @@ function CollapsedTile({
   const stepPercent = item.steps.length > 0 ? Math.round((item.completedSteps / item.steps.length) * 100) : 0;
   const tone =
     item.status === "awaiting_approval"
-      ? "bg-amber-bg/40 ring-amber-border/70 hover:bg-amber-bg/60"
+      ? "bg-amber-bg/45 hover:bg-amber-bg/65"
       : item.status === "failed"
-        ? "bg-red-bg/30 ring-red/15 hover:bg-red-bg/45"
-        : "bg-surface/70 ring-line/50 hover:bg-surface hover:ring-line-strong";
+        ? "bg-red-bg/35 hover:bg-red-bg/50"
+        : "bg-surface/85 hover:bg-surface";
 
   return (
     <GroupReplyTile
@@ -403,7 +404,7 @@ function BatchPane({
       ref={onRegister}
       aria-label={`${name} 的工作进度`}
       className={`flex min-w-0 flex-col overflow-hidden rounded-xl bg-surface transition-colors ${
-        focused ? "ring-2 ring-accent" : "ring-1 ring-line/60"
+        focused ? "ring-2 ring-accent" : ""
       }`}
     >
       <header className="flex min-w-0 items-center gap-1.5 px-2.5 pt-2 pb-1">
@@ -416,8 +417,8 @@ function BatchPane({
           <button
             type="button"
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-            title="在独立工作树中查看完整运行过程、思考与代码变更"
-            aria-label={`打开 ${name} 的工作树详情`}
+            title={item.branch ? "在独立工作树中查看完整运行过程、思考与代码变更" : "查看完整运行过程、思考与代码变更"}
+            aria-label={item.branch ? `打开 ${name} 的工作树详情` : `打开 ${name} 的执行详情`}
             onClick={onInspect}
           >
             <Terminal size={12} />
@@ -503,9 +504,7 @@ function BatchPane({
           )}
 
           {summary && (
-            <div
-              className={`rounded-lg px-2.5 py-2 ${processSteps.length > 0 ? "mt-2.5 bg-subtle/50" : "mt-0.5"}`}
-            >
+            <div className={processSteps.length > 0 ? "mt-2.5 pt-1" : "mt-0.5"}>
               {summaryBody.trim() && (
                 <Markdown text={summaryBody} className="text-[12.5px] leading-[1.65] text-fg" />
               )}
@@ -532,7 +531,7 @@ function BatchPane({
       </div>
 
       {(item.taskId || item.resultMessageId !== undefined) && (
-        <footer className="mt-auto flex min-w-0 flex-wrap items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
+        <footer className="mt-auto flex min-w-0 flex-wrap items-center gap-1 px-2.5 pt-1 pb-2">
           {!live && summaryBody.trim() && <CopyButton text={summaryBody} label="复制" className="px-1 py-0.5" />}
           {item.resultMessageId !== undefined && (
             <button

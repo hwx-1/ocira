@@ -12,7 +12,7 @@ export interface ReviewedStep {
 export const REVIEW_INSTRUCTIONS = [
   "你是总控。只读核对真实任务回执和验收标准。不要调用工具、输出 dispatch、@成员派活或询问是否开工。",
   "用一两句话给出验收结论。未通过只说剩余阻塞、实测条件和下一步，省略已通过的清单。",
-  "changedFiles 和 diffStat 是引擎核验的 Git 变更。analysis 只需文字交付，edit 必须有实际变更。区分成员自测和引擎核验。",
+  "工作树模式下 changedFiles 和 diffStat 是引擎核验的 Git 变更；直连本地模式下（isolation=local、delivery=workspace）以 appliedFiles 和 fileOutcome 核验实际落盘改动，不要因 changedFiles/diffStat 为空误判未改代码。analysis 只需文字交付，edit 必须有实际变更。区分成员自测和引擎核验。",
   "失败步骤请依据 receipt.diagnostic（cause、execution、git、workerNote）与 repeatedFailure 判断真实根因，不要在 fileWritesApplied=0 或熔断/审批被拒时臆测 Git 提交异常；若 repeatedFailure=true（同类原因连续受阻），应明确指出根因并建议拆分步骤、重新分工或请用户拍板，而不是原样重试。",
   "最后单独一行输出验收指令。全部满足用 REVIEW: PASS。仅一项失败且 retryablePlanningFailure=true 可用 REVIEW: RETRY。",
   '未验证、缺少证据或失败时不可通过。未通过用 REVIEW: BLOCKED {"action":"work","items":[{"issue":"未通过项及复测标准","editStepId":"应修复的 edit 步骤 id","verifyStepId":"负责复测的 verify 步骤 id"}]}',
@@ -120,8 +120,9 @@ export interface FailedReviewStep {
 
 /** A model verdict cannot override failed execution or manufacture a retry grant. */
 export function resolveReview(review: ReviewRecord | undefined, count: number,
-  failed: readonly FailedReviewStep[]): ReviewResult {
+  failed: readonly FailedReviewStep[], isolation: "local" | "worktree" = "worktree"): ReviewResult {
   const only = failed.length === 1 && failed[0];
+  const workspaceLabel = isolation === "local" ? "当前工作区" : "工作树";
   if (failed.length) {
     if (only && !only.repeatedCause && only.retryable && review?.round === 1 && review.verdict === "RETRY") {
       return { event: { type: "retry", stepId: only.id, review }, notice: "总控已安排原负责人重试「" + only.title + "」。" };
@@ -144,15 +145,17 @@ export function resolveReview(review: ReviewRecord | undefined, count: number,
       return {
         event: { type: "pause", reason: "execution_failed" },
         notice: "计划受阻（「" + only.title + "」：" + only.diagnosticSummary.slice(0, 160) +
-          "），已停止下游派发。核对失败记录和工作树后，发送「继续」重试失败步骤（将自动附带上次诊断线索）。"
+          "），已停止下游派发。核对失败记录和" + workspaceLabel + "后，发送「继续」重试失败步骤（将自动附带上次诊断线索）。"
       };
     }
     return { event: { type: "pause", reason: "execution_failed" },
-      notice: "计划受阻，已停止下游派发。核对失败记录和工作树后，发送「继续」重试失败步骤。" };
+      notice: "计划受阻，已停止下游派发。核对失败记录和" + workspaceLabel + "后，发送「继续」重试失败步骤。" };
   }
   if (review?.verdict === "PASS") {
     return { event: { type: "accept", review },
-      notice: "总控验收通过 · 已完成 " + count + " 项。各分支变更可在「变更」中查看，未自动合入主分支。" };
+      notice: isolation === "local"
+        ? "总控验收通过 · 已完成 " + count + " 项。变更已直接写入本地当前分支。"
+        : "总控验收通过 · 已完成 " + count + " 项。各分支变更可在「变更」中查看，未自动合入主分支。" };
   }
   if (review?.verdict === "BLOCKED") {
     return { event: { type: "block", review }, notice: review.directive?.action === "decide"

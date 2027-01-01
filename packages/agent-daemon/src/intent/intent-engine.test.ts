@@ -1,3 +1,4 @@
+import { singleTerminalCommand } from "./terminal-request.js";
 import { describe, expect, it } from "vitest";
 import {
   analyzeConstraints,
@@ -104,8 +105,9 @@ describe("Unified Codex-aligned Intent Engine", () => {
 
   it("plans desktop actions while preserving direct questions, clarification replies and other execution boundaries", () => {
     const orchestration = { autoWorkflow: true };
-    const prompt = "调用figma mcp";
-    for (const request of [prompt, "核对图层与样式，然后导出页面", "重构执行视图并补上测试", "帮我查看图层，整理成工作流"]) {
+    const prompt = "调用figma mcp，然后核对组件";
+    for (const request of [prompt, "核对图层与样式，然后导出页面", "重构执行视图并补上测试", "帮我查看图层，整理成工作流",
+      "修改 index.ts 并运行验证", "把 a.ts 和 b.ts 标题更新", "创建 result.txt，然后执行 pnpm test"]) {
       expect(analyzeTurnIntent({ prompt: request, orchestration }).orchestration)
         .toMatchObject({ strategy: "structured_dag", reason: "desktop_workflow" });
     }
@@ -125,6 +127,23 @@ describe("Unified Codex-aligned Intent Engine", () => {
     }
     expect(analyzeTurnIntent({ prompt: "选第一项，继续", previousInputs: ["重构执行视图代码并完成测试"],
       explicitInputReply: true, priorStatus: "waiting_input", orchestration }).orchestration.reason).toBe("intent:resume_edit");
+  });
+
+  it("keeps single outcomes direct even with auto experts or restrictive wording", () => {
+    const orchestration = { autoWorkflow: true, autoExpertsCount: 4 };
+    for (const prompt of [
+      "项目验收 P095。这是纯文本算术题，只用一行中文告诉我 31 加 16 的结果，最后写 P095 完。不要查看或修改文件，不要运行命令或工具。",
+      "31 + 16", "生成一句中文标题", "调用figma mcp", "检查 package.json", "执行 pnpm typecheck",
+      "run python3 --version", "翻译下面的句子，不要运行工具。",
+      "在当前项目新建 result.txt 文件，内容只写入 ok。仅调用文件写入工具，不运行命令。",
+      "Create result.txt with the text done", "把 src/App.tsx 中的标题改成欢迎", "请在工作区创建 docs/readme.md"
+    ]) {
+      expect(analyzeTurnIntent({ prompt, orchestration }).orchestration.strategy, prompt).toBe("single_loop");
+      for (const boundary of [{ requirePlanApproval: true }, { untrustedEvent: true }, { groupId: "g" }, { extraRootsCount: 1 }]) {
+        expect(analyzeTurnIntent({ prompt, orchestration: { ...orchestration, ...boundary } }).orchestration.strategy)
+          .toBe("structured_dag");
+      }
+    }
   });
 
   it("defaults non-desktop Auto mode to single_loop and reserves structured_dag for explicit plan or boundary triggers", () => {
@@ -220,4 +239,16 @@ describe("Unified Codex-aligned Intent Engine", () => {
     expect(ranked[0].expert.id).toBe("expert-b");
     expect(ranked[0].reasons).toContain("语义高度相关");
   });
+});
+
+it("binds command receipt requests independently of presentation wording", () => {
+  for (const suffix of ["，返回命令实际输出中的校验码。", "，并报告退出码。", "，告诉我结果"]) {
+    expect(singleTerminalCommand("执行 node --test proof.test.mjs" + suffix)).toBe("node --test proof.test.mjs");
+  }
+  expect(singleTerminalCommand("Run npm test and report the exit status")).toBe("npm test");
+  for (const prompt of ["执行 npm test，返回结果并写入 report.md", "不要执行 npm test，返回说明", "Run npm test and save the output"]) {
+    expect(singleTerminalCommand(prompt)).toBeUndefined();
+  }
+  expect(analyzeConstraints("只用一行中文回答，不要调用工具。").singleLineAnswer).toBe(true);
+  expect(analyzeConstraints("用一行命令运行测试").singleLineAnswer).toBeUndefined();
 });

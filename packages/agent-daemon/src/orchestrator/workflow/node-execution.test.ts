@@ -86,8 +86,9 @@ it("distinguishes a missing requested executable from a script that already ran 
 function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
   clarify?: boolean; verify?: boolean; coordinatedStep?: boolean; resolveTools?: WorkflowServices["resolveTools"];
   group?: "analysis" | "verify"; inspectTerminalJob?: DagEngineHooks["inspectTerminalJob"];
-  outputs?: string[];
+  outputs?: string[]; declared?: boolean;
   verifyWorkspaceChecks?: DagEngineHooks["verifyWorkspaceChecks"];
+  getCheckInvocation?: DagEngineHooks["getCheckInvocation"];
 } = {}) {
   const events: Record<string, unknown>[] = [];
   const onTurnCompleted = vi.fn();
@@ -99,6 +100,7 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
     getAllSystemTools: () => tools as ReturnType<DagEngineHooks["getAllSystemTools"]>,
     getTurnIntent: () => options.clarify ? "clarify" : "default",
     verifyWorkspaceChecks: options.verifyWorkspaceChecks,
+    getCheckInvocation: options.getCheckInvocation,
     inspectTerminalJob: options.inspectTerminalJob,
     broadcast: event => events.push(event), runAgentLoop, onTurnCompleted
   }, {
@@ -121,7 +123,10 @@ function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, opti
     id: "verify", title: options.coordinatedStep ? "核对结果" : "检查", expertId: DEFAULT_GENERAL_EXPERT_ID,
     instruction: options.coordinatedStep ? "核对结果" : "检查结果", dependsOn: [],
     isVerificationStep: !!options.verify
-  }] });
+  }, ...(options.declared ? [{
+    id: "report", title: "汇总", expertId: DEFAULT_GENERAL_EXPERT_ID, instruction: "汇总检查结果",
+    dependsOn: ["verify"], isVerificationStep: false, writePaths: []
+  }] : [])] });
   return { orchestrator, events, onTurnCompleted, upsertDagNode, run: () => orchestrator.executeTask("test", "核对结果", os.homedir()) };
 }
 
@@ -320,12 +325,14 @@ it("runs one in-loop check_reverify pass for stale or timed-out checks, but neve
     staleCalls++;
     if (input.node.id === "check_reverify") {
       expect(input.prompt).toContain("闭环自检");
-      expect(input.prompt).toContain("pnpm");
+      expect(input.prompt).toContain("pnpm --filter app test 2>&1");
+      expect((input.node as { instruction?: string }).instruction).not.toContain("--filter app");
       fixed = true;
       return answer("已在最终文件版本重新运行 pnpm test 并全部通过。");
     }
     return answer("已完成代码改动。");
   }, {
+    getCheckInvocation: (_, key) => key === "k" ? { command: "pnpm --filter app test 2>&1" } : undefined,
     verifyWorkspaceChecks: async () => fixed
       ? [{ key: "k", runner: "pnpm", status: "passed", exitCode: 0 }]
       : [{ key: "k", runner: "pnpm", status: "stale", reason: "files_changed", exitCode: 0 }]
@@ -344,6 +351,35 @@ it("runs one in-loop check_reverify pass for stale or timed-out checks, but neve
   await rejectedEngine.run();
   expect(rejectedCalls).toBe(1);
   expect(rejectedEngine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
+});
+
+it("retains exact original checks and their confinement across a DAG with path-scoped steps", async () => {
+  let rechecked = false;
+  const command = "pnpm --filter app test 2>&1";
+  const formatter = "pnpm exec prettier --write . && pnpm test";
+  const engine = harness(async input => {
+    if (input.node.id === "check_reverify") {
+      expect(input.prompt).toContain(command);
+      expect(input.tools.fs_writeFile).toBeUndefined();
+      expect(input.tools.job_kill).toBeUndefined();
+      const call = (cmd: string, readOnly = true) => input.tools.pty_execCommand.execute!(
+        { command: cmd, readOnly }, { toolCallId: "retry", messages: [] });
+      expect(await call(command, false)).toMatchObject({ code: "COMMAND_SCOPE" });
+      expect(await call(command + " && echo extra")).toMatchObject({ code: "COMMAND_SCOPE" });
+      expect(await call(formatter)).toMatchObject({ code: "COMMAND_SCOPE" });
+      expect(await Promise.all([call(command), call(command)])).toEqual(["ok", expect.objectContaining({ code: "COMMAND_SCOPE" })]);
+      rechecked = true;
+    }
+    return answer("已核对本轮结果。");
+  }, {
+    declared: true,
+    getCheckInvocation: (_, key) => key === "k" ? { command, readOnly: true } : { command: formatter },
+    verifyWorkspaceChecks: async () => rechecked ? [] : ["k", "f"].map(key =>
+      ({ key, runner: "pnpm", status: "stale", reason: "files_changed", exitCode: 0 }))
+  });
+  await engine.run();
+  expect(rechecked).toBe(true);
+  expect(engine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
 });
 
 it("exposes workflow_readHandoff to downstream DAG nodes for lossless recovery of truncated upstream evidence and preserves browser guidance on follow-up turns", async () => {
@@ -428,4 +464,75 @@ it("exposes workflow_readHandoff to downstream DAG nodes for lossless recovery o
   expect(recoveredMiddle).toBe(longBatch);
   expect(recoveredMiddle).toContain("https://portal13.cbpt.cnki.net/article/13");
   expect(recoveredMiddle).toContain("https://portal14.cbpt.cnki.net/article/14");
+});
+
+it("uses a confirmed background exit even at the step boundary, without replaying the build", async () => {
+  const command = "pnpm build";
+  const historical = classifyToolReceipt("pty_execCommand", "pnpm lint", { exitCode: 1 });
+  const complete = classifyToolReceipt("pty_execCommand", command, { exitCode: 0 });
+  const execute = vi.fn<NonNullable<DagEngineHooks["runAgentLoop"]>>(async input => {
+    input.node.toolLedger!.push(historical);
+    input.node.toolLedger!.push(classifyToolReceipt("pty_execCommand", command, { status: "running", jobId: "build" }));
+    return { fullOutput: "", finalText: "", continuedBody: "", finishReason: "tool-calls" };
+  });
+  const engine = harness(execute, { verify: true, verifyWorkspaceChecks: async () => [
+    { key: historical.checkKey!, runner: "pnpm", status: "failed", exitCode: 1, digest: "1".repeat(64), superseded: true },
+    { key: complete.checkKey!, runner: "pnpm", status: "passed", exitCode: 0, digest: "2".repeat(64) }
+  ], inspectTerminalJob: () => ({
+    id: "build", taskId: "test", command, status: "completed", exitCode: 0
+  }) });
+  await engine.run();
+  expect(execute).toHaveBeenCalledOnce();
+  expect(engine.onTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({
+    status: "completed", assistantOutput: expect.stringContaining("退出码 0")
+  }));
+});
+
+it.each(["analysis", "verify", undefined] as const)("normalizes an impossible empty operation scope, preserving host restrictions (%s)", async group => {
+  const stub = tool({ parameters: z.object({}), execute: async () => "ok" });
+  const tools = { "fs.readFile": stub, "fs.writeFile": stub, "pty.execCommand": stub };
+  const engine = harness(async input => {
+    expect(input.tools.fs_writeFile).toBeUndefined();
+    if (group === "analysis") {
+      expect(input.tools.pty_execCommand).toBeUndefined();
+      return answer("已只读分析项目。");
+    }
+    expect(input.tools.pty_execCommand).toBeDefined();
+    input.node.toolLedger!.push(classifyToolReceipt("pty_execCommand", group ? "pnpm desktop:dev" : "node -v",
+      { exitCode: 0, output: "v22.0.0" }));
+    return answer("已经核对运行环境。");
+  }, { group, resolveTools: () => ({ tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools) }) });
+  vi.mocked(engine.orchestrator.planDag).mockResolvedValue({ goalSummary: "检查环境", nodes: [{
+    id: "verify", title: "核对运行环境", expertId: DEFAULT_GENERAL_EXPERT_ID, instruction: "核对运行环境",
+    isVerificationStep: true, verificationKind: "operation", writePaths: [], dependsOn: []
+  }] });
+  await engine.run();
+  const event = engine.events.find(e => e.type === "dag.plan_created")!;
+  const node = (event.plan as { nodes: { verificationKind?: string; writePaths?: string[] }[] }).nodes[0];
+  expect(node.verificationKind).toBe(group === "analysis" ? undefined : "operation");
+  if (node.verificationKind) expect(node.writePaths).toBeUndefined();
+});
+
+it.each(["analysis", undefined] as const)("keeps a planner operation inside the permitted file scope (%s)", async group => {
+  const stub = tool({ parameters: z.object({}), execute: async () => "ok" });
+  const tools = { "fs.readFile": stub, "fs.writeFile": stub, "group.readSource": stub, "pty.execCommand": stub };
+  const ran = vi.fn();
+  const engine = harness(async ({ tools }) => {
+    ran(Object.keys(tools));
+    return answer("已核对分配的文件。");
+  }, { group, resolveTools: () => ({ tools, scopedSystemTools: tools, dynamicTools: {}, toolNames: Object.keys(tools) }) });
+  vi.mocked(engine.orchestrator.planDag).mockResolvedValue({ goalSummary: "处理指定文件", nodes: [{
+    id: "review", title: "处理文件", expertId: DEFAULT_GENERAL_EXPERT_ID, instruction: "仅处理分配的文件",
+    isVerificationStep: true, verificationKind: "operation", writePaths: ["notes/report.md"], dependsOn: []
+  }] });
+  // The writer cannot fulfill an assigned delivery with a text-only response.
+  // The same mistaken assignment must never require a write for group analysis.
+  if (group) await engine.run();
+  else await expect(engine.run()).rejects.toThrow(/未取得范围内的成功写入回执/u);
+  const writePaths = group ? [] : ["notes/report.md"];
+  const event = engine.events.find(e => e.type === "dag.plan_created");
+  expect(event).toMatchObject({ plan: { nodes: [{ isVerificationStep: false, writePaths }] } });
+  expect(event).not.toHaveProperty("plan.nodes.0.verificationKind");
+  expect(ran).toHaveBeenCalledWith(expect.not.arrayContaining(["pty_execCommand"]));
+  if (group) expect(ran.mock.calls[0][0]).toContain("group_readSource");
 });

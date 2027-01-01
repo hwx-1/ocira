@@ -79,18 +79,19 @@ it.each(["unrelated", "ignored", "invalid", "unchanged", "verified", "denied", "
     }, true, () => kind === "denied" ? "blocked" : "allowed");
     task.transcript = { content: "设计稿已经完成" };
     if (kind === "ignored") fs.writeFileSync(path.join(cwd, ".gitignore"), "*.svg\n");
-    if (["verified", "ignored", "invalid"].includes(kind)) {
+    if (kind === "missing-input") expect(task.fileBaseline?.advisoryMissingInputs).toEqual(["absent.md"]);
+    if (["verified", "ignored", "invalid", "missing-input"].includes(kind)) {
       fs.writeFileSync(path.join(cwd, file), kind === "invalid" ? "<html/>" : svg);
     }
     done();
     const receipt = replay()[0].event;
-    if (kind === "verified") {
+    if (kind === "verified" || kind === "missing-input") {
       expect(receipt).toMatchObject({ status: "completed", finalAnswer: "设计稿已经完成", commitSha: git("rev-parse", "HEAD"),
         files: { required: 1, missing: 0, outcome: "satisfied" } });
       expect(git("show", "HEAD:dialog.svg")).toBe(svg);
     } else {
       expect(receipt).toMatchObject({ status: "failed", files: { required: 1, missing: 1, dirty: kind !== "denied",
-        reason: kind === "denied" ? "policy_denied" : kind === "missing-input" ? "missing_input" : "missing_output" } });
+        reason: kind === "denied" ? "policy_denied" : "missing_output" } });
       if (kind === "ignored") expect(String(receipt.error)).toContain(".gitignore");
       expect(receipt.finalAnswer).toBeUndefined();
       expect(String(receipt.receiptSummary).includes("请检查未提交的改动")).toBe(kind !== "denied");
@@ -456,7 +457,9 @@ it.each([true, false])("applies final-version Prettier checks to ordinary projec
   const proof = JSON.parse((db.db.prepare("SELECT receipt_json FROM task_attempts WHERE id=?")
     .get(attemptId) as { receipt_json: string }).receipt_json);
   expect(receipt?.status).toBe(recheck ? "completed" : "failed");
-  expect(proof.checks.filter((c: { superseded?: boolean }) => c.superseded)).toHaveLength(recheck ? 2 : 0);
+  expect(proof.checks.filter((c: { superseded?: boolean }) => c.superseded)).toHaveLength(1);
+  expect(proof.checks[0]).toMatchObject({ status: "failed", superseded: true });
+  if (!recheck) expect(proof.checks[1].superseded).toBeUndefined();
   if (recheck) {
     expect(proof.files.outcome).toBe("satisfied");
     expect(git("diff", "--name-only", baseRef, "HEAD")).toBe(name);

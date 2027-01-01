@@ -184,26 +184,30 @@ export function isDirectTask(input: string, intent: TaskTurnIntent): boolean {
   if (sanitized.isInlineEdit) return intent === "edit";
   const sentence = request.replace(/^(?:请帮我|请|麻烦|帮我)\s*/u, "");
   if (intent === "edit") {
-    const files = sentence.match(/[\w./-]+\.[a-z][a-z0-9]{0,8}\b/gi);
-    return files?.length === 1 && /^(?:修改|修复|更改|调整|优化|改[为成]|fix\b|edit\b|modify\b|change\b)/iu.test(sentence);
+    // The delivery classifier already recognizes explicit project paths in
+    // both languages. A single target stays direct regardless of word order.
+    const files = sentence.match(/[\p{L}\p{N}_./+-]+\.[a-z][a-z0-9]{0,10}\b/giu);
+    return files?.length === 1 && (hasExplicitWorkspaceFileTarget(sentence) ||
+      /^(?:修改|修复|更改|调整|优化|改[为成]|fix\b|edit\b|modify\b|change\b)/iu.test(sentence));
   }
   return intent === "default"
     && !/(?:改动|修复|修改|更改|实现|增加|新增|写入|执行|运行|优化|构建|生成|\b(?:edit|modify|fix|build|run|implement|create|generate|update|write)\b)/iu.test(sentence)
     && SIMPLE_QA_LEAD_RE.test(sentence);
 }
 
-/** Match the user's action, not a product name in an explanation or a quote. */
-function wantsDesktopWorkflow(text: string, intent: TaskTurnIntent, direct: boolean): boolean {
-  if (!text) return false;
+// Plan for distinct deliverables, sequencing or broad scope. A request with
+// one goal can still take hundreds of actual tool calls in the agent loop.
+// Negative constraints and the presence of auto-routable experts are not steps.
+function needsWorkflow(text: string, intent: TaskTurnIntent, constraints: TurnConstraints) {
+  if (!text || constraints.questionOnly || constraints.diagnosisOnly) return false;
   if (intent === "default" && (singleTerminalCommand(text) || standaloneNodeProbe(text))) return false;
-  const combined = /(?:然后|之后|并且|并|再|[，,])\s*(?:请|帮我)?(?:调用|连接|配置|执行|排查|生成|搭建|整理|核对|对比|验证|运行|检查|导出|实现|修改)/u.test(text);
+  if (constraints.phasedWrite || /(?:先.{1,60}再|然后|同时|分别|并行|依次|逐项|工作流|拆分|分步骤|两件|多个任务|\b(?:then|workflow|in parallel)\b)/iu.test(text)) return true;
+  if (constraints.noTools) return false;
+  const combined = /(?:之后|并且|并|再|[，,]|完成后|以及)\s*(?:请|帮我|独立)?(?:调用|连接|配置|执行|排查|生成|搭建|整理|核对|对比|验证|运行|检查|导出|实现|修改|交付|汇总|总结|补上|测试)|\band\s+(?:run|check|verify|build|fix|test|generate|compare|summari[sz]e|implement)\b/iu.test(text);
   if (combined) return true;
-  if (direct) return false;
-  if (intent === "edit") return true;
-  if (/(?:是什么|什么意思|有什么用|怎么用|如何使用|怎么配置|如何配置|有何区别|有什么区别)[呢吗\s?？。!！]*$/u.test(text)
-    || /^(?:我想了解|我想知道|请问|请解释|请说明|解释一下|简述|介绍一下|what\b|how\b|why\b|explain\b)/iu.test(text)) return false;
-  return COMPLEX_SIGNALS_RE.test(text) || text.length > 220 ||
-    /调用|连接|配置|执行|排查|生成|搭建|整理|核对|对比|验证|运行|检查|工作流|\b(?:workflow|run|check|verify|generate|compare|connect|test|invoke|call)\b/iu.test(text);
+  if (intent === "default" && /(?:是什么|什么意思|有什么用|怎么用|如何使用|怎么配置|如何配置|有何区别|有什么区别)[呢吗\s?？。!！]*$|^(?:我想了解|我想知道|请问|请解释|请说明|解释一下|简述|介绍一下|what\b|how\b|why\b|explain\b)/iu.test(text)) return false;
+  return COMPLEX_SIGNALS_RE.test(text) || (intent === "edit" && !isDirectTask(text, intent)) ||
+    (text.length > 220 && /配置|排查|生成|搭建|整理|核对|验证|检查|实现|修改|执行/iu.test(text));
 }
 
 /**
@@ -226,7 +230,7 @@ export function decideOrchestration(
 ): TurnIntentSnapshot["orchestration"] {
   const sanitized = sanitizeUserTurn(rawPrompt);
   const text = sanitized.text;
-  const directEligible = isDirectTask(rawPrompt, intent);
+  const directEligible = !needsWorkflow(text, intent, constraints);
   const explicitDelegation = !constraints.noDelegation
     && !constraints.questionOnly
     && EXPLICIT_DELEGATION_RE.test(text);
@@ -243,7 +247,7 @@ export function decideOrchestration(
   // turn a quick question into another workflow. Keep native delegation intact.
   const workflow = ctx.autoWorkflow && envMode !== "single" && (!ctx.workerId || !!ctx.botId) && !ctx.parentTaskId
     && !ctx.groupId && !ctx.untrustedEvent && !sanitized.isInlineEdit && !explicitDelegation
-    && !constraints.questionOnly && wantsDesktopWorkflow(text, intent, directEligible);
+    && !directEligible;
   if (ctx.forcedExpertId && !workflow) {
     return { strategy: "single_loop", explicitDelegation, directEligible, reason: "forced_expert" };
   }

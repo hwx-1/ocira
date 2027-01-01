@@ -58,7 +58,17 @@ it("still rejects malformed scopes, missing instructions and invalid dependencie
   for (const writePaths of ["null", "src", {}, [null], [""], ["a".repeat(513)], Array(17).fill("x")]) {
     expect(PlannedDagNodeSchema.safeParse({ ...node, writePaths }).success).toBe(false);
   }
-  for (const invalid of [{ instruction: null }, { dependsOn: null }, { isVerificationStep: null }]) {
+  for (const invalid of [{ instruction: null }, { dependsOn: [null] }, { isVerificationStep: "false" },
+    { verificationKind: "run" }, { id: null }, { title: null }, { expertId: null }]) {
     expect(PlannedDagNodeSchema.safeParse({ ...node, writePaths: null, ...invalid }).success).toBe(false);
   }
+});
+
+it("normalizes all nullish optional planner fields without erasing explicit false or read-only scopes", () => {
+  const fields = { dependsOn: null, writePaths: null, isVerificationStep: null, verificationKind: null };
+  const parsed = PlannedDagNodeSchema.parse({ ...node, ...fields });
+  expect(parsed).toEqual({ ...node, dependsOn: [], isVerificationStep: false });
+  expect(PlannedDagNodeSchema.parse({ ...node, ...fields, writePaths: [], isVerificationStep: true, verificationKind: "operation" }))
+    .toMatchObject({ writePaths: [], isVerificationStep: true, verificationKind: "operation" });
+  expect(DagExecutionPlanSchema.safeParse({ goalSummary: null, nodes: [node] }).success).toBe(false);
 });

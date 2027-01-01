@@ -170,7 +170,7 @@ export class GroupCoordinator {
           const targetIds = turn.targets.map(bot => bot.id);
           if (canSteer && isGroupSteering(route.command)) {
             const steered = this.services.dispatch.steerRunningGroupTasks({
-              groupId, threadId, content: userContent, botIds: targetIds, desktopOwner: localOwner
+              groupId, threadId, content: userContent, botIds: targetIds, addressedTo: turn.targets, desktopOwner: localOwner
             });
             const targetPending = items(state).filter(r => isPendingStep(r) && r.assigneeBotId && targetIds.includes(r.assigneeBotId));
             const pendingBotIds = [...new Set(targetPending.map(r => r.assigneeBotId!))];

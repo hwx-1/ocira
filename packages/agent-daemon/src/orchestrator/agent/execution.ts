@@ -21,7 +21,7 @@ export function executeAgentLoop(input: AgentLoopInput, models: AgentModels): Pr
     request: {
       traceId: taskId, expertId: expert.id, tier: expert.modelPreference.tier,
       temperature: expert.modelPreference.temperature, cwd: input.workspaceRoot,
-      readOnlyGroupAnalysis: input.readOnlyGroupAnalysis, abortSignal: signal,
+      hostCliTools: input.hostCliTools, abortSignal: signal,
       beforeStep: input.beforeStep,
       advisoryReasoningEffort: input.advisoryReasoningEffort,
       system: input.systemPrompt, contextSources: input.contextSources, groupHandoff: input.groupHandoff,

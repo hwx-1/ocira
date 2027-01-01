@@ -18,11 +18,10 @@ function statusDotClass(status: string, replying: boolean): string {
 
 function avatarRingClass(status: string, replying: boolean, active: boolean): string {
   if (active) return "ring-2 ring-accent ring-offset-1 ring-offset-surface";
-  if (status === "awaiting_approval" || status === "waiting_input") return "ring-2 ring-amber/80";
-  if (status === "failed") return "ring-2 ring-red/75";
-  if (status === "running" || (replying && status === "idle")) return "ring-2 ring-blue/70";
-  if (status === "completed") return "ring-1 ring-green/55";
-  return "ring-1 ring-line/70 hover:ring-line-strong";
+  if (status === "awaiting_approval" || status === "waiting_input") return "ring-[1.5px] ring-amber/80";
+  if (status === "failed") return "ring-[1.5px] ring-red/75";
+  if (status === "running" || (replying && status === "idle")) return "ring-[1.5px] ring-blue/70";
+  return "hover:bg-hover";
 }
 
 export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
@@ -37,7 +36,7 @@ export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
   return (
     <section
       aria-label="全群 Bot 进度"
-      className="shrink-0 border-b border-line/60 bg-surface px-4 py-2"
+      className="mx-4 mt-1 shrink-0 rounded-xl bg-subtle/50 px-3 py-1.5"
     >
       <button
         type="button"

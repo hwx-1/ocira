@@ -78,7 +78,21 @@ describe("群聊 A/B/C/D 方案选择卡片", () => {
     expect(markup).toContain("B. 仅后端方案");
     expect(markup).toContain("推荐");
     expect(markup).toContain("按方案 A 派活开工");
-    expect(markup).toContain("前端主程、后端主程（并行独立工作树）");
+    expect(markup).toContain("前端主程、后端主程（并行直连当前分支）");
+
+    const worktreeMarkup = renderToStaticMarkup(
+      <GroupPlanOptionsCard
+        pending={{ messageId: 10, botId: "fe", proposal: { question: "请选择落地方案", options } }}
+        authorName="前端主程"
+        members={members}
+        selectedTargets={[]}
+        isolation="worktree"
+        onDispatchOption={noop}
+        onReplyOption={noop}
+        onDismiss={noop}
+      />
+    );
+    expect(worktreeMarkup).toContain("前端主程、后端主程（并行独立工作树）");
 
     expect(buildPlanOptionPrompt(options[0], "补齐单测", "task")).toContain("【已选定方案 A 并立即派活】");
     expect(buildPlanOptionPrompt(options[0], "补齐单测", "chat")).toContain("我选择方案 A：全栈联动方案");

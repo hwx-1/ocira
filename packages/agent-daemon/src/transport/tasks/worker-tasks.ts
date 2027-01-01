@@ -262,6 +262,7 @@ export class WorkerTasks {
 
   releaseWorker(workerId: string, reason: string) {
     if (!daemonDb.releaseWorker(workerId)) return;
+    if (daemonDb.getWorker(workerId)?.agent_kind === "cli") this.tasks.cli.release(workerId);
     this.host.workerCurrentInstruction.delete(workerId);
     this.host.emit({ type: "worker.released", workerId, reason });
     this.host.emitWorkerStatus(workerId);

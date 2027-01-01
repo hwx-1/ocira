@@ -32,7 +32,7 @@ export function GroupCollabMessageCard({
     if (collabKind === "mail_reply") {
       return {
         label: "协作回信",
-        chip: "bg-green-bg text-green border-green/20",
+        chip: "bg-green-bg text-green",
         icon: Mail,
         accent: "border-l-green/60"
       };
@@ -40,7 +40,7 @@ export function GroupCollabMessageCard({
     if (collabKind === "status") {
       return {
         label: "非打扰进展",
-        chip: "bg-active text-fg-muted border-line",
+        chip: "bg-active text-fg-muted",
         icon: Radio,
         accent: "border-l-line-strong"
       };
@@ -48,14 +48,14 @@ export function GroupCollabMessageCard({
     if (mailType === "handoff") {
       return {
         label: "子任务转交",
-        chip: "bg-amber-bg text-amber border-amber-border/60",
+        chip: "bg-amber-bg text-amber",
         icon: SendHorizontal,
         accent: "border-l-amber/60"
       };
     }
     return {
       label: "同事提问",
-      chip: "bg-blue/12 text-blue border-blue/25",
+      chip: "bg-blue/12 text-blue",
       icon: Mail,
       accent: "border-l-blue/60"
     };
@@ -72,10 +72,10 @@ export function GroupCollabMessageCard({
 
   return (
     <article
-      className={`group/collab my-1.5 w-full overflow-hidden rounded-2xl border border-line/70 border-l-[3px] ${badgeMeta.accent} bg-subtle/45 transition-colors hover:border-line-strong/80`}
+      className={`group/collab my-1.5 w-full overflow-hidden rounded-xl border-l-[2.5px] ${badgeMeta.accent} bg-subtle/40`}
     >
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-line/50 bg-subtle/60 px-3.5 py-2 text-[11px] text-fg-faint">
-        <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${badgeMeta.chip}`}>
+      <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5 pb-1 text-[11px] text-fg-faint">
+        <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badgeMeta.chip}`}>
           <Icon size={10} />
           {badgeMeta.label}
         </span>
@@ -132,7 +132,7 @@ export function GroupCollabMessageCard({
       </div>
 
       {isLong && (
-        <div className="flex items-center justify-center border-t border-line/40 bg-subtle/35 py-1">
+        <div className="flex items-center justify-center pb-2">
           <button
             type="button"
             className="inline-flex items-center gap-1 rounded-full px-3 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg"

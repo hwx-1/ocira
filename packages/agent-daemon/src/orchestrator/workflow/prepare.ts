@@ -53,13 +53,19 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
   const parsedPlan = DagExecutionPlanSchema.parse(rawPlan);
   const normalizedPlan = structured ? normalizePlannerIds(parsedPlan) : parsedPlan;
   validateDagDependencies(normalizedPlan);
+  const policy = ToolPolicy.fromConstraints(analysis.constraints, roundRecord?.groupStepKind === "analysis");
+  if (round > 1 && taskRecord?.groupId && (roundRecord?.groupStepKind || roundRecord?.turnIntent === "resume_edit")) {
+    policy.restrict([taskRecord.prompt]);
+  }
+  if (resumed) policy.restrict([resumed.originalRequest]);
+  const terminalAllowed = policy.permits("pty_execCommand") && !roundRecord?.groupRequestId;
   // Bind explicit command steps before route normalization and plan approval.
   // A planner may omit the evidence flag or mistakenly declare a file-only step.
   const requested = new Map<string, string>();
-  if (ordinary && !analysis.constraints.noTerminal && !resumed?.reportOnly) {
+  if (ordinary && terminalAllowed && !resumed?.reportOnly) {
     const original = resumed?.originalRequest ?? roundRecord.rawPrompt ?? userPrompt;
     for (const node of normalizedPlan.nodes) {
-      if (node.writePaths?.length || resumed?.uncertain.includes(node.id)) continue;
+      if (node.writePaths?.length || resumed && (node.writePaths !== undefined || resumed.uncertain.includes(node.id))) continue;
       const standalone = !structured && !resumed && normalizedPlan.nodes.length === 1;
       const command = standalone && node.isVerificationStep ? singleTerminalCommand(original)
         : commandForStep(original, node.title, node.instruction);
@@ -75,8 +81,10 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     }
   }
   // A previously approved scope may be narrowed but never re-inferred or widened.
-  const routeNotes = resumed ? [] : normalizePlanRoutes(host, normalizedPlan, userPrompt, forcedExpertId);
-  const environmentSetup = roundRecord?.groupStepKind === "verify" && !roundRecord.groupRequestId &&
+  const routeNotes = normalizePlanRoutes(host, normalizedPlan, userPrompt, {
+    terminalAllowed, writeAllowed: !policy.limits.noWrite, forcedExpertId, resumed
+  });
+  const environmentSetup = terminalAllowed && roundRecord?.groupStepKind === "verify" &&
     taskRecord?.groupId && normalizedPlan.nodes.length === 1 && !resumed && !contract
     ? roundRecord.groupEnvironment : undefined;
   if (environmentSetup) {
@@ -86,14 +94,6 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     // [] denies terminal access and advertises a read-only scheduler slot.
     // Keep an exclusive slot and enforce the setup's tool boundary in node-tools.
     delete setup.writePaths;
-  }
-  if (resumed) {
-    for (const node of normalizedPlan.nodes) {
-      if (resumed.uncertain.includes(node.id)) node.writePaths = [];
-      if (node.expertId !== DEFAULT_GENERAL_EXPERT_ID && !host.services.experts.getExpert(node.expertId)) {
-        throw new Error("原步骤的专家已不可用，请重新确认执行计划");
-      }
-    }
   }
   const plan: DagExecutionPlan =
     round > 1
@@ -230,9 +230,6 @@ export async function prepareWorkflow(host: WorkflowHost, input: WorkflowInput, 
     ? host.hooks.getRestoredDraft?.(taskId, abortSignal)?.before ?? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
   const allSystemTools = host.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
   const maxConcurrent = Math.max(4, host.services.settings.get().execution.maxNodesPerTask * 2);
-  const policy = ToolPolicy.fromConstraints(analysis.constraints, roundRecord?.groupStepKind === "analysis");
-  if (round > 1 && taskRecord?.groupId && roundRecord?.groupStepKind) policy.restrict([taskRecord.prompt]);
-  if (resumed) policy.restrict([resumed.originalRequest]);
   if (contextOnly) {
     // Honor a stop choice even when the previous graph can no longer be loaded.
     Object.assign(policy.limits, { noTools: true, noTerminal: true, noWrite: true });

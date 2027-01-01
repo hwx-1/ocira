@@ -87,29 +87,29 @@ export function GroupDiscussionSplit({ thread, groupId, store, onInspect, bots, 
 
   return (
     <section
-      className="my-2 w-full rounded-2xl border border-line/65 bg-subtle/25 p-2.5 sm:p-3"
+      className="my-2 w-full rounded-2xl bg-subtle/40 p-3"
       aria-label={`多 Bot 并发讨论：${thread.prompt}`}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-0.5">
-        <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-semibold text-fg">
-          <MessageSquare size={12} className="text-accent" />
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-0.5">
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-semibold text-fg">
+          <MessageSquare size={13} className="text-accent" />
           并发讨论
         </span>
         <span className="shrink-0 text-[11px] text-fg-faint">{total} 位 Bot</span>
         {streamingCount > 0 && (
-          <span className={`${CHIP} bg-blue/10 text-blue`}>
-            <Loader2 size={9} className="animate-spin" />
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-blue">
+            <Loader2 size={10} className="animate-spin" />
             {streamingCount} 生成中
           </span>
         )}
         {doneCount > 0 && (
-          <span className={`${CHIP} bg-green-bg text-green`}>
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg-muted">
             <span className="h-1.5 w-1.5 rounded-full bg-green" />
             {doneCount} 已回复
           </span>
         )}
         {failedCount > 0 && (
-          <span className={`${CHIP} bg-red-bg text-red`}>
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-red">
             <span className="h-1.5 w-1.5 rounded-full bg-red" />
             {failedCount} 失败
           </span>
@@ -120,7 +120,7 @@ export function GroupDiscussionSplit({ thread, groupId, store, onInspect, bots, 
         <span className="ml-auto shrink-0 text-[10.5px] text-fg-faint">{relativeTime(thread.createdAt)}</span>
         <button
           type="button"
-          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted ring-1 ring-line transition-colors hover:text-fg hover:ring-line-strong"
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-surface/80 px-2.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-surface hover:text-fg"
           aria-expanded={open}
           aria-controls={panelId}
           title={open ? "收起为回复速览" : "展开每位 Bot 的完整回复"}
@@ -226,8 +226,8 @@ function DiscussionTile({
       onExpand={onExpand}
       title={`展开查看「${name}」的完整回复`}
       label={`展开查看 ${name} 的讨论回复`}
-      tone={participant.status === "failed" ? "bg-red-bg/30 ring-red/15 hover:bg-red-bg/45"
-        : "bg-surface/70 ring-line/50 hover:bg-surface hover:ring-line-strong"}
+      tone={participant.status === "failed" ? "bg-red-bg/35 hover:bg-red-bg/50"
+        : "bg-surface/85 hover:bg-surface"}
     >
       <span className="flex min-w-0 items-center gap-1.5">
         <BotAvatar avatar={bot?.avatar} size="sm" />
@@ -289,7 +289,7 @@ function DiscussionPane({
       ref={onRegister}
       aria-label={`${name} 的讨论回复`}
       className={`flex min-w-0 flex-col overflow-hidden rounded-xl bg-surface transition-colors ${
-        focused ? "ring-2 ring-accent" : "ring-1 ring-line/60"
+        focused ? "ring-2 ring-accent" : ""
       }`}
     >
       <header className="flex min-w-0 items-center gap-1.5 px-2.5 pt-2 pb-1">
@@ -318,11 +318,9 @@ function DiscussionPane({
                 <span className="min-w-0 break-words">{participant.error || "回复失败"}</span>
               </div>
               {shown && (
-                <div className="mt-1.5 flex flex-col gap-2">
+                <div className="mt-2 flex flex-col gap-2">
                   {paneText.trim() && (
-                    <div className="rounded-lg bg-subtle/40 px-2.5 py-2">
-                      <Markdown text={paneText} className="text-[12.5px] leading-[1.7] text-fg" />
-                    </div>
+                    <Markdown text={paneText} className="text-[12.5px] leading-[1.7] text-fg" />
                   )}
                   {paneAssets.length > 0 && (
                     <GeneratedAssetCards assets={paneAssets} projectPath={projectPath} variant="compact" />
@@ -333,15 +331,13 @@ function DiscussionPane({
           ) : (
             <>
               {shown ? (
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-2 pt-0.5">
                   {paneText.trim() && (
-                    <div className="rounded-lg bg-subtle/40 px-2.5 py-2">
-                      <Markdown
-                        text={paneText} streaming={streaming}
-                        className="text-[12.5px] leading-[1.7] text-fg"
-                        trailing={streaming ? <span className="inline-block h-[12px] w-[2px] animate-pulse bg-fg/70 align-middle" /> : undefined}
-                      />
-                    </div>
+                    <Markdown
+                      text={paneText} streaming={streaming}
+                      className="text-[12.5px] leading-[1.7] text-fg"
+                      trailing={streaming ? <span className="inline-block h-[12px] w-[2px] animate-pulse bg-fg/70 align-middle" /> : undefined}
+                    />
                   )}
                   {paneAssets.length > 0 && (
                     <GeneratedAssetCards assets={paneAssets} projectPath={projectPath} variant="compact" />
@@ -355,7 +351,7 @@ function DiscussionPane({
         </div>
       </div>
 
-      <footer className="mt-auto flex min-w-0 flex-wrap items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
+      <footer className="mt-auto flex min-w-0 flex-wrap items-center gap-1 px-2.5 pt-1 pb-2">
         {paneText.trim() && <CopyButton text={paneText} label={streaming ? "复制当前内容" : "复制"} className="px-1 py-0.5" />}
         <button type="button" onClick={onInspect} title="查看本轮群聊讨论"
           className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10.5px] text-fg-muted hover:bg-hover">

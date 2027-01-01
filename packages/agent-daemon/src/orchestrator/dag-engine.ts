@@ -1,3 +1,4 @@
+import { FileSetupRequired } from "../delivery/authorization.js";
 import type { DagFailure } from "@myagent/protocol-sdk";
 import { nodeFailure, ReportedNodeFailure, summarizeDagError, unresolvedNodes } from "./dag-failure.js";
 import { ModelConnectionError } from "../model-pool/model-retry.js";
@@ -80,6 +81,7 @@ export class MultiExpertDagOrchestrator {
       });
       return await settleWorkflow(this.host, run, node => execute(node, run.executionContextPrefix));
     } catch (err) {
+      if (err instanceof FileSetupRequired) throw err;
       if (abortSignal?.aborted) {
         this.hooks.broadcast({
           type: "dag.node_update",

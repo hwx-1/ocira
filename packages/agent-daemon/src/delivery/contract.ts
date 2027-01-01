@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { relativeName } from "../sandbox/write-scope.js";
 
-/** Contract paths are relative to the primary project. They are obligations, never permission. */
+/** Paths are relative to the primary project. Inputs are hints, outputs are obligations, neither grants permission. */
 export const contractPath = z.string().transform((raw, ctx) => {
   try { return relativeName(raw, true); }
   catch {

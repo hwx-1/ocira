@@ -102,6 +102,14 @@ describe("operation evidence", () => {
     expect(assessVerification("[VERIFY_PASSED]", desired, [wrong, denied], { kind: "operation" }).passed).toBe(false);
   });
 
+  it("matches the final action across transports without attributing an unrelated failure to a missing command", () => {
+    const verify = (...entries: ReturnType<typeof run>[]) =>
+      assessVerification("已核对。", "执行 tool check", entries, { kind: "operation" });
+    expect(verify(run("ls no-such-file", 1)).reason).toBe(operationProblems.unknown);
+    expect(verify(run("tool check", 1), run("tool check 2>&1"), run("rg absent", 1)).passed).toBe(true);
+    expect(verify(run("tool check"), run("tool check 2>&1", 7)).reason).toContain("退出码 7");
+  });
+
   it("rejects forged success, missing exit, pending jobs, stale failures and non-executed probes", () => {
     for (const mask of ["true", "echo v24.14.0", "printf ok", "tool check || true", "tool check; echo ok",
       "bash -lc 'tool check || true'", "node -v | tail -1", "tool check --dry-run", "npm test --help"]) {
@@ -121,7 +129,8 @@ describe("operation evidence", () => {
     expect(pass(run("tool check", 2), run("tool check"))).toBe(true);
     expect(pass(classifyToolReceipt("pty_execCommand", "tool check", {}))).toBe(false);
     expect(pass(classifyToolReceipt("pty_execCommand", "tool check", { exitCode: -1, status: "rejected" }))).toBe(false);
-    expect(assessVerification("已完成", "核对命令结果", [done]).passed).toBe(false);
+    expect(assessVerification("已完成", "核对命令结果", [done]).passed).toBe(true);
+    expect(assessVerification("已完成", "核对命令结果", []).passed).toBe(false);
   });
 
   it("requires evidence of the intended action and keeps explicit code checks strict", () => {
@@ -203,4 +212,29 @@ describe("operation evidence", () => {
     expect(assessVerification("[VERIFY_FAILED]", "核对工作环境", [run("tool", 127)]).reason).toContain("127");
     expect(assessVerification("[VERIFY_FAILED]", "检查安装", [run("tool install", 9)]).reason).toContain("退出码 9");
   });
+});
+
+it("compares the latest matching operation across wrappers without a textual password", () => {
+  const target = "pnpm install --frozen-lockfile";
+  const evaluate = (...results: ReturnType<typeof run>[]) => assessVerification("本轮已核对安装结果", "安装依赖", results,
+    { kind: "operation", requestedCommand: target });
+  const auth = run(target, 1, "ERR_PNPM_FETCH_401");
+  for (const wrapper of ["cd app && " + target + " 2>&1", "zsh -lic '" + target + "'",
+    "set -o pipefail; " + target + " 2>&1 | tee build.log", "echo setup && " + target + " > build.log 2>&1"]) {
+    const passed = run(wrapper);
+    expect(evaluate(auth, passed, run("ls $(which tool) 2>/dev/null", 2))).toEqual({ passed: true, evidence: "operation" });
+    expect(evaluate(passed, auth, run("ls")).reason).toBe(operationProblems.authorization);
+    expect(evaluate(passed, run(wrapper, 5)).reason).toContain("退出码 5");
+  }
+  for (const invalid of [target + " | tail -1", target + "; true", "echo " + target, "pnpm install", "pnpm --version"]) {
+    expect(evaluate(run(invalid)).passed).toBe(false);
+  }
+});
+
+it("uses the actual action behind a diagnostic prefix and never a quoted example", () => {
+  expect(evaluate("echo setup && pnpm install").passed).toBe(true);
+  expect(evaluate("ls -ld node_modules && pnpm install").passed).toBe(true);
+  for (const text of ["tool list # && pnpm install", "tool list 'x && pnpm install && tool list y'"]) {
+    expect(assessVerification("已核对", "执行 pnpm install", [run(text)], { kind: "operation" }).passed).toBe(false);
+  }
 });

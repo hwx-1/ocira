@@ -71,7 +71,7 @@ const withToolchain = 'export CARGO_HOME=/tmp/rust RUSTUP_HOME=/tmp/toolchain; e
 const nativeCheck = (entries: ReturnType<typeof launch>[], proof?: NativeLaunchCheck, marker = "[VERIFY_PASSED]") =>
   assessVerification(marker, "核验运行环境", entries, { kind: "operation", requestedCommand: desktop, nativeReady: proof?.ready });
 
-it("distinguishes earlier setup lookups from failing tests and pending jobs after a confirmed native launch", async () => {
+it("isolates native readiness from other probes, build failures and unrelated jobs", async () => {
   const proof: NativeLaunchCheck = { command: desktop };
   const cmd = 'export PATH="$HOME/bin:$PATH"\nsource "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; nvm use 22 >/dev/null 2>&1\npnpm desktop:dev';
   const run = (command: string, output = "zsh:1: no matches found: *.bak") =>
@@ -87,12 +87,25 @@ it("distinguishes earlier setup lookups from failing tests and pending jobs afte
     exitCode: null, nativeLaunchReady: true }), undefined, 0, proof);
   expect(nativeCheck(entries, proof).passed).toBe(true);
   expect(nativeCheck(entries).passed).toBe(false);
-  expect(nativeCheck([...entries, run("ls missing")], proof).passed).toBe(false);
+  // Regression task_1dfce128: read-only probes after a confirmed launch (empty grep/pgrep,
+  // window queries, scratch Swift probes) exit 1 as a normal "not found" and never veto it.
+  for (const probe of ["ls missing", "pgrep -fl blink-sidecar", "grep -n 'window' ~/logs/app.log | tail -5",
+    "osascript -e 'tell application \"System Events\" to get name of every window of process \"Blink\"'",
+    "swift /tmp/window-probe.swift", "lsof -i :1420 2>/dev/null"]) {
+    expect(nativeCheck([...entries, run(probe)], proof).passed, probe).toBe(true);
+  }
+  // A code test belongs to its own verification goal, never to desktop startup.
+  for (const after of [run("pnpm test"), run("cargo build"), run("ls $(pnpm build)"), run("bash -c 'grep x y'"),
+    run("find . -name '*.bak' -delete"), run("ls > listing.txt"), run("./scripts/check.sh"), run("ls", "HTTP 401")]) {
+    expect(nativeCheck([...entries, after], proof).passed, JSON.stringify(after.target ?? after)).toBe(true);
+    expect(check([after]).passed).toBe(false);
+  }
   for (const blocker of [run("pnpm test"), run("pnpm build"), run("ls; pnpm test | head"),
     run("ls $(pnpm build)"), run("find . -delete"), run("ls", "HTTP 401"), launch("other", "cargo build")]) {
-    expect(nativeCheck([blocker, ...entries], proof).passed).toBe(false);
+    expect(nativeCheck([blocker, ...entries], proof).passed).toBe(true);
   }
-  expect(nativeCheck([entries[0], classifyToolReceipt("pty_execCommand", desktop, { exitCode: 0 })]).passed).toBe(false);
+  expect(nativeCheck([entries[0], classifyToolReceipt("pty_execCommand", desktop, { exitCode: 0 })]).passed).toBe(true);
+  expect(nativeCheck([...entries, run(desktop)], proof).passed).toBe(false);
 });
 
 it("requires the actual unmasked desktop command even with toolchain setup", () => {
@@ -119,7 +132,7 @@ it("accepts a live desktop process only for the current verified launch, never a
   expect(entries[0].status).toBe("pending");
   expect(check(entries).passed).toBe(false);
   expect(nativeCheck(entries, proof, "[VERIFY_FAILED]").passed).toBe(false);
-  expect(nativeCheck(entries, proof, "").passed).toBe(false);
+  expect(nativeCheck(entries, proof, "").passed).toBe(true);
   expect(nativeCheck([launch(job.id, withToolchain)], proof).passed).toBe(false);
   expect(nativeCheck([...entries, launch("other", withToolchain)], proof).passed).toBe(false);
   expect(JSON.stringify(entries)).not.toMatch(/job-private|PRIVATE_LOG|CARGO_HOME|toolchain/u);
@@ -136,4 +149,19 @@ it.each([{ taskId: "foreign" }, { id: "other" }, { command: desktop }, { nativeL
     status: "running", exitCode: null, nativeLaunchReady: true, ...change }), undefined, 0, proof);
   expect(proof.ready).toBeUndefined();
   expect(nativeCheck(entries, proof).passed).toBe(false);
+});
+
+it("waits for an owned build past the old cutoff and never waits on a different target", async () => {
+  const entries = [launch(job.id), launch("other", "npm run dev")];
+  const progress = vi.fn();
+  let calls = 0;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => calls * 50_000);
+  try {
+    const inspect = vi.fn(() => ++calls === 1 ? { ...job, status: "running", exitCode: null } : job);
+    await reconcileTerminalJobs("mine", entries, inspect, undefined, 600_000, undefined,
+      { target: command, onWaiting: progress });
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(progress).toHaveBeenCalledWith(1);
+    expect(entries.map(entry => entry.status)).toEqual(["ok", "pending"]);
+  } finally { now.mockRestore(); }
 });

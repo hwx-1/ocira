@@ -186,8 +186,10 @@ export function BotSandboxDrawer({
 
   const transcript = useMemo(() => (detail?.transcript ?? []).slice(-200), [detail?.transcript]);
 
+  const isWorktreeWorker = Boolean(worker?.worktreePath || worker?.branchName);
+
   const loadDiff = useCallback(async () => {
-    if (!worker?.taskId) return;
+    if (!worker?.taskId || !isWorktreeWorker) return;
     setDiffLoading(true);
     setError(null);
     try {
@@ -198,14 +200,14 @@ export function BotSandboxDrawer({
     } finally {
       setDiffLoading(false);
     }
-  }, [worker?.taskId]);
+  }, [worker?.taskId, isWorktreeWorker]);
 
   // 切换到 Diff 标签时自动加载变更
   useEffect(() => {
-    if (tab === "diff" && worker?.taskId && !diff && !diffLoading) {
+    if (tab === "diff" && worker?.taskId && isWorktreeWorker && !diff && !diffLoading) {
       void loadDiff();
     }
-  }, [tab, worker?.taskId, diff, diffLoading, loadDiff]);
+  }, [tab, worker?.taskId, isWorktreeWorker, diff, diffLoading, loadDiff]);
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     setBusy(key);
@@ -255,7 +257,7 @@ export function BotSandboxDrawer({
             </span>
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-faint">
-            <span className="truncate">{worker?.branchName ? `任务分支：${worker.branchName}` : "独立工作树与运行记录"}</span>
+            <span className="truncate">{worker?.branchName ? `任务分支：${worker.branchName}` : worker ? "直连本地（共享当前分支）" : "成员运行记录"}</span>
           </div>
         </div>
         <button
@@ -452,7 +454,11 @@ export function BotSandboxDrawer({
           <div className="flex flex-col gap-3">
             {!worker?.taskId ? (
               <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs text-fg-faint">
-                该成员还没有独立工作树分支。在群聊自动派活或立即开工让它改代码后，可在此检视分支 Diff 并应用到本地。
+                该成员尚未执行改代码任务。派活开工后可在此查看运行与代码变更。
+              </div>
+            ) : !isWorktreeWorker ? (
+              <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs leading-5 text-fg-muted">
+                该成员采用「直连本地」模式，修改已直接写入项目当前分支，无独立工作树分支。可在群聊顶部「变更」标签或本机编辑器中实时查看全部改动。
               </div>
             ) : (
               <>

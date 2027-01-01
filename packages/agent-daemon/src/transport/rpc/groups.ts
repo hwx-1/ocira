@@ -91,7 +91,7 @@ export class GroupRpc {
       if (!name) throw new Error("群聊名称不能为空");
       const projectPaths = this.normalizeGroupProjects(params);
       const projectPath = projectPaths[0]!;
-      const isolation = params.isolation === "worktree" ? "worktree" : "local";
+      const isolation = remote ? "worktree" : params.isolation === "worktree" ? "worktree" : "local";
       const lead = z.string().max(128).nullish().parse(params.coordinatorBotId);
       if (lead && (!Array.isArray(params.memberIds) || !params.memberIds.includes(lead) || !daemonDb.getBot(lead))) {
         throw new Error("总控必须是本群成员");
@@ -121,6 +121,17 @@ export class GroupRpc {
       const projectPaths = this.normalizeGroupProjects(params);
       const projectPath = projectPaths[0]!;
       if (!daemonDb.updateGroupProjects(groupId, projectPath, projectPaths)) throw new Error("群聊不存在");
+      this.services.events.emit({ type: "group.updated", groupId });
+      reply(this.groupView(daemonDb.getGroup(groupId)!));
+    },
+    "group.updateIsolation": ({ params, reply, remote }) => {
+      if (remote) throw new Error("仅本机桌面端可以修改群执行位置");
+      const groupId = String(params.groupId || "");
+      const existing = daemonDb.getGroup(groupId);
+      if (!existing) throw new Error("群聊不存在");
+      const isolation = params.isolation === "worktree" ? "worktree" : params.isolation === "local" ? "local" : null;
+      if (!isolation) throw new Error("执行位置仅支持 local 或 worktree");
+      if (!daemonDb.updateGroupIsolation(groupId, isolation)) throw new Error("群聊不存在");
       this.services.events.emit({ type: "group.updated", groupId });
       reply(this.groupView(daemonDb.getGroup(groupId)!));
     },

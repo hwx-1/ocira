@@ -70,6 +70,8 @@ interface Settlement extends Intent {
   instructionId?: number;
   commit?: boolean;
   reviewed?: WorktreeRevision;
+  localReview?: boolean;
+  cliResult?: import("../workers/cli-result.js").CliReceipt;
   checkedRevision?: WorktreeRevision;
   /** Cancelling or failing between two queued follow-ups has no active executor. */
   betweenRounds?: boolean;
@@ -435,7 +437,11 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
   const verdict = assessOutcome({
     status: options.status, round: task.round, error: options.error, input: options.input,
     cli: worker?.agent_kind === "cli",
-    reviewed: !!options.reviewed, unverifiable: options.unverifiable,
+    cliResult: worker?.agent_kind === "cli" && options.cliResult?.workerId === worker.id &&
+      options.cliResult.round === task.round && options.cliResult.instructionId === instruction?.id &&
+      (task.isolation === "local" || options.checkedRevision) ? options.cliResult : undefined,
+    reviewed: task.isolation === "worktree" ? !!options.reviewed : !!options.localReview,
+    unverifiable: options.unverifiable,
     reportError: reportError || (missingRecheck && !options.checks?.some(c => !c.superseded && c.status !== "passed")
       ? "已恢复上次草稿，仍需在当前文件上重新执行验证命令。" : undefined), checks: options.checks,
     strictChecks: !!resumedDraft || hasContract || board?.planKind === "verify"
@@ -451,6 +457,9 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
   let committed: VerifiedCommit | undefined;
   const expected = board?.deliveryContract ?? db.getTaskRound(task.id, task.round)?.deliveryContract;
   const { result: files, verifyTree } = assessAttemptFiles(task, attempt.id, options.fileBaseline, expected?.outputs);
+  if (intent.status === "waiting_input" && options.fileBaseline?.issue && files?.outcome === "blocked") {
+    intent.files = files;
+  }
   if (files && intent.status !== "waiting_input") {
     intent.files = files;
     if (files.outcome !== "satisfied" && intent.status !== "cancelled" &&

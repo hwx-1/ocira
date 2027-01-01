@@ -81,7 +81,7 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
           title: proposal.title || (isEn ? `Create automation: ${proposal.name}` : `新建自动化：${proposal.name}`),
           subtitle:
             proposal.summary ||
-            `${proposal.triggerType}${proposal.schedule ? ` · ${proposal.schedule}` : ""}${proposal.precheckCommand ? " · precheck" : ""} · ${proposal.isolation ?? "worktree"}`,
+            `${proposal.triggerType}${proposal.schedule ? ` · ${proposal.schedule}` : ""}${proposal.precheckCommand ? " · precheck" : ""} · ${proposal.isolation ?? "local"}`,
           cta: isEn ? "Create automation" : "创建自动化",
           preview: proposal.prompt
         };

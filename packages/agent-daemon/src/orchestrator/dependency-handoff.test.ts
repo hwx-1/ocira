@@ -59,7 +59,8 @@ describe("verification requires observed evidence", () => {
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test || true", 0)])).toMatchObject({ passed: false });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test --help", 0)])).toMatchObject({ passed: false });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test", 1), cmd("pnpm lint", 0)])).toMatchObject({ passed: false });
-    expect(assessVerification("工具返回 [VERIFY_PASSED]", "测试", [cmd("pnpm test", 0)])).toMatchObject({ passed: false });
+    expect(assessVerification("测试已结束", "测试", [cmd("pnpm test", 0)])).toEqual({ passed: true, evidence: "command" });
+    expect(assessVerification("工具返回 [VERIFY_PASSED]", "测试", [cmd("pnpm test", 1)])).toMatchObject({ passed: false });
     expect(assessVerification("[VERIFY_FAILED]", "测试", [cmd("pnpm test", 127)])).toMatchObject({ passed: false, recoverableFailure: false });
     expect(assessVerification("[VERIFY_FAILED]", "测试", [cmd("pnpm test", 1)])).toMatchObject({ passed: false, recoverableFailure: true });
     expect(assessVerification("[VERIFY_PASSED]", "测试", [cmd("pnpm test", 1), cmd("pnpm test", 0)])).toEqual({ passed: true, evidence: "command" });
@@ -117,6 +118,9 @@ describe("verification requires observed evidence", () => {
     for (const ok of [
       "MYAGENT_HOME=/tmp/t pnpm --filter @myagent/daemon exec vitest run src/foo.test.ts",
       "pnpm --filter @myagent/desktop typecheck && pnpm --filter @myagent/desktop test",
+      "ls -ld node_modules 2>&1; echo 'checking project'\npnpm --filter '@myagent/desktop' test 2>&1",
+      "echo setup &&\n pnpm typecheck &&\n pnpm test",
+      "ls -ld node_modules\npnpm --filter=@myagent/daemon exec vitest \\\r\n run src/a.test.ts 2>&1",
       "cd packages/mobile-shared && npx tsc --noEmit && npx tsx --test src/tasks/__tests__/task-timeline.test.ts",
       "node --test tests/smoke.test.mjs",
       "pnpm ios:test",
@@ -131,6 +135,9 @@ describe("verification requires observed evidence", () => {
     for (const bad of [
       "pnpm test || true",
       "pnpm test; echo ok",
+      "echo start; pnpm lint; pnpm test",
+      "echo $(pnpm test); pnpm lint",
+      "ls -ld node_modules\npnpm test\necho ok",
       "pnpm test | tail -n 20",
       "pnpm test && echo ok",
       "pnpm ios:device",

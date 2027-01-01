@@ -1,3 +1,7 @@
+import { analyzeValidationCommand } from "../../terminal/validation-command.js";
+import { daemonConfig } from "../../config.js";
+import { emitNodeStatus } from "./events.js";
+import { nodeTerminalJobs } from "./terminal-jobs.js";
 import { runContractTools } from "../run-contract.js";
 import { scopeTools } from "../../sandbox/write-scope.js";
 import { isWorkspaceWriteTool } from "../../sandbox/workspace-write-path.js";
@@ -143,6 +147,8 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
   bot: ReturnType<WorkflowServices["tasks"]["getBot"]>) {
   const { taskId, round, workspaceRoot, groupHandoff, groupBotPrompt, allSystemTools, abortSignal, turn } = run;
   const { roundRecord, retrieval } = run;
+  const jobs = nodeTerminalJobs(taskId, host.hooks.inspectTerminalJob, abortSignal, daemonConfig.taskJobWaitMs,
+    count => emitNodeStatus(host, taskId, node, "正在等待 " + count + " 个后台作业完成并核对退出码。\n"));
   const policy = run.edits?.policyFor(node, turn.policy) ?? turn.policy;
   const projectPath = retrieval.projectPath ?? workspaceRoot;
   const skillSources = retrieval.skills();
@@ -159,7 +165,12 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
   const contract = host.hooks.getRunContract?.(taskId);
   const analysis = roundRecord?.groupStepKind === "analysis";
   const requestScope = roundRecord?.groupRequestId ? roundRecord.deliveryContract?.outputs ?? [] : undefined;
-  const terminalOnly = !!node.requestedCommand || !!node.nodeProbe || !!node.sessionSetter || !!node.environmentSetup;
+  const rechecks = node.recheckKeys?.flatMap(key => {
+    const invocation = host.hooks.getCheckInvocation?.(taskId, key, abortSignal);
+    return invocation ? [{ key, ...invocation }] : [];
+  });
+  const scopedRecheck = run.hasDeclarations && rechecks !== undefined;
+  const terminalOnly = scopedRecheck || node.verificationKind === "operation" || !!node.requestedCommand || !!node.nodeProbe || !!node.sessionSetter || !!node.environmentSetup;
   const noDelegation = !!requestScope || terminalOnly || node.deliveryOnly || !policy.permits("agent_create");
   // A failed publisher is permanently retired. Never reclaim or replay its old board tasks.
   const canSwarmDelegate = Boolean(!noDelegation && !contract && !node.manualRetries && !node.writePaths && !node.clarification && swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
@@ -278,9 +289,29 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
       if (!isReadOnlyTool(name) && !/^(?:pty_execCommand|job_(?:status|output|kill))$/u.test(name)) delete allNodeTools[name];
     }
     const terminal = allNodeTools.pty_execCommand;
-    if (terminal && node.requestedCommand) allNodeTools.pty_execCommand = singleInvocation(terminal, node.requestedCommand,
-      () => { pendingShellRetry = undefined; (node.recoveryActions ??= []).push("environment"); },
-      retry => { pendingShellRetry = retry; });
+    if (scopedRecheck) {
+      // A graph with file scopes never acquires general shell or file access
+      // during recovery. Only reuse this attempt's non-rewriting checks,
+      // through the original terminal (including policy and approval).
+      delete allNodeTools.job_kill;
+      const available = rechecks.filter(({ command }) => analyzeValidationCommand(command)?.rewrites === false);
+      const execute = terminal?.execute;
+      if (!execute || !available.length) delete allNodeTools.pty_execCommand;
+      else allNodeTools.pty_execCommand = { ...terminal, async execute(args, options) {
+        const index = available.findIndex(check => args.command === check.command && (!check.readOnly || args.readOnly === true));
+        if (index < 0) return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
+          output: "仅允许原样复核运行本轮尚未重试的检查命令，保留只读限制。未执行。" };
+        available.splice(index, 1);
+        return execute(args, options);
+      } };
+    }
+    if (terminal && node.requestedCommand) {
+      const single = singleInvocation(terminal, node.requestedCommand,
+        () => { pendingShellRetry = undefined; (node.recoveryActions ??= []).push("environment"); },
+        retry => { pendingShellRetry = retry; });
+      allNodeTools.pty_execCommand = node.verificationKind === "code"
+        ? jobs.singleCheck(single, () => { (node.recoveryActions ??= []).push("background"); }) : single;
+    }
     const launch = node.environmentSetup?.command && nativeLaunchCommand(node.environmentSetup.command);
     if (terminal && !node.requestedCommand && launch) {
       allNodeTools.pty_execCommand = guardNativeLaunch(allNodeTools.pty_execCommand, launch, id => {
@@ -315,7 +346,7 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     policy, catalog: allNodeTools, signal: abortSignal,
     sandboxWritable: writable,
     nativeTools: Object.keys(allSystemTools).length === 0 && expertCanWrite,
-    writeScope: contract || node.clarification || node.environmentSetup ? "disabled" : requestScope ? requestScope.length ? "scoped" : "disabled" : node.writePaths?.length ? "scoped"
+    writeScope: contract || node.clarification || terminalOnly ? "disabled" : requestScope ? requestScope.length ? "scoped" : "disabled" : node.writePaths?.length ? "scoped"
       : node.writePaths || !expertCanWrite ? "disabled" : "workspace",
     selection: ordinary && !node.deliveryOnly ? {
       userRequest: retrieval.query,
@@ -333,6 +364,6 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
     ? Object.keys(controls.getStepTools())
     : [...resolvedTools.toolNames, ...Object.keys(handoffTools), ...Object.keys(swarmTools), ...Object.keys(extraTools), ...Object.keys(interactiveTools)]
       .filter(name => policy.permits(name));
-  return { canSwarmDelegate, rootHistory, controls, compact: controls.compact, toolNames,
+  return { canSwarmDelegate, rootHistory, controls, rechecks, scopedRecheck, jobs, compact: controls.compact, toolNames,
     pendingShellRetry: () => pendingShellRetry };
 }

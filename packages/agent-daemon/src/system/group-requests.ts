@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import type { GroupRequest, RequestKind } from "../db/groups/requests.js";
 import type { DeliveryContract } from "../delivery/contract.js";
+import { inputHint } from "../group-plan/instruction.js";
 import { findGitIgnoredPaths } from "../sandbox/worktree-transaction.js";
 import { sensitiveMemoryReason } from "../memory/privacy.js";
 import { groupWorkerScope, publicGroupSource } from "./group-handoff.js";
@@ -44,7 +45,7 @@ export function createGroupRequest(actor: RequestActor, targetBotId: string, kin
     if (!target?.enabled || target.id === actor.botId || !targetMembership ||
       (target.agent_runner ?? "builtin") !== "builtin") throw new Error("请选择群内已启用的受管成员");
     if (kind === "handoff" && !contract.outputs.length) throw new Error("转交文件工作需要明确的 outputs 相对文件路径。仅咨询请使用 question。");
-    if (kind === "handoff") {
+    if (kind === "handoff" && task.isolation === "worktree") {
       const ignored = findGitIgnoredPaths(task.workspacePath, contract.outputs);
       if (ignored.length) {
         throw new Error(`以下转交目标被项目 .gitignore 忽略，无法通过任务分支交付：${JSON.stringify(ignored)}。请改用未被忽略的相对路径。`);
@@ -91,23 +92,35 @@ export function validateRequest(r: GroupRequest, owner: string) {
       mail.type !== r.kind || mail.worker_id !== r.sourceWorkerId || mail.state !== "pending") {
     throw new Error("协作请求的来源、成员、项目或账号已变化");
   }
-  if (r.kind === "handoff" && (!r.commitSha || db.groupRequestCommit(r) !== r.commitSha)) {
-    throw new Error("上游交付版本已失效，请从原任务重新转交");
+  if (r.kind === "handoff") {
+    if (source.isolation === "worktree") {
+      if (!r.commitSha || db.groupRequestCommit(r) !== r.commitSha) {
+        throw new Error("上游交付版本已失效，请从原任务重新转交");
+      }
+    } else if (r.commitSha !== null || !db.groupRequestWorkspaceDelivery(r)) {
+      throw new Error("上游工作区交付已失效，请从原任务重新转交");
+    }
   }
   return { source, target, mail };
 }
 
+function expectedRequestIsolation(r: GroupRequest): "local" | "worktree" {
+  if (r.kind === "handoff") return r.commitSha ? "worktree" : "local";
+  return db.getTask(r.sourceTaskId)?.isolation ?? db.getGroup(r.groupId)?.isolation ?? "local";
+}
+
 /** Both ends of the persisted link must agree. A removed request must never turn the child
- * into an unrestricted worker. The recipient starts without a checkout, then pins its base. */
+ * into an unrestricted worker. Worktree recipients pin their base; local recipients share the project branch. */
 export function executionRequest(task: TaskRow, owner: string) {
   if (!task.groupId) return;
   const mailId = db.getTaskRound(task.id, task.round)?.groupRequestId;
   const request = db.groupRequestForTask(task.id);
   if (!mailId && !request) return;
+  const expectedIsolation = request ? expectedRequestIsolation(request) : "worktree";
   if (!mailId || !request || request.mailId !== mailId || request.state !== "running" ||
       request.targetWorkerId !== task.workerId || request.targetBotId !== task.botId ||
-      request.groupId !== task.groupId || request.project !== task.workspacePath || task.isolation !== "worktree" ||
-      (request.kind === "handoff" && task.worktreePath && request.commitSha !== task.baseRef)) {
+      request.groupId !== task.groupId || request.project !== task.workspacePath || task.isolation !== expectedIsolation ||
+      (request.kind === "handoff" && expectedIsolation === "worktree" && task.worktreePath && request.commitSha !== task.baseRef)) {
     throw new Error("协作任务已失效，请从原请求重新启动。");
   }
   validateRequest(request, owner);
@@ -118,7 +131,7 @@ export function bindRequest(mailId: number, taskId: string, workerId: string, ow
   const r = db.getGroupRequest(mailId);
   const task = db.getTask(taskId);
   if (!r || !task || r.groupId !== task.groupId || r.targetBotId !== task.botId ||
-      r.project !== task.workspacePath || task.workerId !== workerId || task.isolation !== "worktree") {
+      r.project !== task.workspacePath || task.workerId !== workerId || task.isolation !== expectedRequestIsolation(r)) {
     throw new Error("协作请求与目标任务不匹配");
   }
   validateRequest(r, owner);
@@ -168,10 +181,14 @@ export function settleGroupRequests(task: TaskRow, attemptId: string, status: Ta
   const publish = (message: ReturnType<typeof db.appendGroupMessage>) =>
     events.push({ type: "group.message", groupId, threadId: message.threadId, message });
   for (const r of db.pendingGroupRequests(attemptId)) {
-    const sha = !continuing && status === "completed" && r.kind === "handoff" && db.groupRequestCommit(r);
+    const isWorktreeSource = task.isolation === "worktree";
+    const sha = !continuing && status === "completed" && r.kind === "handoff" && isWorktreeSource
+      ? db.groupRequestCommit(r) : undefined;
+    const localReady = !continuing && status === "completed" && r.kind === "handoff" && !isWorktreeSource
+      && db.groupRequestWorkspaceDelivery(r);
     const target = db.getBot(r.targetBotId);
     const mail = db.getMailboxMessage(r.mailId);
-    if (!sha || !target?.enabled || !sameMembers(r) || !mail || mail.state !== "pending") {
+    if ((!sha && !localReady) || !target?.enabled || !sameMembers(r) || !mail || mail.state !== "pending") {
       db.closeGroupRequest(r, "blocked");
       db.markMailboxHandled(r.mailId);
       publish(db.appendGroupMessage({ groupId, threadId, sender: "system", kind: "collab", botId: null, taskId: task.id,
@@ -179,11 +196,12 @@ export function settleGroupRequests(task: TaskRow, attemptId: string, status: Ta
       continue;
     }
     const gateId = REQUEST_GATE_PREFIX + randomUUID();
-    if (!db.proposeGroupRequest(r.mailId, gateId, sha)) continue;
+    if (!db.proposeGroupRequest(r.mailId, gateId, sha ?? null)) continue;
     const question = ["转交给 " + target.name + " · " + mail.subject.replace(/[\p{Cc}\p{Cf}]/gu, " "),
-      "上游版本 " + sha.slice(0, 12),
-      ...(r.contract.inputs.length ? ["所需输入 " + JSON.stringify(r.contract.inputs)] : []),
-      "仅可写入 " + JSON.stringify(r.contract.outputs), "从桌面确认后在独立任务分支执行，沿用当前审批设置。"].join("\n");
+      ...(sha ? ["上游版本 " + sha.slice(0, 12)] : ["上游已在本地当前分支完成交付"]),
+      ...(r.contract.inputs.length ? [inputHint(r.contract.inputs)] : []),
+      "仅可写入 " + JSON.stringify(r.contract.outputs),
+      sha ? "从桌面确认后在独立任务分支执行，沿用当前审批设置。" : "从桌面确认后在当前项目目录（共享分支）执行，沿用当前审批设置。"].join("\n");
     const gate = db.createDecisionGate({ id: gateId, groupId, taskId: task.id, botId: r.sourceBotId, sourceAttemptId: attemptId,
       question, options: [{ key: "start", label: "按上述范围启动" }] });
     events.push({ type: "group.gate.updated", groupId, gate });

@@ -1639,3 +1639,54 @@ it.each(["recheck", "updated", "conflict", "stale", "unverified", "user-commit",
     expect(tasks()[1]?.status).toBe("claimed");
   }, 20_000
 );
+
+it("separates the writer's delivery from a named reader while retaining shared constraints", () => {
+  const bots = [db.getBot("dev")!, db.getBot("qa")!];
+  for (const separator of ["；", "。", "\n", "，"]) {
+    const [edit, read] = planning.directedPlan(
+      "禁止运行命令。@dev 写入 docs/brief.md" + separator + "＠qa 读取 docs/brief.md，只读检查，不修改文件", bots);
+    expect(edit).toMatchObject({ kind: "edit", deliveryContract: { outputs: ["docs/brief.md"] } });
+    expect(read).toMatchObject({ kind: "analysis", dependencies: ["dev"],
+      deliveryContract: { inputs: ["docs/brief.md"], outputs: [] } });
+    for (const step of [read, edit]) expect(step.instruction).toContain("禁止运行命令");
+    expect(edit.instruction).not.toContain("不修改文件");
+    expect(read.instruction).not.toContain("写入");
+  }
+  const shared = "@dev @qa 只读检查，不修改文件。请给出各自的建议。";
+  expect(planning.directedPlan(shared, bots)).toMatchObject(bots.map(() => ({ instruction: shared, kind: "analysis" })));
+});
+
+it("keeps the original task for group review but applies only the addressed clause to the writer", async () => {
+  const project = path.join(root, "directed-roles");
+  fs.mkdirSync(project);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: project });
+  const { send, tasks, answer } = fixture("directed-roles", project);
+  const content = "开始干活。不要使用终端。@dev 写入 docs/brief.md；@qa 读取 docs/brief.md，核对内容，不改动文件";
+  // A lead which repeats the explicit assignments after its correction
+  // budget uses the same directed plan as a user-addressed task.
+  answer.mockResolvedValue([{ botId: "lead", botName: "总控", messageId: 20, content }]);
+  await send(content, "roles", "desktop", { mode: "task", targetBotIds: ["lead", "dev", "qa"] });
+  expect(tasks()).toHaveLength(2);
+  const [edit, read] = tasks();
+  expect(edit).toMatchObject({ planKind: "edit", assigneeBotId: "dev", status: "claimed" });
+  expect(read).toMatchObject({ planKind: "analysis", assigneeBotId: "qa", status: "waiting_dependency" });
+  const round = db.getTaskRound(edit.taskId!, 1)!;
+  expect(round.rawPrompt).toContain("不要使用终端");
+  expect(round.rawPrompt).not.toContain("不改动文件");
+  expect(round.prompt).toContain(content);
+});
+
+
+it("projects one set of recipients before splitting a turn into steering and new work", async () => {
+  const group = "mixed-directions";
+  const { hub, send } = fixture(group);
+  db.db.prepare("UPDATE groups SET coordinator_id = '' WHERE id = ?").run(group);
+  const [old] = (await send("@dev 实现登录页", "initial", "desktop", { mode: "task" })).dispatches;
+  const content = "不要使用终端。@dev 修改登录组件；@qa 核对文案并给出建议";
+  const next = await send(content, "more", "desktop", { mode: "task" });
+  const reader = next.dispatches.find(d => d.botId === "qa")!;
+  expect(hub.tasks.state.activeTasks.get(old.taskId)!.groupSteering).toEqual(["不要使用终端。@dev 修改登录组件；"]);
+  const round = db.getTaskRound(reader.taskId, 1)!;
+  expect(round.rawPrompt).toContain("不要使用终端。@qa 核对文案并给出建议");
+  expect(round.rawPrompt).not.toContain("修改登录组件");
+});

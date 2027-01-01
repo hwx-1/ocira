@@ -260,7 +260,7 @@ export class WorkerRpc {
         if (screen === null) {
           throw new Error("该 worker 没有可用的屏幕帧（仅 cli 运行时提供；内置运行时请用转录读取）");
         }
-        const bytes = this.services.terminal.cliRuntime.info(worker.id)?.outputBytes ?? 0;
+        const bytes = this.services.terminal.cliRuntime.outputBytes(worker.id);
         const screenResult: WorkerReadResult = {
           workerId: worker.id,
           source: "screen",
@@ -353,7 +353,6 @@ export class WorkerRpc {
         reason: params.reason ? String(params.reason) : null
       });
       const interrupted = this.services.tasks.workers.abortWorkerTurn(worker);
-      if (worker.agent_kind === "cli") this.services.terminal.cliRuntime.stop(worker.id);
       this.services.tasks.workers.releaseWorker(worker.id, params.reason ? String(params.reason) : "abandon");
       reply({ workerId: worker.id, abandoned: true, cancelledInstructions: cancelled, interrupted });
     },
@@ -372,7 +371,6 @@ export class WorkerRpc {
         actor: params.actor ? String(params.actor) : "user",
         reason: params.reason ? String(params.reason) : null
       });
-      if (worker.agent_kind === "cli") this.services.terminal.cliRuntime.stop(worker.id);
       this.services.tasks.workers.releaseWorker(worker.id, params.reason ? String(params.reason) : "release");
       reply({ workerId: worker.id, released: true, cancelledInstructions: cancelled });
     },

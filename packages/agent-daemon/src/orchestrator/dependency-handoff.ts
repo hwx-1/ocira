@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
-import type { DagExecutionPlan } from "@myagent/protocol-sdk";
+import { commandOutcome, commandToolStatus } from "../terminal/command-outcome.js";
+import { analyzeValidationCommand, validationKey } from "../terminal/validation-command.js";
+export { isValidationCommand, validationRunner } from "../terminal/validation-command.js";
+import type { DagExecutionPlan, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { isWorkspaceWriteTool, WORKSPACE_WRITE_PATH_DENIED } from "../sandbox/workspace-write-path.js";
 import { denialReason, type FileIssue } from "../delivery/decision.js";
 import { describeTerminalIssue, evaluateOperation, latestTerminals, observeTerminal, operationProblems, requestedCommandSettled,
@@ -52,80 +54,6 @@ export interface FormattedDependencyHandoffs {
 }
 
 const normalizeName = (name: string) => name.replaceAll("_", ".");
-const ENV_ASSIGNMENT_PREFIX = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"$`\\]*"|[^\s"'`$;&|<>]+)\s+)+/u;
-// Only discard a leading PATH setup, never the command's exit status or a trailing shell list.
-const PATH_SETUP = /^(?:export[ \t]+)?PATH=("?)(?:\$HOME|\$NVM_DIR|~)?\/[\w./:+-]+:\$PATH\1[ \t]*(?:;|&&|\r?\n)[ \t]*/u;
-const SAFE_CD_SEGMENT = /^cd\s+(?:--\s+)?(?:'[^'\r\n;&|<>`$]+'|"[^"\r\n;&|<>`$]+"|[^\s'"\r\n;&|<>`$]+)$/u;
-const TRAILING_STDERR_REDIRECT = /(?:\s+(?:2>&1|1>&2))+$/u;
-const PKG_MANAGER_FLAGS = "(?:--(?:filter(?:=|\\s+)\\S+|dir(?:=|\\s+)\\S+|prefix(?:=|\\s+)\\S+|cwd(?:=|\\s+)\\S+|workspace(?:=|\\s+)\\S+|silent|quiet|recursive)|-[CF](?:\\s+\\S+)?|-[wqr])";
-const CHECK_RUNNER_BIN = "(?:tsc|vue-tsc|svelte-check|vitest|jest|eslint|biome|oxlint|mocha|ava|playwright|cypress|prettier|pytest|mypy|ruff|flake8|pylint|pyright|swiftlint)";
-const NODE_TEST = String.raw`(?:node(?:\s+--import(?:=|\s+)tsx)?|tsx)\s+--test(?=\s|$)`;
-const CHECK_COMMAND = new RegExp(
-  [
-    // npm / pnpm / yarn / bun scripts & exec
-    `^(?:npm|pnpm|yarn|bun)(?:\\s+${PKG_MANAGER_FLAGS})*\\s+(?:run\\s+)?(?:(?:[\\w.-]+:)?(?:test|lint|typecheck|type-check|check|build|bundle|verify|smoke|format:check)(?=[:\\s]|$)|exec\\s+(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)|dlx\\s+${CHECK_RUNNER_BIN}\\b|${CHECK_RUNNER_BIN}\\b)`,
-    // npx / bunx / pnpx
-    `^(?:npx|bunx|pnpx)\\s+(?:--(?:no-install|yes)\\s+|-[yn]\\s+)*(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)`,
-    // Direct test / lint / typecheck binaries
-    `^(?:\\.\\/node_modules\\/\\.bin\\/)?${CHECK_RUNNER_BIN}\\b`,
-    // Node / tsx / Deno built-in test & check runners
-    `^${NODE_TEST}`,
-    `^deno\\s+(?:test|check|lint)\\b`,
-    // Python / Rust / Go / Swift / Xcode / JVM / .NET / Dart / Make / Git
-    `^python(?:3|\\.\\d+)?\\s+-m\\s+(?:pytest|unittest|mypy|ruff|flake8|py_compile|compileall)\\b`,
-    `^(?:cargo|go)\\s+(?:test|check|build|vet|clippy)\\b`,
-    `^swift\\s+(?:test|build)\\b`,
-    `^xcodebuild\\s+.*\\b(?:build|test|build-for-testing)\\b`,
-    `^git\\s+diff\\b.*\\s--check\\b`,
-    `^(?:make|just)\\s+(?:test|check|lint|build|verify)\\b`,
-    `^(?:(?:\\.\\/)?gradlew?|mvn|\\.\\/mvnw)\\s+(?:test|check|verify|compile|build)\\b`,
-    `^(?:dotnet|flutter|dart)\\s+(?:test|build|analyze)\\b`
-  ].join("|"),
-  "i"
-);
-
-function validationSegmentRunner(rawSegment: string): string | undefined {
-  const cleaned = rawSegment.trim().replace(TRAILING_STDERR_REDIRECT, "").trim();
-  if (!cleaned) return undefined;
-  if (/[<>|;`\r\n]|\$\(/u.test(cleaned)) return undefined;
-  if (/(?:^|\s)(?:--(?:help|version|listTests|list|showConfig|init|dry-run|noEmitOnError=false)(?:\s|$|=)|-h(?:\s|$))/iu.test(cleaned)) {
-    return undefined;
-  }
-  const withoutEnv = cleaned.replace(ENV_ASSIGNMENT_PREFIX, "").trim();
-  return CHECK_COMMAND.test(withoutEnv) ? withoutEnv.match(/^[-./\w]+(?=\s|$)/u)?.[0] : undefined;
-}
-
-/**
- * Reject trivial shell success masks (`|| true`, `;`, pipelines) and arbitrary commands as verification evidence,
- * while accepting real-world `&&`-chained validation commands, leading `cd <dir>`, env prefixes, and safe `2>&1`.
- */
-export function validationRunner(command?: string): string | undefined {
-  if (!command) return undefined;
-  // A login shell and a literal PATH setup are common with version managers.
-  // Only unwrap a single shell argument and a leading assignment. Keep the
-  // status of the actual check, never accept a general shell sequence.
-  const raw = command.trim();
-  const login = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-(?:li?|il?)?c\s+(['"])([^'"\\`\r\n]+)\1$/u.exec(raw);
-  const trimmed = (login?.[2] ?? raw).trim().replace(PATH_SETUP, "");
-  if (!trimmed) return undefined;
-  // Disallow newlines, semicolons, OR-chains, pipes, backticks, subshells, and background `&` (only `&&` allowed).
-  if (/[\r\n;|`]|\$\(|\|\||(?<![&>])&(?!&)/u.test(trimmed)) return undefined;
-  const segments = trimmed.split(/\s*&&\s*/u).map((s) => s.trim());
-  if (segments.some((s) => !s)) return undefined;
-  let runner: string | undefined;
-  for (const segment of segments) {
-    if (SAFE_CD_SEGMENT.test(segment)) continue;
-    const current = validationSegmentRunner(segment);
-    if (!current) return undefined;
-    runner ??= current;
-  }
-  return runner;
-}
-
-export function isValidationCommand(command?: string): boolean {
-  return validationRunner(command) !== undefined;
-}
-
 export function toolTargetFromArgs(args: unknown): string | undefined {
   if (!args || typeof args !== "object") return undefined;
   const record = args as Record<string, unknown>;
@@ -154,21 +82,20 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const failed = Boolean((batch && !completeBatch) || obj?.isError || typeof obj?.error === "string" ||
     (exit !== undefined && exit !== 0) || BAD_STATUS.has(statusLabel));
   const isJob = name === "job.output" || name === "job.status";
-  const pending = statusLabel === "running" || statusLabel === "terminating" ||
-    ((name === "pty.execCommand" || isJob) && exit === undefined && !failed);
-  const status = rejected ? "rejected" : failed ? "error" : pending ? "pending" : "ok";
+  const terminal = name === "pty.execCommand" || isJob ? commandOutcome(obj) : undefined;
+  const status = terminal ? commandToolStatus(terminal) : rejected ? "rejected" : failed ? "error"
+    : statusLabel === "running" || statusLabel === "terminating" ? "pending" : "ok";
   const command = name === "pty.execCommand" ? obj?.code === "ALREADY_DISPATCHED" ? undefined : target
     : isJob ? trackedJobCommand : undefined;
-  const runner = validationRunner(command);
-  const marker = runner
+  const validation = analyzeValidationCommand(command);
+  const runner = validation?.runner;
+  const marker = runner && !validation?.rewriteOnly
     ? "validation-command"
     : status === "ok" && target && (completeBatch || sourceReads.has(name) && typeof (obj?.content ?? obj?.diff ?? result) === "string")
       ? "source-read" : undefined;
-  const executionBlocked = marker === "validation-command" && (status === "rejected" ||
-    exit === -1 || exit === 126 || exit === 127 || BAD_STATUS.has(statusLabel) && statusLabel !== "failed" ||
-    (status === "error" && exit === undefined));
+  const executionBlocked = marker === "validation-command" && terminal?.status === "blocked" && status !== "pending";
   const checkKey = command && marker === "validation-command"
-    ? createHash("sha256").update(command).digest("hex") : undefined;
+    ? validationKey(command) : undefined;
   const visibleTarget = target ? clean(target).slice(0, 120) : undefined;
   // Do not forward command arguments, search queries or URLs to other workers:
   // these may contain credentials. A known validation runner is enough for a downstream check.
@@ -190,7 +117,7 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const browserBarrier: BrowserBarrierReceipt | undefined = barrierKind
     ? { kind: barrierKind, ...(barrierHost ? { host: barrierHost } : {}) } : undefined;
   return { toolName, ...(sanitized && !workspaceWritePathDenied && obj?.externalOutput !== true ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
-    ...(command && { terminal: observeTerminal(command, status, exit, obj, isJob ? target : undefined) }),
+    ...(command && terminal && { terminal: observeTerminal(command, terminal, obj, isJob ? target : undefined) }),
     ...(browserBarrier ? { browserBarrier } : {}),
     ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}),
     ...(workspaceWritePathDenied ? { workspaceWritePathDenied: true } : {}),
@@ -478,7 +405,7 @@ export function assessVerification(
   result: string,
   instruction: string,
   entries: readonly ToolLedgerEntry[],
-  options?: { upstreamChecks?: readonly ToolLedgerEntry[]; kind?: "operation" | "code"; requestedCommand?: string;
+  options?: { checks?: readonly TaskCheckReceipt[]; upstreamChecks?: readonly ToolLedgerEntry[]; kind?: "operation" | "code"; requestedCommand?: string;
     nativeReady?: TerminalObservation }
 ): {
   passed: boolean; evidence?: "command" | "static" | "operation"; recoverableFailure?: boolean; reason?: string;
@@ -508,14 +435,20 @@ export function assessVerification(
     if (reason) return { passed: false, reason, recoverableFailure: false };
     return { passed: true, evidence: "operation" };
   }
-  const checks = entries.filter((entry) => entry.evidence === "validation-command");
+  // Respect the same final-revision projection at the node and task boundary.
+  // A pending dispatch remains outstanding until its own terminal observation.
+  const historical = new Set(options?.checks?.filter(c => c.superseded).map(c => c.key));
+  for (const c of options?.checks ?? []) if (!c.superseded) historical.delete(c.key);
+  const activeCheck = (entry: ToolLedgerEntry) => entry.evidence === "validation-command" &&
+    !(entry.checkKey && historical.has(entry.checkKey));
+  const checks = entries.filter(activeCheck);
   // Each background dispatch has its own identity. A second launch of the
   // same command cannot supply the missing exit status of the first.
   if (latestTerminals(checks).some(entry => entry.status === "pending")) {
     return { passed: false, reason: operationProblems.pending, recoverableFailure: false };
   }
   const checksAfterCorrection = lastWrite < 0 ? checks : entries.slice(lastWrite + 1)
-    .filter((entry) => entry.evidence === "validation-command");
+    .filter(activeCheck);
   const checkedAfterCorrection = checksAfterCorrection.some((entry) => entry.status === "ok");
   if (correctedWrite >= 0 && checksAfterCorrection.length === 0) {
     return { passed: false, reason: "已改用工作区内路径写入验证文件，但未观察到写入后的验证命令", recoverableFailure: false };
@@ -552,8 +485,11 @@ export function assessVerification(
       recoverableFailure: false
     };
   }
+  if (checkedAfterCorrection && (marker === "VERIFY_PASSED" ||
+      checksAfterCorrection.some(entry => entry.status === "ok" && entry.terminal?.exitCode === 0))) {
+    return { passed: true, evidence: "command" };
+  }
   if (marker !== "VERIFY_PASSED") return { passed: false, reason: "缺少独立的验证结果标记" };
-  if (checkedAfterCorrection) return { passed: true, evidence: "command" };
   // 本节点未改写文件且无失败工具时，若直接上游节点在最后一次写入之后已观察到全部通过的验证命令，
   // 且本节点完成了源码/差异核对并确认 [VERIFY_PASSED]，沿用真实已观测的命令证据。
   if (
@@ -563,7 +499,7 @@ export function assessVerification(
   ) {
     const upstreamLatest = new Map(
       options.upstreamChecks
-        .filter((entry) => entry.evidence === "validation-command")
+        .filter(activeCheck)
         .map((entry) => [entry.checkKey ?? entry.target, entry])
     );
     const upstreamPassed = upstreamLatest.size > 0 && [...upstreamLatest.values()].every((entry) => entry.status === "ok") &&

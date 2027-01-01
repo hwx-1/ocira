@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
+import { linkIgnoredNodeModules } from "./worktree-dependencies.js";
 import { engineSettings } from "../system/settings.js";
 import { listWorktreesDetailed as listWorktreeEntries } from "../git/worktrees.js";
 import {
@@ -96,53 +97,6 @@ export function worktreeRootOf(repoRoot: string, commonDir?: string, desktopRevi
     return path.join(fs.realpathSync(os.homedir()), ".ocira-worktrees", key);
   }
   return path.join(gitCommonDir, "myagent-worktrees");
-}
-
-/**
- * 为任务创建隔离 worktree：
- * - 分支名来自设置页「Git → 分支命名模板」（{taskId} 占位符），默认 myagent/<taskId>；
- * - worktree 落在设置页「Worktrees → 根目录」或 git 公共目录下的 myagent-worktrees/<taskId>。
- */
-/** 安全软链主仓库已忽略的 node_modules 到 worktree，避免隔离沙箱缺少依赖导致无法跑类型检查/单测 */
-function linkIgnoredNodeModules(repoRoot: string, worktreePath: string): void {
-  const candidates: string[] = ["node_modules"];
-  for (const container of ["apps", "packages"]) {
-    const dir = path.join(repoRoot, container);
-    if (!fs.existsSync(dir)) continue;
-    try {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        candidates.push(path.join(container, entry.name, "node_modules"));
-      }
-    } catch {
-      // 忽略不可读目录
-    }
-  }
-  const present = candidates.filter(rel => {
-    const dst = path.join(worktreePath, rel);
-    return fs.existsSync(path.join(repoRoot, rel)) && !fs.existsSync(dst) && fs.existsSync(path.dirname(dst));
-  }).map(rel => rel.split(path.sep).join("/"));
-  if (!present.length) return;
-
-  // NUL framing keeps spaces and newlines literal. Only link paths present in both lists.
-  let ignored: Set<string>;
-  try {
-    const matched = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
-      cwd: repoRoot, input: present.join("\0") + "\0", encoding: "utf8",
-      timeout: 5_000, stdio: ["pipe", "pipe", "ignore"]
-    });
-    ignored = new Set(matched.split("\0"));
-  } catch {
-    return; // Git also exits non-zero if none of the candidates are ignored.
-  }
-  for (const rel of present) {
-    if (!ignored.has(rel)) continue;
-    try {
-      fs.symlinkSync(path.join(repoRoot, rel), path.join(worktreePath, rel), "dir");
-    } catch {
-      // 非忽略目录或软链失败时静默跳过
-    }
-  }
 }
 
 type PinnedCommit = { repository: string; headSha: string };

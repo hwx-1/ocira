@@ -1,3 +1,5 @@
+import { inputHint } from "./instruction.js";
+import { readOnlyAssignment } from "./step-scope.js";
 import { describe, expect, it } from "vitest";
 import { parseGroupCommand, type GroupReviewDirective } from "@myagent/protocol-sdk";
 import { continuation, planSnapshot, StaleGroupPlan, transition, type GroupPlan, type PlannedWork } from "./state.js";
@@ -156,4 +158,11 @@ describe("reviewed assignments", () => {
     expect(() => validateWorkGraph([{ ...edit, dependencies: ["q"] }, { ...check, dependencies: ["e"] }])).toThrow();
     expect(() => validateWorkGraph([{ ...check, dependencies: ["foreign"] }])).toThrow();
   });
+});
+
+it.each([inputHint(["edit.md"]), '必需输入文件：["edit.md"]'])("does not classify input hints as actions or hide outputs after %s", hint => {
+  const instruction = "只读检查现有实现，不修改文件。\n" + hint;
+  expect(readOnlyAssignment("盘点", instruction)?.kind).toBe("analysis");
+  expect(readOnlyAssignment("盘点", instruction + '\n必交文件：["report.md"]')).toBeUndefined();
+  expect(readOnlyAssignment("检查开发环境", "检查本机环境，不修改项目文件\n" + hint)?.kind).toBe("verify");
 });

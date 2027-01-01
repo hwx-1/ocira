@@ -50,9 +50,12 @@ export const daemonConfig = {
 
   /**
    * 单个节点 / 子 Agent 的模型工具调用步数上限。
-   * 调研类节点常需要 15-20 步（搜索、读文档、抓网页），上限过低会在「调查完但没写结论」处被截断。
+   * 复杂工程实现、多文件改造与构建调试常需要 40-80+ 步工具交互，上限过低会在做到关键处被截断。
    */
-  taskNodeMaxSteps: Math.max(4, Number(process.env.TASK_NODE_MAX_STEPS || 24)),
+  taskNodeMaxSteps: Math.max(4, Number(process.env.TASK_NODE_MAX_STEPS) || 128),
+
+  /** 独立于模型步数，在本轮可取消的等待窗口内接收构建与检查的最终退出码。 */
+  taskJobWaitMs: Math.max(1_000, Number(process.env.TASK_JOB_WAIT_MS) || 600_000),
 
   /** 共享队列自动派发：空闲槽位自动认领 auto 模式积压任务；0 关闭（仅显式认领/派发） */
   queueAutoDispatch: process.env.TASK_QUEUE_AUTO !== "0",

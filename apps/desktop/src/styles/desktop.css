@@ -385,8 +385,9 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 .oc-desktop .gc-root { --accent: inherit; --accent-contrast: inherit; --gc-muted: var(--oc-aside); --gc-line: var(--border); --gc-wash: var(--bg-active); }
 .oc-desktop .gc-nav { order: 1; border: 0; }
 .oc-desktop .gc-tabs i::before { background: var(--oc-coral); }
-.oc-desktop .gc-composer { border-radius: 20px; box-shadow: var(--oc-lift); border-color: var(--border-strong); }
-.oc-desktop .gc-lanes article { border-radius: 14px; box-shadow: var(--oc-lift); }
+.oc-desktop .gc-composer { border-radius: 20px; border: 0; background: var(--bg-subtle); box-shadow: none; }
+.oc-desktop .gc-composer:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 26%, transparent); }
+.oc-desktop .gc-lanes article { border-radius: 13px; border: 0; box-shadow: 0 1px 2px rgb(17 17 17 / .04); }
 .oc-desktop .gc-lanes [data-lane=active] header::before { color: var(--oc-coral); }
 .oc-desktop .gc-actions :is(.gc-send, .gc-stop) { border-radius: 50%; }
 @container group (width < 701px) {
@@ -501,10 +502,10 @@ button[data-execution-permissions][data-access=full-access] > svg { color: curre
 
 /* A single right-hand column holds both group navigation and activity. */
 .oc-desktop .gc-nav:has(> .gc-rail) { overflow-y: auto; }
-.oc-desktop .gc-nav:has(> .gc-rail) > div.overflow-y-auto { flex: none; max-height: 35%; min-height: 82px; }
-.oc-desktop .gc-nav > .gc-rail { display: block; flex: none; width: 100%; padding: 0 8px; border: 0; margin-top: 16px; }
-.oc-desktop .gc-nav > .gc-rail section { padding-block: 18px; }
-.oc-desktop .gc-nav > .gc-rail .gc-member { min-height: 53px; }
+.oc-desktop .gc-nav:has(> .gc-rail) > div.overflow-y-auto { flex: none; max-height: 36%; min-height: 82px; }
+.oc-desktop .gc-nav > .gc-rail { display: block; flex: none; width: 100%; padding: 4px 6px 12px; border: 0; margin-top: 12px; background: transparent; }
+.oc-desktop .gc-nav > .gc-rail section { padding-block: 12px; }
+.oc-desktop .gc-nav > .gc-rail .gc-member { min-height: 46px; }
 .oc-workspace-tabs { height: 48px; overflow-x: auto; }
 .oc-workspace-tabs > * { flex: none; white-space: nowrap; min-height: 32px; }
 .oc-workspace-tabs > div { padding-inline: 12px; border-radius: 8px; }

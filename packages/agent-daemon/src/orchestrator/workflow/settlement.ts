@@ -78,9 +78,9 @@ function buildCheckRecoveryNode(
   return {
     id: run.nid("check_reverify"),
     recoveryActions: ["check"],
+    recheckKeys: problems.filter(check => check.status !== "pending").map(check => check.key),
     title: "闭环复核检查结果",
     expertId: run.forcedExpertId ?? nodes.at(-1)?.expertId ?? DEFAULT_GENERAL_EXPERT_ID,
-    ...(run.hasDeclarations ? { writePaths: [] } : {}),
     instruction: [
       `原始任务：${run.userPrompt}`,
       prior ? `本轮已完成内容摘录：\n${prior}` : "",

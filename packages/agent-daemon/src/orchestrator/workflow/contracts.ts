@@ -19,6 +19,8 @@ import type { TaskInterventions } from "../../system/task-reliability.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
   recoveryActions?: TaskInterventions["actions"];
+  /** Only opaque keys travel with a recovery node. */
+  recheckKeys?: string[];
   status: DagNodeStatus;
   output?: string;
   deliverable?: string;
@@ -110,6 +112,7 @@ export interface DagEngineHooks {
   } | undefined;
   /** Verify recorded host-side validation checks before exiting the turn so the agent can self-heal in-loop. */
   verifyWorkspaceChecks?: (taskId: string, signal?: AbortSignal) => Promise<TaskCheckReceipt[] | undefined>;
+  getCheckInvocation?: (taskId: string, key: string, signal?: AbortSignal) => import("../workspace-checks.js").CheckInvocation | undefined;
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;
   /** Same host-only continuation as the executing root. Never used for routing or authorisation. */
   getResumeContext?: (taskId: string, round: number) => string | undefined;

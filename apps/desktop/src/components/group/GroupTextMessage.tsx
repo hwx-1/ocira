@@ -82,7 +82,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
       <>
         <div id={`group-message-${m.id}`} className="gc-user-message group flex w-full flex-col items-end gap-1">
           {metaReply?.snippet && (
-            <div className="max-w-[80%] rounded-lg border-l-2 border-accent/60 bg-subtle/70 px-2.5 py-1 text-[11px] text-fg-muted">
+            <div className="max-w-[80%] rounded-xl bg-subtle/60 px-3 py-1 text-[11px] text-fg-muted">
               <span className="font-medium text-fg">{metaReply.author ?? "引用"}：</span>
               <span className="line-clamp-1">{metaReply.snippet}</span>
             </div>

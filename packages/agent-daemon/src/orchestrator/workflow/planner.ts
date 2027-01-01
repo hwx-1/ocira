@@ -228,9 +228,19 @@ expertId 必须匹配目录。写代码需要 code 能力，运行命令需要 t
     return plan;
   } catch (error) {
     abortSignal?.throwIfAborted();
-    // Only the optional visual plan may degrade to the original single-agent
-    // path. Never downgrade plan review, protected scopes or invalid permissions.
-    if (decision.reason !== "desktop_workflow" || !(error instanceof InvalidStructure)) throw error;
+    const errName = error instanceof Error ? error.name : "";
+    const isSchemaError = error instanceof InvalidStructure
+      || errName === "AI_NoObjectGeneratedError"
+      || errName === "AI_TypeValidationError"
+      || errName === "ZodError";
+    // Degrade cleanly to single-agent loop whenever an optional structured plan fails
+    // schema validation, while never weakening explicit Plan Mode or security boundaries.
+    const canDegrade = !routing.requirePlanApproval
+      && !routing.untrustedEvent
+      && !routing.groupId
+      && decision.reason !== "explicit_plan_mode"
+      && decision.reason !== "scoped_boundary";
+    if (!isSchemaError || !canDegrade) throw error;
     onStructuredPlan?.(true);
     return direct();
   }

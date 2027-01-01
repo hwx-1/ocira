@@ -36,7 +36,7 @@ export interface TaskCheckReceipt {
   checkLabel?: string;
   status: "passed" | "failed" | "pending" | "blocked" | "stale";
   reason?: TaskCheckReason;
-  /** An exploratory block, or a failed/stale check subsequently proven by the same local check on the final files. */
+  /** Historical only. A current pass retired a prior revision, a retry or an earlier execution block. Never counts as a pass. */
   superseded?: boolean;
   /** Check exited 0 with no subsequent workspace mutation, while host snapshot could not hash the directory. */
   unhashedPass?: boolean;
@@ -494,6 +494,7 @@ export const RpcRequestSchema = z.object({
     "group.create",
     "group.rename",
     "group.updateProjects",
+    "group.updateIsolation",
     "group.delete",
     "group.list",
     "group.thread.list",

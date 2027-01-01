@@ -129,7 +129,7 @@ export function buildNodeContext(
     !run.coordinatedStep && catalog.controls.available("user_ask") && catalog.controls.available("pty_execCommand")
       ? "缺少登录、访问资格或外部配置且无法在授权范围内继续时，说明已确认的事实并调用 user_ask 等待本机处理。不要索要密钥或重复执行，单纯解释故障时直接交付诊断。" : "",
     compact ? "" : `【本节点可用工具】${toolNames.length > 0 ? toolNames.join(", ") : "无系统工具，只能基于已有上下文输出"}`,
-    compact && toolNames.includes("create_document")
+    compact && turn.analysis.deliverables.documentPlan && !node.isVerificationStep && toolNames.includes("create_document")
       ? "【文件交付提示】本节点已提供 create_document，请直接调用它生成最终文档文件，不要只用终端命令或口头声称已生成。"
       : "",
     expert.verification.length > 0 && (node.isVerificationStep || turn?.intent === "edit" || turn?.intent === "resume_edit")
@@ -164,7 +164,10 @@ export function buildNodeContext(
         "若明确要求仅做静态核查，须实际读取相关源码并注明未运行测试。后台检查须等到结果明确。" +
         "请在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]；不得把声明代替真实工具回执。"
       : node.clarification || hasNext && !run.coordinatedStep ? ""
-        : run.coordinatedStep ? GROUP_STEP_DELIVERY : lookup ? EXECUTION_GUIDE : buildNodeCompletionRequirement(turn?.intent),
+        : run.coordinatedStep ? GROUP_STEP_DELIVERY : lookup ? EXECUTION_GUIDE
+        : nodeMap.size === 1 && turn.analysis?.constraints.singleLineAnswer
+          ? "【最终答复】只输出用户要求的一行纯文本。全部内容放在同一行，不换行，不加标题、注释或后续建议。"
+          : buildNodeCompletionRequirement(turn?.intent, nodeMap.size === 1 && turn.policy.limits.noTools),
     node.nodeProbe && !node.inspectOnly
       ? "仅使用 pty_execCommand 在独立会话运行一次 node -v。命令必须整体引用，例如 " +
         (/非交互|non[- ]?interactive/iu.test(node.nodeProbe) ? "zsh -lc 'node -v'" : "zsh -lic 'node -v'") +

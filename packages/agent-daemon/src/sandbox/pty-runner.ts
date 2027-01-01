@@ -12,7 +12,8 @@ import { detectSandboxDenial } from "./denial-detector.js";
 import { resolveEffectiveNetworkMode } from "./protected-subpaths.js";
 import { sameTerminalProfile, terminalIsolation, terminalIsolationUnavailableMessage } from "./terminal-isolation.js";
 import { runTerminalProcess } from "./terminal-process.js";
-import { terminalSessionHint } from "./terminal-launch.js";
+import { preserveValidationExit } from "../terminal/validation-command.js";
+import { supportedLoginShell, terminalSessionHint } from "./terminal-launch.js";
 import { captureTerminalRoots, TERMINAL_POLICY_CHANGED, withTerminalSession, type TerminalRequest } from "./terminal-session.js";
 import type { BackgroundJobManager } from "./background-jobs.js";
 
@@ -49,7 +50,7 @@ export class PtySandboxRunner {
   ) {}
 
   public async runCommand(
-    workspaceRoot: string, taskId: string, command: string, timeoutMs = 60_000, signal?: AbortSignal,
+    workspaceRoot: string, taskId: string, command: string, timeoutMs = 180_000, signal?: AbortSignal,
     extraRoots: string[] = [], scopedChild = false, requireConfinement = false, requireGuardian = false
   ) {
     try {
@@ -76,7 +77,7 @@ export class PtySandboxRunner {
       if (error) return { exitCode: -1, output: `[Error] 终端启动失败：${error.message}` };
       if (termination) {
         const suffix = termination === "cancelled" ? "[Cancelled] 任务已取消，命令已退出" : "[Timeout] 命令执行超时，进程已退出";
-        return { exitCode: -1, output: output + "\n" + suffix };
+        return { exitCode: -1, termination, output: output + "\n" + suffix };
       }
       const exitCode = result.code ?? -1;
       const backend = launch.backend ?? "none";
@@ -107,11 +108,12 @@ export class PtySandboxRunner {
         (allowDetached ? "长命令可传 background=true，返回 jobId 供 job.status / job.output / job.kill 使用。"
           : "子任务只允许前台命令；请用 timeoutSec 设置所需的超时时间。"),
       parameters: z.object({
-        command: z.string().describe("要执行的完整 Shell 命令"),
+        command: z.string().transform(command => supportedLoginShell() ? preserveValidationExit(command) : command)
+          .describe("要执行的完整 Shell 命令。测试或构建建议保留原始退出码，macOS bash/zsh 会在审批前为受支持的日志管道显式启用 pipefail。"),
         reason: z.string().optional().default("执行终端命令").describe("执行该命令的目的（可选）"),
         readOnly: z.boolean().optional().describe("独立只读检查可在同一轮发送多次调用并设为 true，每条命令都由系统限制为只读。需要写入或生成缓存时请省略。"),
         background: z.boolean().optional().describe("长命令请设为 true：后台运行，立即返回 jobId，不受前台超时限制"),
-        timeoutSec: z.number().optional().describe("前台命令超时秒数，默认 60，最大 600；background=true 时忽略")
+        timeoutSec: z.number().optional().describe("前台命令超时秒数，默认 180，最大 600；background=true 时忽略")
       }),
       execute: ({ command, reason: rawReason, background, timeoutSec, readOnly }) => taskSandbox.runConfined(readOnly ? "read-only" : undefined, async () => {
         const abortSignal = sandboxSignal(taskId, taskSignal);
@@ -186,7 +188,7 @@ export class PtySandboxRunner {
               hint: "用 job.status / job.output 查询进度与输出。后台作业独立运行，可用 job.kill 请求停止。"
             };
           }
-          const timeoutMs = Math.min(Math.max((timeoutSec ?? 60) * 1000, 1000), 600_000);
+          const timeoutMs = Math.min(Math.max((timeoutSec ?? 180) * 1000, 1000), 600_000);
           return await this.foreground(taskId, request, timeoutMs, !allowDetached);
         } catch (error) { return refused(error, abortSignal); }
       })

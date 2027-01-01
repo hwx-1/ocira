@@ -15,6 +15,7 @@ export interface TurnConstraints {
   browser: ReturnType<typeof browserRequest>;
   /** Explicitly limited to the supplied text, including no read-only tool calls. */
   noTools?: boolean;
+  singleLineAnswer?: boolean;
   /** Workspace file mutations are prohibited for this turn. */
   noWrite: boolean;
   /** Shell / terminal / external side-effect commands are prohibited (implies noWrite -> noTerminal). */
@@ -40,10 +41,10 @@ export const NO_TERMINAL_RE = /(?:(?:(?:不要|不需要|禁止|无需|先不|�
 export const NO_DELEGATION_RE = /(?:不(?:要|用|得|能)|禁止|无需|(?<!分)别)[^，。；！？,.;!?\n]{0,20}(?:并行|分工|派发|子智能体|子\s*agent)|\b(?:do not|don't|never|without)\s+(?:delegate|spawn)\b/iu;
 
 // A named tool, a quoted example or a setup question is not a blanket veto.
-const NO_TOOLS_RE = /(?:^|[，,。；;！!\n]\s*)(?:请)?(?:不要|禁止|不得|不许|无需|别)(?:使用|调用)(?:任何|所有)?工具(?=\s*(?:$|[，,。；;！!、\n]))|(?:^|[.,;!\n]\s*)(?:please\s+)?(?:do not|don't|never)\s+(?:use|call)\s+(?:any\s+)?tools\b(?=$|[.,;!\n])/iu;
+const NO_TOOLS_RE = /(?:^|[，,。；;！!\n]\s*)(?:请)?(?:不要|禁止|不得|不许|无需|别)(?:使用|调用|执行|运行)(?:(?:任何|所有)?(?:终端)?(?:命令|脚本)(?:或|和|及|、))?(?:任何|所有)?工具(?=\s*(?:$|[，,。；;！!、\n]))|(?:^|[.,;!\n]\s*)(?:please\s+)?(?:do not|don't|never)\s+(?:use|call)\s+(?:any\s+)?tools\b(?=$|[.,;!\n])/iu;
 
 /** Phased tasks like "先只读分析审批逻辑，随后修复代码并运行验证" are NOT global read-only bans. */
-export const PHASED_EDIT_OR_RUN_RE = /(?:随后|然后|之后|接着|最后|顺便|再).{0,24}(?:修改|修复|修好|实现|重构|改写|落实|改动|写入|运行|执行|验证|测试|typecheck|vitest|pytest|build)/iu;
+export const PHASED_EDIT_OR_RUN_RE = /(?:随后|然后|之后|接着|最后|顺便|再)\s*[,，]?\s*(?:(?!(?:不要|不许|不能|不需要|禁止|无需|不用|不得|不再|勿))[^，,。；;！？!?\n]){0,24}?(?:修改|修复|修好|实现|重构|改写|落实|改动|写入|运行|执行|验证|测试|typecheck|vitest|pytest|build)/iu;
 
 /** Narrow scoping exclusions ("不要修改无关文件", "不要执行全量测试") restrict scope rather than banning all edits/commands. */
 const SCOPED_EXCLUSION_RE = /(?:不要|不得|禁止|(?<!分)别|无需|不用)(?:修改|改动|更改|动|重构|运行|执行)(?:任何)?(?:无关|不相关|其他|其它|全量|全部|完整)的?(?:文件|代码|模块|功能|目录|测试|回归|套件|用例)/giu;
@@ -85,14 +86,17 @@ export function analyzeConstraints(raw: string): TurnConstraints {
     browser.blocked = browser.noSearch = true;
     browser.lookup = false;
   }
-  const phasedWrite = PHASED_EDIT_OR_RUN_RE.test(effective);
+  // A sequencing adverb only qualifies a positive action in its own clause.
+  // "最后写上编号。不要修改文件" must never grant an edit or a command.
+  const phasedWrite = !noTools && PHASED_EDIT_OR_RUN_RE.test(effective.replace(/(?:不要|不能|禁止|不得|不再|勿)再?/gu, "禁止"));
   const readOnly = READ_ONLY_RE.test(effective) && !phasedWrite;
   const noWrite = noTools || readOnly || (NO_WRITE_RE.test(effective) && !phasedWrite);
   const noTerminal = noWrite || NO_TERMINAL_RE.test(effective);
   const noDelegation = noTools || NO_DELEGATION_RE.test(effective);
   const questionOnly = diagnosticLog || PURE_QUESTION_RE.test(effective) && !phasedWrite;
   const diagnosisOnly = diagnosticLog || DIAGNOSIS_ONLY_RE.test(effective) && !phasedWrite;
-  return { browser, ...(noTools && { noTools }), noWrite, noTerminal, noDelegation, phasedWrite, readOnly, questionOnly, diagnosisOnly };
+  const singleLineAnswer = noTools && /(?:只|仅|就)(?:需|要)?(?:用|写|输出|回答|回复|返回)?(?:一|1)行|(?:答复|回复|答案|输出)(?:只需|仅限|限定为|限制在|用)(?:一|1)行|\b(?:in (?:a )?(?:single|one) line|one line only)\b/iu.test(effective);
+  return { browser, ...(noTools && { noTools }), ...(singleLineAnswer && { singleLineAnswer }), noWrite, noTerminal, noDelegation, phasedWrite, readOnly, questionOnly, diagnosisOnly };
 }
 
 /** Narrow negative limits tuple matching ToolPolicy's historical shape. */

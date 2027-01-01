@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { replacedDependencyLinks } from "./worktree-dependencies.js";
 import type { WorktreeInfo } from "./git-worktree.js";
 import { contentVersion, validSvg } from "./file-version.js";
 
@@ -142,8 +143,9 @@ export function checkDeliveryTree(info: WorktreeInfo, tree: string, outputs: str
 export function observeWorktreeDirty(info: WorktreeInfo) {
   try {
     assertWorktreeBranch(info);
-    return !!runGitRaw(info.worktreePath, ["--no-optional-locks", "status", "--porcelain", "-z",
+    const raw = runGitRaw(info.worktreePath, ["--no-optional-locks", "status", "--porcelain=v1", "-z",
       "--untracked-files=normal", ...WORKTREE_COMMIT_PATHS]);
+    return parsePorcelainV1Paths(raw).length > 0;
   } catch { return undefined; }
 }
 
@@ -250,8 +252,10 @@ function hasGitConfig(cwd: string, key: string): boolean {
 export function untrackedWorktreeFiles(worktreePath: string, repoRoot?: string): string[] {
   const files = runGitRaw(worktreePath, ["ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean);
   if (!repoRoot || worktreePath === repoRoot) return files;
+  for (const name of replacedDependencyLinks(worktreePath, repoRoot)) if (!files.includes(name)) files.push(name);
+  // Older checkouts predate worktree-specific excludes. Verify those exact links.
   const links = files.filter(file => {
-    if (!/^(?:(?:apps|packages)\/[^/]+\/)?node_modules$/u.test(file)) return false;
+    if (!/(?:^|\/)node_modules$/u.test(file)) return false;
     try {
       const target = path.join(repoRoot, file);
       return fs.readlinkSync(path.join(worktreePath, file)) === target && fs.statSync(target).isDirectory();
@@ -285,6 +289,9 @@ function assertWorktreeBranch(info: WorktreeInfo): void {
   if (fs.realpathSync(root) !== fs.realpathSync(info.worktreePath) ||
       fs.realpathSync(path.resolve(root, common)) !== fs.realpathSync(expected)) {
     throw new WorktreeCommitError("BRANCH_MISMATCH", "工作树路径或所属仓库不一致");
+  }
+  if (replacedDependencyLinks(info.worktreePath, info.repoRoot).length) {
+    throw new WorktreeCommitError("CONTENT_DRIFT", "任务依赖软链已被替换，请先核对实际文件。");
   }
   if (headRef !== `refs/heads/${info.branch}`) {
     throw new WorktreeCommitError("BRANCH_MISMATCH", "工作树当前分支与任务分支不一致");
@@ -367,11 +374,12 @@ export function inspectWorktreeCommit(
     throw new WorktreeCommitError("VERIFICATION_FAILED", mismatch);
   }
 
-  const status = ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"];
-  if (commitSha === baseRef && !runGit(worktreePath, status)) {
+  const statusArgs = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal", ...WORKTREE_COMMIT_PATHS];
+  const dirtyPaths = parsePorcelainV1Paths(runGitRaw(worktreePath, statusArgs));
+  if (commitSha === baseRef && dirtyPaths.length === 0) {
     return { commitSha, hasChanges: false, changedFiles: 0, diffStat: "" };
   }
-  if (runGit(worktreePath, [...status, ...WORKTREE_COMMIT_PATHS])) {
+  if (dirtyPaths.length > 0) {
     throw new WorktreeCommitError("VERIFICATION_FAILED", mismatch);
   }
   // A receipt counts only the verified commit, never dependency links or later drafts.
@@ -450,7 +458,7 @@ export function commitWorktreeChanges(
     return inspectWorktreeCommit(info, prepared.snapshot, prepared.operationId);
   }
 
-  if (prepared || runGit(worktreePath, ["status", "--porcelain", ...WORKTREE_COMMIT_PATHS])) {
+  if (prepared || parsePorcelainV1Paths(runGitRaw(worktreePath, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", ...WORKTREE_COMMIT_PATHS])).length > 0) {
     // Never discard a distinct index-only draft (including a partially staged file).
     if (prepared) {
       const index = runGit(worktreePath, ["write-tree"]);
@@ -493,10 +501,11 @@ export function deliverySnapshot(cwd: string, baseRef: string) {
   const env = localEnv();
   const [headSha, treeSha, baseTree] = runGit(cwd, ["rev-parse", "HEAD", "HEAD^{tree}", `${baseRef}^{tree}`], GIT_TIMEOUT_MS, env).split(/\r?\n/);
   const actualBranch = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_TIMEOUT_MS, env);
-  const pending = runGitRaw(cwd, ["--no-optional-locks", "status", "--porcelain", "-z", "-uall", ...WORKTREE_COMMIT_PATHS], { env });
+  const pending = runGitRaw(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", ...WORKTREE_COMMIT_PATHS], { env });
+  const pendingPaths = parsePorcelainV1Paths(pending);
   const changed = runGitRaw(cwd, ["diff", "--name-only", "--no-renames", "-z", baseRef, headSha, "--"], { env });
-  return { headSha, treeSha, baseTree, actualBranch, dirty: !!pending,
-    pendingFiles: parsePorcelainV1Paths(pending).length, changedFiles: changed.split("\0").filter(Boolean).length };
+  return { headSha, treeSha, baseTree, actualBranch, dirty: pendingPaths.length > 0,
+    pendingFiles: pendingPaths.length, changedFiles: changed.split("\0").filter(Boolean).length };
 }
 
 /** Validate immutable objects rather than trusting the event's changedFiles counter. */

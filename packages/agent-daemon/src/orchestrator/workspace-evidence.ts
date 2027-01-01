@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { constants, promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 export { requiresWorkspaceChangeEvidence } from "./prompt-intent.js";
@@ -13,7 +12,6 @@ const HASH_CONCURRENCY = 8;
 const SNAPSHOT_RACE_RETRIES = 2;
 const EXCLUDED = new Set([".git", "node_modules"]);
 const FALLBACK_EXCLUDED = new Set([...EXCLUDED, ".cache", ".next", ".venv", "venv", "__pycache__", "dist", "build", "target"]);
-const GIT_TREE_EXCLUDES = ["--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"] as const;
 
 export type SnapshotFailureCode = "limit_files" | "limit_bytes" | "file_changed" | "git_error" | "io_error";
 export type Snapshot =
@@ -50,182 +48,51 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function execGitWithInput(
-  cwd: string,
-  args: readonly string[],
-  input: Buffer,
-  env: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-  timeoutMs = 30_000
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? Object.assign(new Error("Aborted"), { name: "AbortError" }));
-      return;
-    }
-    const child = spawn("git", [...args], { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let settled = false;
-    const done = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      fn();
-    };
-    const onAbort = () => {
-      child.kill("SIGKILL");
-      done(() => reject(signal?.reason ?? Object.assign(new Error("Aborted"), { name: "AbortError" })));
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      done(() => reject(new SnapshotError("git_error", "Git 快照执行超时")));
-    }, timeoutMs);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.stdout.on("data", chunk => stdout.push(Buffer.from(chunk)));
-    child.stderr.on("data", chunk => stderr.push(Buffer.from(chunk)));
-    child.on("error", err => done(() => reject(err)));
-    child.on("close", code => {
-      done(() => {
-        if (code === 0) resolve(Buffer.concat(stdout).toString("utf8"));
-        else reject(new SnapshotError("git_error", Buffer.concat(stderr).toString("utf8").trim() || `git exit ${code}`));
-      });
-    });
-    child.stdin.on("error", () => { /* ignore EPIPE if git exits early */ });
-    child.stdin.end(input);
+/** Git determines membership only. Streaming the NUL-delimited inventory keeps
+ * large repositories off execFile's stdout limit. A copied index retains Git's
+ * stat-cache shortcuts (and assume-unchanged bits), which cannot attest bytes. */
+async function gitFiles(root: string, signal?: AbortSignal): Promise<string[] | undefined> {
+  const files = new Set<string>();
+  const child = spawn("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"], {
+    signal, timeout: 60_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"]
   });
-}
-
-function hasExcludedSegment(relPath: string): boolean {
-  return relPath.split(/[\\/]/u).some(seg => EXCLUDED.has(seg));
-}
-
-function parseStatusChanges(raw: string): { removed: string[]; updated: string[] } {
-  const removed: string[] = [];
-  const updated: string[] = [];
-  const seenRemoved = new Set<string>();
-  const seenUpdated = new Set<string>();
-  const tokens = raw.split("\0");
-  for (let i = 0; i < tokens.length; i++) {
-    const entry = tokens[i];
-    if (entry.length < 4) continue;
-    const xy = entry.slice(0, 2);
-    const filePath = entry.slice(3);
-    if (xy.includes("R") || xy.includes("C")) i++; // skip original path; temp index already reflects staged rename
-    if (!filePath || hasExcludedSegment(filePath)) continue;
-    if (xy === "??") {
-      if (!seenUpdated.has(filePath)) { seenUpdated.add(filePath); updated.push(filePath); }
-    } else if (xy[1] === "D") {
-      if (!seenRemoved.has(filePath)) { seenRemoved.add(filePath); removed.push(filePath); }
-    } else if (xy[1] !== " ") {
-      if (!seenUpdated.has(filePath)) { seenUpdated.add(filePath); updated.push(filePath); }
+  let tail = "", errorText = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    const entries = (tail + chunk).split("\0");
+    tail = entries.pop()!;
+    for (const name of entries) {
+      if (!name || name.split("/").some(segment => EXCLUDED.has(segment))) continue;
+      const file = path.resolve(root, name);
+      const rel = path.relative(root, file);
+      if (rel && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) files.add(file);
     }
-  }
-  return { removed, updated };
-}
-
-/**
- * Large-repo Git fallback: hash effective on-disk contents using an isolated temporary
- * GIT_INDEX_FILE without touching the user's real index, working tree, or hitting
- * Node.js file-count/byte caps. Corrupt Git indexes still fail loudly.
- */
-async function snapshotGitTreeRoot(root: string, signal?: AbortSignal): Promise<{ digest: string; fileCount: number }> {
-  signal?.throwIfAborted();
-  const { stdout: meta } = await exec(
-    "git",
-    ["-C", root, "rev-parse", "--show-toplevel", "--show-prefix", "--git-path", "index"],
-    { signal, timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true }
-  );
-  const lines = meta.replace(/\r?\n$/u, "").split(/\r?\n/u);
-  const toplevel = lines[0]?.trim();
-  const prefix = lines[1] ?? "";
-  const indexRel = lines[2]?.trim();
-  if (!toplevel || !indexRel) throw new SnapshotError("git_error", "无法读取 Git 仓库元数据");
-  const realIndex = path.resolve(root, indexRel);
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ocira-snap-"));
-  const tempIndex = path.join(tempDir, "index");
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tempIndex };
+  });
+  child.stderr.setEncoding("utf8").on("data", (part: string) => {
+    if (errorText.length < 4096) errorText += part.slice(0, 4096 - errorText.length);
+  });
+  let exit: number | null;
   try {
-    try {
-      await fs.copyFile(realIndex, tempIndex);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    // Verify index integrity & list working-tree deltas scoped to root.
-    const { stdout: statusRaw } = await exec(
-      "git",
-      ["-C", root, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", ...GIT_TREE_EXCLUDES],
-      { env, signal, timeout: 30_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true }
-    );
-    const { removed, updated } = parseStatusChanges(statusRaw);
-    if (removed.length > 0) {
-      await execGitWithInput(toplevel, ["update-index", "--force-remove", "-z", "--stdin"],
-        Buffer.from(removed.join("\0") + "\0", "utf8"), env, signal);
-    }
-    if (updated.length > 0) {
-      await execGitWithInput(toplevel, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        Buffer.from(updated.join("\0") + "\0", "utf8"), env, signal);
-    }
-    // Strip any tracked node_modules from the isolated temp index to keep parity with EXCLUDED.
-    const { stdout: trackedNodeModules } = await exec(
-      "git",
-      ["-C", toplevel, "ls-files", "-z", "--", "node_modules", "**/node_modules"],
-      { env, signal, timeout: 15_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }
-    );
-    if (trackedNodeModules) {
-      await execGitWithInput(toplevel, ["update-index", "--force-remove", "-z", "--stdin"],
-        Buffer.from(trackedNodeModules, "utf8"), env, signal);
-    }
-    let treeOid: string;
-    const writeArgs = prefix ? ["write-tree", `--prefix=${prefix}`] : ["write-tree"];
-    try {
-      const { stdout } = await exec("git", ["-C", toplevel, ...writeArgs], {
-        env, signal, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true
-      });
-      treeOid = stdout.trim();
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (!prefix) throw error;
-      const { stdout: subFiles } = await exec("git", ["-C", root, "ls-files", "-z", "--cached", "--"], {
-        env, signal, timeout: 15_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true
-      });
-      if (subFiles.length > 0) throw error;
-      treeOid = "empty";
-    }
-    const { stdout: listed } = await exec("git", ["-C", root, "ls-files", "-z", "--cached", "--"], {
-      env, signal, timeout: 15_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true
+    exit = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
     });
-    const fileCount = listed ? listed.split("\0").filter(Boolean).length : 0;
-    const digest = createHash("sha256").update(JSON.stringify(["git-tree", root, treeOid])).digest("hex");
-    return { digest, fileCount };
-  } finally {
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
-async function gitFiles(root: string, signal?: AbortSignal): Promise<{ listed?: string; overflow?: boolean }> {
-  try {
-    // Without --full-name Git limits the listing to this directory and returns paths relative to it.
-    const { stdout } = await exec("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"], {
-      signal, timeout: 20_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true
-    });
-    return { listed: stdout };
   } catch (error) {
     signal?.throwIfAborted();
-    const err = error as { code?: string | number };
-    if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return { overflow: true };
-    if (err.code === "ENOENT") return {};
-    if (err.code !== 128) throw error;
-    // Probe only on failure. A broken index in a repository must not silently change the file set.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  signal?.throwIfAborted();
+  if (exit === 0 && !tail) return [...files];
+  if (exit === 128) {
+    // A broken index must not silently switch to a different set of files.
     try {
       await exec("git", ["-C", root, "rev-parse", "--show-toplevel"], { signal, timeout: 10_000, windowsHide: true });
     } catch {
       signal?.throwIfAborted();
-      return {};
+      return;
     }
-    throw new SnapshotError("git_error", error instanceof Error ? error.message : String(error));
   }
+  throw new SnapshotError("git_error", errorText.trim() || "Git 未能完整枚举工作区文件");
 }
 
 async function lstatIfPresent(file: string) {
@@ -265,7 +132,7 @@ async function snapshotOnce(roots: string[], signal?: AbortSignal, options?: Sna
     signal?.throwIfAborted();
     const hash = createHash("sha256");
     let count = 0;
-    let bytes = 0;
+    let plainFiles = 0, plainBytes = 0;
     let usedGitTree = false;
     // 统一成 realpath：macOS 上 /var、/tmp 是符号链接，git rev-parse 返回的是真实路径，
     // 不归一化会让 path.relative(root, file) 变成 ../..，导致文件被全部过滤、指纹恒为空。
@@ -282,45 +149,24 @@ async function snapshotOnce(roots: string[], signal?: AbortSignal, options?: Sna
       signal?.throwIfAborted();
       const rootStat = await fs.stat(root);
       if (!rootStat.isDirectory()) throw new SnapshotError("io_error", "工作区不是目录");
-      const gitResult = await gitFiles(root, signal);
-      const isGit = gitResult.listed !== undefined || gitResult.overflow === true;
-      if (gitResult.overflow) {
-        const tree = await snapshotGitTreeRoot(root, signal);
-        hash.update(JSON.stringify(["root", root, "git-tree", tree.digest]));
-        count += tree.fileCount;
-        usedGitTree = true;
-        continue;
-      }
-      let files: string[];
-      if (gitResult.listed !== undefined) {
-        files = [...new Set(gitResult.listed.split("\0").filter(Boolean).map((f) => path.resolve(root, f)))].filter((f) => {
-          const rel = path.relative(root, f);
-          return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) && !rel.split(path.sep).some((p) => EXCLUDED.has(p));
-        });
-      } else {
-        files = [];
+      const tracked = await gitFiles(root, signal);
+      const files = tracked ?? [];
+      if (!tracked) {
         const walk = async (directory: string): Promise<void> => {
           signal?.throwIfAborted();
           for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
             if (FALLBACK_EXCLUDED.has(entry.name)) continue;
             const full = path.join(directory, entry.name);
             if (entry.isDirectory()) await walk(full);
-            else files.push(full);
-            if (files.length > maxFiles) throw new SnapshotError("limit_files", "文件数量超过核验上限");
+            else {
+              if (++plainFiles > maxFiles) throw new SnapshotError("limit_files", "文件数量超过核验上限");
+              files.push(full);
+            }
           }
         };
         await walk(root);
       }
-      if (count + files.length > maxFiles) {
-        if (isGit) {
-          const tree = await snapshotGitTreeRoot(root, signal);
-          hash.update(JSON.stringify(["root", root, "git-tree", tree.digest]));
-          count += tree.fileCount;
-          usedGitTree = true;
-          continue;
-        }
-        throw new SnapshotError("limit_files", "文件数量超过核验上限");
-      }
+      if (tracked) usedGitTree ||= files.length > maxFiles;
       // Parallelize *reads*, never the order of the aggregate hash. File contents
       // are still hashed on both passes even when length and mtime are identical.
       // Eight reusable buffers, eight open handles at most, no full-file buffering.
@@ -328,7 +174,7 @@ async function snapshotOnce(roots: string[], signal?: AbortSignal, options?: Sna
       const records = new Map<string, string | undefined>();
       let cursor = 0;
       let failure: { cause: unknown } | undefined;
-      const bytesBeforeRoot = bytes;
+      let treeBytes = 0;
       async function readEntry(file: string, buffer: Buffer): Promise<string | undefined> {
         signal?.throwIfAborted();
         const relative = path.relative(root, file);
@@ -337,8 +183,10 @@ async function snapshotOnce(roots: string[], signal?: AbortSignal, options?: Sna
         if (!stat || stat.isDirectory()) return;
         if (stat.isSymbolicLink()) return JSON.stringify([relative, "link", await fs.readlink(file)]);
         if (!stat.isFile()) return JSON.stringify([relative, "other", stat.mode]);
-        bytes += stat.size;
-        if (bytes > maxBytes) throw new SnapshotError("limit_bytes", "文件体积超过核验上限");
+        if (tracked) {
+          treeBytes += stat.size;
+          usedGitTree ||= treeBytes > maxBytes;
+        } else if ((plainBytes += stat.size) > maxBytes) throw new SnapshotError("limit_bytes", "文件体积超过核验上限");
         const content = createHash("sha256");
         let handle: fs.FileHandle;
         try {
@@ -376,17 +224,7 @@ async function snapshotOnce(roots: string[], signal?: AbortSignal, options?: Sna
         }
       }));
       // Wait for all handles to close, including on cancellation or a size limit.
-      if (failure) {
-        if (isGit && failure.cause instanceof SnapshotError && failure.cause.code === "limit_bytes") {
-          bytes = bytesBeforeRoot;
-          const tree = await snapshotGitTreeRoot(root, signal);
-          hash.update(JSON.stringify(["root", root, "git-tree", tree.digest]));
-          count += tree.fileCount;
-          usedGitTree = true;
-          continue;
-        }
-        throw failure.cause;
-      }
+      if (failure) throw failure.cause;
       hash.update(JSON.stringify(["root", root]));
       for (const file of [...records.keys()].sort()) {
         const record = records.get(file);
@@ -413,8 +251,8 @@ async function snapshotOnce(roots: string[], signal?: AbortSignal, options?: Sna
  * Hash effective on-disk contents, not git status/HEAD. This distinguishes this
  * round's work from changes that were already present or committed earlier.
  * Never follows symlinks; dependency trees and git internals are excluded.
- * Automatically retries transient mid-read file races and falls back to an
- * isolated Git tree snapshot on large Git repositories.
+ * Git trees and ordinary directories use the same streamed content digest.
+ * Only unbounded directory walks need the non-Git file and byte limits.
  */
 export async function snapshotWorkspace(roots: string[], signal?: AbortSignal, options?: SnapshotOptions): Promise<Snapshot> {
   let result = await snapshotOnce(roots, signal, options);

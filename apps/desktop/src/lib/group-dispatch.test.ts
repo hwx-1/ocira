@@ -33,10 +33,11 @@ describe("群聊统一成员选择与派活逻辑", () => {
     expect(toggleAllDispatchTargets(["b", "a"], members)).toEqual([]);
   });
 
-  it("摘要区分默认路由、讨论自动派活与立即并行开工", () => {
+  it("摘要区分默认路由、讨论自动派活与立即并行开工（按执行位置区分共享分支与独立工作树）", () => {
     expect(describeDispatchTargets([], members, "task")).toContain("默认派给首位成员");
     expect(describeDispatchTargets([], members, "chat")).toContain("形成结论后自动派活");
-    expect(describeDispatchTargets(["a", "b"], members, "task")).toBe("已选 2 位：Alpha、Beta（并行派发，每人独立工作树）");
+    expect(describeDispatchTargets(["a", "b"], members, "task")).toBe("已选 2 位：Alpha、Beta（并行派发，直连当前分支）");
+    expect(describeDispatchTargets(["a", "b"], members, "task", "worktree")).toBe("已选 2 位：Alpha、Beta（并行派发，每人独立工作树）");
     expect(describeDispatchTargets(["a", "b"], members, "chat")).toBe("已选 2 位：Alpha、Beta（先讨论，结论出来后自动并行派活）");
   });
 

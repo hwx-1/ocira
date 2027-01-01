@@ -16,7 +16,7 @@ type JobReceipt = { jobId: string; pid: number; logPath: string };
 
 /**
  * 后台长命令 Job 系统：
- * - detached 启动（独立进程组），不受前台 60s 超时限制，daemon 的 WS 断开也不影响执行
+ * - detached 启动（独立进程组），不受前台超时限制，daemon 的 WS 断开也不影响执行
  * - stdout/stderr 落盘日志文件，模型通过 job.output 增量拉取
  * - pid 持久化到 SQLite；daemon 重启后探活恢复：存活则继续轮询，死亡则标记 exited
  * - Linux 工作区作业与前台使用同一沙箱；关闭引擎会终止其命名空间
@@ -49,7 +49,8 @@ export class BackgroundJobManager {
 
   constructor(
     private broadcast: Broadcaster,
-    private onActivityChange: ActivityHook = () => {}
+    private onActivityChange: ActivityHook = () => {},
+    private onSettled?: (taskId: string, jobId: string) => void
   ) {
     this.recoverOnStartup();
   }
@@ -171,7 +172,10 @@ export class BackgroundJobManager {
   }
 
   private finishJob(jobId: string, taskId: string, status: "completed" | "failed" | "killed" | "exited" | "interrupted", exitCode: number | null) {
-    try { daemonDb.updateJob(jobId, status, exitCode); }
+    try {
+      daemonDb.updateJob(jobId, status, exitCode);
+      this.onSettled?.(taskId, jobId);
+    }
     finally { this.notifyActivity(-1, { type: "job.finished", taskId, jobId, status, exitCode }); }
   }
 

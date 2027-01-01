@@ -11,7 +11,7 @@ export function GroupReplyTile({ children, body, label, title, tone, onExpand }:
   tone: string;
   onExpand: () => void;
 }) {
-  return <div className={`flex min-w-0 flex-col rounded-xl ring-1 transition-colors ${tone}`}>
+  return <div className={`flex min-w-0 flex-col rounded-xl transition-colors ${tone}`}>
     <button type="button" aria-label={label} title={title} onClick={onExpand}
       className="group/tile flex min-w-0 flex-1 flex-col gap-1 rounded-xl px-2.5 py-2 text-left">
       {children}

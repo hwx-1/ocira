@@ -58,11 +58,12 @@ export function toggleAllDispatchTargets(
   return allSelected ? [] : enabledIds;
 }
 
-/** 成员选择的一句话摘要（随「立即开工」开关切换说明） */
+/** 成员选择的一句话摘要（随「立即开工」开关与群执行位置切换说明） */
 export function describeDispatchTargets(
   selected: readonly string[],
   members: readonly GroupDispatchCandidate[],
-  mode: GroupComposerMode = "task"
+  mode: GroupComposerMode = "task",
+  isolation: "local" | "worktree" = "local"
 ): string {
   const current = pruneDispatchTargets(selected, members);
   if (current.length === 0) {
@@ -71,8 +72,9 @@ export function describeDispatchTargets(
       : "未选成员：按 @ 指定，或默认由首位成员回应；形成结论后自动派活";
   }
   const names = members.filter((member) => current.includes(member.id)).map((member) => member.name);
+  const executionHint = isolation === "worktree" ? "并行派发，每人独立工作树" : "并行派发，直连当前分支";
   return mode === "task"
-    ? `已选 ${names.length} 位：${names.join("、")}（并行派发，每人独立工作树）`
+    ? `已选 ${names.length} 位：${names.join("、")}（${executionHint}）`
     : `已选 ${names.length} 位：${names.join("、")}（先讨论，结论出来后自动并行派活）`;
 }
 

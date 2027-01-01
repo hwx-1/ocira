@@ -1,22 +1,6 @@
 import { GeminiSignatureRejectedError } from "../model-retry.js";
 
-// Platform extends Anthropic Messages with opaque tool-turn metadata. The stock SDK
-// discards unknown tool fields and rejects replay_state_delta. Keep this state
-// within one LanguageModel adapter, never in history or the shared model pool.
-interface Block {
-  type: string;
-  id?: string;
-  tool_use_id?: string;
-  thought_signature?: string;
-  replay_state?: string;
-  thinking?: string;
-  signature?: string;
-}
-
-interface Turn {
-  signatures: Map<string, string | undefined>;
-  replay: string[];
-}
+import { capture, isGeminiModel, PlatformReplay, type Block, type Turn } from "./platform-replay.js";
 
 type Usage = { output_tokens?: number };
 type StreamEvent = Block & {
@@ -57,102 +41,53 @@ function createSignatureNormalizer() {
   };
 }
 
-function capture(block: Block, turn: Turn) {
-  if (block.type === "thinking" && block.replay_state) turn.replay.push(block.replay_state);
-  if (block.type === "tool_use" && block.id) turn.signatures.set(block.id, block.thought_signature);
-}
-
-type Message = { role: string; content: Block[] | string };
-type Turns = Map<string, Turn[]>;
-
-// Parallel tools finish in arbitrary order. Only reorder a complete matching
-// set of receipts. Keep any other user content in its original position.
-function orderResults(calls: Block[], next?: Message) {
-  if (calls.length < 2 || next?.role !== "user" || !Array.isArray(next.content)) return;
-  const results = next.content.filter(block => block.type === "tool_result");
-  const byId = new Map(results.map(result => [result.tool_use_id, result]));
-  if (results.length !== calls.length || byId.size !== calls.length ||
-      new Set(calls.map(call => call.id)).size !== calls.length ||
-      !calls.every(call => call.id && byId.has(call.id))) return;
-  let index = 0;
-  next.content = next.content.map(block => block.type === "tool_result" ? byId.get(calls[index++].id)! : block);
-}
-
-function restore(init: RequestInit | undefined, turns: Turns) {
-  if (!turns.size || typeof init?.body !== "string") return { request: init, signedGemini: false };
-  const body = JSON.parse(init.body) as { model?: string; messages?: Message[] };
-  const messages = body.messages ?? [];
-  const gemini = /(?:^|[/.:_-])gemini(?:$|[/.:_-])/i.test(body.model ?? "");
-  let signedGemini = false;
-  // A provider can reuse an ID in later steps. Match from the tail because
-  // context compaction can drop the oldest turns before continuation.
-  const seen = new Map<string, number>();
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const { role, content } = messages[i];
-    if (role !== "assistant" || !Array.isArray(content)) continue;
-    let turn: Turn | undefined;
-    const calls = content.filter(block => block.type === "tool_use");
-    for (const block of calls) {
-      if (!block.id) continue;
-      const offset = (seen.get(block.id) ?? 0) + 1;
-      seen.set(block.id, offset);
-      const saved = turns.get(block.id)?.at(-offset);
-      if (!saved) continue;
-      turn ??= saved;
-      const signature = saved.signatures.get(block.id);
-      if (signature) {
-        block.thought_signature = signature;
-        if (gemini) signedGemini = true;
-      }
-    }
-    if (gemini && turn) orderResults(calls, messages[i + 1]);
-    if (!turn?.replay.length) continue;
-    const thinking = content.filter(block => block.type === "thinking");
-    const missing: Block[] = [];
-    turn.replay.forEach((token, index) => {
-      if (thinking[index]) thinking[index].replay_state = token;
-      else missing.push({ type: "thinking", thinking: "", replay_state: token });
-    });
-    content.unshift(...missing);
+// Only inspect the error envelope. A gateway may echo the whole request,
+// including text from the user or a tool that mentions this error.
+function signatureRejected(body: string): boolean {
+  const phrase = /\bCorrupted thought signature\b/iu;
+  try {
+    const envelope = JSON.parse(body);
+    const error = envelope?.error ?? envelope;
+    const message = typeof error === "string" ? error : error?.message ?? error?.detail;
+    return typeof message === "string" && phrase.test(message);
+  } catch {
+    return /^(?:HTTP\s+400[\s:.-]*)?(?:Bad Request[\s:.-]*)?Corrupted thought signature\b/iu.test(body.trim());
   }
-  return { request: { ...init, body: JSON.stringify(body) }, signedGemini };
 }
 
-/** Normalize Anthropic Messages SSE at the model boundary. Only Platform
- * connections use the private request/replay extensions. */
-export function platformWire(platformFetch?: typeof fetch): typeof fetch {
-  const turns: Turns = new Map();
-  function commit(turn: Turn) {
-    for (const id of turn.signatures.keys()) {
-      const history = turns.get(id) ?? [];
-      history.push(turn);
-      turns.set(id, history);
-    }
-  }
+/** Normalize Messages SSE for every endpoint. Only adapters which receive
+ * private extensions carry transient replay state across tool calls. */
+export function platformWire(platformFetch?: typeof fetch, model?: string): typeof fetch {
+  const replay = new PlatformReplay();
+  const extensions = !!platformFetch || isGeminiModel(model);
   return async (url, init) => {
-    const { request, signedGemini } = restore(init, turns);
+    const { request, signed } = replay.restore(init, model);
     const response = await (platformFetch ?? fetch)(url, request);
-    // Vertex via a Messages gateway can reject a valid signature intermittently.
-    // Leave retry, cancellation and progress to the per-step budget below the
-    // tool executor. Never drop a signature or change the original tool input.
-    if (signedGemini && response.status === 400) {
-      const data = await response.clone().json().catch(() => null) as { error?: { message?: string } } | null;
-      if (typeof data?.error?.message === "string" && /\bCorrupted thought signature\b/i.test(data.error.message)) {
+    if (signed.size && response.status === 400) {
+      const error = await response.clone().text().catch(() => "");
+      if (signatureRejected(error)) {
+        // A 400 cannot identify the corrupt member of a parallel history.
+        // Discard only metadata used on this request, never later turns.
+        for (const turn of signed) {
+          turn.rejected = true;
+          turn.replay.length = 0;
+          for (const id of turn.signatures.keys()) turn.signatures.set(id, undefined);
+        }
         void response.body?.cancel().catch(() => undefined);
-        throw new GeminiSignatureRejectedError();
+        throw new GeminiSignatureRejectedError(true);
       }
     }
     if (!response.ok || !response.body) return response;
     const turn: Turn = { signatures: new Map(), replay: [] };
     if (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-      if (!platformFetch) return response;
+      if (!extensions) return response;
       const message = await response.json() as { content?: Block[] };
       for (const block of message.content ?? []) {
         capture(block, turn);
         // A non-Anthropic model may omit this field. The SDK requires a string.
         if (block.type === "thinking") block.signature ??= "";
       }
-      commit(turn);
+      replay.commit(turn);
       return Response.json(message);
     }
     const decoder = new TextDecoder();
@@ -172,15 +107,17 @@ export function platformWire(platformFetch?: typeof fetch): typeof fetch {
         stopped = true;
         // Incomplete attempts have no executed calls and must not shadow a
         // previously committed signature when the transport reconnects.
-        if (platformFetch) commit(turn);
+        if (extensions) replay.commit(turn);
       }
       const normalized = normalizeSignature(event, text);
       if (normalized !== undefined) return normalized;
       // Python Messages.stream() emits convenience events in addition to the
       // original content_block_delta. Keep the originals exactly once. Unknown
       // events and provider errors still go through the SDK's validation.
+      if (event.type === "thinking.snapshot" || event.type === "text.snapshot" ||
+          event.type === "input_json.snapshot") return "";
       if (event.type === "thinking") {
-        if (platformFetch) capture(event, turn);
+        if (extensions) capture(event, turn);
         return "";
       }
       if ("snapshot" in event && ["text", "input_json", "citation"].includes(event.type)) return "";
@@ -201,7 +138,7 @@ export function platformWire(platformFetch?: typeof fetch): typeof fetch {
         if (event.usage?.output_tokens == null) event.usage = { ...event.usage, output_tokens: outputTokens };
         return "event: message_delta\ndata: " + JSON.stringify(event);
       }
-      if (!platformFetch) return text;
+      if (!extensions) return text;
       if (event.type === "content_block_start" && event.content_block) capture(event.content_block, turn);
       if (event.type === "content_block_delta" && event.delta?.type === "replay_state_delta") {
         if (event.delta.replay_state) turn.replay.push(event.delta.replay_state);

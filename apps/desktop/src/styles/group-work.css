@@ -1,10 +1,5 @@
 /* Both views share the same reading width, member column, status vocabulary and motion. */
-.gc-root .gc-header { border: 0; min-height: 64px; }
-.gc-root .gc-tabs { justify-self: center; width: min(100%, 414px); align-items: center; gap: 3px; height: 52px; }
-.gc-root .gc-tabs button { font-size: var(--fs-base); height: 34px; gap: 6px; border-radius: 10px; }
-.gc-root .gc-tabs button:hover { background: var(--bg-subtle); }
-.gc-root .gc-tabs button[aria-pressed=true] { background: var(--gc-wash); color: var(--text-primary); }
-.gc-root .gc-tabs i { display: none; }
+.gc-root .gc-header { border: 0; min-height: 56px; }
 .gw-scroll {
   flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   color: var(--text-primary); font-size: var(--fs-base); line-height: 1.55; container: work / inline-size;
@@ -130,7 +125,7 @@
   .gw-lanes article:not(:hover,:focus-within) .gw-commands button:last-child { opacity: 0; }
 }
 @container group (max-width: 1100px) {
-  .gc-root .gc-tabs { height: 42px; justify-self: start; }
+  .gc-root .gc-tabs { justify-self: start; }
 }
 @container work (max-width: 1050px) {
   .gw-content[data-layout=columns] .gw-lanes { grid-template-columns: repeat(2,minmax(0,1fr)); }
@@ -178,12 +173,10 @@
 }
 
 /* The title bar already contains the group name. Keep the second row for switching threads and views. */
-.oc-desktop .gc-root .gc-nav { border-inline: none; }
+.oc-desktop .gc-root .gc-nav { border: 0; }
 .oc-desktop .gc-root .gc-find { border: 0; box-shadow: none; }
-.oc-desktop .gc-root .gc-find:focus-within { box-shadow: inset 0 0 0 1px var(--text-tertiary); }
-.oc-desktop .gc-root .gc-mode { background: transparent; }
-.oc-desktop .gc-root .gc-mode button[aria-pressed=true] { box-shadow: none; background: var(--bg-active); }
-.oc-desktop .gc-root .gc-rail, .oc-desktop .gc-root .gc-rail section { border: none; }
+.oc-desktop .gc-root .gc-find:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 26%, transparent); }
+.oc-desktop .gc-root .gc-rail, .oc-desktop .gc-root .gc-rail section { border: none; background: transparent; }
 .gw-lanes h3 { display: flex; align-items: center; gap: 7px; }
 .gw-lanes h3 > span { margin-left: 0; }
 .gw-lanes h3 svg { color: var(--text-tertiary); }

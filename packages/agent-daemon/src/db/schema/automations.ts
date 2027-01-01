@@ -10,7 +10,7 @@ export const automationTables = `
         trigger_type TEXT NOT NULL,
         project_path TEXT,
         group_id TEXT,
-        isolation TEXT NOT NULL DEFAULT 'worktree',
+        isolation TEXT NOT NULL DEFAULT 'local',
         schedule TEXT,
         timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
         next_run_at INTEGER,
@@ -44,5 +44,21 @@ export function migrateAutomationGroup(db: Database.Database) {
   const automationCols = db.prepare("PRAGMA table_info(bot_automations)").all() as { name: string }[];
   if (!automationCols.some((c) => c.name === "group_id")) {
     db.exec("ALTER TABLE bot_automations ADD COLUMN group_id TEXT");
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    name TEXT PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+  );`);
+  // 一次性迁移：非 GitHub PR Check 的历史默认 worktree 自动化切到直连本地，保留后续显式选择。
+  const migratedLocalAutomations = db
+    .prepare("SELECT 1 FROM schema_migrations WHERE name = 'local_first_automations_v1'")
+    .get();
+  if (!migratedLocalAutomations) {
+    db.prepare(
+      `UPDATE bot_automations SET isolation = 'local', updated_at = ?
+       WHERE isolation = 'worktree'
+         AND (NOT json_valid(webhook_filter) OR json_extract(webhook_filter, '$.gitHubCheck') IS NULL)`
+    ).run(Date.now());
+    db.prepare("INSERT INTO schema_migrations (name, applied_at) VALUES ('local_first_automations_v1', ?)").run(Date.now());
   }
 }

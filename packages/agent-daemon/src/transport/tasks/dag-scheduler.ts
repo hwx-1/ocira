@@ -109,6 +109,11 @@ export class DagScheduler {
         } catch { /* A missing log cannot erase a recorded exit code. */ }
         return row;
       },
+      getCheckInvocation: (taskId, key, signal) => {
+        const active = this.tasks.state.activeTasks.get(taskId);
+        if (!active || active.controller.signal !== signal || signal?.aborted || active.checksForMemoryOnly) return;
+        return active.checks?.invocationFor(key);
+      },
       verifyWorkspaceChecks: async (taskId, signal) => {
         const active = this.tasks.state.activeTasks.get(taskId);
         if (!active || active.controller.signal !== signal || !active.checks?.size || active.checksForMemoryOnly) return;

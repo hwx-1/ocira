@@ -7,6 +7,7 @@ import { DEFAULT_GENERAL_EXPERT_ID, extractGroupPlanOptions, groupMentions, pars
 import type { BotRow, GroupRow } from "../db/sqlite.js";
 import { readOnlyGroupFiles, type GroupStepKind, type PlannedWork } from "../group-plan/state.js";
 import { validateWorkGraph } from "../group-plan/schedule.js";
+import { inputHint } from "../group-plan/instruction.js";
 import { readOnlyAssignment } from "../group-plan/step-scope.js";
 
 export function groupRoute(group: GroupRow, members: BotRow[], content: string, mode: "chat" | "task",
@@ -88,8 +89,12 @@ export function checkAssignment(bot: BotRow, kind?: GroupStepKind) {
   }
 }
 
-export function assertDeliverableOutputs(steps: readonly PlannedWork[], projectPath?: string) {
-  if (!projectPath) return;
+export function assertDeliverableOutputs(
+  steps: readonly PlannedWork[],
+  projectPath?: string,
+  isolation: "local" | "worktree" = "worktree"
+) {
+  if (!projectPath || isolation !== "worktree") return;
   const outputs = steps.flatMap(step => step.deliveryContract?.outputs ?? []);
   if (!outputs.length) return;
   const ignored = findGitIgnoredPaths(projectPath, outputs);
@@ -109,7 +114,13 @@ export function awaitsGroupConfirmation(text: string) {
 }
 
 /** Never infer assignments by substring, drop a bad row, or execute prose. */
-export function readGroupPlan(text: string, members: BotRow[], lead: BotRow, projectPath?: string): PlannedWork[] {
+export function readGroupPlan(
+  text: string,
+  members: BotRow[],
+  lead: BotRow,
+  projectPath?: string,
+  isolation: "local" | "worktree" = "worktree"
+): PlannedWork[] {
   if (awaitsGroupConfirmation(text)) return [];
   const markers = text.match(/```(?:group-)?dispatch\b/gi);
   if (!markers) return [];
@@ -138,30 +149,45 @@ export function readGroupPlan(text: string, members: BotRow[], lead: BotRow, pro
     keys.add(key);
     const instruction = [row.work, row.deliverables && "交付物：" + row.deliverables,
       row.acceptanceCriteria && "验收要求：" + row.acceptanceCriteria,
-      files?.inputs.length && "必需输入文件：" + JSON.stringify(files.inputs),
+      files?.inputs.length && inputHint(files.inputs),
       files?.outputs.length && "必交文件：" + JSON.stringify(files.outputs)].filter(Boolean).join("\n");
     return { key, ...assignment, botId: bot.id, title: row.goal, instruction,
       ...(files && { deliveryContract: files }), dependencies: [...new Set(row.dependsOn)] };
   });
   const linked = linkDependencies(steps);
-  assertDeliverableOutputs(linked, projectPath);
+  assertDeliverableOutputs(linked, projectPath, isolation);
   return linked;
 }
 
-/** Infer targets only from instructions addressed to this member. */
-export function directedFiles(text: string, bot: BotRow, recipients: BotRow[]) {
-  const lines = recipients.length < 2 ? [text] : text.split(/[\n；;。]/u).filter(line => {
-    const names = groupMentions(recipients, line);
-    return names.size === 1 && names.has(bot.name);
+/** A message may contain separate assignments to a writer and a reviewer.
+ * Project the user's own clauses before deriving intent, constraints, delivery
+ * or a worker prompt. Keep common instructions and joint mentions. A name
+ * inside a sentence is a reference, not a new assignment. */
+export function directedWork(text: string, bot: BotRow, recipients: BotRow[]) {
+  if (recipients.length < 2) return { instruction: text, operands: text };
+  const owners = new Set<string>();
+  const clauses = text.split(/(?<=[\n；;。])|(?<=[，,])(?=[ \t]*[@＠])/u).map(part => {
+    const names = groupMentions(recipients, part);
+    const name = names.size === 1 ? [...names][0] : undefined;
+    const start = part.trimStart().replace(/^[@＠][ \t]*/u, "");
+    const owner = name && /^[@＠]/u.test(part.trimStart()) && start.startsWith(name) &&
+      /[\p{L}\p{N}]/u.test(start.slice(name.length)) ? name : undefined;
+    if (owner) owners.add(owner);
+    return { part, name, owner };
   });
-  return deliveryContract(lines.join("\n"));
+  const instruction = owners.size > 1 && owners.has(bot.name)
+    ? clauses.filter(c => !c.owner || c.owner === bot.name).map(c => c.part).join("").trim() : text;
+  // An unaddressed shared clause does not grant every recipient a file target.
+  const operands = clauses.filter(c => c.name === bot.name).map(c => c.part).join("\n");
+  return { instruction, operands };
 }
 
 export function directedPlan(text: string, recipients: BotRow[]): PlannedWork[] {
   return linkDependencies(recipients.map(bot => {
-    const files = directedFiles(text, bot, recipients);
-    const assignment = files?.outputs.length ? { kind: "edit" as const } : classifyStep("", text);
-    return { botId: bot.id, key: bot.id, title: text.slice(0, 120), instruction: text, dependencies: [],
+    const { instruction, operands } = directedWork(text, bot, recipients);
+    const files = deliveryContract(operands);
+    const assignment = files?.outputs.length ? { kind: "edit" as const } : classifyStep("", instruction);
+    return { botId: bot.id, key: bot.id, title: instruction.slice(0, 120), instruction, dependencies: [],
       ...assignment, deliveryContract: files };
   }));
 }
@@ -183,7 +209,13 @@ function linkDependencies(steps: PlannedWork[]): PlannedWork[] {
 }
 
 export const NO_DISPATCH = "本轮仅讨论。可按用户本轮要求使用已提供的浏览器工具查证、展示网页。不要执行项目任务、派活或输出 dispatch，严禁在正文中使用 @成员 口头派活或假装已派发任务。";
-export function planningDirection(lead: BotRow, members: BotRow[], busy: Set<string>, execute: boolean) {
+export function planningDirection(
+  lead: BotRow,
+  members: BotRow[],
+  busy: Set<string>,
+  execute: boolean,
+  isolation: "local" | "worktree" = "local"
+) {
   const roster = members.filter(b => b.enabled && b.id !== lead.id && (!b.agent_runner || b.agent_runner === "builtin"))
     .map(b => {
       const expert = b.expert_id ? expertRegistry.getExpert(b.expert_id) : undefined;
@@ -202,7 +234,10 @@ export function planningDirection(lead: BotRow, members: BotRow[], busy: Set<str
       "每步必须指定 kind。analysis 为只读分析和文字交付，不能改文件或运行终端。edit 必须实际新增或修改项目文件。verify 运行已有验证命令，不要求修改文件。其他任务用 general。写测试文件也属于 edit。",
       "阅读规范、只读盘点、汇总清单和审阅现有实现时选 analysis。文件名作为资料来源时只放在 inputs 中。文字结论不需要 Git 提交。",
       "仅准备工具链、核对运行环境和提供启动证据时用 verify，不得为了取得提交修改项目。源码修复和独立测试不应依赖原生运行环境，只有确实需要该环境的验收才添加这条依赖。",
-      "已知文件路径时，用 inputs 和 outputs 数组声明必需读取和必须新增或修改的项目相对文件路径。只列明确文件，不写目录、通配符或示例。outputs 路径不得命中项目 .gitignore 忽略规则，否则无法进入任务分支交付。输入来自其他步骤时同时声明 dependsOn。",
+      isolation === "local"
+        ? "本群采用直连本地模式：所有成员直接在当前项目目录的同一个本地分支上协作修改，不创建独立 worktree 或任务分支。并行 edit 步骤请拆清不同的目标文件避免冲突；下游步骤可直接读取上游落盘文件，无需合入分支。"
+        : "本群采用工作树隔离模式：每位成员在独立 worktree 任务分支上执行；outputs 路径不得命中项目 .gitignore 忽略规则，否则无法进入任务分支交付。",
+      "已知文件路径时，用 inputs 提示资料的可能位置，用 outputs 声明必须新增或修改的项目相对文件路径。只列明确文件，不写目录、通配符或示例。输入来自其他步骤时同时声明 dependsOn。",
       "按需选择成员，不给自己派任务。只用成员表中的精确 botId。每个 id 唯一，dependsOn 只能引用本计划任务 id。无依赖可并行，依赖代码或接口的步骤必须等上游完成；写清文件边界和验收。最多 16 项。",
       '```dispatch\n[{"id":"a","botId":"成员ID","kind":"edit","goal":"标题","work":"具体工作和验证标准","dependsOn":[]}]\n```'
     ].join("\n") : NO_DISPATCH

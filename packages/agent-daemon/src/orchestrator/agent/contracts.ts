@@ -38,7 +38,7 @@ export interface AgentLoopInput {
   advisoryReasoningEffort?: Extract<ExplicitReasoningEffort, "low" | "medium" | "high">;
   expert: Pick<ExpertConfig, "id" | "modelPreference">;
   allowWrite: boolean;
-  readOnlyGroupAnalysis?: boolean;
+  hostCliTools?: boolean;
   tools: Record<string, CoreTool>;
   getStepTools?: () => Record<string, CoreTool>;
   expectation?: ExecutionExpectation;

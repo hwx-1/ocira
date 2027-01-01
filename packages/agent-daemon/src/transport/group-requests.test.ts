@@ -364,3 +364,200 @@ it("recovers a write interrupted between the filesystem and its receipt without 
   expect(fs.readFileSync(path.join(handle.cwd, brief), "utf8")).toBe("# Product");
   expect(git("-C", handle.cwd, "rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
 });
+
+it("keeps question and handoff requests on the same shared branch in local groups without creating worktrees", async () => {
+  settings.update({ sandbox: { mode: "full-access" }, approval: { policy: "never", allowedWritePaths: [] } });
+  const localBrief = "docs/local-brief.md";
+  const localOutput = "docs/local-dialog.svg";
+  const groupId = "local-shared-branch";
+  db.createGroup({ id: groupId, name: groupId, projectPath: project, isolation: "local" });
+  for (const id of ["product", "design"]) db.addGroupMember(groupId, id);
+  const hub = host();
+  const content = "新增 docs/local-brief.md";
+  const msg = db.appendGroupMessage({ groupId, sender: "user", botId: null, kind: "text", taskId: null, content });
+  const [parent] = await hub.dispatch.dispatchGroupWork({
+    groupId, projectPath: project, targets: [db.getBot("product")!], content, sourceMessageId: msg.id, desktopOwner: "desktop", mode: "task"
+  });
+
+  const openLocal = (id: string) => {
+    const active = hub.tasks.state.activeTasks.get(id)!;
+    active.started = true;
+    const task = db.getTask(id)!;
+    expect(task.isolation).toBe("local");
+    expect(task.worktreePath).toBeNull();
+    expect(task.branchName).toBeNull();
+    const cwd = task.workspacePath;
+    const round = db.getTaskRound(id, 1)!;
+    const access = (target?: string) => hub.tasks.approvals.fileAccess(task, active.controller.signal, target);
+    active.fileBaseline = captureFiles(cwd, round.deliveryContract, round.groupStepKind === "edit", access, !!round.groupRequestId);
+    active.preparationStarted = round.groupStepKind !== "analysis";
+    const hooks = hub.tasks.tools.hooks();
+    const tools = hooks.getAllSystemTools({ primary: cwd, extra: [] }, id, active.controller.signal);
+    return { cwd, access, active, tools, extra: hooks.getExtraTools!(id)! };
+  };
+
+  try {
+    const handle = openLocal(parent.taskId);
+    const q = await handle.extra["collab.askBot"].execute!({
+      type: "question", toBot: "design", subject: "核对字段", body: "确认交互规范"
+    }, context) as { ok: boolean; mailId: number; targetTaskId: string };
+    expect(q.ok).toBe(true);
+    const qChild = openLocal(q.targetTaskId);
+    expect(qChild.tools["fs.writeFile"]).toBeUndefined();
+    expect(await qChild.extra["collab.replyMail"].execute!({ mailId: q.mailId, body: "已确认" }, context))
+      .toMatchObject({ ok: true });
+
+    const req = await handle.extra["collab.askBot"].execute!({
+      type: "handoff", toBot: "design", subject: "生成本地设计稿", body: "请直接写入当前分支",
+      inputs: [localBrief], outputs: [localOutput]
+    }, context) as { ok: boolean; mailId: number };
+    expect(await handle.tools["fs.writeFile"].execute({ filePath: localBrief, newContent: "# Local", reason: "写入本地需求" }, context))
+      .toMatchObject({ status: "applied" });
+    expect(finish(hub, parent.taskId).status).toBe("completed");
+
+    const proposal = db.getGroupRequest(req.mailId)!;
+    expect(proposal.state).toBe("proposed");
+    expect(proposal.commitSha).toBeNull();
+
+    const childTaskId = (await resolve(hub, proposal.gateId!))!;
+    const child = openLocal(childTaskId);
+    expect(child.access(localBrief)).toBe("blocked");
+    expect(child.access(localOutput)).toBe("allowed");
+    expect(await child.tools["fs.writeAsset"].execute({ filePath: localOutput, text: svg, reason: "同分支生成素材" }, context))
+      .toMatchObject({ status: "applied" });
+    expect(finish(hub, childTaskId).status).toBe("completed");
+
+    expect(fs.readFileSync(path.join(project, localBrief), "utf8")).toBe("# Local");
+    expect(fs.readFileSync(path.join(project, localOutput), "utf8")).toBe(svg);
+    expect(db.getGroupRequest(req.mailId)).toMatchObject({ state: "finished", targetTaskId: childTaskId });
+  } finally {
+    fs.rmSync(path.join(project, localBrief), { force: true });
+    fs.rmSync(path.join(project, localOutput), { force: true });
+  }
+});
+
+it("parks a denied local handoff before setup and rechecks its exact grant and owner on each answer", async () => {
+  const { hub, parent, ask, write } = await source("denied-handoff");
+  const proposal = await ask("handoff");
+  await write();
+  finish(hub, parent.taskId);
+  const child = (await resolve(hub, db.getGroupRequest(proposal.mailId)!.gateId!))!;
+  settings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "never", allowedWritePaths: [] } });
+  const { TurnTiming } = await import("../context/turn-timing.js");
+  const denied = async (round: number) => {
+    const entry = hub.tasks.state.activeTasks.get(child)!;
+    entry.started = true;
+    const task = db.getTask(child)!;
+    const record = db.getTaskRound(child, round)!;
+    expect(record).toMatchObject({ groupRequestId: proposal.mailId, groupStepKind: "edit", desktopOwner: "desktop",
+      deliveryContract: { inputs: [brief], outputs: [output] } });
+    const result = await hub.tasks.preparation.run({ taskId: child, round, entry, trace: new TurnTiming(),
+      executionRoot: task.worktreePath ?? project, attachmentIds: [], extraRoots: [], prompt: record.prompt });
+    expect(result).toBe("waiting_input");
+    expect(entry.preparationStarted).toBeFalsy();
+    expect(entry.fileBaseline?.issue).toBe("policy_denied");
+    expect(entry.transcript?.content).toContain("已暂停");
+    hub.tasks.lifecycle.finishTask(child, "waiting_input");
+    hub.tasks.state.activeTasks.delete(child);
+    expect(db.getTask(child)?.status).toBe("waiting_input");
+    expect(db.getGroupRequest(proposal.mailId)?.state).toBe("running");
+    expect(fs.existsSync(path.join(db.getTask(child)!.worktreePath!, output))).toBe(false);
+    return (owner: string) => hub.tasks.commands.routes["task.followUp"]!({
+      method: "task.followUp", connection: {}, remote: false, stdio: true, clientOwner: () => owner,
+      params: { taskId: child, inputReply: { round, requestId: entry.input!.requestId, answers: [{ choice: 0 }] } },
+      reply: vi.fn(), reviewBotResult: vi.fn()
+    });
+  };
+  const answer = await denied(1);
+  await expect(answer("different")).rejects.toThrow(/账号/);
+  await answer("desktop");
+  const second = await denied(2);
+  settings.update({ approval: { policy: "never", allowedWritePaths: [output] } });
+  await second("desktop");
+  const handle = open(hub, child);
+  expect(handle.access(brief)).toBe("blocked");
+  expect(handle.access(output)).toBe("allowed");
+  expect(await handle.tools["fs.writeAsset"].execute({ filePath: output, text: svg, reason: "交付图稿" }, context))
+    .toMatchObject({ status: "applied" });
+  expect(finish(hub, child).status).toBe("completed");
+  expect(db.getGroupRequest(proposal.mailId)?.state).toBe("finished");
+});
+
+it("checks workspace access on a direct group edit even with no board or named outputs", async () => {
+  const groupId = "direct-edit-access";
+  const target = "src/confirm-button.css";
+  settings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "never", allowedWritePaths: [] } });
+  db.createGroup({ id: groupId, name: groupId, projectPath: project, isolation: "local" });
+  db.addGroupMember(groupId, "design");
+  const hub = host();
+  const content = "修复项目中按钮的布局问题，实际修改代码。禁止运行命令。";
+  const msg = db.appendGroupMessage({ groupId, sender: "user", botId: null, kind: "text", taskId: null, content });
+  const [{ taskId }] = await hub.dispatch.dispatchGroupWork({ groupId, projectPath: project, targets: [db.getBot("design")!],
+    content, sourceMessageId: msg.id, desktopOwner: "desktop", mode: "task" });
+  const { TurnTiming } = await import("../context/turn-timing.js");
+  for (const round of [1, 2]) {
+    const entry = hub.tasks.state.activeTasks.get(taskId)!;
+    entry.started = true;
+    const record = db.getTaskRound(taskId, round)!;
+    expect(record.turnIntent).toBe(round === 1 ? "edit" : "resume_edit");
+    expect(record.groupStepKind).toBeUndefined();
+    expect(record.deliveryContract).toBeUndefined();
+    const state = await hub.tasks.preparation.run({ taskId, round, entry, trace: new TurnTiming(),
+      executionRoot: project, attachmentIds: [], extraRoots: [], prompt: record.prompt });
+    expect(state).toBe("waiting_input");
+    expect(entry.preparationStarted).toBeFalsy();
+    expect(entry.fileBaseline?.issue).toBe("policy_denied");
+    hub.tasks.lifecycle.finishTask(taskId, "waiting_input");
+    hub.tasks.state.activeTasks.delete(taskId);
+    const answer = (owner: string) => hub.tasks.commands.routes["task.followUp"]!({
+      method: "task.followUp", connection: {}, remote: false, stdio: true, clientOwner: () => owner,
+      params: { taskId, inputReply: { round, requestId: entry.input!.requestId, answers: [{ choice: 0 }] } },
+      reply: vi.fn(), reviewBotResult: vi.fn()
+    });
+    await expect(answer("different")).rejects.toThrow(/账号/);
+    if (round === 2) settings.update({ approval: { policy: "never", allowedWritePaths: [target] } });
+    await answer("desktop");
+  }
+  const current = db.getTask(taskId)!;
+  const active = hub.tasks.state.activeTasks.get(taskId)!;
+  expect(current.round).toBe(3);
+  active.started = true;
+  const access = (name?: string) => hub.tasks.approvals.fileAccess(current, active.controller.signal, name);
+  expect(access(target)).toBe("allowed");
+  expect(access(brief)).toBe("blocked");
+  active.fileBaseline = captureFiles(project, undefined, true, access);
+  expect(active.fileBaseline?.issue).toBeUndefined();
+  active.preparationStarted = true;
+  const tools = hub.tasks.tools.hooks().getAllSystemTools({ primary: project, extra: [] }, taskId, active.controller.signal);
+  try {
+    const css = ".confirm { min-width: 80px; }";
+    expect(await tools["fs.writeFile"].execute({ filePath: target, newContent: css, reason: "修改按钮布局" }, context))
+      .toMatchObject({ status: "applied" });
+    expect(finish(hub, taskId).status).toBe("completed");
+    expect(fs.readFileSync(path.join(project, target), "utf8")).toBe(css);
+  } finally {
+    fs.rmSync(path.join(project, target), { force: true });
+  }
+});
+
+it("derives ordinary group intent and output paths from the same per-recipient instruction", async () => {
+  const groupId = "direct-assignment";
+  db.createGroup({ id: groupId, name: groupId, projectPath: project, isolation: "local" });
+  const targets = ["product", "design"].map(id => {
+    db.addGroupMember(groupId, id);
+    return db.getBot(id)!;
+  });
+  const hub = host();
+  const content = "禁止运行命令。@product 写入 docs/brief.md；@design 只读检查现有设计，不修改文件。";
+  const msg = db.appendGroupMessage({ groupId, sender: "user", botId: null, kind: "text", taskId: null, content });
+  const [writer, reader] = await hub.dispatch.dispatchGroupWork({ groupId, projectPath: project, targets,
+    content, sourceMessageId: msg.id, desktopOwner: "desktop", mode: "task" });
+  const edit = db.getTaskRound(writer.taskId, 1)!;
+  const review = db.getTaskRound(reader.taskId, 1)!;
+  expect(edit).toMatchObject({ turnIntent: "edit", deliveryContract: { outputs: ["docs/brief.md"] } });
+  expect(edit.rawPrompt).not.toContain("不修改文件");
+  expect(review.turnIntent).not.toBe("edit");
+  expect(review.deliveryContract).toBeUndefined();
+  expect(review.prompt).not.toContain("写入 docs/brief.md");
+  for (const record of [edit, review]) expect(record.rawPrompt).toContain("禁止运行命令");
+});

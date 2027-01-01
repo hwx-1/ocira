@@ -266,7 +266,8 @@ export function createGroupPlansRepository(db: Database.Database,
       const parsed = draft && readReviewRecord(draft.content, plan.reviewCount, undefined, rows);
       const review = correction && (failed.length || correction.blockedOnly && parsed?.verdict !== "BLOCKED")
         ? undefined : parsed;
-      const { event, notice } = resolveReview(review, rows.length, failed);
+      const groupRow = db.prepare("SELECT isolation FROM groups WHERE id=?").get(plan.groupId) as { isolation?: "local" | "worktree" } | undefined;
+      const { event, notice } = resolveReview(review, rows.length, failed, groupRow?.isolation ?? "local");
       let reply: GroupMessageRow | undefined;
       if (draft) {
         const accepted = "review" in event ? event.review : undefined;

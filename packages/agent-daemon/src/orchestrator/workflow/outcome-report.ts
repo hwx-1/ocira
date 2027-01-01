@@ -1,6 +1,6 @@
 import { nodeFailure } from "../dag-failure.js";
 import type { PlannedDagNode } from "@myagent/protocol-sdk";
-import { authenticationDetail, commandKey, describeTerminalIssue, latestTerminals, operationProblems } from "../operation-evidence.js";
+import { authenticationDetail, commandKey, describeTerminalIssue, latestTerminals, operationProblems, operationReceipts } from "../operation-evidence.js";
 import type { RuntimeDagNode } from "./contracts.js";
 
 /** A planner may separate reading, interpreting and summarizing the same
@@ -53,7 +53,9 @@ export function failureReport(nodes: readonly RuntimeDagNode[], origin: RuntimeD
   const skipped = nodes.filter(n => n.skipped && !n.skippedByUser);
   const writes = nodes.flatMap(n => n.toolLedger ?? []).filter(e => e.workspaceWriteApplied).length;
   const verified = done.filter(n => n.verification).length;
-  const terminals = latestTerminals(origin.toolLedger ?? []).reverse();
+  const terminals = (origin.verificationKind === "operation"
+    ? operationReceipts(origin.toolLedger ?? [], origin.requestedCommand ?? origin.environmentSetup?.command)
+    : latestTerminals(origin.toolLedger ?? [])).reverse();
   // Match the verification gate: an early PATH probe can be superseded by a real passing check.
   const lastPass = origin.isVerificationStep && origin.verificationKind !== "operation"
     ? terminals.findIndex(entry => entry.evidence === "validation-command" && entry.status === "ok")
@@ -95,7 +97,9 @@ export function requestWriteSetup(node: RuntimeDagNode) {
  * carries no credentials or permission and cannot replace a tool approval. */
 export function requestLocalSetup(node: RuntimeDagNode) {
   if (node.requestedUserInput) return;
-  const receipts = latestTerminals(node.toolLedger ?? []);
+  const receipts = node.verificationKind === "operation"
+    ? operationReceipts(node.toolLedger ?? [], node.requestedCommand ?? node.environmentSetup?.command)
+    : latestTerminals(node.toolLedger ?? []);
   if (receipts.some(entry => entry.status === "pending") || node.pendingEffects?.size) return;
   // A parallel status check finishing last cannot clear a registry 401.
   // A successful retry of that very command has already replaced the failure.
