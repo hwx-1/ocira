@@ -46,6 +46,12 @@ import {
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
+import {
+  layoutGroupMessages,
+  messageTimeLabel,
+  shouldCollapseMessage,
+  type GroupMessageLayout
+} from "../lib/group-message-layout";
 import { useScrollAnchor } from "../lib/scroll-anchor";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
