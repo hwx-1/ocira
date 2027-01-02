@@ -8,7 +8,7 @@ import { composeFinalAnswer } from "../final-answer.js";
 import { resolveTurnFollowUp } from "../turn-follow-up.js";
 import type { ExecutionStopSummary, ExecutionTelemetry } from "../agent/governor.js";
 import { checkAfterFileRetry, checkDelivery } from "./delivery.js";
-import { markdownOutputs } from "../delivery-contract.js";
+import { markdownOutputs, nonCodeDeliverableOutputs } from "../delivery-contract.js";
 import { failureReport } from "./outcome-report.js";
 import { workflowSnapshot } from "./resume.js";
 import type { RuntimeDagNode, WorkflowHost } from "./contracts.js";
@@ -58,7 +58,10 @@ function buildCheckRecoveryNode(
   const hints: string[] = [];
   const outputs = run.roundRecord?.deliveryContract?.outputs;
   const docs = markdownOutputs(outputs);
+  const nonCode = !docs && nonCodeDeliverableOutputs(outputs);
   if (docs) hints.push("本步只交付文档，必交文件为 " + JSON.stringify(outputs) +
+    "。保留已核实的内容和原有分工，不得为了通过检查修改业务源码、测试或环境配置。");
+  else if (nonCode) hints.push("本步只交付设计/原型/规范产物，必交文件为 " + JSON.stringify(outputs) +
     "。保留已核实的内容和原有分工，不得为了通过检查修改业务源码、测试或环境配置。");
   if (!problems.length) hints.push("保留已恢复的改动，在当前版本上运行本步要求的检查，确认实际退出结果。");
   if (problems.some(c => c.status === "pending")) {

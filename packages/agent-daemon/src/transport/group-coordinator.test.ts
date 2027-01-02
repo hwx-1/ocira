@@ -1692,3 +1692,37 @@ it("projects one set of recipients before splitting a turn into steering and new
   expect(round.rawPrompt).toContain("不要使用终端。@qa 核对文案并给出建议");
   expect(round.rawPrompt).not.toContain("修改登录组件");
 });
+
+it("resumes a paused multi-step plan when the user sends @member 继续 instead of cancelling and losing step scope", async () => {
+  const groupId = "directed-resume-paused";
+  const { hub, send, tasks, answer } = fixture(groupId);
+  answer.mockResolvedValueOnce([{
+    botId: "lead", botName: "总控", messageId: 20, content: block([
+      { id: "design", botId: "pm", kind: "edit", goal: "完成群聊设计", work: "写入 design/spec.md", outputs: ["design/spec.md"], dependsOn: [] },
+      { id: "arch", botId: "dev", kind: "edit", goal: "完成架构设计", work: "补充架构改造边界说明", dependsOn: [] }
+    ])
+  }]);
+  await send("开始吧", "start-plan");
+  expect(tasks()).toHaveLength(2);
+  const [designStep, archStep] = tasks();
+  const originalPlanSource = db.currentGroupPlan(groupId)!.sourceId;
+  expect(designStep).toMatchObject({ assigneeBotId: "pm", planKind: "edit", status: "claimed" });
+  expect(archStep).toMatchObject({ assigneeBotId: "dev", planKind: "edit", status: "claimed" });
+
+  // Design fails while arch succeeds -> coordinator review pauses the plan.
+  db.updateTaskStatus(designStep!.taskId!, "failed");
+  db.finishGroupBoardTask(designStep!.id, "failed", null, "MCP 服务尚未完成授权");
+  finish(archStep!.id, "架构文档已交付", "b".repeat(40));
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 21, content: "设计步骤失败，暂停计划。\nREVIEW: BLOCKED {\"action\":\"plan\"}" }]);
+  await hub.autoDispatch.coordinator.pump(groupId);
+  expect(db.currentGroupPlan(groupId)).toMatchObject({ sourceId: originalPlanSource, state: "paused", pauseReason: "execution_failed" });
+
+  // User types "@pm 继续" (natural way to retry the failed member): must resume the paused plan, NOT cancel it!
+  await send("@pm 继续", "member-resume");
+  await hub.autoDispatch.coordinator.pump(groupId);
+  expect(db.currentGroupPlan(groupId)).toMatchObject({ sourceId: originalPlanSource, state: "executing" });
+  expect(tasks()).toHaveLength(2);
+  expect(tasks()[0]).toMatchObject({ id: designStep!.id, title: "完成群聊设计", planKind: "edit", status: "claimed" });
+  expect(tasks()[0]!.taskId).not.toBe(designStep!.taskId);
+  expect(tasks()[1]).toMatchObject({ id: archStep!.id, status: "completed" });
+});

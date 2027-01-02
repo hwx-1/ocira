@@ -1,5 +1,6 @@
 import { inputHint } from "./instruction.js";
 import { readOnlyAssignment } from "./step-scope.js";
+import { nonCodeDeliverableOutputs } from "../orchestrator/delivery-contract.js";
 import { describe, expect, it } from "vitest";
 import { parseGroupCommand, type GroupReviewDirective } from "@myagent/protocol-sdk";
 import { continuation, planSnapshot, StaleGroupPlan, transition, type GroupPlan, type PlannedWork } from "./state.js";
@@ -149,6 +150,15 @@ describe("reviewed assignments", () => {
     expect(revisionWork(plan, rows.slice(1))).toEqual([]);
     expect(revisionWork(plan, rows, true).map(s => s.botId)).toEqual(["qa", "qa2"]);
     expect(readReviewRecord("仍需修复并复测\nREVIEW: BLOCKED", 1, 4, rows)?.directive).toEqual({ action: "plan" });
+
+    // Design/PRD/doc-only revision without verifyStepId produces only the edit step (no forced terminal verify).
+    const docReview = read({ action: "work", items: [{ issue: "补齐 480px 空态设计", editStepId: "e2" }] });
+    expect(docReview?.directive).toEqual({ action: "work", items: [{ issue: "补齐 480px 空态设计", editStepId: "e2" }] });
+    const docPlan = { ...blocked(), lastReview: docReview };
+    expect(revisionWork(docPlan, rows)).toEqual([
+      expect.objectContaining({ botId: "designer", kind: "edit", dependencies: [] })
+    ]);
+    expect(revisionWork(docPlan, rows, true)).toEqual([]);
   });
   it("refuses foreign, mismatched, ambiguous or cyclic references", () => {
     for (const [editStepId, verifyStepId] of [["q", "e"], ["x", "q"], ["e", "dev"], ["e", "e"]]) {
@@ -165,4 +175,21 @@ it.each([inputHint(["edit.md"]), '必需输入文件：["edit.md"]'])("does not 
   expect(readOnlyAssignment("盘点", instruction)?.kind).toBe("analysis");
   expect(readOnlyAssignment("盘点", instruction + '\n必交文件：["report.md"]')).toBeUndefined();
   expect(readOnlyAssignment("检查开发环境", "检查本机环境，不修改项目文件\n" + hint)?.kind).toBe("verify");
+});
+
+it("keeps design/PRD deliverable steps as edit even when they say 不修改业务代码, and classifies non-code deliverable outputs", () => {
+  expect(readOnlyAssignment("群聊 UI 设计复核", "复核现有布局并交付设计规范与交互原型，不修改业务代码。")).toBeUndefined();
+  expect(readOnlyAssignment("架构方案评审", "核查现状并输出架构文档与接口契约，不修改业务代码。")).toBeUndefined();
+  expect(readOnlyAssignment("只读代码盘点", "盘点现有组件并输出结论，不修改业务代码。")).toMatchObject({ kind: "analysis" });
+
+  expect(nonCodeDeliverableOutputs([
+    "design/group-chat/index.html",
+    "design/group-chat/screens/01-desktop.svg",
+    "design/group-chat/handoff.md",
+    "design/group-chat/design-tokens.json"
+  ])).toBe(true);
+  expect(nonCodeDeliverableOutputs(["docs/group-chat-simplification-prd.md"])).toBe(true);
+  expect(nonCodeDeliverableOutputs(["apps/desktop/src/App.tsx"])).toBe(false);
+  expect(nonCodeDeliverableOutputs(["design/handoff.md", "src/components/Chat.tsx"])).toBe(false);
+  expect(nonCodeDeliverableOutputs([])).toBe(false);
 });

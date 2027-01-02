@@ -18,7 +18,7 @@ const candidates = bots.map(bot => bot.id);
 const rows: ReviewedStep[] = bots.map(bot => ({ id: bot.id + "-edit", assigneeBotId: bot.id, planKind: "edit" }));
 const product = { issue: "补截图清单", editStepId: "product-edit", verifyStepId: "product-edit" };
 const tech = { issue: "运行定位回归", verifyStepId: "tech-edit" };
-const blocked = (items = [product, tech]): GroupPlan => ({
+const blocked = (items: Array<{ issue: string; editStepId?: string; verifyStepId?: string }> = [product, tech]): GroupPlan => ({
   groupId: "team", threadId: "thread", sourceId: 913, coordinatorId: "lead", request: "浮层文档",
   state: "paused", pauseReason: "blocked", version: 5, reviewCount: 1, lastMessageId: 13, guidance: [],
   lastReview: { verdict: "BLOCKED", round: 1, body: "尚待补齐", directive: { action: "work", items } }
@@ -44,6 +44,32 @@ it("never falls back to edit references when the plan has a dedicated verificati
   expect(scope.direction).toContain('"verifyStepId":[]');
   expect(scope.correction(response())?.blockedOnly).toBe(true);
   expect(revisionAssignments(blocked(), explicit, bots, candidates, false).work).toEqual([]);
+});
+
+it("never asks to add terminal capability to a designer/product step when terminal-capable group members already exist", () => {
+  const designOnly: ReviewedStep[] = [{ id: "design-edit", planKind: "edit", assigneeBotId: "product" }];
+  const withEngineers = reviewAssignments(designOnly, bots, "lead");
+  expect(withEngineers.direction).toContain('"verifyStepId":[]');
+  expect(withEngineers.direction).toContain("REVIEW: PASS");
+  expect(withEngineers.direction).toContain('["tech","other"]');
+  expect(withEngineers.direction).toContain('{"action":"plan"}');
+  expect(withEngineers.direction).toContain("禁止询问用户");
+  expect(withEngineers.direction).toContain("省略 verifyStepId");
+
+  // Edit-only design/doc revision (omitting verifyStepId) is valid without requiring terminal capability!
+  const editOnlyResponse = '补齐 480px 空态\nREVIEW: BLOCKED {"action":"work","items":[{"issue":"补齐 480px 空态","editStepId":"design-edit"}]}';
+  expect(withEngineers.unavailable(editOnlyResponse)).toBe(false);
+  expect(withEngineers.correction(editOnlyResponse)).toBeUndefined();
+  const editOnlyPlan = blocked([{ issue: "补齐 480px 空态", editStepId: "design-edit" }]);
+  const { work, notice } = revisionAssignments(editOnlyPlan, designOnly, bots, candidates, false);
+  expect(work.map(step => [step.kind, step.botId])).toEqual([["edit", "product"]]);
+  expect(notice).toBeUndefined();
+
+  // Only when NO member in the entire group has terminal capability should decide be suggested for mandatory runtime checks.
+  const noTerminalGroup = reviewAssignments(designOnly, [bots[0]!], "lead");
+  expect(noTerminalGroup.direction).toContain("当前全群成员均无终端能力");
+  expect(noTerminalGroup.direction).toContain("REVIEW: PASS");
+  expect(noTerminalGroup.direction).toContain('{"action":"decide"}');
 });
 
 it.each([false, true])("combines only verification with the original selected technical owner (verifyOnly=%s)", verifyOnly => {

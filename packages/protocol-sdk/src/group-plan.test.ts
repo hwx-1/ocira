@@ -77,7 +77,8 @@ describe("group execution intent", () => {
 describe("review protocol", () => {
   it("accepts only one terminal verdict and treats the human body as opaque text", () => {
     const directive = { action: "work", items: [{ issue: "sidebar moved", editStepId: "e", verifyStepId: "q" },
-      { issue: "missing evidence", verifyStepId: "q2" }] };
+      { issue: "missing evidence", verifyStepId: "q2" },
+      { issue: "add 480px empty state spec", editStepId: "design" }] };
     expect(parseGroupReview("The report.\r\nREVIEW: BLOCKED " + JSON.stringify(directive)))
       .toEqual({ body: "The report.", verdict: "BLOCKED", directive });
     expect(parseGroupReview("REVIEW: PASS")).toEqual({ body: "", verdict: "PASS" });

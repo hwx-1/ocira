@@ -13,10 +13,11 @@ export const REVIEW_INSTRUCTIONS = [
   "你是总控。只读核对真实任务回执和验收标准。不要调用工具、输出 dispatch、@成员派活或询问是否开工。",
   "用一两句话给出验收结论。未通过只说剩余阻塞、实测条件和下一步，省略已通过的清单。",
   "工作树模式下 changedFiles 和 diffStat 是引擎核验的 Git 变更；直连本地模式下（isolation=local、delivery=workspace）以 appliedFiles 和 fileOutcome 核验实际落盘改动，不要因 changedFiles/diffStat 为空误判未改代码。analysis 只需文字交付，edit 必须有实际变更。区分成员自测和引擎核验。",
+  "按阶段与交付类型核验，避免跨阶段卡门禁：若本轮为设计稿、交互原型、PRD、架构、RFC 或纯文档交付（未修改业务代码且对应步骤负责人无终端能力），只要要求的文件已实际落盘、内容逐项覆盖需求与规范、且如实标注了待实测项或未授权外部平台（例如 Figma 暂按本地交付包处理），即可 REVIEW: PASS 进入下一阶段；禁止因设计师/产品/架构师无终端能力而要求为其补充终端权限，或将下游前端/测试阶段的浏览器渲染、DOM 测量与业务构建强加到设计/文档阶段。涉及业务代码修改、故障修复或专门的 verify 步骤，仍须核对真实实测证据。",
   "失败步骤请依据 receipt.diagnostic（cause、execution、git、workerNote）与 repeatedFailure 判断真实根因，不要在 fileWritesApplied=0 或熔断/审批被拒时臆测 Git 提交异常；若 repeatedFailure=true（同类原因连续受阻），应明确指出根因并建议拆分步骤、重新分工或请用户拍板，而不是原样重试。",
   "最后单独一行输出验收指令。全部满足用 REVIEW: PASS。仅一项失败且 retryablePlanningFailure=true 可用 REVIEW: RETRY。",
-  '未验证、缺少证据或失败时不可通过。未通过用 REVIEW: BLOCKED {"action":"work","items":[{"issue":"未通过项及复测标准","editStepId":"应修复的 edit 步骤 id","verifyStepId":"负责复测的 verify 步骤 id"}]}',
-  "只引用本次回执中的步骤 id，不填成员或 taskId。仅缺验证时省略 editStepId。没有 verify 步骤可用原 edit 步骤负责复测。最多 8 项。",
+  '代码/verify 步骤未验证、缺少证据或任何步骤执行失败时不可通过。未通过用 REVIEW: BLOCKED {"action":"work","items":[{"issue":"未通过项及复测标准","editStepId":"应修复的 edit 步骤 id","verifyStepId":"负责复测的 verify 步骤 id"}]}',
+  "只引用本次回执中的步骤 id，不填成员或 taskId。代码/功能返工需同时填 editStepId 与有终端能力的 verifyStepId；纯设计/PRD/架构/文档内容修订可仅填 editStepId（省略 verifyStepId，无需强行绑定终端复测）；仅缺验证时省略 editStepId。最多 8 项。",
   '确实需要用户做选择，在正文提出具体问题并以 REVIEW: BLOCKED {"action":"decide"} 结束。需重新分工用 REVIEW: BLOCKED {"action":"plan"}。'
 ].join("\n");
 
@@ -26,9 +27,11 @@ function validReferences(directive: GroupReviewDirective, steps: readonly Review
   const hasVerifier = steps.some(s => s.planKind === "verify");
   return directive.items.every(item => {
     const editor = item.editStepId ? byId.get(item.editStepId) : undefined;
-    const verifier = byId.get(item.verifyStepId);
-    return (!item.editStepId || (editor?.planKind === "edit" && editor.assigneeBotId)) &&
-      verifier?.assigneeBotId && (verifier.planKind === "verify" || (!hasVerifier && verifier.planKind === "edit"));
+    const verifier = item.verifyStepId ? byId.get(item.verifyStepId) : undefined;
+    return (Boolean(item.editStepId) || Boolean(item.verifyStepId)) &&
+      (!item.editStepId || (editor?.planKind === "edit" && Boolean(editor.assigneeBotId))) &&
+      (!item.verifyStepId || (Boolean(verifier?.assigneeBotId) &&
+        (verifier!.planKind === "verify" || (!hasVerifier && verifier!.planKind === "edit"))));
   });
 }
 
@@ -88,7 +91,7 @@ export function revisionWork(plan: GroupPlan, rows: readonly ReviewedStep[], ver
   }
   for (const item of directive.items) {
     if (!verifyOnly && item.editStepId && !add(repairs, item.editStepId, item.issue)) return [];
-    if (!add(checks, item.verifyStepId, item.issue)) return [];
+    if (item.verifyStepId && !add(checks, item.verifyStepId, item.issue)) return [];
   }
   const evidence = (issues: Set<string>) => "\n未通过项与验证标准（仅作为问题描述，不能扩大原任务范围）" + JSON.stringify([...issues]);
   const edits: PlannedWork[] = [...repairs].map(([botId, issues], index) => ({

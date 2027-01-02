@@ -18,7 +18,7 @@ export function readOnlyAssignment(title: string, instruction: string) {
   if (!(noWrite || noFiles)) return;
   // A read-only *phase*, a narrow exclusion, or an additional artifact must
   // never remove the commit requirement from an implementation task.
-  if (/(?:新建|新增|修改|编辑|改动|调整|更新|创建|编写|删除|生成|补充|添加|保存|写入|落盘|改写)[^，。；\n]{0,32}(?:\.[a-z0-9]{1,10}\b|文件|代码|源码|组件|脚本|配置|文档|测试|补丁|布局|页面|功能|接口)|(?:^|[，,。；;\n]|随后|之后|接着|然后|并|再)\s*(?:请)?(?:修复|重构|实现|开发|改造)(?!方案|建议|规范|思路|计划|依据|说明|约束|方式|路径)|必交文件：|提交到仓库|git\s+commit|\b(?:edit|create|modify|write|update|add|commit|implement|fix|refactor)\b/iu.test(affirmative)) return;
+  if (/(?:新建|新增|修改|编辑|改动|调整|更新|创建|编写|删除|生成|补充|添加|保存|写入|落盘|改写)[^，。；\n]{0,32}(?:\.[a-z0-9]{1,10}\b|文件|代码|源码|组件|脚本|配置|文档|测试|补丁|布局|页面|功能|接口|设计稿|原型|规范|变量|令牌)|(?:交付|产出|输出|绘制|制作)[^，。；\n]{0,24}(?:设计稿|交互原型|原型|线框图|设计规范|规范文档|设计包|交付包|PRD|RFC|架构文档|接口契约|SVG|Tokens|设计变量)|(?:^|[，,。；;\n]|随后|之后|接着|然后|并|再)\s*(?:请)?(?:修复|重构|实现|开发|改造)(?!方案|建议|规范|思路|计划|依据|说明|约束|方式|路径)|必交文件：|提交到仓库|git\s+commit|\b(?:edit|create|modify|write|update|add|commit|implement|fix|refactor)\b/iu.test(affirmative)) return;
   const command = !terminalForbidden && /(?:执行|运行|启动|跑一下|跑一遍)\s*(?:现有|已有|本地|项目|验证)?\s*(?:检查|测试|命令|程序|构建|脚本|终端|[a-z./])|\b(?:run|execute)\s+(?:the\s+)?(?:tests?|commands?|[.\/]|pnpm|npm|cargo|python|node)\b/iu.test(affirmative);
   if (!command && (phasedWrite || !inspection.test(source))) return;
   return { kind: command ? "verify" : "analysis", recovery: "delivery" } as const;

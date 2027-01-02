@@ -17,6 +17,24 @@ export function markdownOutputs(outputs?: readonly string[]): boolean {
   return !!outputs?.length && outputs.every(file => /\.(?:mdx?|markdown)$/iu.test(file));
 }
 
+const DESIGN_OR_DOC_DIR_RE = /^(?:\.\/)?(?:design|designs|docs|prototypes|wireframes|handoff)\//iu;
+const NON_CODE_ARTIFACT_EXT_RE = /\.(?:mdx?|markdown|svg|png|jpe?g|webp|gif|pdf|docx|pptx?)$/iu;
+const CODE_SOURCE_DIR_RE = /^(?:\.\/)?(?:src|apps|packages|lib|server|client|backend|frontend|tests?|__tests__|scripts)\//iu;
+
+/** True when every declared output is a documentation or design/prototype deliverable
+ * (e.g. Markdown specs, SVGs, design tokens JSON, static prototypes under design/),
+ * never application/package source code. */
+export function nonCodeDeliverableOutputs(outputs?: readonly string[]): boolean {
+  return !!outputs?.length && outputs.every(file => {
+    const normalized = file.replace(/\\/g, "/");
+    if (CODE_SOURCE_DIR_RE.test(normalized)) return false;
+    if (NON_CODE_ARTIFACT_EXT_RE.test(normalized)) return true;
+    if (DESIGN_OR_DOC_DIR_RE.test(normalized) && /\.(?:html?|css|json|txt|csv|ya?ml|xml)$/iu.test(normalized)) return true;
+    if (/(?:^|\/)(?:design-)?tokens\.json$/iu.test(normalized)) return true;
+    return false;
+  });
+}
+
 /** Extensions that always represent workspace/code/data files rather than standalone document artifacts. */
 const WORKSPACE_NON_DOC_EXT = /(?<![\w./-])(?!tokens\.json\b)[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|jsonc|yaml|yml|toml|ini|env|csv|tsv|txt|html|htm|css|scss|less|sql|xml|sh|bash|zsh|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|vue|svelte|astro|graphql|gql|prisma|proto)\b/iu;
 

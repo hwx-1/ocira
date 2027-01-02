@@ -4,7 +4,7 @@ import type { PlanChange } from "../../db/groups/plans.js";
 import { REVIEW_INSTRUCTIONS, type ReviewCorrection } from "../../group-plan/review.js";
 import { reviewAssignments } from "./group-review-assignments.js";
 import { environmentStep } from "../../group-plan/environment.js";
-import { markdownOutputs } from "../../orchestrator/delivery-contract.js";
+import { markdownOutputs, nonCodeDeliverableOutputs } from "../../orchestrator/delivery-contract.js";
 import { isLiveStep, schedule } from "../../group-plan/schedule.js";
 import { isTerminal, StaleGroupPlan, type GroupPlan, type PlanEvent, type PlannedWork } from "../../group-plan/state.js";
 import { assertDeliverableOutputs, checkAssignment, directedWork, GroupAssignmentError } from "../../system/group-plan.js";
@@ -278,7 +278,9 @@ export class GroupPlanRunner {
         const content = ["【总控任务】" + row.title, row.instruction,
           ...(row.planKind === "edit" && markdownOutputs(row.deliveryContract?.outputs)
             ? ["本步仅交付文档。先核实仓库对纯文档变更的验收要求。源码只供查证，除非本步另有明确要求。未复现的现象须注明待验证。"]
-            : []),
+            : row.planKind === "edit" && nonCodeDeliverableOutputs(row.deliveryContract?.outputs)
+              ? ["本步仅交付设计/原型/文档产物，不修改业务代码。确保声明的交付文件实际落盘、内容完整并覆盖验收标准；若未运行浏览器自动化或外部平台未授权（如 Figma 远程），如实标注待实测/待导入即可，不得虚构链接或测试数据。"]
+              : []),
           ...(row.planKind === "analysis" ? ["只读分析步骤。仅提交文字结论，不修改文件，不代替后续成员实现或执行验证。"] : []),
           ...(row.planKind === "verify" ? [environmentStep(row.title, row.instruction)
             ? "环境准备与核验。先复用已有工具链。仅在用户授权范围内运行必要命令，保留审批，不修改项目文件，不创建提交。交付实际命令、退出结果和可复用的环境。未验证启动时明确说明。"

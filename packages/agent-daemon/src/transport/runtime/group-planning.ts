@@ -32,8 +32,12 @@ export async function requestAssignments(services: Services, scopedTurn: Turn & 
         guidance: revision.guidance?.content, steps: describe(items(revision.plan), members) }) +
       (revision.verifyOnly ? "\n本次仅可派发 verify 复测，禁止编辑。" : "")
     : state?.state === "paused" && execute
-      ? "\n当前存在已暂停的历史计划（仅供避免重复已完成工作，若你输出新的 dispatch 将自动替代该暂停计划）：" +
-        JSON.stringify(describe(items(state), members))
+      ? "\n当前存在已暂停的历史计划（仅供避免重复已完成工作并承接上次阻塞上下文；若用户已明确拍板推进下一阶段或跳过非必需检查，直接规划下一阶段任务，不要重复已完成工作或再次追问；输出新的 dispatch 将自动替代该暂停计划）：" +
+        JSON.stringify({
+          pauseReason: state.pauseReason,
+          ...(state.lastReview ? { lastReview: state.lastReview.body.slice(-1200) } : {}),
+          steps: describe(items(state), members)
+        })
       : "";
   const groupIsolation = () => db.getGroup(groupId)?.isolation ?? "local";
   const direction = () => planningDirection(lead, candidates(), services.dispatch.busyGroupBotIds(groupId), execute, groupIsolation()) + context;

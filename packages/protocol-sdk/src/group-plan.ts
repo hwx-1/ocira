@@ -29,8 +29,10 @@ export const GroupReviewDirectiveSchema = z.discriminatedUnion("action", [
     items: z.array(z.object({
       issue: z.string().trim().min(1).max(600),
       editStepId: step.optional(),
-      verifyStepId: step
-    }).strict()).min(1).max(8)
+      verifyStepId: step.optional()
+    }).strict().refine(entry => Boolean(entry.editStepId || entry.verifyStepId), {
+      message: "每项未通过记录至少需指定 editStepId 或 verifyStepId"
+    })).min(1).max(8)
   }).strict(),
   z.object({ action: z.literal("decide") }).strict(),
   z.object({ action: z.literal("plan") }).strict()

@@ -3,7 +3,7 @@ import { daemonDb as db } from "../../db/sqlite.js";
 import { decideContinuation } from "../../group-plan/continuation.js";
 import { revisionAssignments } from "./group-review-assignments.js";
 import { isLiveStep, isPendingStep } from "../../group-plan/schedule.js";
-import { isTerminal, StaleGroupPlan } from "../../group-plan/state.js";
+import { continuation, isTerminal, StaleGroupPlan } from "../../group-plan/state.js";
 import { directedPlan, GroupAssignmentError } from "../../system/group-plan.js";
 import { engineSettings } from "../../system/settings.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
@@ -195,9 +195,26 @@ export class GroupCoordinator {
             post(this.services, groupId, threadId, "已有总控计划，未重复派发。请核对任务板。");
             return;
           }
-        } else if (execute) {
-          this.runner.publish(grant, groupId, lead, directedPlan(userContent, turn.targets));
-          return;
+        } else {
+          if (state?.state === "paused" && route.command.kind === "resume") {
+            const targetIds = new Set(turn.targets.map(bot => bot.id));
+            const resumeKind = continuation(state);
+            const targetsPausedStep = items(state).some(
+              row => row.assigneeBotId && targetIds.has(row.assigneeBotId) && (row.status === "failed" || isPendingStep(row))
+            );
+            if (targetsPausedStep && (resumeKind === "resume" || resumeKind === "retry")) {
+              if (!execute || lead.id !== state.coordinatorId) {
+                post(this.services, groupId, threadId, notices.denied);
+                return;
+              }
+              this.runner.resume(state, grant);
+              return;
+            }
+          }
+          if (execute) {
+            this.runner.publish(grant, groupId, lead, directedPlan(userContent, turn.targets));
+            return;
+          }
         }
       }
 
