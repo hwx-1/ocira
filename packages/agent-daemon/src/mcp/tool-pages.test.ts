@@ -50,10 +50,10 @@ it.each([false, true])("invalidates an in-flight approval when the selected page
     expect(approve).toHaveBeenCalledOnce();
     expect((await discover(first.nextOffset)).loaded).toHaveLength(1);
     finish(true);
-    if (fixed) await expect(running).resolves.toMatchObject({ isError: true });
+    if (fixed) await expect(running).resolves.toMatchObject({ isError: true, code: "CONFIG_CHANGED" });
     else {
-      await expect(running).rejects.toThrow(/工具页/);
-      await expect(old.execute!({}, ctx)).rejects.toThrow(/工具页/);
+      await expect(running).resolves.toMatchObject({ isError: true, code: "CONFIG_CHANGED", error: expect.stringMatching(/工具页|已变更/) });
+      await expect(old.execute!({}, ctx)).resolves.toMatchObject({ isError: true, code: "CONFIG_CHANGED", error: expect.stringMatching(/工具页|已变更/) });
     }
     expect(callTool).not.toHaveBeenCalled();
     expect(approve).toHaveBeenCalledOnce();
@@ -86,7 +86,7 @@ it("pinned and discovered tools share session state and recheck live role access
     await tools().bot_mcp_connect.execute!({ serverId: "plugin_" + sourceToken(pluginId) }, ctx);
     expect((await tools()[echo.modelFunctionName].execute!({}, ctx)).content[0].text).toBe("2");
     allowed = false;
-    await expect(pinned.execute!({}, ctx)).rejects.toThrow(/停用/);
+    await expect(pinned.execute!({}, ctx)).resolves.toMatchObject({ isError: true, code: "CONFIG_CHANGED", error: expect.stringMatching(/已变更/) });
     expect(approve).toHaveBeenCalledTimes(2);
     expect(workers).toBe(2);
   } finally { session.close(); await manager.shutdown(); }

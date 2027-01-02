@@ -41,10 +41,45 @@ function ConnectorRequest({ item, clear }: { item: Review; clear: () => void }) 
   const [envDraft, setEnvDraft] = useState<Record<string, string>>({});
   const [configDraft, setConfigDraft] = useState<Record<string, string>>({});
   const [confirmed, setConfirmed] = useState(preset?.transport !== "stdio");
+  const [autoBusy, setAutoBusy] = useState(false);
   const [deviceBusy, setDeviceBusy] = useState(false);
   const [deviceSignedIn, setDeviceSignedIn] = useState(false);
+  const [manualOpen, setManualOpen] = useState(!preset?.localAutoAuth?.length && !preset?.oauthBrokerProvider);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  const runAutoDetectAndContinue = async () => {
+    if (!preset || autoBusy || busy) return;
+    if (preset.transport === "stdio" && !confirmed) {
+      setError(en ? "Please confirm running the local MCP command first." : "请先勾选确认在本机启动上述本地 MCP 命令。");
+      return;
+    }
+    setAutoBusy(true);
+    setError("");
+    try {
+      const res = await daemonRpc.request<{ resolved?: boolean; label?: string }>("mcp.auth.autoDetect", {
+        presetId: preset.id,
+        ...(preset.url ? { url: preset.url } : {}),
+        allowBrowser: true
+      });
+      if (res?.resolved) {
+        await daemonRpc.request("bot.mcp.connectorResolve", {
+          approvalId: item.approvalId,
+          approved: true,
+          ...(preset.transport === "stdio" ? { confirmed } : {})
+        });
+        clear();
+        return;
+      }
+      setManualOpen(true);
+      setError(en ? "No local credentials or browser OAuth detected; enter credentials below." : "未检测到本机/工作区 .env 凭证或浏览器 OAuth，请在下方手动补充。");
+    } catch (err) {
+      setManualOpen(true);
+      setError(err instanceof Error ? err.message : (en ? "Auto-authorization failed." : "自动授权失败，可展开下方手动配置。"));
+    } finally {
+      setAutoBusy(false);
+    }
+  };
 
   const cancel = async () => {
     if (busy) return;
@@ -164,54 +199,81 @@ function ConnectorRequest({ item, clear }: { item: Review; clear: () => void }) 
         </div>
       )}
 
-      {preset?.transport === "http" && preset.supportsBearerToken && (
-        <div className="grid gap-2">
-          {preset.oauthDeviceFlow && (
-            <div className="flex items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-2 text-xs">
-              <span>{deviceSignedIn ? (en ? "Signed in via browser device code." : "已完成浏览器设备码登录。") : (en ? "Sign in without pasting a token:" : "免填令牌快捷登录：")}</span>
-              <button
-                type="button"
-                className="oc-button oc-button--subtle oc-button--compact shrink-0"
-                disabled={busy || deviceBusy || deviceSignedIn}
-                onClick={() => void startDeviceSignIn()}
-              >
-                {deviceBusy ? <Loader2 size={12} className="animate-spin" /> : deviceSignedIn ? <Check size={12} /> : <ExternalLink size={12} />}
-                {deviceSignedIn ? (en ? "Signed in" : "已登录") : (en ? "Browser Device Sign-in" : "浏览器设备码登录")}
-              </button>
-            </div>
-          )}
-          <label className="grid gap-1 text-xs">
-            <span className="font-medium text-fg">
-              {en ? (preset.bearerHint ?? "Access Token / PAT") : (preset.bearerHintZh ?? "访问令牌（仅存 0600 凭证库）")}
-            </span>
-            <input
-              type="password"
-              autoComplete="off"
-              className="oc-field w-full px-3 py-1.5 text-[13px] text-fg"
-              value={bearerToken}
-              placeholder={en ? "Paste token (stored only in local 0600 vault)" : "粘贴安全令牌（仅存本机 0600 凭证库，绝不写入配置文件）"}
-              onChange={(e) => setBearerToken(e.target.value)}
-            />
-          </label>
+      {preset && (preset.localAutoAuth?.length || preset.oauthBrokerProvider || preset.oauthDeviceFlow) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-2.5 text-xs">
+          <span className="min-w-0 flex-1 text-fg">
+            {en ? "Auto-detect local Keychain / .env / other editors or sign in via browser:" : "免手填：自动检测本机凭证 / 工作区 .env / 其他编辑器或一键浏览器登录"}
+          </span>
+          <button
+            type="button"
+            className="oc-button oc-button--primary oc-button--compact shrink-0"
+            disabled={busy || autoBusy || deviceBusy || (preset.transport === "stdio" && !confirmed)}
+            onClick={() => void runAutoDetectAndContinue()}
+          >
+            {autoBusy ? <Loader2 size={12} className="animate-spin" /> : <KeyRound size={12} />}
+            {en ? "Auto-authorize & continue" : "一键自动授权并继续"}
+          </button>
         </div>
       )}
 
-      {preset?.transport === "stdio" && !!preset.envFields?.length && (
-        <div className="grid gap-2">
-          {preset.envFields.map((ef) => (
-            <label key={ef.key} className="grid gap-1 text-xs">
-              <span className="font-medium text-fg">{en ? ef.label : ef.labelZh} <code className="text-[10.5px]">{ef.key}</code></span>
+      {preset?.transport === "http" && preset.supportsBearerToken && (
+        <details className="settings-fold" open={manualOpen}>
+          <summary className="text-xs text-fg-muted">
+            {en ? "Manual fallback token / device sign-in" : "备选：手动令牌或设备码登录"}
+          </summary>
+          <div className="mt-2 grid gap-2">
+            {preset.oauthDeviceFlow && (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-2 text-xs">
+                <span>{deviceSignedIn ? (en ? "Signed in via browser device code." : "已完成浏览器设备码登录。") : (en ? "Sign in without pasting a token:" : "免填令牌快捷登录：")}</span>
+                <button
+                  type="button"
+                  className="oc-button oc-button--subtle oc-button--compact shrink-0"
+                  disabled={busy || deviceBusy || deviceSignedIn}
+                  onClick={() => void startDeviceSignIn()}
+                >
+                  {deviceBusy ? <Loader2 size={12} className="animate-spin" /> : deviceSignedIn ? <Check size={12} /> : <ExternalLink size={12} />}
+                  {deviceSignedIn ? (en ? "Signed in" : "已登录") : (en ? "Browser Device Sign-in" : "浏览器设备码登录")}
+                </button>
+              </div>
+            )}
+            <label className="grid gap-1 text-xs">
+              <span className="font-medium text-fg">
+                {en ? (preset.bearerHint ?? "Manual fallback token") : (preset.bearerHintZh ?? "手动备选令牌（仅存 0600 凭证库）")}
+              </span>
               <input
-                type={ef.secret === false ? "text" : "password"}
+                type="password"
                 autoComplete="off"
                 className="oc-field w-full px-3 py-1.5 text-[13px] text-fg"
-                value={envDraft[ef.key] ?? ""}
-                placeholder={ef.placeholder ?? ef.key}
-                onChange={(e) => setEnvDraft((prev) => ({ ...prev, [ef.key]: e.target.value }))}
+                value={bearerToken}
+                placeholder={en ? "Paste token (stored only in local 0600 vault)" : "粘贴安全令牌（仅存本机 0600 凭证库，绝不写入配置文件）"}
+                onChange={(e) => setBearerToken(e.target.value)}
               />
             </label>
-          ))}
-        </div>
+          </div>
+        </details>
+      )}
+
+      {preset?.transport === "stdio" && !!preset.envFields?.length && (
+        <details className="settings-fold" open={manualOpen}>
+          <summary className="text-xs text-fg-muted">
+            {en ? "Manual credentials fallback" : "备选：手动填写环境变量凭证"}
+          </summary>
+          <div className="mt-2 grid gap-2">
+            {preset.envFields.map((ef) => (
+              <label key={ef.key} className="grid gap-1 text-xs">
+                <span className="font-medium text-fg">{en ? ef.label : ef.labelZh} <code className="text-[10.5px]">{ef.key}</code></span>
+                <input
+                  type={ef.secret === false ? "text" : "password"}
+                  autoComplete="off"
+                  className="oc-field w-full px-3 py-1.5 text-[13px] text-fg"
+                  value={envDraft[ef.key] ?? ""}
+                  placeholder={ef.placeholder ?? ef.key}
+                  onChange={(e) => setEnvDraft((prev) => ({ ...prev, [ef.key]: e.target.value }))}
+                />
+              </label>
+            ))}
+          </div>
+        </details>
       )}
 
       {preset?.transport === "stdio" && (

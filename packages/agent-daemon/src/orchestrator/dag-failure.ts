@@ -40,6 +40,35 @@ export function summarizeDagError(err: unknown): string {
   if (/缺少独立的验证结果标记/.test(text)) return "已有执行记录，尚未确认是否满足全部验收条件";
   if (/写入后的验证命令/.test(text)) return "文件已更新，仍需针对最新内容重新检查";
   if (/未取得范围内的成功写入回执/.test(text)) return "未在约定路径完成写入，请核对目标文件和权限";
+  // Classify MCP and tool execution failures BEFORE generic HTTP status codes so an
+  // external MCP 401/403 (e.g. Figma OAuth DCR 403) is never misreported as a model credential error.
+  const isMcpError =
+    /\b(?:bot_mcp_(?:connect|call|resource|prompt)|request_mcp_access|mcp_[a-z0-9_]+)\b|动态 OAuth 注册|MCP (?:服务|工具|HTTP|SSE|需要授权|会话)/iu.test(text);
+  const isToolError = /AI_ToolExecutionError|Error executing tool\b/i.test(text);
+  if (isMcpError) {
+    if (/从不询问|用户拒绝|未获准|审批/.test(text) && !/动态 OAuth 注册/.test(text)) {
+      return "MCP 工具调用未获审批放行，请检查审批策略";
+    }
+    if (/\b(?:401|403)\b|unauthorized|forbidden|OAuth|需要授权|尚未完成授权/i.test(text)) {
+      return "MCP 服务尚未完成授权或被服务端拒绝，请在 MCP 设置中重新授权或切换连接方式";
+    }
+    if (/429|402|rate.?limit|quota|额度|配额/i.test(text)) {
+      return "MCP 服务配额或调用额度已用完";
+    }
+    if (/timeout|timed out|超时|ECONNREFUSED|ENOTFOUND|fetch failed|network error/i.test(text)) {
+      return "无法连接 MCP 服务或请求超时，请检查服务状态";
+    }
+    return "MCP 工具调用失败，请检查 MCP 服务状态与配置";
+  }
+  if (isToolError) {
+    if (/\b(?:401|403)\b|unauthorized|forbidden|OAuth|未授权/i.test(text)) {
+      return "工具执行未获授权或权限不足，请检查对应服务凭据与权限";
+    }
+    if (/429|rate.?limit|quota/i.test(text)) return "外部工具调用触发限流或配额不足";
+    if (/timeout|timed out|超时/i.test(text)) return "工具执行超时";
+    if (/ECONNREFUSED|ENOTFOUND|fetch failed|network error/i.test(text)) return "工具无法连接到目标服务";
+    return "工具执行发生异常，请查看本步执行记录";
+  }
   if (/\b(?:401|403)\b|unauthorized|forbidden/i.test(text)) return "请求未获授权，请检查模型凭据或权限";
   if (/429|rate.?limit|quota/i.test(text)) return "模型服务限流或配额不足";
   if (/timeout|timed out|超时/i.test(text)) return "请求超时";

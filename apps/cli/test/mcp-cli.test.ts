@@ -133,9 +133,16 @@ test("dispatchMcpCli handles list, remove, sync, search, and grants subcommands"
         return { grants: [{ id: "mg_1", serverName: "GitHub", serverKey: "bot//umcp_gh", scopeKind: "server-readonly", createdAt: 1 }] } as T;
       }
       if (method === "mcp.grants.revoke") return { revoked: true } as T;
+      if (method === "mcp.auth.autoDetect") {
+        return { resolved: true, source: "git-credential", label: "自动复用本机系统钥匙串 Git 凭证 (hwx-1)", accountLabel: "hwx-1 (Git Keychain)" } as T;
+      }
       return {} as T;
     }
   };
+
+  const loginIo = createIo();
+  assert.equal(await dispatchMcpCli(["login", "github"], rpc, loginIo.io), 0);
+  assert.match(loginIo.out.join("\n"), /Git 凭证.*hwx-1/);
 
   const listIo = createIo();
   assert.equal(await dispatchMcpCli(["list"], rpc, listIo.io), 0);

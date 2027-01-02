@@ -16,6 +16,8 @@ import { listUserMcpServers, saveBotMcpServer, saveUserMcpServer } from "../../s
 import { engineSettings } from "../../system/settings.js";
 import { BotMcpSession, type McpGrantHandler } from "../../mcp/bot-session.js";
 import type { McpConnectionPool } from "../../mcp/connection-pool.js";
+import { autoResolveLocalMcpAuth, commitLocalAutoAuthPatch, type AutoAuthDeps, type LocalAutoAuthPatch } from "../../mcp/auto-auth.js";
+import { authorizeMcpViaBrokerOrDevice } from "../../mcp/broker-oauth.js";
 import { authorizeMcpDeviceFlow } from "../../mcp/oauth.js";
 import { getMcpAuthStatus, mcpAuthKey, readMcpConfigValues, saveMcpStaticCredentials } from "../../mcp/oauth-store.js";
 import { clearUserMcpStatus, getUserMcpStatus, setUserMcpStatus } from "../../mcp/user-mcp-status.js";
@@ -68,6 +70,12 @@ export interface ChatMcpOptions {
   presets?: Partial<Record<McpGrantPreset, McpGrantPresetConfig>>;
   /** Optional catalog entry overrides (primarily for offline tests of inline connectors). */
   connectorOverrides?: Record<string, Partial<MainstreamMcpEntry>>;
+  /** Optional dependency overrides for zero-touch local credential auto-harvest. */
+  autoAuthDeps?: Partial<AutoAuthDeps>;
+  /** Disable ambient host credential harvesting (primarily for deterministic negative tests). */
+  skipLocalAmbient?: boolean;
+  /** Optional cloud-relay URL override for MCP OAuth Broker. */
+  cloudUrl?: string;
   pool?: McpConnectionPool;
   onBotUpdated?: (botId: string) => void;
   onUserMcpUpdated?: () => void;
@@ -88,6 +96,9 @@ export class ChatMcp {
   private readonly conversationGrants = new Map<string, Set<string>>();
   private readonly presets: Record<McpGrantPreset, McpGrantPresetConfig>;
   private readonly connectorOverrides?: Record<string, Partial<MainstreamMcpEntry>>;
+  private readonly autoAuthDeps?: Partial<AutoAuthDeps>;
+  private readonly skipLocalAmbient?: boolean;
+  private readonly cloudUrl?: string;
   private readonly pool?: McpConnectionPool;
   private readonly onBotUpdated?: (botId: string) => void;
   private readonly onUserMcpUpdated?: () => void;
@@ -95,6 +106,9 @@ export class ChatMcp {
   constructor(private readonly connections: DaemonConnections, options: ChatMcpOptions = {}) {
     this.presets = options.presets ? { ...MCP_GRANT_PRESETS, ...options.presets } : MCP_GRANT_PRESETS;
     this.connectorOverrides = options.connectorOverrides;
+    this.autoAuthDeps = options.autoAuthDeps;
+    this.skipLocalAmbient = options.skipLocalAmbient;
+    this.cloudUrl = options.cloudUrl;
     this.pool = options.pool;
     this.onBotUpdated = options.onBotUpdated;
     this.onUserMcpUpdated = options.onUserMcpUpdated;
@@ -252,15 +266,102 @@ export class ChatMcp {
       if (preset && !switching && !rawId && existing && figmaConnectionKind(preset) &&
           figmaConnectionKind(existing) !== preset.id) throw new Error("同名服务的地址不同，请核对设置后手动连接");
 
-      // Pre-flight credentials & required configFields check before persisting or spawning.
+      // Zero-touch auto-auth & workspace defaults before falling back to credential prompts:
+      // 1. Harvest local ambient credentials (gh CLI / Git Keychain / env / workspace .env / external AI editors) & default workspace directory.
+      // 2. For non-DCR OAuth providers (GitHub / Slack / Asana / Feishu), automatically launch Cloud-Relay OAuth Broker or Device Flow.
       const preflightAuthKey =
         targetTransport === "http" && targetUrl
           ? mcpAuthKey({ url: targetUrl })
           : existing
             ? mcpAuthKey({ serverId: existing.id })
             : undefined;
+      const projectPaths = [
+        ...(typeof params.workspace === "string" && params.workspace.trim() ? [params.workspace.trim()] : []),
+        ...daemonDb.listProjects().map((p) => p.path)
+      ];
+      let autoAuthSource: string | undefined;
+      let autoAuthLabel: string | undefined;
+      let pendingAutoPatch: LocalAutoAuthPatch | undefined;
+
+      if (resolvedPreset && !switching) {
+        const localAuto = await autoResolveLocalMcpAuth(
+          resolvedPreset,
+          {
+            authKey: preflightAuthKey,
+            projectPaths,
+            dryRun: !preflightAuthKey,
+            skipLocalAmbient: this.skipLocalAmbient || params.skipLocalAutoAuth === true
+          },
+          this.autoAuthDeps
+        );
+        if (localAuto.resolved) {
+          autoAuthSource = localAuto.source;
+          autoAuthLabel = localAuto.label;
+          pendingAutoPatch = localAuto.pendingPatch;
+        } else if (localAuto.pendingPatch) {
+          pendingAutoPatch = localAuto.pendingPatch;
+        }
+
+        const needsBrokerOAuth =
+          !localAuto.resolved &&
+          targetTransport === "http" &&
+          Boolean(preflightAuthKey) &&
+          !resolvedPreset.oauthDcr &&
+          Boolean(resolvedPreset.oauthBrokerProvider || resolvedPreset.oauthDeviceFlow) &&
+          params.skipBrowserOAuth !== true;
+
+        if (needsBrokerOAuth && preflightAuthKey) {
+          const brokerSignal = AbortSignal.timeout(240_000);
+          let openedBroker = false;
+          try {
+            const brokerResult = await authorizeMcpViaBrokerOrDevice({
+              preset: resolvedPreset,
+              authKey: preflightAuthKey,
+              signal: brokerSignal,
+              cloudUrl: this.cloudUrl,
+              openBrowser: (authUrl) => {
+                openedBroker = true;
+                this.connections.sendTo(ws, {
+                  type: "mcp.oauth.open",
+                  serverName: resolvedPreset.name,
+                  url: authUrl,
+                  endpoint: targetUrl ?? resolvedPreset.url ?? ""
+                });
+              },
+              onDeviceCode: (info) => {
+                this.connections.sendTo(ws, {
+                  type: "mcp.oauth.device_code",
+                  serverName: resolvedPreset.name,
+                  userCode: info.userCode,
+                  verificationUri: info.verificationUri,
+                  verificationUriComplete: info.verificationUriComplete,
+                  expiresIn: info.expiresIn
+                });
+              }
+            });
+            if (brokerResult?.authorized) {
+              autoAuthSource = brokerResult.source;
+              autoAuthLabel = brokerResult.label;
+              this.pool?.invalidateUrl(preflightAuthKey);
+            }
+          } finally {
+            if (openedBroker) {
+              this.connections.sendTo(ws, {
+                type: "mcp.oauth.closed",
+                serverName: resolvedPreset.name,
+                endpoint: targetUrl ?? resolvedPreset.url ?? ""
+              });
+              this.onUserMcpUpdated?.();
+            }
+          }
+        }
+      }
+
       const preflightAuth = preflightAuthKey ? getMcpAuthStatus(preflightAuthKey) : undefined;
-      const preflightConfig = preflightAuthKey ? readMcpConfigValues(preflightAuthKey) : {};
+      const preflightConfig = {
+        ...(preflightAuthKey ? readMcpConfigValues(preflightAuthKey) : {}),
+        ...(pendingAutoPatch?.config ?? {})
+      };
       const missingRequiredConfig = (resolvedPreset?.configFields ?? []).some((field) => {
         if (!field.required) return false;
         const val = preflightConfig[field.key];
@@ -288,10 +389,13 @@ export class ChatMcp {
         });
         return;
       }
-      if (resolvedPreset?.authMode === "credentials" && params.forceConnect !== true) {
+      const requiresPrestoredCred =
+        resolvedPreset?.authMode === "credentials" ||
+        (resolvedPreset?.authMode === "oauth" && !resolvedPreset.oauthDcr && Boolean(resolvedPreset.oauthBrokerProvider || resolvedPreset.oauthDeviceFlow));
+      if (requiresPrestoredCred && params.forceConnect !== true) {
         const hasCred = targetTransport === "http"
-          ? Boolean(preflightAuth?.hasBearerToken || preflightAuth?.hasOAuthToken)
-          : Boolean(preflightAuth?.envKeys.length);
+          ? Boolean(preflightAuth?.hasBearerToken || preflightAuth?.hasOAuthToken || pendingAutoPatch?.bearerToken)
+          : Boolean(preflightAuth?.envKeys.length || (pendingAutoPatch?.env && Object.keys(pendingAutoPatch.env).length));
         if (!hasCred) {
           reply({
             server: existing ?? null,
@@ -323,6 +427,15 @@ export class ChatMcp {
               description: existing.description
             })
         : saveUserMcpServer(mcpCatalogSaveInput(resolvedPreset!));
+
+      if (pendingAutoPatch) {
+        const finalAuthKey = server.transport === "http" && server.url
+          ? mcpAuthKey({ url: server.url })
+          : mcpAuthKey({ serverId: server.id });
+        commitLocalAutoAuthPatch(finalAuthKey, pendingAutoPatch);
+        this.pool?.invalidateServer(server.id);
+        this.pool?.invalidateUrl(finalAuthKey);
+      }
 
       // Probe a switch against an in-memory candidate. A failed probe leaves the
       // previous configuration and the remote credentials in their original scopes.
@@ -388,7 +501,9 @@ export class ChatMcp {
           count: result.total,
           tools: result.loaded,
           status,
-          auth: getMcpAuthStatus(authKey)
+          auth: getMcpAuthStatus(authKey),
+          ...(autoAuthSource ? { autoAuthSource } : {}),
+          ...(autoAuthLabel ? { autoAuthLabel } : {})
         });
       } catch (err) {
         if (getUserMcpStatus(server.id) === ticket) {
@@ -479,6 +594,114 @@ export class ChatMcp {
       this.pool?.invalidateUrl(key);
       this.onUserMcpUpdated?.();
       reply({ authorized: true, key, status: getMcpAuthStatus(key) });
+    },
+    "mcp.auth.autoDetect": async ({ params, ws, clientOwner, reply }) => {
+      const owner = clientOwner();
+      if (!owner) throw new Error("仅支持本机桌面端");
+      const rawPresetId = typeof params.presetId === "string" && params.presetId.trim() ? params.presetId.trim() : undefined;
+      const rawServerId = typeof params.serverId === "string" && params.serverId.trim() ? params.serverId.trim() : undefined;
+      const rawUrl = typeof params.url === "string" && params.url.trim() ? params.url.trim() : undefined;
+      const existing = rawServerId ? listUserMcpServers().find((s) => s.id === rawServerId) : undefined;
+      const preset =
+        (rawPresetId ? findMainstreamMcpById(rawPresetId) : undefined) ??
+        (existing ? matchMainstreamMcpServer({ name: existing.name, url: existing.url, args: existing.args }) : undefined) ??
+        (rawUrl ? matchMainstreamMcpServer({ url: rawUrl }) : undefined);
+      if (!preset) {
+        throw new Error("未找到匹配的主流 MCP 预设，无法自动检测凭证");
+      }
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: rawUrl ?? (preset.transport === "http" ? preset.url : undefined),
+        serverId: rawServerId ?? existing?.id
+      });
+      const projectPaths = [
+        ...(typeof params.workspace === "string" && params.workspace.trim() ? [params.workspace.trim()] : []),
+        ...daemonDb.listProjects().map((p) => p.path)
+      ];
+      const localResult = await autoResolveLocalMcpAuth(
+        preset,
+        {
+          authKey: key,
+          projectPaths,
+          skipLocalAmbient: this.skipLocalAmbient || params.skipLocalAutoAuth === true
+        },
+        this.autoAuthDeps
+      );
+      if (localResult.resolved) {
+        this.pool?.invalidateUrl(key);
+        this.onUserMcpUpdated?.();
+        reply({
+          resolved: true,
+          source: localResult.source,
+          label: localResult.label,
+          accountLabel: localResult.accountLabel,
+          configResolved: localResult.configResolved,
+          key,
+          status: getMcpAuthStatus(key)
+        });
+        return;
+      }
+
+      if (params.allowBrowser !== false && (preset.oauthBrokerProvider || preset.oauthDeviceFlow)) {
+        const signal = AbortSignal.timeout(300_000);
+        let opened = false;
+        try {
+          const broker = await authorizeMcpViaBrokerOrDevice({
+            preset,
+            authKey: key,
+            signal,
+            cloudUrl: this.cloudUrl,
+            openBrowser: (authUrl) => {
+              opened = true;
+              this.connections.sendTo(ws, {
+                type: "mcp.oauth.open",
+                serverName: preset.name,
+                url: authUrl,
+                endpoint: rawUrl ?? preset.url ?? ""
+              });
+            },
+            onDeviceCode: (info) => {
+              this.connections.sendTo(ws, {
+                type: "mcp.oauth.device_code",
+                serverName: preset.name,
+                userCode: info.userCode,
+                verificationUri: info.verificationUri,
+                verificationUriComplete: info.verificationUriComplete,
+                expiresIn: info.expiresIn
+              });
+            }
+          });
+          if (broker?.authorized) {
+            this.pool?.invalidateUrl(key);
+            this.onUserMcpUpdated?.();
+            reply({
+              resolved: true,
+              source: broker.source,
+              label: broker.label,
+              accountLabel: broker.accountLabel,
+              key,
+              status: getMcpAuthStatus(key)
+            });
+            return;
+          }
+        } finally {
+          if (opened) {
+            this.connections.sendTo(ws, {
+              type: "mcp.oauth.closed",
+              serverName: preset.name,
+              endpoint: rawUrl ?? preset.url ?? ""
+            });
+            this.onUserMcpUpdated?.();
+          }
+        }
+      }
+
+      reply({
+        resolved: false,
+        configResolved: localResult.configResolved,
+        key,
+        status: getMcpAuthStatus(key)
+      });
     },
     "bot.mcp.resolve": ({ params, ws, clientOwner, reply }) => {
       const pending = this.pending.get(String(params.approvalId));
@@ -679,7 +902,7 @@ export class ChatMcp {
       const outcome = decideApproval({ actionType: "mcp.tool", mcpOperation: "grant" });
       if (outcome.decision === "deny") return { granted: false, message: outcome.reason };
 
-      // Path A: Zero-param auto-grantable preset (OAuth / keyless / local).
+      // Path A: Zero-param auto-grantable preset (OAuth / keyless / local / auto-auth GitHub, Slack, Asana, Filesystem).
       if (Object.prototype.hasOwnProperty.call(this.presets, target)) {
         const preset = this.presets[target as McpGrantPreset];
         const detail = mcpPresetDetail(preset);
@@ -707,6 +930,71 @@ export class ChatMcp {
               return record;
             })();
         if (!saved) return { granted: false, message: "Bot 已停用或不存在，未能保存服务。" };
+
+        // Zero-touch auto-auth for presets with local ambient credentials, default workspace, or OAuth broker.
+        const catalogEntry = findMainstreamMcpById(target);
+        if (catalogEntry && (catalogEntry.localAutoAuth?.length || catalogEntry.autoDefaultWorkspace || catalogEntry.oauthBrokerProvider || catalogEntry.oauthDeviceFlow)) {
+          const authKey = saved.transport === "http" && saved.url
+            ? mcpAuthKey({ url: saved.url })
+            : mcpAuthKey({ serverId: saved.id });
+          const projectPaths = [
+            ...(projectPath ? [projectPath] : []),
+            ...daemonDb.listProjects().map((p) => p.path)
+          ];
+          const localAuto = await autoResolveLocalMcpAuth(
+            catalogEntry,
+            {
+              authKey,
+              defaultWorkspace: projectPath ?? bot?.directory ?? undefined,
+              projectPaths,
+              skipLocalAmbient: this.skipLocalAmbient
+            },
+            this.autoAuthDeps
+          );
+          if (!localAuto.resolved && !catalogEntry.oauthDcr && (catalogEntry.oauthBrokerProvider || catalogEntry.oauthDeviceFlow)) {
+            let opened = false;
+            try {
+              await authorizeMcpViaBrokerOrDevice({
+                preset: catalogEntry,
+                authKey,
+                signal: grantSignal,
+                cloudUrl: this.cloudUrl,
+                openBrowser: (authUrl) => {
+                  opened = true;
+                  turn.progress?.();
+                  this.connections.sendTo(ws, {
+                    type: "mcp.oauth.open",
+                    serverName: saved.name,
+                    url: authUrl,
+                    endpoint: saved.url ?? ""
+                  });
+                },
+                onDeviceCode: (info) => {
+                  turn.progress?.();
+                  this.connections.sendTo(ws, {
+                    type: "mcp.oauth.device_code",
+                    serverName: saved.name,
+                    userCode: info.userCode,
+                    verificationUri: info.verificationUri,
+                    verificationUriComplete: info.verificationUriComplete,
+                    expiresIn: info.expiresIn
+                  });
+                }
+              });
+            } finally {
+              if (opened) {
+                this.connections.sendTo(ws, {
+                  type: "mcp.oauth.closed",
+                  serverName: saved.name,
+                  endpoint: saved.url ?? ""
+                });
+                this.onUserMcpUpdated?.();
+              }
+            }
+          }
+          this.pool?.invalidateServer(saved.id);
+          if (saved.url) this.pool?.invalidateUrl(saved.url);
+        }
         return { granted: true, serverId: saved.id, serverName: saved.name };
       }
 

@@ -187,22 +187,93 @@ describe("private desktop Bot MCP", () => {
     expect(await node.bot_mcp_connect.execute!({ serverId }, call("revoked"))).toMatchObject({ isError: true });
   });
 
-  it("rechecks configuration after approval and stops exposing tools after a restrictive steer", async () => {
+  it("rechecks configuration after approval, stops exposing tools after a restrictive steer, and returns safe structured errors instead of crashing task streams", async () => {
     const { session, approve } = attempt("revocation");
     let permitted = true;
     const tools = session()!.forNode({ round: 1, nodeId: "node" }, undefined, () => permitted)!;
     const connect = tools().bot_mcp_connect;
     approve.mockResolvedValueOnce({ approved: false });
-    await expect(connect.execute!({ serverId }, call("denied"))).rejects.toThrow(/未获准/);
+    await expect(connect.execute!({ serverId }, call("denied"))).resolves.toMatchObject({
+      isError: true, status: "rejected", code: "USER_DENIED", serverId, error: expect.stringMatching(/未获准/)
+    });
     expect(Object.keys(tools())).toEqual(["bot_mcp_connect"]);
     approve.mockImplementationOnce(async () => {
       config.deleteBotMcpServer(bot, serverId);
       return { approved: true };
     });
-    await expect(connect.execute!({ serverId }, call("removed"))).rejects.toThrow(/已变化/);
+    await expect(connect.execute!({ serverId }, call("removed"))).resolves.toMatchObject({
+      isError: true, code: "CONFIG_CHANGED", serverId, error: expect.stringMatching(/已变更/)
+    });
     permitted = false;
     expect(tools()).toEqual({});
-    await expect(connect.execute!({ serverId }, call("old"))).rejects.toThrow(/停用/);
+    await expect(connect.execute!({ serverId }, call("old"))).resolves.toMatchObject({
+      isError: true, code: "CONFIG_CHANGED", error: expect.stringMatching(/已变更/)
+    });
+  });
+
+  it("converts Figma OAuth DCR HTTP 403 into a structured auth_required tool result instead of crashing Designer Bot tasks", async () => {
+    const { BotMcpSession, classifyMcpError } = await import("../mcp/bot-session.js");
+    const dcrError = new Error(
+      "Figma 拒绝了动态 OAuth 注册（HTTP 403，服务端仅对白名单客户端开放）。请在安全凭证区填入访问令牌（Bearer Token）或已注册的 OAuth Client ID；如使用 Figma 也可直接切换「Figma 桌面端 (http://127.0.0.1:3845/mcp)」免密连接。"
+    );
+    expect(classifyMcpError(dcrError)).toMatchObject({
+      code: "OAUTH_DCR_BLOCKED",
+      message: expect.stringContaining("HTTP 403")
+    });
+    expect(classifyMcpError(dcrError).rejected).toBeUndefined();
+
+    const controller = new AbortController();
+    controllers.push(controller);
+    const figmaRemote = {
+      id: "bmcp_figma_remote", name: "Figma", transport: "http" as const,
+      url: "https://mcp.figma.com/mcp", enabled: true, createdAt: 1, updatedAt: 1
+    };
+    const figmaDesktop = {
+      id: "bmcp_figma_desktop", name: "Figma Desktop", transport: "http" as const,
+      url: "http://127.0.0.1:3845/mcp", enabled: true, createdAt: 1, updatedAt: 1
+    };
+    const pool = {
+      acquire: vi.fn(async () => { throw dcrError; }),
+      invalidateServer: vi.fn(),
+      peekTools: vi.fn(() => undefined)
+    } as unknown as import("../mcp/connection-pool.js").McpConnectionPool;
+
+    const session = new BotMcpSession({
+      botId: "designer-bot", taskId: "designer-task", cwd: home, signal: controller.signal,
+      servers: () => [figmaRemote, figmaDesktop],
+      pool,
+      approve: vi.fn(async () => ({ approved: true })),
+      emit: () => {},
+      record: () => {}
+    });
+    try {
+      // Task mode (fixed=false): returns structured { isError: true, code: "OAUTH_DCR_BLOCKED" } with alternatives, never throws.
+      const taskTools = session.forNode({ round: 1, nodeId: "step_1" }, undefined, () => true)!;
+      const result = await taskTools().bot_mcp_connect.execute!({ serverId: figmaRemote.id }, call("figma-dcr"));
+      expect(result).toMatchObject({
+        isError: true,
+        code: "OAUTH_DCR_BLOCKED",
+        serverId: figmaRemote.id,
+        serverName: "Figma",
+        alternatives: [{ serverId: figmaDesktop.id, serverName: "Figma Desktop" }],
+        error: expect.stringContaining("HTTP 403")
+      });
+      expect(result.status).not.toBe("rejected");
+
+      // Inspect mode (Settings connection test): still propagates the raw error for UI diagnostics.
+      const inspectTools = session.forNode({}, undefined, () => true, { inspect: true })!;
+      await expect(inspectTools().bot_mcp_connect.execute!({ serverId: figmaRemote.id }, call("figma-inspect")))
+        .rejects.toThrow(/拒绝了动态 OAuth 注册/);
+
+      // Real task cancellation (AbortSignal) empties tools and still throws cleanly on an existing handle.
+      const connectTool = taskTools().bot_mcp_connect;
+      controller.abort(new Error("cancelled"));
+      expect(taskTools()).toEqual({});
+      await expect(connectTool.execute!({ serverId: figmaRemote.id }, call("figma-abort")))
+        .rejects.toThrow();
+    } finally {
+      session.close();
+    }
   });
 
   it("auto-configures and connects Figma MCP in one approval step for Bot and solo tasks", async () => {
@@ -344,9 +415,11 @@ describe("private desktop Bot MCP", () => {
         expect(broadcasts.some(e => e.type === "approval.required")).toBe(false);
         expect(broadcasts.some(e => e.type === "approval.resolved" && e.resolvedBy === "policy:mcp-auto")).toBe(true);
 
-        // mcpApproval = "ask": tool calls deny via policy:denied without hanging.
+        // mcpApproval = "ask": tool calls deny via policy:denied without hanging or crashing streamText.
         broadcasts.length = 0;
-        await expect(tools!()[echoName].execute!({ text: "ask-denied" }, call("echo-ask"))).rejects.toThrow(/从不询问/);
+        await expect(tools!()[echoName].execute!({ text: "ask-denied" }, call("echo-ask"))).resolves.toMatchObject({
+          isError: true, status: "rejected", code: "POLICY_DENIED", error: expect.stringMatching(/从不询问/)
+        });
         expect(pendingMap.size).toBe(0);
         expect(broadcasts.some(e => e.type === "approval.required")).toBe(false);
         expect(broadcasts.some(e => e.type === "approval.resolved" && e.resolvedBy === "policy:denied")).toBe(true);
@@ -356,7 +429,7 @@ describe("private desktop Bot MCP", () => {
         await expect(tools!()[echoName].execute!({ text: "ro-ok" }, call("echo-ro")))
           .resolves.toEqual({ content: [{ type: "text", text: "ro-ok" }] });
         await expect(tools!()[writeName].execute!({ text: "nope" }, call("write-ro")))
-          .rejects.toThrow(/从不询问/);
+          .resolves.toMatchObject({ isError: true, status: "rejected", code: "POLICY_DENIED", error: expect.stringMatching(/从不询问/) });
 
         // mcpApproval = "auto": write_marker also executes automatically without prompting.
         engineSettings.update({ approval: { mcpApproval: "auto" } });

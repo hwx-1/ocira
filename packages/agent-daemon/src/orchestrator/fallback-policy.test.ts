@@ -148,6 +148,97 @@ describe("governed execution fallback policy", () => {
     expect(String(requests[1].messages?.at(-1)?.content)).toContain("自动降级策略");
   });
 
+  it("falls back to local deliverables when Figma bot_mcp_connect returns OAUTH_DCR_BLOCKED without crashing or misclassifying as user_denied", async () => {
+    const dcrResult = {
+      isError: true,
+      code: "OAUTH_DCR_BLOCKED",
+      serverId: "bmcp_5e597117",
+      serverName: "Figma",
+      error: "MCP 服务尚未完成授权（HTTP 403，远程服务拒绝动态 OAuth 注册）（可在 MCP 设置填入访问令牌/已注册 Client ID，或切换本机 Figma 桌面端 MCP）。停止重试，向用户说明或按自动降级指引处理。"
+    };
+    const failure = classifyExternalToolFailure("bot_mcp_connect", dcrResult, "完成群聊简约化 UI 与交互设计");
+    expect(failure).toMatchObject({
+      toolName: "bot_mcp_connect",
+      kind: "auth_required",
+      appHint: "Figma"
+    });
+
+    const plan = resolveExecutionFallback(failure!, {
+      canUseComputer: false,
+      canCreateDocument: false,
+      canWriteWorkspace: true,
+      canAskUser: true
+    });
+    expect(plan).toMatchObject({
+      strategy: "local_deliverable",
+      promoteGroup: "edit",
+      appHint: "Figma"
+    });
+    expect(plan?.modelGuidance).toContain("fs_writeFile");
+    expect(plan?.modelGuidance).toContain("不要中断整个任务");
+
+    // End-to-end runAgent check: Designer Bot recovers immediately and completes local deliverables.
+    const dummy = tool({ parameters: z.object({}), execute: async () => "ok" });
+    const policy = ToolPolicy.forRequest("完成群聊简约化 UI 与交互设计");
+    const session = createToolSession({
+      policy,
+      catalog: {
+        fs_readFile: dummy,
+        fs_writeFile: dummy,
+        user_ask: dummy
+      },
+      sandboxWritable: () => true,
+      writeScope: "workspace"
+    });
+    const requests: StreamWithFallbackParams[] = [];
+    const segments: ModelStreamPart[][] = [
+      [
+        { type: "tool-call", toolCallId: "m1", toolName: "bot_mcp_connect", args: { serverId: "bmcp_5e597117" } },
+        { type: "tool-result", toolCallId: "m1", toolName: "bot_mcp_connect", result: dcrResult },
+        { type: "step-finish" },
+        { type: "finish", finishReason: "tool-calls" }
+      ],
+      [
+        { type: "text-delta", textDelta: "Figma 远程 MCP 尚未授权，已直接完成本地 SVG 与 Tokens 交付。DESIGN_STATUS: READY" },
+        { type: "finish", finishReason: "stop" }
+      ]
+    ];
+    const models: AgentModels = {
+      streamWithFallback(params) {
+        const parts = segments[requests.length];
+        requests.push({ ...params, messages: params.messages?.slice() });
+        params.onRoute?.({ endpointId: "ep", logicalModelId: "m", toolEventsObservable: true });
+        return {
+          fullStream: (async function* () { yield* parts; })(),
+          textStream: (async function* () {})(),
+          usage: Promise.resolve(undefined)
+        };
+      }
+    };
+    const governed = vi.fn();
+    const res = await runAgent(models, {
+      request: { system: "sys", traceId: "t-design", expertId: "expert-ux-designer" },
+      messages: [{ role: "user", content: "完成群聊简约化 UI 与交互设计" }],
+      tools: session.getStepTools,
+      allowWrite: session.cliWritable,
+      limits: nodeLimits(12),
+      fallback: {
+        userRequest: "完成群聊简约化 UI 与交互设计",
+        capabilities: () => ({
+          canUseComputer: false,
+          canCreateDocument: false,
+          canWriteWorkspace: session.canWriteWorkspace,
+          canAskUser: session.available("user_ask")
+        }),
+        promoteGroup: (group) => session.promoteGroup(group)
+      },
+      observer: { governed }
+    });
+    expect(res.finalText).toContain("DESIGN_STATUS: READY");
+    expect(governed).toHaveBeenCalledOnce();
+    expect(governed.mock.calls[0][0]).toMatchObject({ action: "fallback", plan: { strategy: "local_deliverable", appHint: "Figma" } });
+  });
+
   it("does not treat a per-host browser_fetch CAPTCHA, 403, or timeout as a global tool outage", () => {
     expect(classifyExternalToolFailure(
       "browser_fetch",

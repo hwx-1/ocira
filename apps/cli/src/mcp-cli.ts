@@ -69,6 +69,9 @@ export function formatMcpHelp(): string {
     "  search <query> [--limit <n>] [--json]",
     "      搜索官方 MCP Registry (registry.modelcontextprotocol.io)",
     "",
+    "  login <preset-or-server> [--no-browser] [--json]",
+    "      全自动授权 MCP（复用本机钥匙串/gh CLI/.env/其他编辑器凭证，或一键唤起浏览器 OAuth）",
+    "",
     "  grants [--revoke <id> | --clear] [--json]",
     "      查看或撤销 SQLite 持久化的 MCP 工具授权规则",
     "",
@@ -516,6 +519,33 @@ async function handleGrants(rpc: McpCliRpc, argv: string[], io: McpCliIo): Promi
   return 0;
 }
 
+async function handleLogin(rpc: McpCliRpc, argv: string[], io: McpCliIo): Promise<number> {
+  const json = hasFlag(argv, "--json");
+  const allowBrowser = !hasFlag(argv, "--no-browser");
+  const target = argv.find((a) => !a.startsWith("-"));
+  if (!target) throw new Error("请指定要自动授权的 MCP 预设名或服务 ID（如 github、slack、feishu）");
+  const res = await rpc.call<{
+    resolved: boolean;
+    source?: string;
+    label?: string;
+    accountLabel?: string;
+    key?: string;
+  }>("mcp.auth.autoDetect", {
+    presetId: target,
+    allowBrowser
+  });
+  if (json) {
+    io.stdout(JSON.stringify(res, null, 2));
+    return res.resolved ? 0 : 1;
+  }
+  if (res.resolved) {
+    io.stdout(`已完成 ${target} 自动授权: ${res.label ?? res.source ?? "ok"}${res.accountLabel ? ` [${res.accountLabel}]` : ""}`);
+    return 0;
+  }
+  io.stderr(`未能自动检测到 ${target} 的可用凭证或云端 OAuth，请检查本机登录态或云端配置。`);
+  return 1;
+}
+
 export async function dispatchMcpCli(
   argv: string[],
   rpc: McpCliRpc,
@@ -542,6 +572,9 @@ export async function dispatchMcpCli(
       return handleSync(rpc, rest, io);
     case "search":
       return handleSearch(rpc, rest, io);
+    case "login":
+    case "auth":
+      return handleLogin(rpc, rest, io);
     case "grants":
       return handleGrants(rpc, rest, io);
     default:

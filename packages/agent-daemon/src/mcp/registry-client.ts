@@ -437,3 +437,92 @@ export function importExternalEditorMcpServer(input: {
 
   return { server, auth: getMcpAuthStatus(authKey), migratedSecrets };
 }
+
+/**
+ * Inspect discovered external AI editor configs (Codex, Claude, Cursor, Windsurf,
+ * Antigravity, VS Code, Trae) and extract non-placeholder credentials for a specific
+ * mainstream preset without exposing raw values over RPC.
+ */
+export async function readExternalEditorCredentialsForPreset(options: {
+  presetId: string;
+  home: string;
+  myagentHome: string;
+  projectPaths?: readonly string[];
+}): Promise<{
+  editorLabel: string;
+  bearerToken?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  args?: string[];
+} | null> {
+  const discovered = await discoverExternalEditorMcpServers({
+    home: options.home,
+    myagentHome: options.myagentHome,
+    projectPaths: options.projectPaths ? [...options.projectPaths] : undefined,
+    configuredServers: []
+  });
+  for (const item of discovered) {
+    const matched = item.matchedPresetId
+      ? { id: item.matchedPresetId }
+      : matchMainstreamMcpServer({
+          name: item.name,
+          url: item.url,
+          args: item.args
+        });
+    if (matched?.id !== options.presetId) continue;
+    try {
+      const filePath = path.resolve(item.configPath);
+      if (!fs.existsSync(filePath)) continue;
+      const rawText = fs.readFileSync(filePath, "utf8");
+      const sections = filePath.toLowerCase().endsWith(".toml")
+        ? parseCodexMcpTomlSections(rawText)
+        : mcpSection(JSON.parse(rawText), item.projectSelection);
+      const raw = sections.get(item.name.trim());
+      if (!raw) continue;
+
+      const env: Record<string, string> = {};
+      const rawEnv = isRecord(raw.env) ? raw.env : isRecord(raw.environment) ? raw.environment : undefined;
+      if (rawEnv) {
+        for (const [k, v] of Object.entries(rawEnv)) {
+          const val = String(v ?? "").trim();
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !isPlaceholder(val)) env[k] = val;
+        }
+      }
+      let bearerToken: string | undefined;
+      const headers: Record<string, string> = {};
+      const rawHeaders = isRecord(raw.headers) ? raw.headers : isRecord(raw.http_headers) ? raw.http_headers : undefined;
+      if (rawHeaders) {
+        for (const [k, v] of Object.entries(rawHeaders)) {
+          const key = k.trim();
+          const val = String(v ?? "").trim();
+          if (!key) continue;
+          if (key.toLowerCase() === "authorization") {
+            const m = /^Bearer\s+(.+)$/i.exec(val);
+            if (m && !isPlaceholder(m[1])) bearerToken = m[1].trim();
+            continue;
+          }
+          if (isValidSafeHttpHeaderName(key) && !isPlaceholder(val)) headers[key] = val;
+        }
+      }
+      const rawBearerEnv = typeof raw.bearer_token_env_var === "string" ? raw.bearer_token_env_var.trim()
+        : typeof raw.bearerTokenEnvVar === "string" ? raw.bearerTokenEnvVar.trim() : undefined;
+      if (!bearerToken && rawBearerEnv && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawBearerEnv)) {
+        const fromEnv = process.env[rawBearerEnv]?.trim();
+        if (fromEnv && !isPlaceholder(fromEnv)) bearerToken = fromEnv;
+      }
+      const args = Array.isArray(raw.args) ? raw.args.map(String) : undefined;
+      if (bearerToken || Object.keys(headers).length || Object.keys(env).length || (args && args.length)) {
+        return {
+          editorLabel: item.agentLabel,
+          ...(bearerToken ? { bearerToken } : {}),
+          ...(Object.keys(headers).length ? { headers } : {}),
+          ...(Object.keys(env).length ? { env } : {}),
+          ...(args?.length ? { args } : {})
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}

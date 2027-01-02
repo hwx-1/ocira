@@ -55,6 +55,13 @@ function createHarness() {
       command: process.execPath,
       args: [fixture]
     },
+    github: {
+      ...MCP_GRANT_PRESETS.github,
+      transport: "stdio" as const,
+      url: undefined,
+      command: process.execPath,
+      args: [fixture]
+    },
     notion: {
       ...MCP_GRANT_PRESETS.notion,
       transport: "stdio" as const,
@@ -66,8 +73,9 @@ function createHarness() {
   const updatedBots: string[] = [];
   const chatMcp = new ChatMcp(connections as never, {
     presets,
+    skipLocalAmbient: true,
     connectorOverrides: {
-      github: {
+      feishu: {
         transport: "stdio",
         url: undefined,
         command: process.execPath,
@@ -572,11 +580,11 @@ describe("Figma connection repair", () => {
     }
   });
 
-  it("blocks required configFields presets before spawning and completes inline mcp.connector setup + auto-connect in the same live turn", async () => {
-    const { chatMcp, sent, ws, resolveLastConnector } = createHarness();
+  it("blocks required configFields presets when no workspace exists, auto-grants GitHub with zero PAT, and completes inline mcp.connector setup for Feishu in the same live turn", async () => {
+    const { chatMcp, sent, ws, resolveLast, resolveLastConnector } = createHarness();
     const { getMcpAuthStatus, mcpAuthKey } = await import("../../mcp/oauth-store.js");
 
-    // 1. Filesystem preset requires allowedDir: user.mcp.connect returns needsConfig without creating a broken server.
+    // 1. Filesystem preset requires allowedDir when no registered workspace exists: returns needsConfig without creating a broken server.
     const before = botMcp.listUserMcpServers().length;
     let fsReply: unknown;
     await chatMcp.routes["user.mcp.connect"]!({
@@ -589,41 +597,62 @@ describe("Figma connection repair", () => {
     expect(fsReply).toMatchObject({ connected: false, needsCredentials: true, needsConfig: true, presetId: "filesystem", server: null });
     expect(botMcp.listUserMcpServers()).toHaveLength(before);
 
-    // 2. Requesting unconfigured GitHub MCP in chat opens an inline mcp.connector card,
-    //    saves credentials strictly into 0600 vault, and auto-connects within the SAME live turn!
-    const sessionId = "cs_github_connector";
-    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "GitHub", messages: [{ role: "user", content: "用 GitHub MCP" }] });
-    const controller = new AbortController();
+    // 2. GitHub is now autoGrantable: requesting GitHub MCP in chat grants & connects with 1 click (NO manual PAT prompt!).
+    const ghSessionId = "cs_github_auto_grant";
+    db.appendChatTurn({ sessionId: ghSessionId, botId: bot.id, newTitle: "GitHub", messages: [{ role: "user", content: "用 GitHub MCP" }] });
     const ghTurn = chatMcp.open({
-      id: "turn-gh-connector", owner: "desktop-owner", signal: controller.signal, sessionId,
+      id: "turn-gh-auto", owner: "desktop-owner", signal: new AbortController().signal, sessionId: ghSessionId,
       request: "帮我用 GitHub MCP 查看最近的 PR", system: "", supportsTools: true
     });
     let savedGhId: string | undefined;
     try {
       expect(ghTurn.tools?.request_mcp_access).toBeDefined();
-      const connectPromise = ghTurn.tools!.request_mcp_access.execute!({ target: "github" }, callCtx("gh-inline"));
-      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.connector" && e.presetId === "github")).toBe(true));
+      const ghGrant = ghTurn.tools!.request_mcp_access.execute!({ target: "github" }, callCtx("gh-auto"));
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.grant" && e.service === "github")).toBe(true));
+      expect(resolveLast(true)).toEqual({ resolved: true });
+      const ghResult = await ghGrant;
+      expect(ghResult).toMatchObject({ granted: true, connected: true, serverName: "GitHub" });
+      savedGhId = ghResult.serverId;
+    } finally {
+      ghTurn.close?.();
+      if (savedGhId) botMcp.deleteUserMcpServer(savedGhId);
+    }
+
+    // 3. Requesting unconfigured Feishu MCP in chat opens an inline mcp.connector card,
+    //    saves credentials strictly into 0600 vault, and auto-connects within the SAME live turn!
+    const sessionId = "cs_feishu_connector";
+    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "Feishu", messages: [{ role: "user", content: "用飞书 MCP" }] });
+    const controller = new AbortController();
+    const feishuTurn = chatMcp.open({
+      id: "turn-feishu-connector", owner: "desktop-owner", signal: controller.signal, sessionId,
+      request: "帮我用飞书 MCP 搜索云文档", system: "", supportsTools: true
+    });
+    let savedFeishuId: string | undefined;
+    try {
+      expect(feishuTurn.tools?.request_mcp_access).toBeDefined();
+      const connectPromise = feishuTurn.tools!.request_mcp_access.execute!({ target: "feishu" }, callCtx("feishu-inline"));
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.connector" && e.presetId === "feishu")).toBe(true));
       expect(resolveLastConnector({
         approved: true,
-        bearerToken: "ghp_inline_vault_secret_123",
+        env: { APP_ID: "cli_inline_1", APP_SECRET: "feishu_inline_vault_secret_123" },
         confirmed: true
       })).toEqual({ resolved: true });
       const result = await connectPromise;
       expect(result).toMatchObject({
         granted: true,
         connected: true,
-        serverName: "GitHub"
+        serverName: "Feishu / Lark"
       });
       expect(result.loaded.some((n: string) => n.endsWith("_echo"))).toBe(true);
-      savedGhId = result.serverId;
+      savedFeishuId = result.serverId;
       // Verify secret is ONLY in 0600 vault and NEVER persisted into plaintext user-mcp.json!
-      const rawServer = botMcp.listUserMcpServers().find(s => s.id === savedGhId);
+      const rawServer = botMcp.listUserMcpServers().find(s => s.id === savedFeishuId);
       expect(rawServer).toBeDefined();
-      expect(JSON.stringify(rawServer)).not.toContain("ghp_inline_vault_secret_123");
-      expect(getMcpAuthStatus(mcpAuthKey({ serverId: savedGhId })).hasBearerToken).toBe(true);
+      expect(JSON.stringify(rawServer)).not.toContain("feishu_inline_vault_secret_123");
+      expect(getMcpAuthStatus(mcpAuthKey({ serverId: savedFeishuId })).envKeys).toEqual(["APP_ID", "APP_SECRET"]);
     } finally {
-      ghTurn.close?.();
-      if (savedGhId) botMcp.deleteUserMcpServer(savedGhId);
+      feishuTurn.close?.();
+      if (savedFeishuId) botMcp.deleteUserMcpServer(savedFeishuId);
     }
   });
 

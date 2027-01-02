@@ -36,28 +36,93 @@ interface SessionOptions {
   record: (taskId: string, name: string) => void;
 }
 
-function friendlyMcpError(error: unknown): string {
-  const message = error instanceof Error ? error.message : "";
-  return /从不询问/.test(message) ? "当前审批策略为「从不询问」，且当前 MCP 工具审批未自动放行此调用，已被策略拒绝（可在设置 → 审批中调整 MCP 工具审批）"
-    : /未获准|拒绝/.test(message) ? "本次请求未获准"
-    : /已变化|停用/.test(message) ? "服务配置或权限已变更"
-    : /429|402|quota|rate[- ]?limit|额度|配额|超限/i.test(message) ? "服务配额或调用额度已用完（429/Quota）"
-    : /OAuth|需要授权|401|403|unauthorized/i.test(message) ? "服务尚未完成授权"
-    : /超时|timed out/i.test(message) ? "服务请求超时"
-    : "服务不可用，请在 MCP 工具设置中测试连接";
+export type McpToolErrorCode =
+  | "POLICY_DENIED"
+  | "USER_DENIED"
+  | "CONFIG_CHANGED"
+  | "QUOTA_EXHAUSTED"
+  | "OAUTH_DCR_BLOCKED"
+  | "AUTH_REQUIRED"
+  | "TIMEOUT"
+  | "UNAVAILABLE";
+
+export function classifyMcpError(error: unknown): { code: McpToolErrorCode; message: string; rejected?: true } {
+  const raw = error instanceof Error ? error.message : "";
+  if (/从不询问/.test(raw)) {
+    return {
+      code: "POLICY_DENIED",
+      rejected: true,
+      message: "当前审批策略为「从不询问」，且当前 MCP 工具审批未自动放行此调用，已被策略拒绝（可在设置 → 审批中调整 MCP 工具审批）"
+    };
+  }
+  if (/用户拒绝|未获准连接|本次请求未获准|需要审批处理器/.test(raw)) {
+    return { code: "USER_DENIED", rejected: true, message: "本次请求未获准" };
+  }
+  if (/工具页|已变化|停用|已失效|已变更/.test(raw)) {
+    return { code: "CONFIG_CHANGED", message: "服务配置、工具页或权限已变更" };
+  }
+  if (/429|402|quota|rate[- ]?limit|额度|配额|超限/i.test(raw)) {
+    return { code: "QUOTA_EXHAUSTED", message: "服务配额或调用额度已用完（429/Quota）" };
+  }
+  if (/动态 OAuth 注册|不支持动态 OAuth/.test(raw)) {
+    const figmaTip = /figma/i.test(raw)
+      ? "（可在 MCP 设置填入访问令牌/已注册 Client ID，或切换本机 Figma 桌面端 MCP）"
+      : "（可在 MCP 设置填入访问令牌或已注册的 OAuth Client ID）";
+    return {
+      code: "OAUTH_DCR_BLOCKED",
+      message: `服务尚未完成授权（HTTP 403，远程服务拒绝动态 OAuth 注册）${figmaTip}`
+    };
+  }
+  if (/OAuth|需要授权|\b401\b|\b403\b|unauthorized|forbidden/i.test(raw)) {
+    return { code: "AUTH_REQUIRED", message: "服务尚未完成授权（HTTP 401/403）" };
+  }
+  if (/超时|timed out/i.test(raw)) {
+    return { code: "TIMEOUT", message: "服务请求超时" };
+  }
+  return { code: "UNAVAILABLE", message: "服务不可用，请在 MCP 工具设置中测试连接" };
 }
 
-// SDK chat loops abort on thrown tool errors. Preserve cancellation but keep
-// local paths, service errors and subprocess stderr out of model transcripts.
-function chatTool(entry: CoreTool): CoreTool {
-  return { ...entry, execute: async (args, context) => {
-    try {
-      return await entry.execute!(args, context);
-    } catch (error) {
-      context.abortSignal?.throwIfAborted();
-      return { isError: true, error: "MCP " + friendlyMcpError(error) + "。停止重试，向用户说明或按自动降级指引处理。" };
+function friendlyMcpError(error: unknown): string {
+  return classifyMcpError(error).message;
+}
+
+interface SafeMcpToolMeta {
+  sessionSignal?: AbortSignal;
+  resolveServer?: (args: unknown) => {
+    serverId?: string;
+    serverName?: string;
+    alternatives?: Array<{ serverId: string; serverName: string }>;
+  };
+}
+
+// Both chat and DAG task loops run on Vercel AI SDK streamText, which aborts the
+// entire turn on any thrown tool exception (AI_ToolExecutionError). Preserve real
+// cancellation, but convert operational/auth/policy MCP errors into structured
+// tool results so the model and Fallback Governor can adapt cleanly without
+// leaking local paths, secrets, or subprocess stderr.
+function safeMcpTool(entry: CoreTool, meta: SafeMcpToolMeta = {}): CoreTool {
+  return {
+    ...entry,
+    execute: async (args, context) => {
+      try {
+        return await entry.execute!(args, context);
+      } catch (error) {
+        context.abortSignal?.throwIfAborted();
+        meta.sessionSignal?.throwIfAborted();
+        const classified = classifyMcpError(error);
+        const serverInfo = meta.resolveServer?.(args);
+        return {
+          isError: true,
+          ...(classified.rejected ? { status: "rejected" as const } : {}),
+          code: classified.code,
+          ...(serverInfo?.serverId ? { serverId: serverInfo.serverId } : {}),
+          ...(serverInfo?.serverName ? { serverName: serverInfo.serverName } : {}),
+          ...(serverInfo?.alternatives?.length ? { alternatives: serverInfo.alternatives } : {}),
+          error: "MCP " + classified.message + "。停止重试，向用户说明或按自动降级指引处理。"
+        };
+      }
     }
-  } };
+  };
 }
 
 /** Expand declarative preset configFields (e.g. directory picker for filesystem/git) into args/env. */
@@ -307,7 +372,25 @@ export class BotMcpSession {
           this.options.record(id, name);
         }));
       }
-      return registry.toCoreTools(this.options.taskId, this.options.signal, trace);
+      const coreTools = registry.toCoreTools(this.options.taskId, this.options.signal, trace);
+      if (inspect || fixed) return coreTools;
+      const descriptorByModelName = new Map(descriptors.map((item) => [item.modelFunctionName, item]));
+      return Object.fromEntries(
+        Object.entries(coreTools).map(([name, entry]) => {
+          const desc = descriptorByModelName.get(name);
+          const sid = config?.id ?? (desc ? "plugin_" + sourceToken(desc.pluginId) : undefined);
+          return [
+            name,
+            safeMcpTool(entry, {
+              sessionSignal: this.options.signal,
+              resolveServer: () => ({
+                ...(sid ? { serverId: sid } : {}),
+                ...(desc?.serverName ? { serverName: desc.serverName } : {})
+              })
+            })
+          ];
+        })
+      );
     };
     const pinned = !fixed && !inspect && direct.length && shared
       ? bind(shared.tools().filter(item => direct.includes(item.qualifiedId) && canSee(item))) : {};
@@ -658,23 +741,61 @@ export class BotMcpSession {
         }
       }
     }) : undefined;
+    const resolveServerMeta = (args: unknown) => {
+      const sid = args && typeof args === "object" && typeof (args as { serverId?: unknown }).serverId === "string"
+        ? (args as { serverId: string }).serverId
+        : undefined;
+      if (!sid) return {};
+      const map = discoverServers();
+      const current = map.get(sid);
+      if (!current) return { serverId: sid };
+      const brand = current.config
+        ? matchMainstreamMcpServer({ name: current.config.name, url: current.config.url, args: current.config.args })?.brand
+        : undefined;
+      const alternatives = brand
+        ? [...map.entries()]
+            .filter(([otherId, other]) => {
+              if (otherId === sid || !other.config) return false;
+              const otherBrand = matchMainstreamMcpServer({ name: other.config.name, url: other.config.url, args: other.config.args })?.brand;
+              return otherBrand === brand;
+            })
+            .map(([otherId, other]) => ({ serverId: otherId, serverName: other.name }))
+        : undefined;
+      return {
+        serverId: sid,
+        serverName: current.name,
+        ...(alternatives?.length ? { alternatives } : {})
+      };
+    };
+    const wrap = (entry: CoreTool, withServerMeta = false) =>
+      inspect
+        ? entry
+        : safeMcpTool(entry, {
+            sessionSignal: this.options.signal,
+            ...(withServerMeta ? { resolveServer: resolveServerMeta } : {})
+          });
+    const safeConnect = wrap(connect, true);
+    const safeCall = wrap(call, true);
+    const safeResource = wrap(resourceTool, true);
+    const safePrompt = wrap(promptTool, true);
+    const safeRequestAccess = requestAccess ? wrap(requestAccess) : undefined;
     return (): Record<string, CoreTool> => {
       if (this.closed || !permitted()) return {};
       if (fixed) {
         return {
-          ...(requestAccess ? { request_mcp_access: chatTool(requestAccess) } : {}),
-          bot_mcp_connect: chatTool(connect),
-          bot_mcp_call: chatTool(call),
-          bot_mcp_resource: chatTool(resourceTool),
-          bot_mcp_prompt: chatTool(promptTool)
+          ...(safeRequestAccess ? { request_mcp_access: safeRequestAccess } : {}),
+          bot_mcp_connect: safeConnect,
+          bot_mcp_call: safeCall,
+          bot_mcp_resource: safeResource,
+          bot_mcp_prompt: safePrompt
         };
       }
       const hasServers = discoverServers().size > 0;
       return {
-        ...(requestAccess ? { request_mcp_access: requestAccess } : {}),
-        ...(hasServers ? { bot_mcp_connect: connect } : {}),
-        ...(hasServers && hasConnectedCapability("resources") ? { bot_mcp_resource: resourceTool } : {}),
-        ...(hasServers && hasConnectedCapability("prompts") ? { bot_mcp_prompt: promptTool } : {}),
+        ...(safeRequestAccess ? { request_mcp_access: safeRequestAccess } : {}),
+        ...(hasServers ? { bot_mcp_connect: safeConnect } : {}),
+        ...(hasServers && hasConnectedCapability("resources") ? { bot_mcp_resource: safeResource } : {}),
+        ...(hasServers && hasConnectedCapability("prompts") ? { bot_mcp_prompt: safePrompt } : {}),
         ...pinned,
         ...pages.snapshot()
       };

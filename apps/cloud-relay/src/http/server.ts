@@ -4,6 +4,7 @@ import { BILLING_ERRORS, CLOUD_ERRORS, CloudLogoutInputSchema, CloudOAuthExchang
 import { DESKTOP_UPDATE_RETRY_MS, type DesktopUpdateRelease } from "@myagent/protocol-sdk";
 import { AiGateway } from "../ai/gateway.js";
 import { AccountService, CloudApiError } from "../auth/service.js";
+import { McpOAuthBroker } from "../auth/mcp-oauth-broker.js";
 import { verifyAccessToken } from "../auth/tokens.js";
 import { BillingService } from "../billing/service.js";
 import type { AccountBotService } from "../bots/service.js";
@@ -167,8 +168,10 @@ export function createHttpServer(
     cloudExecutor?: CloudFallbackExecutor;
     distributedQueue?: DistributedQueueService;
     updates?: UpdatePushService;
+    mcpOAuthBroker?: McpOAuthBroker;
   }
 ): { server: Server; remoteHub: RemoteHub } {
+  const mcpOAuthBroker = extras?.mcpOAuthBroker ?? new McpOAuthBroker();
   const accountBots = (ctx: RequestContext) => {
     ctx.res.setHeader("Cache-Control", "private, no-store");
     if (!extras?.bots) throw new CloudApiError(-32601, 501, "Bot 备份未启用");
@@ -352,6 +355,44 @@ export function createHttpServer(
       assertRateLimit(ctx.req);
       const input = CloudOAuthExchangeInputSchema.parse(ctx.body);
       sendJson(ctx.res, 200, await accounts.oauthExchange(input.otc, input.deviceName));
+    }),
+
+    // ---------- MCP 一键浏览器 OAuth Broker（GitHub / Slack / Asana / Feishu） ----------
+    route("GET", "/v1/mcp-oauth/providers", async (ctx) => {
+      sendJson(ctx.res, 200, { providers: mcpOAuthBroker.listProviders() });
+    }),
+    route("POST", "/v1/mcp-oauth/desktop-start", async (ctx) => {
+      assertRateLimit(ctx.req);
+      const provider = String((ctx.body as Record<string, unknown>)?.provider ?? "");
+      try {
+        sendJson(ctx.res, 200, mcpOAuthBroker.startFlow(provider, relayConfig.publicUrl));
+      } catch (err) {
+        throw new CloudApiError(-32602, 400, err instanceof Error ? err.message : "无法发起 MCP OAuth 授权");
+      }
+    }),
+    route("GET", "/v1/mcp-oauth/desktop-poll", async (ctx) => {
+      const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
+      const flowId = url.searchParams.get("flow_id") ?? "";
+      if (!/^[A-Za-z0-9_-]{16,64}$/.test(flowId)) {
+        throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "flow_id 非法");
+      }
+      sendJson(ctx.res, 200, mcpOAuthBroker.pollFlow(flowId));
+    }),
+    route("GET", "/v1/mcp-oauth/:provider/callback", async (ctx) => {
+      const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
+      const code = url.searchParams.get("code") ?? "";
+      const state = url.searchParams.get("state") ?? "";
+      const outcome = await mcpOAuthBroker.completeCallback(ctx.params.provider, code, state, relayConfig.publicUrl);
+      const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch] ?? ch));
+      ctx.res.writeHead(outcome.ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      ctx.res.end(
+        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Ocira MCP 授权</title></head>` +
+        `<body style="font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#0f1115;color:#eef2f7">` +
+        `<div style="max-width:440px;padding:28px;border-radius:16px;background:#181c23;border:1px solid #2b3240;text-align:center">` +
+        `<h2 style="margin:0 0 10px">${outcome.ok ? "授权已完成" : "授权未完成"}</h2>` +
+        `<p style="margin:0;color:#a9b3c4;line-height:1.6">${esc(outcome.message)}</p>` +
+        `</div></body></html>`
+      );
     }),
 
     // ---------- 商业化计费 ----------

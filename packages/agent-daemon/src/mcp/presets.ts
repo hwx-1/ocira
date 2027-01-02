@@ -42,6 +42,7 @@ export type McpGrantPreset =
   | "figma-remote"
   | "figma-desktop"
   | "canva"
+  | "github"
   | "linear"
   | "atlassian"
   | "sentry"
@@ -50,6 +51,8 @@ export type McpGrantPreset =
   | "microsoft-learn"
   | "git"
   | "notion"
+  | "slack"
+  | "asana"
   | "zapier"
   | "supabase"
   | "cloudflare"
@@ -64,6 +67,7 @@ export type McpGrantPreset =
   | "posthog"
   | "huggingface"
   | "sequential-thinking"
+  | "filesystem"
   | "memory";
 
 export const MCP_GRANT_PRESET_KEYS = Object.keys(MCP_GRANT_PRESETS) as [McpGrantPreset, ...McpGrantPreset[]];
@@ -116,6 +120,7 @@ const PRESET_DETECTION_RULES: ReadonlyArray<{
 }> = [
   { presets: ["figma-remote", "figma-desktop"], brandPattern: /\bfigma\b/i, directPattern: /\bfigma\b/i },
   { presets: ["canva"], brandPattern: /\bcanva\b|可画/i, directPattern: /(?:用|打开|连接|设计)\s*(?:canva|可画)|\bcanva\s+mcp\b/i },
+  { presets: ["github"], brandPattern: /\bgithub\b/i, directPattern: /\bgithub\s+mcp\b|(?:用|连)\s*github\s*mcp/i },
   { presets: ["linear"], brandPattern: /\blinear\b/i, directPattern: /\blinear\s+(?:issue|ticket|project|mcp)\b|(?:用|查|连|打开)\s*linear/i },
   { presets: ["atlassian"], brandPattern: /\b(?:atlassian|jira|confluence)\b/i, directPattern: /\b(?:jira|confluence)\s+(?:issue|ticket|page|doc|mcp)\b|(?:用|查|连)\s*(?:jira|confluence)/i },
   { presets: ["sentry"], brandPattern: /\bsentry\b/i, directPattern: /\bsentry\s+(?:issue|error|event|mcp)\b|(?:用|查|连)\s*sentry/i },
@@ -124,6 +129,8 @@ const PRESET_DETECTION_RULES: ReadonlyArray<{
   { presets: ["microsoft-learn"], brandPattern: /microsoft\s*learn|微软官方文档/i },
   { presets: ["git"], brandPattern: /\bgit\s+mcp\b|mcp[- ]server[- ]git/i, directPattern: /\bgit\s+mcp\b|mcp[- ]server[- ]git/i },
   { presets: ["notion"], brandPattern: /\bnotion\b/i, directPattern: /\bnotion\s+(?:page|doc|db|database|mcp)\b|(?:用|查|连|写|读)\s*notion/i },
+  { presets: ["slack"], brandPattern: /\bslack\b/i, directPattern: /\bslack\s+mcp\b|(?:用|连)\s*slack\s*mcp/i },
+  { presets: ["asana"], brandPattern: /\basana\b/i, directPattern: /\basana\s+mcp\b|(?:用|连)\s*asana\s*mcp/i },
   { presets: ["zapier"], brandPattern: /\bzapier\b/i },
   { presets: ["supabase"], brandPattern: /\bsupabase\b/i, directPattern: /\bsupabase\s+mcp\b|(?:用|连)\s*supabase/i },
   { presets: ["cloudflare"], brandPattern: /\bcloudflare\b/i, directPattern: /\bcloudflare\s+mcp\b|(?:用|连)\s*cloudflare/i },
@@ -138,6 +145,7 @@ const PRESET_DETECTION_RULES: ReadonlyArray<{
   { presets: ["posthog"], brandPattern: /\bposthog\b/i },
   { presets: ["huggingface"], brandPattern: /hugging\s*face/i },
   { presets: ["sequential-thinking"], brandPattern: /sequential[\s-]*thinking/i, directPattern: /sequential[\s-]*thinking/i },
+  { presets: ["filesystem"], brandPattern: /\bfilesystem\b|文件系统\s*mcp/i, directPattern: /\bfilesystem\s*mcp\b|文件系统\s*mcp/i },
   { presets: ["memory"], brandPattern: /\bmemory\s+mcp\b|server[- ]memory/i, directPattern: /\bmemory\s+mcp\b|server[- ]memory/i }
 ];
 
@@ -191,12 +199,10 @@ const SETUP_CONNECTOR_RULES: ReadonlyArray<{
   readonly presetId: string;
   readonly pattern: RegExp;
 }> = [
-  { presetId: "github", pattern: /\bgithub\b/i },
   { presetId: "feishu", pattern: /\bfeishu\b|\blark\b|飞书/i },
   { presetId: "amap", pattern: /\bamap\b|高德/i },
-  { presetId: "slack", pattern: /\bslack\b/i },
-  { presetId: "filesystem", pattern: /\bfilesystem\b|文件系统\s*mcp/i },
   { presetId: "postgres", pattern: /\bpostgres(?:ql)?\b/i },
+  { presetId: "mongodb", pattern: /\bmongo(?:db)?\b/i },
   { presetId: "tavily", pattern: /\btavily\b/i },
   { presetId: "brave-search", pattern: /\bbrave\s+search\b/i },
   { presetId: "firecrawl", pattern: /\bfirecrawl\b/i }

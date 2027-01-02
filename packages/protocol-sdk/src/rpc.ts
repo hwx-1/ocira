@@ -475,6 +475,7 @@ export const RpcRequestSchema = z.object({
     "mcp.auth.selectAccount",
     "mcp.auth.removeAccount",
     "mcp.auth.deviceStart",
+    "mcp.auth.autoDetect",
     "bot.chats.list",
     "bot.chats.create",
     "bot.connectors.list",

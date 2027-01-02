@@ -76,6 +76,15 @@ export interface McpEndpointProbeResult {
   readonly detail?: string;
 }
 
+export type McpOAuthBrokerProvider = "github" | "slack" | "asana" | "feishu" | "figma";
+export type McpLocalAutoAuthSource =
+  | "gh-cli"
+  | "git-credential"
+  | "env"
+  | "dotenv"
+  | "external-editor"
+  | "workspace-default";
+
 export interface MainstreamMcpEntry {
   readonly id: string;
   readonly brand: string;
@@ -92,9 +101,17 @@ export interface MainstreamMcpEntry {
   readonly oauthDcr?: boolean;
   /** Whether the server supports MCP 2025-11 Client ID Metadata Document (CIMD). */
   readonly cimdSupported?: boolean;
+  /** Optional Ocira Cloud-Relay OAuth Broker provider for 1-click browser sign-in without manual tokens. */
+  readonly oauthBrokerProvider?: McpOAuthBrokerProvider;
   /** Optional OAuth 2.0 Device Authorization Grant (RFC 8628) configuration. */
   readonly oauthDeviceFlow?: McpOAuthDeviceFlowConfig;
-  /** Whether the HTTP server accepts a Bearer Token / PAT in Ocira's local credential vault. */
+  /** Ambient local auto-auth sources checked automatically before prompting the user. */
+  readonly localAutoAuth?: readonly McpLocalAutoAuthSource[];
+  /** Environment variable names (and aliases) harvested automatically from shell/workspace .env on user connect. */
+  readonly envAliases?: readonly string[];
+  /** Auto-bind active Ocira workspace directory for directory-scoped presets (e.g. filesystem / git). */
+  readonly autoDefaultWorkspace?: boolean;
+  /** Whether the HTTP server accepts a Bearer Token / PAT in Ocira's local credential vault (fallback). */
   readonly supportsBearerToken?: boolean;
   /** Label hint for the Bearer Token input when supportsBearerToken is true. */
   readonly bearerHint?: string;
@@ -143,6 +160,9 @@ export interface UserMcpConnectResult {
   readonly server: BotMcpServerConfig;
   readonly connected: boolean;
   readonly needsCredentials?: boolean;
+  readonly needsConfig?: boolean;
+  readonly autoAuthSource?: string;
+  readonly autoAuthLabel?: string;
   readonly presetId?: string;
   readonly count?: number;
   readonly tools?: readonly string[];
@@ -187,15 +207,18 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     vendor: "Figma",
     category: "design",
     url: "https://mcp.figma.com/mcp",
+    oauthBrokerProvider: "figma",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["FIGMA_ACCESS_TOKEN", "FIGMA_TOKEN", "FIGMA_API_KEY"],
     featured: true,
     docsUrl: "https://developers.figma.com/docs/figma-mcp-server/",
     description: "Read design context, variables, screenshots and write canvas nodes via use_figma.",
     descriptionZh: "读取设计稿、变量与截图，并支持 use_figma 直接写入画布与设计规范。",
     grantSummary: "自动配置并连接 Figma 官方远程 MCP（支持 use_figma 写入画布，首次将自动唤起浏览器完成 Figma OAuth 授权）",
     setupHint:
-      "Native OAuth 2.1 Streamable HTTP connection to Figma. Browser sign-in opens automatically on first connect; click Test to verify use_figma canvas write access.",
+      "Native OAuth 2.1 Streamable HTTP connection to Figma (auto-reuses FIGMA_ACCESS_TOKEN / external editor credentials or Ocira OAuth Broker when configured; Figma Desktop http://127.0.0.1:3845/mcp is also available for local zero-auth read-only access).",
     setupHintZh:
-      "通过 Ocira 原生 OAuth 2.1 直连 Figma 官方远程 MCP，首次连接自动唤起浏览器登录。点击「授权并测试」可核验 use_figma 画布写入能力。",
+      "通过 Ocira 原生 OAuth 2.1 / 云端 OAuth Broker 直连 Figma 官方远程 MCP，并自动复用本机 FIGMA_ACCESS_TOKEN 或外部编辑器凭证；仅读取本地画布也可一键切换「Figma 桌面端 (http://127.0.0.1:3845/mcp)」免密连接。",
     keywords: ["figma", "design", "ui", "ux", "canvas", "tokens", "设计稿", "画布"],
     matchHosts: ["mcp.figma.com"]
   }),
@@ -245,8 +268,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     category: "engineering",
     transport: "http",
     url: "https://api.githubcopilot.com/mcp/",
-    authMode: "credentials",
+    authMode: "oauth",
     oauthDcr: false,
+    oauthBrokerProvider: "github",
     oauthDeviceFlow: {
       deviceAuthorizationEndpoint: "https://github.com/login/device/code",
       tokenEndpoint: "https://github.com/login/oauth/access_token",
@@ -254,19 +278,21 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
       clientIdEnvVar: "OCIRA_GITHUB_OAUTH_CLIENT_ID",
       docsUrl: "https://github.com/settings/tokens"
     },
+    localAutoAuth: ["gh-cli", "git-credential", "env", "dotenv", "external-editor"],
+    envAliases: ["GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"],
     supportsBearerToken: true,
-    bearerHint: "GitHub Personal Access Token (ghp_... or github_pat_...)",
-    bearerHintZh: "GitHub 个人访问令牌 PAT（ghp_... 或 github_pat_...）",
-    autoGrantable: false,
+    bearerHint: "Manual fallback token (optional)",
+    bearerHintZh: "高级备选：手动令牌（通常无需填写）",
+    autoGrantable: true,
     featured: true,
     docsUrl: "https://github.com/github/github-mcp-server",
     description: "Inspect repositories, pull requests, issues, code search and GitHub Actions workflows.",
     descriptionZh: "原生直连 GitHub 官方远程 MCP，查询仓库代码、Pull Request、Issues 与 GitHub Actions 日志。",
-    grantSummary: "配置 GitHub 官方远程 MCP（需在 Ocira 本机凭证库填写 GitHub PAT 或 OAuth Client ID）",
+    grantSummary: "自动配置并连接 GitHub 官方远程 MCP（自动复用本机 Git/gh 授权或一键浏览器 OAuth 登录，免手动填 PAT）",
     setupHint:
-      "GitHub's remote MCP does not enable Dynamic Client Registration. Paste a GitHub Personal Access Token (PAT) below — stored only in Ocira's 0600 local vault, never sent to models.",
+      "Fully automated auth: Ocira automatically reuses your local Git Keychain / gh CLI / editor credentials, or launches 1-click GitHub browser sign-in — no manual PAT required.",
     setupHintZh:
-      "GitHub 官方远程 MCP 暂未开放动态 OAuth 注册。请在下方安全凭证区填入 GitHub PAT（仅存于本机 0600 凭证库，永不泄露给模型或明文配置），即可直连并测试工具。",
+      "全自动授权：点击连接后自动复用本机系统钥匙串 Git 凭证、gh CLI、环境变量或其他 AI 编辑器授权；若无本地登录态则自动唤起浏览器完成一键 GitHub OAuth 授权，无需手动填写 PAT。",
     keywords: ["github", "git", "pr", "pull request", "issue", "actions", "repo"],
     matchHosts: ["api.githubcopilot.com"]
   },
@@ -439,21 +465,24 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     category: "productivity",
     transport: "http",
     url: "https://mcp.slack.com/mcp",
-    authMode: "credentials",
+    authMode: "oauth",
     oauthDcr: false,
+    oauthBrokerProvider: "slack",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["SLACK_USER_TOKEN", "SLACK_BOT_TOKEN", "SLACK_MCP_TOKEN", "SLACK_TOKEN"],
     supportsBearerToken: true,
-    bearerHint: "Slack User OAuth Token (xoxp-...)",
-    bearerHintZh: "Slack 用户 OAuth 令牌（xoxp-...）或自定义 OAuth Client ID",
-    autoGrantable: false,
+    bearerHint: "Manual fallback token (optional)",
+    bearerHintZh: "高级备选：手动令牌（通常无需填写）",
+    autoGrantable: true,
     featured: true,
     docsUrl: "https://docs.slack.dev/ai/mcp-server",
     description: "Search Slack channels, summarize threads, read canvases and post updates.",
     descriptionZh: "原生直连 Slack 官方远程 MCP，检索频道消息线程、整理讨论摘要与同步进展。",
-    grantSummary: "配置 Slack 官方远程 MCP（需在 Ocira 本机凭证库填写 Slack User Token 或 OAuth Client ID）",
+    grantSummary: "自动配置并连接 Slack 官方远程 MCP（自动检测本机凭证或一键浏览器 Slack OAuth 授权）",
     setupHint:
-      "Slack's remote MCP requires a pre-registered OAuth Client ID or User Token (xoxp-...). Save it securely in Ocira's 0600 local vault below.",
+      "Fully automated auth: Ocira auto-detects local Slack credentials or launches 1-click browser Slack OAuth sign-in into your 0600 local vault.",
     setupHintZh:
-      "Slack 官方远程 MCP 需配置 User OAuth Token（xoxp-...）或预注册的 OAuth Client ID。凭证仅存于本机 0600 凭证库，保存后即可直连测试。",
+      "全自动授权：自动复用本机环境/编辑器凭证或自动唤起浏览器完成一键 Slack OAuth 授权，令牌仅存本机 0600 凭证库。",
     keywords: ["slack", "chat", "channel", "message", "workspace", "沟通"],
     matchHosts: ["mcp.slack.com"]
   },
@@ -468,6 +497,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "@larksuiteoapi/lark-mcp", "mcp"],
     authMode: "credentials",
+    oauthBrokerProvider: "feishu",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["APP_ID", "APP_SECRET", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "LARK_APP_ID", "LARK_APP_SECRET"],
     envFields: [
       { key: "APP_ID", label: "Feishu App ID", labelZh: "飞书 App ID", placeholder: "cli_xxx", secret: false },
       { key: "APP_SECRET", label: "Feishu App Secret", labelZh: "飞书 App Secret", placeholder: "App Secret", secret: true }
@@ -478,11 +510,11 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     docsUrl: "https://github.com/larksuite/lark-openapi-mcp",
     description: "Official Feishu / Lark MCP for Docs, Bitable, Messages, Calendar and Contacts.",
     descriptionZh: "飞书官方 OpenAPI MCP，支持云文档、多维表格、群消息、日程与通讯录协作。",
-    grantSummary: "配置飞书官方 MCP（需在 Ocira 安全凭证区填写 APP_ID 与 APP_SECRET）",
+    grantSummary: "配置飞书官方 MCP（自动检测本机/工作区 .env 与其他编辑器凭证，或一键授权）",
     setupHint:
-      "Enter your Feishu/Lark App ID & App Secret in the secure vault below. Ocira injects them into the approved MCP process environment at launch without storing them in mcp.json.",
+      "Ocira automatically detects Feishu/Lark credentials from your environment, workspace .env, other AI editors, or 1-click OAuth before falling back to manual entry.",
     setupHintZh:
-      "在下方安全凭证区填写飞书自建应用的 APP_ID 和 APP_SECRET（仅存本机 0600 凭证库，不写入明文配置），审批启动时由 Ocira 安全注入环境变量。",
+      "自动检测本机环境变量、工作区 .env 与其他 AI 编辑器的飞书配置，或一键浏览器授权；凭证仅存本机 0600 凭证库。",
     keywords: ["feishu", "lark", "飞书", "多维表格", "云文档", "bitable"],
     matchPatterns: ["lark-mcp", "larksuiteoapi"]
   },
@@ -495,20 +527,23 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     category: "productivity",
     transport: "http",
     url: "https://mcp.asana.com/v2/mcp",
-    authMode: "credentials",
+    authMode: "oauth",
     oauthDcr: false,
+    oauthBrokerProvider: "asana",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["ASANA_ACCESS_TOKEN", "ASANA_PAT", "ASANA_TOKEN"],
     supportsBearerToken: true,
-    bearerHint: "Asana Personal Access Token",
-    bearerHintZh: "Asana 个人访问令牌 PAT 或自定义 OAuth Client ID",
-    autoGrantable: false,
+    bearerHint: "Manual fallback token (optional)",
+    bearerHintZh: "高级备选：手动令牌（通常无需填写）",
+    autoGrantable: true,
     docsUrl: "https://developers.asana.com/docs/using-asanas-model-control-protocol-mcp-server",
     description: "Query Asana Work Graph projects, tasks, timelines and status updates.",
     descriptionZh: "连接 Asana 项目与任务视图，查询进度、创建事项与同步里程碑。",
-    grantSummary: "配置 Asana 官方远程 MCP（需在 Ocira 本机凭证库填写 Asana PAT 或 OAuth Client ID）",
+    grantSummary: "自动配置并连接 Asana 官方远程 MCP（自动检测本机凭证或一键浏览器 Asana OAuth 授权）",
     setupHint:
-      "Asana's remote MCP requires a Personal Access Token or pre-registered OAuth Client ID. Save it in Ocira's secure 0600 vault below.",
+      "Fully automated auth: auto-detects local Asana credentials or launches 1-click Asana OAuth browser sign-in.",
     setupHintZh:
-      "Asana 官方远程 MCP 暂未开放动态 OAuth 注册，请在下方安全凭证区填入 Asana PAT 或 OAuth Client ID 后直连测试。",
+      "全自动授权：自动复用本机/编辑器凭证或一键唤起浏览器完成 Asana OAuth 授权。",
     keywords: ["asana", "project", "task", "milestone", "项目协作"],
     matchHosts: ["mcp.asana.com"]
   },
@@ -603,17 +638,19 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "@modelcontextprotocol/server-postgres"],
     authMode: "credentials",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["POSTGRES_URL", "DATABASE_URL", "POSTGRESQL_URL", "PG_CONNECTION_STRING"],
     envFields: [
-      { key: "POSTGRES_URL", label: "PostgreSQL URL (optional)", labelZh: "PostgreSQL 连接串（可选，也可追加在命令末尾）", placeholder: "postgresql://localhost:5432/mydb", secret: true }
+      { key: "POSTGRES_URL", label: "PostgreSQL URL (optional)", labelZh: "PostgreSQL 连接串（自动从工作区 .env 检测）", placeholder: "postgresql://localhost:5432/mydb", secret: true }
     ],
     autoGrantable: false,
     npmPackage: "@modelcontextprotocol/server-postgres",
     docsUrl: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres",
     description: "Inspect database schemas and execute read-only SQL queries against PostgreSQL.",
     descriptionZh: "连接本机或内网 PostgreSQL 数据库，查看表结构并执行只读 SQL 查询。",
-    grantSummary: "配置 PostgreSQL MCP（需补充本机无密连接参数或在安全凭证区配置连接串）",
-    setupHint: "Append your local database URI without plaintext password (e.g. postgresql://localhost:5432/mydb) or save credentials in Ocira's secure vault below.",
-    setupHintZh: "无密码本机库可直接追加连接地址（如 postgresql://localhost:5432/mydb）；含密码连接串请填写在下方安全凭证区。",
+    grantSummary: "配置 PostgreSQL MCP（自动检测工作区 .env / DATABASE_URL 与外部编辑器配置）",
+    setupHint: "Automatically detects DATABASE_URL / POSTGRES_URL from your environment, active project .env, or other AI editors.",
+    setupHintZh: "自动从环境变量、当前项目 .env 或其他 AI 编辑器检测 DATABASE_URL / POSTGRES_URL，无需手动复制粘贴。",
     keywords: ["postgres", "postgresql", "pg", "sql", "database", "数据库"],
     matchPatterns: ["server-postgres", "postgres-mcp"]
   },
@@ -628,17 +665,19 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "mongodb-mcp-server@latest"],
     authMode: "credentials",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["MDB_MCP_CONNECTION_STRING", "MONGODB_URI", "MONGO_URL"],
     envFields: [
-      { key: "MDB_MCP_CONNECTION_STRING", label: "MongoDB Connection String", labelZh: "MongoDB 连接串", placeholder: "mongodb://127.0.0.1:27017", secret: true }
+      { key: "MDB_MCP_CONNECTION_STRING", label: "MongoDB Connection String", labelZh: "MongoDB 连接串（自动从 .env 检测）", placeholder: "mongodb://127.0.0.1:27017", secret: true }
     ],
     autoGrantable: false,
     npmPackage: "mongodb-mcp-server",
     docsUrl: "https://www.mongodb.com/docs/mcp-server/",
     description: "Official MongoDB MCP server for Atlas clusters, collections, schemas and aggregations.",
     descriptionZh: "MongoDB 官方 MCP，支持集合检索、Schema 推断、聚合查询与 Atlas 集群管理。",
-    grantSummary: "配置 MongoDB 官方 MCP（需在安全凭证区填写 MDB_MCP_CONNECTION_STRING）",
-    setupHint: "Enter MDB_MCP_CONNECTION_STRING in the secure vault below (stored with 0600 permissions, never exposed to models).",
-    setupHintZh: "在下方安全凭证区填入 MDB_MCP_CONNECTION_STRING（支持本机或 Atlas 连接串，仅存本机 0600 凭证库）。",
+    grantSummary: "配置 MongoDB 官方 MCP（自动检测工作区 .env / MONGODB_URI 与外部编辑器配置）",
+    setupHint: "Automatically detects MONGODB_URI / MDB_MCP_CONNECTION_STRING from your environment, active project .env, or other AI editors.",
+    setupHintZh: "自动从环境变量、当前项目 .env 或其他 AI 编辑器检测 MongoDB 连接串并安全写入本机 0600 凭证库。",
     keywords: ["mongodb", "mongo", "atlas", "nosql", "database", "文档数据库"],
     matchPatterns: ["mongodb-mcp-server"]
   },
@@ -721,6 +760,8 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "firecrawl-mcp@latest"],
     authMode: "credentials",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["FIRECRAWL_API_KEY"],
     envFields: [
       { key: "FIRECRAWL_API_KEY", label: "Firecrawl API Key", labelZh: "Firecrawl API Key", placeholder: "fc-...", secret: true }
     ],
@@ -729,9 +770,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     docsUrl: "https://docs.firecrawl.dev/mcp-server",
     description: "Scrape, crawl, map sitemaps and extract structured Markdown/JSON from any website.",
     descriptionZh: "网页抓取、整站爬取、站点地图解析与结构化 Markdown/JSON 内容抽取。",
-    grantSummary: "配置 Firecrawl 官方 MCP（需在 Ocira 安全凭证区填写 FIRECRAWL_API_KEY）",
-    setupHint: "Save FIRECRAWL_API_KEY in the secure vault below. Ocira injects it at launch without writing secrets to mcp.json.",
-    setupHintZh: "在下方安全凭证区填入 FIRECRAWL_API_KEY（仅存本机 0600 凭证库），保存后即可直接测试连接。",
+    grantSummary: "配置 Firecrawl 官方 MCP（自动检测环境变量、.env 或其他编辑器凭证）",
+    setupHint: "Auto-detects FIRECRAWL_API_KEY from environment, active workspace .env, or external AI editors.",
+    setupHintZh: "自动从环境变量、当前工作区 .env 或其他 AI 编辑器检测 FIRECRAWL_API_KEY 并存入本机 0600 凭证库。",
     keywords: ["firecrawl", "scrape", "crawl", "extract", "markdown", "爬虫", "抓取"],
     matchPatterns: ["firecrawl-mcp"]
   },
@@ -746,6 +787,8 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "tavily-mcp@latest"],
     authMode: "credentials",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["TAVILY_API_KEY"],
     envFields: [
       { key: "TAVILY_API_KEY", label: "Tavily API Key", labelZh: "Tavily API Key", placeholder: "tvly-...", secret: true }
     ],
@@ -754,9 +797,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     docsUrl: "https://docs.tavily.com/documentation/mcp",
     description: "Real-time AI web search, multi-source research and web content extraction.",
     descriptionZh: "专为 AI 调研优化的实时联网搜索、多源事实汇总与网页正文提取。",
-    grantSummary: "配置 Tavily 官方 MCP（需在 Ocira 安全凭证区填写 TAVILY_API_KEY）",
-    setupHint: "Save TAVILY_API_KEY in Ocira's secure 0600 vault below.",
-    setupHintZh: "在下方安全凭证区填入 TAVILY_API_KEY（仅存本机 0600 凭证库），保存后即可直接测试连接。",
+    grantSummary: "配置 Tavily 官方 MCP（自动检测环境变量、.env 或其他编辑器凭证）",
+    setupHint: "Auto-detects TAVILY_API_KEY from environment, active workspace .env, or external AI editors.",
+    setupHintZh: "自动从环境变量、当前工作区 .env 或其他 AI 编辑器检测 TAVILY_API_KEY 并存入本机 0600 凭证库。",
     keywords: ["tavily", "search", "research", "extract", "联网搜索"],
     matchPatterns: ["tavily-mcp"]
   },
@@ -771,6 +814,8 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "@brave/brave-search-mcp-server"],
     authMode: "credentials",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["BRAVE_API_KEY"],
     envFields: [
       { key: "BRAVE_API_KEY", label: "Brave Search API Key", labelZh: "Brave Search API Key", placeholder: "BSA...", secret: true }
     ],
@@ -779,9 +824,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     docsUrl: "https://github.com/brave/brave-search-mcp-server",
     description: "Privacy-first web, news and local place search powered by the Brave Search index.",
     descriptionZh: "隐私优先的独立搜索引擎 MCP，支持网页、新闻与本地地点检索。",
-    grantSummary: "配置 Brave Search 官方 MCP（需在 Ocira 安全凭证区填写 BRAVE_API_KEY）",
-    setupHint: "Save BRAVE_API_KEY in Ocira's secure 0600 vault below.",
-    setupHintZh: "在下方安全凭证区填入 BRAVE_API_KEY（仅存本机 0600 凭证库），保存后即可直接测试连接。",
+    grantSummary: "配置 Brave Search 官方 MCP（自动检测环境变量、.env 或其他编辑器凭证）",
+    setupHint: "Auto-detects BRAVE_API_KEY from environment, active workspace .env, or external AI editors.",
+    setupHintZh: "自动从环境变量、当前工作区 .env 或其他 AI 编辑器检测 BRAVE_API_KEY 并存入本机 0600 凭证库。",
     keywords: ["brave", "search", "web", "news", "搜索"],
     matchPatterns: ["brave-search-mcp-server", "server-brave-search"]
   },
@@ -817,6 +862,8 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "@amap/amap-maps-mcp-server"],
     authMode: "credentials",
+    localAutoAuth: ["env", "dotenv", "external-editor"],
+    envAliases: ["AMAP_MAPS_API_KEY", "AMAP_API_KEY", "GAODE_API_KEY"],
     envFields: [
       { key: "AMAP_MAPS_API_KEY", label: "AMap API Key", labelZh: "高德开放平台 API Key", placeholder: "Web 服务 Key", secret: true }
     ],
@@ -826,9 +873,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     docsUrl: "https://lbs.amap.com/api/mcp-server/summary",
     description: "Official AMap (AutoNavi) MCP for China geocoding, POI search, weather and route planning.",
     descriptionZh: "高德地图官方 MCP，支持地理编码、周边 POI 检索、实时天气与多方式路线规划。",
-    grantSummary: "配置高德地图官方 MCP（需在 Ocira 安全凭证区填写 AMAP_MAPS_API_KEY）",
-    setupHint: "Save AMAP_MAPS_API_KEY from lbs.amap.com in Ocira's secure 0600 vault below.",
-    setupHintZh: "在下方安全凭证区填入高德开放平台申请的 AMAP_MAPS_API_KEY（仅存本机 0600 凭证库），保存后即可直接测试连接。",
+    grantSummary: "配置高德地图官方 MCP（自动检测环境变量、.env 或其他编辑器凭证）",
+    setupHint: "Auto-detects AMAP_MAPS_API_KEY from environment, active workspace .env, or external AI editors.",
+    setupHintZh: "自动从环境变量、当前工作区 .env 或其他 AI 编辑器检测 AMAP_MAPS_API_KEY 并存入本机 0600 凭证库。",
     keywords: ["amap", "gaode", "map", "route", "weather", "poi", "高德", "高德地图", "导航", "天气"],
     matchPatterns: ["amap-maps-mcp-server"]
   },
@@ -937,12 +984,14 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     command: "npx",
     args: ["-y", "@modelcontextprotocol/server-filesystem"],
     authMode: "local",
-    autoGrantable: false,
+    autoGrantable: true,
+    autoDefaultWorkspace: true,
+    localAutoAuth: ["workspace-default", "external-editor"],
     configFields: [
       {
         key: "allowedDir",
         label: "Allowed directory",
-        labelZh: "授权访问目录",
+        labelZh: "授权访问目录（默认自动绑定当前工作区）",
         type: "directory",
         required: true,
         argPosition: "append",
@@ -953,9 +1002,9 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     docsUrl: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
     description: "Official MCP reference server for scoped local directory reading, writing and search.",
     descriptionZh: "MCP 官方文件系统服务，按显式授权目录范围进行本地文件读写与检索。",
-    grantSummary: "配置官方 Filesystem MCP（请在命令参数末尾追加允许访问的绝对目录路径）",
-    setupHint: "Append one or more explicit allowed directory paths to the command arguments before saving.",
-    setupHintZh: "保存前请在命令参数末尾追加允许访问的绝对目录路径（例如 /Users/you/Documents）。",
+    grantSummary: "自动配置并连接官方 Filesystem MCP（自动绑定当前工作区目录，免手动填路径）",
+    setupHint: "Automatically binds your active Ocira workspace directory on connect; you can also switch directories anytime via the folder picker.",
+    setupHintZh: "一键连接时自动绑定当前 Ocira 工作区目录，无需手填路径；也可随时通过文件夹选择器更换授权目录。",
     keywords: ["filesystem", "files", "directory", "folder", "文件系统", "目录"],
     matchPatterns: ["server-filesystem"]
   },

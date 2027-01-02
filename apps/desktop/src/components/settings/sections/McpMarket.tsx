@@ -508,11 +508,74 @@ export function McpAuthVaultPanel({
         </div>
       )}
 
-      {needsBearer && authTarget && (
+      {preset && (preset.localAutoAuth?.length || preset.oauthBrokerProvider || preset.oauthDeviceFlow) && authTarget && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface px-2.5 py-2 text-xs">
+          <span className="text-fg-muted">
+            {en
+              ? "Auto-detect local Keychain / gh CLI / .env / other AI editors or launch 1-click browser OAuth"
+              : "自动复用本机钥匙串 / gh CLI / .env / 其他编辑器凭证，或一键浏览器授权"}
+          </span>
+          <button
+            type="button"
+            disabled={disabled || saving || deviceBusy}
+            className="oc-button oc-button--primary oc-button--compact shrink-0"
+            onClick={() => {
+              setDeviceBusy(true);
+              setFeedback(null);
+              void (request("mcp.auth.autoDetect", {
+                presetId: preset.id,
+                ...authTarget,
+                allowBrowser: true
+              }) as Promise<{ resolved?: boolean; label?: string; status?: McpAuthStatusView }>)
+                .then((res) => {
+                  if (res?.status) {
+                    setStatus(res.status);
+                    onStatusChange?.(res.status);
+                  }
+                  setFeedback(
+                    res?.resolved
+                      ? { tone: "ok", text: res.label || (en ? "Auto-authorized." : "已自动完成授权。") }
+                      : { tone: "err", text: en ? "No ambient credential found; use manual fallback below." : "未检测到本机/浏览器可用授权，可展开下方高级手动配置。" }
+                  );
+                })
+                .catch((err) => {
+                  setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+                })
+                .finally(() => setDeviceBusy(false));
+            }}
+          >
+            {deviceBusy ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+            {en ? "Auto-authorize" : "一键自动授权"}
+          </button>
+        </div>
+      )}
+
+      {needsBearer && authTarget && preset?.authMode === "oauth" && (
+        <details className="text-[11px] text-fg-muted">
+          <summary className="cursor-pointer select-none">
+            {en ? "Advanced: manual fallback token (usually not needed)" : "高级备选：手动令牌（全自动授权下通常无需填写）"}
+          </summary>
+          <div className="mt-2">
+            <input
+              type="password"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={bearerToken}
+              onChange={(e) => setBearerToken(e.target.value)}
+              placeholder={
+                status?.hasBearerToken
+                  ? en ? `Saved (${status.bearerHint}) — paste new token to replace` : `已保存（${status.bearerHint}），留空保持不变`
+                  : en ? "Optional manual token (0600 local vault)" : "可选手动令牌（仅存本机 0600 凭证库，永不泄露给模型）"
+              }
+            />
+          </div>
+        </details>
+      )}
+
+      {needsBearer && authTarget && preset?.authMode !== "oauth" && (
         <label className="grid gap-1 text-[11.5px] text-fg-muted">
-          {preset?.authMode === "oauth"
-            ? en ? "Optional Bearer Token (leave empty to use 1-click browser OAuth)" : "可选访问令牌（留空即可自动唤起浏览器 OAuth 登录）"
-            : en ? (preset?.bearerHint ?? "Access Token / Bearer Token") : (preset?.bearerHintZh ?? "访问令牌（Bearer Token / PAT）")}
+          {en ? (preset?.bearerHint ?? "Access Token / Bearer Token") : (preset?.bearerHintZh ?? "访问令牌（Bearer Token / PAT）")}
           <input
             type="password"
             autoComplete="off"
@@ -957,6 +1020,8 @@ export function McpPresetSetup({
       await persistQuickCredentials(saved);
     }, en ? `Saved ${name.trim()} to Ocira MCP.` : `已将 ${name.trim()} 保存到全局 MCP。`);
 
+  const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
+
   const connectNow = async () => {
     setTesting(true);
     setLocalError("");
@@ -968,9 +1033,18 @@ export function McpPresetSetup({
         id: server.id,
         presetId: entry.id,
         confirmed: true,
-        forceConnect: true
+        forceConnect: hasAnyCredentialDraft
       })) as UserMcpConnectResult;
-      if (!connected.connected || connected.needsCredentials) throw new Error("连接失败");
+      if (connected.needsCredentials) {
+        setManualFallbackOpen(true);
+        setLocalError(
+          en
+            ? "Could not auto-detect local credentials or browser OAuth for this service. Expand the manual fallback below if needed."
+            : "暂未在本机凭证/工作区 .env 或云端 OAuth 中检测到可用授权，可在下方展开手动补充凭证后重试。"
+        );
+        return;
+      }
+      if (!connected.connected) throw new Error("连接失败");
       const tools = [...(connected.tools ?? [])];
       const count = connected.count ?? tools.length;
       const isFigma = entry.id === "figma-remote" || entry.id === "figma-desktop";
@@ -983,8 +1057,9 @@ export function McpPresetSetup({
           : en
             ? " · No use_figma tool found."
             : " · 未发现 use_figma，仅支持读取。";
+      const autoHint = connected.autoAuthLabel ? ` · ${connected.autoAuthLabel}` : "";
       setTestResult({
-        summary: server.name + (en ? " · Connected · Tools " : " · 已连接 · 发现工具数 ") + count + writeHint,
+        summary: server.name + (en ? " · Connected · Tools " : " · 已连接 · 发现工具数 ") + count + autoHint + writeHint,
         tools
       });
       if (connected.auth) setAuthStatus(connected.auth);
@@ -1020,7 +1095,10 @@ export function McpPresetSetup({
 
   const isCredentialsPreset = entry.authMode === "credentials";
   const needsOAuthAuthorize =
-    transport === "http" && Boolean(entry.oauthDcr) && !authStatus?.hasOAuthToken && !authStatus?.hasBearerToken;
+    transport === "http" &&
+    Boolean(entry.oauthDcr || entry.oauthBrokerProvider) &&
+    !authStatus?.hasOAuthToken &&
+    !authStatus?.hasBearerToken;
   const hasAnyCredentialDraft = Boolean(
     bearerDraft.trim() || Object.values(envDraft).some((v) => v.trim())
   );
@@ -1039,13 +1117,15 @@ export function McpPresetSetup({
   const blockerMessage = mcpBlockerText(blocker, en);
 
   const primaryLabel = testing
-    ? en ? "Connecting…" : "正在连接…"
+    ? en ? "Auto-connecting…" : "正在自动授权并连接…"
     : isCredentialsPreset
-      ? hasAnyCredentialDraft || !hasStoredAuth
+      ? hasAnyCredentialDraft
         ? en ? "Save & Auto-Connect" : "保存并自动连接"
-        : en ? "Test connection" : "重新测试连接"
+        : hasStoredAuth
+          ? en ? "Test connection" : "重新测试连接"
+          : en ? "Auto-Detect & Connect" : "一键自动检测并连接"
       : needsOAuthAuthorize
-        ? en ? "One-click Browser Sign-in" : "一键浏览器授权并连接"
+        ? en ? "One-click Auto-Authorize & Connect" : "一键自动授权并连接"
         : savedRecord
           ? en ? "Test connection" : "重新测试连接"
           : en ? "Auto-Connect" : "一键自动连接";
@@ -1128,63 +1208,59 @@ export function McpPresetSetup({
         </div>
       )}
 
-      {/* Credentials-required MCPs: show only the needed token / env key(s) cleanly */}
+      {/* Credentials-required MCPs: auto-detect first, manual entry folded as fallback */}
       {isCredentialsPreset && transport === "http" && (
-        <div className="space-y-2 rounded-xl bg-subtle p-3">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 font-medium text-fg">
-              <KeyRound size={13} />
-              {en ? (entry.bearerHint ?? "Access Token / PAT") : (entry.bearerHintZh ?? "访问令牌（仅存本机 0600 凭证库）")}
-            </span>
-            {authStatus?.hasBearerToken && (
-              <span className="oc-mcp-badge" data-tone="connected">
-                {en ? "Saved " : "已保存 "}
-                {authStatus.bearerHint ?? "••••"}
-              </span>
-            )}
+        <details className="settings-fold rounded-xl bg-subtle p-3" open={manualFallbackOpen}>
+          <summary className="text-xs font-medium text-fg">
+            <ChevronRight size={13} />
+            {en ? "Manual token fallback (optional — auto-detect runs on connect)" : "手动凭证备选（点击上方将自动检测本机/.env/其他编辑器凭证）"}
+          </summary>
+          <div className="mt-2.5 space-y-2">
+            <input
+              type="password"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={busy || testing}
+              value={bearerDraft}
+              onChange={(e) => setBearerDraft(e.target.value)}
+              placeholder={
+                authStatus?.hasBearerToken
+                  ? en ? "Saved — leave blank to keep, or paste new token" : "已保存凭证，留空直接连接或粘贴新令牌替换"
+                  : en ? "Paste token (stored locally with 0600 permissions)" : "仅在自动检测未命中时手动粘贴（仅存本机 0600 凭证库）"
+              }
+            />
           </div>
-          <input
-            type="password"
-            autoComplete="off"
-            className={fieldClass}
-            disabled={busy || testing}
-            value={bearerDraft}
-            onChange={(e) => setBearerDraft(e.target.value)}
-            placeholder={
-              authStatus?.hasBearerToken
-                ? en ? "Saved — leave blank to keep, or paste new token" : "已保存凭证，留空直接连接或粘贴新令牌替换"
-                : en ? "Paste token (stored locally with 0600 permissions)" : "粘贴令牌后点击下方即可自动连接（仅存本机 0600 凭证库）"
-            }
-          />
-        </div>
+        </details>
       )}
 
       {isCredentialsPreset && transport === "stdio" && !!entry.envFields?.length && (
-        <div className="space-y-2 rounded-xl bg-subtle p-3">
-          <div className="inline-flex items-center gap-1.5 text-xs font-medium text-fg">
-            <KeyRound size={13} />
-            {en ? "Required credentials (0600 local vault)" : "填写连接凭证（仅存本机 0600 安全凭证库）"}
+        <details className="settings-fold rounded-xl bg-subtle p-3" open={manualFallbackOpen}>
+          <summary className="text-xs font-medium text-fg">
+            <ChevronRight size={13} />
+            {en ? "Manual credentials fallback (auto-detects env / workspace .env / other editors)" : "手动凭证备选（点击上方将自动检测环境变量、工作区 .env 与其他编辑器）"}
+          </summary>
+          <div className="mt-2.5 space-y-2">
+            {entry.envFields.map((item) => {
+              const saved = authStatus?.envKeys.includes(item.key);
+              return (
+                <label key={item.key} className="grid gap-1 text-xs text-fg-muted">
+                  <span>
+                    {en ? item.label : item.labelZh} <code className="text-[10.5px]">{item.key}</code>
+                  </span>
+                  <input
+                    type={item.secret === false ? "text" : "password"}
+                    autoComplete="off"
+                    className={fieldClass}
+                    disabled={busy || testing}
+                    value={envDraft[item.key] ?? ""}
+                    onChange={(e) => setEnvDraft((prev) => ({ ...prev, [item.key]: e.target.value }))}
+                    placeholder={saved ? (en ? "Saved — leave blank to keep" : "已保存（留空保持不变）") : item.placeholder ?? item.key}
+                  />
+                </label>
+              );
+            })}
           </div>
-          {entry.envFields.map((item) => {
-            const saved = authStatus?.envKeys.includes(item.key);
-            return (
-              <label key={item.key} className="grid gap-1 text-xs text-fg-muted">
-                <span>
-                  {en ? item.label : item.labelZh} <code className="text-[10.5px]">{item.key}</code>
-                </span>
-                <input
-                  type={item.secret === false ? "text" : "password"}
-                  autoComplete="off"
-                  className={fieldClass}
-                  disabled={busy || testing}
-                  value={envDraft[item.key] ?? ""}
-                  onChange={(e) => setEnvDraft((prev) => ({ ...prev, [item.key]: e.target.value }))}
-                  placeholder={saved ? (en ? "Saved — leave blank to keep" : "已保存（留空保持不变）") : item.placeholder ?? item.key}
-                />
-              </label>
-            );
-          })}
-        </div>
+        </details>
       )}
 
       {/* OAuth / stored auth summary bar for non-credentials presets */}
@@ -1227,8 +1303,7 @@ export function McpPresetSetup({
             deviceSigningIn ||
             !name.trim() ||
             !target.trim() ||
-            Boolean(blocker) ||
-            (isCredentialsPreset && !hasStoredAuth && !hasAnyCredentialDraft)
+            Boolean(blocker)
           }
           onClick={() => void connectNow()}
         >

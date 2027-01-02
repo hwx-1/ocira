@@ -72,7 +72,7 @@ describe("统一开关卡片式 MCP 市场与自动连接", () => {
         onToggle={vi.fn()}
       />
     );
-    expect(html).toContain("一键浏览器授权并连接");
+    expect(html).toContain("一键自动授权并连接");
     expect(html).toContain("只读模式");
     expect(html).toContain("打开设置");
     expect(html).toContain("高级配置");
@@ -80,9 +80,9 @@ describe("统一开关卡片式 MCP 市场与自动连接", () => {
     expect(html).not.toContain("team-segments");
   });
 
-  it("需凭证预设直接呈现精简凭证输入与保存并自动连接主按钮", () => {
+  it("GitHub 升级为全自动授权并隐藏手动 PAT 表单，需凭证预设默认提供一键自动检测并连接", () => {
     const github = findMainstreamMcpById("github")!;
-    const html = renderToStaticMarkup(
+    const ghHtml = renderToStaticMarkup(
       <McpPresetSetup
         entry={github}
         busy={false}
@@ -91,8 +91,21 @@ describe("统一开关卡片式 MCP 市场与自动连接", () => {
         onSaved={vi.fn()}
       />
     );
-    expect(html).toContain("保存并自动连接");
-    expect(html).toContain("GitHub 个人访问令牌 PAT");
+    expect(ghHtml).toContain("一键自动授权并连接");
+    expect(ghHtml).not.toContain("GitHub 个人访问令牌 PAT（ghp_");
+
+    const feishu = findMainstreamMcpById("feishu")!;
+    const feishuHtml = renderToStaticMarkup(
+      <McpPresetSetup
+        entry={feishu}
+        busy={false}
+        run={vi.fn()}
+        request={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+    expect(feishuHtml).toContain("一键自动检测并连接");
+    expect(feishuHtml).toContain("手动凭证备选");
   });
 
   it("McpReview 审批弹窗与 OAuth 浮条层级高于插件中心模态框（z-190），并支持细粒度授权与设备码登录", () => {

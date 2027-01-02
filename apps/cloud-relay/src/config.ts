@@ -92,6 +92,30 @@ export const relayConfig = {
     }
   },
 
+  /** 非 DCR MCP 服务端的一键浏览器 OAuth Broker（仅内存短时中转，绝不落库） */
+  mcpOAuth: {
+    github: {
+      clientId: process.env.MCP_GITHUB_OAUTH_CLIENT_ID || process.env.GITHUB_OAUTH_CLIENT_ID || "",
+      clientSecret: process.env.MCP_GITHUB_OAUTH_CLIENT_SECRET || process.env.GITHUB_OAUTH_CLIENT_SECRET || ""
+    },
+    slack: {
+      clientId: process.env.MCP_SLACK_OAUTH_CLIENT_ID || process.env.SLACK_OAUTH_CLIENT_ID || "",
+      clientSecret: process.env.MCP_SLACK_OAUTH_CLIENT_SECRET || process.env.SLACK_OAUTH_CLIENT_SECRET || ""
+    },
+    asana: {
+      clientId: process.env.MCP_ASANA_OAUTH_CLIENT_ID || process.env.ASANA_OAUTH_CLIENT_ID || "",
+      clientSecret: process.env.MCP_ASANA_OAUTH_CLIENT_SECRET || process.env.ASANA_OAUTH_CLIENT_SECRET || ""
+    },
+    feishu: {
+      clientId: process.env.MCP_FEISHU_APP_ID || process.env.FEISHU_OAUTH_APP_ID || "",
+      clientSecret: process.env.MCP_FEISHU_APP_SECRET || process.env.FEISHU_OAUTH_APP_SECRET || ""
+    },
+    figma: {
+      clientId: process.env.MCP_FIGMA_OAUTH_CLIENT_ID || process.env.FIGMA_OAUTH_CLIENT_ID || "",
+      clientSecret: process.env.MCP_FIGMA_OAUTH_CLIENT_SECRET || process.env.FIGMA_OAUTH_CLIENT_SECRET || ""
+    }
+  },
+
   /** 管理端密钥（生成兑换码 / 调账 / 人工完成订单）；空 = 管理端接口全部关闭 */
   adminApiKey: process.env.ADMIN_API_KEY || "",
 

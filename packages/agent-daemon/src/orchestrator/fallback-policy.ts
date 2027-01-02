@@ -57,11 +57,11 @@ export type FallbackPlan =
       modelGuidance: string;
     };
 
-const EXTERNAL_TOOL_RE = /^(?:mcp[._:]|bot[._]mcp[._](?:connect|call)|browser[._])/iu;
+const EXTERNAL_TOOL_RE = /^(?:mcp[._:]|bot[._]mcp[._](?:connect|call|resource|prompt)|browser[._])/iu;
 
-const USER_DENIED_RE = /(?:用户拒绝|本次请求未获准|未获准连接|denied by user|rejected by user|approval rejected|permission denied by user)/iu;
+const USER_DENIED_RE = /(?:用户拒绝|本次请求未获准|未获准连接|denied by user|rejected by user|approval rejected|permission denied by user|已被策略拒绝|从不询问)/iu;
 const QUOTA_RE = /(?:\b(?:429|402)\b|quota|rate[- ]?limit|too many requests|credit[s]?\s*(?:exhausted|insufficient|limit)|usage\s*limit|plan\s*limit|monthly\s*limit|limit\s*exceeded|billing|insufficient_quota|payment required|额度(?:已)?用完|额度不足|配额(?:已)?用完|配额不足|次数(?:已)?用完|调用超限|点数不足|需要升级套餐)/iu;
-const AUTH_RE = /(?:\b(?:401|403)\b|unauthorized|forbidden|invalid[_ ]?token|token[_ ]?expired|authentication|oauth|未授权|尚未完成授权|登录失效|授权已失效|鉴权失败)/iu;
+const AUTH_RE = /(?:\b(?:401|403)\b|unauthorized|forbidden|invalid[_ ]?token|token[_ ]?expired|authentication|oauth|动态 OAuth 注册|未授权|尚未完成授权|未完成授权|登录失效|授权已失效|鉴权失败)/iu;
 const UNAVAILABLE_RE = /(?:\b(?:502|503|504)\b|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|timed?\s*out|service unavailable|server disconnected|connection closed|服务不可用|连接失败|请求超时|连接超时)/iu;
 const UNSUPPORTED_RE = /(?:read[- ]?only|not supported|unsupported|method not found|no write|cannot write|仅可读取|只读模式|不支持写入|未提供写入)/iu;
 
@@ -89,7 +89,7 @@ const DESKTOP_APPS: Array<[RegExp, string]> = [
   [/\b(?:wechat|微信)\b/iu, "WeChat"]
 ];
 
-function extractErrorText(result: unknown): { failed: boolean; text: string } {
+function extractErrorText(result: unknown): { failed: boolean; text: string; code?: string; serverName?: string } {
   if (typeof result === "string") {
     return { failed: QUOTA_RE.test(result) || AUTH_RE.test(result) || UNAVAILABLE_RE.test(result), text: result };
   }
@@ -107,6 +107,8 @@ function extractErrorText(result: unknown): { failed: boolean; text: string } {
   }
   const text = parts.join("\n").trim();
   const status = typeof record.status === "string" ? record.status : "";
+  const code = typeof record.code === "string" ? record.code : undefined;
+  const serverName = typeof record.serverName === "string" ? record.serverName : undefined;
   const failed = Boolean(
     record.isError === true
     || typeof record.error === "string"
@@ -114,7 +116,7 @@ function extractErrorText(result: unknown): { failed: boolean; text: string } {
     || ["error", "failed", "rejected", "denied"].includes(status)
     || (text && QUOTA_RE.test(text))
   );
-  return { failed, text };
+  return { failed, text, code, serverName };
 }
 
 export function inferDesktopAppHint(toolName: string, detail: string, userRequest = ""): string | undefined {
@@ -150,11 +152,15 @@ export function classifyExternalToolFailure(
       return undefined;
     }
   }
-  const { failed, text } = extractErrorText(result);
+  const { failed, text, code, serverName } = extractErrorText(result);
   if (!failed || !text) return undefined;
 
   let kind: ExternalFailureKind | undefined;
-  if (USER_DENIED_RE.test(text)) kind = "user_denied";
+  if (code === "USER_DENIED" || code === "POLICY_DENIED") kind = "user_denied";
+  else if (code === "QUOTA_EXHAUSTED") kind = "quota_exhausted";
+  else if (code === "OAUTH_DCR_BLOCKED" || code === "AUTH_REQUIRED") kind = "auth_required";
+  else if (code === "TIMEOUT" || code === "UNAVAILABLE") kind = "service_unavailable";
+  else if (USER_DENIED_RE.test(text)) kind = "user_denied";
   else if (QUOTA_RE.test(text)) kind = "quota_exhausted";
   else if (AUTH_RE.test(text)) kind = "auth_required";
   else if (UNSUPPORTED_RE.test(text)) kind = "read_only_or_unsupported";
@@ -165,7 +171,7 @@ export function classifyExternalToolFailure(
     toolName,
     kind,
     detail: text.slice(0, 320),
-    appHint: inferDesktopAppHint(toolName, text, userRequest)
+    appHint: inferDesktopAppHint(toolName, [serverName, text].filter(Boolean).join("\n"), userRequest)
   };
 }
 
@@ -224,11 +230,25 @@ export function resolveExecutionFallback(
     };
   }
 
-  if (failure.kind !== "auth_required" && (capabilities.canCreateDocument || capabilities.canWriteWorkspace)) {
+  if (capabilities.canCreateDocument || capabilities.canWriteWorkspace) {
     const localTools = [
-      capabilities.canCreateDocument ? "create_document" : "",
-      capabilities.canWriteWorkspace ? "fs_writeFile / fs_writeAsset" : ""
+      capabilities.canWriteWorkspace ? "fs_writeFile / fs_writeAsset" : "",
+      capabilities.canCreateDocument ? "create_document" : ""
     ].filter(Boolean).join(" 或 ");
+    if (failure.kind === "auth_required") {
+      return {
+        strategy: "local_deliverable",
+        promoteGroup: capabilities.canWriteWorkspace ? "edit" : "document",
+        appHint: failure.appHint,
+        progressNotice: `\n↪ [自动降级] ${failure.toolName} 触发「${label}」，已停止重试该外部服务；若本轮存在本地文件/设计规范交付目标，将继续完成本地交付并注明外部服务待授权。\n`,
+        modelGuidance:
+          `【自动降级策略】外部工具 ${failure.toolName} 因「${label}」无法继续，请停止重试该 MCP 工具。` +
+          `若本轮任务包含可落盘的本地交付目标（如设计规范文档、SVG 设计稿、Tokens JSON、代码或文档，${interchangeHint}），` +
+          `请不要中断整个任务，立即使用 ${localTools} 完成全部本地交付文件，并在交付说明中如实标注 ${targetApp} 远程同步尚未完成授权（切勿编造远程链接或声称已同步）。` +
+          `仅当本轮任务严格依赖读取或修改 ${targetApp} 远程资源且无本地替代交付时，直接向用户说明授权阻塞与配置方式` +
+          (capabilities.canAskUser ? "（必要时可调用 user_ask 确认）" : "") + "。"
+      };
+    }
     return {
       strategy: "local_deliverable",
       promoteGroup: capabilities.canCreateDocument ? "document" : "edit",
