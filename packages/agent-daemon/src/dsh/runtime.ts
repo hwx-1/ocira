@@ -36,6 +36,7 @@ export interface DshRuntimeOptions {
 export interface DshStartManifest extends DshPackageMetadata {
   entry: string;
   config?: unknown;
+  env?: Record<string, string>;
   allowModelProxy?: boolean;
   permissions?: never[];
 }
@@ -83,6 +84,7 @@ export class DshRuntime {
       },
       entry: child.entry,
       packageCode: path.dirname(manifest.entry),
+      ...(manifest.env && Object.keys(manifest.env).length ? { env: manifest.env } : {}),
       capabilities: allowModelProxy ? ["dsh.models.list"] : [],
       adapter: {
         onExit: (code, signal) => {

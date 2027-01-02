@@ -6,6 +6,9 @@ import { matchesOperationTarget, nativeLaunchCommand, trackedTerminalJob, type T
 export type InspectTerminalJob = (taskId: string, jobId: string, signal?: AbortSignal, inspectLaunch?: boolean) => {
   id: string; taskId: string; command: string; status: string; exitCode: number | null; logTail?: string;
   nativeLaunchReady?: boolean;
+  sandboxDenied?: boolean;
+  denialCategory?: string;
+  sandboxHint?: string;
 } | undefined;
 
 export interface NativeLaunchCheck { command: string; ready?: TerminalObservation }
@@ -45,7 +48,14 @@ export function nodeTerminalJobs(taskId: string, inspect: InspectTerminalJob | u
       await reconcile([entry], undefined, { checksOnly: true, onSettled: job => { observed = job; } });
       if (!observed) return result;
       onSettled();
-      return { jobId: observed.id, status: observed.status, exitCode: observed.exitCode, output: observed.logTail ?? "" };
+      return {
+        jobId: observed.id, status: observed.status, exitCode: observed.exitCode, output: observed.logTail ?? "",
+        ...(observed.sandboxDenied && {
+          sandboxDenied: true,
+          ...(observed.denialCategory && { denialCategory: observed.denialCategory }),
+          ...(observed.sandboxHint && { sandboxHint: observed.sandboxHint })
+        })
+      };
     } };
   }
   return { reconcile, singleCheck };

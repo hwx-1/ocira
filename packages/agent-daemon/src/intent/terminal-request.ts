@@ -60,7 +60,7 @@ export function terminalFailureTranscript(raw: string): boolean {
 }
 
 const CODE_CHECK = /(?:单元测试|集成测试|回归(?:测试|验证)?|类型检查|构建|编译|静态(?:审|核|分析)|代码(?:检查|验证|审查|审计)|运行测试|跑测试|\b(?:tests?|build|type-?check|lint|pytest|tsc|vitest|jest|compile|audit|checkstyle)\b)/iu;
-const OPERATION = /(?:终端|环境变量|环境配置|运行环境|安装|依赖包|可执行文件|默认版本|登录状态|服务状态|连通性|健康检查|服务可用|端口|退出码|版本号|命令行|命令输出|命令结果|(?:验证|核对|检查|确认).{0,24}版本|\b(?:shell|cli|version|install|environment|runtime|endpoint|connectivity|health|login|status code|exit code)\b)/iu;
+const OPERATION = /(?:终端|环境变量|环境配置|运行环境|安装|依赖包|可执行文件|默认版本|登录状态|服务状态|连通性|健康检查|服务可用|端口|退出码|版本号|命令行|命令输出|命令结果|真机|实机|模拟器|设备列表|原生启动|沙箱验证|(?:验证|核对|检查|确认).{0,24}版本|\b(?:shell|cli|version|install|environment|runtime|endpoint|connectivity|health|login|status code|exit code|device|simulator|emulator|devicectl|simctl|adb|hdc|real[- ]device)\b)/iu;
 
 /** An ambiguous verifier remains a code check. A runtime receipt must never
  * satisfy code acceptance, even when the planner incorrectly labels the step. */

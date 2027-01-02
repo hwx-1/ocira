@@ -15,6 +15,7 @@ import { installLocalPlugin, installedRecord } from "./plugin-actions";
 import { McpMarketSection, McpPresetSetup } from "./McpMarket";
 import { NpmInstallForm } from "./NpmInstallForm";
 import { PluginResolve } from "./PluginResolve";
+import { ExternalMcpImportSection, OfficialMcpRegistrySearch, SmartMcpImportBox } from "./SmartMcpImport";
 
 export function PluginInstall(
   props: React.ComponentProps<typeof PluginResolve> & {
@@ -46,12 +47,13 @@ export function PluginInstall(
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
   const install = () => run(async () => {
-    const result = await installLocalPlugin({ sourceType: localKind, sourcePath: path, confirmed }, request);
+    const result = await installLocalPlugin({ sourceType: localKind, sourcePath: path, confirmed, autoEnable: true }, request);
     const item = installedRecord(result);
     installed(item.id, item.name);
   });
   const options = [
     ["mcp", en ? "Popular MCP" : "主流 MCP"],
+    ["import", en ? "Smart Paste / Sync" : "智能粘贴 / 同步"],
     ["resolve", en ? "Search & link" : "搜索与链接"],
     ["local", en ? "Local" : "本地文件"],
     ["npm", "npm"]
@@ -92,6 +94,31 @@ export function PluginInstall(
           onSelect={(entry) => setSelectedPreset(entry)}
         />
       )
+    )}
+    {method === "import" && (
+      <div className="space-y-3 pt-2">
+        <SmartMcpImportBox
+          request={request}
+          busy={busy}
+          onImported={(servers) => {
+            if (servers[0]) onUserMcpSaved?.(servers[0]);
+          }}
+        />
+        <ExternalMcpImportSection
+          request={request}
+          busy={busy}
+          onImported={() => {
+            onUserMcpSaved?.({} as BotMcpServerConfig);
+          }}
+        />
+        <OfficialMcpRegistrySearch
+          request={request}
+          busy={busy}
+          onImported={() => {
+            onUserMcpSaved?.({} as BotMcpServerConfig);
+          }}
+        />
+      </div>
     )}
     {method === "resolve" && <PluginResolve {...props} />}
     <div hidden={method !== "local"}>

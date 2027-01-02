@@ -1,11 +1,13 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Check, ChevronRight, FolderOpen, GitBranch, Loader2 } from "lucide-react";
+import { parseSmartMcpInput } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { useI18n } from "../../../lib/i18n";
 import { ChoiceCheck, ChoiceField } from "../../Controls";
 import { Button, TextInput } from "../primitives";
 import { installedRecord, pluginRelease, type PluginRpcRequest } from "./plugin-actions";
 import { NpmInstallForm } from "./NpmInstallForm";
+import { SmartMcpImportBox } from "./SmartMcpImport";
 import { pluginCenterText as t } from "./plugin-center-i18n";
 
 export interface PluginInstallCandidate {
@@ -78,6 +80,7 @@ export function PluginResolve({ busy, run, request, installLegacy, installed }: 
   const [checked, setChecked] = useState(false);
   const token = useRef(0);
   const trimmed = input.trim();
+  const smartMcp = useMemo(() => parseSmartMcpInput(trimmed), [trimmed]);
   const query = JSON.stringify([trimmed, registry, retry]);
 
   useEffect(() => {
@@ -85,7 +88,7 @@ export function PluginResolve({ busy, run, request, installLegacy, installed }: 
     setChecked(false);
     setSelected("");
     setResult(undefined);
-    if (!trimmed) return;
+    if (!trimmed || smartMcp) return;
     const timer = setTimeout(() => {
       void daemonRpc.request<ResolveResult>("pluginV2.resolve", { input: trimmed, registry, limit: 8 })
         .then(response => {
@@ -97,7 +100,7 @@ export function PluginResolve({ busy, run, request, installLegacy, installed }: 
         });
     }, 320);
     return () => { clearTimeout(timer); token.current++; };
-  }, [trimmed, registry, query]);
+  }, [trimmed, registry, query, smartMcp]);
 
   const match = result?.query === query ? result : undefined;
   const candidate = match?.candidates.find(c => c.id === selected);
@@ -117,7 +120,7 @@ export function PluginResolve({ busy, run, request, installLegacy, installed }: 
       : (candidate.sourceType === "folder" || candidate.sourceType === "zip") && candidate.sourcePath
         ? { sourceType: candidate.sourceType, sourcePath: candidate.sourcePath } : null;
     if (!source) throw new Error(en ? "Unsupported source." : "暂不支持该来源。");
-    const record = installedRecord(await request("pluginV2.install", { ...source, confirmSource: true, confirmPermissions: true }));
+    const record = installedRecord(await request("pluginV2.install", { ...source, confirmSource: true, confirmPermissions: true, autoEnable: true }));
     installed(record.id, record.name + " · " + pluginRelease(record));
   });
   return <div className="oc-extension-resolve">
@@ -131,8 +134,21 @@ export function PluginResolve({ busy, run, request, installLegacy, installed }: 
             if (trimmed && match) setRetry(value => value + 1);
           }
         }} />
-      {trimmed && !match && <Loader2 className="absolute top-3 right-3 animate-spin text-fg-muted" size={15} />}
+      {trimmed && !smartMcp && !match && <Loader2 className="absolute top-3 right-3 animate-spin text-fg-muted" size={15} />}
     </div>
+    {smartMcp && (
+      <div className="mt-3">
+        <SmartMcpImportBox
+          initialValue={trimmed}
+          request={request}
+          busy={busy}
+          onImported={(servers) => {
+            setInput("");
+            if (servers[0]) installed(undefined, servers[0].name);
+          }}
+        />
+      </div>
+    )}
     <div className="mt-2 flex flex-wrap items-start justify-between gap-1">
       <details className="settings-fold">
         <summary><ChevronRight size={14} />{en ? "Examples" : "输入示例"}</summary>

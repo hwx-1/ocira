@@ -1,6 +1,15 @@
 import { McpHttpClient } from "./http-client.js";
 import { McpStdioClient } from "./client.js";
-import type { McpExecutionScope, McpApprovalHandler, McpAuditSink, McpServerConfig, McpToolEventSink, McpClientFactory, McpCallContext } from "./types.js";
+import type {
+  McpApprovalHandler,
+  McpAuditSink,
+  McpCallContext,
+  McpClientFactory,
+  McpExecutionScope,
+  McpServerConfig,
+  McpToolDescriptor,
+  McpToolEventSink
+} from "./types.js";
 import { ToolGrants } from "./grants.js";
 import { McpServerPool } from "./server-pool.js";
 import { McpToolInvoker } from "./invocation.js";
@@ -16,11 +25,17 @@ export class McpManager {
     public onUnexpectedExit?: (pluginId: string, error: string) => void,
     emitToolEvent?: McpToolEventSink,
     createClient: McpClientFactory = (config, onExit) => config.url
-      ? new McpHttpClient(config) : new McpStdioClient(config, onExit)
+      ? new McpHttpClient(config, onExit) : new McpStdioClient(config, onExit),
+    public onToolsUpdated?: (pluginId: string, tools: McpToolDescriptor[]) => void
   ) {
     const grants = new ToolGrants();
-    this.servers = new McpServerPool(createClient, id => grants.clear(id),
-      (id, error) => this.onUnexpectedExit?.(id, error), audit);
+    this.servers = new McpServerPool(
+      createClient,
+      id => grants.clear(id),
+      (id, error) => this.onUnexpectedExit?.(id, error),
+      audit,
+      (id, tools) => this.onToolsUpdated?.(id, tools)
+    );
     this.invoker = new McpToolInvoker(this.servers, grants, approve, audit, emitToolEvent);
   }
 
@@ -32,6 +47,16 @@ export class McpManager {
 
   startServer(config: McpServerConfig) { return this.servers.startServer(config); }
   stopServer(pluginId: string) { this.servers.stopServer(pluginId); }
+  refreshTools(pluginId: string) { return this.servers.refreshTools(pluginId); }
+  capabilities(pluginId: string) { return this.servers.capabilities(pluginId); }
+  listResources(pluginId: string) { return this.servers.listResources(pluginId); }
+  readResource(pluginId: string, uri: string, timeoutMs?: number, signal?: AbortSignal) {
+    return this.servers.readResource(pluginId, uri, timeoutMs, signal);
+  }
+  listPrompts(pluginId: string) { return this.servers.listPrompts(pluginId); }
+  getPrompt(pluginId: string, name: string, args?: Record<string, string>, timeoutMs?: number, signal?: AbortSignal) {
+    return this.servers.getPrompt(pluginId, name, args, timeoutMs, signal);
+  }
   listTools(pluginId?: string) { return this.servers.listTools(pluginId); }
   serverIds() { return this.servers.serverIds(); }
   status(pluginId: string) { return this.servers.status(pluginId); }

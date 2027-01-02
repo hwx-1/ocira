@@ -45,6 +45,86 @@ export class CliRpcClient {
 
   constructor(private url: string) {}
 
+  public close() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.removeAllListeners();
+      this.disconnect();
+      try { this.ws.close(); } catch { /* ignore */ }
+      this.ws = null;
+    }
+  }
+
+  /** One-shot connection for non-interactive CLI subcommands (e.g. `myagent mcp ...`). */
+  public connectOnce(timeoutMs = 8_000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.ws) this.close();
+      const socket = new WebSocket(this.url);
+      this.ws = socket;
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          this.close();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => done(new Error(`连接本地 Daemon 超时 (${this.url})，请先启动 Ocira 引擎`)), timeoutMs);
+
+      socket.on("message", (raw) => {
+        try {
+          const data = JSON.parse(raw.toString());
+          if (data.id && this.pending.has(data.id)) {
+            const { resolve: res, reject: rej } = this.pending.get(data.id)!;
+            this.pending.delete(data.id);
+            if (data.error) rej(data.error);
+            else res(data.result);
+          }
+        } catch {
+          // ignore non-JSON frames
+        }
+      });
+
+      socket.on("error", (err) => {
+        done(new Error(`无法连接本地 Daemon (${this.url}): ${err.message || "连接失败"}`));
+      });
+
+      socket.on("close", () => {
+        this.disconnect();
+        done(new Error(`Daemon 连接已关闭 (${this.url})`));
+      });
+
+      socket.on("open", async () => {
+        try {
+          const status = await this.call<AuthStatusResult>("auth.status");
+          if (!status.initialized || status.authenticated) {
+            done();
+            return;
+          }
+          const saved = loadCliSession();
+          if (saved) {
+            const verified = await this.call<AuthVerifyResult>("auth.verify", { token: saved.token });
+            if (verified.valid) {
+              done();
+              return;
+            }
+            clearCliSession();
+          }
+          done(new Error("Daemon 已启用密码保护且本地 CLI 会话未登录，请先运行 `myagent` 登录后再执行 MCP 命令"));
+        } catch (err) {
+          done(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    });
+  }
+
   public connect() {
     if (this.ws) {
       this.ws.removeAllListeners();

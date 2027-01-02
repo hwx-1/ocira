@@ -199,7 +199,15 @@ export class RemotePolicy {
       return "限制项目范围后不开放整机操控";
     }
     if (method === "approval.resolve") {
-      if (p.scope === "conversation") return "仅可在本机桌面端为当前对话设置始终允许";
+      if (
+        p.scope === "conversation" ||
+        p.scope === "server-readonly" ||
+        p.scope === "tool" ||
+        p.scope === "permanent-readonly" ||
+        p.scope === "permanent-tool"
+      ) {
+        return "仅可在本机桌面端为当前对话或任务设置持久授权";
+      }
       const approval = daemonDb.getApproval(String(p.approvalId ?? ""));
       if (approval && daemonDb.getTask(approval.taskId)?.groupId && !this.groups.grants.decide) return "桌面端未开放群聊决策";
       return approval && this.approval(approval.taskId) ? null : "审批不存在、已失效或不在远程开放范围";
@@ -236,7 +244,7 @@ export class RemotePolicy {
     if (String(event.type).startsWith("group.")) return false;
     const payload = event.payload as Fields | undefined;
     if (event.type === "task.artifact_created" || event.type === "computer.action" ||
-        event.desktopOnly || payload?.externalOutput ||
+        event.desktopOnly || payload?.externalOutput || payload?.escalated ||
         (String(event.actionType).startsWith("computer.") && payload?.source === "agent")) return false;
     return String(event.type).startsWith("approval.") ? this.approval(taskId) : this.taskId(taskId);
   }

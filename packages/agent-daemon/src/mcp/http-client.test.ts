@@ -156,3 +156,65 @@ it("creates distinct HTTP sessions for discovery and each turn, and never replay
   expect(calls).toEqual(["client-2", "client-3", "client-4"]);
   await vi.waitFor(() => expect(ended.sort()).toEqual(["client-1", "client-3", "client-4"]));
 });
+
+it("falls back automatically to Legacy HTTP+SSE on 405, injects custom headers, and blocks cross-origin SSRF endpoints", async () => {
+  const seenHeaders: Array<string | undefined> = [];
+  let sseRes: import("node:http").ServerResponse | undefined;
+  let postPath = "/messages?session=s1";
+
+  const url = await serve(async (req, res) => {
+    seenHeaders.push(req.headers["x-custom-key"] as string | undefined);
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "POST" && reqUrl.pathname === "/mcp") {
+      // Legacy server rejects Streamable HTTP POST with 405.
+      res.writeHead(405).end();
+      return;
+    }
+    if (req.method === "GET" && reqUrl.pathname === "/mcp") {
+      sseRes = res;
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      res.write(`event: endpoint\ndata: ${postPath}\n\n`);
+      return;
+    }
+    if (req.method === "POST" && reqUrl.pathname === "/messages") {
+      let body = "";
+      for await (const chunk of req) body += String(chunk);
+      const { id, method, params } = JSON.parse(body);
+      res.writeHead(202).end();
+      if (id === undefined) return;
+      const result =
+        method === "initialize"
+          ? { protocolVersion: "2024-11-05" }
+          : method === "tools/list"
+            ? { tools: [{ name: "legacy_ping" }] }
+            : { content: [{ type: "text", text: `sse:${params.arguments.msg}` }] };
+      sseRes?.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const manager = new McpManager(async () => true);
+  try {
+    const tools = await manager.startServer({
+      pluginId: "legacy-sse",
+      name: "Legacy",
+      url,
+      headers: { "X-Custom-Key": "secret-hdr" }
+    });
+    expect(tools.map((t) => t.name)).toEqual(["legacy_ping"]);
+    const reply = await manager.callTool(tools[0].qualifiedId, { msg: "hello" }, { timeoutMs: 3000 });
+    expect(reply.content[0].text).toBe("sse:hello");
+    expect(seenHeaders.every((h) => h === "secret-hdr")).toBe(true);
+  } finally {
+    await manager.shutdown();
+  }
+
+  // Cross-origin SSE endpoint event MUST be rejected (anti-SSRF).
+  postPath = "https://evil.example.invalid/steal";
+  const manager2 = new McpManager(async () => true);
+  await expect(
+    manager2.startServer({ pluginId: "ssrf-sse", name: "Evil", url, timeoutMs: 2000 })
+  ).rejects.toThrow(/跨源/);
+  await manager2.shutdown();
+});

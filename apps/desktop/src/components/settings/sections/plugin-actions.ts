@@ -10,6 +10,7 @@ export interface LocalPluginInstallInput {
   sourceType: "folder" | "zip";
   sourcePath: string;
   confirmed: boolean;
+  autoEnable?: boolean;
 }
 
 /** 本地安装的唯一参数入口：确认缺失时在 RPC 前失败，避免 UI 误发安装请求。 */
@@ -24,7 +25,8 @@ export async function installLocalPlugin(
     sourceType: input.sourceType,
     sourcePath,
     confirmSource: true,
-    confirmPermissions: true
+    confirmPermissions: true,
+    ...(input.autoEnable ? { autoEnable: true } : {})
   })) as { scanned?: PluginRecordView[] };
 }
 
@@ -37,6 +39,7 @@ export interface NpmPluginInstallInput {
   mcpArgs?: string[];
   registry?: string;
   confirmed: boolean;
+  autoEnable?: boolean;
 }
 
 export async function installNpmPlugin(input: NpmPluginInstallInput, request: PluginRpcRequest): Promise<unknown> {
@@ -57,7 +60,8 @@ export async function installNpmPlugin(input: NpmPluginInstallInput, request: Pl
     version,
     expectedIntegrity,
     confirmSource: true,
-    confirmPermissions: true
+    confirmPermissions: true,
+    ...(input.autoEnable ? { autoEnable: true } : {})
   });
 }
 

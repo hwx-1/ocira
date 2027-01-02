@@ -1,4 +1,5 @@
 import path from "node:path";
+import { parseCodexMcpTomlSections } from "@myagent/protocol-sdk";
 import { isRecord, stringArray, stringValue } from "./frontmatter.js";
 import { readJson, readText } from "./readers.js";
 import { buildRecord, toolCapabilities, fingerprintPlugin } from "./records.js";
@@ -20,11 +21,27 @@ function redactUrl(value: string): string {
   }
 }
 
-function sanitizeServer(name: string, raw: Record<string, unknown>): McpServerConfig {
+interface SanitizedServer extends McpServerConfig {
+  bearerTokenEnvVar?: string;
+  envHeaders?: Record<string, string>;
+}
+
+function sanitizeServer(name: string, raw: Record<string, unknown>): SanitizedServer {
   const env = isRecord(raw.env) ? raw.env : isRecord(raw.environment) ? raw.environment : undefined;
-  const headers = isRecord(raw.headers) ? raw.headers : undefined;
+  const headers = isRecord(raw.headers) ? raw.headers : isRecord(raw.http_headers) ? raw.http_headers : undefined;
+  const envHeadersRaw = isRecord(raw.env_http_headers) ? raw.env_http_headers : undefined;
+  const envHeaders = envHeadersRaw
+    ? Object.fromEntries(
+        Object.entries(envHeadersRaw)
+          .filter(([, v]) => typeof v === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v.trim()))
+          .map(([k, v]) => [k.trim(), String(v).trim()])
+      )
+    : undefined;
+  const rawBearerEnv = stringValue(raw.bearer_token_env_var) ?? stringValue(raw.bearerTokenEnvVar);
+  const bearerTokenEnvVar =
+    rawBearerEnv && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawBearerEnv) ? rawBearerEnv : undefined;
   const command = stringValue(raw.command) ?? stringValue(raw.executable);
-  const url = stringValue(raw.url) ?? stringValue(raw.endpoint);
+  const url = stringValue(raw.url) ?? stringValue(raw.endpoint) ?? stringValue(raw.serverUrl);
   const args = stringArray(raw.args);
   return {
     name,
@@ -41,12 +58,14 @@ function sanitizeServer(name: string, raw: Record<string, unknown>): McpServerCo
       : {}),
     ...(headers ? {
       headers: Object.fromEntries(Object.keys(headers).sort().map((key) => [key, "[redacted]"]))
-    } : {})
+    } : {}),
+    ...(bearerTokenEnvVar ? { bearerTokenEnvVar } : {}),
+    ...(envHeaders && Object.keys(envHeaders).length ? { envHeaders } : {})
   };
 }
 
 export interface ExtractedMcp {
-  servers: McpServerConfig[];
+  servers: SanitizedServer[];
   malformed: number;
   looksLikeMcp: boolean;
 }
@@ -82,69 +101,18 @@ export function extractMcpServers(value: unknown): ExtractedMcp {
   return { servers, malformed, looksLikeMcp: present };
 }
 
-/** Codex 的 mcp_servers 是简单 TOML 表；这里只解析该节的标量/数组，不执行或加载外部 TOML 插件。 */
+/** 解析 Codex TOML `[mcp_servers.<name>]` 及嵌套 `.env` / `.http_headers` / `.env_http_headers` 表（纯静态，不执行任何命令）。 */
 export function parseCodexToml(text: string, rawServers = new Map<string, Record<string, unknown>>()): ExtractedMcp {
-  const sections = new Map<string, string[]>();
-  let current: string[] | undefined;
-  for (const originalLine of text.split(/\r?\n/)) {
-    const line = originalLine.replace(/\s+#.*$/, "").trim();
-    if (!line) continue;
-    const section = /^\[([^\]]+)\]$/.exec(line);
-    if (section) {
-      const name = section[1].trim().replace(/^["']|["']$/g, "");
-      const serverName = name.startsWith("mcp_servers.") ? name.slice("mcp_servers.".length) : "";
-      // [mcp_servers.foo.env] 等嵌套表属于 foo，不是独立 server。
-      current = serverName && !serverName.includes(".") ? [] : undefined;
-      if (current) sections.set(serverName, current);
-      continue;
-    }
-    if (current) current.push(line);
-  }
-
-  const servers: McpServerConfig[] = [];
+  const parsed = parseCodexMcpTomlSections(text);
+  const servers: SanitizedServer[] = [];
   let malformed = 0;
-  for (const [name, lines] of sections) {
-    const raw: Record<string, unknown> = {};
-    for (const line of lines) {
-      const match = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
-      if (!match) continue;
-      const [, key, rawValue] = match;
-      raw[key] = parseTomlScalar(rawValue.trim());
-    }
+  for (const [name, raw] of parsed) {
     rawServers.set(name, raw);
     const server = sanitizeServer(name, raw);
     if (server.command || server.url) servers.push(server);
     else malformed += 1;
   }
-  return { servers, malformed, looksLikeMcp: sections.size > 0 || /mcp_servers\s*=/.test(text) };
-}
-
-function parseTomlScalar(value: string): unknown {
-  if (value === "true") return true;
-  if (value === "false") return false;
-  if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value);
-  if (value.startsWith('"') && value.endsWith('"')) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value.slice(1, -1);
-    }
-  }
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
-  if (value.startsWith("[") && value.endsWith("]")) {
-    const inner = value.slice(1, -1).trim();
-    if (!inner) return [];
-    return inner.split(/,\s*/).map((item) => parseTomlScalar(item.trim().replace(/,$/, "")));
-  }
-  if (value.startsWith("{") && value.endsWith("}")) {
-    const object: Record<string, unknown> = {};
-    for (const part of value.slice(1, -1).split(",")) {
-      const match = /^\s*([^=]+?)\s*=\s*(.+?)\s*$/.exec(part);
-      if (match) object[match[1].replace(/^["']|["']$/g, "")] = parseTomlScalar(match[2]);
-    }
-    return object;
-  }
-  return value;
+  return { servers, malformed, looksLikeMcp: parsed.size > 0 || /mcp_servers\s*=/.test(text) };
 }
 
 interface McpScanOptions {
@@ -226,6 +194,19 @@ export async function scanMcpConfig(
       : `${filePath}#${server.name}`;
     const configDigest = fingerprintPlugin(sections.get(server.name));
     const now = ctx.now();
+    const declaredEnvKeys = [
+      ...new Set([
+        ...Object.keys(server.env ?? {}),
+        ...(server.bearerTokenEnvVar ? [server.bearerTokenEnvVar] : []),
+        ...Object.values(server.envHeaders ?? {})
+      ])
+    ].sort();
+    const headerNames = [
+      ...new Set([
+        ...Object.keys(server.headers ?? {}),
+        ...Object.keys(server.envHeaders ?? {})
+      ])
+    ].sort();
     const found = buildRecord({
       logicalId: server.name,
       name: server.name,
@@ -255,8 +236,10 @@ export async function scanMcpConfig(
         ...(server.args ? { args: server.args } : {}),
         ...(server.cwd ? { cwd: server.cwd } : {}),
         ...(server.url ? { url: server.url } : {}),
+        ...(server.bearerTokenEnvVar ? { bearerTokenEnvVar: server.bearerTokenEnvVar } : {}),
+        ...(server.envHeaders && Object.keys(server.envHeaders).length ? { envHeaders: server.envHeaders } : {}),
         environmentKeys: Object.keys(server.env ?? {}),
-        headerNames: Object.keys(server.headers ?? {}),
+        headerNames,
         configPath: filePath, configDigest,
         ...(options.projectSelection ? { projectSelection: options.projectSelection } : {}),
         started: false
@@ -274,10 +257,10 @@ export async function scanMcpConfig(
             commands: [server.command],
             reason: `启动 MCP Server：${server.command} ${(server.args ?? []).join(" ")}`.slice(0, 500)
           }] : []),
-          ...(server.env && Object.keys(server.env).length ? [{
+          ...(declaredEnvKeys.length ? [{
             permission: "env.read",
-            envKeys: Object.keys(server.env).sort(),
-            reason: "仅传入该 MCP 配置中显式声明的环境变量值"
+            envKeys: declaredEnvKeys,
+            reason: "仅传入该 MCP 配置中显式声明的环境变量或鉴权变量"
           }] : [])
         ]
       }

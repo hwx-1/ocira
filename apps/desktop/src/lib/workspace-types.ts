@@ -53,12 +53,17 @@ export interface ApprovalItem {
   payload: {
     args?: unknown;
     command?: string;
+    serverName?: string;
+    toolName?: string;
+    readOnlyMcp?: boolean;
     filePath?: string;
     unifiedDiff?: string;
     rootPath?: string;
     rootName?: string;
     externalOutput?: true;
     outputBytes?: number;
+    escalated?: true;
+    justification?: string;
     plan?: DagExecutionPlan;
     round?: number;
     workerId?: string;

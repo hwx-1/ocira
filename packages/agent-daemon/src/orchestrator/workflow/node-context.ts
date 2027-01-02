@@ -160,14 +160,15 @@ export function buildNodeContext(
     node.inspectOnly ? "" : node.sessionCheckId
       ? "本步只核对指定设置命令的实际执行和退出码。新终端版本由下一步独立实测。设置中写入的主版本或别名不能证明精确版本相符或不符。不要再次执行或提前核验。末行按命令回执写 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
       : nativeLaunch
-      ? "只验证本步的原生启动条件，不重复启动。将准备工作与启动分开。若项目本身是 Ocira，先准备独立临时目录并通过 MYAGENT_HOME 指向该目录，避免争用当前引擎的配置锁。不要退出正在使用的实例。用 background=true 单独运行指定命令，保留原始日志，不要附加管道、重定向或 echo。macOS 常驻服务可在 Cargo 已输出 Running 应用二进制路径且对应子进程稳定运行后报告启动，宿主会独立核对。其他情况须核实退出码和输出。说明仍在运行的实例，验收后仅关闭自己启动的实例。启动不代表界面验收通过。末行单独写 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
+      ? "只验证本步的原生启动条件，不重复启动。将准备工作与启动分开。若项目本身是 Ocira，先准备独立临时目录并通过 MYAGENT_HOME 指向该目录，避免争用当前引擎的配置锁。不要退出正在使用的实例。用 background=true 单独运行指定命令，保留原始日志，不要附加管道、重定向或 echo。默认遵守当前沙箱策略；若原生桌面启动被系统沙箱（如 macOS WindowServer / LaunchServices / Cargo 缓存）拦截，请传 escalated=true 与具体 justification 申请单次本机人工审批，不更改全局沙箱设置。macOS 常驻服务可在 Cargo 已输出 Running 应用二进制路径且对应子进程稳定运行后报告启动，宿主会独立核对。其他情况须核实退出码和输出。说明仍在运行的实例，验收后仅关闭自己启动的实例。启动不代表界面验收通过。末行单独写 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
       : node.verificationKind === "operation"
-      ? "【操作验收】只执行本步要求的命令和必要核对，按实际退出码及关键输出判断，勿改用无关的测试或构建。每项单独调用终端，避免管道、分号、重定向和兜底成功掩盖退出码。不能重复安装或写入来验证已有成果。后台任务需确认终态。新会话的默认值必须在独立会话中直接核验，区分交互式和非交互式环境。末行单独输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
+      ? "【操作验收】只执行本步要求的命令和必要核对，按实际退出码及关键输出判断，勿改用无关的测试或构建。每项单独调用终端，避免管道、分号、重定向和兜底成功掩盖退出码。不能重复安装或写入来验证已有成果。后台任务需确认终态。新会话的默认值必须在独立会话中直接核验，区分交互式和非交互式环境。默认先在沙箱内执行；若真机验证（iOS/Android/HarmonyOS）、模拟器、原生桌面启动或宿主工具链被沙箱拦截，可对单条命令传 escalated=true 与具体 justification 申请本机人工审批。末行单独输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
       : node.isVerificationStep && staticVerificationOnly([node.title, node.instruction].join("\n"), node.verificationKind)
       ? "【静态核查】实际读取相关源码或非空代码差异，按要求说明发现与依据。不要执行命令或修改文件，不得把静态审查表述为测试通过。"
       : node.isVerificationStep
       ? "【验证规范】确认待验证的改动后运行本节点所需的集成测试、类型检查或构建，不重复与验收无关的命令。" +
         "每项检查单独调用终端，可用 cd 目录 && 检查命令。工具会返回退出码，不要追加 echo、管道或兜底命令。" +
+        "默认在系统沙箱内完成验证；若因真机验证、模拟器、原生桌面启动或工作区外工具链缓存（如 Xcode DerivedData / Gradle / Cargo）被沙箱拦截，可对单条命令传 escalated=true 与具体 justification 申请本机人工审批。" +
         "临时脚本也须使用获准的工作区相对路径；没有写权限时使用现有只读验证，不改用其他工具绕过限制。" +
         "若明确要求仅做静态核查，须实际读取相关源码并注明未运行测试。后台检查须等到结果明确。" +
         "请在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]；不得把声明代替真实工具回执。"

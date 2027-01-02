@@ -1,5 +1,18 @@
 import { McpExecutionPool } from "./execution-pool.js";
-import type { McpExecutionScope, McpAuditSink, McpServerConfig, McpToolDescriptor, McpClientFactory, McpClient } from "./types.js";
+import type {
+  McpAuditSink,
+  McpClient,
+  McpClientFactory,
+  McpExecutionScope,
+  McpPromptDefinition,
+  McpPromptGetResult,
+  McpResourceDefinition,
+  McpResourceReadResult,
+  McpResourceTemplateDefinition,
+  McpServerCapabilities,
+  McpServerConfig,
+  McpToolDescriptor
+} from "./types.js";
 import { sourceToken, toModelFunctionName } from "./tool-identity.js";
 
 interface ServerEntry {
@@ -8,6 +21,7 @@ interface ServerEntry {
   tools: McpToolDescriptor[];
   status: "stopped" | "starting" | "running" | "error";
   lastError?: string;
+  refreshing?: Promise<McpToolDescriptor[]>;
 }
 
 export class McpServerPool {
@@ -29,9 +43,36 @@ export class McpServerPool {
     private readonly createClient: McpClientFactory,
     private readonly clearGrants: (id: string) => void,
     private readonly onUnexpectedExit: (id: string, error: string) => void,
-    private readonly audit?: McpAuditSink
+    private readonly audit?: McpAuditSink,
+    private readonly onToolsUpdated?: (id: string, tools: McpToolDescriptor[]) => void
   ) {
-    this.executions = new McpExecutionPool(createClient, audit);
+    this.executions = new McpExecutionPool(createClient, audit, (id) => {
+      void this.refreshTools(id).catch(() => {});
+    });
+  }
+
+  private publishTools(key: string, entry: ServerEntry, rawTools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown>; annotations?: McpToolDescriptor["annotations"] }>): McpToolDescriptor[] {
+    const token = sourceToken(key);
+    const used = new Set<string>();
+    const descriptors: McpToolDescriptor[] = [];
+    for (const tool of rawTools) {
+      const qualifiedId = `mcp:${token}:${tool.name}`;
+      const modelFunctionName = toModelFunctionName(qualifiedId);
+      if (used.has(modelFunctionName)) throw new Error(`MCP 工具名冲突: ${tool.name}`);
+      used.add(modelFunctionName);
+      const owner = this.modelNameOwners.get(modelFunctionName);
+      if (owner && owner !== qualifiedId && !entry.tools.some((existing) => existing.qualifiedId === owner)) {
+        throw new Error(`模型函数名已被其他来源占用: ${modelFunctionName}`);
+      }
+      descriptors.push({ ...tool, pluginId: key, serverName: entry.config.name, qualifiedId, modelFunctionName });
+    }
+    this.release(entry);
+    entry.tools = descriptors;
+    for (const item of descriptors) {
+      this.modelNameOwners.set(item.modelFunctionName, item.qualifiedId);
+      this.byId.set(item.qualifiedId, item);
+    }
+    return [...entry.tools];
   }
 
   public async startServer(config: McpServerConfig): Promise<McpToolDescriptor[]> {
@@ -55,6 +96,9 @@ export class McpServerPool {
       this.onUnexpectedExit(key, current.lastError);
     });
     const entry: ServerEntry = { config, client, tools: [], status: "starting" };
+    client.onToolsChanged = () => {
+      void this.refreshTools(key).catch(() => {});
+    };
     this.servers.set(key, entry);
     try {
       await client.start();
@@ -62,27 +106,10 @@ export class McpServerPool {
       this.audit?.({ pluginId: key, action: "process_started", decision: "allowed", summary: `启动 MCP ${config.name}` });
       const response = await client.listTools();
       if (this.servers.get(key) !== entry || entry.status !== "starting") throw new Error("MCP 服务已停止");
-      const token = sourceToken(key);
-      const used = new Set<string>();
-      const descriptors: McpToolDescriptor[] = [];
-      for (const tool of response.tools ?? []) {
-        const qualifiedId = `mcp:${token}:${tool.name}`;
-        const modelFunctionName = toModelFunctionName(qualifiedId);
-        if (used.has(modelFunctionName)) throw new Error(`MCP 工具名冲突: ${tool.name}`);
-        used.add(modelFunctionName);
-        const owner = this.modelNameOwners.get(modelFunctionName);
-        if (owner && owner !== qualifiedId) throw new Error(`模型函数名已被其他来源占用: ${modelFunctionName}`);
-        descriptors.push({ ...tool, pluginId: key, serverName: config.name, qualifiedId, modelFunctionName });
-      }
-      // Publish both indexes together after validating every descriptor.
-      entry.tools = descriptors;
-      for (const item of descriptors) {
-        this.modelNameOwners.set(item.modelFunctionName, item.qualifiedId);
-        this.byId.set(item.qualifiedId, item);
-      }
+      const descriptors = this.publishTools(key, entry, response.tools ?? []);
       entry.status = "running";
       entry.lastError = undefined;
-      return [...entry.tools];
+      return descriptors;
     } catch (error) {
       this.release(entry);
       if (entry.status !== "stopped") {
@@ -103,6 +130,83 @@ export class McpServerPool {
     entry.client.stop();
     this.clearGrants(pluginId);
     this.audit?.({ pluginId, action: "process_exited", decision: "recorded", summary: `停止 MCP ${entry.config.name}` });
+  }
+
+  /** Atomically re-fetch and republish tools for a running server (e.g. on `notifications/tools/list_changed`). */
+  public async refreshTools(pluginId: string): Promise<McpToolDescriptor[]> {
+    const entry = this.servers.get(pluginId);
+    if (!entry || entry.status !== "running" || !entry.client.isRunning() || entry.config.current?.() === false) {
+      return [];
+    }
+    if (entry.refreshing) return entry.refreshing;
+    const job = (async () => {
+      const response = await entry.client.listTools();
+      if (this.servers.get(pluginId) !== entry || entry.status !== "running" || entry.config.current?.() === false) {
+        return [];
+      }
+      const updated = this.publishTools(pluginId, entry, response.tools ?? []);
+      this.onToolsUpdated?.(pluginId, updated);
+      return updated;
+    })();
+    entry.refreshing = job;
+    try {
+      return await job;
+    } finally {
+      if (entry.refreshing === job) entry.refreshing = undefined;
+    }
+  }
+
+  public capabilities(pluginId: string): McpServerCapabilities {
+    const entry = this.servers.get(pluginId);
+    if (!entry || entry.status !== "running") return {};
+    return entry.client.capabilities?.() ?? {};
+  }
+
+  private runningEntry(pluginId: string): ServerEntry {
+    const entry = this.servers.get(pluginId);
+    if (!entry || entry.status !== "running" || !entry.client.isRunning() || entry.config.current?.() === false) {
+      throw new Error("MCP 服务未运行或授权已失效");
+    }
+    return entry;
+  }
+
+  public async listResources(pluginId: string): Promise<{ resources: McpResourceDefinition[]; resourceTemplates: McpResourceTemplateDefinition[] }> {
+    const entry = this.runningEntry(pluginId);
+    const [res, tpl] = await Promise.all([
+      entry.client.listResources ? entry.client.listResources() : Promise.resolve({ resources: [] }),
+      entry.client.listResourceTemplates
+        ? entry.client.listResourceTemplates().catch(() => ({ resourceTemplates: [] }))
+        : Promise.resolve({ resourceTemplates: [] })
+    ]);
+    return { resources: res.resources ?? [], resourceTemplates: tpl.resourceTemplates ?? [] };
+  }
+
+  public async readResource(pluginId: string, uri: string, timeoutMs = 30_000, signal?: AbortSignal): Promise<McpResourceReadResult> {
+    const entry = this.runningEntry(pluginId);
+    if (!entry.client.readResource) throw new Error("当前 MCP 客户端不支持读取资源");
+    const result = await entry.client.readResource(uri, timeoutMs, signal);
+    this.runningEntry(pluginId);
+    return result;
+  }
+
+  public async listPrompts(pluginId: string): Promise<{ prompts: McpPromptDefinition[] }> {
+    const entry = this.runningEntry(pluginId);
+    if (!entry.client.listPrompts) return { prompts: [] };
+    return entry.client.listPrompts();
+  }
+
+  public async getPrompt(
+    pluginId: string,
+    name: string,
+    args?: Record<string, string>,
+    timeoutMs = 30_000,
+    signal?: AbortSignal
+  ): Promise<McpPromptGetResult> {
+    const entry = this.runningEntry(pluginId);
+    if (!entry.client.getPrompt) throw new Error("当前 MCP 客户端不支持读取提示词模板");
+    const result = await entry.client.getPrompt(name, args, timeoutMs, signal);
+    this.runningEntry(pluginId);
+    return result;
   }
 
   public listTools(pluginId?: string): McpToolDescriptor[] {

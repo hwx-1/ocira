@@ -156,6 +156,38 @@ export const PluginPanelManifestSchema = z.object({
 });
 export type PluginPanelManifest = z.infer<typeof PluginPanelManifestSchema>;
 
+/** Declarative configuration field rendered automatically by Plugin Center (0600 vault-backed). */
+export const PluginConfigFieldSchema = z.object({
+  key: z.string().min(1).max(96),
+  label: z.string().min(1).max(160),
+  labelZh: z.string().max(160).optional(),
+  type: z.enum(["string", "secret", "boolean", "select", "directory", "file"]).default("string"),
+  required: z.boolean().default(false).optional(),
+  defaultValue: z.union([z.string(), z.boolean()]).optional(),
+  placeholder: z.string().max(240).optional(),
+  options: z.array(z.object({ value: z.string(), label: z.string(), labelZh: z.string().optional() })).max(64).optional(),
+  envKey: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/).optional(),
+  argFlag: z.string().max(80).optional(),
+  headerName: z.string().max(120).optional()
+});
+export type PluginConfigField = z.infer<typeof PluginConfigFieldSchema>;
+
+/** Declarative Auth Provider for Antigravity-style zero-parameter plugin sign-in. */
+export const PluginAuthProviderSchema = z.object({
+  id: z.string().min(1).max(80),
+  label: z.string().min(1).max(120),
+  labelZh: z.string().max(120).optional(),
+  kind: z.enum(["oauth2-pkce", "oauth2-device", "mcp-oauth", "api-key"]),
+  authorizationUrl: z.string().url().optional(),
+  tokenUrl: z.string().url().optional(),
+  deviceAuthorizationUrl: z.string().url().optional(),
+  clientId: z.string().max(240).optional(),
+  scopes: z.array(z.string()).max(64).optional(),
+  headerName: z.string().max(120).optional(),
+  envKey: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/).optional()
+});
+export type PluginAuthProvider = z.infer<typeof PluginAuthProviderSchema>;
+
 export const PluginManifestSchema = z.object({
   schemaVersion: z.literal(PLUGIN_MANIFEST_SCHEMA_VERSION),
   id: z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._@/-]*$/),
@@ -171,6 +203,8 @@ export const PluginManifestSchema = z.object({
   depends: z.array(PluginDependencySchema).default([]),
   apiVersion: z.string().default(PLUGIN_EXTENSION_API_VERSION),
   permissions: z.array(PluginPermissionRequestSchema).default([]),
+  configSchema: z.array(PluginConfigFieldSchema).default([]).optional(),
+  authProviders: z.array(PluginAuthProviderSchema).default([]).optional(),
   platforms: z.array(z.enum(["darwin", "linux", "win32"])).default([]),
   panel: PluginPanelManifestSchema.optional(),
   homepage: z.string().url().optional(),

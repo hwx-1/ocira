@@ -309,4 +309,35 @@ describe("AgentExecutionGovernor", () => {
       stalledSteps: 4
     });
   });
+
+  it("nudges repeated OS sandbox denials toward Codex-style escalated approval instead of misclassifying them as human rejections", () => {
+    const governor = new AgentExecutionGovernor({ verification: true });
+    const tools = ["pty_execCommand", "job_status"];
+    let seq = 0;
+    const denied = () => governor.evaluate(stepMessages("pty_execCommand", { command: "xcrun devicectl " + ++seq }, {
+      exitCode: 1,
+      sandboxDenied: true,
+      denialCategory: "host-service",
+      output: "CoreDeviceService denied"
+    }, `sd${seq}`), tools);
+
+    expect(denied()).toEqual({ action: "continue" });
+    const nudge = denied();
+    expect(nudge).toMatchObject({ action: "nudge", reason: "blocked-tools" });
+    if (nudge.action === "nudge") {
+      expect(nudge.message).toContain("escalated=true");
+      expect(nudge.message).toContain("justification");
+    }
+
+    // Successful escalated execution resets the sandbox-denial counter
+    expect(governor.evaluate(stepMessages("pty_execCommand", {
+      command: "xcrun devicectl list devices", escalated: true, justification: "真机验证"
+    }, { exitCode: 0, escalated: true, output: "iPhone connected" }, "ok1"), tools)).toEqual({ action: "continue" });
+
+    // Persistent unpivoted sandbox denials still stop cleanly at step 4
+    expect(denied()).toEqual({ action: "continue" });
+    expect(denied()).toMatchObject({ action: "nudge", reason: "blocked-tools" });
+    expect(denied()).toEqual({ action: "continue" });
+    expect(denied()).toMatchObject({ action: "stop", reason: "blocked-tools" });
+  });
 });

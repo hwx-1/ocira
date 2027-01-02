@@ -1,14 +1,18 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { McpEndpointProbeResult } from "@myagent/protocol-sdk";
 import { hostFetch } from "../system/host-http.js";
 import {
   canonicalMcpUrl,
+  clearMcpAccountOAuthTokens,
   clearMcpAuth,
   mcpAuthKey,
   readMcpAuthRecord,
+  saveMcpAccountOAuthTokens,
   saveMcpOAuthTokens,
   type StoredMcpOAuthTokens
 } from "./oauth-store.js";
+import { initializeMcp } from "./protocol.js";
 
 export interface WwwAuthenticateParams {
   resourceMetadata?: string;
@@ -23,6 +27,8 @@ export interface DiscoveredOAuthMetadata {
   authorizationEndpoint: string;
   tokenEndpoint: string;
   registrationEndpoint?: string;
+  deviceAuthorizationEndpoint?: string;
+  clientIdMetadataDocumentSupported?: boolean;
   tokenEndpointAuthMethods?: readonly string[];
 }
 
@@ -172,10 +178,30 @@ export async function discoverMcpOAuthMetadata(
       typeof asm.registration_endpoint === "string"
         ? assertSafeOAuthUrl(asm.registration_endpoint, "动态注册端点")
         : undefined,
+    deviceAuthorizationEndpoint:
+      typeof asm.device_authorization_endpoint === "string"
+        ? assertSafeOAuthUrl(asm.device_authorization_endpoint, "设备码端点")
+        : undefined,
+    clientIdMetadataDocumentSupported: asm.client_id_metadata_document_supported === true,
     tokenEndpointAuthMethods: Array.isArray(asm.token_endpoint_auth_methods_supported)
       ? asm.token_endpoint_auth_methods_supported.filter((m): m is string => typeof m === "string")
       : undefined
   };
+}
+
+function resolveCimdClientId(explicit?: string): string | undefined {
+  const candidate = (explicit ?? process.env.OCIRA_MCP_CLIENT_METADATA_URL ?? "").trim();
+  if (!candidate) return undefined;
+  try {
+    const u = new URL(candidate);
+    const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
+    if ((u.protocol === "https:" || (u.protocol === "http:" && loopback)) && !u.username && !u.password && u.pathname.length > 1) {
+      return u.href;
+    }
+  } catch {
+    /* ignore invalid env */
+  }
+  return undefined;
 }
 
 async function parseTokenResponse(response: Response): Promise<Record<string, unknown>> {
@@ -240,9 +266,16 @@ function buildStoredToken(
   };
 }
 
-export async function refreshMcpOAuthToken(mcpUrl: string, signal: AbortSignal): Promise<string | undefined> {
+export async function refreshMcpOAuthToken(
+  mcpUrl: string,
+  signal: AbortSignal,
+  accountId?: string
+): Promise<string | undefined> {
   const key = mcpAuthKey({ url: mcpUrl });
-  const existing = readMcpAuthRecord(key)?.oauth;
+  const record = readMcpAuthRecord(key);
+  const resolvedAccountId = accountId ?? record?.activeAccountId;
+  const accountOAuth = resolvedAccountId ? record?.accounts?.[resolvedAccountId]?.oauth : undefined;
+  const existing = accountOAuth ?? record?.oauth;
   if (!existing?.refreshToken || !existing.tokenEndpoint || !existing.clientId) return undefined;
 
   const form = new URLSearchParams({
@@ -266,7 +299,8 @@ export async function refreshMcpOAuthToken(mcpUrl: string, signal: AbortSignal):
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       if (response.status === 400 || response.status === 401) {
-        clearMcpAuth(key, "oauth");
+        if (accountOAuth && resolvedAccountId) clearMcpAccountOAuthTokens(key, resolvedAccountId);
+        else clearMcpAuth(key, "oauth");
       }
       return undefined;
     }
@@ -280,7 +314,11 @@ export async function refreshMcpOAuthToken(mcpUrl: string, signal: AbortSignal):
       fallbackRefreshToken: existing.refreshToken,
       fallbackScope: existing.scope
     });
-    saveMcpOAuthTokens(key, updated);
+    if (accountOAuth && resolvedAccountId) {
+      saveMcpAccountOAuthTokens(key, resolvedAccountId, updated);
+    } else {
+      saveMcpOAuthTokens(key, updated);
+    }
     return updated.accessToken;
   } catch {
     return undefined;
@@ -371,6 +409,8 @@ export interface AuthorizeMcpOAuthOptions {
   wwwAuthenticate?: string | null;
   signal: AbortSignal;
   openBrowser: (authUrl: string) => void | Promise<void>;
+  /** Optional MCP 2025-11 Client ID Metadata Document URL (CIMD). */
+  clientMetadataUrl?: string;
   timeoutMs?: number;
 }
 
@@ -476,22 +516,38 @@ async function runOAuthFlow(key: string, options: AuthorizeMcpOAuthOptions): Pro
     const saved = readMcpAuthRecord(key);
     let clientId = saved?.clientId;
     let clientSecret = saved?.clientSecret;
+    const cimdUrl = resolveCimdClientId(options.clientMetadataUrl);
 
     if (!clientId) {
-      if (!metadata.registrationEndpoint) {
+      // MCP 2025-11 CIMD takes precedence when advertised by the authorization server.
+      if (metadata.clientIdMetadataDocumentSupported && cimdUrl) {
+        clientId = cimdUrl;
+      } else if (metadata.registrationEndpoint) {
+        try {
+          const registered = await registerDynamicClient(
+            metadata.registrationEndpoint,
+            redirectUri,
+            serverName,
+            metadata.tokenEndpointAuthMethods,
+            signal
+          );
+          clientId = registered.clientId;
+          clientSecret = registered.clientSecret;
+        } catch (regErr) {
+          // Graceful fallback to CIMD if DCR returned 403/rejected and CIMD URL is available.
+          if (cimdUrl) {
+            clientId = cimdUrl;
+          } else {
+            throw regErr;
+          }
+        }
+      } else if (cimdUrl) {
+        clientId = cimdUrl;
+      } else {
         throw new Error(
           `${serverName} 暂不支持动态 OAuth 注册。请在 Ocira 服务配置的安全凭证区填入访问令牌（PAT / Bearer Token）或自定义 OAuth Client ID。`
         );
       }
-      const registered = await registerDynamicClient(
-        metadata.registrationEndpoint,
-        redirectUri,
-        serverName,
-        metadata.tokenEndpointAuthMethods,
-        signal
-      );
-      clientId = registered.clientId;
-      clientSecret = registered.clientSecret;
     }
 
     const authUrl = new URL(metadata.authorizationEndpoint);
@@ -546,5 +602,255 @@ async function runOAuthFlow(key: string, options: AuthorizeMcpOAuthOptions): Pro
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);
     closeServer();
+  }
+}
+
+export interface AuthorizeMcpDeviceFlowOptions {
+  mcpUrl: string;
+  serverName: string;
+  deviceAuthorizationEndpoint: string;
+  tokenEndpoint: string;
+  clientId: string;
+  scope?: string;
+  signal: AbortSignal;
+  openBrowser?: (url: string) => void | Promise<void>;
+  onDeviceCode?: (info: {
+    userCode: string;
+    verificationUri: string;
+    verificationUriComplete?: string;
+    expiresIn: number;
+  }) => void;
+  accountLabel?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * RFC 8628 OAuth 2.0 Device Authorization Grant for providers without anonymous DCR
+ * (e.g. GitHub): zero manual PAT creation, zero Client Secret required.
+ */
+export async function authorizeMcpDeviceFlow(options: AuthorizeMcpDeviceFlowOptions): Promise<string> {
+  const {
+    mcpUrl,
+    deviceAuthorizationEndpoint,
+    tokenEndpoint,
+    clientId,
+    scope,
+    signal,
+    openBrowser,
+    onDeviceCode,
+    accountLabel,
+    timeoutMs = 300_000
+  } = options;
+  signal.throwIfAborted();
+  const safeDeviceUrl = assertSafeOAuthUrl(deviceAuthorizationEndpoint, "设备授权端点");
+  const safeTokenUrl = assertSafeOAuthUrl(tokenEndpoint, "令牌端点");
+
+  const initBody = new URLSearchParams({ client_id: clientId });
+  if (scope?.trim()) initBody.set("scope", scope.trim());
+
+  const initRes = await hostFetch(safeDeviceUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json"
+    },
+    body: initBody.toString(),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+  });
+  if (!initRes.ok) {
+    void initRes.body?.cancel().catch(() => {});
+    throw new Error(`发起 OAuth 设备码授权失败 (HTTP ${initRes.status})`);
+  }
+  const initData = await parseTokenResponse(initRes);
+  const deviceCode = typeof initData.device_code === "string" ? initData.device_code.trim() : "";
+  const userCode = typeof initData.user_code === "string" ? initData.user_code.trim() : "";
+  const verificationUri = typeof initData.verification_uri === "string" ? initData.verification_uri.trim() : "";
+  const verificationUriComplete =
+    typeof initData.verification_uri_complete === "string" && initData.verification_uri_complete.trim()
+      ? assertSafeOAuthUrl(initData.verification_uri_complete.trim(), "设备验证页")
+      : undefined;
+  const expiresIn = Math.max(30, Number(initData.expires_in) || 600);
+  let intervalMs = Math.max(1000, (Number(initData.interval) || 5) * 1000);
+
+  if (!deviceCode || !userCode || !verificationUri) {
+    throw new Error("设备码授权服务返回缺少 device_code / user_code / verification_uri");
+  }
+  const safeVerificationUri = assertSafeOAuthUrl(verificationUri, "设备验证页");
+
+  onDeviceCode?.({
+    userCode,
+    verificationUri: safeVerificationUri,
+    ...(verificationUriComplete ? { verificationUriComplete } : {}),
+    expiresIn
+  });
+  if (openBrowser) {
+    await openBrowser(verificationUriComplete ?? safeVerificationUri);
+  }
+
+  const deadline = Date.now() + Math.min(timeoutMs, expiresIn * 1000);
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, Math.min(intervalMs, Math.max(200, deadline - Date.now())));
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error("设备码授权已取消"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    const pollBody = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: deviceCode,
+      client_id: clientId
+    });
+    const pollRes = await hostFetch(safeTokenUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json"
+      },
+      body: pollBody.toString(),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+    });
+    const pollData = await parseTokenResponse(pollRes);
+    const err = typeof pollData.error === "string" ? pollData.error : "";
+    if (err === "authorization_pending") continue;
+    if (err === "slow_down") {
+      intervalMs += 5000;
+      continue;
+    }
+    if (err === "expired_token") throw new Error("设备码已过期，请重新发起登录");
+    if (err === "access_denied") throw new Error("已在浏览器取消设备码授权");
+    if (err) throw new Error(`设备码授权失败：${String(pollData.error_description ?? err)}`);
+
+    const stored = buildStoredToken(pollData, {
+      clientId,
+      tokenEndpoint: safeTokenUrl,
+      resource: canonicalMcpUrl(mcpUrl),
+      fallbackScope: scope
+    });
+    const key = mcpAuthKey({ url: mcpUrl });
+    saveMcpOAuthTokens(key, stored, accountLabel ? { label: accountLabel } : undefined);
+    return stored.accessToken;
+  }
+
+  throw new Error("等待设备码授权超时，请重试");
+}
+
+/**
+ * Lightweight endpoint auto-probe: inspects any pasted HTTP(S) MCP URL to detect
+ * transport (Streamable HTTP vs Legacy SSE) and auth requirements (none / CIMD / DCR / Device / Credentials)
+ * without requiring the user to guess or manually configure parameters.
+ */
+export async function probeMcpEndpoint(rawUrl: string, signal: AbortSignal): Promise<McpEndpointProbeResult> {
+  const url = canonicalMcpUrl(rawUrl);
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+
+  const classifyUnauthorized = async (
+    transport: "streamable-http" | "sse" | "unknown",
+    wwwAuthenticate: string | null
+  ): Promise<McpEndpointProbeResult> => {
+    try {
+      const meta = await discoverMcpOAuthMetadata(url, wwwAuthenticate, timeout);
+      const authMode = meta.clientIdMetadataDocumentSupported
+        ? "oauth-cimd"
+        : meta.registrationEndpoint
+          ? "oauth-dcr"
+          : meta.deviceAuthorizationEndpoint
+            ? "oauth-device"
+            : "credentials";
+      return {
+        url,
+        reachable: true,
+        transport,
+        authMode,
+        authorizationServer: new URL(meta.authorizationEndpoint).origin,
+        ...(meta.scope ? { scopes: meta.scope.split(/\s+/).filter(Boolean) } : {})
+      };
+    } catch {
+      return { url, reachable: true, transport, authMode: "credentials" };
+    }
+  };
+
+  try {
+    const res = await hostFetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream"
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: initializeMcp() }),
+      redirect: "error",
+      credentials: "omit",
+      signal: timeout
+    });
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    const wwwAuth = res.headers.get("www-authenticate");
+
+    if (res.status === 401 || res.status === 403) {
+      void res.body?.cancel().catch(() => {});
+      return classifyUnauthorized("streamable-http", wwwAuth);
+    }
+    if (res.ok && (contentType.includes("application/json") || contentType.includes("text/event-stream"))) {
+      let protocolVersion: string | undefined;
+      try {
+        if (contentType.includes("application/json")) {
+          const data = (await res.json()) as { result?: { protocolVersion?: string } };
+          protocolVersion = data?.result?.protocolVersion;
+        } else {
+          void res.body?.cancel().catch(() => {});
+        }
+      } catch {
+        /* ignore */
+      }
+      return {
+        url,
+        reachable: true,
+        transport: "streamable-http",
+        authMode: "none",
+        ...(protocolVersion ? { protocolVersion } : {})
+      };
+    }
+    void res.body?.cancel().catch(() => {});
+
+    // Fallback probe for Legacy HTTP+SSE servers (405 Method Not Allowed / 404 / 400 on POST).
+    if ([400, 404, 405, 406].includes(res.status)) {
+      const sseRes = await hostFetch(url, {
+        method: "GET",
+        headers: { Accept: "text/event-stream" },
+        redirect: "error",
+        credentials: "omit",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(6_000)])
+      });
+      const sseType = (sseRes.headers.get("content-type") ?? "").toLowerCase();
+      const sseAuth = sseRes.headers.get("www-authenticate");
+      void sseRes.body?.cancel().catch(() => {});
+      if (sseRes.status === 401 || sseRes.status === 403) {
+        return classifyUnauthorized("sse", sseAuth);
+      }
+      if (sseRes.ok && sseType.includes("text/event-stream")) {
+        return { url, reachable: true, transport: "sse", authMode: "none" };
+      }
+    }
+
+    return {
+      url,
+      reachable: res.status < 500,
+      transport: "unknown",
+      authMode: "credentials",
+      detail: `HTTP ${res.status}`
+    };
+  } catch (err) {
+    return {
+      url,
+      reachable: false,
+      transport: "unknown",
+      authMode: "credentials",
+      detail: err instanceof Error ? err.message : String(err)
+    };
   }
 }

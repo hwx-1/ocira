@@ -79,6 +79,12 @@ describe("conversation decision queue", () => {
     expect(reviewable(approval)).toBe(true);
     expect(reviewable({ ...approval, payload: { filePath: "no-diff" } })).toBe(false);
     expect(reviewable({ ...approval, actionType: "computer.session" })).toBe(false);
+    expect(reviewable({
+      ...approval,
+      actionType: "mcp.tool",
+      summary: "调用 MCP 工具 GitHub/list_pulls",
+      payload: { serverName: "GitHub", toolName: "list_pulls", readOnlyMcp: true, args: {} }
+    })).toBe(true);
   });
   it.each([
     { type: "approval.expired", actionType: "fs.writeFile" },

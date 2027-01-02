@@ -1092,3 +1092,28 @@ it("cleans an opaque-only Gemini replay on a directly configured Messages endpoi
     expect(clean).not.toMatch(/gateway-token|replay_state|"tool_result"|"tool_use"/);
   } finally { http.mockRestore(); }
 });
+
+it("cleans a Gemini Messages turn whose signature arrived only in standard thinking.signature", async () => {
+  const call = { type: "tool_use", id: "lookup", name: "search", input: { query: "q" } };
+  const tools = { type: "tool_result", tool_use_id: "lookup", content: "already executed" };
+  const http = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ content: [
+      { type: "thinking", thinking: "plan", signature: "std-thinking-sig" }, call
+    ] }))
+    .mockResolvedValueOnce(Response.json({ error: { message: "Corrupted thought signature." } }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ content: [] }));
+  try {
+    const wire = platformWire(undefined, "google/gemini-2.5-pro");
+    const post = (messages: unknown[]) => wire("https://test.example", { body: JSON.stringify({ messages }) });
+    const messages = [
+      { role: "assistant", content: [{ type: "thinking", thinking: "plan", signature: "std-thinking-sig" }, call] },
+      { role: "user", content: [tools] }
+    ];
+    await post([]);
+    await expect(post(structuredClone(messages))).rejects.toThrow(/Gemini.*400/);
+    await post(structuredClone(messages));
+    const clean = String(http.mock.calls[2][1]?.body);
+    expect(clean).toContain("already executed");
+    expect(clean).not.toMatch(/std-thinking-sig|"thinking"|"tool_result"|"tool_use"/);
+  } finally { http.mockRestore(); }
+});

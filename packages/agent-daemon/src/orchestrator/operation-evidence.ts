@@ -14,6 +14,8 @@ export interface TerminalObservation {
   missingAuthorization?: boolean;
   attempted?: string;
   shellRetry?: boolean;
+  sandboxDenied?: true;
+  escalationRetry?: true;
   // Only unmasked foreground commands or correlated, settled jobs can attest execution.
   commands: string[];
   versions: string[];
@@ -141,6 +143,8 @@ export function observeTerminal(command: string, outcome: CommandOutcome,
   const observation: TerminalObservation = { key: digest(job ? "job\0" + job : command), exitCode, commands, versions: seen,
     ...(attempted.length === 1 && { attempted: attempted[0] }),
     ...(issue === "unavailable" && result?.shellRetry === true && { shellRetry: true }),
+    ...(result?.sandboxDenied === true && { sandboxDenied: true as const }),
+    ...(result?.escalationRetry === true && { escalationRetry: true as const }),
     ...(versionProbe && { versionProbe: true }), ...(nodeVersionProbe && { nodeVersionProbe }), ...(issue && { issue }),
     ...(issue === "authorization" && code && { httpStatus: code === "401" ? 401 : 403 }),
     ...(issue === "authorization" && missingAuthorization && { missingAuthorization: true }) };
@@ -165,6 +169,7 @@ export const operationProblems = {
   rejected: "终端命令未获执行授权，未运行。请核对任务权限与审批策略",
   unavailable: "执行环境中找不到命令（退出码 127），请核对可执行文件和当前 shell 的 PATH",
   permission: "执行环境拒绝访问，请核对路径和执行权限",
+  sandbox: "命令被系统沙箱拦截（超出当前沙箱边界）。可在工作区内调整方案，或对单条命令申请本机脱沙箱审批后重试",
   authorization: "目标服务拒绝认证或访问，请在本机核对登录状态、凭据配置及访问权限",
   timeout: "命令执行超时，尚未确认操作结果",
   network: "无法连接到目标服务，请核对网络或服务状态",
@@ -192,6 +197,7 @@ export function latestTerminals(entries: readonly ToolLedgerEntry[]) {
 
 export function describeTerminalIssue(entry: ToolLedgerEntry) {
   const result = entry.terminal;
+  if (result?.sandboxDenied) return operationProblems.sandbox;
   if (result?.issue) return operationProblems[result.issue];
   if (entry.status === "pending") return operationProblems.pending;
   if (result?.exitCode !== undefined && result.exitCode !== 0) return "命令执行失败（退出码 " + result.exitCode + "）";
@@ -223,7 +229,7 @@ export function requestedCommandSettled(entries: readonly ToolLedgerEntry[], com
   const targets = operationReceipts(entries, command);
   const last = targets.at(-1);
   return !!last && !targets.some(t => t.status === "pending") && !last.terminal.shellRetry &&
-    last.terminal.issue !== "scope";
+    !last.terminal.escalationRetry && last.terminal.issue !== "scope";
 }
 
 /** Compare a simple user command to a proposal. Initialization and a shell

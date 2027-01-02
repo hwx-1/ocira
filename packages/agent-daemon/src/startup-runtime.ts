@@ -6,5 +6,6 @@ export { DaemonControlHub } from "./transport/ws-server.js";
 export { remoteManager } from "./system/remote.js";
 export { historySync } from "./system/history-sync.js";
 export { pluginRuntime } from "./plugin-runtime/manager.js";
+export { sharedMcpPool } from "./mcp/connection-pool.js";
 export { providerRegistry } from "./model-provider-runtime/global.js";
 export { distributedQueueWorker } from "./system/distributed-queue.js";

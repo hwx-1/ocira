@@ -30,13 +30,20 @@ export class McpToolInvoker {
     if (taskId) this.emitToolEvent?.({ ...eventBase, taskId, phase: "started", args: redactPluginMetadata(args) });
     let denied = false;
     try {
-      const grant = this.grants.lookup(qualifiedId, args, version, taskId);
+      const grant = this.grants.lookup(qualifiedId, args, version, taskId, {
+        readOnly,
+        pluginId: tool.pluginId
+      });
       if (grant.scope) {
+        const scopeLabel =
+          grant.scope === "server-readonly" ? "服务只读" :
+          grant.scope === "tool" ? "工具级" :
+          grant.scope === "session" ? "本会话" : "插件版本";
         this.audit?.({
           pluginId: tool.pluginId,
           action: "tool_called",
           decision: "allowed",
-          summary: `沿用${grant.scope === "session" ? "本会话" : "插件版本"}授权 ${tool.name}`
+          summary: `沿用${scopeLabel}授权 ${tool.name}`
         });
       } else if (this.approve) {
         const decision = await this.approve({
@@ -58,7 +65,9 @@ export class McpToolInvoker {
           denied = true;
           throw new Error(reason || `用户拒绝 MCP 工具调用: ${tool.name}`);
         }
-        this.grants.remember(grant, scope, version, taskId);
+        if (scope !== "permanent-readonly" && scope !== "permanent-tool") {
+          this.grants.remember(grant, scope, version, taskId);
+        }
       } else {
         denied = true;
         throw new Error(`MCP 工具 ${tool.name} 需要审批处理器，默认拒绝`);

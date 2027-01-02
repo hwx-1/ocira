@@ -368,4 +368,45 @@ describe("decideApproval", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces Codex-style single-command escalation: always asks in workspace-write, hard-denies in read-only, never, or untrusted origin", () => {
+    const settings = vi.spyOn(engineSettings, "get");
+    const escalatedCmd = {
+      actionType: "pty.execCommand",
+      command: "git status",
+      localOrigin: "shell" as const,
+      escalated: true
+    };
+    for (const policy of ["always", "by-risk", "workspace-auto", "local-auto"] as const) {
+      settings.mockReturnValue(EngineSettingsSchema.parse({
+        sandbox: { mode: "workspace-write" },
+        approval: { policy, allowedCommandPrefixes: ["git status", "xcrun devicectl"] }
+      }));
+      expect(decideApproval(escalatedCmd), `workspace-write/${policy}`).toMatchObject({ decision: "ask" });
+      expect(decideApproval({ ...escalatedCmd, command: "xcrun devicectl list devices" }), policy).toMatchObject({ decision: "ask" });
+    }
+    // Never-ask policy refuses escalation instead of auto-allowing.
+    settings.mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "workspace-write" },
+      approval: { policy: "never" }
+    }));
+    expect(decideApproval(escalatedCmd).decision).toBe("deny");
+
+    // Read-only mode always hard-denies escalation regardless of policy.
+    for (const policy of ["always", "by-risk", "workspace-auto", "never"] as const) {
+      settings.mockReturnValue(EngineSettingsSchema.parse({
+        sandbox: { mode: "read-only" },
+        approval: { policy }
+      }));
+      expect(decideApproval(escalatedCmd), `read-only/${policy}`).toMatchObject({ decision: "deny" });
+    }
+
+    // Non-local origin or non-shell actions are hard-denied.
+    settings.mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "workspace-write" },
+      approval: { policy: "always" }
+    }));
+    expect(decideApproval({ ...escalatedCmd, localOrigin: undefined }).decision).toBe("deny");
+    expect(decideApproval({ actionType: "fs.writeFile", filePath: "a.ts", localOrigin: "file", escalated: true }).decision).toBe("deny");
+  });
 });

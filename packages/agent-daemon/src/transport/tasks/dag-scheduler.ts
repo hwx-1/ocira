@@ -1,4 +1,5 @@
 import { botMcpForAttempt } from "../bot-mcp-runtime.js";
+import { sharedMcpPool } from "../../mcp/connection-pool.js";
 import { executionContract } from "../../system/run-candidates.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import { daemonDb } from "../../db/sqlite.js";
@@ -67,6 +68,7 @@ export class DagScheduler {
         (request, abort) => this.tasks.approvals.requestApproval(request, abort),
         event => this.host.broadcast({ type: "plugin.tool", ...event }), expertId,
         {
+          pool: sharedMcpPool,
           onBotUpdated: (botId) => this.host.broadcast({ type: "bot.updated", botId }),
           openBrowser: this.host.openMcpOAuth ? (owner, info) => this.host.openMcpOAuth!(owner, info) : undefined,
           onOAuthFinished: this.host.closeMcpOAuth ? (owner, info) => this.host.closeMcpOAuth!(owner, info) : undefined

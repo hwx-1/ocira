@@ -5,7 +5,7 @@ import { createAzure } from "@ai-sdk/azure";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import type { LanguageModelV1 } from "ai";
 import type { ReasoningEffort } from "@myagent/protocol-sdk";
-import { createOfficialModelFetch, createResponsesFetch } from "../official-fetch.js";
+import { createGeminiFetch, createOfficialModelFetch, createResponsesFetch } from "../official-fetch.js";
 import { usesNativeResponses, withReasoningEffort } from "../reasoning-effort.js";
 import { createCompatibleReasoningFetch } from "../reasoning-fetch.js";
 import type { ProviderEndpoint } from "./types.js";
@@ -21,7 +21,7 @@ export function createLanguageModel(pool: ModelPoolState, ep: ProviderEndpoint, 
     return anthropic(ep.actualModelName);
   }
   if (ep.providerType === "google") {
-    const google = createGoogleGenerativeAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl });
+    const google = createGoogleGenerativeAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl, fetch: createGeminiFetch() });
     return google(ep.actualModelName);
   }
   if (ep.providerType === "azure") {

@@ -1,15 +1,41 @@
 import { reviewedStdioArgs } from "@myagent/protocol-sdk/plugin-kernel";
-import { answerMcpRequest, initializeMcp, listAllTools, negotiateMcp, parseMcpMessage, parseMcpToolResult } from "./protocol.js";
+import {
+  answerMcpRequest,
+  extractServerCapabilities,
+  initializeMcp,
+  listAllPrompts,
+  listAllResources,
+  listAllResourceTemplates,
+  listAllTools,
+  negotiateMcp,
+  parseMcpMessage,
+  parseMcpPromptGetResult,
+  parseMcpResourceReadResult,
+  parseMcpToolResult
+} from "./protocol.js";
 export { listAllTools, MCP_SUPPORTED_PROTOCOL } from "./protocol.js";
 import { hasBundledNode, markNodeReady, nodeHandshakeBudget, pluginNodeExecutable, pluginNodeFlags } from "../plugin-runtime/executor.js";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { commonBinDirs } from "../model-pool/local-agents/discovery.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import { resolvePluginEntry, spawnIsolatedPlugin } from "../plugin-runtime/isolation.js";
 import { LineProtocolParser } from "../tools/line-protocol.js";
-import type { McpClient, McpServerConfig, McpToolDefinition, McpToolResult } from "./types.js";
+import type {
+  McpClient,
+  McpPromptDefinition,
+  McpPromptGetResult,
+  McpResourceDefinition,
+  McpResourceReadResult,
+  McpResourceTemplateDefinition,
+  McpRoot,
+  McpServerCapabilities,
+  McpServerConfig,
+  McpToolDefinition,
+  McpToolResult
+} from "./types.js";
 
 const HOST_ALLOWED_ENV_KEYS = new Set([
   "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
@@ -65,11 +91,23 @@ export class McpStdioClient implements McpClient {
   private nextId = 1;
   private parser?: LineProtocolParser;
   private stderr = "";
+  private serverCaps: McpServerCapabilities = {};
+  private readonly roots: McpRoot[];
+  public onToolsChanged?: () => void;
 
   constructor(
     private readonly config: McpServerConfig,
     private readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderr: string) => void
-  ) {}
+  ) {
+    if (config.roots?.length) {
+      this.roots = [...config.roots];
+    } else if (config.hostProcess === true && config.cwd && fs.statSync(config.cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      const resolved = fs.realpathSync(config.cwd);
+      this.roots = [{ uri: pathToFileURL(resolved).href, name: path.basename(resolved) || resolved }];
+    } else {
+      this.roots = [];
+    }
+  }
 
   public async start(): Promise<void> {
     if (this.child && this.child.exitCode === null) return;
@@ -128,16 +166,55 @@ export class McpStdioClient implements McpClient {
     });
     this.child.on("error", (error) => this.rejectAll(error));
 
-    const info = await this.request("initialize", initializeMcp(),
+    const info = await this.request("initialize", initializeMcp({ hasRoots: this.roots.length > 0 }),
       this.config.timeoutMs ?? (bundled ? nodeHandshakeBudget(15_000) : 15_000));
     negotiateMcp(info, "stdio");
+    this.serverCaps = extractServerCapabilities(info);
     if (bundled) markNodeReady();
     this.notify("notifications/initialized", {});
+  }
+
+  public capabilities(): McpServerCapabilities {
+    return { ...this.serverCaps };
   }
 
   public async listTools(): Promise<{ tools: McpToolDefinition[] }> {
     return listAllTools((cursor, ms) => this.request("tools/list", cursor ? { cursor } : {}, ms),
       this.config.timeoutMs ?? 15_000);
+  }
+
+  public async listResources(): Promise<{ resources: McpResourceDefinition[] }> {
+    if (!this.serverCaps.resources) return { resources: [] };
+    return listAllResources((cursor, ms) => this.request("resources/list", cursor ? { cursor } : {}, ms),
+      this.config.timeoutMs ?? 15_000);
+  }
+
+  public async listResourceTemplates(): Promise<{ resourceTemplates: McpResourceTemplateDefinition[] }> {
+    if (!this.serverCaps.resources) return { resourceTemplates: [] };
+    return listAllResourceTemplates((cursor, ms) => this.request("resources/templates/list", cursor ? { cursor } : {}, ms),
+      this.config.timeoutMs ?? 15_000);
+  }
+
+  public readResource(uri: string, timeoutMs = 30_000, signal?: AbortSignal): Promise<McpResourceReadResult> {
+    if (!this.serverCaps.resources) return Promise.reject(new Error("该 MCP 服务未声明支持 Resources 能力"));
+    return this.request("resources/read", { uri }, timeoutMs, signal).then(parseMcpResourceReadResult);
+  }
+
+  public async listPrompts(): Promise<{ prompts: McpPromptDefinition[] }> {
+    if (!this.serverCaps.prompts) return { prompts: [] };
+    return listAllPrompts((cursor, ms) => this.request("prompts/list", cursor ? { cursor } : {}, ms),
+      this.config.timeoutMs ?? 15_000);
+  }
+
+  public getPrompt(
+    name: string,
+    args: Record<string, string> | undefined,
+    timeoutMs = 30_000,
+    signal?: AbortSignal
+  ): Promise<McpPromptGetResult> {
+    if (!this.serverCaps.prompts) return Promise.reject(new Error("该 MCP 服务未声明支持 Prompts 能力"));
+    return this.request("prompts/get", args && Object.keys(args).length ? { name, arguments: args } : { name }, timeoutMs, signal)
+      .then(parseMcpPromptGetResult);
   }
 
   public callTool(name: string, args: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<McpToolResult> {
@@ -213,8 +290,14 @@ export class McpStdioClient implements McpClient {
       this.parser?.onProtocolError?.((err as Error).message);
       return;
     }
+    if (message.kind === "notification") {
+      if (message.method === "notifications/tools/list_changed") {
+        this.onToolsChanged?.();
+      }
+      return;
+    }
     if (message.kind === "request") {
-      if (this.config.current?.() !== false) this.write(answerMcpRequest(message));
+      if (this.config.current?.() !== false) this.write(answerMcpRequest(message, { roots: this.roots }));
       return;
     }
     if (message.kind !== "reply" || typeof message.id !== "number") return;

@@ -54,6 +54,15 @@ describe("verification objectives and host receipts", () => {
     const before = { ...ok, key: failed.checkKey!, status: "failed" as const, exitCode: 1, superseded: true };
     const upstreamChecks = [failed, check];
     expect(assessVerification(pass, "核对上游检查结果", [diff], { checks: [before, ok], upstreamChecks }).passed).toBe(true);
+    // Inheriting verified direct-dependency checks on the final revision does not
+    // require a redundant source-read when the verifier only reviews the handoff.
+    expect(assessVerification("已复核上游全部通过的测试结果。", "核对上游检查结果", [], { checks: [before, ok], upstreamChecks }))
+      .toEqual({ passed: true, evidence: "command" });
+    // An observed non-zero check failure is recoverable even if the model omits [VERIFY_FAILED].
+    expect(assessVerification("测试失败：assertion error", "运行测试", [failed]))
+      .toMatchObject({ passed: false, recoverableFailure: true });
+    expect(assessVerification(pass, "运行测试", [failed]))
+      .toMatchObject({ passed: false, recoverableFailure: false });
     for (const status of ["stale", "blocked", "pending", "failed"] as const) {
       const checks = [{ ...ok, status }];
       expect(assessVerification(pass, "检查", [read], { checks, upstreamChecks: [check] }).passed, status).toBe(false);

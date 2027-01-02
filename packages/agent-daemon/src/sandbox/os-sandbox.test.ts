@@ -348,13 +348,27 @@ describe("Codex-aligned cross-OS sandbox", () => {
     expect(isSecretEnvKey("PWD")).toBe(false);
 
     const restricted = buildSandboxEnv({
-      sourceEnv: { PATH: "/usr/bin", OPENAI_API_KEY: "sk-1", HTTP_PROXY: "http://old:8080" },
+      sourceEnv: {
+        PATH: "/usr/bin",
+        OPENAI_API_KEY: "sk-1",
+        SSH_AUTH_SOCK: "/tmp/ssh.sock",
+        HTTP_PROXY: "http://old:8080",
+        DEVELOPER_DIR: "/Applications/Xcode.app/Contents/Developer",
+        ANDROID_SDK_ROOT: "/Users/dev/Library/Android/sdk",
+        FLUTTER_ROOT: "/opt/flutter",
+        HDC_SERVER_PORT: "7035"
+      },
       backend: "seatbelt",
       mode: "workspace-write",
       networkMode: "restricted",
       managedProxyUrl: "http://ocira:tok@127.0.0.1:41234"
     });
     expect(restricted.OPENAI_API_KEY).toBeUndefined();
+    expect(restricted.SSH_AUTH_SOCK).toBeUndefined();
+    expect(restricted.DEVELOPER_DIR).toBe("/Applications/Xcode.app/Contents/Developer");
+    expect(restricted.ANDROID_SDK_ROOT).toBe("/Users/dev/Library/Android/sdk");
+    expect(restricted.FLUTTER_ROOT).toBe("/opt/flutter");
+    expect(restricted.HDC_SERVER_PORT).toBe("7035");
     expect(restricted.HTTP_PROXY).toBe("http://ocira:tok@127.0.0.1:41234");
     expect(restricted.HTTPS_PROXY).toBe("http://ocira:tok@127.0.0.1:41234");
     expect(restricted.OCIRA_SANDBOX).toBe("seatbelt");
@@ -425,6 +439,57 @@ describe("Codex-aligned cross-OS sandbox", () => {
         networkMode: "full"
       }).denied
     ).toBe(false);
+
+    // Real-device, simulator, GUI, and outside-workspace toolchain cache denials
+    const coreDevice = detectSandboxDenial({
+      exitCode: 1,
+      output: "xcrun: error: unable to connect to CoreDeviceService / com.apple.windowserver.active denied",
+      backend: "seatbelt",
+      mode: "workspace-write",
+      networkMode: "full"
+    });
+    expect(coreDevice).toMatchObject({ denied: true, category: "host-service" });
+    expect(coreDevice.hint).toContain("escalated=true");
+
+    const adbDenial = detectSandboxDenial({
+      exitCode: 1,
+      output: "adb: failed to check server version: cannot connect to daemon at tcp:5037",
+      backend: "seatbelt",
+      mode: "workspace-write",
+      networkMode: "off"
+    });
+    expect(adbDenial).toMatchObject({ denied: true, category: "host-service" });
+    expect(adbDenial.hint).toContain("escalated=true");
+
+    const derivedData = detectSandboxDenial({
+      exitCode: 65,
+      output: "error: Unable to create directory /Users/dev/Library/Developer/Xcode/DerivedData/App: Permission denied",
+      backend: "seatbelt",
+      mode: "workspace-write",
+      networkMode: "full"
+    });
+    expect(derivedData).toMatchObject({ denied: true, category: "filesystem-write" });
+    expect(derivedData.hint).toContain("escalated=true");
+
+    // Read-only mode and sensitive credential / syscall denials must NEVER suggest escalation
+    const readOnlyGui = detectSandboxDenial({
+      exitCode: 1,
+      output: "kLSServerCommunicationErr while opening app",
+      backend: "seatbelt",
+      mode: "read-only",
+      networkMode: "off"
+    });
+    expect(readOnlyGui).toMatchObject({ denied: true, category: "host-service" });
+    expect(readOnlyGui.hint).not.toContain("escalated=true");
+
+    const secretRead = detectSandboxDenial({
+      exitCode: 1,
+      output: "cat: /Users/dev/.ssh/id_rsa: Operation not permitted",
+      backend: "seatbelt",
+      mode: "workspace-write",
+      networkMode: "full"
+    });
+    expect(secretRead.hint).not.toContain("escalated=true");
   });
 
   it("reports truthful sandbox capabilities for full-access mode", () => {

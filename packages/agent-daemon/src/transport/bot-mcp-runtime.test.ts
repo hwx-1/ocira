@@ -382,11 +382,39 @@ describe("private desktop Bot MCP", () => {
       expect(manager.resolveApproval(approvalId, true)).toBe(true);
       await expect(callPromise).resolves.toEqual({ content: [{ type: "text", text: "approved-call" }] });
 
-      // 3) read-only and offline still block MCP discovery.
-      engineSettings.update({ sandbox: { mode: "read-only" }, approval: { policy: "by-risk" } });
-      expect(runWithManager("readonly-task").session()).toBeUndefined();
+      // 3) read-only sandbox allows read-only MCP tools on already-configured servers while hiding/blocking write tools;
+      //    offline network still blocks MCP discovery completely.
+      engineSettings.update({ sandbox: { mode: "read-only", networkMode: "full" }, approval: { policy: "by-risk", mcpApproval: "read-only" } });
+      const roSession = runWithManager("readonly-task").session();
+      expect(roSession).toBeDefined();
+      const roTools = roSession!.forNode({ round: 1, nodeId: "n-ro" }, undefined, () => true)!;
+      const roConn = await roTools().bot_mcp_connect.execute!({ serverId: policyServer.id }, call("connect-ro"));
+      expect(roConn.loaded.some((name: string) => name.endsWith("_echo"))).toBe(true);
+      expect(roConn.loaded.some((name: string) => name.endsWith("_write_marker"))).toBe(false);
+      const roEchoName = roConn.loaded.find((name: string) => name.endsWith("_echo"))!;
+      await expect(roTools()[roEchoName].execute!({ text: "readonly-ok" }, call("call-ro-echo")))
+        .resolves.toEqual({ content: [{ type: "text", text: "readonly-ok" }] });
+
       engineSettings.update({ sandbox: { mode: "workspace-write", networkMode: "off" }, approval: { policy: "by-risk" } });
       expect(runWithManager("offline-task").session()).toBeUndefined();
+
+      // 4) Per-Bot connector bindings mute global connectors or pin a dedicated vault account.
+      engineSettings.update({ sandbox: { mode: "workspace-write", networkMode: "full" } });
+      const globalSrv = config.saveUserMcpServer({
+        name: "GlobalBoundFixture", transport: "stdio", command: process.execPath, args: [fixture], enabled: true
+      });
+      try {
+        const { mcpSources } = await import("./mcp-access.js");
+        expect(mcpSources(bot.id, home, () => true).servers().some(s => s.id === globalSrv.id)).toBe(true);
+        config.saveBotMcpBinding(bot, { serverId: globalSrv.id, enabled: false });
+        expect(mcpSources(bot.id, home, () => true).servers().some(s => s.id === globalSrv.id)).toBe(false);
+        config.saveBotMcpBinding(bot, { serverId: globalSrv.id, enabled: true, accountId: "acct_work" });
+        const bound = mcpSources(bot.id, home, () => true).servers().find(s => s.id === globalSrv.id);
+        expect(bound?.activeAccountId).toBe("acct_work");
+      } finally {
+        config.deleteBotMcpBinding(bot, globalSrv.id);
+        config.deleteUserMcpServer(globalSrv.id);
+      }
     } finally {
       engineSettings.reset("sandbox");
       engineSettings.reset("approval");

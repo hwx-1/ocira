@@ -2,9 +2,11 @@ import { parseNpmImport, reviewedStdioArgs } from "@myagent/protocol-sdk/plugin-
 import { valid } from "semver";
 import { deployPlugin } from "../../plugin-registry/deployment.js";
 import { daemonConfig } from "../../config.js";
+import { daemonDb } from "../../db/sqlite.js";
 import { importLocalPlugin } from "../../plugin-registry/install.js";
 import { installNpmPlugin, resolveNpmVersion, nodeBins, registryBase } from "../../plugin-registry/npm.js";
 import { installGitHubPlugin, resolvePluginSource } from "../../plugin-registry/source-resolver.js";
+import { pluginRuntime } from "../../plugin-runtime/manager.js";
 import type { DaemonRuntime } from "../runtime/daemon-runtime.js";
 import type { RpcRoutes } from "./context.js";
 
@@ -72,9 +74,29 @@ export class PluginInstallRpc {
               sourcePath: String(params.sourcePath ?? params.path ?? ""),
               sourceType
             }));
+      let scanned = installed.scanned;
+      let autoEnableErrors: Array<{ pluginId: string; error: string }> | undefined;
+      if (params.autoEnable === true && installed.scanned.length > 0) {
+        const ids = installed.scanned.map((r) => r.id);
+        const reconciled = await pluginRuntime.exclusive(async () => {
+          daemonDb.transaction(() => {
+            for (const record of installed.scanned) {
+              this.services.plugins.pluginCenter.approveDeclaredPermissions(record.id, true);
+              this.services.plugins.pluginCenter.setEnabled(record.id, true);
+            }
+          });
+          return await pluginRuntime.reconcile(undefined, new Set(ids));
+        });
+        autoEnableErrors = reconciled.errors;
+        scanned = ids.map((id) => pluginRuntime.decorate(this.services.plugins.pluginCenter.get(id)));
+      }
       this.services.events.broadcast({ type: "pluginV2.changed", phase: "installed" });
       this.services.events.broadcast({ type: "models.updated" });
-      reply(installed);
+      reply({
+        ...installed,
+        scanned,
+        ...(autoEnableErrors ? { autoEnableErrors } : {})
+      });
     }
   };
 }

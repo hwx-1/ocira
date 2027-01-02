@@ -154,7 +154,7 @@ export function assessVerification(
       passed: false,
       reason: failure?.terminal?.issue || failure?.status === "pending" ? describeTerminalIssue(failure)
         : hadFailures ? "验证命令失败" : operationProblems.rejected,
-      recoverableFailure: marker === "VERIFY_FAILED" && hadFailures && !outstanding && !failure?.terminal?.issue &&
+      recoverableFailure: marker !== "VERIFY_PASSED" && hadFailures && !outstanding && !failure?.terminal?.issue &&
         checksAfterCorrection.some(entry => entry.status === "error" && !entry.executionBlocked)
     };
   }
@@ -177,16 +177,18 @@ export function assessVerification(
     return { passed: true, evidence: "command" };
   }
   // A source review is evidence only for a static objective. A separate
-  // inspection of a dependency can also use its observed, current checks.
-  const review = inspected && latestChecks.size === 0 && lastWrite < 0 &&
+  // verification step may inherit direct-dependency checks that are still
+  // verified on the current final revision, without redundantly reading files.
+  const cleanForReview = latestChecks.size === 0 && lastWrite < 0 &&
     !entries.some((e, i) => isWorkspaceWriteTool(e.toolName) || e.terminal && !e.readOnlyProbe ||
       e.status !== "ok" && !(e.missingSource && i < lastRead));
+  const review = inspected && cleanForReview;
   if (staticOnly) {
     return review && result.trim()
       ? { passed: true, evidence: "static" }
       : { passed: false, reason: verificationProblems.static };
   }
-  if (review && result.trim() && options?.upstreamChecks?.length) {
+  if (cleanForReview && result.trim() && options?.upstreamChecks?.length) {
     const inherited = projection.inherited(options.upstreamChecks);
     if (inherited?.passed) return { passed: true, evidence: "command" };
     if (inherited?.reason) return { passed: false, reason: inherited.reason };

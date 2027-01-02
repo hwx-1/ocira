@@ -27,6 +27,55 @@ export interface McpCredentialField {
   readonly secret?: boolean;
 }
 
+export interface ExtensionConfigField {
+  readonly key: string;
+  readonly label: string;
+  readonly labelZh: string;
+  readonly type: "string" | "secret" | "boolean" | "select" | "directory" | "file";
+  readonly required?: boolean;
+  readonly defaultValue?: string | boolean;
+  readonly placeholder?: string;
+  readonly options?: readonly { value: string; label: string; labelZh?: string }[];
+  /** Inject as an environment variable (stdio MCP / plugin). */
+  readonly envKey?: string;
+  /** Inject as a CLI flag (`--flag <value>`) when spawning stdio MCP. */
+  readonly argFlag?: string;
+  /** Append as a positional argument when spawning stdio MCP (e.g. filesystem allowed directory). */
+  readonly argPosition?: "append";
+  /** Inject as an HTTP header (remote HTTP MCP). */
+  readonly headerName?: string;
+}
+
+export interface McpOAuthDeviceFlowConfig {
+  readonly deviceAuthorizationEndpoint: string;
+  readonly tokenEndpoint: string;
+  readonly scope?: string;
+  readonly clientIdEnvVar?: string;
+  readonly defaultClientId?: string;
+  readonly docsUrl?: string;
+}
+
+export interface McpAccountSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly identity?: string;
+  readonly kind: "oauth" | "bearer";
+  readonly expired?: boolean;
+  readonly updatedAt: number;
+}
+
+export interface McpEndpointProbeResult {
+  readonly url: string;
+  readonly reachable: boolean;
+  readonly transport: "streamable-http" | "sse" | "unknown";
+  readonly authMode: "none" | "oauth-cimd" | "oauth-dcr" | "oauth-device" | "credentials";
+  readonly authorizationServer?: string;
+  readonly scopes?: readonly string[];
+  readonly protocolVersion?: string;
+  readonly toolCount?: number;
+  readonly detail?: string;
+}
+
 export interface MainstreamMcpEntry {
   readonly id: string;
   readonly brand: string;
@@ -41,6 +90,10 @@ export interface MainstreamMcpEntry {
   readonly authMode: McpCatalogAuthMode;
   /** Whether the server supports zero-config Dynamic Client Registration OAuth 2.1. */
   readonly oauthDcr?: boolean;
+  /** Whether the server supports MCP 2025-11 Client ID Metadata Document (CIMD). */
+  readonly cimdSupported?: boolean;
+  /** Optional OAuth 2.0 Device Authorization Grant (RFC 8628) configuration. */
+  readonly oauthDeviceFlow?: McpOAuthDeviceFlowConfig;
   /** Whether the HTTP server accepts a Bearer Token / PAT in Ocira's local credential vault. */
   readonly supportsBearerToken?: boolean;
   /** Label hint for the Bearer Token input when supportsBearerToken is true. */
@@ -48,6 +101,8 @@ export interface MainstreamMcpEntry {
   readonly bearerHintZh?: string;
   /** Required or optional environment variables stored securely in Ocira's 0o600 vault. */
   readonly envFields?: readonly McpCredentialField[];
+  /** Declarative structured parameters (directories, flags, secrets) rendered automatically by UI. */
+  readonly configFields?: readonly ExtensionConfigField[];
   readonly autoGrantable: boolean;
   readonly featured?: boolean;
   readonly npmPackage?: string;
@@ -69,6 +124,10 @@ export interface McpAuthStatusView {
   readonly bearerHint: string | null;
   readonly hasClientId: boolean;
   readonly envKeys: readonly string[];
+  readonly headerKeys?: readonly string[];
+  readonly configKeys?: readonly string[];
+  readonly accounts?: readonly McpAccountSummary[];
+  readonly activeAccountId?: string | null;
   readonly updatedAt?: number;
 }
 
@@ -188,6 +247,13 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     url: "https://api.githubcopilot.com/mcp/",
     authMode: "credentials",
     oauthDcr: false,
+    oauthDeviceFlow: {
+      deviceAuthorizationEndpoint: "https://github.com/login/device/code",
+      tokenEndpoint: "https://github.com/login/oauth/access_token",
+      scope: "repo read:org read:user workflow",
+      clientIdEnvVar: "OCIRA_GITHUB_OAUTH_CLIENT_ID",
+      docsUrl: "https://github.com/settings/tokens"
+    },
     supportsBearerToken: true,
     bearerHint: "GitHub Personal Access Token (ghp_... or github_pat_...)",
     bearerHintZh: "GitHub 个人访问令牌 PAT（ghp_... 或 github_pat_...）",
@@ -327,6 +393,16 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     args: ["mcp-server-git"],
     authMode: "local",
     autoGrantable: true,
+    configFields: [
+      {
+        key: "repository",
+        label: "Git repository path (optional)",
+        labelZh: "限定 Git 仓库目录（可选）",
+        type: "directory",
+        argFlag: "--repository",
+        placeholder: "/path/to/repo"
+      }
+    ],
     docsUrl: "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
     description: "Official MCP reference server to read, search and inspect local Git repositories.",
     descriptionZh: "MCP 官方参考实现，用于读取、检索与分析本机 Git 仓库历史和差异。",
@@ -862,6 +938,17 @@ export const MAINSTREAM_MCP_CATALOG: readonly MainstreamMcpEntry[] = [
     args: ["-y", "@modelcontextprotocol/server-filesystem"],
     authMode: "local",
     autoGrantable: false,
+    configFields: [
+      {
+        key: "allowedDir",
+        label: "Allowed directory",
+        labelZh: "授权访问目录",
+        type: "directory",
+        required: true,
+        argPosition: "append",
+        placeholder: "/Users/you/Documents"
+      }
+    ],
     npmPackage: "@modelcontextprotocol/server-filesystem",
     docsUrl: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
     description: "Official MCP reference server for scoped local directory reading, writing and search.",

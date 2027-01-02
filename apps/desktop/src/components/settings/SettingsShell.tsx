@@ -24,6 +24,8 @@ export interface SettingsShellProps {
   overview: AccountOverview | null;
   session: DesktopCloudAccount | null;
   initialSection?: SectionId;
+  initialTab?: string;
+  initialPresetId?: string;
   routeNonce?: number;
   onSectionChange?: (section: SectionId) => void;
   onBack?: () => void;
@@ -58,7 +60,11 @@ export function SettingsShell(props: SettingsShellProps) {
   const mode = resolveTheme(prefs.theme);
   const palette = themePalette(prefs, mode);
   const [active, setActive] = useState<SectionId>(() => resolveSettingRoute(props.initialSection, SECTION_IDS, "account"));
-  const [tabRequest, setTabRequest] = useState<{ value: string; from?: string }>();
+  const [tabRequest, setTabRequest] = useState<{ value: string; from?: string; presetId?: string } | undefined>(() =>
+    props.initialTab || props.initialPresetId
+      ? { value: props.initialTab ?? "mcp", ...(props.initialPresetId ? { presetId: props.initialPresetId } : {}) }
+      : undefined
+  );
   const lastNonce = useRef(props.routeNonce);
   const [headingActions, setHeadingActions] = useState<HTMLSpanElement | null>(null);
   const [query, setQuery] = useState("");
@@ -133,12 +139,16 @@ export function SettingsShell(props: SettingsShellProps) {
     focusPane.current = true;
     const next = resolveSettingRoute(props.initialSection, SECTION_IDS, "account");
     setActive(next);
-    setTabRequest(undefined);
+    setTabRequest(
+      props.initialTab || props.initialPresetId
+        ? { value: props.initialTab ?? "mcp", ...(props.initialPresetId ? { presetId: props.initialPresetId } : {}) }
+        : undefined
+    );
     setNavOpen(false);
     setQuery("");
     setCursor(null);
     setPaneAttempt(attempt => attempt + 1);
-  }, [props.initialSection, props.routeNonce]);
+  }, [props.initialSection, props.initialTab, props.initialPresetId, props.routeNonce]);
 
   useLayoutEffect(() => {
     if (contentRef.current) contentRef.current.scrollTop = 0;

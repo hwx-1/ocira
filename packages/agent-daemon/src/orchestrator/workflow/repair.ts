@@ -13,19 +13,19 @@ export function spawnAutoFixLoop(
   errorDetail: string,
   nodeMap: Map<string, RuntimeDagNode>,
   edits?: WorkflowEdits
-) {
-  if (failedNode.toolLedger?.some(entry => entry.fileIssue && isFileBlock(entry.fileIssue))) return;
+): boolean {
+  if (failedNode.toolLedger?.some(entry => entry.fileIssue && isFileBlock(entry.fileIssue))) return false;
   // 禁止对修复节点/复测节点本身再次套娃触发自动修复
   if (failedNode.id.startsWith("fix_") || failedNode.id.startsWith("reverify")) {
-    return;
+    return false;
   }
   // 模型调用 / 鉴权 / 网络 / 配额异常不是代码缺陷，不应派发代码修复节点
   if (!failedNode.isVerificationStep && /(API|401|403|404|429|500|502|503|timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|rate.?limit|quota|unauthorized|model.*not|没有可用模型|未配置模型)/i.test(errorDetail)) {
-    return;
+    return false;
   }
   // 连接被上游重置（ECONNRESET 等）同上：派代码修复节点只会白跑一轮
   if (!failedNode.isVerificationStep && isTransientModelLinkError(errorDetail)) {
-    return;
+    return false;
   }
   if (failedNode.retryCount >= host.maxFixRetries) {
     host.hooks.broadcast({
@@ -36,7 +36,7 @@ export function spawnAutoFixLoop(
       status: "failed",
       outputChunk: `\n🛑 [自愈终止] 已达到最大自动修复次数 (${host.maxFixRetries} 次)，请人工介入检查。\n`
     });
-    return;
+    return false;
   }
 
   const originalExpert = failedNode.expertId === DEFAULT_GENERAL_EXPERT_ID
@@ -73,6 +73,8 @@ export function spawnAutoFixLoop(
     recoveryStage: "retest",
     expertId: failedNode.expertId,
     isVerificationStep: true,
+    ...(failedNode.verificationKind && { verificationKind: failedNode.verificationKind }),
+    ...(failedNode.requestedCommand && { requestedCommand: failedNode.requestedCommand }),
     instruction: failedNode.instruction,
     title: `复测「${failedNode.title}」`,
     dependsOn: [...failedNode.dependsOn, fixNodeId],
@@ -95,4 +97,5 @@ export function spawnAutoFixLoop(
       ...(node === fixNode && { outputChunk: `\n🔄 [触发自动修复闭环] 已动态插入修复节点 (${fixNodeId}) -> 复测节点 (${reverifyNodeId})\n` })
     });
   }
+  return true;
 }

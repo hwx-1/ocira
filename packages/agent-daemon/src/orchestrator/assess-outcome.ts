@@ -44,7 +44,9 @@ export function describeCheckReason(check: TaskCheckReceipt): string {
   switch (check.reason) {
     case "timeout": return `检查命令超时（${runner}）`;
     case "command_not_found": return `未找到检查命令（${runner}，退出码 127）`;
-    case "permission_denied": return `检查命令无执行权限（${runner}，退出码 126）`;
+    case "permission_denied": return check.exitCode === 126
+      ? `检查命令无执行权限（${runner}，退出码 126）`
+      : `检查命令被系统沙箱或权限边界拦截（${runner}${typeof check.exitCode === "number" ? `，退出码 ${check.exitCode}` : ""}）`;
     case "rejected": return `检查命令未获执行授权（${runner}）`;
     case "cancelled": return `检查命令已取消（${runner}）`;
     case "killed": return `检查进程被终止（${runner}）`;

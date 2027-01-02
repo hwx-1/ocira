@@ -136,3 +136,27 @@ it("never auto-repairs an aborted invocation or pulls a second request", async (
   expect(requests).toHaveLength(1);
   expect(observer.repair).not.toHaveBeenCalled();
 });
+
+it("recovers an empty stop turn after completed tool calls with one tool-free summary turn", async () => {
+  const { models, run, requests } = fixture(
+    [call, result, { type: "step-finish" }, { type: "finish", finishReason: "tool-calls" }],
+    [finish],
+    [text("已完成读取并确认实现。"), finish]
+  );
+  const res = await runAgent(models, run);
+  expect(res).toMatchObject({ finalText: "已完成读取并确认实现。", finishReason: "stop" });
+  expect(requests).toHaveLength(3);
+  expect(requests[2]).toMatchObject({ tools: {}, allowWrite: false, getStepTools: undefined });
+});
+
+it("still closes with a summary turn when maxSegments is reached before summarizeAfter", async () => {
+  const { models, run, requests } = fixture(
+    [call, result, { type: "step-finish" }, { type: "finish", finishReason: "tool-calls" }],
+    [text("已汇总完成情况。"), finish]
+  );
+  run.limits = { maxSteps: 4, summarizeAfter: 10, maxSegments: 2, retryIntro: true };
+  const res = await runAgent(models, run);
+  expect(res).toMatchObject({ finalText: "已汇总完成情况。", finishReason: "stop" });
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toMatchObject({ tools: {}, allowWrite: false, getStepTools: undefined });
+});

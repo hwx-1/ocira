@@ -256,4 +256,162 @@ describe("Native MCP OAuth 2.1 + PKCE + Credential Vault", () => {
     expect(oauthStore.clearMcpAuth(urlKey)).toBe(true);
     expect(oauthStore.getMcpAuthStatus(urlKey).hasBearerToken).toBe(false);
   });
+
+  it("supports multi-account switching, safe custom HTTP headers, bearerTokenEnvVar, and declarative config values", () => {
+    const key = oauthStore.mcpAuthKey({ url: "https://multi.example.test/mcp" });
+    oauthStore.saveMcpAccount(key, { id: "work", label: "Work", identity: "dev@work.io", bearerToken: "tok_work" });
+    oauthStore.saveMcpAccount(key, { id: "personal", label: "Personal", identity: "me@home.io", bearerToken: "tok_personal", activate: false });
+
+    expect(oauthStore.listMcpAccounts(key).map((a) => a.id).sort()).toEqual(["personal", "work"]);
+    expect(oauthStore.resolveMcpHttpAuth("https://multi.example.test/mcp").authorization).toBe("Bearer tok_work");
+
+    oauthStore.selectMcpAccount(key, "personal");
+    expect(oauthStore.resolveMcpHttpAuth("https://multi.example.test/mcp").authorization).toBe("Bearer tok_personal");
+    // Explicit accountId override works independently of activeAccountId.
+    expect(oauthStore.resolveMcpHttpAuth("https://multi.example.test/mcp", undefined, { accountId: "work" }).authorization).toBe("Bearer tok_work");
+
+    // Safe custom headers + forbidden header guard + config values
+    const status = oauthStore.saveMcpStaticCredentials(key, {
+      headers: { "X-Workspace-Id": "ws-42" },
+      config: { region: "us-west" }
+    });
+    expect(status.headerKeys).toEqual(["X-Workspace-Id"]);
+    expect(status.configKeys).toEqual(["region"]);
+    expect(oauthStore.resolveMcpHttpAuth("https://multi.example.test/mcp").headers).toEqual({ "X-Workspace-Id": "ws-42" });
+    expect(oauthStore.readMcpConfigValues(key)).toEqual({ region: "us-west" });
+    expect(() => oauthStore.saveMcpStaticCredentials(key, { headers: { Cookie: "evil=1" } })).toThrow(/HTTP/);
+
+    // bearerTokenEnvVar fallback when no stored account token exists
+    vi.stubEnv("TEST_MCP_BEARER_VAR", "env_secret_tok");
+    const envOnly = oauthStore.resolveMcpHttpAuth("https://env-only.example.test/mcp", undefined, {
+      bearerTokenEnvVar: "TEST_MCP_BEARER_VAR"
+    });
+    expect(envOnly.authorization).toBe("Bearer env_secret_tok");
+
+    oauthStore.removeMcpAccount(key, "personal");
+    expect(oauthStore.listMcpAccounts(key).map((a) => a.id)).toEqual(["work"]);
+    oauthStore.clearMcpAuth(key);
+  });
+
+  it("supports MCP 2025-11 CIMD discovery, RFC 8628 Device Flow, and live endpoint probing", async () => {
+    let base = "";
+    let pollCount = 0;
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/.well-known/oauth-protected-resource/cimd") {
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ resource: `${base}/cimd`, authorization_servers: [`${base}/auth-cimd`], scopes_supported: ["read"] })
+        );
+        return;
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server/auth-cimd") {
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            issuer: `${base}/auth-cimd`,
+            authorization_endpoint: `${base}/authorize`,
+            token_endpoint: `${base}/token`,
+            client_id_metadata_document_supported: true,
+            code_challenge_methods_supported: ["S256"]
+          })
+        );
+        return;
+      }
+      if (url.pathname === "/cimd") {
+        res.writeHead(401, {
+          "WWW-Authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/cimd"`
+        }).end();
+        return;
+      }
+      if (url.pathname === "/device/code" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            device_code: "dev_code_xyz",
+            user_code: "ABCD-1234",
+            verification_uri: `${base}/verify`,
+            verification_uri_complete: `${base}/verify?user_code=ABCD-1234`,
+            expires_in: 600,
+            interval: 0.05
+          })
+        );
+        return;
+      }
+      if (url.pathname === "/device/token" && req.method === "POST") {
+        pollCount += 1;
+        if (pollCount === 1) {
+          res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "authorization_pending" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ access_token: "gho_device_token_ok", token_type: "bearer", scope: "repo" })
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    try {
+      const probe = await oauth.probeMcpEndpoint(`${base}/cimd`, AbortSignal.timeout(5000));
+      expect(probe).toMatchObject({
+        reachable: true,
+        transport: "streamable-http",
+        authMode: "oauth-cimd"
+      });
+
+      const codes: string[] = [];
+      const token = await oauth.authorizeMcpDeviceFlow({
+        mcpUrl: `${base}/github-device`,
+        serverName: "GitHub",
+        deviceAuthorizationEndpoint: `${base}/device/code`,
+        tokenEndpoint: `${base}/device/token`,
+        clientId: "test_client_id",
+        scope: "repo",
+        signal: AbortSignal.timeout(5000),
+        onDeviceCode: (info) => codes.push(info.userCode)
+      });
+      expect(codes).toEqual(["ABCD-1234"]);
+      expect(token).toBe("gho_device_token_ok");
+      expect(oauthStore.resolveMcpHttpAuth(`${base}/github-device`).authorization).toBe("Bearer gho_device_token_ok");
+
+      // Multi-account OAuth token refresh updates ONLY the targeted account without disturbing sibling accounts.
+      const multiUrl = `${base}/multi-oauth`;
+      const multiKey = oauthStore.mcpAuthKey({ url: multiUrl });
+      oauthStore.saveMcpAccount(multiKey, {
+        id: "work",
+        label: "Work",
+        oauth: {
+          accessToken: "old_work_tok",
+          refreshToken: "rt_work",
+          tokenType: "Bearer",
+          expiresAt: Date.now() - 60_000,
+          clientId: "cid_work",
+          tokenEndpoint: `${base}/device/token`
+        }
+      });
+      oauthStore.saveMcpAccount(multiKey, {
+        id: "personal",
+        label: "Personal",
+        activate: false,
+        oauth: {
+          accessToken: "personal_tok_keep",
+          refreshToken: "rt_personal",
+          tokenType: "Bearer",
+          expiresAt: Date.now() + 3600_000,
+          clientId: "cid_personal",
+          tokenEndpoint: `${base}/device/token`
+        }
+      });
+      pollCount = 1; // next POST to /device/token returns 200 with gho_device_token_ok
+      const refreshedWork = await oauth.refreshMcpOAuthToken(multiUrl, AbortSignal.timeout(5000), "work");
+      expect(refreshedWork).toBe("gho_device_token_ok");
+      expect(oauthStore.resolveMcpHttpAuth(multiUrl, undefined, { accountId: "work" }).authorization).toBe("Bearer gho_device_token_ok");
+      expect(oauthStore.resolveMcpHttpAuth(multiUrl, undefined, { accountId: "personal" }).authorization).toBe("Bearer personal_tok_keep");
+      oauthStore.clearMcpAuth(multiKey);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
 });

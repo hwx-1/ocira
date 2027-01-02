@@ -83,6 +83,52 @@ it("distinguishes a missing requested executable from a script that already ran 
   expect(invoke).toHaveBeenCalledOnce();
 });
 
+it("unlocks one escalated retry after a sandbox denial on a requested real-device command without allowing repeated sandbox spins", async () => {
+  const cmd = "xcrun devicectl list devices";
+  const invoke = vi.fn()
+    .mockResolvedValueOnce({
+      exitCode: 1,
+      output: "CoreDeviceService denied\n[SandboxDenied:host-service]",
+      sandboxDenied: true,
+      denialCategory: "host-service",
+      sandboxHint: "真机验证需要本机环境"
+    })
+    .mockResolvedValueOnce({ exitCode: 0, output: "iPhone 16 Pro (connected)", escalated: true });
+  const terminal = singleInvocation(
+    tool({ parameters: z.object({ command: z.string(), escalated: z.boolean().optional(), justification: z.string().optional() }), execute: invoke }),
+    cmd
+  );
+  const call = (args: { command: string; escalated?: boolean; justification?: string }) =>
+    terminal.execute!(args, { toolCallId: "dev", messages: [] });
+
+  // 1. Sandbox-first attempt hits Seatbelt denial -> unlocks one-shot escalationRetry
+  const first = await call({ command: cmd });
+  expect(first).toMatchObject({ sandboxDenied: true, escalationRetry: true });
+  const receipts = [classifyToolReceipt("pty_execCommand", cmd, first)];
+  expect(requestedCommandSettled(receipts, cmd)).toBe(false);
+
+  // 2. Retrying inside sandbox without escalated=true is rejected
+  expect(await call({ command: cmd })).toMatchObject({ code: "COMMAND_SCOPE" });
+
+  // 3. Escalated retry succeeds once and settles operation verification
+  const second = await call({ command: cmd, escalated: true, justification: "需要连接 USB 真机并访问 CoreDevice" });
+  expect(second).toMatchObject({ exitCode: 0, escalated: true });
+  receipts.push(classifyToolReceipt("pty_execCommand", cmd, second));
+  expect(requestedCommandSettled(receipts, cmd)).toBe(true);
+  expect(assessVerification("[VERIFY_PASSED]", `执行 ${cmd} 检查真机`, receipts, { kind: "operation", requestedCommand: cmd }).passed).toBe(true);
+
+  // 4. Cannot invoke a third time
+  expect(await call({ command: cmd, escalated: true, justification: "again" })).toMatchObject({ code: "ALREADY_DISPATCHED" });
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  // 5. Sensitive credential read denials never unlock escalationRetry
+  const secretInvoke = vi.fn().mockResolvedValueOnce({ exitCode: 1, sandboxDenied: true, denialCategory: "filesystem-read" });
+  const secretTerm = singleInvocation(tool({ parameters: z.object({ command: z.string(), escalated: z.boolean().optional() }), execute: secretInvoke }), cmd);
+  const denied = await secretTerm.execute!({ command: cmd }, { toolCallId: "sec", messages: [] });
+  expect((denied as { escalationRetry?: boolean }).escalationRetry).toBeUndefined();
+  expect(await secretTerm.execute!({ command: cmd, escalated: true }, { toolCallId: "sec2", messages: [] })).toMatchObject({ code: "ALREADY_DISPATCHED" });
+});
+
 function harness(runAgentLoop: NonNullable<DagEngineHooks["runAgentLoop"]>, options: {
   clarify?: boolean; verify?: boolean; coordinatedStep?: boolean; resolveTools?: WorkflowServices["resolveTools"];
   group?: "analysis" | "verify"; inspectTerminalJob?: DagEngineHooks["inspectTerminalJob"];

@@ -302,6 +302,22 @@ export class PluginScanner {
     addFile(path.join(home, ".codex", "config.toml"), "user-codex");
     addFile(path.join(home, ".cursor", "mcp.json"), "other-agent", { agent: "cursor" });
     addFile(path.join(home, ".trae", "mcp.json"), "other-agent", { agent: "trae" });
+    addFile(path.join(home, ".gemini", "antigravity", "mcp_config.json"), "other-agent", { agent: "antigravity" });
+    addFile(path.join(home, ".codeium", "windsurf", "mcp_config.json"), "other-agent", { agent: "windsurf" });
+    const claudeDesktopConfig =
+      process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+        : process.platform === "win32"
+          ? path.join(home, "AppData", "Roaming", "Claude", "claude_desktop_config.json")
+          : path.join(home, ".config", "Claude", "claude_desktop_config.json");
+    addFile(claudeDesktopConfig, "other-agent", { agent: "claude-desktop" });
+    const vscodeUserMcp =
+      process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support", "Code", "User", "mcp.json")
+        : process.platform === "win32"
+          ? path.join(home, "AppData", "Roaming", "Code", "User", "mcp.json")
+          : path.join(home, ".config", "Code", "User", "mcp.json");
+    addFile(vscodeUserMcp, "other-agent", { agent: "vscode" });
     for (const file of this.options.otherMcpConfigPaths ?? []) {
       addFile(path.resolve(file), "other-agent", { agent: "other" }, "mcp", false, true);
     }
@@ -336,6 +352,7 @@ export class PluginScanner {
       addFile(path.join(projectPath, ".claude", "settings.json"), "project-claude", { projectPath });
       addFile(path.join(projectPath, ".cursor", "mcp.json"), "other-agent", { projectPath, agent: "cursor" });
       addFile(path.join(projectPath, ".trae", "mcp.json"), "other-agent", { projectPath, agent: "trae" });
+      addFile(path.join(projectPath, ".vscode", "mcp.json"), "other-agent", { projectPath, agent: "vscode" });
       // ~/.claude.json 的项目段只用于当前登记项目，避免把其他项目配置混入。
       addFile(path.join(home, ".claude.json"), "project-claude", { projectPath }, "mcp", false, false);
       (targets[targets.length - 1] as FileTarget).projectMcpSelection = projectPath;

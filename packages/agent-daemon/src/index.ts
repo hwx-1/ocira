@@ -101,7 +101,7 @@ async function bootstrap() {
     const { initializeDaemonDatabase } = await import("./db/sqlite.js");
     initializeDaemonDatabase();
   });
-  const { recoverInterruptedTaskEvents, DaemonControlHub, modelPool, remoteManager, historySync, pluginRuntime, providerRegistry, distributedQueueWorker }
+  const { recoverInterruptedTaskEvents, DaemonControlHub, modelPool, remoteManager, historySync, pluginRuntime, sharedMcpPool, providerRegistry, distributedQueueWorker }
     = await load("startup.runtime", () => import("./startup-runtime.js"));
 
   // 上次进程非正常退出时遗留的挂起审批 / 运行中任务已无对应执行体，统一标记失效，
@@ -138,6 +138,7 @@ async function bootstrap() {
     forceExit.unref();
     void Promise.allSettled([
       distributedQueueWorker.releaseAllOnShutdown(),
+      sharedMcpPool.shutdown(),
       pluginRuntime.shutdown(),
       providerRegistry.shutdown()
     ]).then(() => {

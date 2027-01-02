@@ -84,13 +84,14 @@ async function taskOutput(daemon: IsolatedDaemon, taskId: string): Promise<{ out
 
 describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
   it.each([
-    { transport: "ws", mode: "read-only", canInvoke: false },
-    { transport: "ws", mode: "workspace-write", canInvoke: false },
-    { transport: "stdio", mode: "read-only", canInvoke: false },
-    { transport: "stdio", mode: "workspace-write", canInvoke: true }
+    { transport: "ws", mode: "read-only", allowNetwork: "1", canInvoke: false },
+    { transport: "ws", mode: "workspace-write", allowNetwork: "1", canInvoke: false },
+    { transport: "stdio", mode: "read-only", allowNetwork: "1", canInvoke: true },
+    { transport: "stdio", mode: "workspace-write", allowNetwork: "0", canInvoke: false },
+    { transport: "stdio", mode: "workspace-write", allowNetwork: "1", canInvoke: true }
   ] as const)(
-    "预设的 MCP 工具仍须桌面归属、沙箱许可和人工审批 ($transport, $mode)",
-    async ({ transport, mode, canInvoke }) => {
+    "预设的 MCP 工具仍须桌面归属、沙箱许可和人工审批 ($transport, $mode, net=$allowNetwork)",
+    async ({ transport, mode, allowNetwork, canInvoke }) => {
       const parent = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-triad-smoke-"));
       parents.push(parent);
       const project = path.join(parent, "project");
@@ -121,7 +122,7 @@ describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
 
       const daemon = await startIsolatedDaemon({
         workspace: project, transport, executable: process.env.OCIRA_TEST_SIDECAR,
-        env: { SANDBOX_MODE: mode, BOT_WEBHOOK_ENABLED: "0" }
+        env: { SANDBOX_MODE: mode, SANDBOX_ALLOW_NETWORK: allowNetwork, BOT_WEBHOOK_ENABLED: "0" }
       });
       instances.push(daemon);
 

@@ -16,6 +16,20 @@ export interface Block {
   signature?: string;
 }
 
+/** Only inspect the error envelope. A gateway may echo the whole request,
+ * including text from the user or a tool that mentions this error. */
+export function isSignatureRejectedBody(body: string): boolean {
+  const phrase = /\bCorrupted thought signature\b/iu;
+  try {
+    const envelope = JSON.parse(body);
+    const error = envelope?.error ?? envelope;
+    const message = typeof error === "string" ? error : error?.message ?? error?.detail;
+    return typeof message === "string" && phrase.test(message);
+  } catch {
+    return /^(?:HTTP\s+400[\s:.-]*)?(?:Bad Request[\s:.-]*)?Corrupted thought signature\b/iu.test(body.trim());
+  }
+}
+
 export const isGeminiModel = (name?: string) => /(?:^|[/.:_-])gemini(?:$|[/.:_-])/i.test(name ?? "");
 
 export interface Turn {
@@ -112,6 +126,11 @@ export class PlatformReplay {
           block.thought_signature = signature;
           if (gemini) signed.add(turn);
         }
+      }
+      // Some Messages gateways carry Gemini's thought signature solely in
+      // Anthropic's standard `thinking.signature` field (preserved by the SDK).
+      if (gemini && content.some(block => block.type === "thinking" && typeof block.signature === "string" && block.signature.length > 0)) {
+        signed.add(turn);
       }
       if (!turn.replay.length) continue;
       // Some Messages adapters transport a signature exclusively inside the

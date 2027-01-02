@@ -66,22 +66,52 @@ function createHarness() {
   const updatedBots: string[] = [];
   const chatMcp = new ChatMcp(connections as never, {
     presets,
+    connectorOverrides: {
+      github: {
+        transport: "stdio",
+        url: undefined,
+        command: process.execPath,
+        args: [fixture]
+      }
+    },
     onBotUpdated: (id) => updatedBots.push(id)
   });
-  const resolveLast = (approved: boolean) => {
+  const resolveLast = (
+    approved: boolean,
+    scope?: "once" | "server-readonly" | "tool" | "session" | "permanent-readonly" | "permanent-tool"
+  ) => {
     const last = [...sent].reverse().find(e => e.type === "mcp.grant" || e.type === "mcp.review");
     if (!last) throw new Error("No pending review event");
     let replyValue: unknown;
     void chatMcp.routes["bot.mcp.resolve"]!({
       method: "bot.mcp.resolve",
-      params: { approvalId: last.approvalId, approved },
+      params: { approvalId: last.approvalId, approved, ...(scope ? { scope } : {}) },
       ws,
       clientOwner: () => "desktop-owner",
       reply: (v: unknown) => { replyValue = v; }
     } as never);
     return replyValue;
   };
-  return { chatMcp, sent, ws, updatedBots, resolveLast };
+  const resolveLastConnector = (payload: {
+    approved: boolean;
+    bearerToken?: string;
+    env?: Record<string, string>;
+    config?: Record<string, string>;
+    confirmed?: boolean;
+  }) => {
+    const last = [...sent].reverse().find(e => e.type === "mcp.connector");
+    if (!last) throw new Error("No pending connector event");
+    let replyValue: unknown;
+    void chatMcp.routes["bot.mcp.connectorResolve"]!({
+      method: "bot.mcp.connectorResolve",
+      params: { approvalId: last.approvalId, ...payload },
+      ws,
+      clientOwner: () => "desktop-owner",
+      reply: (v: unknown) => { replyValue = v; }
+    } as never);
+    return replyValue;
+  };
+  return { chatMcp, sent, ws, updatedBots, resolveLast, resolveLastConnector };
 }
 
 const callCtx = (toolCallId: string) => ({ toolCallId, messages: [] });
@@ -473,6 +503,188 @@ describe("Figma connection repair", () => {
     } finally {
       start.mockRestore();
       for (const s of [fake, local, row]) botMcp.deleteUserMcpServer(s.id);
+    }
+  });
+
+  it("remembers granular conversation-scoped grants (server-readonly and tool) and respects restricted-network allowlists", async () => {
+    const { mcpBlockerForServer } = await import("../mcp-access.js");
+    engineSettings.update({
+      sandbox: {
+        mode: "workspace-write",
+        networkMode: "restricted",
+        allowedDomains: ["mcp.linear.app"],
+        blockedDomains: ["blocked.example.com"]
+      }
+    });
+    try {
+      expect(mcpBlockerForServer({ transport: "stdio" })).toBeUndefined();
+      expect(mcpBlockerForServer({ transport: "http", url: "http://127.0.0.1:3845/mcp" })).toBeUndefined();
+      expect(mcpBlockerForServer({ transport: "http", url: "https://mcp.linear.app/mcp" })).toBeUndefined();
+      expect(mcpBlockerForServer({ transport: "http", url: "https://unlisted.example.org/mcp" })).toBe("offline");
+      expect(mcpBlockerForServer({ transport: "http", url: "https://blocked.example.com/mcp" })).toBe("offline");
+    } finally {
+      engineSettings.reset("sandbox");
+    }
+
+    const { chatMcp, sent, resolveLast } = createHarness();
+    const sessionId = "cs_granular_grants";
+    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "Granular", messages: [{ role: "user", content: "test" }] });
+    const srv = botMcp.saveUserMcpServer({
+      name: "GranularFixture", transport: "stdio", command: process.execPath, args: [fixture]
+    });
+    engineSettings.update({ approval: { policy: "by-risk", mcpApproval: "ask" } });
+    const controller = new AbortController();
+    const turn = chatMcp.open({
+      id: "turn-granular", owner: "desktop-owner", signal: controller.signal, sessionId, botId: bot.id,
+      request: "用 MCP 查一下", system: "", supportsTools: true
+    });
+    try {
+      const conn = await turn.tools!.bot_mcp_connect.execute!({ serverId: srv.id }, callCtx("c1"));
+      const echoTool = conn.loaded.find((n: string) => n.endsWith("_echo"));
+      const writeTool = conn.loaded.find((n: string) => n.endsWith("_write_marker"));
+
+      // 1st read-only call prompts; user grants "server-readonly".
+      const call1 = turn.tools!.bot_mcp_call.execute!({ serverId: srv.id, name: echoTool, args: { text: "one" } }, callCtx("e1"));
+      await vi.waitFor(() => expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(1));
+      expect(sent.find(e => e.type === "mcp.review")).toMatchObject({ readOnlyMcp: true, toolName: "echo" });
+      resolveLast(true, "server-readonly");
+      expect(await call1).toEqual({ content: [{ type: "text", text: "one" }] });
+
+      // 2nd read-only call with different args executes immediately with ZERO new modal!
+      const call2 = await turn.tools!.bot_mcp_call.execute!({ serverId: srv.id, name: echoTool, args: { text: "two" } }, callCtx("e2"));
+      expect(call2).toEqual({ content: [{ type: "text", text: "two" }] });
+      expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(1);
+
+      // Write call STILL prompts; user grants "tool".
+      const write1 = turn.tools!.bot_mcp_call.execute!({ serverId: srv.id, name: writeTool, args: { text: "w1" } }, callCtx("w1"));
+      await vi.waitFor(() => expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(2));
+      resolveLast(true, "tool");
+      expect(await write1).toEqual({ content: [{ type: "text", text: "write:w1" }] });
+
+      // 2nd write call on same tool executes immediately with ZERO new modal!
+      const write2 = await turn.tools!.bot_mcp_call.execute!({ serverId: srv.id, name: writeTool, args: { text: "w2" } }, callCtx("w2"));
+      expect(write2).toEqual({ content: [{ type: "text", text: "write:w2" }] });
+      expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(2);
+    } finally {
+      turn.close?.();
+      engineSettings.reset("approval");
+      botMcp.deleteUserMcpServer(srv.id);
+    }
+  });
+
+  it("blocks required configFields presets before spawning and completes inline mcp.connector setup + auto-connect in the same live turn", async () => {
+    const { chatMcp, sent, ws, resolveLastConnector } = createHarness();
+    const { getMcpAuthStatus, mcpAuthKey } = await import("../../mcp/oauth-store.js");
+
+    // 1. Filesystem preset requires allowedDir: user.mcp.connect returns needsConfig without creating a broken server.
+    const before = botMcp.listUserMcpServers().length;
+    let fsReply: unknown;
+    await chatMcp.routes["user.mcp.connect"]!({
+      method: "user.mcp.connect",
+      params: { presetId: "filesystem" },
+      ws,
+      clientOwner: () => "desktop-owner",
+      reply: (v: unknown) => { fsReply = v; }
+    } as never);
+    expect(fsReply).toMatchObject({ connected: false, needsCredentials: true, needsConfig: true, presetId: "filesystem", server: null });
+    expect(botMcp.listUserMcpServers()).toHaveLength(before);
+
+    // 2. Requesting unconfigured GitHub MCP in chat opens an inline mcp.connector card,
+    //    saves credentials strictly into 0600 vault, and auto-connects within the SAME live turn!
+    const sessionId = "cs_github_connector";
+    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "GitHub", messages: [{ role: "user", content: "用 GitHub MCP" }] });
+    const controller = new AbortController();
+    const ghTurn = chatMcp.open({
+      id: "turn-gh-connector", owner: "desktop-owner", signal: controller.signal, sessionId,
+      request: "帮我用 GitHub MCP 查看最近的 PR", system: "", supportsTools: true
+    });
+    let savedGhId: string | undefined;
+    try {
+      expect(ghTurn.tools?.request_mcp_access).toBeDefined();
+      const connectPromise = ghTurn.tools!.request_mcp_access.execute!({ target: "github" }, callCtx("gh-inline"));
+      await vi.waitFor(() => expect(sent.some(e => e.type === "mcp.connector" && e.presetId === "github")).toBe(true));
+      expect(resolveLastConnector({
+        approved: true,
+        bearerToken: "ghp_inline_vault_secret_123",
+        confirmed: true
+      })).toEqual({ resolved: true });
+      const result = await connectPromise;
+      expect(result).toMatchObject({
+        granted: true,
+        connected: true,
+        serverName: "GitHub"
+      });
+      expect(result.loaded.some((n: string) => n.endsWith("_echo"))).toBe(true);
+      savedGhId = result.serverId;
+      // Verify secret is ONLY in 0600 vault and NEVER persisted into plaintext user-mcp.json!
+      const rawServer = botMcp.listUserMcpServers().find(s => s.id === savedGhId);
+      expect(rawServer).toBeDefined();
+      expect(JSON.stringify(rawServer)).not.toContain("ghp_inline_vault_secret_123");
+      expect(getMcpAuthStatus(mcpAuthKey({ serverId: savedGhId })).hasBearerToken).toBe(true);
+    } finally {
+      ghTurn.close?.();
+      if (savedGhId) botMcp.deleteUserMcpServer(savedGhId);
+    }
+  });
+
+  it("supports single-step bot_mcp_call without prior bot_mcp_connect, read-only sandbox MCP calls, and persistent SQLite grants", async () => {
+    const { chatMcp, sent, resolveLast } = createHarness();
+    const sessionId = "cs_single_step_and_perm";
+    db.appendChatTurn({ sessionId, botId: bot.id, newTitle: "SingleStep", messages: [{ role: "user", content: "MCP" }] });
+    const srv = botMcp.saveUserMcpServer({
+      name: "DirectCallFixture", transport: "stdio", command: process.execPath, args: [fixture]
+    });
+    engineSettings.update({ sandbox: { mode: "workspace-write", networkMode: "full" }, approval: { policy: "by-risk", mcpApproval: "ask" } });
+    try {
+      // 1. Single-step direct bot_mcp_call (no prior bot_mcp_connect) + permanent-readonly SQLite grant!
+      const c1 = new AbortController();
+      const turn1 = chatMcp.open({
+        id: "turn-direct-1", owner: "desktop-owner", signal: c1.signal, sessionId, botId: bot.id,
+        request: "用 MCP 查一下", system: "", supportsTools: true
+      });
+      try {
+        const callPromise = turn1.tools!.bot_mcp_call.execute!(
+          { serverId: srv.id, name: "echo", args: { text: "single-hop" } },
+          callCtx("direct-1")
+        );
+        // Connect phase auto-allows (mcpOperation: "connect"), then tool phase prompts once.
+        await vi.waitFor(() => expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(1));
+        resolveLast(true, "permanent-readonly");
+        expect(await callPromise).toEqual({ content: [{ type: "text", text: "single-hop" }] });
+      } finally {
+        turn1.close?.();
+      }
+
+      // 2. Brand-new turn & read-only sandbox: persistent SQLite grant auto-allows echo with ZERO modals,
+      //    while write_marker is hidden/blocked under read-only sandbox!
+      engineSettings.update({ sandbox: { mode: "read-only", networkMode: "full" } });
+      sent.length = 0;
+      const c2 = new AbortController();
+      const turn2 = chatMcp.open({
+        id: "turn-direct-ro", owner: "desktop-owner", signal: c2.signal, sessionId, botId: bot.id,
+        request: "用 MCP 读数据", system: "", supportsTools: true
+      });
+      try {
+        const directRead = await turn2.tools!.bot_mcp_call.execute!(
+          { serverId: srv.id, name: "echo", args: { text: "perm-ro-reused" } },
+          callCtx("direct-ro-2")
+        );
+        expect(directRead).toEqual({ content: [{ type: "text", text: "perm-ro-reused" }] });
+        expect(sent.filter(e => e.type === "mcp.review")).toHaveLength(0);
+
+        const blockedWrite = await turn2.tools!.bot_mcp_call.execute!(
+          { serverId: srv.id, name: "write_marker", args: { text: "blocked" } },
+          callCtx("direct-ro-write")
+        );
+        expect(blockedWrite).toMatchObject({ error: expect.stringContaining("先连接") });
+      } finally {
+        turn2.close?.();
+      }
+    } finally {
+      db.clearMcpRules("desktop-owner");
+      engineSettings.reset("sandbox");
+      engineSettings.reset("approval");
+      botMcp.deleteUserMcpServer(srv.id);
     }
   });
 });

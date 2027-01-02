@@ -17,6 +17,7 @@ import { daemonDb } from "../db/sqlite.js";
 import { McpManager } from "../mcp/registry.js";
 import { providerRegistry } from "../model-provider-runtime/global.js";
 import { dshRuntime } from "../dsh/runtime.js";
+import { mcpAuthKey, readMcpConfigValues, resolveMcpStdioEnv } from "../mcp/oauth-store.js";
 import { PluginProcessRegistry } from "./process-registry.js";
 import { jsonSchemaToZod, DynamicToolRegistry } from "./tool-registry.js";
 
@@ -50,6 +51,8 @@ export class PluginRuntimeManager {
   /** 由传输层注入人工审批，未注入时拒绝调用。 */
   public mcpApprovalHandler?: McpApprovalHandler;
   public mcpToolEventHandler?: McpToolEventSink;
+  /** 由传输层注入浏览器打开桥，供需要 OAuth 2.1 的插件级 HTTP MCP 在桌面端一键授权。 */
+  public mcpOpenBrowser?: (info: { serverName: string; url: string; endpoint: string }) => void | Promise<void>;
 
   readonly mcp = new McpManager(
     async (request) => {
@@ -137,7 +140,14 @@ export class PluginRuntimeManager {
         const directory = mcp ? root : fs.realpathSync(root);
         const entry = provider || dsh ? resolvePluginEntry(directory, manifest.entry) : "";
         if (mcp) {
-          await registerMcpTools(record, this.mcp, this.dynamicTools, (task, name) => this.recordDynamicToolCall(task, name), authorized);
+          await registerMcpTools(
+            record,
+            this.mcp,
+            this.dynamicTools,
+            (task, name) => this.recordDynamicToolCall(task, name),
+            authorized,
+            { openBrowser: this.mcpOpenBrowser }
+          );
         } else if (provider) {
           await providerRegistry.register({
             providerId: id, entry, readRoots: [directory],
@@ -145,8 +155,16 @@ export class PluginRuntimeManager {
             ...(manifest.metadata.providerOptions !== undefined ? { providerConfig: manifest.metadata.providerOptions } : {})
           });
         } else {
+          const pluginKey = mcpAuthKey({ pluginId: id });
+          const vaultEnv = resolveMcpStdioEnv(undefined, id);
+          const configValues = readMcpConfigValues(pluginKey);
           const running = dsh
-            ? await dshRuntime.start(id, { entry, inject: (manifest.metadata.dsh as { inject?: string[] } | undefined)?.inject ?? manifest.inject }, reason => this.invalidate(id, reason))
+            ? await dshRuntime.start(id, {
+                entry,
+                inject: (manifest.metadata.dsh as { inject?: string[] } | undefined)?.inject ?? manifest.inject,
+                ...(Object.keys(configValues).length ? { config: configValues } : {}),
+                ...(Object.keys(vaultEnv).length ? { env: vaultEnv } : {})
+              }, reason => this.invalidate(id, reason))
             : await this.processes.start(record);
           if (!running.host.snapshot().running) throw new Error("插件在注册完成前已退出");
           this.registerTools(record, running.tools, dsh);

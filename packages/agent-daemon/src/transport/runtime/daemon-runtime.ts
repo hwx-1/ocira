@@ -55,6 +55,7 @@ import { UpdatePushSubscriber } from "../../system/update-push.js";
 import { cloudSession } from "../../system/cloud-session.js";
 import { CloudRelay } from "../../system/cloud-relay.js";
 import { DESKTOP_UPDATE_STREAM_PATH } from "@myagent/protocol-sdk";
+import { sharedMcpPool } from "../../mcp/connection-pool.js";
 
 /** One graph per daemon. Constructors wire dependencies, start() binds process services. */
 import { CollabTurns } from "../../git/collab-intent.js";
@@ -103,6 +104,7 @@ export class DaemonRuntime {
     this.chatTurns = new ChatTurns(this);
     this.chatComputer = new ChatComputer(connections);
     this.chatMcp = new ChatMcp(connections, {
+      pool: sharedMcpPool,
       onBotUpdated: (botId) => this.events.emit({ type: "bot.updated", botId }),
       onUserMcpUpdated: () => this.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" })
     });
@@ -240,6 +242,7 @@ export class DaemonRuntime {
     this.tasks.queue.shutdown();
     this.chat.namedAgents.shutdown();
     this.botRuns.shutdown();
+    void sharedMcpPool.shutdown();
     void this.tasks.dag.shutdown();
   };
 }

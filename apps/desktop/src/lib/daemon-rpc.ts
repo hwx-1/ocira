@@ -179,7 +179,7 @@ class DaemonRpcClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(RpcError.transport(`请求 ${method} 超时`, requestId));
-      }, method === "bot.mcp.inspect" || method === "user.mcp.inspect" || method === "user.mcp.connect" ? 245_000 : method === "pluginV2.install" ? 210_000 : REQUEST_TIMEOUT_MS);
+      }, method === "mcp.auth.deviceStart" ? 305_000 : method === "bot.mcp.inspect" || method === "user.mcp.inspect" || method === "user.mcp.connect" ? 245_000 : method === "pluginV2.install" ? 210_000 : REQUEST_TIMEOUT_MS);
 
       this.pending.set(id, {
         resolve: (value) => {

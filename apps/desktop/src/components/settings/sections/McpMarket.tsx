@@ -1,6 +1,7 @@
 import { mcpIssue } from "./mcp-present";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronRight, ExternalLink, KeyRound, Loader2, LogOut, Package, Search, ShieldCheck } from "lucide-react";
+import { Check, ChevronRight, ExternalLink, FolderOpen, KeyRound, Loader2, LogOut, Package, Plus, Search, ShieldCheck, Trash2, Users } from "lucide-react";
+import { canPickFolder, pickFolder } from "../../../lib/folder-picker";
 import {
   MAINSTREAM_MCP_CATALOG,
   MCP_CATALOG_CATEGORIES,
@@ -230,6 +231,7 @@ export function McpAuthVaultPanel({
   transport,
   url,
   serverId,
+  pluginId,
   preset,
   initialStatus,
   request,
@@ -239,6 +241,7 @@ export function McpAuthVaultPanel({
   transport: "stdio" | "http";
   url?: string | null;
   serverId?: string;
+  pluginId?: string;
   preset?: MainstreamMcpEntry;
   initialStatus?: McpAuthStatusView;
   request: PluginRpcRequest;
@@ -251,14 +254,24 @@ export function McpAuthVaultPanel({
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [envDraft, setEnvDraft] = useState<Record<string, string>>({});
+  const [customEnvKey, setCustomEnvKey] = useState("");
+  const [customEnvVal, setCustomEnvVal] = useState("");
+  const [headerDraftKey, setHeaderDraftKey] = useState("");
+  const [headerDraftVal, setHeaderDraftVal] = useState("");
+  const [addingAccount, setAddingAccount] = useState(false);
+  const [accountLabel, setAccountLabel] = useState("");
+  const [accountIdentity, setAccountIdentity] = useState("");
+  const [accountToken, setAccountToken] = useState("");
+  const [deviceBusy, setDeviceBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
   const authTarget = useMemo(() => {
     if (transport === "http" && url?.trim()) return { url: url.trim() };
     if (serverId) return { serverId };
+    if (pluginId) return { pluginId };
     return null;
-  }, [transport, url, serverId]);
+  }, [transport, url, serverId, pluginId]);
 
   const refreshStatus = useCallback(async () => {
     if (!authTarget) return;
@@ -283,7 +296,8 @@ export function McpAuthVaultPanel({
 
   const needsBearer = transport === "http" && (preset?.supportsBearerToken || preset?.authMode === "credentials" || !preset);
   const envFields = transport === "stdio" ? (preset?.envFields ?? []) : [];
-  if (!needsBearer && !envFields.length && !preset?.oauthDcr && !status?.hasOAuthToken && !status?.hasBearerToken) {
+  const allowCustomStdioEnv = transport === "stdio" && Boolean(serverId || pluginId);
+  if (!needsBearer && !envFields.length && !allowCustomStdioEnv && !preset?.oauthDcr && !status?.hasOAuthToken && !status?.hasBearerToken) {
     return null;
   }
 
@@ -296,12 +310,20 @@ export function McpAuthVaultPanel({
       for (const [k, v] of Object.entries(envDraft)) {
         if (v.trim()) envPatch[k] = v.trim();
       }
+      if (customEnvKey.trim() && customEnvVal.trim()) {
+        envPatch[customEnvKey.trim()] = customEnvVal.trim();
+      }
+      const headerPatch: Record<string, string> = {};
+      if (headerDraftKey.trim() && headerDraftVal.trim()) {
+        headerPatch[headerDraftKey.trim()] = headerDraftVal.trim();
+      }
       const res = (await request("mcp.auth.save", {
         ...authTarget,
         ...(bearerToken.trim() ? { bearerToken: bearerToken.trim() } : {}),
         ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
         ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
-        ...(Object.keys(envPatch).length ? { env: envPatch } : {})
+        ...(Object.keys(envPatch).length ? { env: envPatch } : {}),
+        ...(Object.keys(headerPatch).length ? { headers: headerPatch } : {})
       })) as { status?: McpAuthStatusView };
       if (res?.status) {
         setStatus(res.status);
@@ -311,6 +333,10 @@ export function McpAuthVaultPanel({
       setClientId("");
       setClientSecret("");
       setEnvDraft({});
+      setCustomEnvKey("");
+      setCustomEnvVal("");
+      setHeaderDraftKey("");
+      setHeaderDraftVal("");
       setFeedback({ tone: "ok", text: en ? "Saved securely to local 0600 vault." : "已安全保存到本机 0600 凭证库。" });
     } catch (err) {
       setFeedback({ tone: "err", text: en ? "Could not save the credentials. Check the values and retry." : "凭证保存失败，请检查输入后重试。" });
@@ -337,8 +363,97 @@ export function McpAuthVaultPanel({
     }
   };
 
+  const saveAccount = async () => {
+    if (!authTarget || !accountLabel.trim() || !accountToken.trim()) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = (await request("mcp.auth.saveAccount", {
+        ...authTarget,
+        label: accountLabel.trim(),
+        ...(accountIdentity.trim() ? { identity: accountIdentity.trim() } : {}),
+        bearerToken: accountToken.trim(),
+        activate: true
+      })) as { status?: McpAuthStatusView };
+      if (res?.status) {
+        setStatus(res.status);
+        onStatusChange?.(res.status);
+      }
+      setAccountLabel("");
+      setAccountIdentity("");
+      setAccountToken("");
+      setAddingAccount(false);
+      setFeedback({ tone: "ok", text: en ? "Account added and activated." : "已添加并切换至新账号。" });
+    } catch (err) {
+      setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const switchAccount = async (accountId: string) => {
+    if (!authTarget) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = (await request("mcp.auth.selectAccount", { ...authTarget, accountId })) as { status?: McpAuthStatusView };
+      if (res?.status) {
+        setStatus(res.status);
+        onStatusChange?.(res.status);
+      }
+    } catch (err) {
+      setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteAccount = async (accountId: string) => {
+    if (!authTarget) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = (await request("mcp.auth.removeAccount", { ...authTarget, accountId })) as { status?: McpAuthStatusView };
+      if (res?.status) {
+        setStatus(res.status);
+        onStatusChange?.(res.status);
+      }
+    } catch (err) {
+      setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const startDeviceSignIn = async () => {
+    if (!authTarget || !preset?.oauthDeviceFlow) return;
+    setDeviceBusy(true);
+    setFeedback(null);
+    try {
+      const res = (await request("mcp.auth.deviceStart", {
+        ...authTarget,
+        presetId: preset.id,
+        serverName: preset.name
+      })) as { status?: McpAuthStatusView };
+      if (res?.status) {
+        setStatus(res.status);
+        onStatusChange?.(res.status);
+      }
+      setFeedback({ tone: "ok", text: en ? "Signed in via Device Flow." : "已通过设备码完成浏览器授权登录。" });
+    } catch (err) {
+      setFeedback({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDeviceBusy(false);
+    }
+  };
+
   const hasDraft = Boolean(
-    bearerToken.trim() || clientId.trim() || clientSecret.trim() || Object.values(envDraft).some((v) => v.trim())
+    bearerToken.trim() ||
+    clientId.trim() ||
+    clientSecret.trim() ||
+    (customEnvKey.trim() && customEnvVal.trim()) ||
+    (headerDraftKey.trim() && headerDraftVal.trim()) ||
+    Object.values(envDraft).some((v) => v.trim())
   );
 
   return (
@@ -368,7 +483,12 @@ export function McpAuthVaultPanel({
               {en ? `Env (${status.envKeys.length})` : `环境变量 (${status.envKeys.length})`}
             </span>
           )}
-          {(status?.hasOAuthToken || status?.hasBearerToken || !!status?.envKeys.length || status?.hasClientId) && (
+          {!!status?.headerKeys?.length && (
+            <span className="oc-mcp-badge" data-tone="connected">
+              {en ? `Headers (${status.headerKeys.length})` : `请求头 (${status.headerKeys.length})`}
+            </span>
+          )}
+          {(status?.hasOAuthToken || status?.hasBearerToken || !!status?.envKeys.length || !!status?.headerKeys?.length || status?.hasClientId) && (
             <button
               type="button"
               disabled={disabled || saving}
@@ -461,6 +581,217 @@ export function McpAuthVaultPanel({
         </div>
       )}
 
+      {allowCustomStdioEnv && authTarget && (
+        <details className="text-[11px] text-fg-muted">
+          <summary className="cursor-pointer select-none">
+            {en ? "Custom environment variable (stored in 0600 vault)" : "自定义环境变量凭证（仅存 0600 凭证库，如 API_KEY）"}
+          </summary>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={customEnvKey}
+              onChange={(e) => setCustomEnvKey(e.target.value)}
+              placeholder={en ? "Variable name (e.g. MY_API_KEY)" : "变量名（如 MY_API_KEY）"}
+            />
+            <input
+              type="password"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={customEnvVal}
+              onChange={(e) => setCustomEnvVal(e.target.value)}
+              placeholder={en ? "Secret value" : "变量值"}
+            />
+          </div>
+          {!!status?.envKeys.length && (
+            <div className="mt-1.5 text-[10.5px]">
+              {en ? "Saved variables: " : "已保存环境变量："}
+              <code>{status.envKeys.join(", ")}</code>
+            </div>
+          )}
+        </details>
+      )}
+
+      {transport === "http" && authTarget && (
+        <div className="space-y-2 border-t border-line pt-2" data-mcp-accounts>
+          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+              <Users size={12} />
+              {en ? "Accounts" : "多账号切换"}
+              {!!status?.accounts?.length && <small className="text-fg-muted">({status.accounts.length})</small>}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {preset?.oauthDeviceFlow && (
+                <button
+                  type="button"
+                  disabled={disabled || saving || deviceBusy}
+                  className="oc-button oc-button--compact"
+                  onClick={() => void startDeviceSignIn()}
+                >
+                  {deviceBusy ? <Loader2 size={11} className="animate-spin" /> : <KeyRound size={11} />}
+                  {en ? "Device Sign-in" : "浏览器设备码登录"}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={disabled || saving}
+                className="oc-button oc-button--compact"
+                onClick={() => setAddingAccount((v) => !v)}
+              >
+                <Plus size={11} />
+                {en ? "Add account" : "添加账号"}
+              </button>
+            </div>
+          </div>
+          {!!status?.accounts?.length && (
+            <ul className="space-y-1">
+              {status.accounts.map((acc) => {
+                const isActive = status.activeAccountId === acc.id;
+                return (
+                  <li key={acc.id} className="flex items-center justify-between gap-2 rounded-lg bg-surface px-2.5 py-1.5 text-[11.5px]">
+                    <div className="min-w-0 flex-1">
+                      <span className="font-medium text-fg">{acc.label}</span>
+                      {acc.identity && <span className="ml-1.5 text-fg-muted">({acc.identity})</span>}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {isActive ? (
+                        <span className="oc-mcp-badge" data-tone="connected">
+                          <Check size={10} />
+                          {en ? "Active" : "当前"}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={disabled || saving}
+                          className="oc-button oc-button--compact"
+                          onClick={() => void switchAccount(acc.id)}
+                        >
+                          {en ? "Use" : "切换"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={disabled || saving}
+                        className="oc-button oc-button--compact text-red"
+                        aria-label={(en ? "Remove account " : "删除账号 ") + acc.label}
+                        onClick={() => void deleteAccount(acc.id)}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {addingAccount && (
+            <div className="grid gap-1.5 rounded-lg bg-surface p-2">
+              <div className="grid gap-1.5 sm:grid-cols-2">
+                <input
+                  type="text"
+                  className={fieldClass}
+                  value={accountLabel}
+                  onChange={(e) => setAccountLabel(e.target.value)}
+                  placeholder={en ? "Label (e.g. Work / Personal)" : "账号标签（如：工作 / 个人）"}
+                />
+                <input
+                  type="text"
+                  className={fieldClass}
+                  value={accountIdentity}
+                  onChange={(e) => setAccountIdentity(e.target.value)}
+                  placeholder={en ? "Email / username (optional)" : "邮箱或用户名（可选）"}
+                />
+              </div>
+              <input
+                type="password"
+                autoComplete="off"
+                className={fieldClass}
+                value={accountToken}
+                onChange={(e) => setAccountToken(e.target.value)}
+                placeholder={en ? "Access Token for this account" : "该账号的访问令牌"}
+              />
+              <div className="flex justify-end gap-1.5">
+                <Button disabled={saving} onClick={() => setAddingAccount(false)}>{en ? "Cancel" : "取消"}</Button>
+                <Button variant="primary" disabled={saving || !accountLabel.trim() || !accountToken.trim()} onClick={() => void saveAccount()}>
+                  {en ? "Save & activate" : "保存并启用"}
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {allowCustomStdioEnv && authTarget && (
+        <details className="text-[11px] text-fg-muted">
+          <summary className="cursor-pointer select-none">
+            {en ? "Custom environment variable (stored in 0600 vault)" : "自定义环境变量凭证（仅存 0600 凭证库，如 API_KEY）"}
+          </summary>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={customEnvKey}
+              onChange={(e) => setCustomEnvKey(e.target.value)}
+              placeholder={en ? "Variable name (e.g. MY_API_KEY)" : "变量名（如 MY_API_KEY）"}
+            />
+            <input
+              type="password"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={customEnvVal}
+              onChange={(e) => setCustomEnvVal(e.target.value)}
+              placeholder={en ? "Secret value" : "变量值"}
+            />
+          </div>
+          {!!status?.envKeys.length && (
+            <div className="mt-1.5 text-[10.5px]">
+              {en ? "Saved variables: " : "已保存环境变量："}
+              <code>{status.envKeys.join(", ")}</code>
+            </div>
+          )}
+        </details>
+      )}
+
+      {transport === "http" && authTarget && (
+        <details className="text-[11px] text-fg-muted">
+          <summary className="cursor-pointer select-none">
+            {en ? "Custom HTTP Headers (stored in 0600 vault)" : "自定义 HTTP 请求头（仅存 0600 凭证库，如 X-API-Key）"}
+          </summary>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={headerDraftKey}
+              onChange={(e) => setHeaderDraftKey(e.target.value)}
+              placeholder={en ? "Header name (e.g. X-API-Key)" : "请求头名（如 X-API-Key）"}
+            />
+            <input
+              type="password"
+              autoComplete="off"
+              className={fieldClass}
+              disabled={disabled || saving}
+              value={headerDraftVal}
+              onChange={(e) => setHeaderDraftVal(e.target.value)}
+              placeholder={en ? "Header value" : "请求头值"}
+            />
+          </div>
+          {!!status?.headerKeys?.length && (
+            <div className="mt-1.5 text-[10.5px]">
+              {en ? "Saved headers: " : "已保存请求头："}
+              <code>{status.headerKeys.join(", ")}</code>
+            </div>
+          )}
+        </details>
+      )}
+
       {hasDraft && authTarget && (
         <div className="flex justify-end">
           <Button variant="primary" disabled={disabled || saving} onClick={() => void saveCredentials()}>
@@ -521,6 +852,8 @@ export function McpPresetSetup({
   const [authStatus, setAuthStatus] = useState<McpAuthStatusView | undefined>(initialAuthStatus);
   const [bearerDraft, setBearerDraft] = useState("");
   const [envDraft, setEnvDraft] = useState<Record<string, string>>({});
+  const [configDraft, setConfigDraft] = useState<Record<string, string>>({});
+  const [deviceSigningIn, setDeviceSigningIn] = useState(false);
   const [showNpm, setShowNpm] = useState(false);
   const [testing, setTesting] = useState(false);
   const [clearingAuth, setClearingAuth] = useState(false);
@@ -541,13 +874,25 @@ export function McpPresetSetup({
   }, [initialAuthStatus]);
 
   useEffect(() => {
+    const hydrate = (res?: { status?: McpAuthStatusView; configValues?: Record<string, string | boolean> }) => {
+      if (res?.status) setAuthStatus(res.status);
+      if (res?.configValues && Object.keys(res.configValues).length) {
+        setConfigDraft((prev) => {
+          const next = { ...prev };
+          for (const [k, v] of Object.entries(res.configValues!)) {
+            if (!next[k]) next[k] = String(v);
+          }
+          return next;
+        });
+      }
+    };
     if (transport === "http" && target.trim()) {
-      void (request("mcp.auth.status", { url: target.trim() }) as Promise<{ status?: McpAuthStatusView }>)
-        .then((res) => { if (res?.status) setAuthStatus(res.status); })
+      void (request("mcp.auth.status", { url: target.trim() }) as Promise<{ status?: McpAuthStatusView; configValues?: Record<string, string | boolean> }>)
+        .then(hydrate)
         .catch(() => {});
     } else if (savedRecord?.id) {
-      void (request("mcp.auth.status", { serverId: savedRecord.id }) as Promise<{ status?: McpAuthStatusView }>)
-        .then((res) => { if (res?.status) setAuthStatus(res.status); })
+      void (request("mcp.auth.status", { serverId: savedRecord.id }) as Promise<{ status?: McpAuthStatusView; configValues?: Record<string, string | boolean> }>)
+        .then(hydrate)
         .catch(() => {});
     }
   }, [transport, target, savedRecord?.id, request]);
@@ -580,19 +925,26 @@ export function McpPresetSetup({
     for (const [k, v] of Object.entries(envDraft)) {
       if (v.trim()) envPatch[k] = v.trim();
     }
-    if (server.transport === "http" && bearerDraft.trim() && server.url) {
+    const configPatch: Record<string, string> = {};
+    for (const [k, v] of Object.entries(configDraft)) {
+      if (v.trim()) configPatch[k] = v.trim();
+    }
+    const authTarget = server.transport === "http" && server.url
+      ? { url: server.url }
+      : { serverId: server.id };
+    if (
+      (server.transport === "http" && bearerDraft.trim()) ||
+      (server.transport === "stdio" && Object.keys(envPatch).length) ||
+      Object.keys(configPatch).length
+    ) {
       const res = (await request("mcp.auth.save", {
-        url: server.url,
-        bearerToken: bearerDraft.trim()
+        ...authTarget,
+        ...(server.transport === "http" && bearerDraft.trim() ? { bearerToken: bearerDraft.trim() } : {}),
+        ...(server.transport === "stdio" && Object.keys(envPatch).length ? { env: envPatch } : {}),
+        ...(Object.keys(configPatch).length ? { config: configPatch } : {})
       })) as { status?: McpAuthStatusView };
       if (res?.status) setAuthStatus(res.status);
       setBearerDraft("");
-    } else if (server.transport === "stdio" && Object.keys(envPatch).length) {
-      const res = (await request("mcp.auth.save", {
-        serverId: server.id,
-        env: envPatch
-      })) as { status?: McpAuthStatusView };
-      if (res?.status) setAuthStatus(res.status);
       setEnvDraft({});
     }
   };
@@ -736,6 +1088,46 @@ export function McpPresetSetup({
 
       {!isCredentialsPreset && <Note>{en ? entry.setupHint : entry.setupHintZh}</Note>}
 
+      {/* Declarative configFields (e.g. native folder picker for filesystem / git) */}
+      {!!entry.configFields?.length && (
+        <div className="space-y-2 rounded-xl bg-subtle p-3" data-mcp-config-fields>
+          {entry.configFields.map((field) => {
+            const label = en ? field.label : (field.labelZh ?? field.label);
+            const val = configDraft[field.key] ?? "";
+            return (
+              <label key={field.key} className="grid gap-1 text-xs text-fg-muted">
+                <span className="font-medium text-fg">
+                  {label}
+                  {field.required ? " *" : ""}
+                </span>
+                <div className="flex gap-1.5">
+                  <input
+                    type={field.type === "secret" ? "password" : "text"}
+                    autoComplete="off"
+                    className={fieldClass}
+                    disabled={busy || testing}
+                    value={val}
+                    placeholder={field.placeholder ?? (field.type === "directory" ? (en ? "Select or enter folder path" : "点击右侧选择目录或直接填写路径") : "")}
+                    onChange={(e) => setConfigDraft((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                  />
+                  {field.type === "directory" && canPickFolder && (
+                    <Button
+                      disabled={busy || testing}
+                      onClick={() => void pickFolder(label).then((picked) => {
+                        if (picked) setConfigDraft((prev) => ({ ...prev, [field.key]: picked }));
+                      })}
+                    >
+                      <FolderOpen size={13} />
+                      {en ? "Choose" : "选择目录"}
+                    </Button>
+                  )}
+                </div>
+              </label>
+            );
+          })}
+        </div>
+      )}
+
       {/* Credentials-required MCPs: show only the needed token / env key(s) cleanly */}
       {isCredentialsPreset && transport === "http" && (
         <div className="space-y-2 rounded-xl bg-subtle p-3">
@@ -832,6 +1224,7 @@ export function McpPresetSetup({
           disabled={
             busy ||
             testing ||
+            deviceSigningIn ||
             !name.trim() ||
             !target.trim() ||
             Boolean(blocker) ||
@@ -842,6 +1235,31 @@ export function McpPresetSetup({
           {testing ? <Loader2 size={13} className="animate-spin" /> : null}
           {primaryLabel}
         </Button>
+        {entry.oauthDeviceFlow && transport === "http" && !hasStoredAuth && (
+          <Button
+            disabled={busy || testing || deviceSigningIn || Boolean(blocker)}
+            onClick={() => {
+              setDeviceSigningIn(true);
+              setLocalError("");
+              void (request("mcp.auth.deviceStart", {
+                url: target.trim(),
+                presetId: entry.id,
+                serverName: name.trim()
+              }) as Promise<{ status?: McpAuthStatusView }>)
+                .then((res) => {
+                  if (res?.status) setAuthStatus(res.status);
+                  return connectNow();
+                })
+                .catch((err) => {
+                  setLocalError(err instanceof Error ? err.message : String(err));
+                })
+                .finally(() => setDeviceSigningIn(false));
+            }}
+          >
+            {deviceSigningIn ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
+            {en ? "Browser Device Sign-in" : "浏览器设备码登录"}
+          </Button>
+        )}
         {isCredentialsPreset && hasStoredAuth && (
           <Button disabled={busy || testing || clearingAuth} onClick={() => void clearStoredAuth()}>
             <LogOut size={12} />

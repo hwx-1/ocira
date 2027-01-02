@@ -216,3 +216,55 @@ test("deleting a conversation removes its local grant even without SQLite foreig
     daemonDb.db.pragma("foreign_keys = " + (previous ? "ON" : "OFF"));
   }
 });
+
+test("escalated host terminal approval is desktop-only, ignores conversation grants, and issues escalatedApproved only on local human review", async () => {
+  const signal = start("esc-task");
+  // Grant conversation-wide approval first to prove escalated commands NEVER reuse it
+  const first = ask("esc-task", "esc-grant", signal, "file");
+  await rpc("approval.resolve", grant("esc-grant"));
+  expect((await first).approved).toBe(true);
+
+  const pending = approvals.requestApproval({
+    taskId: "esc-task",
+    approvalId: "esc-cmd",
+    riskLevel: "high",
+    actionType: "pty.execCommand",
+    summary: "脱沙箱执行本机命令: xcrun devicectl list devices (需要连接 iOS 真机)",
+    payload: { command: "xcrun devicectl list devices", rootPath: home, escalated: true, justification: "需要连接 iOS 真机" },
+    escalated: true,
+    requireHuman: true,
+    desktopOnly: true
+  }, signal, "shell", false);
+
+  const required = broadcasts.find(e => e.approvalId === "esc-cmd" && e.type === "approval.required");
+  expect(required).toMatchObject({ desktopOnly: true, payload: { escalated: true, justification: "需要连接 iOS 真机" } });
+  expect(required?.canAlwaysAllow).toBeUndefined();
+  expect(required?.canResumeWithFullAccess).toBeUndefined();
+
+  // Hidden from remote / non-stdio approval lists and cannot be resolved remotely or via conversation scope
+  expect((await rpc("approval.list", {}, { remote: true })).some((i: { approvalId: string }) => i.approvalId === "esc-cmd")).toBe(false);
+  expect((await rpc("approval.list", {}, { stdio: false })).some((i: { approvalId: string }) => i.approvalId === "esc-cmd")).toBe(false);
+  expect(await rpc("approval.list", {})).toContainEqual(expect.objectContaining({ approvalId: "esc-cmd" }));
+  await expect(rpc("approval.resolve", { approvalId: "esc-cmd", approved: true }, { remote: true })).rejects.toThrow(/本机桌面端/);
+  await expect(rpc("approval.resolve", { approvalId: "esc-cmd", approved: true }, { stdio: false })).rejects.toThrow(/本机桌面端/);
+  await expect(rpc("approval.resolve", grant("esc-cmd"))).rejects.toThrow(/不支持始终允许/);
+
+  // DaemonEvents suppresses desktopOnly escalated terminal approvals on plain WebSocket clients
+  const desktop = { readyState: WebSocket.OPEN, send: vi.fn() };
+  const socket = { readyState: WebSocket.OPEN, send: vi.fn() };
+  const connections = {
+    clients: [desktop, socket],
+    remotePairingIds: new Map(),
+    isStdio: (client: unknown) => client === desktop,
+    isAuthed: () => true,
+    sendTo: vi.fn()
+  };
+  const events = new DaemonEvents({ connections } as unknown as ConstructorParameters<typeof DaemonEvents>[0]);
+  events.emit({ type: "approval.required", taskId: "esc-task", approvalId: "esc-cmd", actionType: "pty.execCommand", desktopOnly: true, payload: { escalated: true } });
+  expect(desktop.send).toHaveBeenCalledTimes(1);
+  expect(socket.send).not.toHaveBeenCalled();
+
+  // Local stdio human approval issues escalatedApproved + humanReviewed
+  expect(await rpc("approval.resolve", { approvalId: "esc-cmd", approved: true })).toEqual({ resolved: true });
+  expect(await pending).toEqual({ approved: true, humanReviewed: true, escalatedApproved: true });
+});

@@ -3,7 +3,8 @@ import { PluginPanelBridge } from "../../plugin-panels/bridge.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { daemonDb } from "../../db/sqlite.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
-import { mcpBlocker } from "../mcp-access.js";
+import { mcpBlockerForServer } from "../mcp-access.js";
+import { decideApproval } from "../../sandbox/policy.js";
 import { historySync } from "../../system/history-sync.js";
 import { namedAgentOwner } from "../named-agent-runtime.js";
 import type { TaskRuntime } from "./task-runtime.js";
@@ -16,14 +17,23 @@ export class PluginApprovals {
   ) {}
 
   bind() {
+    pluginRuntime.mcpOpenBrowser = (info) => {
+      this.host.broadcast({
+        type: "mcp.oauth.open",
+        serverName: info.serverName,
+        url: info.url,
+        endpoint: info.endpoint
+      });
+    };
     pluginRuntime.mcpApprovalHandler = async (request) => {
       if (!request.taskId) return false;
       const taskId = request.taskId;
       const attempt = this.tasks.state.activeTasks.get(taskId);
       const registered = () => {
         const task = daemonDb.getTask(taskId);
+        const blocker = mcpBlockerForServer(undefined, { readOnlyOnly: request.readOnly });
         if (!attempt?.localWorkspace || !task || task.archivedAt || task.status !== "running" ||
-            task.botId || task.groupId || task.parentTaskId || task.untrustedEvent || mcpBlocker() ||
+            task.parentTaskId || task.untrustedEvent || blocker ||
             attempt.controller.signal.aborted || this.tasks.state.activeTasks.get(taskId) !== attempt ||
             attempt.attemptId !== request.attemptId || attempt.delegationOwner !== namedAgentOwner() ||
             task.round !== request.round || !historySync.canUseTask(taskId, task.createdAt)) return false;
@@ -31,6 +41,26 @@ export class PluginApprovals {
           .some(item => item.pluginId === request.pluginId && item.name === request.toolName);
       };
       if (!registered()) return false;
+      const policyOutcome = decideApproval({
+        actionType: "mcp.tool",
+        readOnlyMcp: request.readOnly,
+        mcpOperation: "tool"
+      });
+      if (
+        policyOutcome.decision === "ask" &&
+        attempt?.delegationOwner &&
+        daemonDb.hasMcpRule(attempt.delegationOwner, [request.pluginId, request.serverName], request.toolName, request.readOnly)
+      ) {
+        this.host.broadcast({
+          type: "approval.resolved",
+          taskId,
+          approvalId: `mcp_grant_${request.toolCallId ?? Date.now()}`,
+          approved: true,
+          resolvedBy: "policy:mcp-grant",
+          timestamp: Date.now()
+        });
+        return true;
+      }
       const decision = await this.tasks.approvals.requestApproval({
         taskId: request.taskId,
         // readOnlyMcp is gated explicitly by approval.mcpApproval ("read-only" / "auto") in policy.ts.
@@ -38,11 +68,33 @@ export class PluginApprovals {
         readOnlyMcp: request.readOnly, mcpOperation: "tool",
         summary: `MCP 工具请求：${request.serverName}/${request.toolName}`,
         payload: {
-          filePath: `mcp://${request.serverName}/${request.toolName}`, args: request.args, pluginId: request.pluginId,
-          nodeId: request.nodeId, toolCallId: request.toolCallId, round: request.round, attemptId: request.attemptId
+          filePath: `mcp://${request.serverName}/${request.toolName}`,
+          serverName: request.serverName,
+          toolName: request.toolName,
+          readOnlyMcp: request.readOnly,
+          args: request.args,
+          pluginId: request.pluginId,
+          nodeId: request.nodeId,
+          toolCallId: request.toolCallId,
+          round: request.round,
+          attemptId: request.attemptId
         }
       }, request.abortSignal);
-      if (decision.approved && registered()) return true;
+      if (decision.approved && registered()) {
+        if (decision.scope === "permanent-readonly" && request.readOnly) {
+          return { approved: true, scope: "permanent-readonly" };
+        }
+        if (decision.scope === "permanent-tool") {
+          return { approved: true, scope: "permanent-tool" };
+        }
+        if (decision.scope === "server-readonly" && request.readOnly) {
+          return { approved: true, scope: "server-readonly" };
+        }
+        if (decision.scope === "tool") {
+          return { approved: true, scope: "tool" };
+        }
+        return true;
+      }
       return { approved: false, ...(decision.blockedByPolicy && decision.feedback ? { reason: decision.feedback } : {}) };
     };
     pluginRuntime.mcpToolEventHandler = (event) => {

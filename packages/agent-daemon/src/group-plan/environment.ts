@@ -4,7 +4,7 @@ import { assignmentText } from "./instruction.js";
 export function environmentStep(title: string, instruction: string) {
   const body = assignmentText(instruction);
   const text = title + "\n" + body;
-  const setup = /(?:解除|修复|排除|解决|搭建|恢复|准备|配置|补齐|安装|检查|验证|核验|排查).{0,32}(?:工具链|运行环境|开发环境|编译环境|构建环境|原生环境|环境阻塞|环境依赖|(?:Rust|Cargo|Bun|Node(?:\.js)?|nvm|Tauri|Python|JDK|Xcode)(?:\s|版本|缺失|环境|$))|\b(?:set up|install|unblock|prepare|verify|restore)\b.{0,32}\b(?:toolchain|environment|rust|cargo|bun|node|python|xcode)\b/iu;
+  const setup = /(?:解除|修复|排除|解决|搭建|恢复|准备|配置|补齐|安装|检查|验证|核验|排查).{0,32}(?:工具链|运行环境|开发环境|编译环境|构建环境|原生环境|真机环境|真机|模拟器|沙箱|环境阻塞|环境依赖|(?:Rust|Cargo|Bun|Node(?:\.js)?|nvm|Tauri|Python|JDK|Xcode|Android|SDK|ADB|CocoaPods|Flutter|Harmony)(?:\s|版本|缺失|环境|$))|\b(?:set up|install|unblock|prepare|verify|restore)\b.{0,32}\b(?:toolchain|environment|rust|cargo|bun|node|python|xcode|android|adb|simulator|device|sandbox)\b/iu;
   if (!setup.test(title)) return false;
   const positive = text.replace(/(?:不要|不得|无需|不必|禁止|不允许|不能|不需要|不|勿)(?:直接|擅自)?(?:修改|更改|变更|写入|编辑|提交|改动|触碰|调整)[^，。\n；]{0,32}|\b(?:do not|don't|without)\s+(?:modify\w*|edit\w*|chang\w*|commit\w*)[^,.\n]{0,36}/giu, "");
   if (/(?:新建|新增|增补|写入|修改|改动|编辑|创建|更新|修复|调整|编写|补充|落盘|保存|提交|交付|变更|生成|输出|提供|添加|维护).{0,28}(?:\.[a-z]{1,10}\b|(?:项目|仓库)配置|文件|源码|代码|脚本|组件|补丁|测试用例|文档|锁文件|清单文件|配置项|布局|界面)|(?:git\s+commit|提交到仓库|提交[一份个次]*变更|必交文件：)|\b(?:edit|write|create|modify|commit|update|add|patch)\b.{0,32}(?:\.\w+\b|file|code|script|project|config|test|source)/iu.test(positive)) return false;

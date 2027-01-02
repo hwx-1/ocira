@@ -80,6 +80,7 @@ const prompts = {
   length: "输出因长度限制中断。请从中断处继续完成原任务，不要重复已完成或结果不明的操作。",
   intro: "上一段只有开场白。请沿用已取得的工具结果，继续完成本节点任务，不要重复有副作用的操作。完成后直接给出精炼结论。",
   missingCall: "本轮没有收到可执行的工具调用。请只根据已提供的资料和已确认的结果直接回答原问题，不要调用工具。缺少必要依据时说明限制，不得声称已执行未确认的操作。",
+  emptyAfterTools: "本步骤已完成前序工具调用，但尚未输出最终结论。请不要再调用工具，直接基于已有工具回执简洁给出已完成项、验证结果（如有）与剩余阻塞。",
   summary: "本轮已接近工具步数上限。请停止调用新工具，立即基于已有结果简明总结：已完成项、验证结果（如有）以及尚未完成的下一步。"
 };
 
@@ -199,7 +200,8 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
         messages.push({ role: "user", content: "指定命令已有最终回执。仅根据本次退出码和输出简洁报告实际结果，保留关键输出，不推测额外操作。末行单独写 [VERIFY_PASSED] 或 [VERIFY_FAILED]。" });
         continue;
       }
-      if (limits.summarizeAfter !== undefined && ++toolRounds >= limits.summarizeAfter) {
+      const nextRounds = ++toolRounds;
+      if ((limits.summarizeAfter !== undefined && nextRounds >= limits.summarizeAfter) || segment + 2 >= limits.maxSegments) {
         closing = "summary";
         executionStop = governor.stopSummary("step-limit", "达到单节点工具步数上限");
         const content = [steering, prompts.summary].filter(Boolean).join("\n\n");
@@ -226,6 +228,16 @@ export async function runAgent(models: AgentModels, run: AgentRun): Promise<Agen
       } else if (steering) {
         messages.push({ role: "user", content: steering });
       }
+      continue;
+    }
+    // Some models/proxies emit an empty text turn with finishReason="stop" right
+    // after executing tools. Give one tool-free summary turn instead of failing the node.
+    if (!closing && observable && reason === "stop" && !text.trim() &&
+        (toolRounds > 0 || result.sawToolCall || continuedBody.trim().length > 0) &&
+        segment + 1 < limits.maxSegments) {
+      closing = "summary";
+      messages.push(...capture.messages, { role: "user", content: prompts.emptyAfterTools });
+      observer.summarizing?.();
       continue;
     }
     const intro = limits.retryIntro && !introRetried && observable && reason === "stop"

@@ -1,6 +1,6 @@
 import { GeminiSignatureRejectedError } from "../model-retry.js";
 
-import { capture, isGeminiModel, PlatformReplay, type Block, type Turn } from "./platform-replay.js";
+import { capture, isGeminiModel, isSignatureRejectedBody, PlatformReplay, type Block, type Turn } from "./platform-replay.js";
 
 type Usage = { output_tokens?: number };
 type StreamEvent = Block & {
@@ -41,20 +41,6 @@ function createSignatureNormalizer() {
   };
 }
 
-// Only inspect the error envelope. A gateway may echo the whole request,
-// including text from the user or a tool that mentions this error.
-function signatureRejected(body: string): boolean {
-  const phrase = /\bCorrupted thought signature\b/iu;
-  try {
-    const envelope = JSON.parse(body);
-    const error = envelope?.error ?? envelope;
-    const message = typeof error === "string" ? error : error?.message ?? error?.detail;
-    return typeof message === "string" && phrase.test(message);
-  } catch {
-    return /^(?:HTTP\s+400[\s:.-]*)?(?:Bad Request[\s:.-]*)?Corrupted thought signature\b/iu.test(body.trim());
-  }
-}
-
 /** Normalize Messages SSE for every endpoint. Only adapters which receive
  * private extensions carry transient replay state across tool calls. */
 export function platformWire(platformFetch?: typeof fetch, model?: string): typeof fetch {
@@ -65,7 +51,7 @@ export function platformWire(platformFetch?: typeof fetch, model?: string): type
     const response = await (platformFetch ?? fetch)(url, request);
     if (signed.size && response.status === 400) {
       const error = await response.clone().text().catch(() => "");
-      if (signatureRejected(error)) {
+      if (isSignatureRejectedBody(error)) {
         // A 400 cannot identify the corrupt member of a parallel history.
         // Discard only metadata used on this request, never later turns.
         for (const turn of signed) {

@@ -42,6 +42,15 @@ interface PendingApproval {
   taskId: string;
   planRound?: number;
   localOnly?: boolean;
+  /** Explicit single-command host escalation; can only be granted by a local desktop human. */
+  escalated?: boolean;
+  /** MCP approval metadata for granular desktop-only task & persistent scopes. */
+  actionType?: string;
+  readOnlyMcp?: boolean;
+  mcpOperation?: "connect" | "tool" | "grant";
+  mcpServerKey?: string;
+  mcpServerName?: string;
+  mcpToolName?: string;
   /** Keyboard text and rationale belong to the live desktop review only. */
   computerPayload?: Record<string, unknown>;
   invalidated?: string;
@@ -142,6 +151,7 @@ export class ApprovalManager {
     mcpOperation?: "connect" | "tool" | "grant";
     requireHuman?: boolean;
     desktopOnly?: boolean;
+    escalated?: boolean;
   }, signal?: AbortSignal, localOrigin?: "shell" | "file" | "computer", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
     const cancellation = sandboxSignal(params.taskId, signal);
     if (cancellation?.aborted) return Promise.resolve({ approved: false });
@@ -159,8 +169,11 @@ export class ApprovalManager {
 
     const task = daemonDb.getTask(params.taskId);
     const localOnly = localOrigin === "file" && params.actionType === "fs.writeFile" && params.payload.externalOutput === true;
-    const trustedDesktop = this.isDesktopAttempt(task, signal, !localOnly);
-    const trustedLocalWorkspace = localOnly ? trustedDesktop : this.isTrustedLocalWorkspaceAttempt(task, signal, localOrigin !== "computer");
+    const escalated = localOrigin === "shell" && params.actionType === "pty.execCommand" && params.escalated === true;
+    const trustedDesktop = this.isDesktopAttempt(task, signal, !localOnly && !escalated);
+    const trustedLocalWorkspace = localOnly
+      ? trustedDesktop
+      : this.isTrustedLocalWorkspaceAttempt(task, signal, localOrigin !== "computer" && !escalated);
     const request = {
       actionType: params.actionType,
       command: params.payload.command,
@@ -168,9 +181,10 @@ export class ApprovalManager {
       readOnlyMcp: params.readOnlyMcp,
       mcpOperation: params.mcpOperation,
       localOrigin: trustedLocalWorkspace && (localOrigin !== "computer" || computerPayload) ? localOrigin : undefined,
-      shellConfined: localOrigin === "shell" && shellConfined,
+      shellConfined: localOrigin === "shell" && !escalated && shellConfined,
       externalOutput: localOnly,
-      requireHuman: params.requireHuman || botRequiresManualApproval(task)
+      escalated,
+      requireHuman: params.requireHuman || escalated || botRequiresManualApproval(task)
     };
     const outcome = decideApproval(request);
     const reviewSettings = engineSettings.get();
@@ -179,13 +193,13 @@ export class ApprovalManager {
     // bypass a hard denial, or transfer it to human-only, external or remote operations.
     const localTool = (request.localOrigin === "file" && params.actionType === "fs.writeFile") ||
       (request.localOrigin === "shell" && params.actionType === "pty.execCommand");
-    const conversation = task && outcome.decision === "ask" && localTool && !localOnly && !params.desktopOnly &&
+    const conversation = task && outcome.decision === "ask" && localTool && !localOnly && !escalated && !params.desktopOnly &&
       !request.requireHuman ? liveConversation(task, latest =>
         !cancellation?.aborted && this.tasks.state.activeTasks.get(task.id) === reviewAttempt &&
         this.isTrustedLocalWorkspaceAttempt(latest, signal, true) && !botRequiresManualApproval(latest) &&
         decideApproval(request).decision !== "deny") : undefined;
     const conversationGrantCurrent = conversation?.authorization();
-    const terminalReview = localOrigin === "shell" && guardianTerminal === true && Boolean(reviewAttempt?.externalOutput &&
+    const terminalReview = localOrigin === "shell" && !escalated && guardianTerminal === true && Boolean(reviewAttempt?.externalOutput &&
       reviewAttempt.controller.signal === signal && reviewAttempt.delegationOwner === namedAgentOwner());
     const reviewTarget = terminalReview ? params.payload.command : params.payload.policyPath;
     const eligible = outcome.decision === "ask" && !conversationGrantCurrent && (localOrigin === "file" || terminalReview) && reviewLocalApproval(reviewSettings, {
@@ -277,6 +291,7 @@ export class ApprovalManager {
     const resumable = localShell && shellAuthSettings.sandbox.mode === "full-access" ||
       interactive && localOrigin === "file" && params.actionType === "fs.writeFile";
     const events: Record<string, unknown>[] = [{ ...params, payload: storedPayload, type: "approval.required", approvalId,
+      ...(escalated && { desktopOnly: true }),
       ...(resumable && { canResumeWithFullAccess: true }) }];
     const planRound = params.actionType === "plan.review" ? Number(params.payload.round ?? task?.round ?? 1) : undefined;
     if (planRound !== undefined) {
@@ -284,7 +299,17 @@ export class ApprovalManager {
     }
     const { stored, update } = recordApprovalChange(params.taskId, events, create);
     const decision = new Promise<ApprovalDecision>((resolve) => {
-      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, computerPayload, conversation, localOnly: localOnly || params.desktopOnly };
+      const pending: PendingApproval = {
+        resolve, taskId: params.taskId, planRound, computerPayload, conversation,
+        actionType: params.actionType,
+        readOnlyMcp: params.readOnlyMcp,
+        mcpOperation: params.mcpOperation,
+        mcpServerKey: typeof params.payload.pluginId === "string" ? params.payload.pluginId : undefined,
+        mcpServerName: typeof params.payload.serverName === "string" ? params.payload.serverName : undefined,
+        mcpToolName: typeof params.payload.toolName === "string" ? params.payload.toolName : undefined,
+        localOnly: localOnly || escalated || params.desktopOnly,
+        ...(escalated && { escalated: true })
+      };
       if (localOrigin === "shell" && params.actionType === "pty.execCommand") {
         pending.terminalProfile = reviewSettings.sandbox;
         pending.taskMode = taskSandbox.current();
@@ -353,7 +378,15 @@ export class ApprovalManager {
   }
 
   /** content：逐块接受时由客户端回传的最终文件内容（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的审阅意见 */
-  public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string, feedback?: string) {
+  public resolveApproval(
+    approvalId: string,
+    approved: boolean,
+    resolvedBy = "client",
+    content?: string,
+    feedback?: string,
+    mcpScope?: "once" | "server-readonly" | "tool" | "permanent-readonly" | "permanent-tool",
+    mcpOwner?: string
+  ) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending || (approved && pending.invalidated)) return false;
     const localAuto = resolvedBy === "policy:local-auto";
@@ -365,25 +398,49 @@ export class ApprovalManager {
     if (resolvedBy === "policy:conversation" && !conversationGrantCurrent) return false;
     const withdrawn = resolvedBy === TERMINAL_PROFILE_CHANGED && !approved;
     if (localAuto && !pending.canResumeLocally?.()) return false;
+    const validMcpScope =
+      approved && !auto && pending.actionType === "mcp.tool" && pending.mcpOperation === "tool" &&
+      (
+        mcpScope === "tool" ||
+        mcpScope === "permanent-tool" ||
+        ((mcpScope === "server-readonly" || mcpScope === "permanent-readonly") && pending.readOnlyMcp === true)
+      )
+        ? mcpScope
+        : undefined;
     const events: Record<string, unknown>[] = [{
       type: "approval.resolved", approvalId, taskId: pending.taskId, approved, reason: resolvedBy,
+      ...(validMcpScope ? { scope: validMcpScope } : {}),
       ...(feedback ? { feedback } : {}), ...((auto || withdrawn) && { auto: true }), resolvedBy
     }];
     if (pending.planRound !== undefined) {
       events.push({ type: "plan.review_resolved", taskId: pending.taskId, approvalId,
         approved, feedback, round: pending.planRound });
     }
+    const persistMcp =
+      (validMcpScope === "permanent-readonly" || validMcpScope === "permanent-tool") &&
+      Boolean(mcpOwner && pending.mcpServerKey);
     const { stored, update } = recordApprovalChange(pending.taskId, events, () => {
       if (!daemonDb.resolveApproval(approvalId, approved, resolvedBy)) throw new Error("审批已失效");
       if (grant && conversation) daemonDb.grantConversation(conversation.owner, conversation.scope, approvalId);
+      if (persistMcp && mcpOwner && pending.mcpServerKey) {
+        daemonDb.grantMcpRule({
+          owner: mcpOwner,
+          scopeKind: validMcpScope === "permanent-readonly" ? "server-readonly" : "tool",
+          serverKey: pending.mcpServerKey,
+          serverName: pending.mcpServerName ?? pending.mcpServerKey,
+          toolName: pending.mcpToolName
+        });
+      }
     });
     this.pendingApprovals.delete(approvalId);
     if (pending.timer) clearTimeout(pending.timer);
     pending.resolve({
       approved,
+      ...(validMcpScope ? { scope: validMcpScope } : {}),
       ...(!approved && pending.invalidated && { blockedByPolicy: true,
         denialCode: pending.invalidated === "timeout" ? "APPROVAL_EXPIRED" as const : "PERMISSIONS_CHANGED" as const }),
       ...(approved && !auto && { humanReviewed: true as const }),
+      ...(approved && !auto && pending.escalated && { escalatedApproved: true as const }),
       ...(localAuto && { autoLocal: true as const, ...(pending.localOnly && { autoExternal: true as const }) }),
       ...(conversationGrantCurrent && { conversationGrantCurrent }),
       ...(withdrawn && { blockedByPolicy: true, feedback: "终端沙箱或联网权限已变化，旧命令未执行。仍需执行时请在当前权限下重新发起命令。" }),
@@ -537,9 +594,27 @@ export class ApprovalManager {
       }
       const pending = this.pendingApprovals.get(String(params.approvalId));
       const always = params.scope === "conversation";
-      if (params.scope !== undefined && !always && params.scope !== "once") throw new Error("无效的审批范围");
+      const mcpScope =
+        params.scope === "server-readonly" ||
+        params.scope === "tool" ||
+        params.scope === "permanent-readonly" ||
+        params.scope === "permanent-tool"
+          ? params.scope
+          : undefined;
+      if (params.scope !== undefined && !always && !mcpScope && params.scope !== "once") throw new Error("无效的审批范围");
       if (always && (!params.approved || (pending && pending.conversation?.owner !== localApprovalOwner(rpc)))) {
         throw new Error("此操作不支持始终允许");
+      }
+      if (mcpScope) {
+        if (!stdio || remote) throw new Error("此操作只能在本机桌面端确认");
+        if (
+          !params.approved ||
+          pending?.actionType !== "mcp.tool" ||
+          pending.mcpOperation !== "tool" ||
+          ((mcpScope === "server-readonly" || mcpScope === "permanent-readonly") && pending.readOnlyMcp !== true)
+        ) {
+          throw new Error("此操作不支持该 MCP 审批范围");
+        }
       }
       if (pending?.localOnly && (!stdio || remote)) {
         throw new Error("此操作只能在本机桌面端确认");
@@ -553,15 +628,23 @@ export class ApprovalManager {
           if (denial) throw new Error(denial);
         }
       }
+      const ownerForPersist =
+        mcpScope === "permanent-readonly" || mcpScope === "permanent-tool" ? localApprovalOwner(rpc) : undefined;
       const ok = this.resolveApproval(
         String(params.approvalId),
         params.approved,
-        always ? "client:conversation" : "client",
+        always ? "client:conversation" : mcpScope ? `client:mcp-${mcpScope}` : "client",
         typeof params.content === "string" ? params.content : undefined,
-        typeof params.feedback === "string" ? params.feedback : undefined
+        typeof params.feedback === "string" ? params.feedback : undefined,
+        mcpScope,
+        ownerForPersist
       );
+      if (ok && ownerForPersist) {
+        this.host.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      }
       if (ok) historySync.poke();
-      reply({ resolved: ok, ...(ok && always && { scope: "conversation" }) });
+      const resolvedScope = always ? "conversation" : mcpScope;
+      reply({ resolved: ok, ...(ok && resolvedScope && { scope: resolvedScope }) });
     },
     "approval.list": ({ remote, stdio, clientOwner, reply }) => {
       // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）

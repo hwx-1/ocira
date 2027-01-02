@@ -309,7 +309,7 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
     void ws.refreshProjects().catch(() => undefined);
   }, [ws.refreshProjects]);
   /** 每次从外部打开设置都带递增序号，确保已在设置页时也能跳到目标分区 */
-  const [settingsRoute, setSettingsRoute] = useState<{ section: SectionId; nonce: number }>({ section: "account", nonce: 0 });
+  const [settingsRoute, setSettingsRoute] = useState<{ section: SectionId; tab?: string; presetId?: string; nonce: number }>({ section: "account", nonce: 0 });
   /** 首次进入分屏工作区后常驻挂载：切走再切回不重启 PTY 会话 */
   const [shellMounted, setShellMounted] = useState(false);
   const [account, setAccount] = useState<AccountOverview | null>(null);
@@ -713,16 +713,16 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [toolsLayout.narrow, setDockMaximized]);
 
   /** 打开设置弹窗；section 指定从个人主页 / 侧栏直接落到某个分区 */
-  const showSettings = useCallback((section: SectionId = "account") => {
-    setSettingsRoute((prev) => ({ section, nonce: prev.nonce + 1 }));
+  const showSettings = useCallback((section: SectionId = "account", extra?: { tab?: string; presetId?: string }) => {
+    setSettingsRoute((prev) => ({ section, tab: extra?.tab, presetId: extra?.presetId, nonce: prev.nonce + 1 }));
     setSettingsOpen(true);
   }, []);
 
-  // 其他组件可通过事件打开指定设置分区（例如模型池里的「管理模型」）
+  // 其他组件可通过事件打开指定设置分区（例如模型池里的「管理模型」或直达 MCP 配置卡片）
   useEffect(() => {
     const onOpen = (event: Event) => {
       const detail = (event as CustomEvent<OpenSettingsDetail>).detail;
-      showSettings(detail?.section ?? "account");
+      showSettings(detail?.section ?? "account", { tab: detail?.tab, presetId: detail?.presetId });
     };
     window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
@@ -1061,7 +1061,14 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
   }, [selectedTask, ws]);
 
   const handleResolve = useCallback(
-    async (approvalId: string, approved: boolean, content?: string, feedback?: string, inline = false, scope?: "conversation") => {
+    async (
+      approvalId: string,
+      approved: boolean,
+      content?: string,
+      feedback?: string,
+      inline = false,
+      scope?: "conversation" | "server-readonly" | "tool" | "permanent-readonly" | "permanent-tool"
+    ) => {
       if (resolving.current.has(approvalId)) return false;
       resolving.current.add(approvalId);
       setApprovalBusy((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
@@ -2048,6 +2055,8 @@ function WorkspaceContent({ session, busy, authenticated, onLogout }: WorkspaceP
             overview={account}
             session={session}
             initialSection={settingsRoute.section}
+            initialTab={settingsRoute.tab}
+            initialPresetId={settingsRoute.presetId}
             routeNonce={settingsRoute.nonce}
             onSectionChange={(section) => setSettingsRoute((prev) => ({ ...prev, section }))}
             onBack={() => setSettingsOpen(false)}

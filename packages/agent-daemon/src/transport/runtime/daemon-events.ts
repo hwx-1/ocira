@@ -92,7 +92,8 @@ export class DaemonEvents {
     this.emit(outbound);
     // 手机不在线时由宿主直接推一次（在线时手机自己弹本地通知，避免重复）
     const eventType = String(event.type ?? "");
-    if ((eventType === "approval.required" && !event.desktopOnly && !(event.payload as { externalOutput?: boolean } | undefined)?.externalOutput)
+    const eventPayload = event.payload as { externalOutput?: boolean; escalated?: boolean } | undefined;
+    if ((eventType === "approval.required" && !event.desktopOnly && !eventPayload?.externalOutput && !eventPayload?.escalated)
       || eventType === "plan.review_required" || eventType === "task.finished") {
       void remoteManager.notifyEvent(event);
     }
@@ -154,7 +155,8 @@ export class DaemonEvents {
         if (!grant) continue;
       }
       const desktopComputer = type === "computer.action" || type === "approval.required" &&
-        event.desktopOnly && (String(event.actionType).startsWith("computer.") || String(event.actionType).startsWith("git."));
+        event.desktopOnly && (String(event.actionType).startsWith("computer.") || String(event.actionType).startsWith("git.") ||
+          String(event.actionType) === "pty.execCommand");
       if (desktopComputer && (pairingId || !this.services.connections.isStdio(client))) continue;
       if (pairingId) {
         if (projection === null) projection = new RemotePolicy().event(shared);

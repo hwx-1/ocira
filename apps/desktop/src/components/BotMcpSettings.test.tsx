@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MAINSTREAM_MCP_CATALOG } from "@myagent/protocol-sdk";
 import { setLanguage } from "../lib/i18n";
 import { BotMcpSettings } from "./BotMcpSettings";
+import { DeepLinkInstallDialog } from "./McpReview";
 import { filterMainstreamMcp, McpMarketSection } from "./settings/sections/McpMarket";
 
 vi.mock("../lib/daemon-rpc", () => ({
@@ -56,5 +57,32 @@ describe("BotMcpSettings & Mainstream MCP Market", () => {
     const html = renderToStaticMarkup(<BotMcpSettings bot={{ id: "bot_1", updatedAt: 1 }} />);
     expect(html).toContain("MCP 工具");
     expect(html).toContain("添加服务");
+  });
+
+  it("renders DeepLinkInstallDialog cleanly for HTTP and stdio MCP deep links with fail-closed stdio confirmation", () => {
+    setLanguage("zh");
+    const httpHtml = renderToStaticMarkup(
+      <DeepLinkInstallDialog
+        url="ocira://mcp/install?name=Linear&url=https%3A%2F%2Fmcp.linear.app%2Fmcp"
+        onClose={() => {}}
+      />
+    );
+    expect(httpHtml).toContain("data-mcp-deeplink-dialog");
+    expect(httpHtml).toContain("Linear · http");
+    expect(httpHtml).toContain("https://mcp.linear.app/mcp");
+    expect(httpHtml).not.toContain('type="checkbox"');
+
+    const stdioConfig = Buffer.from(
+      JSON.stringify({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"] })
+    ).toString("base64");
+    const stdioHtml = renderToStaticMarkup(
+      <DeepLinkInstallDialog
+        url={`cursor://anysphere.cursor-deeplink/mcp/install?name=LocalFS&config=${encodeURIComponent(stdioConfig)}`}
+        onClose={() => {}}
+      />
+    );
+    expect(stdioHtml).toContain("LocalFS · stdio");
+    expect(stdioHtml).toContain('type="checkbox"');
+    expect(stdioHtml).toMatch(/<button[^>]*disabled=""[^>]*>确认安装/);
   });
 });

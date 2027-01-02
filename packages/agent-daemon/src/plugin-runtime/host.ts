@@ -25,6 +25,10 @@ export interface PluginProcessHostOptions {
   capabilities?: string[];
   /** Additional code directory for the embedded DSH adapter. Never a workspace. */
   packageCode?: string;
+  /** Safe user-saved vault environment variables (never host secrets). */
+  env?: Record<string, string>;
+  /** Non-secret declarative configSchema values from local 0600 store. */
+  pluginConfig?: Record<string, string | boolean>;
   timeoutMs?: number;
   maxRestarts?: number;
   now?: () => number;
@@ -56,7 +60,8 @@ export class PluginProcessHost {
     if (this.options.packageCode) code.push(fs.realpathSync(this.options.packageCode));
     this.child = spawnIsolatedPlugin({
       executable: pluginNodeExecutable(), code,
-      args: [...pluginNodeFlags(code), entry]
+      args: [...pluginNodeFlags(code), entry],
+      ...(this.options.env && Object.keys(this.options.env).length ? { env: this.options.env } : {})
     });
     this.startedAt = Date.now();
     this.parser = new LineProtocolParser((message) => void this.onMessage(message));
@@ -87,7 +92,10 @@ export class PluginProcessHost {
         protocol: PLUGIN_IPC_PROTOCOL_VERSION,
         pluginId: this.options.pluginId,
         capabilities: this.options.capabilities ?? [],
-        manifest: this.options.manifest
+        manifest: this.options.manifest,
+        ...(this.options.pluginConfig && Object.keys(this.options.pluginConfig).length
+          ? { config: this.options.pluginConfig }
+          : {})
       }, this.options.timeoutMs ?? nodeHandshakeBudget(10_000)) as { protocol?: number; ok?: boolean };
       if (!hello?.ok || hello.protocol !== PLUGIN_IPC_PROTOCOL_VERSION) throw new Error("插件握手失败：协议不兼容");
       markNodeReady();

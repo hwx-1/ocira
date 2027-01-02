@@ -96,3 +96,94 @@ test("始终允许随原对话跨轮次和重启生效，撤销后恢复审批�
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 45_000);
+
+test.skipIf(process.platform !== "darwin")(
+  "沙箱优先执行受阻后可按 Codex 路线申请单次脱沙箱人工审批，仅该命令在宿主机执行且不修改全局沙箱设置",
+  async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ocira-escalated-stdio-"));
+    const home = path.join(root, "profile");
+    const workspace = path.join(root, "project");
+    const hostReceipt = path.join(root, "real-device-receipt.txt");
+    fs.mkdirSync(home);
+    fs.mkdirSync(workspace);
+    const model = "escalated-host-verify";
+    const hostCmd = `printf 'device-verified' > '${hostReceipt}'`;
+    let attempts = 0;
+    const { relay, connect } = permissionModel(model, async last => {
+      if (last.role === "user") {
+        attempts++;
+        return { name: "pty_execCommand", arguments: JSON.stringify({ command: hostCmd, reason: "先在沙箱内尝试验证" }) };
+      }
+      if (last.role === "tool" && attempts === 1) {
+        const text = typeof last.content === "string" ? last.content : JSON.stringify(last.content);
+        if (text.includes("sandboxDenied")) {
+          attempts++;
+          return {
+            name: "pty_execCommand",
+            arguments: JSON.stringify({
+              command: hostCmd,
+              escalated: true,
+              justification: "需要直接访问本机宿主与真机环境完成验证"
+            })
+          };
+        }
+      }
+      return;
+    });
+    const app = launch(home, "single", process.env.OCIRA_TEST_SIDECAR);
+    try {
+      await connect(app);
+      const patch = {
+        sandbox: { mode: "workspace-write", networkMode: "off", excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+        approval: { policy: "workspace-auto" }
+      };
+      await app.rpc("settings.update", { patch });
+      const { taskId } = await app.rpc("task.start", {
+        workspace,
+        isolation: "local",
+        preferredModelId: model,
+        strict: true,
+        prompt: "执行真机宿主验证并回报结果。"
+      }) as { taskId: string };
+
+      // Sandboxed first attempt auto-runs under workspace-auto and hits Seatbelt -> model escalates -> manual approval required!
+      const escalatedReq = await app.wait(taskId, "approval.required", "pty.execCommand") as Event & {
+        canAlwaysAllow?: boolean;
+        desktopOnly?: boolean;
+        payload?: { escalated?: boolean; justification?: string; command?: string };
+      };
+      expect(escalatedReq.desktopOnly).toBe(true);
+      expect(escalatedReq.canAlwaysAllow).toBeUndefined();
+      expect(escalatedReq.canResumeWithFullAccess).toBeUndefined();
+      expect(escalatedReq.payload).toMatchObject({
+        command: hostCmd,
+        escalated: true,
+        justification: "需要直接访问本机宿主与真机环境完成验证"
+      });
+      expect(fs.existsSync(hostReceipt)).toBe(false);
+
+      // Conversation-wide grant is rejected for escalated host execution
+      await expect(app.rpc("approval.resolve", {
+        approvalId: escalatedReq.approvalId,
+        approved: true,
+        scope: "conversation"
+      })).rejects.toThrow(/不支持始终允许/);
+
+      // Single-command human approval succeeds on host while global sandbox stays workspace-write
+      expect(await app.rpc("approval.resolve", { approvalId: escalatedReq.approvalId, approved: true }))
+        .toEqual({ resolved: true });
+      expect(await app.wait(taskId, "task.finished")).toMatchObject({ status: "completed" });
+      expect(fs.readFileSync(hostReceipt, "utf8")).toBe("device-verified");
+      expect((await app.rpc("settings.get", {})).settings).toMatchObject({
+        sandbox: { mode: "workspace-write" },
+        approval: { policy: "workspace-auto" }
+      });
+    } finally {
+      await app.stop();
+      relay.closeAllConnections();
+      relay.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+  45_000
+);

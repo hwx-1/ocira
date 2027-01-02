@@ -10,6 +10,13 @@ import { ApprovalBoundary, ApprovalOnceNote } from "./ApprovalBoundary";
 import { GitDecisionCardBody, isGitDecisionAction } from "./GitDecisionCardBody";
 import "./decision-card.css";
 
+export type DecisionApprovalScope =
+  | "conversation"
+  | "server-readonly"
+  | "tool"
+  | "permanent-readonly"
+  | "permanent-tool";
+
 interface DecisionState {
   reviewTargets?: Map<string, (focus: boolean) => boolean>;
   details: Record<string, TaskDetail>;
@@ -19,11 +26,11 @@ interface DecisionState {
   busy: Record<string, "approve" | "reject">;
   ensureDetail: (id: string, force?: boolean) => Promise<void>;
   refresh: (id: string) => Promise<void>;
-  resolve: (id: string, approved: boolean, feedback?: string, scope?: "conversation") => Promise<boolean>;
+  resolve: (id: string, approved: boolean, feedback?: string, scope?: DecisionApprovalScope) => Promise<boolean>;
 }
 
 export const DecisionContext = createContext<DecisionState | null>(null);
-type ApprovalDraft = { selection?: "once" | "conversation" | "reject"; feedback: string };
+type ApprovalDraft = { selection?: "once" | DecisionApprovalScope | "reject"; feedback: string };
 type Receipt = { taskId: string; message: string; rejected: boolean; target?: string; followUpCommand?: string;
   expiresAt?: number; sending?: boolean; sendFailed?: boolean };
 type ApprovalPager = { index: number; total: number; move: (to: number, draft: ApprovalDraft) => void };
@@ -129,12 +136,20 @@ export function DecisionCard({
 // Only shorten the host's exact template. Unknown summaries and the literal command stay intact.
 function approvalHeadline({ actionType, summary, payload }: ApprovalItem, en: boolean) {
   if (actionType !== "pty.execCommand" || !payload.command) return summary;
-  const background = summary.startsWith("后台执行");
-  const action = background ? "后台执行终端命令" : "执行终端命令";
+  const escalated = Boolean(payload.escalated);
+  const background = summary.startsWith("后台");
+  const action = escalated
+    ? (background ? "后台脱沙箱执行本机命令" : "脱沙箱执行本机命令")
+    : (background ? "后台执行终端命令" : "执行终端命令");
   const prefix = `${action}: ${payload.command} (`;
   if (!summary.startsWith(prefix) || !summary.endsWith(")")) return summary;
   const purpose = summary.slice(prefix.length, -1).trim();
-  const label = en ? (background ? "Run in the background" : "Run terminal command") : action;
+  const label = en
+    ? escalated
+      ? (background ? "Run unsandboxed background command" : "Run unsandboxed host command")
+      : (background ? "Run in the background" : "Run terminal command")
+    : action;
+  if (escalated) return label;
   return purpose && purpose !== "执行终端命令" ? label + (en ? " · " : "，") + purpose : label;
 }
 
@@ -153,6 +168,17 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
   return (
     <div className="oc-decision-details mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
       <ApprovalBoundary approval={approval} />
+      {actionType === "mcp.tool" && (payload.serverName || payload.toolName) && (
+        <div data-mcp-approval-meta className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
+          {payload.serverName && <span className="rounded bg-subtle px-2 py-0.5 font-medium text-fg">{payload.serverName}</span>}
+          {payload.toolName && <code className="rounded bg-subtle px-2 py-0.5 font-code text-fg">{payload.toolName}</code>}
+          {payload.toolName && payload.toolName !== "initialize" && (
+            <span className="rounded bg-subtle px-2 py-0.5">
+              {payload.readOnlyMcp ? (en ? "Read-only tool" : "只读工具") : (en ? "Write / side-effect tool" : "写入 / 变更工具")}
+            </span>
+          )}
+        </div>
+      )}
       {isGitDecisionAction(actionType) && (
         <GitDecisionCardBody
           actionType={actionType}
@@ -198,9 +224,25 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
   );
 }
 
-function ApprovalNote({ canAlwaysAllow, selection, singleAction, en, batch }: {
-  canAlwaysAllow: boolean; selection: ApprovalDraft["selection"]; singleAction: boolean; en: boolean; batch?: number;
+function ApprovalNote({ canAlwaysAllow, isMcpToolCall, selection, singleAction, en, batch }: {
+  canAlwaysAllow: boolean; isMcpToolCall?: boolean; selection: ApprovalDraft["selection"]; singleAction: boolean; en: boolean; batch?: number;
 }) {
+  if (isMcpToolCall) {
+    if (selection === "reject") return null;
+    if (selection === "permanent-readonly") {
+      return <span className="text-amber">{en ? "Permanently allow read-only calls on this MCP server. Revoke anytime in Settings → Plugins / MCP." : "持久放行该 MCP 服务的只读调用；随时可在「设置 → 插件 / MCP」撤销。"}</span>;
+    }
+    if (selection === "permanent-tool") {
+      return <span className="text-amber">{en ? "Permanently allow this MCP tool. Revoke anytime in Settings → Plugins / MCP." : "持久放行该 MCP 工具；随时可在「设置 → 插件 / MCP」撤销。"}</span>;
+    }
+    if (selection === "server-readonly") {
+      return <span className="text-amber">{en ? "Allow read-only calls on this MCP server for this task only." : "仅在当前任务内自动放行该 MCP 服务的只读调用。"}</span>;
+    }
+    if (selection === "tool") {
+      return <span className="text-amber">{en ? "Allow this MCP tool for this task only." : "仅在当前任务内自动放行该 MCP 工具。"}</span>;
+    }
+    return <ApprovalOnceNote compact={singleAction} />;
+  }
   if (!canAlwaysAllow || selection === "once") return <ApprovalOnceNote compact={singleAction} />;
   if (selection === "reject") return null;
   if (!selection) return <>{en ? "Always allow applies only to this conversation." : "「始终允许」仅对当前对话生效。"}</>;
@@ -264,10 +306,14 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
   const custom = answer && "text" in answer;
   const plan = approval?.actionType === "plan.review";
   const cli = approval?.actionType === "terminal.complete";
-  const singleAction = approval?.actionType === "fs.writeFile" || approval?.actionType === "pty.execCommand" ||
+  const isMcp = approval?.actionType === "mcp.tool";
+  const isMcpToolCall = isMcp && Boolean(approval.payload.toolName && approval.payload.toolName !== "initialize");
+  const mcpReadOnly = isMcpToolCall && approval.payload.readOnlyMcp === true;
+  const escalatedShell = approval?.actionType === "pty.execCommand" && approval.payload.escalated === true;
+  const singleAction = approval?.actionType === "fs.writeFile" || approval?.actionType === "pty.execCommand" || isMcp ||
     Boolean(approval && isGitDecisionAction(approval.actionType));
   const canAlwaysAllow = !!approval && canGrantConversation(approval);
-  const target = !embedded && canAlwaysAllow ? approval.approvalId : undefined;
+  const target = !embedded && (canAlwaysAllow || isMcp) ? approval.approvalId : undefined;
   const { reviewTargets } = state;
   useEffect(() => {
     if (!reviewTargets || !target) return;
@@ -289,12 +335,24 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
   const ready = state.connected && (input ? state.details[task.id]?.loaded : state.approvalsReady);
   const blocked = !ready || busy || !!(approval && state.busy[approval.approvalId]);
   const next = !cancel && index < questions.length - 1;
-  const valid = approval ? approved !== undefined && (!always || canAlwaysAllow) && (approved ? reviewable(approval) : !plan || !!feedback.trim())
+  const validScope =
+    selection === "once" ||
+    selection === "reject" ||
+    (selection === "conversation" && canAlwaysAllow) ||
+    ((selection === "server-readonly" || selection === "permanent-readonly") && mcpReadOnly) ||
+    ((selection === "tool" || selection === "permanent-tool") && isMcpToolCall);
+  const valid = approval ? approved !== undefined && validScope && (approved ? reviewable(approval) : !plan || !!feedback.trim())
     : cancel || (completeAnswer(answer) && (next || questions.every((_, i) => completeAnswer(answers[i]))));
+  const isPermanentMcp = selection === "permanent-readonly" || selection === "permanent-tool";
+  const isTaskMcpScope = selection === "server-readonly" || selection === "tool";
   const action = cancel ? (en ? "Stop task" : "确认停止") :
-    next ? (en ? "Next" : "下一题") : always ? (en ? "Confirm always allow" : "确认始终允许") : approval
-      ? approved === true && cli ? (en ? "Confirm and commit" : "确认并提交") : approved === true && singleAction ? (en ? "Confirm" : "确认允许") : approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
-      : (en ? "Submit answers" : "提交回答");
+    next ? (en ? "Next" : "下一题")
+      : always ? (en ? "Confirm always allow" : "确认始终允许")
+      : isPermanentMcp ? (en ? "Confirm persistent allow" : "确认持久允许")
+      : isTaskMcpScope ? (en ? "Confirm task allow" : "确认本任务允许")
+      : approval
+        ? approved === true && cli ? (en ? "Confirm and commit" : "确认并提交") : approved === true && escalatedShell ? (en ? "Confirm host run" : "确认本机执行") : approved === true && singleAction ? (en ? "Confirm" : "确认允许") : approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
+        : (en ? "Submit answers" : "提交回答");
   const update = (value: Answer) => {
     setError("");
     setAnswers(prev => ({ ...prev, [index]: value }));
@@ -325,7 +383,9 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
           onReceipt(en ? "Answers sent" : "回答已提交");
         }
       } else if (approval && approved !== undefined) {
-        const ok = await state.resolve(approval.approvalId, approved, !approved ? feedback.trim() : undefined, always ? "conversation" : undefined);
+        const resolvedScope: DecisionApprovalScope | undefined =
+          selection && selection !== "once" && selection !== "reject" ? selection : undefined;
+        const ok = await state.resolve(approval.approvalId, approved, !approved ? feedback.trim() : undefined, resolvedScope);
         if (!ok) throw new Error();
         if (approved) {
           const nlqFollowUp =
@@ -335,6 +395,14 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
           onReceipt(
             nlqFollowUp
               ? (en ? "Git plan approved. Run it when ready." : "已批准 Git 计划，点击下方按钮执行。")
+              : selection === "permanent-readonly"
+                ? (en ? "Permanently allowed read-only calls for this MCP server" : "已持久允许该 MCP 服务只读")
+              : selection === "permanent-tool"
+                ? (en ? "Permanently allowed this MCP tool" : "已持久允许该 MCP 工具")
+              : selection === "server-readonly"
+                ? (en ? "Allowed read-only calls for this task" : "已允许本任务内该 MCP 服务只读")
+              : selection === "tool"
+                ? (en ? "Allowed this MCP tool for this task" : "已允许本任务内该 MCP 工具")
               : always
                 ? (en ? "Always allowed in this conversation" : "已为此对话开启始终允许")
                 : (en ? "Allowed once" : "本次已允许"),
@@ -343,7 +411,8 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
           );
         } else {
           const denied = approval.actionType === "pty.execCommand" ? (en ? "Command rejected" : "已拒绝执行命令") :
-            approval.actionType === "fs.writeFile" ? (en ? "File write rejected" : "已拒绝写入文件") : (en ? "Rejected" : "已拒绝");
+            approval.actionType === "fs.writeFile" ? (en ? "File write rejected" : "已拒绝写入文件") :
+            approval.actionType === "mcp.tool" ? (en ? "MCP request rejected" : "已拒绝 MCP 请求") : (en ? "Rejected" : "已拒绝");
           onReceipt(denied, approval);
         }
       }
@@ -371,17 +440,44 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{label}</span>
     </label>
   );
-  const kind = cli ? (en ? "Review CLI result" : "复核 CLI 本轮结果") : approval ? en ? "Approval required" : "需要审批" : en ? "Your input" : "需要你决定";
+  const kind = cli ? (en ? "Review CLI result" : "复核 CLI 本轮结果")
+    : isMcp ? (en ? "MCP approval" : "MCP 工具审批")
+    : approval ? (en ? "Approval required" : "需要审批")
+    : en ? "Your input" : "需要你决定";
+  const mcpChoices: Array<{ key: NonNullable<ApprovalDraft["selection"]>; label: string; needsReviewable: boolean }> = isMcpToolCall
+    ? [
+        { key: "once", label: en ? "Allow once" : "仅允许一次", needsReviewable: true },
+        ...(mcpReadOnly
+          ? [
+              { key: "server-readonly" as const, label: en ? "Allow server read-only (this task)" : "本任务允许该服务只读", needsReviewable: true },
+              { key: "permanent-readonly" as const, label: en ? "Always allow server read-only (persistent)" : "始终允许该服务只读（持久化）", needsReviewable: true }
+            ]
+          : []),
+        { key: "tool", label: en ? "Allow this tool (this task)" : "本任务允许该工具", needsReviewable: true },
+        { key: "permanent-tool", label: en ? "Always allow this tool (persistent)" : "始终允许该工具（持久化）", needsReviewable: true },
+        { key: "reject", label: en ? "Decline" : "拒绝", needsReviewable: false }
+      ]
+    : [];
   const options = (
     <div role="radiogroup" aria-label={kind}>
-      {approval ? <>
-        {choice(0, cli ? (en ? "I checked the result. Commit to the task branch." : "已核对结果，提交到任务分支") : plan ? (en ? "Approve this plan" : "通过本轮计划") : (en ? "Allow once" : "仅允许一次"),
+      {approval ? (isMcpToolCall ? (
+        mcpChoices.map((opt, idx) =>
+          choice(
+            idx,
+            opt.label,
+            selection === opt.key,
+            () => { setSelection(opt.key); setError(""); },
+            opt.needsReviewable && !reviewable(approval)
+          )
+        )
+      ) : <>
+        {choice(0, cli ? (en ? "I checked the result. Commit to the task branch." : "已核对结果，提交到任务分支") : plan ? (en ? "Approve this plan" : "通过本轮计划") : escalatedShell ? (en ? "Allow once on host (unsandboxed)" : "仅本次允许本机执行（脱沙箱）") : (en ? "Allow once" : "仅允许一次"),
           selection === "once", () => { setSelection("once"); setError(""); }, !reviewable(approval))}
         {canAlwaysAllow && choice(1, en ? "Always allow" : "始终允许",
           always, () => { setSelection("conversation"); setError(""); }, !reviewable(approval))}
         {choice(canAlwaysAllow ? 2 : 1, cli ? (en ? "Keep the draft and pause" : "保留草稿，暂停后续任务") : plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝"),
           approved === false, () => { setSelection("reject"); setError(""); })}
-      </> : <>
+      </>) : <>
         {q?.options?.map((option, i) => choice(i, option, !!answer && "choice" in answer && answer.choice === i,
           () => update({ choice: i })))}
         {!!q?.options?.length && choice(q.options.length, en ? "Other" : "其他回答", !!custom, () => update({ text: "" }))}
@@ -473,7 +569,7 @@ function CardBody({ decision, embedded, state, count, en, onReceipt, draft, page
           </button>}
           <div className="min-w-0 flex-1 pl-1 text-[11px] leading-4 text-fg-muted" role="status">
             {!ready ? state.connected ? <button type="button" className={secondary} onClick={() => void state.refresh(task.id)}>{en ? "Refresh" : "重新同步"}</button> : (en ? "Offline" : "等待重连")
-              : !cancel && (approval ? <ApprovalNote canAlwaysAllow={canAlwaysAllow} selection={selection}
+              : !cancel && (approval ? <ApprovalNote canAlwaysAllow={canAlwaysAllow} isMcpToolCall={isMcpToolCall} selection={selection}
                 singleAction={singleAction} en={en} batch={pager?.total} />
                 : (en ? "This does not grant permissions" : "回答不代表授权"))}
           </div>

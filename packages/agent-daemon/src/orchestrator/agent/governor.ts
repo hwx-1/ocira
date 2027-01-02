@@ -128,11 +128,16 @@ function fingerprint(toolName: string, args: unknown): string {
   }
 }
 
+function isSandboxDeniedResult(result: unknown): boolean {
+  const obj = asRecord(result);
+  return obj?.sandboxDenied === true;
+}
+
 function isRejectedToolResult(result: unknown): boolean {
   const obj = asRecord(result);
   if (!obj) return false;
   const status = typeof obj.status === "string" ? obj.status : "";
-  if (status === "rejected" || status === "denied" || obj.sandboxDenied === true) return true;
+  if (status === "rejected" || status === "denied") return true;
   const code = typeof obj.code === "string" ? obj.code : "";
   return code === "POLICY_DENIED" || code === "WORKSPACE_READ_PATH_DENIED" || code === "PERMISSIONS_CHANGED";
 }
@@ -140,7 +145,7 @@ function isRejectedToolResult(result: unknown): boolean {
 function isFailedToolResult(result: unknown): boolean {
   const obj = asRecord(result);
   if (!obj) return false;
-  if (isRejectedToolResult(obj) || obj.isError === true || typeof obj.error === "string") return true;
+  if (isRejectedToolResult(obj) || isSandboxDeniedResult(obj) || obj.isError === true || typeof obj.error === "string") return true;
   const status = typeof obj.status === "string" ? obj.status : "";
   if (status === "failed" || status === "cancelled" || status === "conflict") return true;
   if (typeof obj.exitCode === "number" && obj.exitCode !== 0) return true;
@@ -256,6 +261,7 @@ export class AgentExecutionGovernor {
   private emptySearchSteps = 0;
   private consecutiveBlockedSteps = 0;
   private deniedShellSteps = 0;
+  private sandboxDeniedSteps = 0;
   private browserBarrierSpinSteps = 0;
   private browserBarrierNudged = false;
   private stepsSinceLastNudge = 0;
@@ -300,6 +306,7 @@ export class AgentExecutionGovernor {
     this.emptySearchSteps = 0;
     this.consecutiveBlockedSteps = 0;
     this.deniedShellSteps = 0;
+    this.sandboxDeniedSteps = 0;
     this.browserBarrierSpinSteps = 0;
     this.browserBarrierNudged = false;
     this.stepsSinceLastNudge = 0;
@@ -360,6 +367,7 @@ export class AgentExecutionGovernor {
     let sawTerminalProgress = false;
     let waitingForJob = false;
     let deniedShell = false;
+    let sandboxDeniedShell = false;
     let sawBrowserBarrier = false;
     let sawShortCircuitedBarrier = false;
     let barrierHostLabel = "";
@@ -389,7 +397,11 @@ export class AgentExecutionGovernor {
         this.successfulDocuments++;
       }
       const rejected = isRejectedToolResult(rawResult);
+      const sandboxDenied = isSandboxDeniedResult(rawResult);
       if (rejected && normalized === "pty.execCommand") deniedShell = true;
+      if (sandboxDenied && (normalized === "pty.execCommand" || normalized === "job.status" || normalized === "job.output")) {
+        sandboxDeniedShell = true;
+      }
       const rawObj = asRecord(rawResult);
       if ((normalized === "browser.fetch" || normalized === "browser.search") && typeof rawObj?.accessBarrier === "string") {
         sawBrowserBarrier = true;
@@ -439,6 +451,7 @@ export class AgentExecutionGovernor {
     // verification and read-only tasks as well, independently of write progress.
     if (!allUnproductive && !allSelect) {
       this.deniedShellSteps = 0;
+      this.sandboxDeniedSteps = 0;
       this.browserBarrierSpinSteps = 0;
       this.browserBarrierNudged = false;
     }
@@ -451,6 +464,17 @@ export class AgentExecutionGovernor {
       if (this.deniedShellSteps === 2) return {
         action: "nudge", reason: "blocked-tools",
         message: "终端执行连续被拒绝，请勿更换命令写法重复尝试。仅在已有权限内核对其他证据，无法继续时请明确汇报阻塞原因。"
+      };
+    }
+    if (sandboxDeniedShell && allUnproductive) {
+      this.sandboxDeniedSteps++;
+      if (this.sandboxDeniedSteps >= 4) return {
+        action: "stop", reason: "blocked-tools",
+        message: "终端操作已连续多次被系统沙箱拦截。请停止调用工具，说明沙箱拦截原因、已核实结果和未完成的步骤，不得声称验证已通过。"
+      };
+      if (this.sandboxDeniedSteps === 2) return {
+        action: "nudge", reason: "blocked-tools",
+        message: "【执行纠偏】终端命令连续被系统沙箱拦截。请勿在沙箱内重复执行同类受限命令：能在工作区内完成的请调整路径；若确需真机验证、模拟器、原生桌面启动或宿主工具链（Xcode DerivedData / adb / CoreDevice / WindowServer），请改用 pty_execCommand 并传 escalated=true 与具体 justification 申请单次本机人工审批；若策略不允许提权，请立即停止并如实汇报阻塞。"
       };
     }
 

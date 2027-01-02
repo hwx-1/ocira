@@ -5,10 +5,12 @@
  * 与全局 MCP 配置解耦，支持按 Bot 独立启用/停用与增删，且严格禁止在配置中明文保存密钥。
  */
 import { mcpEndpoint } from "../mcp/http-client.js";
+import { sharedMcpPool } from "../mcp/connection-pool.js";
+import { isValidSafeHttpHeaderName } from "../mcp/oauth-store.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { BotMcpServerConfig, SaveBotMcpServerInput } from "@myagent/protocol-sdk";
+import type { BotMcpConnectorBinding, BotMcpServerConfig, SaveBotMcpServerInput } from "@myagent/protocol-sdk";
 import type { BotRow } from "../db/sqlite.js";
 import { daemonConfig } from "../config.js";
 import { assertNoSecretInMemory } from "../memory/privacy.js";
@@ -79,12 +81,27 @@ function validateServerInput(input: SaveBotMcpServerInput): {
   url: string | null;
   enabled: boolean;
   description: string;
+  headerKeys?: string[];
+  bearerTokenEnvVar?: string;
+  activeAccountId?: string;
+  sourceKind?: BotMcpServerConfig["sourceKind"];
 } {
   const name = String(input.name ?? "").trim().slice(0, 64);
   if (!name) throw new Error("MCP 服务器名称不能为空");
   const transport = input.transport === "http" ? "http" : "stdio";
   const description = String(input.description ?? "").trim().slice(0, 240);
   const enabled = input.enabled !== false;
+  const headerKeys = Array.isArray(input.headerKeys)
+    ? [...new Set(input.headerKeys.map((k) => String(k ?? "").trim()).filter((k) => k && (k.toLowerCase() === "authorization" || isValidSafeHttpHeaderName(k))))].sort()
+    : undefined;
+  const rawBearerEnv = typeof input.bearerTokenEnvVar === "string" ? input.bearerTokenEnvVar.trim() : "";
+  const bearerTokenEnvVar = rawBearerEnv && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawBearerEnv) ? rawBearerEnv : undefined;
+  const rawAccountId = typeof input.activeAccountId === "string" ? input.activeAccountId.trim().slice(0, 64) : "";
+  const activeAccountId = rawAccountId || undefined;
+  const validSources = new Set(["catalog", "import", "external", "manual"]);
+  const sourceKind = typeof input.sourceKind === "string" && validSources.has(input.sourceKind)
+    ? (input.sourceKind as BotMcpServerConfig["sourceKind"])
+    : undefined;
 
   if (transport === "http") {
     const rawUrl = String(input.url ?? "").trim();
@@ -103,7 +120,19 @@ function validateServerInput(input: SaveBotMcpServerInput): {
     }
     mcpEndpoint(rawUrl);
     assertNoSecretInMemory(`${rawUrl}\n${description}`);
-    return { name, transport, command: null, args: [], url: rawUrl, enabled, description };
+    return {
+      name,
+      transport,
+      command: null,
+      args: [],
+      url: rawUrl,
+      enabled,
+      description,
+      ...(headerKeys?.length ? { headerKeys } : {}),
+      ...(bearerTokenEnvVar ? { bearerTokenEnvVar } : {}),
+      ...(activeAccountId ? { activeAccountId } : {}),
+      ...(sourceKind ? { sourceKind } : {})
+    };
   }
 
   const command = String(input.command ?? "").trim();
@@ -114,7 +143,17 @@ function validateServerInput(input: SaveBotMcpServerInput): {
     ? input.args.map((a) => String(a ?? "").trim()).filter(Boolean).slice(0, 32)
     : [];
   assertNoSecretInMemory(`${command}\n${args.join(" ")}\n${description}`);
-  return { name, transport, command, args, url: null, enabled, description };
+  return {
+    name,
+    transport,
+    command,
+    args,
+    url: null,
+    enabled,
+    description,
+    ...(activeAccountId ? { activeAccountId } : {}),
+    ...(sourceKind ? { sourceKind } : {})
+  };
 }
 
 function saveMcpServerToFile(
@@ -183,7 +222,9 @@ export function saveBotMcpServer(
   bot: Pick<BotRow, "id" | "directory">,
   input: SaveBotMcpServerInput
 ): BotMcpServerConfig {
-  return saveMcpServerToFile(mcpFilePath(bot), input);
+  const record = saveMcpServerToFile(mcpFilePath(bot), input);
+  sharedMcpPool.invalidateServer(record.id);
+  return record;
 }
 
 export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: string): boolean {
@@ -192,6 +233,7 @@ export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: st
   const next = list.filter((item) => item.id !== id);
   if (next.length === list.length) return false;
   atomicWriteJson(file, next);
+  sharedMcpPool.invalidateServer(id);
   return true;
 }
 
@@ -205,7 +247,9 @@ export function listUserMcpServers(): BotMcpServerConfig[] {
 }
 
 export function saveUserMcpServer(input: Omit<SaveBotMcpServerInput, "botId"> & { botId?: string }): BotMcpServerConfig {
-  return saveMcpServerToFile(userMcpFilePath(), { ...input, botId: input.botId ?? "" }, MAX_USER_MCP_SERVERS);
+  const record = saveMcpServerToFile(userMcpFilePath(), { ...input, botId: input.botId ?? "" }, MAX_USER_MCP_SERVERS);
+  sharedMcpPool.invalidateServer(record.id);
+  return record;
 }
 
 export function deleteUserMcpServer(id: string): boolean {
@@ -214,11 +258,90 @@ export function deleteUserMcpServer(id: string): boolean {
   const next = list.filter((item) => item.id !== id);
   if (next.length === list.length) return false;
   atomicWriteJson(file, next);
+  sharedMcpPool.invalidateServer(id);
   return true;
 }
 
 export function listRunnableUserMcpServers(): BotMcpServerConfig[] {
   return filterRunnableMcpServers(listUserMcpServers(), "", MAX_USER_MCP_SERVERS);
+}
+
+function mcpBindingsFilePath(bot: Pick<BotRow, "id" | "directory">): string {
+  const dir = resolveBotDirectory(bot);
+  const file = path.resolve(dir, "mcp-bindings.json");
+  if (path.dirname(file) !== dir) throw new Error("非法 Bot MCP 绑定路径");
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("Bot MCP 绑定文件不能是符号链接");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return file;
+}
+
+export function listBotMcpBindings(bot: Pick<BotRow, "id" | "directory">): BotMcpConnectorBinding[] {
+  const file = mcpBindingsFilePath(bot);
+  if (!fs.existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is BotMcpConnectorBinding =>
+          Boolean(item && typeof item === "object" && typeof (item as BotMcpConnectorBinding).serverId === "string")
+      )
+      .map((item) => ({
+        serverId: String(item.serverId).trim(),
+        enabled: item.enabled !== false,
+        ...(typeof item.accountId === "string" && item.accountId.trim()
+          ? { accountId: item.accountId.trim().slice(0, 64) }
+          : {}),
+        ...(typeof item.updatedAt === "number" ? { updatedAt: item.updatedAt } : {})
+      }))
+      .filter((item) => /^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(item.serverId));
+  } catch {
+    return [];
+  }
+}
+
+export function saveBotMcpBinding(
+  bot: Pick<BotRow, "id" | "directory">,
+  input: { serverId: string; enabled?: boolean; accountId?: string | null }
+): BotMcpConnectorBinding {
+  const serverId = String(input.serverId ?? "").trim();
+  if (!/^bmcp_[a-zA-Z0-9_-]{1,64}$/.test(serverId)) {
+    throw new Error("无效的全局 MCP 服务 ID");
+  }
+  const file = mcpBindingsFilePath(bot);
+  const list = listBotMcpBindings(bot);
+  const existing = list.find((item) => item.serverId === serverId);
+  const enabled = input.enabled !== undefined ? Boolean(input.enabled) : existing?.enabled ?? true;
+  const rawAcc =
+    input.accountId === undefined
+      ? existing?.accountId
+      : input.accountId === null
+        ? undefined
+        : String(input.accountId).trim().slice(0, 64) || undefined;
+  const record: BotMcpConnectorBinding = {
+    serverId,
+    enabled,
+    ...(rawAcc ? { accountId: rawAcc } : {}),
+    updatedAt: Date.now()
+  };
+  const next = existing
+    ? list.map((item) => (item.serverId === serverId ? record : item))
+    : [...list, record];
+  atomicWriteJson(file, next);
+  return record;
+}
+
+export function deleteBotMcpBinding(bot: Pick<BotRow, "id" | "directory">, serverId: string): boolean {
+  const file = mcpBindingsFilePath(bot);
+  const list = listBotMcpBindings(bot);
+  const next = list.filter((item) => item.serverId !== serverId);
+  if (next.length === list.length) return false;
+  atomicWriteJson(file, next);
+  return true;
 }
 
 export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): string {

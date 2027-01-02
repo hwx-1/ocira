@@ -12,7 +12,7 @@ const NODE_TEST = String.raw`(?:node(?:\s+--import(?:=|\s+)tsx)?|tsx)\s+--test(?
 const CHECK_COMMAND = new RegExp(
   [
     // npm / pnpm / yarn / bun scripts & exec
-    `^(?:npm|pnpm|yarn|bun)(?:\\s+${PKG_MANAGER_FLAGS})*\\s+(?:run\\s+)?(?:(?:[\\w.-]+:)?(?:test|lint|typecheck|type-check|check|build|bundle|verify|smoke|format:check)(?=[:\\s]|$)|exec\\s+(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)|dlx\\s+${CHECK_RUNNER_BIN}\\b|${CHECK_RUNNER_BIN}\\b)`,
+    `^(?:npm|pnpm|yarn|bun)(?:\\s+${PKG_MANAGER_FLAGS})*\\s+(?:run\\s+)?(?:(?:[\\w.-]+:)?(?:test|lint|typecheck|type-check|check|build|bundle|verify|smoke|format:check)(?=[:\\s]|$)|tauri\\s+build\\b|exec\\s+(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)|dlx\\s+${CHECK_RUNNER_BIN}\\b|${CHECK_RUNNER_BIN}\\b)`,
     // npx / bunx / pnpx
     `^(?:npx|bunx|pnpx)\\s+(?:--(?:no-install|yes)\\s+|-[yn]\\s+)*(?:${CHECK_RUNNER_BIN}\\b|${NODE_TEST}|astro\\s+check\\b)`,
     // Direct test / lint / typecheck binaries
@@ -20,14 +20,15 @@ const CHECK_COMMAND = new RegExp(
     // Node / tsx / Deno built-in test & check runners
     `^${NODE_TEST}`,
     `^deno\\s+(?:test|check|lint)\\b`,
-    // Python / Rust / Go / Swift / Xcode / JVM / .NET / Dart / Make / Git
+    // Python / Rust / Go / Swift / Xcode / JVM / Harmony / .NET / Dart / Make / Git
     `^python(?:3|\\.\\d+)?\\s+-m\\s+(?:pytest|unittest|mypy|ruff|flake8|py_compile|compileall)\\b`,
-    `^(?:cargo|go)\\s+(?:test|check|build|vet|clippy)\\b`,
+    `^(?:cargo|go)\\s+(?:test|check|build|vet|clippy|tauri\\s+build)\\b`,
     `^swift\\s+(?:test|build)\\b`,
-    `^xcodebuild\\s+.*\\b(?:build|test|build-for-testing)\\b`,
+    `^(?:xcrun\\s+)?xcodebuild\\s+.*\\b(?:build|test|build-for-testing)\\b`,
     `^git\\s+diff\\b.*\\s--check\\b`,
     `^(?:make|just)\\s+(?:test|check|lint|build|verify)\\b`,
-    `^(?:(?:\\.\\/)?gradlew?|mvn|\\.\\/mvnw)\\s+(?:test|check|verify|compile|build)\\b`,
+    `^(?:(?:\\.\\/)?gradlew?|mvn|\\.\\/mvnw)\\s+(?:test|check|verify|compile|build|assemble\\w*|connected\\w*Test|connectedCheck)\\b`,
+    `^(?:\\.\\/)?hvigorw\\s+(?:assemble\\w*|test|check)\\b`,
     `^(?:dotnet|flutter|dart)\\s+(?:test|build|analyze)\\b`
   ].join("|"),
   "i"

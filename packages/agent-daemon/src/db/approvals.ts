@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { ApprovalConversation } from "@myagent/protocol-sdk";
+import type { ApprovalConversation, McpPersistentGrantView } from "@myagent/protocol-sdk";
 import type { TaskRow } from "./tasks/records.js";
 
 export function createApprovalsRepository(db: Database.Database) {
@@ -93,8 +94,104 @@ export function createApprovalsRepository(db: Database.Database) {
     return expireStaleApprovalRecords().length;
   }
 
+  function grantMcpRule(input: {
+    owner: string;
+    scopeKind: "server-readonly" | "tool";
+    serverKey: string;
+    serverName: string;
+    toolName?: string;
+  }): McpPersistentGrantView {
+    const owner = input.owner.trim();
+    const serverKey = input.serverKey.trim().slice(0, 200);
+    const serverName = input.serverName.trim().slice(0, 128) || serverKey;
+    const toolName = input.scopeKind === "tool" ? (input.toolName ?? "").trim().slice(0, 160) : "";
+    if (!owner || !serverKey || (input.scopeKind === "tool" && !toolName)) {
+      throw new Error("无效的 MCP 持久授权规则");
+    }
+    const now = Date.now();
+    const id = `mg_${randomUUID().slice(0, 10)}`;
+    db.prepare(`
+      INSERT INTO mcp_tool_grants (id, owner, scope_kind, server_key, server_name, tool_name, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner, scope_kind, server_key, tool_name)
+      DO UPDATE SET server_name = excluded.server_name, created_at = excluded.created_at
+    `).run(id, owner, input.scopeKind, serverKey, serverName, toolName, now);
+    const saved = db.prepare(`
+      SELECT id, scope_kind as scopeKind, server_key as serverKey, server_name as serverName, tool_name as toolName, created_at as createdAt
+      FROM mcp_tool_grants
+      WHERE owner = ? AND scope_kind = ? AND server_key = ? AND tool_name = ?
+    `).get(owner, input.scopeKind, serverKey, toolName) as {
+      id: string; scopeKind: "server-readonly" | "tool"; serverKey: string; serverName: string; toolName: string; createdAt: number;
+    };
+    return {
+      id: saved.id,
+      scopeKind: saved.scopeKind,
+      serverKey: saved.serverKey,
+      serverName: saved.serverName,
+      ...(saved.toolName ? { toolName: saved.toolName } : {}),
+      createdAt: saved.createdAt
+    };
+  }
+
+  function hasMcpRule(owner: string, serverKeys: readonly string[], toolName: string, readOnly: boolean): boolean {
+    if (!owner || !serverKeys.length) return false;
+    const uniqueKeys = [...new Set(serverKeys.map((k) => k.trim()).filter(Boolean))];
+    if (!uniqueKeys.length) return false;
+    const placeholders = uniqueKeys.map(() => "?").join(", ");
+    const toolMatch = db.prepare(`
+      SELECT 1 FROM mcp_tool_grants
+      WHERE owner = ? AND scope_kind = 'tool' AND server_key IN (${placeholders}) AND tool_name = ?
+      LIMIT 1
+    `).get(owner, ...uniqueKeys, toolName);
+    if (toolMatch) return true;
+    if (readOnly) {
+      const roMatch = db.prepare(`
+        SELECT 1 FROM mcp_tool_grants
+        WHERE owner = ? AND scope_kind = 'server-readonly' AND server_key IN (${placeholders})
+        LIMIT 1
+      `).get(owner, ...uniqueKeys);
+      if (roMatch) return true;
+    }
+    return false;
+  }
+
+  function listMcpRules(owner?: string): McpPersistentGrantView[] {
+    const rows = (owner
+      ? db.prepare(`
+          SELECT id, scope_kind as scopeKind, server_key as serverKey, server_name as serverName, tool_name as toolName, created_at as createdAt
+          FROM mcp_tool_grants WHERE owner = ? ORDER BY created_at DESC
+        `).all(owner)
+      : db.prepare(`
+          SELECT id, scope_kind as scopeKind, server_key as serverKey, server_name as serverName, tool_name as toolName, created_at as createdAt
+          FROM mcp_tool_grants ORDER BY created_at DESC
+        `).all()) as Array<{
+      id: string; scopeKind: "server-readonly" | "tool"; serverKey: string; serverName: string; toolName: string; createdAt: number;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      scopeKind: row.scopeKind,
+      serverKey: row.serverKey,
+      serverName: row.serverName,
+      ...(row.toolName ? { toolName: row.toolName } : {}),
+      createdAt: row.createdAt
+    }));
+  }
+
+  function revokeMcpRule(id: string, owner?: string): boolean {
+    return owner
+      ? db.prepare("DELETE FROM mcp_tool_grants WHERE id = ? AND owner = ?").run(id, owner).changes > 0
+      : db.prepare("DELETE FROM mcp_tool_grants WHERE id = ?").run(id).changes > 0;
+  }
+
+  function clearMcpRules(owner?: string): number {
+    return owner
+      ? db.prepare("DELETE FROM mcp_tool_grants WHERE owner = ?").run(owner).changes
+      : db.prepare("DELETE FROM mcp_tool_grants").run().changes;
+  }
+
   return {
     approvalConversation, conversationGrant, grantConversation, revokeConversation,
+    grantMcpRule, hasMcpRule, listMcpRules, revokeMcpRule, clearMcpRules,
     createApproval, resolveApproval, getApproval, listPendingApprovals, expireStaleApprovalRecords,
     expireStaleApprovals
   };

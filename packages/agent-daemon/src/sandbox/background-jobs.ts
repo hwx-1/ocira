@@ -5,14 +5,18 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { z } from "zod";
+import type { OsSandboxBackend, SandboxMode, SandboxNetworkMode } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import { daemonDb, type JobRow } from "../db/sqlite.js";
+import { detectSandboxDenial } from "./denial-detector.js";
+import { resolveEffectiveNetworkMode } from "./protected-subpaths.js";
 import type { TerminalLaunch } from "./terminal-launch.js";
 import { signalChild, terminalStdio } from "./terminal-process.js";
 import { withTerminalSession, type TerminalRequest } from "./terminal-session.js";
 import { nativeLaunchObserved } from "./native-launch.js";
 
 type JobReceipt = { jobId: string; pid: number; logPath: string };
+type JobSandboxMeta = { backend: OsSandboxBackend; mode: SandboxMode; networkMode: SandboxNetworkMode };
 
 /**
  * 后台长命令 Job 系统：
@@ -46,6 +50,8 @@ export class BackgroundJobManager {
   private orphanTimer: NodeJS.Timeout | null = null;
   private killRequested = new Set<string>();
   private killTimers = new Map<string, NodeJS.Timeout>();
+  /** Per-job sandbox metadata for accurate post-exit sandbox denial diagnosis. */
+  private sandboxMeta = new Map<string, JobSandboxMeta>();
 
   constructor(
     private broadcast: Broadcaster,
@@ -89,16 +95,38 @@ export class BackgroundJobManager {
   /** Report success only once spawn and persistent registration both succeed.
    * The session itself stays alive until the child exits, independently of the task. */
   public start(taskId: string, request: TerminalRequest): Promise<JobReceipt> {
+    const mode: SandboxMode = request.escalated ? "full-access" : request.profile.mode;
+    const networkMode: SandboxNetworkMode = request.escalated ? "full" : resolveEffectiveNetworkMode(request.profile);
     return new Promise((resolve, reject) => {
       const lifetime = withTerminalSession(request, (launch, cwd) =>
-        this.runJob(taskId, request.command, cwd, launch, resolve));
+        this.runJob(taskId, request.command, cwd, launch, { backend: launch.backend ?? "none", mode, networkMode }, resolve));
       void lifetime.catch(reject);
     });
   }
 
+  private recordSandboxMeta(jobId: string, meta: JobSandboxMeta) {
+    this.sandboxMeta.set(jobId, meta);
+    if (this.sandboxMeta.size > 200) {
+      const oldest = this.sandboxMeta.keys().next().value;
+      if (oldest) this.sandboxMeta.delete(oldest);
+    }
+  }
+
+  private sandboxDenialFor(job: JobRow, tail?: string) {
+    if (job.status !== "failed" || job.exitCode === null || job.exitCode === 0) return;
+    const meta = this.sandboxMeta.get(job.id);
+    if (!meta || meta.backend === "none" || meta.mode === "full-access") return;
+    const output = tail ?? this.readLogTail(job.logPath, 16_000);
+    const denial = detectSandboxDenial({
+      exitCode: job.exitCode, output, backend: meta.backend, mode: meta.mode, networkMode: meta.networkMode
+    });
+    if (!denial.denied) return;
+    return { denial, backend: meta.backend };
+  }
+
   private async runJob(
     taskId: string, command: string, workspacePath: string, launch: TerminalLaunch,
-    started: (receipt: JobReceipt) => void
+    sandboxMeta: JobSandboxMeta, started: (receipt: JobReceipt) => void
   ) {
     const jobId = `job_${randomUUID().slice(0, 8)}`;
     const jobsLogDir = path.join(daemonConfig.logsDir, "jobs");
@@ -111,6 +139,7 @@ export class BackgroundJobManager {
       let child: ChildProcess;
       try {
         daemonDb.createJob({ id: jobId, taskId, workspacePath, command, pid: null, logPath });
+        this.recordSandboxMeta(jobId, sandboxMeta);
         registered = true;
         child = spawn(launch.file, launch.args, {
           cwd: workspacePath, env: launch.env, detached: true,
@@ -190,7 +219,19 @@ export class BackgroundJobManager {
   public status(taskId?: string, jobId?: string) {
     if (jobId) {
       const job = daemonDb.getJob(jobId);
-      return job && (!taskId || job.taskId === taskId) ? { ...job, logTail: this.readLogTail(job.logPath, 2000) } : { error: `job 不存在: ${jobId}` };
+      if (!job || (taskId && job.taskId !== taskId)) return { error: `job 不存在: ${jobId}` };
+      const rawTail = this.readLogTail(job.logPath, 2000);
+      const detected = this.sandboxDenialFor(job, rawTail);
+      if (!detected) return { ...job, logTail: rawTail };
+      const { denial, backend } = detected;
+      return {
+        ...job,
+        logTail: rawTail + `\n[SandboxDenied:${denial.category}] ${denial.reason}。${denial.hint}`,
+        sandboxDenied: true,
+        denialCategory: denial.category,
+        sandboxBackend: backend,
+        sandboxHint: denial.hint
+      };
     }
     return { jobs: daemonDb.listJobs(taskId) };
   }
@@ -210,7 +251,20 @@ export class BackgroundJobManager {
     } finally {
       fs.closeSync(fd);
     }
-    return { content: buf.toString("utf8"), nextOffset: start + length, size, status: job.status, exitCode: job.exitCode };
+    const detected = this.sandboxDenialFor(job);
+    return {
+      content: buf.toString("utf8"),
+      nextOffset: start + length,
+      size,
+      status: job.status,
+      exitCode: job.exitCode,
+      ...(detected && {
+        sandboxDenied: true,
+        denialCategory: detected.denial.category,
+        sandboxBackend: detected.backend,
+        sandboxHint: detected.denial.hint
+      })
+    };
   }
 
   public kill(jobId: string, taskId?: string) {

@@ -243,3 +243,50 @@ it("扫描 Provider 仅登记公开 HTTPS 端点，实际主机必须事先声�
   write(file, JSON.stringify(manifest));
   expect((await scan()).plugins.some(p => p.name === "sample")).toBe(false);
 });
+
+it("解析 Codex TOML 嵌套表（env / http_headers / env_http_headers / bearer_token_env_var）并扫描 Antigravity / Windsurf / VS Code MCP", async () => {
+  write(
+    path.join(home, ".codex", "config.toml"),
+    `
+[mcp_servers.codex_linear]
+url = "https://mcp.linear.app/mcp"
+bearer_token_env_var = "LINEAR_TOKEN"
+
+[mcp_servers.codex_linear.http_headers]
+X-Secret = "super-secret-header-val"
+
+[mcp_servers.codex_linear.env_http_headers]
+X-Org = "LINEAR_ORG_ID"
+`
+  );
+  write(
+    path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+    mcpConfig({ agy_tool: { url: "https://mcp.example.test/mcp" } })
+  );
+  write(
+    path.join(home, ".codeium", "windsurf", "mcp_config.json"),
+    mcpConfig({ ws_tool: { command: "npx", args: ["-y", "demo-mcp"] } })
+  );
+  write(
+    path.join(project, ".vscode", "mcp.json"),
+    JSON.stringify({ servers: { vscode_tool: { url: "https://vscode.example.test/mcp" } } })
+  );
+
+  const result = await scanner().scan();
+  const names = result.plugins.filter((p) => p.kinds.includes("mcp-server")).map((p) => p.name);
+  expect(names).toEqual(expect.arrayContaining(["codex_linear", "agy_tool", "ws_tool", "vscode_tool"]));
+
+  const codexLinear = result.plugins.find((p) => p.name === "codex_linear")!;
+  expect(codexLinear.manifest.metadata).toMatchObject({
+    bearerTokenEnvVar: "LINEAR_TOKEN",
+    envHeaders: { "X-Org": "LINEAR_ORG_ID" },
+    headerNames: ["X-Org", "X-Secret"]
+  });
+  expect(codexLinear.manifest.permissions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ permission: "env.read", envKeys: ["LINEAR_ORG_ID", "LINEAR_TOKEN"] })
+    ])
+  );
+  // Secret header value MUST NEVER appear in scanned records.
+  expect(JSON.stringify(result)).not.toContain("super-secret-header-val");
+});

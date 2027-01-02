@@ -24,13 +24,38 @@ import { confirmedAuthReport, requestLocalSetup, requestWriteSetup } from "./out
 import { measuredNodeVersion, observedSessionSetup, pendingNvmSetup, supplementTools, verificationSupplement, type Supplement } from "./verification-recovery.js";
 import type { NativeLaunchCheck } from "./terminal-jobs.js";
 
+/** True only when another branch in the workflow does not depend on `failedId`
+ * and is still running or pending. Marking a terminal single-step or end-of-chain
+ * failure as `autoSkipped` misleads the user into seeing "auto-skipped" right
+ * before the entire turn fails. */
+function hasIndependentActiveWork(nodeMap: ReadonlyMap<string, RuntimeDagNode>, failedId: string): boolean {
+  const blocked = new Set<string>([failedId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const candidate of nodeMap.values()) {
+      if (blocked.has(candidate.id)) continue;
+      if (candidate.dependsOn.some((depId) => blocked.has(resolveDependency(nodeMap, depId)?.id ?? depId))) {
+        blocked.add(candidate.id);
+        changed = true;
+      }
+    }
+  }
+  for (const candidate of nodeMap.values()) {
+    if (blocked.has(candidate.id)) continue;
+    if (candidate.status === "pending" || candidate.status === "running") return true;
+  }
+  return false;
+}
+
 export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkflow,
   swarm: EphemeralAgentSwarm, node: RuntimeDagNode, contextPrefix: string) {
   const { taskId, nodeMap, workspaceRoot, modelSelection, abortSignal, round,
     groupHandoff } = run;
   const control = run.edits?.control;
   function reportFailure(chunk: string) {
-    if (control?.state.scheduledSkips && !control.state.closed && !abortSignal?.aborted && !node.requestedUserInput) {
+    if (control?.state.scheduledSkips && !control.state.closed && !abortSignal?.aborted &&
+        !node.requestedUserInput && !node.recoveredBy && hasIndependentActiveWork(nodeMap, node.id)) {
       node.autoSkipped = true;
     }
     emitNodeStatus(host, taskId, node, chunk);
@@ -261,7 +286,8 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     if (canPauseForSetup && (node.verificationKind === "operation" || !node.isVerificationStep)) requestLocalSetup(node);
     if (!node.requestedUserInput) requireScopedDelivery(node.writePaths, node.toolLedger);
     if (!node.requestedUserInput && !node.isVerificationStep && lastTerminal &&
-        (marker === "VERIFY_FAILED" || node.executionStop?.reason === "blocked-tools")) {
+        (node.executionStop?.reason === "blocked-tools" ||
+          marker === "VERIFY_FAILED" && (lastTerminal.status !== "ok" || Boolean(lastTerminal.terminal.issue)))) {
       node.status = "failed";
       node.output = fullOutput;
       node.error = describeTerminalIssue(lastTerminal) ?? operationProblems.failed;
@@ -340,11 +366,29 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
         node.status = "failed";
         node.output = fullOutput;
         node.error = verdict.reason;
-        reportFailure(`\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}。\n`);
-        // Only observed check failures, not unsupported/stale prose or absent
-        // results, can trigger a fix and re-verification.
-        if (!node.autoSkipped && verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) {
-          spawnAutoFixLoop(host, taskId, node, finalText, nodeMap, run.edits);
+        // Only observed check failures on writable graphs without explicit per-node
+        // file scopes (`writePaths: []` is read-only, not a write-scope declaration)
+        // can spawn an automatic repair + reverify loop — including in project mode.
+        const hasScopedWriters = [...nodeMap.values()].some((n) => (n.writePaths?.length ?? 0) > 0);
+        const access = host.hooks.fileAccess?.(taskId, abortSignal);
+        const sandboxWritable = access !== "blocked" && access !== "read-only"
+          && host.services.settings.get().sandbox?.mode !== "read-only";
+        const stepPolicy = run.edits?.policyFor(node, run.turn.policy) ?? run.turn.policy;
+        const spawnedFix = Boolean(
+          verdict.recoverableFailure &&
+          !hasScopedWriters &&
+          !stepPolicy.limits.noWrite &&
+          !run.turn.policy.limits.noWrite &&
+          !run.coordinatedStep &&
+          sandboxWritable &&
+          node.verificationKind !== "operation" &&
+          !node.requestedCommand &&
+          spawnAutoFixLoop(host, taskId, node, finalText, nodeMap, run.edits)
+        );
+        if (spawnedFix) {
+          emitNodeStatus(host, taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}，已触发自动修复闭环。\n`);
+        } else {
+          reportFailure(`\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}。\n`);
         }
         return;
       }
@@ -378,8 +422,9 @@ export async function runSingleExpertNode(host: WorkflowHost, run: PreparedWorkf
     const detail = String(err);
     if (isTransientModelLinkError(detail)) {
       const retryHint = !control || control.state.closed ? "请检查连接，恢复后再继续。" :
-        control.state.scheduledSkips ? "已跳过这一步，其他可执行步骤会继续。" :
-        "请检查连接，然后在执行视图中查看重试选项。";
+        control.state.scheduledSkips
+          ? (hasIndependentActiveWork(nodeMap, node.id) ? "已跳过这一步，其他可执行步骤会继续。" : "请检查连接，恢复后再继续。")
+          : "请检查连接，然后在执行视图中查看重试选项。";
       reportFailure(`\n⚠️ [模型通道连接中断 ${node.id}] ${detail}\n${retryHint}\n`);
     } else {
       reportFailure(`\n❌ [节点执行异常 ${node.id}] ${detail}\n`);

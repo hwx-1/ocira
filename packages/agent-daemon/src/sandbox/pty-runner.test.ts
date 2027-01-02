@@ -222,3 +222,99 @@ it.skipIf(process.platform !== "linux")("runs explicit full access from a Linux 
     settings.mockRestore();
   }
 });
+
+describe("Codex-aligned single-command escalation", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("enforces justification, read-only/subagent blocks, and escalatedApproved fail-closed checks", async () => {
+    const get = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "workspace-write" }, approval: { policy: "always" }
+    }));
+    const approve = vi.fn(async (_req: unknown, _signal?: AbortSignal, _confined?: boolean): Promise<ApprovalDecision> => ({
+      approved: true, humanReviewed: true
+    }));
+    const runner = new PtySandboxRunner(() => undefined, approve);
+    const tool = runner.createExecTool(".", "task");
+
+    // 1. Conflicting readOnly + escalated rejected before approval
+    expect(await tool.execute!({ command: "echo hi", reason: "test", readOnly: true, escalated: true, justification: "real device" }, { toolCallId: "e1", messages: [] }))
+      .toMatchObject({ status: "rejected", output: expect.stringContaining("readOnly=true") });
+
+    // 2. Missing justification rejected before approval
+    expect(await tool.execute!({ command: "echo hi", reason: "test", escalated: true }, { toolCallId: "e2", messages: [] }))
+      .toMatchObject({ status: "rejected", output: expect.stringContaining("justification") });
+
+    // 3. Temporary child subagent cannot escalate
+    const childTool = runner.createExecTool(".", "task", undefined, undefined, [], false);
+    expect(await childTool.execute!({ command: "echo hi", reason: "test", escalated: true, justification: "need host" }, { toolCallId: "e3", messages: [] }))
+      .toMatchObject({ status: "rejected", output: expect.stringContaining("子任务不支持") });
+
+    // 4. Read-only mode blocks escalation before approval
+    get.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "read-only" }, approval: { policy: "always" } }));
+    expect(await tool.execute!({ command: "echo hi", reason: "test", escalated: true, justification: "need host" }, { toolCallId: "e4", messages: [] }))
+      .toMatchObject({ status: "rejected", output: expect.stringContaining("只读模式") });
+    expect(approve).not.toHaveBeenCalled();
+
+    // 5. Missing escalatedApproved fails closed even when approved + humanReviewed are true
+    get.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" }, approval: { policy: "always" } }));
+    const missingFlag = await tool.execute!({
+      command: "echo should-not-run", reason: "test", escalated: true, justification: "连接真机验证"
+    }, { toolCallId: "e5", messages: [] });
+    expect(missingFlag).toMatchObject({ status: "rejected", output: expect.stringContaining("脱沙箱授权") });
+    expect(approve).toHaveBeenCalledOnce();
+    expect(approve.mock.calls[0][0]).toMatchObject({
+      escalated: true, requireHuman: true, desktopOnly: true,
+      payload: { command: "echo should-not-run", escalated: true, justification: "连接真机验证" }
+    });
+    expect(approve.mock.calls[0][2]).toBe(false); // shellConfined = false
+  });
+
+  it.skipIf(process.platform !== "darwin")("runs one human-approved escalated command on the host without weakening global workspace-write Seatbelt", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ocira-escalated-"));
+    const project = path.join(root, "project");
+    const outside = path.join(root, "host-receipt.txt");
+    fs.mkdirSync(project);
+    const wsSettings = EngineSettingsSchema.parse({
+      sandbox: { mode: "workspace-write", networkMode: "off", excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+      approval: { policy: "workspace-auto" }
+    });
+    const get = vi.spyOn(engineSettings, "get").mockImplementation(() => wsSettings);
+    try {
+      const approve = vi.fn(async (req): Promise<ApprovalDecision> => ({
+        approved: true,
+        humanReviewed: true,
+        ...(req.escalated && { escalatedApproved: true })
+      }));
+      const runner = new PtySandboxRunner(() => undefined, approve);
+      const tool = runner.createExecTool(project, "task");
+
+      // Step 1: Sandbox-first attempt is blocked by Seatbelt
+      const confined = await tool.execute!({ command: `printf host-ok > '${outside}'`, reason: "write outside" }, { toolCallId: "s1", messages: [] });
+      expect(confined).toMatchObject({ sandboxDenied: true });
+      expect(fs.existsSync(outside)).toBe(false);
+
+      // Step 2: Escalated retry with human approval succeeds directly on host
+      const escalated = await tool.execute!({
+        command: `printf host-ok > '${outside}'`,
+        reason: "write outside escalated",
+        escalated: true,
+        justification: "需要访问工作区外宿主路径以完成真机验证"
+      }, { toolCallId: "s2", messages: [] });
+      expect(escalated).toMatchObject({ exitCode: 0, escalated: true });
+      expect(fs.readFileSync(outside, "utf8")).toBe("host-ok");
+      // Global settings remain unchanged
+      expect(wsSettings.sandbox.mode).toBe("workspace-write");
+
+      // Step 3: Next non-escalated command is still confined by Seatbelt
+      const confinedAgain = await tool.execute!({ command: `printf still-blocked > '${outside}.2'`, reason: "verify confinement" }, { toolCallId: "s3", messages: [] });
+      expect(confinedAgain).toMatchObject({ sandboxDenied: true });
+      expect(fs.existsSync(outside + ".2")).toBe(false);
+    } finally {
+      get.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+});

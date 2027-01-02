@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { findMainstreamMcpById } from "@myagent/protocol-sdk";
 import { setLanguage } from "../../../lib/i18n";
 import { McpMarketSection, McpPresetSetup } from "./McpMarket";
+import { ExternalMcpImportSection, SmartMcpImportBox } from "./SmartMcpImport";
 
 afterEach(() => {
   setLanguage("zh");
@@ -94,11 +95,59 @@ describe("统一开关卡片式 MCP 市场与自动连接", () => {
     expect(html).toContain("GitHub 个人访问令牌 PAT");
   });
 
-  it("McpReview 审批弹窗与 OAuth 浮条层级高于插件中心模态框（z-190）", () => {
+  it("McpReview 审批弹窗与 OAuth 浮条层级高于插件中心模态框（z-190），并支持细粒度授权与设备码登录", () => {
     const src = fs.readFileSync(path.join(import.meta.dirname, "../../McpReview.tsx"), "utf8");
     expect(src).toContain("z-[240]");
     expect(src).toContain("z-[245]");
     expect(src).not.toContain("z-[110]");
     expect(src).not.toContain("z-[115]");
+    expect(src).toContain("server-readonly");
+    expect(src).toContain("mcp.oauth.device_code");
+  });
+
+  it("声明式 configFields 与零参数智能粘贴/外部编辑器同步组件可正常渲染", () => {
+    const fsPreset = findMainstreamMcpById("filesystem")!;
+    const presetHtml = renderToStaticMarkup(
+      <McpPresetSetup
+        entry={fsPreset}
+        busy={false}
+        run={vi.fn()}
+        request={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+    expect(presetHtml).toContain("data-mcp-config-fields");
+    expect(presetHtml).toContain("授权访问目录");
+
+    const github = findMainstreamMcpById("github")!;
+    const ghHtml = renderToStaticMarkup(
+      <McpPresetSetup
+        entry={github}
+        busy={false}
+        run={vi.fn()}
+        request={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+    expect(ghHtml).toContain("浏览器设备码登录");
+
+    const importHtml = renderToStaticMarkup(<SmartMcpImportBox request={vi.fn()} />);
+    expect(importHtml).toContain("零参数智能粘贴导入");
+    expect(importHtml).toContain("Codex config.toml");
+
+    const syncHtml = renderToStaticMarkup(<ExternalMcpImportSection request={vi.fn()} />);
+    expect(syncHtml).toContain("从其他 AI 编辑器一键同步 MCP");
+    expect(syncHtml).toContain("Antigravity");
+
+    // TaskThread renders dedicated MCP tool label + granular task scope buttons
+    const taskThreadSrc = fs.readFileSync(path.join(import.meta.dirname, "../../TaskThread.tsx"), "utf8");
+    expect(taskThreadSrc).toContain("MCP 工具请求");
+    expect(taskThreadSrc).toContain("本任务允许该服务只读");
+    expect(taskThreadSrc).toContain("本任务允许该工具");
+
+    // PluginResolve auto-detects smart MCP paste and auto-enables installed plugins
+    const resolveSrc = fs.readFileSync(path.join(import.meta.dirname, "./PluginResolve.tsx"), "utf8");
+    expect(resolveSrc).toContain("parseSmartMcpInput");
+    expect(resolveSrc).toContain("autoEnable: true");
   });
 });

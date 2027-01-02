@@ -7,6 +7,7 @@ import path from "node:path";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { PluginProcessHost } from "./host.js";
 import { CapabilityBroker, availableCapabilities } from "./broker.js";
+import { mcpAuthKey, readMcpConfigValues, resolveMcpStdioEnv } from "../mcp/oauth-store.js";
 
 export interface RegisteredToolDescriptor {
   name: string;
@@ -76,11 +77,26 @@ export class PluginProcessRegistry {
     const entry = resolvePluginEntry(directory, record.manifest.entry);
     const currentRecord = () => this.records ? this.records.get(record.id) : record;
     const valid = (current?: PluginRecordView) => !!current?.enabled && current.trusted && current.fingerprint === record.fingerprint;
+    const pluginKey = mcpAuthKey({ pluginId: record.id });
+    const vaultEnv = resolveMcpStdioEnv(undefined, record.id);
+    const pluginConfig = readMcpConfigValues(pluginKey);
+    const runtimeEnv: Record<string, string> = { ...vaultEnv };
+    for (const field of record.manifest.configSchema ?? []) {
+      const rawVal = (field.type === "secret" ? vaultEnv[field.envKey ?? field.key] : undefined)
+        ?? pluginConfig[field.key]
+        ?? (field.defaultValue !== undefined ? String(field.defaultValue) : undefined);
+      if (rawVal !== undefined && field.envKey && /^[A-Za-z_][A-Za-z0-9_]*$/.test(field.envKey)) {
+        const val = String(rawVal).trim();
+        if (val) runtimeEnv[field.envKey] = val;
+      }
+    }
     const host: PluginProcessHost = new PluginProcessHost({
       pluginId: record.id,
       capabilities: availableCapabilities(record.manifest, this.capabilities),
       manifest: record.manifest,
       entry,
+      ...(Object.keys(runtimeEnv).length ? { env: runtimeEnv } : {}),
+      ...(Object.keys(pluginConfig).length ? { pluginConfig } : {}),
       adapter: {
         onCapability: async (request) => {
           // 每次读取最新登记授权；权限指纹变化后旧 plugin-version 授权由 broker 判定失效。

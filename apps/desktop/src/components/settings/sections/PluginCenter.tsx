@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { FigmaConnection } from "./FigmaConnection";
 import { McpServices, McpPolicyNotice } from "./McpServices";
+import { PluginConfigPanel } from "./SmartMcpImport";
 import { mcpIssue, mcpTargetLabel } from "./mcp-present";
 import { usePluginConfirmation } from "./PluginConfirmation";
 import { filterMainstreamMcp, McpAuthVaultPanel, McpMarketSection, McpPresetSetup } from "./McpMarket";
@@ -19,7 +20,9 @@ export * from "./plugin-actions";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Loader2, ScanSearch, Plus, RefreshCw, Search, ShieldCheck, Puzzle, Trash2, X } from "lucide-react";
 import {
-  figmaConnectionKind, matchMainstreamMcpServer,
+  figmaConnectionKind,
+  findMainstreamMcpById,
+  matchMainstreamMcpServer,
   mcpCatalogTargetText,
   type BotMcpServerConfig,
   type MainstreamMcpEntry,
@@ -102,7 +105,7 @@ interface LibraryProps {
   children?: React.ReactNode;
   headingActions?: HTMLElement | null;
   onNavigate?: (section: string, tab?: string) => void;
-  tabRequest?: { value: string };
+  tabRequest?: { value: string; presetId?: string };
   legacy?: Omit<PluginsHarnessModalProps, "onClose" | "connected">;
 }
 
@@ -134,6 +137,14 @@ export function PluginLibrary({ connected, onClose, legacy, headingActions, onNa
   const [wide, setWide] = useState(false);
   useEffect(() => {
     if (tabRequest?.value === "mcp") setFilter("mcp");
+    if (tabRequest?.presetId) {
+      const targetPreset = findMainstreamMcpById(tabRequest.presetId);
+      if (targetPreset) {
+        setFilter("mcp");
+        setSelectedId(null);
+        setSelectedPreset(targetPreset);
+      }
+    }
   }, [tabRequest]);
   useEffect(() => {
     if (!headingActions || !catalogRef.current) return;
@@ -295,6 +306,23 @@ export function PluginLibrary({ connected, onClose, legacy, headingActions, onNa
 
     const transport = server?.transport ?? preset!.transport;
     const existingAuth = server ? userMcpAuth[server.id] : undefined;
+    const hasMissingRequiredConfig = Boolean(
+      preset?.configFields?.some((field) => {
+        if (!field.required) return false;
+        if (existingAuth?.configKeys?.includes(field.key)) return false;
+        if (server?.transport === "stdio" && server.args?.length) {
+          if (field.argFlag && server.args.includes(field.argFlag)) return false;
+          if (field.argPosition === "append" && server.args.length > (preset.args?.length ?? 0)) return false;
+        }
+        return true;
+      })
+    );
+    if (hasMissingRequiredConfig && preset) {
+      setMessage(null);
+      setSelectedId(null);
+      setSelectedPreset(preset);
+      return;
+    }
     if (preset?.authMode === "credentials") {
       const hasCred = transport === "http"
         ? Boolean(existingAuth?.hasBearerToken || existingAuth?.hasOAuthToken)
@@ -555,6 +583,7 @@ export function PluginLibrary({ connected, onClose, legacy, headingActions, onNa
     {!entry && !selectedPreset && !installOpen && notice}
     {filter === "mcp" ? <McpServices query={query} rows={visible} busy={busy || !mcpAvailable} blocked={!!mcpBlocker}
       configured={configuredMcpIds} connecting={connectingPresetIds} supportRepair={canRepair}
+      request={requestRpc} onImported={() => { void load(); }}
       onOpen={item => { setMessage(null); setInspectResult(null); setSelectedId(item.id); }}
       onConnect={preset => togglePreset(preset, true)}
       onInspect={preset => { setMessage(null); setInspectResult(null); setSelectedPreset(preset); }}
@@ -770,6 +799,32 @@ export function PluginLibrary({ connected, onClose, legacy, headingActions, onNa
         {selected.enabled && selected.manifest.panel && (
           <div className="mt-3"><PluginPanelFrame plugin={selected} /></div>
         )}
+        {!!selected.manifest.configSchema?.length && (
+          <PluginConfigPanel plugin={selected} request={requestRpc} busy={busy} onSaved={() => { void load(); }} />
+        )}
+        {selected.manifest.kinds.includes("mcp-server") && (() => {
+          const meta = (selected.manifest.metadata ?? {}) as Record<string, unknown>;
+          const metaUrl = typeof meta.url === "string" ? meta.url : undefined;
+          const matched = matchMainstreamMcpServer({
+            name: selected.name,
+            url: metaUrl,
+            args: Array.isArray(meta.args) ? meta.args.map(String) : undefined,
+            packageName: selected.source.packageName
+          });
+          return (
+            <div className="mt-3">
+              <McpAuthVaultPanel
+                transport={metaUrl ? "http" : "stdio"}
+                url={metaUrl}
+                pluginId={selected.id}
+                preset={matched}
+                request={requestRpc}
+                disabled={busy}
+                onStatusChange={() => { void load(); }}
+              />
+            </div>
+          );
+        })()}
         {["node-child", "mcp-stdio"].includes(selected.runtime) && (
           <Row label={t("plugins.isolation")} desc={t("plugins.isolation.desc")} />
         )}

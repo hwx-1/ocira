@@ -1,25 +1,60 @@
-import type { McpToolDefinition, McpToolResult } from "./types.js";
+import type {
+  McpPromptDefinition,
+  McpPromptGetResult,
+  McpPromptMessage,
+  McpResourceContent,
+  McpResourceDefinition,
+  McpResourceReadResult,
+  McpResourceTemplateDefinition,
+  McpRoot,
+  McpServerCapabilities,
+  McpToolDefinition,
+  McpToolResult
+} from "./types.js";
 
-/** Tool-only protocol support. These are explicit wire contracts, not dates
- * to order or guess. Streamable HTTP did not exist in the 2024 contract. */
+/** Explicit MCP wire contracts (Streamable HTTP + Legacy SSE + stdio). */
 export const MCP_SUPPORTED_PROTOCOL = "2025-11-25";
 const httpVersions = [MCP_SUPPORTED_PROTOCOL, "2025-06-18", "2025-03-26"];
+const MAX_RESOURCE_BYTES = 2 * 1024 * 1024;
+const MAX_PROMPT_BYTES = 1 * 1024 * 1024;
 
-export function initializeMcp() {
-  return { protocolVersion: MCP_SUPPORTED_PROTOCOL, capabilities: {}, clientInfo: { name: "ocira", version: "2.0.0" } };
+export function initializeMcp(options?: { hasRoots?: boolean }) {
+  return {
+    protocolVersion: MCP_SUPPORTED_PROTOCOL,
+    capabilities: options?.hasRoots ? { roots: { listChanged: false } } : {},
+    clientInfo: { name: "ocira", version: "2.0.0" }
+  };
 }
 
-export function negotiateMcp(info: unknown, transport: "stdio" | "http"): string {
+export function negotiateMcp(info: unknown, transport: "stdio" | "http" | "sse"): string {
   const version = (info as { protocolVersion?: unknown })?.protocolVersion;
-  if (typeof version !== "string" || !(httpVersions.includes(version) || transport === "stdio" && version === "2024-11-05")) {
+  if (typeof version !== "string" || !(httpVersions.includes(version) || (transport === "stdio" || transport === "sse") && version === "2024-11-05")) {
     throw new Error("不支持该 MCP 协议版本");
   }
   return version;
 }
 
+export function extractServerCapabilities(info: unknown): McpServerCapabilities {
+  const caps = (info as { capabilities?: unknown })?.capabilities;
+  if (!caps || typeof caps !== "object" || Array.isArray(caps)) return {};
+  const obj = caps as Record<string, unknown>;
+  const pickObj = (key: string) =>
+    obj[key] && typeof obj[key] === "object" && !Array.isArray(obj[key])
+      ? (obj[key] as Record<string, unknown>)
+      : undefined;
+  const tools = pickObj("tools");
+  const resources = pickObj("resources");
+  const prompts = pickObj("prompts");
+  return {
+    ...(tools ? { tools: { listChanged: tools.listChanged === true } } : {}),
+    ...(resources ? { resources: { subscribe: resources.subscribe === true, listChanged: resources.listChanged === true } } : {}),
+    ...(prompts ? { prompts: { listChanged: prompts.listChanged === true } } : {})
+  };
+}
+
 type MessageId = string | number;
 type Incoming =
-  | { kind: "notification" }
+  | { kind: "notification"; method: string; params?: Record<string, unknown> }
   | { kind: "request"; id: MessageId; method: string }
   | { kind: "reply"; id: MessageId; result?: Record<string, unknown>; error?: string };
 
@@ -35,7 +70,12 @@ export function parseMcpMessage(raw: unknown): Incoming {
   const hasError = Object.hasOwn(msg, "error");
   if (request) {
     if (typeof msg.method !== "string" || !msg.method || hasResult || hasError) throw new Error("MCP 请求格式无效");
-    if (id === undefined) return { kind: "notification" };
+    if (id === undefined) {
+      const params = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)
+        ? (msg.params as Record<string, unknown>)
+        : undefined;
+      return { kind: "notification", method: msg.method, ...(params ? { params } : {}) };
+    }
   }
   if (!(typeof id === "string" && id.length <= 1024 || typeof id === "number" && Number.isSafeInteger(id))) {
     throw new Error("MCP 消息标识无效");
@@ -51,10 +91,25 @@ export function parseMcpMessage(raw: unknown): Incoming {
   return { kind: "reply", id, result: msg.result as Record<string, unknown> };
 }
 
-export function answerMcpRequest(message: Extract<Incoming, { kind: "request" }>) {
+export function answerMcpRequest(
+  message: Extract<Incoming, { kind: "request" }>,
+  options?: { roots?: readonly McpRoot[] }
+) {
   const { id, method } = message;
-  return method === "ping" ? { jsonrpc: "2.0", id, result: {} }
-    : { jsonrpc: "2.0", id, error: { code: -32601, message: "Unsupported client method" } };
+  if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+  if (method === "roots/list" && options?.roots?.length) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        roots: options.roots.map((root) => ({
+          uri: root.uri,
+          ...(root.name ? { name: root.name } : {})
+        }))
+      }
+    };
+  }
+  return { jsonrpc: "2.0", id, error: { code: -32601, message: "Unsupported client method" } };
 }
 
 /** Some servers provide just the structured payload. Only permit missing
@@ -72,28 +127,144 @@ export function parseMcpToolResult(raw: unknown): McpToolResult {
   return { content, ...(isError !== undefined && { isError }), ...(structuredContent !== undefined && { structuredContent }) };
 }
 
-export async function listAllTools(request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
-  timeoutMs: number): Promise<{ tools: McpToolDefinition[] }> {
-  const tools: McpToolDefinition[] = [];
+async function paginateMcpList<T>(
+  request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
+  timeoutMs: number,
+  field: string,
+  validate: (item: unknown) => item is T,
+  label: string
+): Promise<T[]> {
+  const items: T[] = [];
   const cursors = new Set<string>();
   const deadline = Date.now() + timeoutMs;
   let cursor: string | undefined;
   for (;;) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("MCP 工具发现超时");
-    const page = await request(cursor, remaining) as {
-      tools: McpToolDefinition[]; nextCursor?: string;
-    };
-    if (!Array.isArray(page?.tools) || page.tools.some(t => !t || typeof t.name !== "string" || !t.name)) {
-      throw new Error("MCP 工具列表格式无效");
+    if (remaining <= 0) throw new Error(`MCP ${label}发现超时`);
+    const page = (await request(cursor, remaining)) as Record<string, unknown> | null;
+    const list = page?.[field];
+    if (!Array.isArray(list) || list.some((item) => !validate(item))) {
+      throw new Error(`MCP ${label}列表格式无效`);
     }
-    if (tools.length + page.tools.length > 4096) throw new Error("MCP 工具数量超出上限");
-    tools.push(...page.tools);
-    cursor = page.nextCursor;
-    if (cursor == null || cursor === "") return { tools };
-    if (typeof cursor !== "string" || cursor.length > 8192 || cursors.has(cursor) || cursors.size >= 127) {
-      throw new Error("MCP 工具列表分页异常");
+    if (items.length + list.length > 4096) throw new Error(`MCP ${label}数量超出上限`);
+    items.push(...list);
+    const nextCursor = page?.nextCursor;
+    if (nextCursor == null || nextCursor === "") return items;
+    if (typeof nextCursor !== "string" || nextCursor.length > 8192 || cursors.has(nextCursor) || cursors.size >= 127) {
+      throw new Error(`MCP ${label}列表分页异常`);
     }
-    cursors.add(cursor);
+    cursors.add(nextCursor);
+    cursor = nextCursor;
   }
+}
+
+export async function listAllTools(
+  request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
+  timeoutMs: number
+): Promise<{ tools: McpToolDefinition[] }> {
+  const tools = await paginateMcpList<McpToolDefinition>(
+    request,
+    timeoutMs,
+    "tools",
+    (t): t is McpToolDefinition => Boolean(t && typeof t === "object" && typeof (t as McpToolDefinition).name === "string" && (t as McpToolDefinition).name),
+    "工具"
+  );
+  return { tools };
+}
+
+export async function listAllResources(
+  request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
+  timeoutMs: number
+): Promise<{ resources: McpResourceDefinition[] }> {
+  const resources = await paginateMcpList<McpResourceDefinition>(
+    request,
+    timeoutMs,
+    "resources",
+    (r): r is McpResourceDefinition => Boolean(
+      r && typeof r === "object" &&
+      typeof (r as McpResourceDefinition).uri === "string" && (r as McpResourceDefinition).uri &&
+      typeof (r as McpResourceDefinition).name === "string" && (r as McpResourceDefinition).name
+    ),
+    "资源"
+  );
+  return { resources };
+}
+
+export async function listAllResourceTemplates(
+  request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
+  timeoutMs: number
+): Promise<{ resourceTemplates: McpResourceTemplateDefinition[] }> {
+  const resourceTemplates = await paginateMcpList<McpResourceTemplateDefinition>(
+    request,
+    timeoutMs,
+    "resourceTemplates",
+    (r): r is McpResourceTemplateDefinition => Boolean(
+      r && typeof r === "object" &&
+      typeof (r as McpResourceTemplateDefinition).uriTemplate === "string" && (r as McpResourceTemplateDefinition).uriTemplate &&
+      typeof (r as McpResourceTemplateDefinition).name === "string" && (r as McpResourceTemplateDefinition).name
+    ),
+    "资源模板"
+  );
+  return { resourceTemplates };
+}
+
+export function parseMcpResourceReadResult(raw: unknown): McpResourceReadResult {
+  const result = raw as { contents?: unknown } | null;
+  if (!result || !Array.isArray(result.contents)) throw new Error("MCP 资源读取响应格式无效");
+  let bytes = 0;
+  const contents: McpResourceContent[] = [];
+  for (const item of result.contents) {
+    if (!item || typeof item !== "object" || typeof (item as McpResourceContent).uri !== "string") {
+      throw new Error("MCP 资源内容条目无效");
+    }
+    const entry = item as McpResourceContent;
+    if (entry.text !== undefined && typeof entry.text !== "string") throw new Error("MCP 资源文本格式无效");
+    if (entry.blob !== undefined && typeof entry.blob !== "string") throw new Error("MCP 资源二进制格式无效");
+    bytes += (entry.text?.length ?? 0) + (entry.blob?.length ?? 0);
+    if (bytes > MAX_RESOURCE_BYTES) throw new Error("MCP 资源内容超过 2 MB 安全读取上限");
+    contents.push({
+      uri: entry.uri,
+      ...(typeof entry.mimeType === "string" ? { mimeType: entry.mimeType } : {}),
+      ...(entry.text !== undefined ? { text: entry.text } : {}),
+      ...(entry.blob !== undefined ? { blob: entry.blob } : {})
+    });
+  }
+  return { contents };
+}
+
+export async function listAllPrompts(
+  request: (cursor: string | undefined, remaining: number) => Promise<unknown>,
+  timeoutMs: number
+): Promise<{ prompts: McpPromptDefinition[] }> {
+  const prompts = await paginateMcpList<McpPromptDefinition>(
+    request,
+    timeoutMs,
+    "prompts",
+    (p): p is McpPromptDefinition => Boolean(p && typeof p === "object" && typeof (p as McpPromptDefinition).name === "string" && (p as McpPromptDefinition).name),
+    "提示词"
+  );
+  return { prompts };
+}
+
+export function parseMcpPromptGetResult(raw: unknown): McpPromptGetResult {
+  const result = raw as { description?: unknown; messages?: unknown } | null;
+  if (!result || !Array.isArray(result.messages)) throw new Error("MCP Prompt 响应格式无效");
+  let bytes = 0;
+  const messages: McpPromptMessage[] = [];
+  for (const item of result.messages) {
+    if (!item || typeof item !== "object") throw new Error("MCP Prompt 消息格式无效");
+    const msg = item as { role?: unknown; content?: unknown };
+    if (msg.role !== "user" && msg.role !== "assistant") throw new Error("MCP Prompt 消息角色无效");
+    if (!msg.content || typeof msg.content !== "object" || typeof (msg.content as { type?: unknown }).type !== "string") {
+      throw new Error("MCP Prompt 消息内容无效");
+    }
+    const serialized = JSON.stringify(msg.content);
+    bytes += serialized.length;
+    if (bytes > MAX_PROMPT_BYTES) throw new Error("MCP Prompt 内容超过 1 MB 安全上限");
+    messages.push({ role: msg.role, content: msg.content as McpPromptMessage["content"] });
+  }
+  return {
+    ...(typeof result.description === "string" ? { description: result.description } : {}),
+    messages
+  };
 }

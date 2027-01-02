@@ -33,6 +33,66 @@ use window_state::{
 const MAX_AUTO_RESTARTS: u32 = 5;
 const MAX_LOG_LINES: usize = 120;
 const HEALTHY_RESET_SECS: u64 = 15;
+const MAX_DEEP_LINK_LEN: usize = 16_384;
+const MAX_PENDING_DEEP_LINKS: usize = 16;
+
+#[derive(Default)]
+struct PendingDeepLinks(Mutex<VecDeque<String>>);
+
+fn is_supported_mcp_deep_link(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DEEP_LINK_LEN {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("ocira://")
+        || lower.starts_with("myagent://")
+        || lower.starts_with("cursor://")
+        || lower.starts_with("vscode:mcp/")
+        || lower.starts_with("vscode-insiders:mcp/")
+}
+
+impl PendingDeepLinks {
+    fn push(&self, raw: &str) -> Option<String> {
+        if !is_supported_mcp_deep_link(raw) {
+            return None;
+        }
+        let cleaned = raw.trim().to_string();
+        if let Ok(mut queue) = self.0.lock() {
+            while queue.len() >= MAX_PENDING_DEEP_LINKS {
+                queue.pop_front();
+            }
+            if !queue.iter().any(|existing| existing == &cleaned) {
+                queue.push_back(cleaned.clone());
+            }
+        }
+        Some(cleaned)
+    }
+
+    fn drain(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn dispatch_deep_link(app_handle: &AppHandle, raw: &str) {
+    let Some(url) = app_handle.state::<PendingDeepLinks>().push(raw) else {
+        return;
+    };
+    if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let _ = app_handle.emit("ocira://deep-link", json!({ "url": url }));
+}
+
+#[tauri::command]
+fn take_pending_deep_links(state: tauri::State<'_, PendingDeepLinks>) -> Vec<String> {
+    state.drain()
+}
 
 /// 本机引擎（Agent Daemon）状态。
 /// 引擎由桌面端自己拉起，走 stdio 传输：请求写 stdin、响应与事件读 stdout，
@@ -1202,12 +1262,14 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
+        .manage(PendingDeepLinks::default())
         .manage(WindowStateTracker::default())
         .manage(app_relaunch::LaunchContext::capture())
         .manage(app_relaunch::RelaunchGate::default())
         .invoke_handler(tauri::generate_handler![
             app_relaunch::relaunch_desktop_app,
             update_download::install_desktop_update,
+            take_pending_deep_links,
             daemon_rpc,
             platform::platform_login,
             daemon_state,
@@ -1235,6 +1297,13 @@ pub fn run() {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                 restore_window_state(&window, &app_handle);
                 let _ = window.show();
+            }
+
+            // 0.5 捕获冷启动命令行附带的 ocira:// / myagent:// 深链参数（Windows/Linux）
+            for arg in std::env::args().skip(1) {
+                if is_supported_mcp_deep_link(&arg) {
+                    app.state::<PendingDeepLinks>().push(&arg);
+                }
             }
 
             // 1. 拉起本机引擎，由守护进程核对本数据目录的单实例锁。
@@ -1329,6 +1398,12 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        RunEvent::Opened { urls } => {
+            for url in urls {
+                dispatch_deep_link(app_handle, url.as_str());
+            }
+        }
         _ => {}
     });
 }
@@ -1413,5 +1488,25 @@ mod tests {
 
         assert!(!options.enable_javascript);
         assert!(options.allow_downloads);
+    }
+
+    #[test]
+    fn deep_link_filter_only_accepts_mcp_schemes_and_deduplicates_queue() {
+        assert!(is_supported_mcp_deep_link("ocira://mcp/install?name=linear&url=https://mcp.linear.app/mcp"));
+        assert!(is_supported_mcp_deep_link("myagent://mcp/install?name=figma&url=https://mcp.figma.com/mcp"));
+        assert!(is_supported_mcp_deep_link("cursor://anysphere.cursor-deeplink/mcp/install?name=demo&config=e30="));
+        assert!(is_supported_mcp_deep_link("vscode:mcp/install?%7B%7D"));
+        assert!(!is_supported_mcp_deep_link("javascript:alert(1)"));
+        assert!(!is_supported_mcp_deep_link("file:///etc/passwd"));
+        assert!(!is_supported_mcp_deep_link("https://example.com"));
+
+        let queue = PendingDeepLinks::default();
+        assert!(queue.push("ocira://mcp/install?name=a&url=https://a.test/mcp").is_some());
+        assert!(queue.push("ocira://mcp/install?name=a&url=https://a.test/mcp").is_some());
+        assert!(queue.push("file:///etc/passwd").is_none());
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0], "ocira://mcp/install?name=a&url=https://a.test/mcp");
+        assert!(queue.drain().is_empty());
     }
 }

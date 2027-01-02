@@ -19,7 +19,11 @@ const MAX_WORKERS = 16;
 export class McpExecutionPool {
   private readonly workers = new Set<Worker>();
 
-  constructor(private readonly create: McpClientFactory, private readonly audit?: McpAuditSink) {}
+  constructor(
+    private readonly create: McpClientFactory,
+    private readonly audit?: McpAuditSink,
+    private readonly onToolsChanged?: (pluginId: string) => void
+  ) {}
 
   stop(pluginId: string) {
     for (const worker of this.workers) {
@@ -43,6 +47,7 @@ export class McpExecutionPool {
       this.audit?.({ pluginId, action: "process_exited", decision: "recorded", summary: "结束独立 MCP 执行连接" });
     };
     const client = this.create(config, close);
+    client.onToolsChanged = () => this.onToolsChanged?.(pluginId);
     const worker: Worker = { config, lifetime, close, client, ready: Promise.resolve([]) };
     this.workers.add(worker);
     lifetime.addEventListener("abort", close, { once: true });

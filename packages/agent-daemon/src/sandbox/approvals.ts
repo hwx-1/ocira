@@ -14,13 +14,15 @@ export interface ApprovalDecision {
   autoExternal?: true;
   /** Exact unconfined command was reviewed by a person. */
   humanReviewed?: true;
+  /** Explicit single-command host escalation approved by a local desktop human. */
+  escalatedApproved?: true;
   reviewedNewFile?: true;
   reviewedConfinedTerminal?: true;
   /** A hard policy denial is not a denial by the owner or a prompt to try an escape. */
   blockedByPolicy?: boolean;
   denialCode?: "POLICY_DENIED" | "READ_ONLY" | "PERMISSIONS_CHANGED" | "APPROVAL_EXPIRED" | "REVIEW_DENIED";
-  /** 插件工具授权范围；普通内置工具不使用。缺省按 once 处理。 */
-  scope?: "once" | "session" | "plugin-version";
+  /** 插件/MCP 工具授权范围；普通内置工具不使用。缺省按 once 处理。 */
+  scope?: "once" | "session" | "plugin-version" | "server-readonly" | "tool" | "permanent-readonly" | "permanent-tool";
   /** 用户编辑后的最终文件内容；缺省表示按提案原样执行 */
   content?: string;
   /** 拒绝时附带的审阅意见（行级批注汇总）：原样回灌给模型，让它据此重做而不是只收到一句「已拒绝」 */

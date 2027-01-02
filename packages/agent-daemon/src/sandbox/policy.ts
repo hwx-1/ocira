@@ -66,6 +66,8 @@ export function decideApproval(params: {
   /** Captured separately by the trusted terminal adapter for this launch. */
   shellConfined?: boolean;
   externalOutput?: boolean;
+  /** Explicit Codex-style per-command request to run outside OS sandbox on the host. */
+  escalated?: boolean;
 }): ApprovalOutcome {
   const settings = engineSettings.get();
   // When a single shell command voluntarily narrows OS execution via commandMode (e.g. readOnly: true),
@@ -82,6 +84,18 @@ export function decideApproval(params: {
     : { decision: "ask", reason };
   if (sandbox.mode === "read-only" && params.actionType === "fs.writeFile") {
     return { decision: "deny", reason: READ_ONLY_WRITE_DENIED };
+  }
+  if (params.escalated) {
+    if (params.actionType !== "pty.execCommand") {
+      return { decision: "deny", reason: "仅终端命令支持单次脱沙箱申请" };
+    }
+    if (sandbox.mode === "read-only" || authSettings.sandbox.mode === "read-only") {
+      return { decision: "deny", reason: "当前工作区为只读模式，禁止脱沙箱提权执行" };
+    }
+    if (params.localOrigin !== "shell") {
+      return { decision: "deny", reason: "仅本机可信工作区任务支持申请单次脱沙箱执行" };
+    }
+    return ask("申请单次脱沙箱在本机宿主环境执行（真机/系统工具链/原生应用），需要本机人工确认");
   }
   if (!params.requireHuman && params.localOrigin === "computer" && settings.computerUse.enabled &&
       COMPUTER_TOOL_NAMES.some(name => name === params.actionType) && fullAccessAutoApproval(settings)) {

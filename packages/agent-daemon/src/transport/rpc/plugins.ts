@@ -8,6 +8,12 @@ import { PluginCenterService } from "../../plugin-registry/service.js";
 import { buildPluginDiagnosticsExport } from "../../plugin-registry/diagnostics.js";
 import { syncLegacyPlugins } from "../../plugin-registry/legacy.js";
 import { pluginRuntime } from "../../plugin-runtime/manager.js";
+import {
+  getMcpAuthStatus,
+  mcpAuthKey,
+  readMcpConfigValues,
+  saveMcpStaticCredentials
+} from "../../mcp/oauth-store.js";
 import { recoverDeployments, removeDeployment } from "../../plugin-registry/deployment.js";
 import { searchNpmPlugins } from "../../plugin-registry/npm.js";
 import { PluginScanner } from "../../plugin-scanner/scanner.js";
@@ -192,6 +198,58 @@ export class PluginRpc {
         if (errors.length) throw new Error(errors[0].error);
       });
       reply({ restarted: true });
+    },
+    "pluginV2.config.get": ({ params, reply }) => {
+      const id = String(params.pluginId || "");
+      const record = this.pluginCenter.get(id);
+      const key = mcpAuthKey({ pluginId: id });
+      const status = getMcpAuthStatus(key);
+      const values = readMcpConfigValues(key);
+      reply({
+        pluginId: id,
+        configSchema: record.manifest.configSchema ?? [],
+        authProviders: record.manifest.authProviders ?? [],
+        values,
+        auth: status
+      });
+    },
+    "pluginV2.config.save": async ({ params, reply }) => {
+      const id = String(params.pluginId || "");
+      const record = this.pluginCenter.get(id);
+      const key = mcpAuthKey({ pluginId: id });
+      const mapNullable = (raw: unknown) =>
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? Object.fromEntries(
+              Object.entries(raw as Record<string, unknown>).map(([k, v]) => [
+                k,
+                v === null || v === undefined ? null : String(v)
+              ])
+            )
+          : undefined;
+      const config = mapNullable(params.values ?? params.config);
+      const env = mapNullable(params.env);
+      const headers = mapNullable(params.headers);
+      const status = saveMcpStaticCredentials(key, {
+        ...(params.bearerToken !== undefined
+          ? { bearerToken: params.bearerToken === null ? null : String(params.bearerToken) }
+          : {}),
+        ...(config ? { config } : {}),
+        ...(env ? { env } : {}),
+        ...(headers ? { headers } : {})
+      });
+      if (record.enabled) {
+        await pluginRuntime.exclusive(async () => {
+          await pluginRuntime.retire(id);
+          await pluginRuntime.reconcile(undefined, new Set([id]));
+        });
+      }
+      this.notify(id);
+      reply({
+        pluginId: id,
+        values: readMcpConfigValues(key),
+        auth: status,
+        plugin: pluginRuntime.decorate(this.pluginCenter.get(id))
+      });
     },
     "pluginV2.registry.search": async ({ params, reply }) => {
       const query = String(params.query ?? "");

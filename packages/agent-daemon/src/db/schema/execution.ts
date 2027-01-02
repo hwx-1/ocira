@@ -49,4 +49,14 @@ export const conversationApprovalTables = `
       CREATE TRIGGER IF NOT EXISTS drop_thread_grant AFTER DELETE ON group_threads BEGIN
         DELETE FROM conversation_approval_grants WHERE kind = 'groupThread' AND conversation_id = OLD.id;
       END;
+      CREATE TABLE IF NOT EXISTS mcp_tool_grants (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        scope_kind TEXT NOT NULL CHECK (scope_kind IN ('server-readonly', 'tool')),
+        server_key TEXT NOT NULL,
+        server_name TEXT NOT NULL,
+        tool_name TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        UNIQUE(owner, scope_kind, server_key, tool_name)
+      );
 `;

@@ -1730,7 +1730,7 @@ export function ApprovalCard({
   const decisions = React.useContext(DecisionContext);
   const isResolved = resolved || item.expired || !pending;
   // The panel and composer share one confirmation flow. Only the live queue can offer a grant.
-  if (!isResolved && decisions?.approvals.some(a => a.approvalId === approval.approvalId && a.taskId === approval.taskId && canGrantConversation(a))) {
+  if (!isResolved && decisions?.approvals.some(a => a.approvalId === approval.approvalId && a.taskId === approval.taskId && (canGrantConversation(a) || a.actionType === "mcp.tool"))) {
     return <div data-pending-review tabIndex={-1} className="oc-approval-inline">
       <DecisionCard approvalId={approval.approvalId} tasks={[{ id: approval.taskId, status: "waiting_approval" }]} />
     </div>;
@@ -1743,6 +1743,7 @@ export function ApprovalCard({
     </div>
   );
   const actionLabel =
+    approval.actionType === "mcp.tool" ? "MCP 工具请求" :
     approval.actionType === "terminal.complete" ? "复核 CLI 本轮结果" :
     approval.actionType === "terminal.input" ? "发送终端指令" :
     approval.actionType === "fs.writeFile"
@@ -1750,6 +1751,13 @@ export function ApprovalCard({
       : approval.actionType === "plan.review"
         ? "执行前计划审查"
         : "执行命令";
+  const isMcpToolCall =
+    approval.actionType === "mcp.tool" &&
+    Boolean(approval.payload.toolName && approval.payload.toolName !== "initialize");
+  const resolveMcpScope = (scope: "server-readonly" | "tool" | "permanent-readonly" | "permanent-tool") => {
+    if (decisions?.resolve) void decisions.resolve(approval.approvalId, true, undefined, scope);
+    else onResolve(approval.approvalId, true);
+  };
 
   return (
     <div data-pending-review={!isResolved || undefined} tabIndex={-1} className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "oc-approval"}`}>
@@ -1792,7 +1800,7 @@ export function ApprovalCard({
       )}
       {!isResolved && <ApprovalOnceNote />}
       {!isResolved && (
-        <div className="oc-approval-actions mt-2.5 flex gap-2">
+        <div className="oc-approval-actions mt-2.5 flex flex-wrap gap-2">
           <button
             type="button"
             className="flex items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
@@ -1802,6 +1810,28 @@ export function ApprovalCard({
             {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
             {approval.actionType === "terminal.complete" ? "确认并提交" : t("permission.approval.once")}
           </button>
+          {isMcpToolCall && approval.payload.readOnlyMcp && (
+            <button
+              type="button"
+              data-mcp-scope="server-readonly"
+              className="flex items-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12px] font-medium text-fg hover:bg-hover disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() => resolveMcpScope("server-readonly")}
+            >
+              本任务允许该服务只读
+            </button>
+          )}
+          {isMcpToolCall && (
+            <button
+              type="button"
+              data-mcp-scope="tool"
+              className="flex items-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12px] font-medium text-fg hover:bg-hover disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() => resolveMcpScope("tool")}
+            >
+              本任务允许该工具
+            </button>
+          )}
           <button
             type="button"
             className="flex items-center gap-1.5 rounded-full bg-red-bg px-3.5 py-1.5 text-[12.5px] font-medium text-red hover:opacity-85 disabled:opacity-50"

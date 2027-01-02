@@ -17,8 +17,18 @@ export interface McpServerConfig {
   hostProcess?: boolean;
   /** Internal only. Enables Ocira's 0o600 OAuth/Bearer credential vault for HTTP MCP connections. */
   useAuthStore?: boolean;
+  /** Optional explicit safe custom HTTP headers (merged with vault headers). */
+  headers?: Record<string, string>;
+  /** Optional Codex-compatible env var name holding a Bearer token. */
+  bearerTokenEnvVar?: string;
+  /** Optional active account ID from the multi-account vault. */
+  accountId?: string;
+  /** Host-only local workspace roots exposed via MCP `roots/list` (stdio only, never remote HTTP). */
+  roots?: McpRoot[];
   /** Host-only callback to launch the user's system browser during OAuth 2.1 authorization. */
   openBrowser?: (authUrl: string) => void | Promise<void>;
+  /** Host-only callback for RFC 8628 Device Authorization user-code display. */
+  onDeviceCode?: (info: { userCode: string; verificationUri: string; verificationUriComplete?: string; expiresIn: number }) => void;
   /** 用户在配置中显式声明的环境变量；不会继承 Daemon 的密钥。 */
   env?: Record<string, string>;
   enabled?: boolean;
@@ -30,6 +40,68 @@ export interface McpServerConfig {
   /** Registered plugins use a discovery-only client. Recheck the reviewed
    * deployment and launch grants before each private execution client. */
   verifyLaunch?: () => void;
+}
+
+export interface McpServerCapabilities {
+  tools?: { listChanged?: boolean };
+  resources?: { subscribe?: boolean; listChanged?: boolean };
+  prompts?: { listChanged?: boolean };
+}
+
+export interface McpRoot {
+  uri: string;
+  name?: string;
+}
+
+export interface McpResourceDefinition {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+}
+
+export interface McpResourceTemplateDefinition {
+  uriTemplate: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface McpResourceContent {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+}
+
+export interface McpResourceReadResult {
+  contents: McpResourceContent[];
+}
+
+export interface McpPromptArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+export interface McpPromptDefinition {
+  name: string;
+  title?: string;
+  description?: string;
+  arguments?: McpPromptArgument[];
+}
+
+export interface McpPromptMessage {
+  role: "user" | "assistant";
+  content: { type: string; text?: string; [key: string]: unknown };
+}
+
+export interface McpPromptGetResult {
+  description?: string;
+  messages: McpPromptMessage[];
 }
 
 export interface McpToolDefinition {
@@ -73,7 +145,7 @@ export type McpApprovalHandler = (request: ToolTrace & {
   readOnly: boolean;
   taskId?: string;
   riskLevel?: "medium" | "high";
-}) => Promise<boolean | { approved: boolean; scope?: "once" | "session" | "plugin-version"; reason?: string }>;
+}) => Promise<boolean | { approved: boolean; scope?: "once" | "session" | "plugin-version" | "server-readonly" | "tool" | "permanent-readonly" | "permanent-tool"; reason?: string }>;
 
 export interface McpAuditSink {
   (entry: { pluginId: string; action: "process_started" | "process_exited" | "tool_called"; decision: "allowed" | "denied" | "recorded"; summary: string }): void;
@@ -111,6 +183,13 @@ export interface McpClient {
   start(): Promise<void>;
   listTools(): Promise<{ tools: McpToolDefinition[] }>;
   callTool(name: string, args: unknown, timeoutMs: number, signal?: AbortSignal): Promise<McpToolResult>;
+  capabilities?(): McpServerCapabilities;
+  listResources?(): Promise<{ resources: McpResourceDefinition[] }>;
+  listResourceTemplates?(): Promise<{ resourceTemplates: McpResourceTemplateDefinition[] }>;
+  readResource?(uri: string, timeoutMs: number, signal?: AbortSignal): Promise<McpResourceReadResult>;
+  listPrompts?(): Promise<{ prompts: McpPromptDefinition[] }>;
+  getPrompt?(name: string, args: Record<string, string> | undefined, timeoutMs: number, signal?: AbortSignal): Promise<McpPromptGetResult>;
+  onToolsChanged?: () => void;
   stop(): void;
   isRunning(): boolean;
   pid(): number | undefined;

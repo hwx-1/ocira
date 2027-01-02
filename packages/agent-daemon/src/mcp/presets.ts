@@ -115,25 +115,25 @@ const PRESET_DETECTION_RULES: ReadonlyArray<{
   readonly directPattern?: RegExp;
 }> = [
   { presets: ["figma-remote", "figma-desktop"], brandPattern: /\bfigma\b/i, directPattern: /\bfigma\b/i },
-  { presets: ["canva"], brandPattern: /\bcanva\b|可画/i },
-  { presets: ["linear"], brandPattern: /\blinear\b/i },
-  { presets: ["atlassian"], brandPattern: /\b(?:atlassian|jira|confluence)\b/i },
-  { presets: ["sentry"], brandPattern: /\bsentry\b/i },
+  { presets: ["canva"], brandPattern: /\bcanva\b|可画/i, directPattern: /(?:用|打开|连接|设计)\s*(?:canva|可画)|\bcanva\s+mcp\b/i },
+  { presets: ["linear"], brandPattern: /\blinear\b/i, directPattern: /\blinear\s+(?:issue|ticket|project|mcp)\b|(?:用|查|连|打开)\s*linear/i },
+  { presets: ["atlassian"], brandPattern: /\b(?:atlassian|jira|confluence)\b/i, directPattern: /\b(?:jira|confluence)\s+(?:issue|ticket|page|doc|mcp)\b|(?:用|查|连)\s*(?:jira|confluence)/i },
+  { presets: ["sentry"], brandPattern: /\bsentry\b/i, directPattern: /\bsentry\s+(?:issue|error|event|mcp)\b|(?:用|查|连)\s*sentry/i },
   { presets: ["context7"], brandPattern: /\bcontext7\b/i, directPattern: /\bcontext7\b/i },
   { presets: ["deepwiki"], brandPattern: /\bdeepwiki\b/i, directPattern: /\bdeepwiki\b/i },
   { presets: ["microsoft-learn"], brandPattern: /microsoft\s*learn|微软官方文档/i },
   { presets: ["git"], brandPattern: /\bgit\s+mcp\b|mcp[- ]server[- ]git/i, directPattern: /\bgit\s+mcp\b|mcp[- ]server[- ]git/i },
-  { presets: ["notion"], brandPattern: /\bnotion\b/i },
+  { presets: ["notion"], brandPattern: /\bnotion\b/i, directPattern: /\bnotion\s+(?:page|doc|db|database|mcp)\b|(?:用|查|连|写|读)\s*notion/i },
   { presets: ["zapier"], brandPattern: /\bzapier\b/i },
-  { presets: ["supabase"], brandPattern: /\bsupabase\b/i },
-  { presets: ["cloudflare"], brandPattern: /\bcloudflare\b/i },
-  { presets: ["vercel"], brandPattern: /\bvercel\b/i },
+  { presets: ["supabase"], brandPattern: /\bsupabase\b/i, directPattern: /\bsupabase\s+mcp\b|(?:用|连)\s*supabase/i },
+  { presets: ["cloudflare"], brandPattern: /\bcloudflare\b/i, directPattern: /\bcloudflare\s+mcp\b|(?:用|连)\s*cloudflare/i },
+  { presets: ["vercel"], brandPattern: /\bvercel\b/i, directPattern: /\bvercel\s+mcp\b|(?:用|连)\s*vercel/i },
   { presets: ["neon"], brandPattern: /\bneon\b/i },
   { presets: ["playwright"], brandPattern: /\bplaywright\b/i, directPattern: /playwright\s*mcp|@playwright\/mcp/i },
   { presets: ["chrome-devtools"], brandPattern: /chrome[\s-]*devtools/i, directPattern: /chrome[\s-]*devtools[\s-]*mcp/i },
   { presets: ["exa"], brandPattern: /\bexa\b/i },
   { presets: ["fetch"], brandPattern: /\bfetch\s+mcp\b|mcp[- ]server[- ]fetch/i, directPattern: /\bfetch\s+mcp\b|mcp[- ]server[- ]fetch/i },
-  { presets: ["stripe"], brandPattern: /\bstripe\b/i },
+  { presets: ["stripe"], brandPattern: /\bstripe\b/i, directPattern: /\bstripe\s+mcp\b|(?:用|查|连)\s*stripe/i },
   { presets: ["paypal"], brandPattern: /\bpaypal\b/i },
   { presets: ["posthog"], brandPattern: /\bposthog\b/i },
   { presets: ["huggingface"], brandPattern: /hugging\s*face/i },
@@ -185,4 +185,42 @@ export function detectRequestedMcpPresets(
 
 export function mentionsAnyMcpIntent(request: string): boolean {
   return MCP_CONTEXT_RE.test(request) || /\b(?:figma|context7|deepwiki)\b/i.test(request);
+}
+
+const SETUP_CONNECTOR_RULES: ReadonlyArray<{
+  readonly presetId: string;
+  readonly pattern: RegExp;
+}> = [
+  { presetId: "github", pattern: /\bgithub\b/i },
+  { presetId: "feishu", pattern: /\bfeishu\b|\blark\b|飞书/i },
+  { presetId: "amap", pattern: /\bamap\b|高德/i },
+  { presetId: "slack", pattern: /\bslack\b/i },
+  { presetId: "filesystem", pattern: /\bfilesystem\b|文件系统\s*mcp/i },
+  { presetId: "postgres", pattern: /\bpostgres(?:ql)?\b/i },
+  { presetId: "tavily", pattern: /\btavily\b/i },
+  { presetId: "brave-search", pattern: /\bbrave\s+search\b/i },
+  { presetId: "firecrawl", pattern: /\bfirecrawl\b/i }
+];
+
+/**
+ * Detect an unconfigured credentialed/config-required mainstream MCP explicitly requested
+ * with MCP intent (e.g. "用 GitHub MCP" / "连接飞书 MCP"), so chat can surface a 1-click
+ * connector jump card directly to that preset's zero-param setup dialog.
+ */
+export function detectRequestedSetupMcpPreset(
+  request: string,
+  servers: readonly Pick<BotMcpServerConfig, "name" | "url" | "args">[],
+  sharedTools: readonly Pick<McpToolDescriptor, "serverName" | "name">[]
+): MainstreamMcpEntry | undefined {
+  if (!MCP_CONTEXT_RE.test(request)) return undefined;
+  for (const rule of SETUP_CONNECTOR_RULES) {
+    if (!rule.pattern.test(request)) continue;
+    const entry = MAINSTREAM_MCP_CATALOG.find((item) => item.id === rule.presetId);
+    if (!entry) continue;
+    const configured =
+      servers.some((s) => matchMainstreamMcpServer(s)?.id === entry.id || rule.pattern.test(s.name)) ||
+      sharedTools.some((t) => rule.pattern.test(t.serverName) || rule.pattern.test(t.name));
+    if (!configured) return entry;
+  }
+  return undefined;
 }

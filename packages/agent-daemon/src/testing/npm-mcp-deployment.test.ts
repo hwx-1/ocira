@@ -110,6 +110,17 @@ it("npm MCP 解析依赖、安装不执行脚本、授权后隔离运行、撤�
     await expect(daemon.rpc("pluginV2.uninstall", { ...identity, fingerprint: "stale", deleteFiles: true })).rejects.toThrow(/已更新/);
     await daemon.rpc("pluginV2.uninstall", { ...identity, deleteFiles: true });
     expect(fs.existsSync(result.directory)).toBe(false);
+
+    // Single-step autoEnable install: installs, approves declared launch permissions, enables, and starts running in one RPC.
+    const autoResult = await daemon.rpc<{ scanned: PluginRecordView[]; directory: string }>(
+      "pluginV2.install",
+      { ...input, autoEnable: true }
+    );
+    const [autoRecord] = autoResult.scanned;
+    expect(autoRecord.enabled).toBe(true);
+    expect(autoRecord.runtimeState).toMatchObject({ status: "running", toolCount: 2 });
+    await daemon.rpc("pluginV2.uninstall", { pluginId: autoRecord.id, fingerprint: autoRecord.fingerprint, deleteFiles: true });
+    expect(fs.existsSync(autoResult.directory)).toBe(false);
   } finally {
     server.close();
     server.closeAllConnections();

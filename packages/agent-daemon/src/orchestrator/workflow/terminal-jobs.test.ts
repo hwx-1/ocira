@@ -10,7 +10,18 @@ const job = { taskId: "mine", id: "job-private", status: "completed", command, e
 const check = (entries: ReturnType<typeof launch>[]) => assessVerification("[VERIFY_PASSED]", "构建 iOS", entries);
 
 it("recognizes real launch forms without accepting piped, masked or unrelated commands", () => {
-  for (const cmd of [command, "zsh -lic 'pnpm test'", "/bin/bash -lc 'npm run build'", "cd app && pnpm --filter core test"]) {
+  for (const cmd of [
+    command,
+    "zsh -lic 'pnpm test'",
+    "/bin/bash -lc 'npm run build'",
+    "cd app && pnpm --filter core test",
+    "pnpm tauri build",
+    "cargo tauri build",
+    "xcrun xcodebuild -scheme Ocira test",
+    "./gradlew assembleDebug",
+    "./gradlew connectedAndroidTest",
+    "./hvigorw assembleHap"
+  ]) {
     expect(isValidationCommand(cmd), cmd).toBe(true);
   }
   for (const cmd of [command + " || true", command + "; true", command + " | tee file", "echo 'pnpm test'",

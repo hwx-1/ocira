@@ -91,3 +91,63 @@ it("does not expose another task's job or signal a PID recovered from a previous
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it.skipIf(process.platform !== "darwin")("surfaces sandboxDenied diagnostics for failed Seatbelt background jobs and supports escalated background relaunch", async () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ocira-bg-sandbox-"));
+  const project = path.join(root, "project");
+  const outside = path.join(root, "host-bg.txt");
+  fs.mkdirSync(project);
+  const taskId = randomUUID();
+  daemonDb.createTask({ id: taskId, prompt: "test bg escalation", workspacePath: project, status: "running" });
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "workspace-write", networkMode: "off", excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+    approval: { policy: "workspace-auto" }
+  }));
+  const jobs = new BackgroundJobManager(() => undefined);
+  try {
+    const runner = new PtySandboxRunner(() => undefined, async (req) => ({
+      approved: true,
+      humanReviewed: true,
+      ...(req.escalated && { escalatedApproved: true as const })
+    }));
+    const tool = runner.createExecTool(project, taskId, jobs);
+
+    // 1. Sandboxed background job fails under Seatbelt -> status() & output() expose sandboxDenied
+    const confined = await tool.execute!({
+      command: `printf host-bg > '${outside}'`,
+      reason: "bg sandbox probe",
+      background: true
+    }, context) as { jobId: string; status: string };
+    expect(confined).toMatchObject({ status: "running", jobId: expect.any(String) });
+    await vi.waitFor(() => expect(daemonDb.getJob(confined.jobId)?.status).toBe("failed"), { timeout: 5_000 });
+    expect(jobs.status(taskId, confined.jobId)).toMatchObject({
+      status: "failed",
+      sandboxDenied: true,
+      sandboxBackend: "seatbelt",
+      logTail: expect.stringContaining("[SandboxDenied:")
+    });
+    expect(jobs.output(confined.jobId, 0, 8000, taskId)).toMatchObject({
+      status: "failed",
+      sandboxDenied: true,
+      sandboxBackend: "seatbelt"
+    });
+    expect(fs.existsSync(outside)).toBe(false);
+
+    // 2. Escalated background job succeeds on host without changing workspace-write settings
+    const escalated = await tool.execute!({
+      command: `printf host-bg > '${outside}'`,
+      reason: "bg escalated probe",
+      escalated: true,
+      justification: "原生后台服务需要本机宿主环境",
+      background: true
+    }, context) as { jobId: string; status: string; escalated?: boolean };
+    expect(escalated).toMatchObject({ status: "running", escalated: true, jobId: expect.any(String) });
+    await vi.waitFor(() => expect(daemonDb.getJob(escalated.jobId)?.status).toBe("completed"), { timeout: 5_000 });
+    expect(jobs.status(taskId, escalated.jobId)).toMatchObject({ status: "completed", exitCode: 0 });
+    expect((jobs.status(taskId, escalated.jobId) as { sandboxDenied?: boolean }).sandboxDenied).toBeUndefined();
+    expect(fs.readFileSync(outside, "utf8")).toBe("host-bg");
+  } finally {
+    settings.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);

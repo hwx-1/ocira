@@ -33,9 +33,14 @@ export function singleInvocation(terminal: CoreTool, command: string, onShellRet
   if (!execute) return terminal;
   let dispatched = false;
   let retry: string | undefined;
+  let escalatedRetry = false;
   return { ...terminal, async execute(args, options) {
     if (dispatched) return { status: "rejected", code: "ALREADY_DISPATCHED",
       output: "已发起过该操作，忽略重复请求。请依据原始调用的回执判断结果。" };
+    if (escalatedRetry && args.escalated !== true) {
+      return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
+        output: "该命令已在沙箱内被拦截。如需在宿主/真机环境重试一次，请原样调用并传入 escalated=true 和具体的 justification；否则请直接汇报沙箱限制。" };
+    }
     if (retry && args.command !== retry) {
       return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
         output: "首次调用没有启动目标程序。仅可在初始化后的同一 shell 中重试原命令一次。", retryCommand: retry };
@@ -45,17 +50,29 @@ export function singleInvocation(terminal: CoreTool, command: string, onShellRet
         output: "当前步骤只执行用户指定的一条命令。此次未执行，请原样调用，不要拼接其他操作，工具会自动返回输出和退出码。" };
     }
     dispatched = true;
-    if (retry) onShellRetry?.();
+    const isEscalatedRetry = escalatedRetry;
+    if (retry && !isEscalatedRetry) onShellRetry?.();
     const result = await execute(args, options);
     // Hand a single retry back through the normal tool/approval boundary. Do
     // not run a second shell implicitly or let a failing subcommand replay work.
-    const fallback = !retry && args.command === command && !args.background && interactiveRetry(command, result);
+    const fallback = !retry && !isEscalatedRetry && args.command === command && !args.background && interactiveRetry(command, result);
     if (fallback) {
       retry = fallback;
       dispatched = false;
       if (!args.readOnly) onRetryAvailable?.({ command: retry, timeoutSec: args.timeoutSec });
       return { ...result, shellRetry: true, retryCommand: retry,
         hint: "目标程序尚未启动。下一次直接用 pty_execCommand 执行 retryCommand，一次性加载本机交互 shell 后运行同一命令。无需探测文件、另查 PATH 或询问用户。仍需正常审批。" };
+    }
+    if (!isEscalatedRetry && args.escalated !== true && !args.readOnly &&
+        result?.sandboxDenied === true && result.denialCategory !== "syscall" && result.denialCategory !== "filesystem-read") {
+      escalatedRetry = true;
+      dispatched = false;
+      return {
+        ...result,
+        escalationRetry: true,
+        hint: (typeof result.sandboxHint === "string" && result.sandboxHint ? result.sandboxHint + " " : "") +
+          "如确需在本机/真机环境执行该命令，下一次请用同一命令并传入 escalated=true 与具体的 justification 申请单次本机人工审批。"
+      };
     }
     return result;
   } };
@@ -294,23 +311,33 @@ export function prepareNodeTools(host: WorkflowHost, run: PreparedWorkflow, node
       // during recovery. Only reuse this attempt's non-rewriting checks,
       // through the original terminal (including policy and approval).
       delete allNodeTools.job_kill;
-      const available = rechecks.filter(({ command }) => analyzeValidationCommand(command)?.rewrites === false);
+      const available: Array<{ command: string; readOnly?: true; escalatedOnly?: boolean }> =
+        rechecks.filter(({ command }) => analyzeValidationCommand(command)?.rewrites === false).map(check => ({ ...check }));
       const execute = terminal?.execute;
       if (!execute || !available.length) delete allNodeTools.pty_execCommand;
       else allNodeTools.pty_execCommand = { ...terminal, async execute(args, options) {
-        const index = available.findIndex(check => args.command === check.command && (!check.readOnly || args.readOnly === true));
+        const index = available.findIndex(check =>
+          args.command === check.command &&
+          (!check.readOnly || args.readOnly === true) &&
+          (!check.escalatedOnly || args.escalated === true));
         if (index < 0) return { status: "rejected", code: "COMMAND_SCOPE", exitCode: -1,
           output: "仅允许原样复核运行本轮尚未重试的检查命令，保留只读限制。未执行。" };
-        available.splice(index, 1);
-        return execute(args, options);
+        const [selected] = available.splice(index, 1);
+        const result = await execute(args, options);
+        if (!selected.escalatedOnly && !selected.readOnly && args.escalated !== true &&
+            result?.sandboxDenied === true && result.denialCategory !== "syscall" && result.denialCategory !== "filesystem-read") {
+          available.push({ ...selected, escalatedOnly: true });
+          return { ...result, escalationRetry: true };
+        }
+        return result;
       } };
     }
     if (terminal && node.requestedCommand) {
-      const single = singleInvocation(terminal, node.requestedCommand,
+      const baseTerminal = node.verificationKind === "code"
+        ? jobs.singleCheck(terminal, () => { (node.recoveryActions ??= []).push("background"); }) : terminal;
+      allNodeTools.pty_execCommand = singleInvocation(baseTerminal, node.requestedCommand,
         () => { pendingShellRetry = undefined; (node.recoveryActions ??= []).push("environment"); },
         retry => { pendingShellRetry = retry; });
-      allNodeTools.pty_execCommand = node.verificationKind === "code"
-        ? jobs.singleCheck(single, () => { (node.recoveryActions ??= []).push("background"); }) : single;
     }
     const launch = node.environmentSetup?.command && nativeLaunchCommand(node.environmentSetup.command);
     if (terminal && !node.requestedCommand && launch) {

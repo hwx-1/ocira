@@ -614,6 +614,14 @@ export interface BotMcpServerConfig {
   command?: string | null;
   args?: string[];
   url?: string | null;
+  /** Safe header names whose values are stored in the 0o600 vault. */
+  headerKeys?: string[];
+  /** Codex-compatible env var name holding a Bearer token (never stores raw secret). */
+  bearerTokenEnvVar?: string | null;
+  /** Active account ID from the local multi-account vault. */
+  activeAccountId?: string | null;
+  /** Provenance label (e.g. preset, manual, imported-codex, imported-cursor, registry). */
+  sourceKind?: string;
   enabled: boolean;
   description?: string;
   createdAt: number;
@@ -628,8 +636,29 @@ export interface SaveBotMcpServerInput {
   command?: string | null;
   args?: string[];
   url?: string | null;
+  headerKeys?: string[];
+  bearerTokenEnvVar?: string | null;
+  activeAccountId?: string | null;
+  sourceKind?: string;
   enabled?: boolean;
   description?: string;
+}
+
+/** Per-Bot binding onto a global user MCP connector (toggle enable/disable + pick vault account). */
+export interface BotMcpConnectorBinding {
+  serverId: string;
+  enabled: boolean;
+  accountId?: string;
+  updatedAt?: number;
+}
+
+export interface McpPersistentGrantView {
+  id: string;
+  scopeKind: "server-readonly" | "tool";
+  serverKey: string;
+  serverName: string;
+  toolName?: string;
+  createdAt: number;
 }
 
 /** 单 Bot 多会话列表条目（Home Chat + 专题 Chat，对标 Orca `bot chats`） */

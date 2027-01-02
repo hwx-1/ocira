@@ -1,4 +1,6 @@
-import { figmaConnectionKind, MAINSTREAM_MCP_BY_ID } from "@myagent/protocol-sdk";
+import { figmaConnectionKind, MAINSTREAM_MCP_BY_ID, parseSmartMcpInput } from "@myagent/protocol-sdk";
+import os from "node:os";
+import { daemonConfig } from "../../config.js";
 import {
   appendBotMemory, deleteBotMemoryTopic, deleteBotSkill, listBotMemoryTopics, listBotSkills,
   readBotFile, readBotMemoryTopic, saveBotFile, saveBotMemoryTopic, saveBotSkill
@@ -6,18 +8,32 @@ import {
 import {
   deleteBotMcpServer,
   deleteUserMcpServer,
+  listBotMcpBindings,
   listBotMcpServers,
   listRunnableUserMcpServers,
   listUserMcpServers,
+  saveBotMcpBinding,
   saveBotMcpServer,
   saveUserMcpServer
 } from "../../system/bot-mcp.js";
 import {
   clearMcpAuth,
   getMcpAuthStatus,
+  listMcpAccounts,
   mcpAuthKey,
-  saveMcpStaticCredentials
+  readMcpConfigValues,
+  removeMcpAccount,
+  saveMcpAccount,
+  saveMcpStaticCredentials,
+  selectMcpAccount
 } from "../../mcp/oauth-store.js";
+import { probeMcpEndpoint } from "../../mcp/oauth.js";
+import { sharedMcpPool } from "../../mcp/connection-pool.js";
+import {
+  discoverExternalEditorMcpServers,
+  importExternalEditorMcpServer,
+  searchOfficialMcpRegistry
+} from "../../mcp/registry-client.js";
 import { clearUserMcpStatus, listUserMcpStatuses } from "../../mcp/user-mcp-status.js";
 import { modelPool } from "../../model-pool/gateway.js";
 import { mcpBlocker, mcpAccess, mcpSources } from "../mcp-access.js";
@@ -53,13 +69,22 @@ export class BotResourcesRpc {
         : !modelPool.supportsChatTools(selection) ? "model" : undefined);
       const botServers = listBotMcpServers(bot);
       const botNames = new Set(botServers.map(item => item.name.toLowerCase()));
+      const bindings = new Map(listBotMcpBindings(bot).map(item => [item.serverId, item]));
       const sharedPluginNames = clientOwner() ? mcpSources(bot.id, bot.project_path ?? undefined, () => true).shared.tools()
         .filter(tool => (!access.allowed || access.allowed.includes(tool.qualifiedId)) &&
           (!access.readOnly || tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint))
         .map(tool => tool.serverName) : [];
+      const userServers = listUserMcpServers();
+      const globalConnectors = userServers
+        .filter(item => !botNames.has(item.name.toLowerCase()))
+        .map(srv => {
+          const key = srv.transport === "http" && srv.url ? mcpAuthKey({ url: srv.url }) : mcpAuthKey({ serverId: srv.id });
+          const binding = bindings.get(srv.id) ?? { serverId: srv.id, enabled: true };
+          return { server: srv, auth: getMcpAuthStatus(key), binding };
+        });
       const sharedUserNames = clientOwner() && access.allowed?.length !== 0
         ? listRunnableUserMcpServers()
-          .filter(item => !botNames.has(item.name.toLowerCase()))
+          .filter(item => !botNames.has(item.name.toLowerCase()) && bindings.get(item.id)?.enabled !== false)
           .map(item => item.name)
         : [];
       const auth = Object.fromEntries(
@@ -68,8 +93,23 @@ export class BotResourcesRpc {
           return [srv.id, getMcpAuthStatus(key)];
         })
       );
-      reply({ botId: bot.id, servers: botServers, auth, blocker,
+      reply({ botId: bot.id, servers: botServers, auth, blocker, globalConnectors,
         readOnly: access.readOnly, shared: [...new Set([...sharedPluginNames, ...sharedUserNames])] });
+    },
+    "bot.mcp.bind": ({ params, reply }) => {
+      const bot = this.services.bots.requireBot(String(params.botId || ""));
+      const serverId = String(params.serverId ?? "").trim();
+      const exists = listUserMcpServers().some(item => item.id === serverId);
+      if (!exists) throw new Error("未找到对应的全局 MCP 服务");
+      const binding = saveBotMcpBinding(bot, {
+        serverId,
+        ...(params.enabled !== undefined ? { enabled: params.enabled === true } : {}),
+        ...(params.accountId !== undefined
+          ? { accountId: params.accountId === null ? null : String(params.accountId) }
+          : {})
+      });
+      this.services.events.emit({ type: "bot.updated", botId: bot.id });
+      reply({ botId: bot.id, binding });
     },
     "bot.mcp.save": ({ params, reply }) => {
       const bot = this.services.bots.requireBot(String(params.botId || ""));
@@ -82,7 +122,11 @@ export class BotResourcesRpc {
         args: Array.isArray(params.args) ? params.args.map((a) => String(a)) : undefined,
         url: typeof params.url === "string" ? params.url : null,
         enabled: params.enabled !== false,
-        description: typeof params.description === "string" ? params.description : undefined
+        description: typeof params.description === "string" ? params.description : undefined,
+        headerKeys: Array.isArray(params.headerKeys) ? params.headerKeys.map(String) : undefined,
+        bearerTokenEnvVar: typeof params.bearerTokenEnvVar === "string" ? params.bearerTokenEnvVar : undefined,
+        activeAccountId: typeof params.activeAccountId === "string" ? params.activeAccountId : undefined,
+        sourceKind: typeof params.sourceKind === "string" ? (params.sourceKind as "catalog" | "import" | "external" | "manual") : undefined
       });
       this.services.events.emit({ type: "bot.updated", botId: bot.id });
       reply(server);
@@ -117,7 +161,11 @@ export class BotResourcesRpc {
         args: Array.isArray(params.args) ? params.args.map((a) => String(a)) : undefined,
         url: typeof params.url === "string" ? params.url : null,
         enabled: params.enabled !== false,
-        description: typeof params.description === "string" ? params.description : undefined
+        description: typeof params.description === "string" ? params.description : undefined,
+        headerKeys: Array.isArray(params.headerKeys) ? params.headerKeys.map(String) : undefined,
+        bearerTokenEnvVar: typeof params.bearerTokenEnvVar === "string" ? params.bearerTokenEnvVar : undefined,
+        activeAccountId: typeof params.activeAccountId === "string" ? params.activeAccountId : undefined,
+        sourceKind: typeof params.sourceKind === "string" ? (params.sourceKind as "catalog" | "import" | "external" | "manual") : undefined
       });
       // A result from before this save no longer describes the edited configuration.
       clearUserMcpStatus(server.id);
@@ -134,19 +182,192 @@ export class BotResourcesRpc {
       }
       reply({ deleted });
     },
+    "mcp.probe": async ({ params, reply }) => {
+      const url = String(params.url ?? "").trim();
+      if (!url) throw new Error("请填写有效的 MCP URL");
+      const probe = await probeMcpEndpoint(url, AbortSignal.timeout(8_000));
+      reply(probe);
+    },
+    "mcp.import.parse": async ({ params, reply }) => {
+      const input = String(params.input ?? "");
+      if (!input.trim()) throw new Error("请输入 MCP URL、JSON、Codex TOML 或启动命令");
+      if (input.length > 131_072) throw new Error("粘贴的配置内容过长");
+      const parsed = parseSmartMcpInput(input);
+      if (!parsed || !parsed.servers.length) {
+        reply({ recognized: false, format: null, servers: [], warnings: ["未能识别为有效的 MCP 配置，请粘贴 URL、JSON、Codex TOML、npx/uvx/claude/codex 命令或 Deep Link"] });
+        return;
+      }
+      const shouldProbe = params.probe !== false && parsed.servers.length === 1 && parsed.servers[0].transport === "http" && Boolean(parsed.servers[0].url);
+      const probe = shouldProbe ? await probeMcpEndpoint(parsed.servers[0].url!, AbortSignal.timeout(8_000)) : undefined;
+      // NEVER echo raw inline secret values back over RPC!
+      const safeServers = parsed.servers.map((srv) => {
+        const inlineSecretCount =
+          (srv.inlineSecrets?.bearerToken ? 1 : 0) +
+          Object.keys(srv.inlineSecrets?.headers ?? {}).length +
+          Object.keys(srv.inlineSecrets?.env ?? {}).length;
+        return {
+          name: srv.name,
+          transport: srv.transport,
+          ...(srv.url ? { url: srv.url } : {}),
+          ...(srv.command ? { command: srv.command, args: srv.args ?? [] } : {}),
+          ...(srv.cwd ? { cwd: srv.cwd } : {}),
+          ...(srv.description ? { description: srv.description } : {}),
+          ...(srv.bearerTokenEnvVar ? { bearerTokenEnvVar: srv.bearerTokenEnvVar } : {}),
+          envKeys: srv.envKeys,
+          headerKeys: srv.headerKeys,
+          ...(srv.matchedPresetId ? { matchedPresetId: srv.matchedPresetId } : {}),
+          hasInlineSecrets: inlineSecretCount > 0,
+          inlineSecretCount
+        };
+      });
+      reply({ recognized: true, format: parsed.format, servers: safeServers, warnings: parsed.warnings, ...(probe ? { probe } : {}) });
+    },
+    "mcp.import.commit": ({ params, reply }) => {
+      const input = String(params.input ?? "");
+      if (!input.trim()) throw new Error("缺少待导入的 MCP 配置内容");
+      if (input.length > 131_072) throw new Error("配置内容过长");
+      const parsed = parseSmartMcpInput(input);
+      if (!parsed || !parsed.servers.length) throw new Error("无法解析为有效的 MCP 服务配置");
+      const hasStdio = parsed.servers.some((s) => s.transport === "stdio");
+      if (hasStdio && params.confirmed !== true) {
+        throw new Error("导入本机命令型 MCP 前需要确认允许启动命令");
+      }
+      const botId = typeof params.botId === "string" && params.botId.trim() ? params.botId.trim() : undefined;
+      const bot = botId ? this.services.bots.requireBot(botId) : undefined;
+      const saved: ReturnType<typeof saveUserMcpServer>[] = [];
+      const auth: Record<string, ReturnType<typeof getMcpAuthStatus>> = {};
+      let importedSecrets = 0;
+
+      for (const entry of parsed.servers) {
+        const basePayload = {
+          name: entry.name,
+          transport: entry.transport,
+          command: entry.transport === "stdio" ? (entry.command ?? null) : null,
+          args: entry.transport === "stdio" ? (entry.args ?? []) : [],
+          url: entry.transport === "http" ? (entry.url ?? null) : null,
+          enabled: true,
+          description: entry.description ?? "",
+          ...(entry.headerKeys.length ? { headerKeys: entry.headerKeys } : {}),
+          ...(entry.bearerTokenEnvVar ? { bearerTokenEnvVar: entry.bearerTokenEnvVar } : {}),
+          sourceKind: "import" as const
+        };
+        const record = bot
+          ? saveBotMcpServer(bot, { ...basePayload, botId: bot.id })
+          : saveUserMcpServer(basePayload);
+        if (!bot) clearUserMcpStatus(record.id);
+        const key = record.transport === "http" && record.url
+          ? mcpAuthKey({ url: record.url })
+          : mcpAuthKey({ serverId: record.id });
+        if (entry.inlineSecrets) {
+          const count =
+            (entry.inlineSecrets.bearerToken ? 1 : 0) +
+            Object.keys(entry.inlineSecrets.headers ?? {}).length +
+            Object.keys(entry.inlineSecrets.env ?? {}).length;
+          if (count > 0) {
+            importedSecrets += count;
+            saveMcpStaticCredentials(key, {
+              ...(entry.inlineSecrets.bearerToken ? { bearerToken: entry.inlineSecrets.bearerToken } : {}),
+              ...(entry.inlineSecrets.headers ? { headers: entry.inlineSecrets.headers } : {}),
+              ...(entry.inlineSecrets.env ? { env: entry.inlineSecrets.env } : {})
+            });
+            sharedMcpPool.invalidateUrl(key);
+          }
+        }
+        saved.push(record);
+        auth[record.id] = getMcpAuthStatus(key);
+      }
+
+      if (bot) this.services.events.emit({ type: "bot.updated", botId: bot.id });
+      else this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply({ format: parsed.format, servers: saved, auth, importedSecrets, warnings: parsed.warnings });
+    },
+    "mcp.external.discover": async ({ params, reply }) => {
+      const botId = typeof params.botId === "string" && params.botId.trim() ? params.botId.trim() : undefined;
+      const bot = botId ? this.services.bots.requireBot(botId) : undefined;
+      const configured = bot ? [...listBotMcpServers(bot), ...listUserMcpServers()] : listUserMcpServers();
+      const projectPaths = Array.isArray(params.projectPaths)
+        ? params.projectPaths.map(String)
+        : daemonDb.listProjects().map((p) => p.path);
+      const items = await discoverExternalEditorMcpServers({
+        home: os.homedir(),
+        myagentHome: daemonConfig.homeDir,
+        projectPaths,
+        configuredServers: configured
+      });
+      reply({ items });
+    },
+    "mcp.external.import": ({ params, reply }) => {
+      const rawItems = Array.isArray(params.items)
+        ? params.items
+        : params.configPath && params.serverName
+          ? [{ configPath: params.configPath, serverName: params.serverName, projectSelection: params.projectSelection }]
+          : [];
+      if (!rawItems.length) throw new Error("请选择至少一个要导入的外部 MCP 服务");
+      const botId = typeof params.botId === "string" && params.botId.trim() ? params.botId.trim() : undefined;
+      const bot = botId ? this.services.bots.requireBot(botId) : undefined;
+      const imported: Array<{ server: ReturnType<typeof saveUserMcpServer>; auth: ReturnType<typeof getMcpAuthStatus>; migratedSecrets: number }> = [];
+      const errors: Array<{ serverName: string; error: string }> = [];
+
+      for (const item of rawItems as Array<Record<string, unknown>>) {
+        const serverName = String(item.serverName ?? item.name ?? "").trim();
+        const configPath = String(item.configPath ?? "").trim();
+        const projectSelection = typeof item.projectSelection === "string" ? item.projectSelection : undefined;
+        if (!serverName || !configPath) continue;
+        try {
+          const res = importExternalEditorMcpServer({ configPath, serverName, projectSelection, bot });
+          if (!bot) clearUserMcpStatus(res.server.id);
+          imported.push(res);
+        } catch (err) {
+          errors.push({ serverName, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      if (imported.length) {
+        if (bot) this.services.events.emit({ type: "bot.updated", botId: bot.id });
+        else this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      }
+      reply({ imported, errors });
+    },
+    "mcp.registry.search": async ({ params, reply }) => {
+      const query = String(params.query ?? "");
+      const limit = typeof params.limit === "number" ? params.limit : undefined;
+      const result = await searchOfficialMcpRegistry(query, { limit });
+      reply(result);
+    },
+    "mcp.grants.list": ({ clientOwner, reply }) => {
+      const owner = clientOwner();
+      if (!owner) throw new Error("仅支持本机桌面端");
+      reply({ grants: daemonDb.listMcpRules(owner) });
+    },
+    "mcp.grants.revoke": ({ params, clientOwner, reply }) => {
+      const owner = clientOwner();
+      if (!owner) throw new Error("仅支持本机桌面端");
+      if (params.clearAll === true) {
+        const cleared = daemonDb.clearMcpRules(owner);
+        this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+        reply({ revoked: cleared > 0, cleared, grants: [] });
+        return;
+      }
+      const id = String(params.id ?? "").trim();
+      if (!id) throw new Error("缺少授权规则 ID");
+      const revoked = daemonDb.revokeMcpRule(id, owner);
+      if (revoked) this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply({ revoked, grants: daemonDb.listMcpRules(owner) });
+    },
     "mcp.auth.status": ({ params, reply }) => {
       const key = mcpAuthKey({
         key: typeof params.key === "string" ? params.key : undefined,
         url: typeof params.url === "string" ? params.url : undefined,
-        serverId: typeof params.serverId === "string" ? params.serverId : undefined
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
       });
-      reply({ key, status: getMcpAuthStatus(key) });
+      reply({ key, status: getMcpAuthStatus(key), configValues: readMcpConfigValues(key) });
     },
     "mcp.auth.save": ({ params, reply }) => {
       const key = mcpAuthKey({
         key: typeof params.key === "string" ? params.key : undefined,
         url: typeof params.url === "string" ? params.url : undefined,
-        serverId: typeof params.serverId === "string" ? params.serverId : undefined
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
       });
       if (params.replaceHttpAuth === true) {
         const prior = listUserMcpServers().find(row => row.id === params.figmaServerId);
@@ -158,15 +379,18 @@ export class BotResourcesRpc {
           throw new Error("连接配置已变化，请重新打开 Figma 设置");
         }
       }
-      const rawEnv =
-        params.env && typeof params.env === "object" && !Array.isArray(params.env)
+      const mapNullableStrings = (raw: unknown) =>
+        raw && typeof raw === "object" && !Array.isArray(raw)
           ? Object.fromEntries(
-              Object.entries(params.env as Record<string, unknown>).map(([k, v]) => [
+              Object.entries(raw as Record<string, unknown>).map(([k, v]) => [
                 k,
                 v === null || v === undefined ? null : String(v)
               ])
             )
           : undefined;
+      const rawEnv = mapNullableStrings(params.env);
+      const rawHeaders = mapNullableStrings(params.headers);
+      const rawConfig = mapNullableStrings(params.config);
       const status = saveMcpStaticCredentials(key, {
         replaceHttpAuth: params.replaceHttpAuth === true,
         ...(params.bearerToken !== undefined
@@ -178,8 +402,11 @@ export class BotResourcesRpc {
         ...(params.clientSecret !== undefined
           ? { clientSecret: params.clientSecret === null ? null : String(params.clientSecret) }
           : {}),
-        ...(rawEnv ? { env: rawEnv } : {})
+        ...(rawEnv ? { env: rawEnv } : {}),
+        ...(rawHeaders ? { headers: rawHeaders } : {}),
+        ...(rawConfig ? { config: rawConfig } : {})
       });
+      sharedMcpPool.invalidateUrl(key);
       if (params.replaceHttpAuth === true) {
         for (const row of listUserMcpServers()) {
           if (figmaConnectionKind(row) === "figma-remote") clearUserMcpStatus(row.id);
@@ -188,16 +415,74 @@ export class BotResourcesRpc {
       this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
       reply({ key, status });
     },
+    "mcp.auth.accounts": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
+      });
+      const status = getMcpAuthStatus(key);
+      reply({ key, accounts: listMcpAccounts(key), activeAccountId: status.activeAccountId });
+    },
+    "mcp.auth.saveAccount": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
+      });
+      const status = saveMcpAccount(key, {
+        id: typeof params.id === "string" ? params.id : undefined,
+        label: String(params.label ?? "默认账号"),
+        identity: typeof params.identity === "string" ? params.identity : undefined,
+        bearerToken: typeof params.bearerToken === "string" ? params.bearerToken : undefined,
+        activate: params.activate !== false
+      });
+      sharedMcpPool.invalidateUrl(key);
+      this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply({ key, status });
+    },
+    "mcp.auth.selectAccount": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
+      });
+      const accountId = String(params.accountId ?? "").trim();
+      if (!accountId) throw new Error("缺少 accountId");
+      const status = selectMcpAccount(key, accountId);
+      sharedMcpPool.invalidateUrl(key);
+      this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply({ key, status });
+    },
+    "mcp.auth.removeAccount": ({ params, reply }) => {
+      const key = mcpAuthKey({
+        key: typeof params.key === "string" ? params.key : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
+      });
+      const accountId = String(params.accountId ?? "").trim();
+      if (!accountId) throw new Error("缺少 accountId");
+      const status = removeMcpAccount(key, accountId);
+      sharedMcpPool.invalidateUrl(key);
+      this.services.events.broadcast({ type: "pluginV2.changed", phase: "registry", status: "completed" });
+      reply({ key, status });
+    },
     "mcp.auth.clear": ({ params, reply }) => {
       const key = mcpAuthKey({
         key: typeof params.key === "string" ? params.key : undefined,
         url: typeof params.url === "string" ? params.url : undefined,
-        serverId: typeof params.serverId === "string" ? params.serverId : undefined
+        serverId: typeof params.serverId === "string" ? params.serverId : undefined,
+        pluginId: typeof params.pluginId === "string" ? params.pluginId : undefined
       });
       const scope =
         params.scope === "oauth" || params.scope === "credentials" ? params.scope : "all";
       const cleared = clearMcpAuth(key, scope);
       if (cleared) {
+        sharedMcpPool.invalidateUrl(key);
         for (const srv of listUserMcpServers()) {
           const srvKey = srv.transport === "http" && srv.url ? mcpAuthKey({ url: srv.url }) : mcpAuthKey({ serverId: srv.id });
           if (srvKey === key) clearUserMcpStatus(srv.id);

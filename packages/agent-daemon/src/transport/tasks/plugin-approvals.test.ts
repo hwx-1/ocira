@@ -140,7 +140,114 @@ describe("PluginApprovals under never / interactive policies", () => {
         expect(approvals.resolveApproval(approvalId, true)).toBe(true);
         expect(await pendingPromise).toBe(true);
       }
+
+      // 5) Granular MCP approval scopes ("server-readonly" / "tool") via approval.resolve RPC:
+      //    desktop-only, enforces readOnlyMcp for server-readonly, and propagates scope to pluginRuntime!
+      engineSettings.update({ sandbox: { mode: "workspace-write", networkMode: "full" }, approval: { policy: "by-risk", mcpApproval: "ask" } });
+      const scopedPromise = pluginRuntime.mcpApprovalHandler!({
+        taskId, pluginId: "demo-plugin", serverName: "docs", toolName: "echo",
+        args: { text: "scoped" }, readOnly: true, round: 1, attemptId, nodeId: "n1", toolCallId: "tc-scoped"
+      });
+      await vi.waitFor(() => expect(pendingApprovals.size).toBe(1));
+      const [scopedId] = [...pendingApprovals.keys()];
+      // Remote caller MUST be rejected when requesting granular MCP scope.
+      await expect(
+        approvals.routes["approval.resolve"]!({
+          method: "approval.resolve",
+          params: { approvalId: scopedId, approved: true, scope: "server-readonly" },
+          connection: {}, stdio: false, remote: true,
+          clientOwner: () => "desktop", reply: () => {}
+        } as never)
+      ).rejects.toThrow(/桌面端/);
+      let scopedReply: unknown;
+      await approvals.routes["approval.resolve"]!({
+        method: "approval.resolve",
+        params: { approvalId: scopedId, approved: true, scope: "server-readonly" },
+        connection: {}, stdio: true, remote: false,
+        clientOwner: () => "desktop", reply: (v: unknown) => { scopedReply = v; }
+      } as never);
+      expect(scopedReply).toEqual({ resolved: true, scope: "server-readonly" });
+      expect(await scopedPromise).toEqual({ approved: true, scope: "server-readonly" });
+
+      // server-readonly MUST be rejected on a write MCP tool, while "tool" is allowed!
+      const writePromise = pluginRuntime.mcpApprovalHandler!({
+        taskId, pluginId: "demo-plugin", serverName: "docs", toolName: "write_doc",
+        args: { text: "w" }, readOnly: false, round: 1, attemptId, nodeId: "n1", toolCallId: "tc-w-scoped"
+      });
+      await vi.waitFor(() => expect(pendingApprovals.size).toBe(1));
+      const [writeId] = [...pendingApprovals.keys()];
+      await expect(
+        approvals.routes["approval.resolve"]!({
+          method: "approval.resolve",
+          params: { approvalId: writeId, approved: true, scope: "server-readonly" },
+          connection: {}, stdio: true, remote: false,
+          clientOwner: () => "desktop", reply: () => {}
+        } as never)
+      ).rejects.toThrow(/审批范围/);
+      let writeReply: unknown;
+      await approvals.routes["approval.resolve"]!({
+        method: "approval.resolve",
+        params: { approvalId: writeId, approved: true, scope: "tool" },
+        connection: {}, stdio: true, remote: false,
+        clientOwner: () => "desktop", reply: (v: unknown) => { writeReply = v; }
+      } as never);
+      expect(writeReply).toEqual({ resolved: true, scope: "tool" });
+      expect(await writePromise).toEqual({ approved: true, scope: "tool" });
+
+      // 6) Persistent SQLite MCP grants ("permanent-readonly" / "permanent-tool"):
+      //    desktop-only, persisted to mcp_tool_grants, auto-allows subsequent invocations, and revocable immediately.
+      const permPromise = pluginRuntime.mcpApprovalHandler!({
+        taskId, pluginId: "demo-plugin", serverName: "docs", toolName: "echo",
+        args: { text: "perm-1" }, readOnly: true, round: 1, attemptId, nodeId: "n1", toolCallId: "tc-perm-1"
+      });
+      await vi.waitFor(() => expect(pendingApprovals.size).toBe(1));
+      const [permId] = [...pendingApprovals.keys()];
+      // Remote caller MUST be rejected for permanent-readonly.
+      await expect(
+        approvals.routes["approval.resolve"]!({
+          method: "approval.resolve",
+          params: { approvalId: permId, approved: true, scope: "permanent-readonly" },
+          connection: {}, stdio: false, remote: true,
+          clientOwner: () => "desktop", reply: () => {}
+        } as never)
+      ).rejects.toThrow(/桌面端/);
+
+      let permReply: unknown;
+      await approvals.routes["approval.resolve"]!({
+        method: "approval.resolve",
+        params: { approvalId: permId, approved: true, scope: "permanent-readonly" },
+        connection: {}, stdio: true, remote: false,
+        clientOwner: () => "desktop", reply: (v: unknown) => { permReply = v; }
+      } as never);
+      expect(permReply).toEqual({ resolved: true, scope: "permanent-readonly" });
+      expect(await permPromise).toEqual({ approved: true, scope: "permanent-readonly" });
+
+      // Stored in SQLite and auto-allows subsequent read-only calls with ZERO new approval prompts!
+      const rules = db.listMcpRules("desktop");
+      expect(rules).toHaveLength(1);
+      expect(rules[0]).toMatchObject({ serverKey: "demo-plugin", serverName: "docs", scopeKind: "server-readonly" });
+      broadcasts.length = 0;
+      const autoGranted = await pluginRuntime.mcpApprovalHandler!({
+        taskId, pluginId: "demo-plugin", serverName: "docs", toolName: "echo",
+        args: { text: "perm-2" }, readOnly: true, round: 1, attemptId, nodeId: "n1", toolCallId: "tc-perm-2"
+      });
+      expect(autoGranted).toBe(true);
+      expect(pendingApprovals.size).toBe(0);
+      expect(broadcasts.some(e => e.type === "approval.resolved" && e.resolvedBy === "policy:mcp-grant")).toBe(true);
+
+      // Revoking immediately restores interactive approval!
+      expect(db.revokeMcpRule(rules[0].id, "desktop")).toBe(true);
+      expect(db.listMcpRules("desktop")).toHaveLength(0);
+      const afterRevoke = pluginRuntime.mcpApprovalHandler!({
+        taskId, pluginId: "demo-plugin", serverName: "docs", toolName: "echo",
+        args: { text: "after-revoke" }, readOnly: true, round: 1, attemptId, nodeId: "n1", toolCallId: "tc-perm-3"
+      });
+      await vi.waitFor(() => expect(pendingApprovals.size).toBe(1));
+      const [revokedPromptId] = [...pendingApprovals.keys()];
+      expect(approvals.resolveApproval(revokedPromptId, false)).toBe(true);
+      expect(await afterRevoke).toEqual({ approved: false });
     } finally {
+      db.clearMcpRules("desktop");
       controller.abort();
       registeredSpy.mockRestore();
       engineSettings.reset("sandbox");

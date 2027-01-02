@@ -23,6 +23,7 @@ export * from "./browser.js";
 export * from "./bots.js";
 export * from "./bot-avatars.js";
 export * from "./mcp-catalog.js";
+export * from "./mcp-smart-import.js";
 export * from "./cloud-bots.js";
 export * from "./group-attachments.js";
 export * from "./group-discussion.js";

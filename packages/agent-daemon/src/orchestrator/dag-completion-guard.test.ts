@@ -175,7 +175,7 @@ describe("DAG 续跑与完成判定", () => {
     expect(await fs.readFile(path.join(dir, "component.ts"), "utf8")).toBe("changed");
   });
 
-  it.each(["failure", "scheduled"])("项目跳过验证后仍执行独立步骤，不派发修复或认定验证通过 %s", async kind => {
+  it.each(["failure", "scheduled"])("项目遇到不可自动修复的验证失败或手动跳过时仍执行独立步骤，不误判验证通过 %s", async kind => {
     const dispatched: string[] = [];
     let otherPrompt = "";
     const broadcast = vi.fn();
@@ -192,7 +192,8 @@ describe("DAG 续跑与完成判定", () => {
       async runAgentLoop({ node, prompt }) {
         dispatched.push(node.id);
         if (node.id === "other") otherPrompt = prompt;
-        if (node.id === "check") node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "npm test", { exitCode: 1 }));
+        // exitCode 127 (command not found) is an environment blocker, not a code fix target.
+        if (node.id === "check") node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "npm test", { exitCode: 127 }));
         const finalText = node.id === "check" ? "验证未通过\n[VERIFY_FAILED]" : "已核对样式。";
         return { fullOutput: finalText, finalText, continuedBody: "", finishReason: "stop" };
       }
@@ -208,9 +209,80 @@ describe("DAG 续跑与完成判定", () => {
     expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({
       type: "dag.node_update", nodeId: "check", status: "failed",
       ...(kind === "scheduled" ? { skippedByUser: true } : {
-        autoSkipped: true, failure: expect.objectContaining({ summary: "验证命令失败" })
+        autoSkipped: true, failure: expect.objectContaining({ summary: expect.stringContaining("127") })
       })
     }));
+  });
+
+  it("项目对话中验证失败可触发自动修复闭环（含前置只读 writePaths:[] 且模型省略 [VERIFY_FAILED]），不误标 autoSkipped", async () => {
+    const dispatched: string[] = [];
+    const broadcast = vi.fn();
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast, getAllSystemTools: () => ({}) as never,
+      registerWorkflow(_taskId, _signal, _round, nodes) {
+        return new WorkflowEdits(nodes, vi.fn(), { mode: "project", record: vi.fn() });
+      },
+      async runAgentLoop({ node }) {
+        dispatched.push(node.id);
+        if (node.id === "inspect") return { fullOutput: "已定位代码。", finalText: "已定位代码。", continuedBody: "", finishReason: "stop" };
+        if (node.id === "check") {
+          node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "npm test", { exitCode: 1 }));
+          // Intentionally omit literal [VERIFY_FAILED] marker.
+          return { fullOutput: "单测失败：期望 2 实际 1。", finalText: "单测失败：期望 2 实际 1。", continuedBody: "", finishReason: "stop" };
+        }
+        if (node.id.startsWith("fix_")) {
+          return { fullOutput: "已修复逻辑错误。", finalText: "已修复逻辑错误。", continuedBody: "", finishReason: "stop" };
+        }
+        if (node.id.startsWith("reverify")) {
+          node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "npm test", { exitCode: 0 }));
+          return { fullOutput: "测试全部通过。\n[VERIFY_PASSED]", finalText: "测试全部通过。\n[VERIFY_PASSED]", continuedBody: "", finishReason: "stop" };
+        }
+        return { fullOutput: "已完成改动并通过验证。", finalText: "已完成改动并通过验证。", continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "修复并验证", nodes: [
+      { ...node, id: "inspect", title: "只读定位", writePaths: [], isVerificationStep: false },
+      { ...node, id: "check", title: "验证", instruction: "运行测试", dependsOn: ["inspect"], isVerificationStep: true },
+      { ...node, id: "report", title: "汇总", instruction: "汇总结果", dependsOn: ["check"], isVerificationStep: false }
+    ] } as never);
+    await expect(orchestrator.executeTask("t", "修复并验证", "/tmp", "coder", selected)).resolves.toBeUndefined();
+    expect(dispatched).toEqual(["inspect", "check", expect.stringMatching(/^fix_check/), expect.stringMatching(/^reverifycheck_/), "report"]);
+    expect(broadcast.mock.calls.some(([ev]) => ev?.autoSkipped === true)).toBe(false);
+  });
+
+  it("线性末步或单步失败且无其他可运行分支时，不误标为 autoSkipped", async () => {
+    const broadcast = vi.fn();
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast, getAllSystemTools: () => ({}) as never,
+      registerWorkflow(_taskId, _signal, _round, nodes) {
+        return new WorkflowEdits(nodes, vi.fn(), { mode: "project", record: vi.fn() });
+      },
+      async runAgentLoop({ node }) {
+        if (node.id === "step_1") return { fullOutput: "已完成实现。", finalText: "已完成实现。", continuedBody: "", finishReason: "stop" };
+        return { fullOutput: "", finalText: "", continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "线性任务", nodes: [
+      { ...node, id: "step_1", title: "实现" },
+      { ...node, id: "step_2", title: "收尾", dependsOn: ["step_1"] }
+    ] } as never);
+    await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow(/未完成节点/);
+    expect(broadcast.mock.calls.some(([ev]) => ev?.nodeId === "step_2" && ev?.autoSkipped === true)).toBe(false);
+  });
+
+  it("非验证节点的终端命令退出码为 0 时，正文出现 [VERIFY_FAILED] 不会误杀节点", async () => {
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(), getAllSystemTools: () => ({}) as never,
+      async runAgentLoop({ node }) {
+        node.toolLedger!.push(classifyToolReceipt("pty_execCommand", "git status", { exitCode: 0 }));
+        const finalText = "排查结论：历史记录中曾出现\n[VERIFY_FAILED]\n现已定位根因。";
+        return { fullOutput: finalText, finalText, continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "排查", nodes: [
+      { ...node, id: "step_1", title: "排查", isVerificationStep: false }
+    ] } as never);
+    await expect(orchestrator.executeTask("t", "排查历史失败原因", "/tmp", "coder", selected)).resolves.toBeUndefined();
   });
 
   it("修复并复测成功后，原有下游依赖可以继续执行", async () => {

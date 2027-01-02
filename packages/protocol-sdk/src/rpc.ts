@@ -391,6 +391,8 @@ export const RpcRequestSchema = z.object({
     "pluginV2.setPermissions",
     "pluginV2.approvePermissions",
     "pluginV2.restart",
+    "pluginV2.config.get",
+    "pluginV2.config.save",
     "pluginV2.diagnostics",
     "pluginV2.diagnostics.export",
     "pluginV2.audit.list",
@@ -448,16 +450,31 @@ export const RpcRequestSchema = z.object({
     "bot.mcp.list",
     "bot.mcp.save",
     "bot.mcp.delete",
+    "bot.mcp.bind",
     "bot.mcp.resolve",
+    "bot.mcp.connectorResolve",
     "bot.mcp.inspect",
     "user.mcp.list",
     "user.mcp.save",
     "user.mcp.delete",
     "user.mcp.inspect",
     "user.mcp.connect",
+    "mcp.probe",
+    "mcp.import.parse",
+    "mcp.import.commit",
+    "mcp.external.discover",
+    "mcp.external.import",
+    "mcp.registry.search",
+    "mcp.grants.list",
+    "mcp.grants.revoke",
     "mcp.auth.status",
     "mcp.auth.save",
     "mcp.auth.clear",
+    "mcp.auth.accounts",
+    "mcp.auth.saveAccount",
+    "mcp.auth.selectAccount",
+    "mcp.auth.removeAccount",
+    "mcp.auth.deviceStart",
     "bot.chats.list",
     "bot.chats.create",
     "bot.connectors.list",
@@ -1106,7 +1123,16 @@ export type DaemonEvent = (
         /** MCP/插件工具调用：payload.pluginId/toolName/args 提供摘要，不伪装成 shell 或文件写入。 */
         | "mcp.tool";
       summary: string;
-      payload: { command?: string; filePath?: string; rootPath?: string; externalOutput?: true; outputBytes?: number; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number; workerId?: string; instructionId?: number; branch?: string; parent?: string; tree?: string };
+      payload: { command?: string; filePath?: string; rootPath?: string; externalOutput?: true; outputBytes?: number; escalated?: true; justification?: string; serverName?: string; toolName?: string; readOnlyMcp?: boolean; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number; workerId?: string; instructionId?: number; branch?: string; parent?: string; tree?: string };
+    }
+  | {
+      type: "mcp.oauth.device_code";
+      serverName: string;
+      endpoint: string;
+      userCode: string;
+      verificationUri: string;
+      verificationUriComplete?: string;
+      expiresIn: number;
     }
   | {
       type: "approval.conversationChanged";

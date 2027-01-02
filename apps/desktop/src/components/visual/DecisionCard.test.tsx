@@ -95,4 +95,65 @@ describe("inline task approval", () => {
     expect(html).toContain("不更改沙箱设置");
     expect(html).not.toContain("data-code-text");
   });
+
+  it("renders escalated host execution clearly, requires justification, and never offers conversation-wide always allow", () => {
+    const command = "xcrun devicectl list devices";
+    const justification = "需要连接 USB 真机并访问 Xcode CoreDevice";
+    const html = render({
+      ...request,
+      canAlwaysAllow: true,
+      actionType: "pty.execCommand",
+      summary: `脱沙箱执行本机命令: ${command} (${justification})`,
+      payload: { command, rootPath: "/work/mobile", escalated: true, justification }
+    });
+    expect(html).toContain("data-approval-escalated");
+    expect(html).toContain("单次脱沙箱本机执行");
+    expect(html).toContain(justification);
+    expect(html).toContain("脱沙箱执行本机命令");
+    expect(html).toContain("仅本次允许本机执行（脱沙箱）");
+    expect(html).not.toContain("始终允许");
+
+    const missingJustification = render({
+      ...request,
+      actionType: "pty.execCommand",
+      summary: `脱沙箱执行本机命令: ${command} ()`,
+      payload: { command, rootPath: "/work/mobile", escalated: true }
+    });
+    expect(missingJustification).toContain("操作详情不完整");
+  });
+
+  it("renders unified mcp.tool approvals with granular + persistent scopes and nothing preselected", () => {
+    const readOnlyHtml = render({
+      approvalId: "mcp-ro",
+      taskId: "alpha",
+      actionType: "mcp.tool",
+      summary: "调用 MCP 工具 GitHub/list_pulls",
+      payload: { serverName: "GitHub", toolName: "list_pulls", readOnlyMcp: true, args: { state: "open" } }
+    });
+    const [body, footer] = readOnlyHtml.split('class="oc-decision-footer');
+    expect(body).toContain("data-mcp-approval-meta");
+    expect(body).toContain("GitHub");
+    expect(body).toContain("list_pulls");
+    expect(body).toContain("只读工具");
+    expect(footer.match(/type="radio"/g)).toHaveLength(6);
+    expect(footer).toContain("本任务允许该服务只读");
+    expect(footer).toContain("始终允许该服务只读（持久化）");
+    expect(footer).toContain("本任务允许该工具");
+    expect(footer).toContain("始终允许该工具（持久化）");
+    expect(footer).not.toMatch(/<input[^>]* checked=/);
+    expect(footer).toMatch(/<button[^>]*disabled=""[^>]*>确认选择/);
+
+    const writeHtml = render({
+      approvalId: "mcp-rw",
+      taskId: "alpha",
+      actionType: "mcp.tool",
+      summary: "调用 MCP 工具 GitHub/create_issue",
+      payload: { serverName: "GitHub", toolName: "create_issue", readOnlyMcp: false, args: { title: "Bug" } }
+    });
+    const writeFooter = writeHtml.split('class="oc-decision-footer')[1];
+    expect(writeFooter.match(/type="radio"/g)).toHaveLength(4);
+    expect(writeFooter).not.toContain("服务只读");
+    expect(writeFooter).toContain("始终允许该工具（持久化）");
+    expect(writeFooter).not.toMatch(/<input[^>]* checked=/);
+  });
 });

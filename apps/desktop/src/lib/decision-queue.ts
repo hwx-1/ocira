@@ -13,6 +13,7 @@ const supported = new Set([
   "plan.review",
   "pty.execCommand",
   "terminal.complete",
+  "mcp.tool",
   "git.commit",
   "git.merge",
   "git.push",
@@ -60,7 +61,7 @@ export function chatGitDecisionTasks(
 }
 
 export const canGrantConversation = (approval: ApprovalItem) =>
-  approval.canAlwaysAllow === true && !approval.payload.externalOutput &&
+  approval.canAlwaysAllow === true && !approval.payload.externalOutput && !approval.payload.escalated &&
   (approval.actionType === "fs.writeFile" || approval.actionType === "pty.execCommand");
 
 /** Source of truth: live pending approvals, or an explicit waiting_input event for the visible task.
@@ -95,8 +96,14 @@ export function decisionQueue(tasks: DecisionTask[], details: Record<string, Tas
   return result;
 }
 
-export function reviewable({ actionType, payload }: ApprovalItem, now = Date.now()) {
+export function reviewable({ actionType, payload, summary }: ApprovalItem, now = Date.now()) {
   if (actionType === "fs.writeFile") return Boolean(payload.filePath?.trim() && (payload.externalOutput ? payload.rootPath?.trim() : payload.unifiedDiff?.trim()));
+  if (actionType === "mcp.tool") {
+    return Boolean(
+      summary?.trim() &&
+      (payload.command?.trim() || payload.toolName?.trim() || payload.serverName?.trim() || payload.args !== undefined)
+    );
+  }
   if (actionType === "plan.review") return Boolean(payload.plan?.nodes?.length && payload.plan.goalSummary?.trim());
   if (actionType === "terminal.complete") {
     const hash = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -118,7 +125,7 @@ export function reviewable({ actionType, payload }: ApprovalItem, now = Date.now
       payload.clarification
     );
   }
-  return actionType === "pty.execCommand" && Boolean(payload.command?.trim());
+  return actionType === "pty.execCommand" && Boolean(payload.command?.trim() && (!payload.escalated || payload.justification?.trim()));
 }
 
 export type Answer = TaskInputReply["answers"][number];
