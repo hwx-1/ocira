@@ -1726,3 +1726,58 @@ it("resumes a paused multi-step plan when the user sends @member 继续 instead 
   expect(tasks()[0]!.taskId).not.toBe(designStep!.taskId);
   expect(tasks()[1]).toMatchObject({ id: archStep!.id, status: "completed" });
 });
+
+it("exposes host-observed checks, interventions, and terminal tool counts to coordinator review for local Git/ops steps", async () => {
+  const groupId = "ops-host-receipt-evidence";
+  const { hub, send, tasks, answer } = fixture(groupId);
+  db.db.prepare("UPDATE groups SET isolation = 'local' WHERE id = ?").run(groupId);
+  answer.mockResolvedValueOnce([{
+    botId: "lead", botName: "总控", messageId: 20, content: block([
+      { id: "push", botId: "dev", kind: "general", goal: "提交并推送所有本地分支", work: "提交有效变更并安全推送所有本地分支，汇报聚合核验结果", dependsOn: [] }
+    ])
+  }]);
+  await send("提交推送到远端将所有分支的修改", "ops-push-start", "desktop", { mode: "task" });
+  const step = tasks()[0]!;
+  expect(step).toMatchObject({ planKind: "general", status: "claimed" });
+
+  // Simulate host-observed terminal commands + passing check + closed-loop check recovery in local workspace mode.
+  const attempt = db.db.prepare("SELECT id FROM task_attempts WHERE task_id=? AND status='running'").get(step.taskId) as { id: string };
+  for (let i = 0; i < 4; i++) {
+    db.db.prepare("INSERT INTO tool_calls(task_id, tool_name, created_at, attempt_id) VALUES (?, ?, ?, ?)")
+      .run(step.taskId, "pty.execCommand", Date.now(), attempt.id);
+  }
+  db.db.prepare("INSERT INTO tool_calls(task_id, tool_name, created_at, attempt_id) VALUES (?, ?, ?, ?)")
+    .run(step.taskId, "git.status", Date.now(), attempt.id);
+  const receipt = {
+    status: "completed",
+    evidence: "executor",
+    delivery: "workspace",
+    checks: [{ key: "chk1", runner: "npx", status: "passed", exitCode: 0, command: "secret-should-not-leak" }],
+    interventions: { actions: ["check"] }
+  };
+  db.db.prepare("UPDATE tasks SET isolation='local' WHERE id=?").run(step.taskId);
+  db.db.prepare("UPDATE group_board_tasks SET delivery_attempt_id=? WHERE id=?").run(attempt.id, step.id);
+  db.db.prepare("UPDATE task_attempts SET status='completed', operation_id=id, receipt_json=? WHERE id=?")
+    .run(JSON.stringify(receipt), attempt.id);
+  db.updateTaskStatus(step.taskId!, "completed");
+  db.finishGroupBoardTask(step.id, "completed", "推送完成：MATCH=91 MISMATCH=0 MISSING=0");
+
+  const stored = db.groupStepReceipt(step.taskId!);
+  expect(stored).toMatchObject({
+    status: "completed",
+    delivery: "workspace",
+    checks: [{ runner: "npx", status: "passed", exitCode: 0 }],
+    interventions: ["check"],
+    observedTools: { total: 5, terminalCommands: 4, fileWrites: 0 }
+  });
+  expect(JSON.stringify(stored)).not.toContain("secret-should-not-leak");
+
+  // Coordinator review receives observedTools + checks directly in its userContent payload.
+  answer.mockResolvedValueOnce([{ botId: "lead", botName: "总控", messageId: 21, content: "91 个分支已同步且检查通过。\nREVIEW: PASS" }]);
+  await hub.autoDispatch.coordinator.pump(groupId);
+  const reviewPrompt = String(answer.mock.calls.at(-1)![0].userContent);
+  expect(reviewPrompt).toContain('"observedTools":{"total":5,"terminalCommands":4,"fileWrites":0}');
+  expect(reviewPrompt).toContain('"checks":[{"runner":"npx","status":"passed","exitCode":0}]');
+  expect(reviewPrompt).not.toContain("secret-should-not-leak");
+  expect(db.currentGroupPlan(groupId)?.state).toBe("completed");
+});

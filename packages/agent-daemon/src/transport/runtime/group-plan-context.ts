@@ -24,6 +24,16 @@ export function roster(groupId: string) {
 export function items(plan: GroupPlan) {
   return db.groupPlanSteps(plan);
 }
+/** Keep both the leading deliverable summary/table and trailing verification proof
+ * when a step output exceeds the review excerpt budget, marking omission explicitly
+ * so the coordinator never mistakes host truncation for missing worker evidence. */
+export function excerptReviewResult(text: string, maxChars = 4000): string {
+  if (text.length <= maxChars) return text;
+  const marker = "\n…（中间内容因评审长度限制已省略，并非成员漏交）…\n";
+  const half = Math.floor((maxChars - marker.length) / 2);
+  return text.slice(0, half) + marker + text.slice(-half);
+}
+
 export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
   return rows.map(row => {
     const proof = row.taskId ? db.groupStepReceipt(row.taskId) : undefined;
@@ -50,7 +60,7 @@ export function describe(rows: GroupBoardTaskRow[], members: BotRow[]) {
           governorStopReason: item.governorStopReason
         }))
       }),
-      result: (row.output || row.error || "").slice(-1200)
+      result: excerptReviewResult(row.output || row.error || "")
     };
   });
 }

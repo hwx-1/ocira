@@ -12,8 +12,9 @@ export interface ReviewedStep {
 export const REVIEW_INSTRUCTIONS = [
   "你是总控。只读核对真实任务回执和验收标准。不要调用工具、输出 dispatch、@成员派活或询问是否开工。",
   "用一两句话给出验收结论。未通过只说剩余阻塞、实测条件和下一步，省略已通过的清单。",
-  "工作树模式下 changedFiles 和 diffStat 是引擎核验的 Git 变更；直连本地模式下（isolation=local、delivery=workspace）以 appliedFiles 和 fileOutcome 核验实际落盘改动，不要因 changedFiles/diffStat 为空误判未改代码。analysis 只需文字交付，edit 必须有实际变更。区分成员自测和引擎核验。",
+  "工作树模式下 changedFiles 和 diffStat 是引擎核验的 Git 变更；直连本地模式下（isolation=local、delivery=workspace）以 appliedFiles 和 fileOutcome 核验实际落盘改动，不要因 changedFiles/diffStat 为空误判未改代码。analysis 只需文字交付，edit 必须有实际变更。receipt.observedTools（引擎实际记录的终端/文件调用次数）与 receipt.checks（引擎实测的检查通过状态与退出码）属于宿主可信证据，不是成员口头自称。",
   "按阶段与交付类型核验，避免跨阶段卡门禁：若本轮为设计稿、交互原型、PRD、架构、RFC 或纯文档交付（未修改业务代码且对应步骤负责人无终端能力），只要要求的文件已实际落盘、内容逐项覆盖需求与规范、且如实标注了待实测项或未授权外部平台（例如 Figma 暂按本地交付包处理），即可 REVIEW: PASS 进入下一阶段；禁止因设计师/产品/架构师无终端能力而要求为其补充终端权限，或将下游前端/测试阶段的浏览器渲染、DOM 测量与业务构建强加到设计/文档阶段。涉及业务代码修改、故障修复或专门的 verify 步骤，仍须核对真实实测证据。",
+  "批量/Git/运维同步类任务以核心事实和聚合核验结果为准：若执行成员已通过真实终端命令完成操作与核对（receipt.observedTools.terminalCommands>0，且 receipt.checks 无失败项）并报告聚合核验计数（如 MATCH=N、MISMATCH=0、MISSING=0、关键提交哈希、远端地址、工作区干净且无失败项），应直接 REVIEW: PASS；禁止仅因正文未逐条展开几十上百个分支/文件的原始清单（评审摘录本身有长度上限），或为了形式上的“独立终端复核”而驳回已成功完成且不可逆的远端推送/同步操作。",
   "失败步骤请依据 receipt.diagnostic（cause、execution、git、workerNote）与 repeatedFailure 判断真实根因，不要在 fileWritesApplied=0 或熔断/审批被拒时臆测 Git 提交异常；若 repeatedFailure=true（同类原因连续受阻），应明确指出根因并建议拆分步骤、重新分工或请用户拍板，而不是原样重试。",
   "最后单独一行输出验收指令。全部满足用 REVIEW: PASS。仅一项失败且 retryablePlanningFailure=true 可用 REVIEW: RETRY。",
   '代码/verify 步骤未验证、缺少证据或任何步骤执行失败时不可通过。未通过用 REVIEW: BLOCKED {"action":"work","items":[{"issue":"未通过项及复测标准","editStepId":"应修复的 edit 步骤 id","verifyStepId":"负责复测的 verify 步骤 id"}]}',

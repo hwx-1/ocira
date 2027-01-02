@@ -21,6 +21,8 @@ export function createPlanDeliveries(db: Database.Database) {
       json_extract(a.receipt_json, '$.files.required') AS required,
       json_extract(a.receipt_json, '$.files.missing') AS missing,
       json_extract(a.receipt_json, '$.diagnostic') AS diagnosticJson,
+      json_extract(a.receipt_json, '$.checks') AS checksJson,
+      json_extract(a.receipt_json, '$.interventions.actions') AS interventionsJson,
       json_extract(e.event_json, '$.failure.stage') AS stage,
       json_extract(e.event_json, '$.failure.summary') AS summary,
       a.status='failed' AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE task_id=a.task_id)
@@ -39,11 +41,12 @@ export function createPlanDeliveries(db: Database.Database) {
       ORDER BY a.round, a.receipt_seq DESC LIMIT 1`).get(taskId) as
         { attemptId: string; snapshotJson?: string; status: string; groupDeliveryVersion: number; isolation?: "local" | "worktree"; baseRef?: string; commitSha?: string; delivery?: string; evidence?: string;
           fileOutcome?: string; appliedFiles?: number; required?: number; missing?: number; diagnosticJson?: string | null;
+          checksJson?: string | null; interventionsJson?: string | null;
           changedFiles: number | null; diffStat: string | null; stage?: string; summary?: string; noRecordedActions: number } | undefined;
     if (!row) return;
     // CLI tools run outside tool_calls. Only a failed planning call may use that
     // log to rule out a retry. Completed work is described by its verified Git event.
-    const { noRecordedActions, diagnosticJson, ...proof } = row;
+    const { noRecordedActions, diagnosticJson, checksJson, interventionsJson, ...proof } = row;
     let diagnostic: DeliveryDiagnostic | undefined;
     if (diagnosticJson) {
       try {
@@ -53,11 +56,59 @@ export function createPlanDeliveries(db: Database.Database) {
         diagnostic = undefined;
       }
     }
+    // Host-observed command checks (strictly runner/status/exitCode, never raw command lines or secrets).
+    let checks: Array<{ runner: string; status: string; exitCode?: number }> | undefined;
+    if (checksJson) {
+      try {
+        const parsed = JSON.parse(checksJson) as unknown;
+        if (Array.isArray(parsed)) {
+          const list = parsed
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+            .map(item => ({
+              runner: typeof item.runner === "string" ? item.runner.slice(0, 40) : "check",
+              status: typeof item.status === "string" ? item.status.slice(0, 24) : "unknown",
+              ...(typeof item.exitCode === "number" && Number.isFinite(item.exitCode) ? { exitCode: item.exitCode } : {})
+            }))
+            .slice(0, 12);
+          if (list.length) checks = list;
+        }
+      } catch {
+        checks = undefined;
+      }
+    }
+    let interventions: string[] | undefined;
+    if (interventionsJson) {
+      try {
+        const parsed = JSON.parse(interventionsJson) as unknown;
+        if (Array.isArray(parsed)) {
+          const unique = [...new Set(parsed.filter((item): item is string => typeof item === "string" && item.length <= 32))];
+          if (unique.length) interventions = unique;
+        }
+      } catch {
+        interventions = undefined;
+      }
+    }
+    const toolStats = db.prepare(`SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN tool_name IN ('pty.execCommand','pty_execCommand') THEN 1 ELSE 0 END), 0) AS terminalCommands,
+        COALESCE(SUM(CASE WHEN tool_name IN ('fs.writeFile','fs_writeFile','fs.editFile','fs_editFile','fs.writeAsset','fs_writeAsset') THEN 1 ELSE 0 END), 0) AS fileWrites
+      FROM tool_calls WHERE task_id=? AND (attempt_id=? OR attempt_id IS NULL)`).get(taskId, row.attemptId) as
+      { total: number; terminalCommands: number; fileWrites: number } | undefined;
+    const observedTools = toolStats && toolStats.total > 0
+      ? {
+          total: Number(toolStats.total) || 0,
+          terminalCommands: Number(toolStats.terminalCommands) || 0,
+          fileWrites: Number(toolStats.fileWrites) || 0
+        }
+      : undefined;
     const retryablePlanningFailure = row.status === "failed" && row.stage === "planning" && !!noRecordedActions &&
       !row.commitSha && ["请求超时", "无法连接到服务端点"].includes(row.summary ?? "");
     return {
       ...proof,
       ...(diagnostic && { diagnostic }),
+      ...(checks && { checks }),
+      ...(interventions && { interventions }),
+      ...(observedTools && { observedTools }),
       ...(retryablePlanningFailure && { retryablePlanningFailure })
     };
   }

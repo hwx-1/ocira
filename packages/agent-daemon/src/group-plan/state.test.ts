@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import { parseGroupCommand, type GroupReviewDirective } from "@myagent/protocol-sdk";
 import { continuation, planSnapshot, StaleGroupPlan, transition, type GroupPlan, type PlannedWork } from "./state.js";
 import { decideContinuation, type SubsequentRequest } from "./continuation.js";
-import { consecutiveFailures, readReviewRecord, reviewCorrection, revisionWork, type ReviewedStep } from "./review.js";
+import { consecutiveFailures, readReviewRecord, REVIEW_INSTRUCTIONS, reviewCorrection, revisionWork, type ReviewedStep } from "./review.js";
+import { excerptReviewResult } from "../transport/runtime/group-plan-context.js";
 import { validateWorkGraph } from "./schedule.js";
 
 it("only counts adjacent matching diagnostics for the lead and the pause notice", () => {
@@ -192,4 +193,23 @@ it("keeps design/PRD deliverable steps as edit even when they say 不修改业�
   expect(nonCodeDeliverableOutputs(["apps/desktop/src/App.tsx"])).toBe(false);
   expect(nonCodeDeliverableOutputs(["design/handoff.md", "src/components/Chat.tsx"])).toBe(false);
   expect(nonCodeDeliverableOutputs([])).toBe(false);
+});
+
+it("preserves both leading deliverable tables and trailing verification summaries in review excerpts and guides batch/git reviews cleanly", () => {
+  const short = "MATCH=91 MISMATCH=0 MISSING=0";
+  expect(excerptReviewResult(short)).toBe(short);
+
+  const head = "## 提交分组\n| SHA | 内容 |\n| e95da18 | feat |\n";
+  const tail = "\n## 验证结果\nMATCH=91 MISMATCH=0 MISSING=0\nFOUNDATION_STATUS: READY";
+  const long = head + "x".repeat(6000) + tail;
+  const excerpt = excerptReviewResult(long, 4000);
+  expect(excerpt.length).toBeLessThanOrEqual(4000);
+  expect(excerpt).toContain("e95da18");
+  expect(excerpt).toContain("MATCH=91 MISMATCH=0 MISSING=0");
+  expect(excerpt).toContain("评审长度限制已省略");
+
+  expect(REVIEW_INSTRUCTIONS).toContain("receipt.observedTools");
+  expect(REVIEW_INSTRUCTIONS).toContain("receipt.checks");
+  expect(REVIEW_INSTRUCTIONS).toContain("MATCH=N");
+  expect(REVIEW_INSTRUCTIONS).toContain("禁止仅因正文未逐条展开");
 });

@@ -89,7 +89,7 @@ function buildCheckRecoveryNode(
       prior ? `本轮已完成内容摘录：\n${prior}` : "",
       `【闭环自检】宿主在提交前核对检查台账发现以下待处理项：${issues}。`,
       hints.join("\n"),
-      "完成后请给出一份简洁完整的最终回复，说明本轮改动与最终验证结果；不要虚报未通过的检查。"
+      "完成后请给出一份完整的最终回复，保留前置步骤的核心交付明细（如提交哈希、远端仓库/分支核验计数、关键变更清单或设计交付列表）并附上本次最终版本上的验证结果；不要丢弃前序已确认的交付证据，也不要虚报未通过的检查。"
     ].filter(Boolean).join("\n\n"),
     dependsOn: [],
     isVerificationStep: false,
