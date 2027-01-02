@@ -94,23 +94,27 @@ describe("群聊工作区控件", () => {
     expect(renderToStaticMarkup(<GroupGateCard {...props} fallbackStatus="resolved" />)).not.toContain("<button");
   });
 
-  it("群聊导航按群展开多个对话，高亮当前对话并仅允许删除非默认对话", () => {
+  it("群聊导航扁平化渲染群头像拼图、未读点与行内更多菜单，不再展开嵌套对话（AC-05/06/GC-V01）", () => {
     const store = createGroupStreamStore();
+    const bots = new Map([
+      ["bot_1", { id: "bot_1", name: "架构师", avatar: "shield" }],
+      ["bot_2", { id: "bot_2", name: "前端工程", avatar: "" }]
+    ]) as unknown as Map<string, import("../../lib/workspace-types").BotInfo>;
     const collab = {
       groups: [{
         id: "grp_1",
         name: "架构组",
         projectPath: "/repo/ocira",
         isolation: "worktree" as const,
-        memberIds: ["bot_1"],
+        memberIds: ["bot_1", "bot_2"],
         defaultThreadId: "gth_grp_1",
         createdAt: 1000,
         updatedAt: 2000
       }],
       threads: {
         grp_1: [
-          { id: "gth_topic", groupId: "grp_1", title: "性能优化专题", isDefault: false, messageCount: 2, createdAt: 1500, updatedAt: 2000 },
-          { id: "gth_grp_1", groupId: "grp_1", title: "主对话", isDefault: true, messageCount: 5, createdAt: 1000, updatedAt: 1800 }
+          { id: "gth_topic", groupId: "grp_1", title: "性能优化专题", isDefault: false, messageCount: 2, lastMessagePreview: "已完成首轮分析", createdAt: 1500, updatedAt: 2000, lastMessageAt: 2000 },
+          { id: "gth_grp_1", groupId: "grp_1", title: "主对话", isDefault: true, messageCount: 5, createdAt: 1000, updatedAt: 1800, lastMessageAt: 1800 }
         ]
       },
       streams: store,
@@ -120,27 +124,48 @@ describe("群聊工作区控件", () => {
     const html = renderToStaticMarkup(
       <GroupNavigation
         collab={collab}
-        bots={new Map()}
+        bots={bots}
         activeId="grp_1"
-        activeThreadId="gth_topic"
+        unreadGroupIds={new Set(["grp_1"])}
         mode="chat"
         collapsed={false}
         onToggle={vi.fn()}
         onCreate={vi.fn()}
         onSelect={vi.fn()}
-        onSelectThread={vi.fn()}
-        onCreateThread={vi.fn()}
-        onRenameThread={vi.fn()}
-        onDeleteThread={vi.fn()}
         onMode={vi.fn()}
       />
     );
     expect(html).toContain("架构组");
-    expect(html).toContain("性能优化专题");
-    expect(html).toContain("主对话");
-    expect(html).toContain('aria-label="在架构组中新开对话"');
-    expect(html).toContain('aria-label="删除对话 性能优化专题"');
-    expect(html).not.toContain('aria-label="删除对话 主对话"');
-    expect(html.match(/class="gc-thread"[^>]*aria-current="true"/g)).toHaveLength(1);
+    expect(html).toContain("已完成首轮分析");
+    // 成员拼图头像（2 人左右分档）
+    expect(html).toContain('data-group-avatar="true"');
+    expect(html).toContain('data-layout="pair"');
+    // 扁平化：无展开箭头、无嵌套对话列表、无行内新建对话图标
+    expect(html).not.toContain("gc-group-chevron");
+    expect(html).not.toContain("gc-threads");
+    expect(html).not.toContain("性能优化专题");
+    expect(html).not.toContain('aria-label="在架构组中新开对话"');
+    // 行内更多按钮为 44×44 热区（GC-V01），含未读点
+    expect(html).toContain('class="gc-touch-btn"');
+    expect(html).toContain('aria-label="更多操作 架构组"');
+    expect(html).toContain("gc-unread-dot");
+    expect(html).toContain('placeholder="搜索群聊"');
+
+    // 空群列表统一文案（PRD §5.4）
+    const emptyCollab = { ...collab, groups: [] } as unknown as CollabApi;
+    const emptyHtml = renderToStaticMarkup(
+      <GroupNavigation
+        collab={emptyCollab}
+        bots={bots}
+        activeId={null}
+        mode="chat"
+        collapsed={false}
+        onToggle={vi.fn()}
+        onCreate={vi.fn()}
+        onSelect={vi.fn()}
+        onMode={vi.fn()}
+      />
+    );
+    expect(emptyHtml).toContain("还没有群聊，点击右上角新建");
   });
 });

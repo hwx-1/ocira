@@ -1,14 +1,33 @@
 import { loadGroupSelection, saveGroupSelection, resolveInitialGroupId } from "../lib/group-selection-memory";
 import { loadGroupListCollapsed, saveGroupListCollapsed } from "../lib/group-view-prefs";
+import {
+  clearLastThreadForGroup,
+  clearLastThreadIfMatches,
+  getLastThreadId,
+  resolveGroupThreadIdForEntry,
+  saveLastThreadId,
+  sortGroupThreads
+} from "../lib/group-last-thread";
+import {
+  clearReadCursorForThread,
+  clearReadCursorsForGroup,
+  isGroupUnread,
+  isThreadUnread,
+  loadReadCursorMap,
+  markThreadRead,
+  pruneDeletedThreadCursors,
+  type ThreadLiveStats
+} from "../lib/group-unread";
+import type { GroupSearchHit } from "../lib/group-search";
 import { useConfirmAction } from "./ConfirmAction";
 import { useGroupModelName } from "./group/GroupModelNames";
 import "../styles/group-chat.css";
 import "../styles/group-work.css";
 import { DropdownMenu } from "radix-ui";
-import { OpenProjectActivity } from "./ProjectActivity";
-import { GroupNavigation, GroupTabs, type GroupView } from "./group/GroupNavigation";
-import { GroupHistorySearch } from "./group/GroupHistorySearch";
-import { GroupActivityRail } from "./group/GroupActivityRail";
+import { GroupNavigation, type GroupView } from "./group/GroupNavigation";
+import { GroupAvatar } from "./group/GroupAvatar";
+import { GroupInfoPanel } from "./group/GroupInfoPanel";
+import { GroupThreadSwitcher, type ThreadStatusBadge } from "./group/GroupThreadSwitcher";
 import { GroupComposerActions } from "./group/GroupComposerActions";
 import { GroupAttachmentQueue } from "./group/GroupAttachmentQueue";
 import { PromptTextarea } from "./PromptTextarea";
@@ -32,22 +51,26 @@ import { isDockApproval } from "../lib/decision-queue";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
+  ArrowLeft,
   BookText,
   Check,
   Cpu,
+  FileDiff,
   FileText,
   GitBranch,
+  Kanban,
   Loader2,
   MessageSquare,
-  MessageSquarePlus,
+  MessageSquareText,
   Maximize2,
   Minimize2,
   Monitor,
+  PanelLeftOpen,
   Pencil,
   Plus,
   Reply,
   Trash2,
-  UserPlus,
   Users,
   X,
   FolderGit2,
@@ -93,7 +116,6 @@ import { GroupGateCard } from "./group/GroupGateCard";
 import { useGroupChanges } from "../hooks/useGroupChanges";
 import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
 import { GroupSoulDialog } from "./group/GroupSoulDialog";
-import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { runningThreadMembers, deriveTeamProgress } from "../lib/group-team-progress";
 import { filterThreadBoardTasks, filterThreadStatuses, filterThreadWorkers, scopeGroupVisualWork } from "../lib/group-work";
 import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
@@ -174,8 +196,6 @@ const EMPTY_IMAGE_QUEUE: GroupImageQueueItem[] = [];
 const WORKER_STATE_LABEL: Record<WorkerState, string> = { ...STATE_LABEL, released: "已释放" };
 const WORKER_STATE_DOT: Record<WorkerState, string> = { ...STATE_DOT, released: "bg-fg-faint" };
 
-const INPUT =
-  "oc-field w-full rounded-lg px-2.5 py-1.5 text-xs text-fg";
 const ICON_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
@@ -225,17 +245,26 @@ interface MentionOption {
 
 /** Scrolling changes only the jump button. The history elements remain the
  * same children while the reader moves in or out of follow mode. */
-function GroupTimeline({ groupId, count, dockOpen, jumpRef, children }: {
+function GroupTimeline({ groupId, threadId, count, dockOpen, jumpRef, timelineRef, children }: {
   groupId: string;
+  threadId?: string | null;
   count: number;
   dockOpen?: boolean;
   jumpRef: React.RefObject<(() => void) | null>;
+  timelineRef?: React.RefObject<HTMLDivElement | null>;
   children: React.ReactNode;
 }) {
-  const jump = useGroupScroll(true, `group-chat:${groupId}`, count);
+  const scrollKey = threadId ? `group-chat:${groupId}:${threadId}` : `group-chat:${groupId}`;
+  const jump = useGroupScroll(true, scrollKey, count);
   React.useImperativeHandle(jumpRef, () => jump.jumpToLatest, [jump.jumpToLatest]);
   return <>
-    <div className={`${chatScrollColumn(dockOpen)} min-h-0 flex-1 overflow-y-auto px-5`} ref={jump.ref}>
+    <div
+      className={`${chatScrollColumn(dockOpen)} min-h-0 flex-1 overflow-y-auto px-5`}
+      ref={(node) => {
+        jump.ref.current = node;
+        if (timelineRef) timelineRef.current = node;
+      }}
+    >
       <div ref={jump.bodyRef} className="gc-history flex min-h-full flex-col gap-5 pt-5 pb-3 [&>*]:shrink-0">
         {children}
       </div>
@@ -313,8 +342,24 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
   const [activeId, setActiveId] = useState<string | null>(() => collab.groups.find(g => g.id === initialGroupId)?.id ?? null);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const lastThreadByGroupRef = useRef<Record<string, string>>({});
-  const [renamingThread, setRenamingThread] = useState(false);
-  const [renameThreadDraft, setRenameThreadDraft] = useState("");
+  const selfDeletedThreadsRef = useRef<Set<string>>(new Set());
+  const knownThreadIdsByGroupRef = useRef<Record<string, Set<string>>>({});
+  const groupOpenedAtRef = useRef<number>(Date.now());
+  const [readCursors, setReadCursors] = useState(() => loadReadCursorMap(accountKey));
+  const [creatingThread, setCreatingThread] = useState(false);
+  const creatingThreadRef = useRef(false);
+  const [threadLoadState, setThreadLoadState] = useState<{ threadId: string; status: "loading" | "error"; error?: string } | null>(null);
+  const [pendingLocateMessage, setPendingLocateMessage] = useState<{ groupId: string; threadId: string; messageId: number } | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<number | null>(null);
+  const [infoPanelOpen, setInfoPanelOpen] = useState(false);
+  const [infoPanelRenaming, setInfoPanelRenaming] = useState(false);
+  const infoReturnFocusRef = useRef<HTMLElement | null>(null);
+  const openListTriggerRef = useRef<HTMLButtonElement>(null);
+  const navSearchInputRef = useRef<HTMLInputElement>(null);
+  const threadSwitcherTriggerRef = useRef<HTMLButtonElement>(null);
+  const groupInfoTriggerRef = useRef<HTMLButtonElement>(null);
+  const moreMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [desktopLayout, setDesktopLayout] = useState(() => {
     try {
@@ -345,38 +390,46 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
   const [soulDialogOpen, setSoulDialogOpen] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
   const [projectsEditOpen, setProjectsEditOpen] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [renameDraft, setRenameDraft] = useState("");
   const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
   const [listCollapsedPreference, setListCollapsed] = useState<boolean>(() => {
     const saved = loadGroupListCollapsed(accountKey);
     if (typeof window !== "undefined" && window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) return true;
     return saved ?? false;
   });
-  // A browser can shrink the group area without changing the window width.
-  // The list becomes an overlay at this container breakpoint. Open it only
-  // on demand, keeping the user's normal layout intact when the dock closes.
+  // Narrow group container (<900px) or split dock <=700px uses an overlay sidebar with a single header entry (GC-V06).
   const groupRoot = useRef<HTMLDivElement>(null);
   const groupWidth = useElementWidth(groupRoot);
+  const narrowGroup = groupWidth > 0 && groupWidth < 900;
   const dockOverlay = !!dockOpen && groupWidth <= 700;
+  const overlayMode = narrowGroup || dockOverlay;
   const [overlayListOpen, setOverlayListOpen] = useState(false);
   const [workListPreference, setWorkListPreference] = useState<boolean | null>(() => loadGroupListCollapsed(accountKey));
   const readingWork = mode === "chat" && groupView !== "messages";
-  const listCollapsed = dockOverlay ? !overlayListOpen :
+  const listCollapsed = overlayMode ? !overlayListOpen :
     listCollapsedPreference || (readingWork && workListPreference == null);
-  useEffect(() => { if (!dockOverlay) setOverlayListOpen(false); }, [dockOverlay]);
-  const dismissGroupList = () => {
-    if (dockOverlay) setOverlayListOpen(false);
-    else if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) setListCollapsed(true);
+  useEffect(() => { if (!overlayMode) setOverlayListOpen(false); }, [overlayMode]);
+  const dismissGroupList = (focusThreadTitle = false) => {
+    if (overlayMode) {
+      setOverlayListOpen(false);
+      if (focusThreadTitle) {
+        requestAnimationFrame(() => threadSwitcherTriggerRef.current?.focus({ preventScroll: true }));
+      }
+    } else if (window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) {
+      setListCollapsed(true);
+    }
   };
+
+  useEffect(() => {
+    setReadCursors(loadReadCursorMap(accountKey));
+  }, [accountKey]);
 
   const confirmAction = useConfirmAction(activeId);
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const activeThreads = useMemo(() => {
     if (!activeId) return [];
     const fromStore = collab.threads[activeId];
-    if (fromStore && fromStore.length > 0) return fromStore;
-    if (active?.threads && active.threads.length > 0) return active.threads;
+    if (fromStore && fromStore.length > 0) return sortGroupThreads(fromStore);
+    if (active?.threads && active.threads.length > 0) return sortGroupThreads(active.threads);
     if (!active) return [];
     return [{
       id: active.defaultThreadId ?? defaultGroupThreadId(active.id),
@@ -394,13 +447,10 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
       const exact = activeThreads.find((t) => t.id === activeThreadId);
       if (exact) return exact;
     }
-    const remembered = activeId ? lastThreadByGroupRef.current[activeId] : undefined;
-    if (remembered) {
-      const hit = activeThreads.find((t) => t.id === remembered);
-      if (hit) return hit;
-    }
-    return activeThreads[0] ?? null;
-  }, [activeThreads, activeThreadId, activeId]);
+    const remembered = activeId ? (lastThreadByGroupRef.current[activeId] ?? getLastThreadId(activeId, accountKey)) : undefined;
+    const resolvedId = resolveGroupThreadIdForEntry(activeThreads, remembered, active?.defaultThreadId);
+    return (resolvedId ? activeThreads.find((t) => t.id === resolvedId) : null) ?? activeThreads[0] ?? null;
+  }, [activeThreads, activeThreadId, activeId, accountKey, active?.defaultThreadId]);
   const resolvedThreadId = activeThread?.id ?? (activeId ? active?.defaultThreadId ?? defaultGroupThreadId(activeId) : null);
 
   const groupDraftKey = activeId && resolvedThreadId ? `group:${activeId}:${resolvedThreadId}` : "group:none";
@@ -598,14 +648,16 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
   useEffect(() => { setProjectsEditOpen(false); }, [active?.id]);
   useEffect(() => { onGroupNameChange?.(active?.name ?? ""); }, [active?.name, onGroupNameChange]);
   useEffect(() => { onProjectPathChange?.(active?.projectPath ?? null); }, [active?.projectPath, onProjectPathChange]);
-  const storedMessages = useStore(collab.streams, state => resolvedThreadId ? state.messages[resolvedThreadId] : undefined) ?? EMPTY_MESSAGES;
+  const allStreamMessages = useStore(collab.streams, state => state.messages);
+  const allStreamRoster = useStore(collab.streams, state => state.roster);
+  const storedMessages = (resolvedThreadId ? allStreamMessages[resolvedThreadId] : undefined) ?? EMPTY_MESSAGES;
   const messages = useMemo(() => storedMessages.filter(m => m.meta?.editState !== "superseded"), [storedMessages]);
   useEffect(() => {
     if (replyTo && storedMessages.some(m => m.id === replyTo.id &&
       (m.meta?.editedAt || m.meta?.editState === "recalled" || m.meta?.editState === "superseded") &&
       (!m.content || m.content.slice(0, 120) !== replyTo.snippet))) setReplyTo(null);
   }, [storedMessages, replyTo]);
-  const streamingList = useStore(collab.streams, state => resolvedThreadId ? state.roster[resolvedThreadId] : undefined) ?? EMPTY_STREAMS;
+  const streamingList = (resolvedThreadId ? allStreamRoster[resolvedThreadId] : undefined) ?? EMPTY_STREAMS;
   const groupTaskStreams = useStore(collab.streams, state => state.progress);
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
   const boardTasks = activeId ? collab.boardTasks[activeId] ?? [] : [];
@@ -758,6 +810,153 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
     [groupWorkers]
   );
 
+  // Per-thread live message stats, unread sets, status badges and busy flags (F6 / N9 / N13 / D-3)
+  const liveStatsByThread = useMemo(() => {
+    const out: Record<string, ThreadLiveStats> = {};
+    for (const [tid, list] of Object.entries(allStreamMessages)) {
+      if (!list || list.length === 0) continue;
+      let latest = 0;
+      for (const m of list) {
+        if (m.createdAt > latest) latest = m.createdAt;
+      }
+      out[tid] = { lastMessageAt: latest, messageCount: list.length };
+    }
+    return out;
+  }, [allStreamMessages]);
+
+  const unreadThreadIds = useMemo(() => {
+    const set = new Set<string>();
+    if (!activeId) return set;
+    const groupCursors = readCursors[activeId];
+    for (const thread of activeThreads) {
+      const isCurrent = mode === "chat" && groupView === "messages" && resolvedThreadId === thread.id;
+      if (
+        isThreadUnread(thread, groupCursors?.[thread.id], {
+          isCurrent,
+          groupOpenedAt: groupOpenedAtRef.current,
+          live: liveStatsByThread[thread.id]
+        })
+      ) {
+        set.add(thread.id);
+      }
+    }
+    return set;
+  }, [activeId, activeThreads, readCursors, mode, groupView, resolvedThreadId, liveStatsByThread]);
+
+  const unreadGroupIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const group of collab.groups) {
+      const threads = collab.threads[group.id]?.length ? collab.threads[group.id]! : (group.threads ?? []);
+      if (
+        isGroupUnread(group.id, threads, readCursors, {
+          activeGroupId: mode === "chat" && groupView === "messages" ? activeId : null,
+          activeThreadId: resolvedThreadId,
+          groupOpenedAt: groupOpenedAtRef.current,
+          liveByThread: liveStatsByThread
+        })
+      ) {
+        set.add(group.id);
+      }
+    }
+    return set;
+  }, [collab.groups, collab.threads, readCursors, mode, groupView, activeId, resolvedThreadId, liveStatsByThread]);
+
+  const { threadStatusById, busyThreadIds } = useMemo(() => {
+    const statusMap: Record<string, ThreadStatusBadge | undefined> = {};
+    const busySet = new Set<string>();
+    if (!activeId) return { threadStatusById: statusMap, busyThreadIds: busySet };
+    for (const thread of activeThreads) {
+      const tTasks = filterThreadBoardTasks(boardTasks, activeId, thread.id);
+      const tWorkers = filterThreadWorkers(groupWorkers, activeId, thread.id);
+      const tStatuses = filterThreadStatuses(statuses, groupWorkers, activeId, thread.id);
+      const isStreaming = (allStreamRoster[thread.id]?.length ?? 0) > 0;
+
+      const hasApproval =
+        tStatuses.some((s) => s.status === "awaiting_approval" || s.status === "waiting_input") ||
+        tWorkers.some((w) => w.state === "awaiting_approval" || w.state === "waiting_input") ||
+        tTasks.some(
+          (t) =>
+            t.status === "pending_approval" ||
+            t.status === "submitted" ||
+            (t.taskId ? pendingApprovalTaskIds.has(t.taskId) : false)
+        );
+      const hasRunning =
+        isStreaming ||
+        tStatuses.some((s) => s.status === "running" || s.status === "queued") ||
+        tWorkers.some((w) => w.state === "running" || w.state === "queued") ||
+        tTasks.some((t) => t.status === "running" || t.status === "queued" || t.status === "revising" || t.status === "claimed");
+      const hasFailed =
+        tStatuses.some((s) => s.status === "failed") ||
+        tWorkers.some((w) => w.state === "failed") ||
+        tTasks.some((t) => t.status === "failed");
+      const hasCompleted =
+        tStatuses.some((s) => s.status === "completed") ||
+        tTasks.some((t) => t.status === "completed");
+
+      if (hasApproval) {
+        statusMap[thread.id] = { kind: "attention", label: "待审批" };
+        busySet.add(thread.id);
+      } else if (hasRunning) {
+        statusMap[thread.id] = { kind: "running", label: "执行中" };
+        busySet.add(thread.id);
+      } else if (hasFailed) {
+        statusMap[thread.id] = { kind: "failed", label: "异常" };
+      } else if (hasCompleted && thread.id !== resolvedThreadId) {
+        statusMap[thread.id] = { kind: "completed", label: "已完成" };
+      }
+    }
+    return { threadStatusById: statusMap, busyThreadIds: busySet };
+  }, [activeId, activeThreads, boardTasks, groupWorkers, statuses, allStreamRoster, pendingApprovalTaskIds, resolvedThreadId]);
+
+  // Advance read cursor for active thread & prune cursors for removed threads
+  useEffect(() => {
+    if (!activeId || !resolvedThreadId || !activeThread || mode !== "chat" || groupView !== "messages") return;
+    if (threadLoadState?.threadId === resolvedThreadId && threadLoadState.status === "error") return;
+    const live = liveStatsByThread[resolvedThreadId];
+    setReadCursors((prev) => {
+      const existing = prev[activeId]?.[resolvedThreadId];
+      const nextLast = Math.max(existing?.lastMessageAt ?? 0, activeThread.lastMessageAt ?? 0, live?.lastMessageAt ?? 0);
+      const nextCount = Math.max(existing?.messageCount ?? 0, activeThread.messageCount ?? 0, live?.messageCount ?? 0);
+      if (existing && existing.lastMessageAt === nextLast && existing.messageCount === nextCount) {
+        return prev;
+      }
+      return markThreadRead(activeId, activeThread, accountKey, undefined, { live });
+    });
+  }, [activeId, resolvedThreadId, activeThread, mode, groupView, accountKey, liveStatsByThread, threadLoadState]);
+
+  useEffect(() => {
+    if (!activeId) return;
+    const storeThreads = collab.threads[activeId];
+    if (!storeThreads || storeThreads.length === 0) return;
+    const validIds = new Set(storeThreads.map((t) => t.id));
+    setReadCursors((prev) => {
+      const groupCursors = prev[activeId];
+      if (!groupCursors || Object.keys(groupCursors).every((tid) => validIds.has(tid))) {
+        return prev;
+      }
+      return pruneDeletedThreadCursors(activeId, validIds, accountKey);
+    });
+
+    const prevIds = knownThreadIdsByGroupRef.current[activeId];
+    knownThreadIdsByGroupRef.current[activeId] = validIds;
+    if (
+      prevIds &&
+      activeThreadId &&
+      prevIds.has(activeThreadId) &&
+      !validIds.has(activeThreadId)
+    ) {
+      const wasSelfDeleted = selfDeletedThreadsRef.current.delete(activeThreadId);
+      clearLastThreadIfMatches(activeId, activeThreadId, accountKey);
+      const fallback = resolveGroupThreadIdForEntry(storeThreads, null, active?.defaultThreadId) ?? defaultGroupThreadId(activeId);
+      lastThreadByGroupRef.current[activeId] = fallback;
+      saveLastThreadId(activeId, fallback, accountKey);
+      setActiveThreadId(fallback);
+      if (!wasSelfDeleted) {
+        setSendNotice("当前对话已不存在");
+      }
+    }
+  }, [activeId, collab.threads, activeThreadId, accountKey, active?.defaultThreadId]);
+
   useEffect(() => {
     if (!workersOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -854,11 +1053,11 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
     setSoulDialogOpen(false);
     setMembersOpen(false);
     setWorkersOpen(false);
+    setInfoPanelOpen(false);
+    setInfoPanelRenaming(false);
     setTurnSkillIds([]);
     setCursorPos(0);
     setReplyTo(null);
-    setRenaming(false);
-    setRenamingThread(false);
     setSendError(null);
     setSendNotice(null);
     setInspectedBot(null);
@@ -868,90 +1067,199 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
     setTargetsOpen(false);
     setDispatchTargets([]);
     setDismissedPlanMsgId(null);
+    setPendingLocateMessage(null);
+    setHighlightedMessageId(null);
     collab.closeWorker();
     if (activeId) {
-      const remembered = lastThreadByGroupRef.current[activeId];
-      const known = collab.threads[activeId] ?? collab.groups.find((g) => g.id === activeId)?.threads;
-      const targetTid = (remembered && known?.some((t) => t.id === remembered) ? remembered : known?.[0]?.id)
-        ?? defaultGroupThreadId(activeId);
+      const remembered = lastThreadByGroupRef.current[activeId] ?? getLastThreadId(activeId, accountKey);
+      const groupObj = collab.groups.find((g) => g.id === activeId);
+      const known = collab.threads[activeId] ?? groupObj?.threads ?? [];
+      const hasRealThreads = known.length > 0;
+      const targetTid = hasRealThreads
+        ? (resolveGroupThreadIdForEntry(known, remembered, groupObj?.defaultThreadId) ?? defaultGroupThreadId(activeId))
+        : (remembered ?? groupObj?.defaultThreadId ?? defaultGroupThreadId(activeId));
       setActiveThreadId(targetTid);
       lastThreadByGroupRef.current[activeId] = targetTid;
-      void collab.openGroup(activeId, targetTid).catch(() => undefined);
+      if (hasRealThreads) saveLastThreadId(activeId, targetTid, accountKey);
+      const hasCached = (collab.streams.getState().messages[targetTid]?.length ?? 0) > 0;
+      if (!hasCached) setThreadLoadState({ threadId: targetTid, status: "loading" });
+      void collab.openGroup(activeId, targetTid)
+        .then(() => {
+          setThreadLoadState((cur) => (cur?.threadId === targetTid ? null : cur));
+        })
+        .catch((err) => {
+          if (shownGroupRef.current === activeId && shownThreadRef.current === targetTid) {
+            setThreadLoadState({
+              threadId: targetTid,
+              status: "error",
+              error: err instanceof Error ? err.message : String(err)
+            });
+          }
+        });
       void collab.refreshWorkers().catch(() => undefined);
     } else {
       setActiveThreadId(null);
+      setThreadLoadState(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
+  const loadThreadMessages = React.useCallback((groupId: string, threadId: string) => {
+    const hasCached = (collab.streams.getState().messages[threadId]?.length ?? 0) > 0;
+    if (!hasCached) setThreadLoadState({ threadId, status: "loading" });
+    else setThreadLoadState((cur) => (cur?.threadId === threadId ? null : cur));
+    void collab.openGroupThread(groupId, threadId)
+      .then(() => {
+        setThreadLoadState((cur) => (cur?.threadId === threadId ? null : cur));
+      })
+      .catch((err) => {
+        if (shownGroupRef.current === groupId && shownThreadRef.current === threadId) {
+          setThreadLoadState({
+            threadId,
+            status: "error",
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      });
+  }, [collab]);
+
   useEffect(() => {
     if (!activeId || !resolvedThreadId) return;
+    const hasRealThreads = Boolean(collab.threads[activeId]?.length || active?.threads?.length);
     lastThreadByGroupRef.current[activeId] = resolvedThreadId;
+    if (hasRealThreads) saveLastThreadId(activeId, resolvedThreadId, accountKey);
     setReplyTo(null);
-    setRenamingThread(false);
     setSendError(null);
-    setSendNotice(null);
     setDismissedPlanMsgId(null);
-    void collab.openGroupThread(activeId, resolvedThreadId).catch(() => undefined);
+    loadThreadMessages(activeId, resolvedThreadId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, resolvedThreadId]);
+
+  // Search locate & temporary 2s highlight (F7 / D-9 / AC-15)
+  useEffect(() => {
+    if (!pendingLocateMessage) return;
+    if (activeId !== pendingLocateMessage.groupId || resolvedThreadId !== pendingLocateMessage.threadId) return;
+    if (threadLoadState?.threadId === pendingLocateMessage.threadId && threadLoadState.status === "loading") return;
+
+    const targetId = pendingLocateMessage.messageId;
+    const raf = requestAnimationFrame(() => {
+      const container = timelineRef.current;
+      const node = container?.querySelector<HTMLElement>(`[data-message-id="${targetId}"]`)
+        ?? document.getElementById(`group-message-${targetId}`);
+      setPendingLocateMessage(null);
+      if (node) {
+        const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        node.scrollIntoView({ block: "center", behavior: reduced ? "instant" : "smooth" });
+        setHighlightedMessageId(targetId);
+      } else {
+        const isTruncated = Boolean(activeThread && activeThread.messageCount > messages.length);
+        setSendNotice(isTruncated ? "该消息在更早历史中" : "消息已不可用");
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pendingLocateMessage, activeId, resolvedThreadId, threadLoadState, messages, activeThread]);
+
+  useEffect(() => {
+    if (highlightedMessageId == null) return;
+    const timer = window.setTimeout(() => setHighlightedMessageId(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [highlightedMessageId]);
 
   const handleSelectThread = (groupId: string, threadId: string) => {
     setMode("chat");
     setLocate(undefined);
+    setSendNotice(null);
     lastThreadByGroupRef.current[groupId] = threadId;
+    saveLastThreadId(groupId, threadId, accountKey);
     setActiveId(groupId);
     setActiveThreadId(threadId);
     setGroupView("messages");
-    dismissGroupList();
+    dismissGroupList(false);
+  };
+
+  const handleLocateMessage = (hit: Extract<GroupSearchHit, { kind: "message" }>) => {
+    setMode("chat");
+    setGroupView("messages");
+    setSendNotice(null);
+    lastThreadByGroupRef.current[hit.groupId] = hit.threadId;
+    saveLastThreadId(hit.groupId, hit.threadId, accountKey);
+    setActiveId(hit.groupId);
+    setActiveThreadId(hit.threadId);
+    if (!hit.fromPreview && hit.messageId > 0) {
+      setPendingLocateMessage({ groupId: hit.groupId, threadId: hit.threadId, messageId: hit.messageId });
+    }
   };
 
   const handleCreateThread = async (groupId: string) => {
-    if (disabled) return;
+    if (disabled || creatingThreadRef.current) return;
+    // Q7: When already inside an unsent new thread, focus composer instead of creating duplicates.
+    if (
+      activeId === groupId &&
+      activeThread &&
+      !activeThread.isDefault &&
+      activeThread.title === "新对话" &&
+      activeThread.messageCount === 0 &&
+      messages.length === 0 &&
+      streamingList.length === 0
+    ) {
+      setMode("chat");
+      setGroupView("messages");
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+    creatingThreadRef.current = true;
+    setCreatingThread(true);
     setSendError(null);
     try {
       const created = await collab.createGroupThread(groupId);
       lastThreadByGroupRef.current[groupId] = created.id;
+      saveLastThreadId(groupId, created.id, accountKey);
       setMode("chat");
       setLocate(undefined);
       setActiveId(groupId);
       setActiveThreadId(created.id);
       setGroupView("messages");
       setSendMode("chat");
-      dismissGroupList();
+      setThreadLoadState(null);
+      dismissGroupList(false);
       requestAnimationFrame(() => textareaRef.current?.focus());
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
+    } finally {
+      creatingThreadRef.current = false;
+      setCreatingThread(false);
     }
   };
 
   const handleRenameThread = async (groupId: string, threadId: string, title: string) => {
-    try {
-      await collab.renameGroupThread(groupId, threadId, title);
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err));
-    }
+    await collab.renameGroupThread(groupId, threadId, title);
   };
 
-  const handleDeleteThread = async (groupId: string, threadId: string) => {
+  const handleDeleteThread = async (groupId: string, threadId: string): Promise<boolean> => {
+    selfDeletedThreadsRef.current.add(threadId);
     try {
       const deleted = await collab.deleteGroupThread(groupId, threadId);
-      if (deleted && activeId === groupId && resolvedThreadId === threadId) {
-        const fallback = collab.threads[groupId]?.find((t) => t.id !== threadId)?.id ?? defaultGroupThreadId(groupId);
-        lastThreadByGroupRef.current[groupId] = fallback;
-        setActiveThreadId(fallback);
+      if (deleted) {
+        clearReadCursorForThread(groupId, threadId, accountKey);
+        setReadCursors(loadReadCursorMap(accountKey));
+        clearLastThreadIfMatches(groupId, threadId, accountKey);
+        if (activeId === groupId && resolvedThreadId === threadId) {
+          const remaining = (collab.threads[groupId] ?? []).filter((t) => t.id !== threadId);
+          const fallback = resolveGroupThreadIdForEntry(remaining, null, active?.defaultThreadId) ?? defaultGroupThreadId(groupId);
+          lastThreadByGroupRef.current[groupId] = fallback;
+          saveLastThreadId(groupId, fallback, accountKey);
+          setActiveThreadId(fallback);
+          requestAnimationFrame(() => threadSwitcherTriggerRef.current?.focus({ preventScroll: true }));
+        }
+      } else {
+        selfDeletedThreadsRef.current.delete(threadId);
       }
+      return deleted;
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err));
+      selfDeletedThreadsRef.current.delete(threadId);
+      void collab.refreshGroupThreads(groupId).catch(() => undefined);
+      throw err;
     }
-  };
-
-  const commitThreadRename = async () => {
-    if (!active || !activeThread) return;
-    const next = renameThreadDraft.trim();
-    setRenamingThread(false);
-    if (!next || next === activeThread.title) return;
-    await handleRenameThread(active.id, activeThread.id, next);
   };
 
   const inspectBot = (botId: string, opts?: { workerId?: string | null; focus?: DiscussionFocus }) => {
@@ -1014,8 +1322,16 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
   };
 
   const toggleGroupList = () => {
-    if (dockOverlay) {
-      setOverlayListOpen(open => !open);
+    if (overlayMode) {
+      setOverlayListOpen((open) => {
+        const next = !open;
+        if (next) {
+          requestAnimationFrame(() => navSearchInputRef.current?.focus({ preventScroll: true }));
+        } else {
+          requestAnimationFrame(() => openListTriggerRef.current?.focus({ preventScroll: true }));
+        }
+        return next;
+      });
       return;
     }
     const next = !listCollapsed;
@@ -1024,16 +1340,25 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
     saveGroupListCollapsed(next, accountKey);
   };
 
-  const commitRename = async () => {
-    if (!active) return;
-    const next = renameDraft.trim();
-    setRenaming(false);
-    if (!next || next === active.name) return;
-    try {
-      await collab.renameGroup(active.id, next);
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err));
+  const openGroupInfo = (trigger: HTMLElement | null, startRenaming = false) => {
+    infoReturnFocusRef.current = trigger ?? (document.activeElement as HTMLElement | null);
+    setInfoPanelRenaming(startRenaming);
+    setInfoPanelOpen(true);
+  };
+
+  const closeGroupInfo = (restoreFocus = true) => {
+    setInfoPanelOpen(false);
+    setInfoPanelRenaming(false);
+    const target = infoReturnFocusRef.current;
+    infoReturnFocusRef.current = null;
+    if (restoreFocus && target?.isConnected) {
+      requestAnimationFrame(() => target.focus({ preventScroll: true }));
     }
+  };
+
+  const handleRenameGroup = async (nextName: string) => {
+    if (!active) return;
+    await collab.renameGroup(active.id, nextName);
   };
 
   const pendingPlanOptions = useMemo(
@@ -1661,39 +1986,65 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
     });
   };
 
-  const activityRail = active && mode === "chat" && groupView === "messages" ? (
-    <GroupActivityRail key={`${active.id}:${resolvedThreadId ?? ""}`} rows={teamRows}
-      coordinatorId={coordinator?.id} projectPath={active.projectPath} tasks={threadBoardTasks} plan={plan} reviewBlocked={reviewBlocked} decisionNeeded={decisionNeeded}
-      messages={messages} changes={groupChanges.activeSummary} onInspect={openMember}
-      onMembers={() => setMembersOpen(true)} onBoard={() => changeView("board")}
-      onChanges={() => changeView("changes")} onDecision={openDecision} decisionLabel={pendingGate ? pendingGate.question : undefined}
-    />
-  ) : null;
+  const subviewLabel =
+    groupView === "board" ? "任务板" : groupView === "visual" ? "协作" : groupView === "changes" ? "变更" : null;
+  const hasMoreBadge = Boolean(openDecision) || groupChangeCount > 0 || activeWorkers.length > 0;
+  const isThreadLoading =
+    Boolean(resolvedThreadId && threadLoadState?.threadId === resolvedThreadId && threadLoadState.status === "loading");
+  const threadLoadError =
+    resolvedThreadId && threadLoadState?.threadId === resolvedThreadId && threadLoadState.status === "error"
+      ? (threadLoadState.error || "加载失败")
+      : null;
 
   return (
     <div ref={groupRoot} data-group-layout={desktopLayout ? "desktop" : "chat"} data-read-work={readingWork} className="gc-root relative flex min-h-0 min-w-0 flex-1 bg-surface">
-      <GroupNavigation activity={desktopLayout && !listCollapsed ? activityRail : null} collab={collab} bots={botOf}
-        activeId={activeId} activeThreadId={resolvedThreadId} mode={mode}
-        collapsed={listCollapsed} onToggle={toggleGroupList}
+      <GroupNavigation
+        collab={collab}
+        bots={botOf}
+        activeId={activeId}
+        unreadGroupIds={unreadGroupIds}
+        mode={mode}
+        collapsed={listCollapsed}
+        narrowOverlay={overlayMode}
+        searchInputRef={navSearchInputRef}
+        onToggle={toggleGroupList}
         onCreate={() => { setMode("chat"); setCreation({}); }}
         onMode={value => {
           setMode(value);
           if (value === "runs") void collab.refreshRuns().catch(() => undefined);
+          if (overlayMode) setOverlayListOpen(false);
         }}
         onSelect={id => {
           setMode("chat");
           setLocate(undefined);
           setActiveId(id);
           setGroupView("messages");
-          dismissGroupList();
+          dismissGroupList(true);
         }}
-        onSelectThread={handleSelectThread}
-        onCreateThread={(gid) => void handleCreateThread(gid)}
-        onRenameThread={handleRenameThread}
-        onDeleteThread={handleDeleteThread} />
+      />
       <div className="@container relative flex min-h-0 min-w-0 flex-1">
         <div className="gc-content flex min-h-0 min-w-0 flex-1 flex-col" inert={workspaceVisible && workspaceExpanded}>
-        {mode === "runs" || !active ? toolbar && <div className="absolute top-2 right-3 z-20">{toolbar}</div> : null}
+        {mode === "runs" || !active ? (
+          <>
+            {overlayMode && listCollapsed && (
+              <div className="absolute top-2 left-3 z-20">
+                <button
+                  ref={openListTriggerRef}
+                  type="button"
+                  className="gc-touch-btn gc-open-list-btn"
+                  aria-label="打开群聊列表"
+                  title="打开群聊列表"
+                  aria-expanded={false}
+                  aria-controls="group-list-panel"
+                  onClick={toggleGroupList}
+                >
+                  <PanelLeftOpen size={18} aria-hidden />
+                </button>
+              </div>
+            )}
+            {toolbar && <div className="absolute top-2 right-3 z-20">{toolbar}</div>}
+          </>
+        ) : null}
         {mode === "runs" ? (
           <RunsPanel collab={collab} projects={projects} />
         ) : (
@@ -1701,179 +2052,195 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
           {active ? (
             <>
               <header className="gc-header">
-                <div className="gc-identity">
-                {renaming ? (
-                  <input
-                    aria-label="重命名群聊"
-                    className={`${INPUT} max-w-[200px]`}
-                    autoFocus
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={() => void commitRename()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void commitRename();
-                      if (e.key === "Escape") setRenaming(false);
-                    }}
-                  />
-                ) : (
+                {overlayMode && listCollapsed && (
                   <button
+                    ref={openListTriggerRef}
                     type="button"
-                    className="group inline-flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-left hover:bg-hover"
-                    title="点击重命名群聊"
-                    onClick={() => {
-                      setRenameDraft(active.name);
-                      setRenaming(true);
-                    }}
+                    className="gc-touch-btn gc-open-list-btn"
+                    aria-label="打开群聊列表"
+                    title="打开群聊列表"
+                    aria-expanded={false}
+                    aria-controls="group-list-panel"
+                    onClick={toggleGroupList}
                   >
-                    <span className="truncate text-base font-semibold text-fg">{active.name}</span>
-                    <Pencil size={11} className="shrink-0 text-fg-faint opacity-0 group-hover:opacity-100" />
+                    <PanelLeftOpen size={18} aria-hidden />
                   </button>
                 )}
-                  <div className="flex min-w-0 items-center gap-1 text-xs text-fg-muted">
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => setProjectsEditOpen(true)}
-                      className="group inline-flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50"
-                      title={`点击编辑关联项目\n${activeProjectPaths.join("\n")}`}
-                      aria-label={`编辑关联项目（当前 ${activeProjectPaths.length} 个）`}
-                    >
-                      <FolderGit2 size={14} className="shrink-0" />
-                      <span className="truncate">{baseName(active.projectPath)}</span>
-                      {activeProjectPaths.length > 1 && (
-                        <span className="shrink-0 rounded-full bg-active px-1.5 py-0.2 text-[10.5px] font-medium text-fg-muted">
-                          +{activeProjectPaths.length - 1}
-                        </span>
-                      )}
-                      <Pencil size={11} className="shrink-0 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100" />
-                    </button>
-                    {projects.some(p => p.path === active.projectPath) && <OpenProjectActivity path={active.projectPath} />}
+
+                <button
+                  ref={groupInfoTriggerRef}
+                  type="button"
+                  className="gc-group-trigger"
+                  aria-label={`${active.name}，${activeBots.length} 名成员，群信息`}
+                  title={`${active.name} · 查看群信息`}
+                  onClick={() => openGroupInfo(groupInfoTriggerRef.current)}
+                >
+                  <GroupAvatar groupName={active.name} members={activeBots} size={36} decorative />
+                  <span className="gc-group-name">{active.name}</span>
+                </button>
+
+                <GroupThreadSwitcher
+                  groupId={active.id}
+                  threads={activeThreads}
+                  activeThread={activeThread}
+                  messagesByThread={allStreamMessages}
+                  bots={botOf}
+                  unreadThreadIds={unreadThreadIds}
+                  statusByThread={threadStatusById}
+                  busyThreadIds={busyThreadIds}
+                  disabled={disabled}
+                  creating={creatingThread}
+                  triggerRef={threadSwitcherTriggerRef}
+                  onSelectThread={(threadId) => handleSelectThread(active.id, threadId)}
+                  onLocateMessage={handleLocateMessage}
+                  onReplyMessage={(reply) => {
+                    changeView("messages");
+                    setReplyTo(reply);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                  onCreateThread={() => handleCreateThread(active.id)}
+                  onRenameThread={(threadId, title) => handleRenameThread(active.id, threadId, title)}
+                  onDeleteThread={(threadId) => handleDeleteThread(active.id, threadId)}
+                />
+
+                <div className="gc-header-spacer" />
+
+                <div className="gc-tools">
+                  <button
+                    type="button"
+                    className="gc-new-thread-btn"
+                    aria-label="在当前群中新开对话"
+                    title="新对话"
+                    disabled={disabled || creatingThread}
+                    onClick={() => void handleCreateThread(active.id)}
+                  >
+                    <Plus size={16} aria-hidden />
+                    <span>新对话</span>
+                  </button>
+
+                  <div className="relative shrink-0" ref={workersMenuRef}>
                     <DropdownMenu.Root>
                       <DropdownMenu.Trigger asChild>
                         <button
+                          ref={moreMenuTriggerRef}
                           type="button"
-                          disabled={disabled || isolationBusy}
-                          aria-label={`群执行位置：${active.isolation === "worktree" ? "工作树隔离" : "直连本地"}`}
-                          title={
-                            active.isolation === "worktree"
-                              ? "当前：工作树隔离（每位 Bot 在独立 Git 分支执行）。点击切换执行位置"
-                              : "当前：直连本地（所有 Bot 直接修改项目当前分支）。点击切换执行位置"
-                          }
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50"
+                          className="gc-touch-btn gc-more-btn"
+                          title="更多"
+                          aria-label="更多群聊操作"
                         >
-                          <span
-                            aria-hidden
-                            className={`h-1.5 w-1.5 rounded-full ${active.isolation === "worktree" ? "bg-amber" : "bg-green"}`}
-                          />
-                          <span>{active.isolation === "worktree" ? "工作树隔离" : "直连本地"}</span>
+                          <Ellipsis size={18} aria-hidden />
+                          {hasMoreBadge && <span className="gc-more-dot" aria-hidden="true" />}
                         </button>
                       </DropdownMenu.Trigger>
                       <DropdownMenu.Portal>
-                        <DropdownMenu.Content align="start" sideOffset={6} className="oc-popover gc-settings min-w-[240px]">
-                          <DropdownMenu.Item disabled={disabled || isolationBusy} onSelect={() => void handleSwitchIsolation("local")}>
-                            <Check size={14} className={active.isolation === "local" ? "" : "invisible"} />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-medium text-fg">直连本地（共享当前分支）</div>
-                              <div className="text-[10.5px] text-fg-faint">所有 Bot 直接修改项目当前分支，不再分叉 worktree</div>
-                            </div>
+                        <DropdownMenu.Content align="end" sideOffset={8} className="oc-popover gc-settings">
+                          <DropdownMenu.Item onSelect={() => changeView("messages")}>
+                            <MessageSquareText size={15} />
+                            <span className="flex-1">消息</span>
+                            {groupView === "messages" && <Check size={14} className="text-accent" />}
                           </DropdownMenu.Item>
-                          <DropdownMenu.Item disabled={disabled || isolationBusy} onSelect={() => void handleSwitchIsolation("worktree")}>
-                            <Check size={14} className={active.isolation === "worktree" ? "" : "invisible"} />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-medium text-fg">工作树隔离（独立分支）</div>
-                              <div className="text-[10.5px] text-fg-faint">每位 Bot 在独立 Git worktree 分支执行，审阅后合并</div>
-                            </div>
+                          <DropdownMenu.Item onSelect={() => changeView("board")}>
+                            <Kanban size={15} />
+                            <span className="flex-1">任务板</span>
+                            {threadBoardTasks.length > 0 && (
+                              <span className="text-[11px] text-fg-faint tabular-nums">{threadBoardTasks.length}</span>
+                            )}
+                            {groupView === "board" && <Check size={14} className="text-accent" />}
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item onSelect={() => changeView("visual")}>
+                            <Activity size={15} />
+                            <span className="flex-1">协作</span>
+                            {groupView === "visual" && <Check size={14} className="text-accent" />}
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item onSelect={() => changeView("changes")}>
+                            <FileDiff size={15} />
+                            <span className="flex-1">变更</span>
+                            {groupChangeCount > 0 && (
+                              <span className="rounded-full bg-active px-1.5 py-px text-[10.5px] text-fg-muted tabular-nums">
+                                {groupChangeCount}
+                              </span>
+                            )}
+                            {groupView === "changes" && <Check size={14} className="text-accent" />}
+                          </DropdownMenu.Item>
+
+                          <DropdownMenu.Separator className="my-1 h-px bg-border" />
+
+                          <DropdownMenu.Item
+                            disabled={groupWorkers.length === 0}
+                            onSelect={() => requestAnimationFrame(() => setWorkersOpen(true))}
+                          >
+                            <Cpu size={15} />
+                            <span className="flex-1">
+                              {active.isolation === "worktree" ? "成员工作树" : "执行记录"}
+                            </span>
+                            {groupWorkers.length > 0 && (
+                              <span className="text-[11px] text-fg-faint tabular-nums">{groupWorkers.length}</span>
+                            )}
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item
+                            onSelect={() => requestAnimationFrame(() => openGroupInfo(moreMenuTriggerRef.current))}
+                          >
+                            <Users size={15} />群信息
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setHandoff({ groupId: active.id }))}>
+                            <FileText size={15} />群交接文档
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setSoulDialogOpen(true))}>
+                            <BookText size={15} />群规范与总控
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setProjectsEditOpen(true))}>
+                            <FolderGit2 size={15} />关联项目
+                          </DropdownMenu.Item>
+
+                          <DropdownMenu.Separator className="my-1 h-px bg-border" />
+
+                          <DropdownMenu.CheckboxItem checked={desktopLayout} onCheckedChange={value => {
+                            const next = value === true;
+                            setDesktopLayout(next);
+                            try { localStorage.setItem(GROUP_LAYOUT_KEY, next ? "desktop" : "chat"); }
+                            catch { /* 无本地存储时仅记住本次选择。 */ }
+                          }}>
+                            <Check size={15} className={desktopLayout ? "" : "invisible"} />跟随桌面布局与配色
+                          </DropdownMenu.CheckboxItem>
+                          <DropdownMenu.CheckboxItem checked={showProgress} onCheckedChange={value => setShowProgress(value === true)}>
+                            <Check size={15} className={showProgress ? "" : "invisible"} />显示进度消息
+                          </DropdownMenu.CheckboxItem>
+
+                          <DropdownMenu.Separator className="my-1 h-px bg-border" />
+
+                          <DropdownMenu.Item
+                            disabled={disabled}
+                            onSelect={() => requestAnimationFrame(() => openGroupInfo(moreMenuTriggerRef.current, true))}
+                          >
+                            <Pencil size={15} />重命名群聊
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item className="text-red" disabled={disabled} onSelect={async () => {
+                            if (!await confirmAction({ title: `删除群聊「${active.name}」？`,
+                              description: "将删除群消息、群交接和群内单聊。Bot 与历史任务会保留。",
+                              confirmLabel: "删除群聊", cancelLabel: "取消", tone: "danger" })) return;
+                            const deletingId = active.id;
+                            void collab.deleteGroup(deletingId)
+                              .then(() => {
+                                clearLastThreadForGroup(deletingId, accountKey);
+                                clearReadCursorsForGroup(deletingId, accountKey);
+                                setReadCursors(loadReadCursorMap(accountKey));
+                                setActiveId((current) => current === deletingId ? null : current);
+                              })
+                              .catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
+                          }}>
+                            <Trash2 size={15} />删除群聊
                           </DropdownMenu.Item>
                         </DropdownMenu.Content>
                       </DropdownMenu.Portal>
                     </DropdownMenu.Root>
-                    {activeThread && (
-                      <>
-                        <span className="text-fg-faint/60" aria-hidden>·</span>
-                        {renamingThread ? (
-                          <input
-                            aria-label="重命名当前对话"
-                            className={`${INPUT} max-w-[140px] py-0.5 text-[11.5px]`}
-                            autoFocus
-                            value={renameThreadDraft}
-                            onChange={(e) => setRenameThreadDraft(e.target.value)}
-                            onBlur={() => void commitThreadRename()}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") void commitThreadRename();
-                              if (e.key === "Escape") setRenamingThread(false);
-                            }}
-                          />
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            className="group inline-flex min-w-0 max-w-[150px] items-center gap-1 rounded-md px-1 py-0.5 text-left text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
-                            title={`当前对话：${activeThread.title}（点击重命名）`}
-                            onClick={() => {
-                              setRenameThreadDraft(activeThread.title);
-                              setRenamingThread(true);
-                            }}
-                          >
-                            <MessageSquare size={12} className="shrink-0 opacity-70" />
-                            <span className="truncate">{activeThread.title}</span>
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-                <GroupTabs view={groupView} count={groupChangeCount} onChange={changeView} />
-                <div className="gc-tools">
-                <button
-                  type="button"
-                  className="gc-new-thread-btn"
-                  aria-label="新开群对话"
-                  title="在当前群聊中新开对话（独立上下文，共享群成员与规范）"
-                  disabled={disabled}
-                  onClick={() => void handleCreateThread(active.id)}
-                >
-                  <MessageSquarePlus size={14} aria-hidden />
-                  <span>新对话</span>
-                </button>
-                <GroupHistorySearch key={`history-${active.id}-${resolvedThreadId}`} messages={messages} bots={botOf} onReply={reply => {
-                  changeView("messages");
-                  setReplyTo(reply);
-                  requestAnimationFrame(() => textareaRef.current?.focus());
-                }} />
-                {soulDialogOpen && (
-                  <GroupSoulDialog
-                    key={`soul-${active.id}`}
-                    groupId={active.id}
-                    groupName={active.name}
-                    members={activeBots}
-                    coordinatorSetting={active.coordinatorSetting}
-                    initialContent={active.groupSoul ?? ""}
-                    onSave={collab.saveGroupSoul}
-                    onClose={() => setSoulDialogOpen(false)}
-                  />
-                )}
 
-                {handoff?.groupId === active.id && <GroupHandoffDialog key={`handoff-${active.id}`} groupId={active.id} bots={botOf}
-                  messages={messages} initial={handoff.initial} onClose={() => setHandoff(undefined)} />}
-
-                {groupWorkers.length > 0 && (
-                  <div className="relative shrink-0" ref={workersMenuRef}>
-                    <button
-                      type="button"
-                      className="gc-tool-btn relative"
-                      onClick={() => setWorkersOpen(v => !v)}
-                      aria-label={active.isolation === "worktree" ? "成员工作树" : "成员执行记录"} aria-expanded={workersOpen}
-                      title={`${active.isolation === "worktree" ? "成员工作树" : "成员执行记录"} · ${activeWorkers.length} 个活跃，共 ${groupWorkers.length} 个`}>
-                      <Cpu size={15} aria-hidden />
-                      <span>执行</span>
-                      <small>{groupWorkers.length}</small>
-                      {activeWorkers.length > 0 && <span className="size-1.5 rounded-full bg-green" aria-hidden />}
-                    </button>
-                    {workersOpen && (
+                    {workersOpen && groupWorkers.length > 0 && (
                       <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] oc-popover rounded-2xl p-1.5">
                         <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-fg-faint">
                           <span>{active.isolation === "worktree" ? "成员独立工作树（点击查看过程与变更）" : "成员执行记录（点击查看过程与变更）"}</span>
-                          <span>{groupWorkers.length} 个</span>
+                          <button type="button" aria-label="关闭执行记录" className="rounded p-0.5 hover:bg-hover" onClick={() => setWorkersOpen(false)}>
+                            <X size={12} aria-hidden />
+                          </button>
                         </div>
                         <div className="max-h-[240px] overflow-y-auto">
                           {groupWorkers.map((w) => {
@@ -1914,77 +2281,53 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
                       </div>
                     )}
                   </div>
+                  {toolbar}
+                </div>
+
+                {soulDialogOpen && (
+                  <GroupSoulDialog
+                    key={`soul-${active.id}`}
+                    groupId={active.id}
+                    groupName={active.name}
+                    members={activeBots}
+                    coordinatorSetting={active.coordinatorSetting}
+                    initialContent={active.groupSoul ?? ""}
+                    onSave={collab.saveGroupSoul}
+                    onClose={() => setSoulDialogOpen(false)}
+                  />
                 )}
 
-                <button
-                  type="button"
-                  className="gc-tool-btn" onClick={() => setMembersOpen(true)} title="管理群成员" aria-label="管理群成员">
-                  <Users size={15} aria-hidden />
-                  <span>成员</span>
-                  <small>{activeBots.length}</small>
-                </button>
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild>
-                    <button type="button" className="gc-icon" title="更多群设置" aria-label="群设置"><Ellipsis size={17} /></button>
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content align="end" sideOffset={8} className="oc-popover gc-settings">
-                      <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setHandoff({ groupId: active.id }))}>
-                        <FileText size={15} />群交接文档
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setSoulDialogOpen(true))}>
-                        <BookText size={15} />群总控与群规范
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item disabled={disabled} onSelect={() => requestAnimationFrame(() => setProjectsEditOpen(true))}>
-                        <FolderGit2 size={15} />编辑关联项目
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item
-                        disabled={disabled || isolationBusy}
-                        onSelect={() => void handleSwitchIsolation(active.isolation === "worktree" ? "local" : "worktree")}
-                      >
-                        {active.isolation === "worktree" ? <Monitor size={15} /> : <GitBranch size={15} />}
-                        {active.isolation === "worktree" ? "切换为直连本地（共享分支）" : "切换为工作树隔离（独立分支）"}
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item onSelect={() => requestAnimationFrame(() => { setRenameDraft(active.name); setRenaming(true); })}>
-                        <Pencil size={15} />重命名群聊
-                      </DropdownMenu.Item>
-                      <DropdownMenu.CheckboxItem checked={desktopLayout} onCheckedChange={value => {
-                        const next = value === true;
-                        setDesktopLayout(next);
-                        try { localStorage.setItem(GROUP_LAYOUT_KEY, next ? "desktop" : "chat"); }
-                        catch { /* 无本地存储时仅记住本次选择。 */ }
-                      }}>
-                        <Check size={15} className={desktopLayout ? "" : "invisible"} />跟随桌面布局与配色
-                      </DropdownMenu.CheckboxItem>
-                      <DropdownMenu.CheckboxItem checked={showProgress} onCheckedChange={value => setShowProgress(value === true)}>
-                        <Check size={15} className={showProgress ? "" : "invisible"} />显示进度消息
-                      </DropdownMenu.CheckboxItem>
-                      <DropdownMenu.Item className="text-red" disabled={disabled} onSelect={async () => {
-                          if (!await confirmAction({ title: `删除群聊「${active.name}」？`,
-                            description: "将删除群消息、群交接和群内单聊。Bot 与历史任务会保留。",
-                            confirmLabel: "删除群聊", tone: "danger" })) return;
-                          const deletingId = active.id;
-                          void collab.deleteGroup(deletingId)
-                            .then(() => setActiveId((current) => current === deletingId ? null : current))
-                            .catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
-                      }}>
-                        <Trash2 size={15} />删除群聊
-                      </DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-                {toolbar}
-                </div>
+                {handoff?.groupId === active.id && (
+                  <GroupHandoffDialog
+                    key={`handoff-${active.id}`}
+                    groupId={active.id}
+                    bots={botOf}
+                    messages={messages}
+                    initial={handoff.initial}
+                    onClose={() => setHandoff(undefined)}
+                  />
+                )}
               </header>
               <div className="gc-body flex min-h-0 flex-1">
                 <div className="gc-main flex min-h-0 min-w-0 flex-1 flex-col">
-                  {groupView === "messages" && (
-                    <div className="gc-compact">
-                      {openDecision && <button type="button" className="gc-decision-link" onClick={openDecision}>
-                        <FileText size={14} />{pendingGate ? pendingGate.question : "查看待选方案"}
-                      </button>}
-                      <GroupTeamOverview key={`${active.id}:${resolvedThreadId ?? ""}`} rows={teamRows} selectedBotId={focusedBot?.id} onOpen={openMember} />
+                  {subviewLabel && (
+                    <div className="gc-subview-bar">
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-hover hover:text-fg"
+                        onClick={() => changeView("messages")}
+                      >
+                        <ArrowLeft size={14} aria-hidden />
+                        <span>返回消息</span>
+                      </button>
+                      <span className="text-xs font-medium text-fg">{subviewLabel}</span>
                     </div>
+                  )}
+                  {groupView === "messages" && openDecision && (
+                    <button type="button" className="gc-decision-link" onClick={openDecision}>
+                      <FileText size={14} aria-hidden />
+                      <span className="truncate">{pendingGate ? pendingGate.question : "查看待选方案"}</span>
+                    </button>
                   )}
               {/* 消息流 / 协作可视化视图 / 任务板 / 集中变更文件 */}
               {groupView === "changes" ? (
@@ -2142,24 +2485,46 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
                 />
               ) : (
                 <div className="relative flex min-h-0 flex-1 flex-col">
-                  <GroupTimeline groupId={resolvedThreadId ? `${active.id}:${resolvedThreadId}` : active.id} count={messages.length + streamingList.length}
-                  dockOpen={dockOpen} jumpRef={jumpRef}>
-                  {visibleMessages.length === 0 && (
+                  <GroupTimeline
+                    groupId={active.id}
+                    threadId={resolvedThreadId}
+                    count={messages.length + streamingList.length}
+                    dockOpen={dockOpen}
+                    jumpRef={jumpRef}
+                    timelineRef={timelineRef}
+                  >
+                  {visibleMessages.length === 0 && isThreadLoading && (
+                    <div className="gc-skeleton" role="status" aria-label="正在加载对话消息">
+                      <div className="gc-skeleton-line w-2/3" />
+                      <div className="gc-skeleton-line w-4/5" />
+                      <div className="gc-skeleton-line w-1/2" />
+                    </div>
+                  )}
+                  {visibleMessages.length === 0 && !isThreadLoading && threadLoadError && (
+                    <div role="alert" className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-muted">
+                      <p className="m-0 text-sm text-fg">加载失败，请重试</p>
+                      <p className="m-0 max-w-[360px] text-xs text-fg-faint">{threadLoadError}</p>
+                      <button
+                        type="button"
+                        className={SECONDARY_BTN}
+                        onClick={() => resolvedThreadId && loadThreadMessages(active.id, resolvedThreadId)}
+                      >
+                        加载失败，重试
+                      </button>
+                    </div>
+                  )}
+                  {visibleMessages.length === 0 && !isThreadLoading && !threadLoadError && (
                     <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
-                      <div className="flex items-center -space-x-1.5 py-1">
-                        {activeBots.length ? activeBots.slice(0, 4).map(member => (
-                          <BotAvatar key={member.id} avatar={member.avatar} title={member.name} size="lg" className="ring-2 ring-surface" />
-                        )) : <Users size={24} />}
-                      </div>
+                      <GroupAvatar groupName={active.name} members={activeBots} size={48} decorative />
                       <h3 className="m-0 text-base font-semibold text-fg">
-                        {activeThread && !activeThread.isDefault ? `新对话「${activeThread.title}」已就绪` : "群聊已就绪"}
+                        {activeThread && !activeThread.isDefault ? "新对话已就绪" : "群聊已就绪"}
                       </h3>
                       <p className="m-0 max-w-[420px] text-[12px] leading-[1.7]">
                         {activeThread && !activeThread.isDefault
-                          ? "本对话上下文与计划独立，自动共享本群成员、群规范与群交接。"
+                          ? "本对话的上下文与计划独立，将共享本群成员、群规范与群交接。"
                           : coordinator
                             ? "说出要做的事，总控会分工并验收。讨论后发「开始」即可开工。"
-                            : "输入 @ 指定成员，或开启「立即开工」直接派活。可在群规范中设置总控。"}
+                            : "输入 @ 指定成员，或直接说出要做的事。"}
                       </p>
                     </div>
                   )}
@@ -2172,12 +2537,17 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
                         onInspectBot={() => inspectBot(item.botId, { focus: { streamId: item.streamId, replyToId: item.replyToId } })}
                       />
                     ) : (
-                    <React.Fragment key={item.id}>
+                    <div
+                      key={item.id}
+                      data-message-id={item.id}
+                      data-search-highlight={highlightedMessageId === item.id ? "true" : undefined}
+                      className="gc-msg-anchor"
+                    >
                       {messageLayouts.get(item.id)?.showTimeDivider && (
-                        <div role="separator" className="text-center text-[11px] text-fg-faint">{messageTimeLabel(item.createdAt)}</div>
+                        <div role="separator" className="mb-3 text-center text-[11px] text-fg-faint">{messageTimeLabel(item.createdAt)}</div>
                       )}
                       {renderMessage(item, index > 0 && "streamId" in visibleMessages[index - 1])}
-                    </React.Fragment>
+                    </div>
                   ))}
                   {runningBots.length > 0 && streamingList.length === 0 && !hasActiveBatch && (
                     <div className="flex w-full flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
@@ -2527,7 +2897,6 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
                 </div>
               </div>
                 </div>
-                {(!desktopLayout || listCollapsed) && activityRail}
               </div>
             </>
           ) : (
@@ -2664,6 +3033,40 @@ export function GroupChatView({ collab, accountKey, initialGroupId, request, onR
           onClose={() => setMembersOpen(false)}
           onAddMember={(botId) => collab.addMember(active.id, botId)}
           onRemoveMember={(botId) => collab.removeMember(active.id, botId)}
+        />
+      )}
+
+      {active && (
+        <GroupInfoPanel
+          open={infoPanelOpen}
+          group={active}
+          members={activeBots}
+          teamRows={teamRows}
+          coordinatorId={coordinator?.id}
+          projectPaths={activeProjectPaths}
+          tasks={threadBoardTasks}
+          plan={plan}
+          reviewBlocked={reviewBlocked}
+          decisionNeeded={decisionNeeded}
+          decisionLabel={pendingGate ? pendingGate.question : undefined}
+          changeCount={groupChangeCount}
+          workerCount={groupWorkers.length}
+          activeWorkerCount={activeWorkers.length}
+          disabled={disabled}
+          isolationBusy={isolationBusy}
+          initialRenaming={infoPanelRenaming}
+          onClose={closeGroupInfo}
+          onRenameGroup={handleRenameGroup}
+          onManageMembers={() => setMembersOpen(true)}
+          onInspectMember={openMember}
+          onOpenBoard={() => changeView("board")}
+          onOpenChanges={() => changeView("changes")}
+          onOpenDecision={openDecision}
+          onOpenSoul={() => setSoulDialogOpen(true)}
+          onOpenHandoff={() => setHandoff({ groupId: active.id })}
+          onOpenProjects={() => setProjectsEditOpen(true)}
+          onSwitchIsolation={handleSwitchIsolation}
+          onOpenWorkers={() => setWorkersOpen(true)}
         />
       )}
 

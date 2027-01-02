@@ -158,4 +158,32 @@ describe("shared activity for the member list and task board", () => {
     expect(scoped.statuses.map(s => s.botId)).toEqual(["backend", "developer"]);
     expect(scoped.workers.map(w => w.id)).toEqual(["w_live"]);
   });
+
+  it("isolates parallel sibling topic threads from each other and from default thread (AC-12)", () => {
+    const main = defaultGroupThreadId("g");
+    const s1 = "gth_s1";
+    const s2 = "gth_s2";
+    const tMain = job("t_main", { planSourceId: 1, planThreadId: main, taskId: "task_main", status: "running" });
+    const tS1 = job("t_s1", { planSourceId: 2, planThreadId: s1, taskId: "task_s1", status: "running" });
+    const tS2 = job("t_s2", { planSourceId: 3, planThreadId: s2, taskId: "task_s2", status: "completed" });
+    const tasks = [tMain, tS1, tS2];
+
+    const workers: WorkerInfo[] = [
+      { id: "w_main", groupId: "g", botId: "b1", taskId: "task_main", state: "running", groupThreadId: main, updatedAt: 10 } as WorkerInfo,
+      { id: "w_s1", groupId: "g", botId: "b2", taskId: "task_s1", state: "running", groupThreadId: s1, updatedAt: 20 } as WorkerInfo,
+      { id: "w_s2", groupId: "g", botId: "b3", taskId: "task_s2", state: "completed", groupThreadId: s2, updatedAt: 30 } as WorkerInfo
+    ];
+    const statuses: GroupMemberStatus[] = [
+      { botId: "b1", taskId: "task_main", status: "running", threadId: main, updatedAt: 10 },
+      { botId: "b2", taskId: "task_s1", status: "running", threadId: s1, updatedAt: 20 },
+      { botId: "b3", taskId: "task_s2", status: "completed", threadId: s2, updatedAt: 30 }
+    ];
+
+    expect(filterThreadBoardTasks(tasks, "g", s1).map((t) => t.id)).toEqual(["t_s1"]);
+    expect(filterThreadBoardTasks(tasks, "g", s2).map((t) => t.id)).toEqual(["t_s2"]);
+    expect(filterThreadWorkers(workers, "g", s1).map((w) => w.id)).toEqual(["w_s1"]);
+    expect(filterThreadWorkers(workers, "g", s2).map((w) => w.id)).toEqual(["w_s2"]);
+    expect(filterThreadStatuses(statuses, workers, "g", s1).map((s) => s.botId)).toEqual(["b2"]);
+    expect(filterThreadStatuses(statuses, workers, "g", s2).map((s) => s.botId)).toEqual(["b3"]);
+  });
 });

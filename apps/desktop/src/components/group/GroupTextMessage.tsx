@@ -81,7 +81,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
       ? actions.current.change(m) : false : undefined;
     return (
       <>
-        <div id={`group-message-${m.id}`} className="gc-user-message group flex w-full flex-col items-end gap-1">
+        <div id={`group-message-${m.id}`} data-message-id={m.id} className="gc-user-message group flex w-full flex-col items-end gap-1">
           {metaReply?.snippet && (
             <div className="max-w-[80%] rounded-xl bg-subtle/60 px-3 py-1 text-[11px] text-fg-muted">
               <span className="font-medium text-fg">{metaReply.author ?? "引用"}：</span>
@@ -169,7 +169,7 @@ export const GroupTextMessage = React.memo(function GroupTextMessage({
     const { body: bodyText, assets: assetViews } = answer;
     const review = groupReviewSummary(answer);
     return (
-      <div className="gc-bot-message group flex w-full items-start gap-3">
+      <div id={`group-message-${m.id}`} data-message-id={m.id} className="gc-bot-message group flex w-full items-start gap-3">
         <button
           type="button"
           className={continued ? "invisible shrink-0" : "mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"}
